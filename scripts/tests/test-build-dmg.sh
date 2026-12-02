@@ -69,6 +69,7 @@ with tempfile.TemporaryDirectory() as directory:
         binary = app / path
         binary.parent.mkdir(parents=True, exist_ok=True)
         binary.write_bytes(b'fixture')
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '0.1.1'}))
     base_line = f"{'a' * 64}  cchouse-base-v0.1.1-arm64.tar.zst\n"
 
     def run(case, **overrides):
@@ -146,6 +147,12 @@ with tempfile.TemporaryDirectory() as directory:
         assert result.returncode != 0 and not list(output.glob('*.dmg')), (case, result.stderr)
         assert (output / 'SHA256SUMS').read_text() == base_line
         assert not any(event[0] in ('codesign', 'hdiutil', 'xcrun') for event in events), events
+
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '0.1.0'}))
+    result, output, events = run('stale version', CCH_ALLOW_ADHOC='1')
+    assert result.returncode != 0 and 'stale app bundle' in result.stderr, (result.returncode, result.stderr)
+    assert not list(output.glob('*.dmg')) and not any(e[0] in ('ditto', 'hdiutil', 'xcrun') for e in events)
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '0.1.1'}))
 
     result, output, events = run('adhoc', CCH_ALLOW_ADHOC='1')
     assert result.returncode == 0, result.stderr

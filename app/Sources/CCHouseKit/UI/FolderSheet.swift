@@ -120,6 +120,7 @@ struct FolderAddSheet: View {
             .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
         }
         .frame(width: 512)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color.white)
     }
 

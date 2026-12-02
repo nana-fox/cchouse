@@ -56,7 +56,7 @@ final class NodeWizard: ObservableObject {
     @Published var twoHop = false
     @Published var front = ""
     /// 新建 only: which kind of environment to create (本机网络 first: no node needed to get going).
-    @Published var netMode: NetworkMode = .hostDirect
+    @Published var netMode: NetworkMode = .fixedNode
     /// 两跳 lives under 高级选项.
     @Published var showAdvanced = false
     @Published var phase: Phase = .edit
@@ -392,6 +392,7 @@ struct NodeSheet: View {
                 .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
         }
         .frame(width: 456)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color.white)
         .interactiveDismissDisabled(isBuilding)
     }
@@ -612,7 +613,7 @@ struct NodeSheet: View {
 private struct ModeTabs: View {
     @Binding var selection: NetworkMode
     @State private var hovered: NetworkMode?
-    static let order: [(NetworkMode, String)] = [(.hostDirect, "先用本机网络"), (.fixedNode, "绑定固定节点（更安全）")]
+    static let order: [(NetworkMode, String)] = [(.fixedNode, "绑定固定节点（推荐）"), (.hostDirect, "本机网络（不隔离 IP）")]
 
     var body: some View {
         HStack(spacing: 2) {
@@ -792,6 +793,7 @@ struct PreferencesSheet: View {
                 .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
         }
         .frame(width: Self.width)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color.white)
         .onAppear { model.refreshDiskUsage() }
     }

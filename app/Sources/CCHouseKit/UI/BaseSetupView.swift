@@ -35,6 +35,7 @@ struct BaseSetupView: View {
                 content.padding(.horizontal, 22).padding(.bottom, 22)
             }
             .frame(width: 460)
+            .fixedSize(horizontal: false, vertical: true)
             .background(Color.white)
         } else {
             VStack(alignment: .leading, spacing: 0) {
@@ -60,10 +61,22 @@ struct BaseSetupView: View {
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Palette.canvas)
+            .onAppear(perform: autoStartIfNeeded)
         }
     }
 
     @State private var advanced = false
+    @State private var autoStarted = false
+
+    private func autoStartIfNeeded() {
+        guard !inSheet, !autoStarted else { return }
+        autoStarted = true
+        if !model.baseAvailable && !setup.needsSource && setup.downloadProblem == nil && setup.state == .idle {
+            setup.startDownload(resume: true)
+        } else if claudeStep && claudeCache.state == .idle {
+            model.downloadClaudeCode()
+        }
+    }
 
     private var updating: Bool { model.baseAvailable && (model.baseOutdated || model.baseUpdateAvailable) }
     private var title: String { claudeStep ? "准备 Claude Code" : (updating ? "更新运行环境" : "准备运行环境") }

@@ -37,6 +37,9 @@ fi
 
 main="$app/Contents/MacOS/cchouse"
 [ -f "$main" ] && [ "$(lipo -archs "$main")" = arm64 ] || die 'missing arm64 app; first build app/build/cchouse.app'
+app_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
+expected_ver="${version#v}"
+[ "$app_ver" = "$expected_ver" ] || die "stale app bundle: $app has CFBundleShortVersionString='$app_ver', expected '$expected_ver' (run app/scripts/build-app.sh first)"
 for notice in LICENSE THIRD_PARTY_NOTICES.md; do
   [ -f "$ROOT/$notice" ] && [ ! -L "$ROOT/$notice" ] || die "missing repository $notice"
 done
