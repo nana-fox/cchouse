@@ -9,9 +9,9 @@ Apple Silicon Mac 原生多账号 Claude 隔离客户端（SwiftUI/AppKit + Virt
 
 ## 协作与交付门禁（不靠口头提醒）
 1. **可见会话与仓隔离**：所有独立 worker（含 `antigravity`、`claude`、`codex`）一律用 `orca orchestration worker-start` 开在本仓根目录，不在其他项目里混开，不藏在黑盒 subagent 里。
-2. **能并行就并行**：只读 Code Review、UI 视觉对齐、真机 QA 与互不冲突的代码修改同步推进。
-3. **无打扰 GUI 测试**：操控 macOS 界面默认走 `orca-computer-use` 后台模式，用隔离 `CCHOUSE_HOME` 与非隐藏临时目录，绝不碰用户真实项目目录。
+2. **Day 0 契约三件套**：每个版本开工前一次冻死接口协议、产物格式与安全/隐私不变量；每条开发线交卷必跑 0 warning 与 `privacy-audit.sh`，并明确标注哪些是真机实测、哪些仅是 mock 单测。
+3. **三线并行 + 流水线验收**：最多 3 条零文件冲突开发线并行；每波合拢后只编 1 次 Release `.app`，并行拉起不带开发记忆的全新外部盲审 + 后台 `orca-computer-use` 真机演练（用隔离 `CCHOUSE_HOME` 与非隐藏临时目录，绝不碰用户真实项目目录）。
 4. **过关标准（单测全绿 ≠ 完成）**：
-   - 跨模型交叉 Code Review（同时查功能、架构、单一事实来源与安全）；
-   - 无 mock 真组件集成测试（`scripts/m1-gate.sh` + 真实节点/真 VM 验证）；
+   - 全新外部盲审（同时查功能、架构、单一事实来源、隐私与安全）；
+   - 无 mock 真组件集成测试（`scripts/m1-gate.sh` + 真实节点/真 VM/陌生用户演练）；
    - 凡涉及 UI 改动，必须对照 `docs/design-demo.html` 核验实机截图。
