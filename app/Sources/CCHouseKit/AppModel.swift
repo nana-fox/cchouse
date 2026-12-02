@@ -373,7 +373,7 @@ final class AppModel: ObservableObject {
         guard let rt = selected else { return }
         if byUser { noteUserGesture(rt) }
         if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil { rt.start() }
-        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
+        if t == .terminal, rt.vmState == .running { rt.ensureTerminalOpen(defaultCwd: Self.defaultTerminalCwd(rt.config)) }
         if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
     }
 
@@ -731,9 +731,15 @@ final class AppModel: ObservableObject {
 
     /// 「在终端中登录」: the terminal runs `claude`; its OAuth link opens in this account's browser
     /// (`oauth_url` above) and `watchOAuth` returns to the terminal once the login lands.
+    /// A busy main terminal is never typed into (Issue #17): the login gets its own `claude` session.
     func loginInTerminal(_ rt: AccountRuntime) {
         selectedID = rt.id
-        rt.terminal.run("claude")
+        if rt.terminal.isLive || rt.terminal.connecting || rt.loginTerminal != nil {
+            // Already live/connecting login session: just bring it to front, no input either way.
+            rt.startLoginTerminal(cwd: Self.defaultTerminalCwd(rt.config))
+        } else {
+            rt.terminal.run("claude") // fresh shell: claude first, the shell stays after it exits
+        }
         setTab(.terminal)
     }
 

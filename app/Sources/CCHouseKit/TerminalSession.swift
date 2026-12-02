@@ -57,8 +57,13 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         return v
     }()
 
-    init(runtime: AccountRuntime?) {
+    /// What the PTY runs: `[]` is the login shell; `["claude"]` is the dedicated login session (Issue #17),
+    /// which never shares a PTY with the user's main terminal.
+    let command: [String]
+
+    init(runtime: AccountRuntime?, command: [String] = []) {
         self.runtime = runtime
+        self.command = command
     }
 
     /// Opens a PTY in `cwd` (guest path) if none is live.
@@ -104,7 +109,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
                 }
             }
         }
-        write(.open(cols: size.cols, rows: size.rows, cwd: cwd, cmd: []))
+        write(.open(cols: size.cols, rows: size.rows, cwd: cwd, cmd: command))
         if let pending = pendingInput {
             pendingInput = nil
             write(.data(pending)) // the PTY buffers it until the shell reads its first line
@@ -133,7 +138,9 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         l.tearDown()
         isLive = false
         let tail = code.map { "进程已退出（\($0)）" } ?? "会话已结束"
-        view.feed(text: "\r\n\u{1b}[2m[\(tail)，按回车重新连接]\u{1b}[0m\r\n")
+        // A command session reopens by running its command again; 「返回原终端」 leaves it instead.
+        let hint = command.isEmpty ? "按回车重新连接" : "按回车重新运行，或点击上方「返回原终端」"
+        view.feed(text: "\r\n\u{1b}[2m[\(tail)，\(hint)]\u{1b}[0m\r\n")
     }
 
     func close() {

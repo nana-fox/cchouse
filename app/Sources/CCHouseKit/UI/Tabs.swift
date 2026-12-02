@@ -591,52 +591,104 @@ struct TerminalTabView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
+    /// Issue #17 wording for the dedicated login session bar.
+    static let loginSessionLabel = "独立登录会话 · 原终端保持运行"
+    static let backToMainLabel = "返回原终端"
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Text("目录")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color(hex: 0x9CA3AF))
-                    TerminalDirectoryMenu(rt: rt)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(rt.terminal.isLive ? Color(hex: 0x4ADE80) : Color(hex: 0x6B7280))
-                        .frame(width: 5.5, height: 5.5)
-                    Text(rt.externalSessions > 0 ? "另有 \(rt.externalSessions) 个外部终端已连接" : "内置终端")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color(hex: 0x9CA3AF))
-                }
+            if let login = rt.loginTerminal {
+                loginBar
+                TerminalRepresentable(session: login)
+                    .id(ObjectIdentifier(login))
+                    .padding(.horizontal, 18).padding(.vertical, 14)
+                    .background(Color(hex: 0x13161D))
+            } else {
+                mainBody
             }
-            .padding(.horizontal, 18)
-            .frame(height: 38)
-            .background(Color(hex: 0x191D26))
-            .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
-            .environment(\.colorScheme, .dark)
-            if ClaudeLoginGuide.showsInTerminal(loggedIn: rt.claude?.loggedIn) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "info.circle").font(.system(size: 11.5, weight: .medium))
-                    Text(ClaudeLoginGuide.firstRun).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .font(.system(size: 12))
-                .foregroundStyle(Color(hex: 0xBFDBFE))
-                .padding(.horizontal, 18).padding(.vertical, 8)
-                .background(Color(hex: 0x172036))
-                .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
-            }
-            TerminalRepresentable(session: rt.terminal)
-                .padding(.horizontal, 18).padding(.vertical, 14)
-                .background(Color(hex: 0x13161D))
         }
         .onAppear {
-            if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+            if rt.vmState == .running { rt.ensureTerminalOpen(defaultCwd: AppModel.defaultTerminalCwd(rt.config)) }
         }
         .onChange(of: rt.vmState) { _, s in
-            if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+            if s == .running { rt.ensureTerminalOpen(defaultCwd: AppModel.defaultTerminalCwd(rt.config)) }
         }
+    }
+
+    /// The login session runs `claude` itself: no directory menu (a `cd` would be typed into claude).
+    private var loginBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.badge.key")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(hex: 0x93C5FD))
+                Text(Self.loginSessionLabel)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(hex: 0xE5E7EB))
+            }
+            Spacer()
+            Button {
+                rt.dismissLoginTerminal()
+                if rt.vmState == .running { rt.ensureTerminalOpen(defaultCwd: AppModel.defaultTerminalCwd(rt.config)) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.uturn.backward").font(.system(size: 10, weight: .semibold))
+                    Text(Self.backToMainLabel).font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Color(hex: 0xE5E7EB))
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(Capsule().fill(Color.white.opacity(0.09)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 38)
+        .background(Color(hex: 0x191D26))
+        .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder private var mainBody: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text("目录")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(hex: 0x9CA3AF))
+                TerminalDirectoryMenu(rt: rt)
+            }
+            Spacer()
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(rt.terminal.isLive ? Color(hex: 0x4ADE80) : Color(hex: 0x6B7280))
+                    .frame(width: 5.5, height: 5.5)
+                Text(rt.externalSessions > 0 ? "另有 \(rt.externalSessions) 个外部终端已连接" : "内置终端")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color(hex: 0x9CA3AF))
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 38)
+        .background(Color(hex: 0x191D26))
+        .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+        .environment(\.colorScheme, .dark)
+        if ClaudeLoginGuide.showsInTerminal(loggedIn: rt.claude?.loggedIn) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "info.circle").font(.system(size: 11.5, weight: .medium))
+                Text(ClaudeLoginGuide.firstRun).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(Color(hex: 0xBFDBFE))
+            .padding(.horizontal, 18).padding(.vertical, 8)
+            .background(Color(hex: 0x172036))
+            .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+        }
+        TerminalRepresentable(session: rt.terminal)
+            .id(ObjectIdentifier(rt.terminal))
+            .padding(.horizontal, 18).padding(.vertical, 14)
+            .background(Color(hex: 0x13161D))
     }
 }
 

@@ -113,6 +113,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var arming = GatewayArming()
     let guest = GuestChannel()
     lazy var terminal = TerminalSession(runtime: self)
+    /// Dedicated `claude` PTY for 「在终端中登录」 while `terminal` is busy (Issue #17): the login never
+    /// types into the main terminal's foreground program. Shown in place of `terminal` while set.
+    @Published private(set) var loginTerminal: TerminalSession?
 
     /// Called with OAuth URLs and guest clipboard changes; wired by AppModel.
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
@@ -251,7 +254,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         // (and this pause revokes it) or is refused. Nothing re-arms during the grace period.
         netGate.close()
         pauseNetwork()
-        terminal.close()
+        closeTerminals()
         // VZ cannot stop a machine during its start operation. The start callback above owns its
         // cancellation and retains the instance until it can stop or has failed to start.
         if disposition == .waitForStart { return true }
@@ -338,7 +341,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func teardown(error: String?) {
         healthTimer?.invalidate(); statusTimer?.invalidate()
         guest.close()
-        terminal.close()
+        closeTerminals()
         netGate.close()
         vm = nil
         folderPins = []
@@ -772,7 +775,40 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func externalSessionClosed() { externalSessions = max(0, externalSessions - 1) }
 
     /// Active terminal work that a shutdown would kill (design: confirm before 关机).
-    var hasActiveTerminal: Bool { terminal.isLive || externalSessions > 0 }
+    var hasActiveTerminal: Bool { terminal.isLive || loginTerminal?.isLive == true || externalSessions > 0 }
+
+    // MARK: built-in terminals
+
+    /// Stop / restart: the main terminal and any login session go together.
+    func closeTerminals() {
+        terminal.close()
+        dismissLoginTerminal()
+    }
+
+    /// Opens (or reuses) the dedicated login session running `claude`. Never touches `terminal`.
+    @discardableResult
+    func startLoginTerminal(cwd: String?) -> TerminalSession {
+        let session = loginTerminal ?? TerminalSession(runtime: self, command: ["claude"])
+        loginTerminal = session
+        if !session.isLive, !session.connecting { session.ensureOpen(cwd: cwd) }
+        return session
+    }
+
+    /// 「返回原终端」: ends the login session; the main terminal keeps running untouched.
+    func dismissLoginTerminal() {
+        guard let session = loginTerminal else { return }
+        loginTerminal = nil
+        session.close()
+    }
+
+    /// The terminal tab opens whichever session it shows: the login session while set, else the main one.
+    func ensureTerminalOpen(defaultCwd: String?) {
+        if let login = loginTerminal {
+            login.ensureOpen(cwd: login.cwd ?? defaultCwd)
+        } else {
+            terminal.ensureOpen(cwd: terminal.cwd ?? defaultCwd)
+        }
+    }
 }
 
 extension AccountRuntime: UpgradeHost {
