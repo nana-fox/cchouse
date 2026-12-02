@@ -139,6 +139,16 @@ final class VMShareTests: XCTestCase {
         XCTAssertTrue(s.pins.isEmpty)
         XCTAssertEqual(s.rejected.count, 1)
     }
+
+    func testDataVolumeNeverGetsAVirtioFSDirectory() throws {
+        let snapshot = try FolderPolicy.inspect("/System/Volumes/Data")
+        let approved = FolderPolicy.makeFolder(snapshot, existing: [], sensitiveAck: true)
+        let share = VMFactory.share(for: [approved], dataRoot: base.path)
+        XCTAssertTrue(share.share.directories.isEmpty)
+        XCTAssertTrue(share.pins.isEmpty)
+        XCTAssertEqual(share.rejected.map(\.folder.id), [approved.id])
+        XCTAssertTrue(share.rejected.first?.reason.contains("系统根目录") == true)
+    }
 }
 
 /// Release builds only trust helpers sealed in the .app bundle (m1-retake-plan.md §2.2 item 4).

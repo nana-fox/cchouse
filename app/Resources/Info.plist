@@ -8,8 +8,8 @@
 	<key>CFBundleExecutable</key><string>cchouse</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.1</string>
-	<key>CFBundleVersion</key><string>2</string>
+	<key>CFBundleShortVersionString</key><string>0.1.2</string>
+	<key>CFBundleVersion</key><string>3</string>
 	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -23,5 +23,12 @@
 	<!-- SHA-256 of that archive (64 hex). With CCHBaseURL set, downloads from it must match this hash. -->
 	<key>CCHBaseSHA256</key>
 	<string>a2caba86ee5f05ad2d95056474515c3dd0f874f108b12aecc62646d8a149e0ee</string>
+	<!-- Approximate download size of that archive in MB (「开始下载（约 N MB）」). Release pipeline keeps it in step. -->
+	<key>CCHBaseSizeMB</key>
+	<string>577</string>
+	<!-- Optional manifest version of that archive: bases installed before v0.1.2 (no recorded archive hash)
+	     are offered 「有新版运行环境」 only when this is newer than their manifest version. -->
+	<key>CCHBaseVersion</key>
+	<string></string>
 </dict>
 </plist>

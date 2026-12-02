@@ -45,24 +45,38 @@ let req = command.request(cols: size.cols, rows: size.rows, cwd: cwd)!
 let conn = connect()
 do { try conn.send(req.line()) } catch { fail("\(error)") }
 
-/// PTY session over an attach connection whose request line was already sent. Never returns: exits
-/// with the guest command's exit code.
-func runAttach(_ conn: ControlConnection, account: AccountID) -> Never {
-    // The app may be waiting on 允许访问文件夹？ — say where to look instead of hanging silently.
-    let hint = DispatchWorkItem {
-        FileHandle.standardError.write(Data("cch: \(AttachHint.waitingForApproval)\n".utf8))
-    }
-    DispatchQueue.global().asyncAfter(deadline: .now() + AttachHint.delay, execute: hint)
-    do {
-        let r = try conn.readResponse()
-        hint.cancel()
-        if let notice = AttachHint.cwdNotice(sentCwd: cwd, guestCwd: r.cwd) {
-            FileHandle.standardError.write(Data("cch: \(notice)\n".utf8))
+/// PTY session over an attach connection whose request line was already sent. `retry` builds the
+/// same request with the answer to 「共享当前目录？」. Never returns: exits with the guest command's code.
+func runAttach(_ first: ControlConnection, account: AccountID, retry: (AttachShare) -> ControlRequest) -> Never {
+    var conn = first
+    var answered = false
+    while true {
+        let hint = DispatchWorkItem {
+            FileHandle.standardError.write(Data("cch: \(AttachHint.waitingForBoot)\n".utf8))
         }
-    } catch ClientError.server(let m, let code) where code == "folder_denied" {
-        hint.cancel()
-        fail("\(m)。可在 cchouse「概览 → 项目文件夹」里添加后重试。")
-    } catch { hint.cancel(); fail("\(error)") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + AttachHint.delay, execute: hint)
+        do {
+            let r = try conn.readResponse()
+            hint.cancel()
+            if let notice = AttachHint.cwdNotice(sentCwd: cwd, guestCwd: r.cwd, serverNotice: r.notice) {
+                FileHandle.standardError.write(Data("cch: \(notice)\n".utf8))
+            }
+            break
+        } catch ClientError.folderUnshared(let path, let identity, _) where !answered {
+            hint.cancel()
+            answered = true
+            guard isatty(STDIN_FILENO) == 1, isatty(STDERR_FILENO) == 1 else {
+                fail(SharePrompt.nonInteractive(path: path, account: account.rawValue), code: 3)
+            }
+            FileHandle.standardError.write(Data("cch: \(SharePrompt.question(path: path, account: account.rawValue))".utf8))
+            let share = SharePrompt.reply(readLine(strippingNewline: true), identity: identity)
+            conn = connect()
+            do { try conn.send(retry(share).line()) } catch { fail("\(error)") }
+        } catch {
+            hint.cancel()
+            fail("\(error)")
+        }
+    }
 
     let fd = conn.fd
     let writeLock = NSLock()
@@ -96,7 +110,7 @@ func runAttach(_ conn: ControlConnection, account: AccountID) -> Never {
             switch f.kind {
             case .data: IO.writeAll(STDOUT_FILENO, f.payload)
             case .exit: RawTTY.restore(); exit(Int32(truncatingIfNeeded: f.exitCode ?? 0))
-            case .error: fail(f.errorMessage ?? "客机终端错误")
+            case .error: fail(f.errorMessage ?? "账号环境终端出错")
             case .open, .resize: break
             }
         }
@@ -151,11 +165,12 @@ case .claude(let args):
         account = id
     } catch { fail("\(error)") }
     let attach = connect()
-    do {
-        try attach.send(Command.claudeAttach(account, args: args, cols: size.cols, rows: size.rows, cwd: cwd).line())
-    } catch { fail("\(error)") }
-    runAttach(attach, account: account)
+    let build = { (share: AttachShare) in
+        Command.claudeAttach(account, args: args, cols: size.cols, rows: size.rows, cwd: cwd, share: share)
+    }
+    do { try attach.send(build(.ask).line()) } catch { fail("\(error)") }
+    runAttach(attach, account: account, retry: build)
 
 case .attach(let id, _):
-    runAttach(conn, account: id)
+    runAttach(conn, account: id) { share in command.request(cols: size.cols, rows: size.rows, cwd: cwd, share: share)! }
 }

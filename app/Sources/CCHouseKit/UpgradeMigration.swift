@@ -149,7 +149,7 @@ final class UpgradeMigration {
 
     private func swap() {
         let config: AccountConfig
-        do { config = try store.beginUpgrade(id) } catch { return fail("换用新底包失败：\(error)") }
+        do { config = try store.beginUpgrade(id) } catch { return fail("换用新版运行环境失败：\(error)") }
         swapped = true
         host.upgradeAdopt(config)
         guard hadLoginState else { return succeed(config) }
@@ -241,7 +241,7 @@ final class GuestExec {
         let e = GuestExec()
         e.done = done
         live[ObjectIdentifier(e)] = e
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak e] in e?.end(.failure(UpgradeMigration.Failure("客机命令超时"))) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak e] in e?.end(.failure(UpgradeMigration.Failure("账号环境命令超时"))) }
         Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 240) { [weak e] r in
             guard let e, e.done != nil else { if case .success(let c) = r { c.close() }; return }
             switch r {
@@ -272,18 +272,18 @@ final class GuestExec {
                 }
                 return true
             }
-            if !ok { DispatchQueue.main.async { self?.end(.failure(UpgradeMigration.Failure("无法向客机发送命令"))) } }
+            if !ok { DispatchQueue.main.async { self?.end(.failure(UpgradeMigration.Failure("无法向账号环境发送命令"))) } }
         }
     }
 
     private func received(_ data: Data) {
         guard done != nil else { return }
-        if data.isEmpty { return end(.failure(UpgradeMigration.Failure("客机命令连接中断"))) }
+        if data.isEmpty { return end(.failure(UpgradeMigration.Failure("账号环境命令连接中断"))) }
         do {
             for f in try decoder.feed(data) {
                 switch f.kind {
                 case .exit: return end(.success(f.exitCode ?? -1))
-                case .error: return end(.failure(UpgradeMigration.Failure(f.errorMessage ?? "客机命令失败")))
+                case .error: return end(.failure(UpgradeMigration.Failure(f.errorMessage ?? "账号环境命令失败")))
                 default: continue // command output is not kept
                 }
             }

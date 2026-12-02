@@ -19,10 +19,10 @@ final class AccountStore {
             case .idMismatch(let d, let c): return "accounts/\(d)/config.json 声明的账号是 \(c)：目录与配置不一致，已拒绝加载"
             case .lockViolation(let id, let m):
                 return "账号 \(id) 已锁定为固定节点（零直连），但 config.json 被改成了 \(m.rawValue)：已拒绝加载/保存，请恢复为 fixed_node"
-            case .baseTooOld: return "当前底包版本过旧，请先在 cchouse 偏好设置中更新系统底包以支持本机网络模式"
+            case .baseTooOld: return "当前运行环境版本过旧，请先在 cchouse 偏好设置中更新运行环境以支持本机网络模式"
             case .illegalTransition(let a, let b): return "不允许从 \(a.rawValue) 切换到 \(b.rawValue)（固定节点为单向锁定）"
             case .missingNode: return "固定节点模式必须提供节点"
-            case .baseMissing: return "未找到系统底包，请先在 cchouse 中获取系统底包（首页或偏好设置 → 系统底包）"
+            case .baseMissing: return "未找到运行环境，请先在 cchouse 中获取运行环境（首页或偏好设置 → 运行环境）"
             case .exists(let id): return "账号 \(id) 已存在"
             case .upgradePending(let id): return "账号 \(id) 有一次未完成的环境升级（账号目录 .upgrade-old），请重启 cchouse 让它自动回滚"
             case .rollbackFailed(let id, let cause, let rb):
@@ -85,11 +85,18 @@ final class AccountStore {
 
     func loadAll() -> [AccountConfig] { loadAllReporting().configs }
 
+    struct LoadedAccounts {
+        var configs: [AccountConfig]
+        var failures: [(AccountID, Error)] = []
+        var enumerationError: Error?
+    }
+
     /// Accounts that fail to load (unreadable config, one-way lock violated) are left out *and* reported.
-    func loadAllReporting() -> (configs: [AccountConfig], failures: [(AccountID, Error)]) {
-        let fm = FileManager.default
-        guard DataLayout.check(paths.root) == nil,
-              let names = try? fm.contentsOfDirectory(atPath: paths.accountsDir.path) else { return ([], []) }
+    func loadAllReporting() -> LoadedAccounts {
+        if let refusal = DataLayout.check(paths.root) { return LoadedAccounts(configs: [], enumerationError: refusal) }
+        let names: [String]
+        do { names = try FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) }
+        catch { return LoadedAccounts(configs: [], enumerationError: error) }
         var configs: [AccountConfig] = [], failures: [(AccountID, Error)] = []
         for id in names.compactMap(AccountID.init) {
             do { configs.append(try load(id)) } catch {
@@ -98,13 +105,35 @@ final class AccountStore {
                 failures.append((id, error))
             }
         }
-        return (configs.sorted { $0.createdAt < $1.createdAt }, failures)
+        return LoadedAccounts(configs: configs.sorted { $0.createdAt < $1.createdAt }, failures: failures)
+    }
+
+    /// A legacy global opt-out is the fail-closed marker until every saved account carries it.
+    /// A partial write is safe to retry: accounts already written as off need no further change.
+    func migrateClipboardOptOut(_ state: GlobalState, accounts: inout LoadedAccounts) throws -> GlobalState {
+        guard !state.clipboardSync, accounts.enumerationError == nil, accounts.failures.isEmpty else { return state }
+        for i in accounts.configs.indices where accounts.configs[i].clipboardSync {
+            var config = accounts.configs[i]
+            config.clipboardSync = false
+            try save(config)
+            accounts.configs[i] = config
+        }
+        var migrated = state
+        migrated.clipboardSync = true
+        try writeState(migrated)
+        return migrated
     }
 
     var baseCapabilities: Set<GuestCapability> { BaseManifest.capabilities(at: paths.baseManifest) }
 
     /// Installed base identity (version, build time, capabilities) for BaseUpgradePolicy.
     var baseInfo: BaseUpgradePolicy.Base { .init(manifest: try? Data(contentsOf: paths.baseManifest)) }
+
+    /// SHA-256 of the published archive the installed base came from (written by `BaseInstaller`).
+    var baseArchiveSHA256: String? {
+        (try? String(contentsOf: paths.baseDir.appendingPathComponent(BaseInstaller.archiveSHAName), encoding: .utf8))
+            .flatMap(BaseManifest.normalizeSHA256)
+    }
 
     func isFixedNodeLocked(_ id: AccountID) -> Bool { FileManager.default.fileExists(atPath: paths.fixedNodeLock(id).path) }
 

@@ -18,7 +18,7 @@ Requires an **Apple Silicon Mac (M1 / M2 / M3 / M4)** running **macOS 14+**.
 
 | Option 1: Download `.dmg` (Easiest) | Option 2: One-Line Command |
 | :--- | :--- |
-| **[Download latest `.dmg` from Releases →](https://github.com/nana-fox/cchouse/releases/latest)**<br><br>Open the `.dmg` and drag **cchouse** into **Applications**. Signed and Apple-notarized starting with `v0.1.1` — double-click to open with zero security popups. | Run in Terminal (downloads, verifies SHA-256, installs the app & `cch` CLI, and opens it):<br><br>`curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh \| bash` |
+| **[Download latest `.dmg` from Releases →](https://github.com/nana-fox/cchouse/releases/latest)**<br><br>Open the `.dmg` and drag **cchouse** into **Applications**. Signed and Apple-notarized — no "unidentified developer" warning. | Run in Terminal (downloads, verifies SHA-256, installs the app, and optionally enables the `cch` CLI):<br><br>`curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh \| bash` |
 
 ---
 
@@ -32,19 +32,17 @@ Requires an **Apple Silicon Mac (M1 / M2 / M3 / M4)** running **macOS 14+**.
 
 ## Get Started in 3 Steps
 
-### Step 1 — Download the base system (one-time, ~577 MB)
-Open **cchouse** and click **Download Base Image**. This downloads a clean open-source Linux + Chromium base (~577 MB, resumable if interrupted). New accounts clone from it in seconds.
+### Step 1 — Prepare the runtime environment (one-time, ~577 MB)
+Open **cchouse** and click **Start Download**. This downloads a clean open-source Linux + Chromium runtime (~577 MB, resumable if interrupted). New accounts clone from it in seconds.
 
 ### Step 2 — Create your first account
-Click **New Account** and choose how it connects:
-- **No proxy node yet?** Choose **Local Network** to try everything in 1 minute. You can upgrade that account to a **Fixed Node** anytime later.
-- **Have a proxy link?** Choose **Fixed Node (Recommended)** — paste your `socks5://`, `vless://`, `trojan://`, or `ss://` link (single-hop or two-hop) and let cchouse verify it in 3 automatic checks.
-- **Offline mode** creates a completely disconnected sandbox (note: because it has no internet, it cannot download Claude Code on first run until you add a network).
+Give your account a name (supports English or Chinese) and choose how it connects:
+- **No proxy node yet?** Choose **Use Mac's Network** to try everything right away. You can bind a **Fixed Node** anytime later.
+- **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, or `ss://` link and let cchouse verify it automatically.
 
-### Step 3 — Sign in & start coding
-1. Switch to the built-in **Browser** tab and sign in to your Claude account.
-2. Add a project folder on the **Overview** tab (`~/projects` → `~/share/projects`).
-3. Switch to the **Terminal** tab and run `claude` — Claude Code downloads and installs automatically the first time you run it!
+### Step 3 — Sign in to Claude Code in Terminal & start coding
+1. Open the **Terminal** tab (or click **Sign in via Terminal** on Overview) and run `claude` — Claude Code downloads automatically on first run, opens the isolated browser for OAuth, and returns to the terminal once authorized.
+2. Add a project folder on the **Overview** tab (`~/projects` → `~/share/projects`) to code directly inside your isolated environment.
 
 <p align="center">
   <img src="docs/screenshots/terminal.png" alt="cchouse built-in terminal running Claude Code inside an isolated account" width="900">
@@ -76,7 +74,7 @@ cch claude       # Run Claude Code in the current project folder
 - **Clean uninstall**:
   1. Quit **cchouse** (`⌘Q`).
   2. Drag `/Applications/cchouse.app` (or `~/Applications/cchouse.app`) to the Trash.
-  3. To also delete all accounts and base images, remove `~/Library/Application Support/cchouse` and `~/.local/bin/cch` (or `/usr/local/bin/cch`).
+  3. To also delete all accounts and runtime data, remove `~/Library/Application Support/cchouse`, `~/.cchouse`, and `~/.local/bin/cch` (or `/usr/local/bin/cch`).
   - Your Mac project folders (`~/projects/...`) are **never deleted or modified** when uninstalling.
 
 ---
@@ -99,7 +97,7 @@ cch claude       # Run Claude Code in the current project folder
 - **Local Secret Storage (`0600`)**: Proxy URIs and credentials are written atomically with `0600` permissions to `$CCHOUSE_HOME/secrets/<account-id>.json`. They are never written to `config.json`, logs, `argv`, diagnostic bundles, or guest disks.
 - **Fixed Node vs. Local Network (`VZNAT`)**:
   - **Fixed Node** enforces zero direct egress via `libcch_gateway.a`, pins domain `dial_ip` at setup (zero host DNS at runtime), and tears down flows within ≤1 second on disconnect.
-  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly marked with an amber indicator and banner; upgradeable to Fixed Node at any time).
+  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Fixed Node at any time).
 - **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.
 - **SSH Access**: The public base image ships with no build-host SSH public keys. Add your own public key to `~/.ssh/authorized_keys` inside the guest before using `cch ssh-proxy`.
 - **Data Directory Guard**: `~/Library/Application Support/cchouse/` is guarded by a `layout-version` marker; unmarked non-empty directories or legacy `cchouse-cli` layouts are refused rather than overwritten.

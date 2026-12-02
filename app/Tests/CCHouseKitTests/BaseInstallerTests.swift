@@ -114,6 +114,27 @@ final class BaseInstallerTests: XCTestCase {
         XCTAssertEqual(runLeftovers(), [])
     }
 
+    /// 「有新版运行环境」 compares against the archive hash recorded at install time — only ever a hash
+    /// that was verified before extraction; an unverified install leaves no (stale) record behind.
+    func testVerifiedInstallRecordsArchiveHash() throws {
+        let archive = try makeArchive()
+        let sha = Self.hex(try Data(contentsOf: archive))
+        _ = try install(archive, sha: sha.uppercased())
+        XCTAssertEqual(store.baseArchiveSHA256, sha)
+        _ = try install(try makeArchive(version: "0.1.1"))
+        XCTAssertNil(store.baseArchiveSHA256)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testMismatchedHashKeepsPreviousRecord() throws {
+        let first = try makeArchive()
+        let sha = Self.hex(try Data(contentsOf: first))
+        _ = try install(first, sha: sha)
+        XCTAssertThrowsError(try install(try makeArchive(version: "evil"), sha: String(repeating: "0", count: 64)))
+        XCTAssertEqual(store.baseArchiveSHA256, sha)
+        XCTAssertEqual(installedVersion(), "0.1.0")
+    }
+
     func testReplacesExistingBaseAndDropsOldOne() throws {
         try makeBase(in: store.paths.baseDir, version: "old", capabilities: ["share_bind"])
         XCTAssertEqual(installedVersion(), "old")
@@ -183,7 +204,7 @@ final class BaseInstallerTests: XCTestCase {
         try Data("hi".utf8).write(to: src.appendingPathComponent("readme.txt"))
         let out = work.appendingPathComponent("junk.tar")
         try tar(src, members: ["readme.txt"], to: out)
-        XCTAssertThrowsError(try install(out)) { e in XCTAssertTrue("\(e)".contains("这不是系统底包"), "\(e)") }
+        XCTAssertThrowsError(try install(out)) { e in XCTAssertTrue("\(e)".contains("这不是运行环境"), "\(e)") }
         let garbage = work.appendingPathComponent("garbage.tar.zst")
         try Data(repeating: 7, count: 4096).write(to: garbage)
         XCTAssertThrowsError(try install(garbage))
@@ -252,7 +273,7 @@ final class BaseInstallerTests: XCTestCase {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         p.arguments = ["-czf", gz.path, "-C", src.path, BaseInstaller.diskName, BaseInstaller.efiName, BaseInstaller.manifestName]
         try p.run(); p.waitUntilExit()
-        XCTAssertThrowsError(try install(gz)) { e in XCTAssertTrue("\(e)".contains("不支持的底包格式"), "\(e)") }
+        XCTAssertThrowsError(try install(gz)) { e in XCTAssertTrue("\(e)".contains("不支持的运行环境格式"), "\(e)") }
         XCTAssertFalse(store.baseAvailable)
     }
 
@@ -350,7 +371,7 @@ final class CLIInstallerTests: XCTestCase {
         XCTAssertEqual(inst.status, .stale(inst.links[0]))
         XCTAssertEqual(try inst.install(), inst.links[0])
         XCTAssertEqual(inst.status, .installed(inst.links[0]))
-        XCTAssertTrue(CLIInstaller.isCchouseBinary("/Users/alex/src/cchouse/cli/.build/arm64-apple-macosx/release/cch"))
+        XCTAssertTrue(CLIInstaller.isCchouseBinary("/Users/example/src/cchouse/cli/.build/arm64-apple-macosx/release/cch"))
         XCTAssertTrue(CLIInstaller.isCchouseBinary("/Applications/cchouse 2.app/Contents/Resources/bin/cch"))
         XCTAssertFalse(CLIInstaller.isCchouseBinary("/opt/homebrew/bin/cch"))
         XCTAssertFalse(CLIInstaller.isCchouseBinary("/Applications/Other.app/Contents/Resources/bin/cch"))

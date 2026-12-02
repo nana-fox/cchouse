@@ -182,7 +182,7 @@ final class GuestChannel {
         isConnected = false
         let waiting = pending
         pending.removeAll()
-        for cb in waiting.values { cb(.failure(GuestError(message: "客机连接已断开"))) }
+        for cb in waiting.values { cb(.failure(GuestError(message: "账号环境连接已断开"))) }
     }
 
     func close() {
@@ -194,7 +194,7 @@ final class GuestChannel {
     func send(_ req: GuestProtocol.Request, timeout: TimeInterval = 10, completion: ((Result<Body, Error>) -> Void)? = nil) {
         let cb = completion ?? { _ in }
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
-        guard connection != nil, let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "客机尚未就绪"))); return }
+        guard connection != nil, let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "账号环境尚未就绪"))); return }
         let id = String(nextID); nextID += 1
         guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return }
         // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
@@ -208,7 +208,7 @@ final class GuestChannel {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.pending.removeValue(forKey: id)?(.failure(GuestError(message: "客机响应超时")))
+            self?.pending.removeValue(forKey: id)?(.failure(GuestError(message: "账号环境响应超时")))
         }
     }
 }

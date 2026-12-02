@@ -17,8 +17,12 @@ public enum Command: Equatable {
 
     public static let usage = """
     用法：
-      cch <账号> [-- 命令 参数…]   打开该账号的终端（未开机会自动开机），当前目录若已共享则直接进入
-      cch claude [参数…]           在默认账号里运行 claude（当前目录映射到 ~/share/…，参数与退出码原样透传）
+      cch <账号> [-- 命令 参数…]   打开该账号的终端（未开机会自动开机），在当前目录运行
+      cch claude [参数…]           在默认账号里运行 claude（参数与退出码原样透传）
+
+    当前目录还没共享给该账号时，cch 会先问「共享当前目录？[Y/n]」：选 Y 记住并进入，
+    选 n 则在账号环境的家目录（~）运行。家目录本身与存放密钥的目录不会从终端共享。
+
       cch use [<账号>]             查看 / 设置默认账号（cch claude 的目标）
       cch list                     列出账号与状态
       cch start <账号>             开机
@@ -78,8 +82,9 @@ public enum Command: Equatable {
         return .success(.attach(id, exec: rest))
     }
 
-    /// The first request line; `attach` carries the window size and the caller's host cwd.
-    public func request(cols: Int, rows: Int, cwd: String?) -> ControlRequest? {
+    /// The first request line; `attach` carries the window size, the caller's host cwd and, on a retry
+    /// after 「共享当前目录？」, the answer.
+    public func request(cols: Int, rows: Int, cwd: String?, share: AttachShare = .ask) -> ControlRequest? {
         switch self {
         case .help: return nil
         case .list: return .list
@@ -87,15 +92,17 @@ public enum Command: Equatable {
         case .stop(let a): return .stop(a)
         case .sshProxy(let a): return .sshProxy(a)
         case .attach(let a, let exec):
-            return .attach(a, cols: min(max(cols, 1), 1000), rows: min(max(rows, 1), 1000), cwd: cwd, exec: exec)
+            return .attach(a, cols: min(max(cols, 1), 1000), rows: min(max(rows, 1), 1000),
+                           cwd: share == .skip ? nil : cwd, exec: exec, share: share)
         case .use(let a?): return .setDefault(a)
         case .use(nil), .claude: return .getDefault
         }
     }
 
     /// `cch claude`'s second request, once the default account is known.
-    public static func claudeAttach(_ account: AccountID, args: [String], cols: Int, rows: Int, cwd: String?) -> ControlRequest {
-        Command.attach(account, exec: ["claude"] + args).request(cols: cols, rows: rows, cwd: cwd)!
+    public static func claudeAttach(_ account: AccountID, args: [String], cols: Int, rows: Int, cwd: String?,
+                                    share: AttachShare = .ask) -> ControlRequest {
+        Command.attach(account, exec: ["claude"] + args).request(cols: cols, rows: rows, cwd: cwd, share: share)!
     }
 }
 
@@ -126,23 +133,53 @@ public enum ListFormat {
 public enum AppLauncher {
     public static let bundleID = "com.cchouse.app"
 
-    /// `open` arguments. A custom `CCHOUSE_HOME` is passed through (`--env`), and `-n` starts a separate
-    /// instance for it: without `-n`, `open` would just activate an instance serving another HOME.
+    /// Tells the app it was started from a terminal: it then stays in the background (no window, no
+    /// focus change) instead of taking over the screen while the user is typing.
+    public static let backgroundFlag = "CCH_LAUNCHED_BY_CLI=1"
+
+    /// `open` arguments (`-g`: don't bring it forward). A custom `CCHOUSE_HOME` is passed through
+    /// (`--env`), and `-n` starts a separate instance for it: without `-n`, `open` would just activate
+    /// an instance serving another HOME.
     public static func openArguments(environment env: [String: String]) -> [String] {
-        guard let home = env["CCHOUSE_HOME"], !home.isEmpty else { return ["-g", "-b", bundleID] }
-        return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "-b", bundleID]
+        guard let home = env["CCHOUSE_HOME"], !home.isEmpty else { return ["-g", "--env", backgroundFlag, "-b", bundleID] }
+        return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "--env", backgroundFlag, "-b", bundleID]
     }
 }
 
-/// Printed while an attach request is pending (booting, or the user must answer 允许访问文件夹？).
+/// Printed while an attach request is pending (the account is booting).
 public enum AttachHint {
     public static let delay: Double = 2
-    public static let waitingForApproval = "正在等待 cchouse…（账号开机中；若弹出「允许访问文件夹？」，请在 cchouse 窗口中确认，60 秒未确认将自动拒绝）"
-    public static let unsharedCwd = "提示：当前目录未共享，将在客机家目录运行"
+    public static let waitingForBoot = "正在启动账号环境…"
+    public static let unsharedCwd = "提示：当前目录未共享，已在账号环境的家目录（~）运行"
 
-    /// Shown when a host cwd was sent but the app mapped it to no guest directory (not shared).
-    public static func cwdNotice(sentCwd: String?, guestCwd: String?) -> String? {
+    /// What to print before the session: the app's own explanation, or (older app) the generic one
+    /// when a host cwd was sent but mapped to no guest directory.
+    public static func cwdNotice(sentCwd: String?, guestCwd: String?, serverNotice: String? = nil) -> String? {
+        if let serverNotice, !serverNotice.isEmpty { return serverNotice }
         guard let sentCwd, !sentCwd.isEmpty, guestCwd == nil else { return nil }
         return unsharedCwd
+    }
+}
+
+/// 「共享当前目录？[Y/n]」, asked by `cch` itself in the user's terminal (no app window, no timeout).
+public enum SharePrompt {
+    public static func reply(_ line: String?, identity: FolderIdentity) -> AttachShare {
+        accepts(line) ? .allow(identity) : .skip
+    }
+
+    public static func question(path: String, account: String) -> String {
+        "当前目录 \(path) 还没有共享给 \(account)。共享后账号环境可以读写这个文件夹（之后不再询问）。\n共享并在这里运行？[Y/n] "
+    }
+
+    /// Enter / y / yes / 是 / 好 → share; anything else (n, EOF, Ctrl-D) → don't.
+    public static func accepts(_ line: String?) -> Bool {
+        guard let line else { return false }
+        let a = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["", "y", "yes", "是", "好", "共享"].contains(a)
+    }
+
+    /// No terminal to ask in (pipes, scripts, CI): nothing is shared, and the run stops.
+    public static func nonInteractive(path: String, account: String) -> String {
+        "当前目录 \(path) 还没有共享给 \(account)，而这里不是交互式终端，无法确认。请在终端里直接运行 cch 确认共享，或先在 cchouse 的「项目文件夹」里添加。"
     }
 }

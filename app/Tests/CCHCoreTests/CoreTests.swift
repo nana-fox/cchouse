@@ -57,7 +57,7 @@ final class ConfigTests: XCTestCase {
         {"id":"work","display_name":"工作主力","mac_address":"52:54:00:aa:bb:cc","cpus":4,"memory_mib":4096,
          "proxy":{"mode":"single","protocol":"socks5","endpoint_label":"us-west-isp-01","keychain_ref":"cchouse.proxy.work"},
          "last_probe":{"ip":"203.0.113.42","location":"Los Angeles, US","isp":"AT&T Residential","latency_ms":148,"checked_at":"2026-12-01T18:00:00Z"},
-         "shared_folders":[{"id":"proj-1","host_path":"/Users/alex/projects/demo","guest_mount":"/mnt/share/demo","read_only":false}],
+         "shared_folders":[{"id":"proj-1","host_path":"/Users/example/projects/demo","guest_mount":"/mnt/share/demo","read_only":false}],
          "clipboard_sync":true,"created_at":"2026-12-01T18:00:00Z","machine_id_b64":"Zm9v"}
         """
         let c = try AccountConfig.decode(Data(json.utf8))
@@ -328,7 +328,7 @@ final class FileOpsTests: XCTestCase {
         {"id":"work","display_name":"工作主力","mac_address":"02:54:00:12:34:56","cpus":4,"memory_mib":4096,
          "proxy":{"mode":"single","protocol":"socks5","endpoint_label":"us-west-isp-01","keychain_ref":"cchouse.proxy.work"},
          "last_probe":{"ip":"203.0.113.42","location":"Los Angeles, US","isp":"AT&T Residential","latency_ms":148,"checked_at":"2026-12-01T18:00:00Z"},
-         "shared_folders":[{"id":"proj-1","host_path":"/Users/alex/projects/demo","guest_mount":"/mnt/share/demo","read_only":false}],
+         "shared_folders":[{"id":"proj-1","host_path":"/Users/example/projects/demo","guest_mount":"/mnt/share/demo","read_only":false}],
          "clipboard_sync":true,"created_at":"2026-12-01T18:00:00Z"}
         """
         let c = try AccountConfig.decode(Data(json.utf8))

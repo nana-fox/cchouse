@@ -58,7 +58,7 @@ struct FolderAddSheet: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Palette.ink3)
                         .frame(width: 24)
-                    column("虚拟机内路径") {
+                    column("账号环境内路径") {
                         HStack(spacing: 0) {
                             Text(sharePrefix)
                                 .font(.system(size: 12.5, design: .monospaced))
@@ -79,7 +79,7 @@ struct FolderAddSheet: View {
                         )
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(aliasFocused ? Palette.accent : Palette.hairline2, lineWidth: aliasFocused ? 1 : 0.5))
-                        Text("客机终端与 Claude 均通过该路径读写")
+                        Text("账号环境终端与 Claude 均通过该路径读写")
                             .font(.system(size: 11)).foregroundStyle(Palette.ink3)
                     }
                 }
@@ -106,7 +106,7 @@ struct FolderAddSheet: View {
             .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 20)
 
             HStack {
-                Text("仅授权此目录，客机无法访问其他文件")
+                Text("仅授权此目录，账号环境无法访问其他文件")
                     .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                 Spacer()
                 Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)

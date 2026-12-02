@@ -2,13 +2,14 @@ import AppKit
 import CCHCore
 import Foundation
 
-/// 「获取系统底包」: download (https, live progress, cancel) or import, then BaseInstaller's verified swap.
+/// 「准备运行环境」: download (https, live progress, cancel) or import, then BaseInstaller's verified swap.
 @MainActor
 final class BaseSetup: ObservableObject {
     enum State: Equatable {
         case idle
         case working(title: String, detail: String?, fraction: Double?)
-        case failed(String)
+        /// `message`: what happened and what to do, in plain words; `detail`: the technical reason (folded).
+        case failed(String, detail: String?)
     }
 
     @Published private(set) var state: State = .idle
@@ -35,6 +36,18 @@ final class BaseSetup: ObservableObject {
         return BaseManifest.normalizeSHA256(typed)
     }
 
+    /// Approximate download size of the official archive (`CCHBaseSizeMB`), for 「开始下载（约 N MB）」.
+    nonisolated static var officialSizeMB: Int? {
+        (Bundle.main.object(forInfoDictionaryKey: "CCHBaseSizeMB") as? String).flatMap { Int($0) }
+            ?? Bundle.main.object(forInfoDictionaryKey: "CCHBaseSizeMB") as? Int
+    }
+
+    /// Manifest version of the official base (`CCHBaseVersion`, optional): newer than the installed one → update offer.
+    nonisolated static var officialVersion: String? {
+        guard !defaultURL.isEmpty else { return nil }
+        return (Bundle.main.object(forInfoDictionaryKey: "CCHBaseVersion") as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     /// The current URL is the official one with a pinned hash (the SHA field is then ignored).
     var usesOfficialSHA256: Bool {
         Self.officialSHA256 != nil && url.trimmingCharacters(in: .whitespacesAndNewlines) == Self.defaultURL
@@ -58,7 +71,7 @@ final class BaseSetup: ObservableObject {
     /// nil when the URL / SHA-256 fields can start a download, else what is wrong with them.
     var downloadProblem: String? {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if u.isEmpty { return "尚未配置官方下载地址：请导入本地底包，或填写底包下载链接" }
+        if u.isEmpty { return "这个版本没有内置下载地址：请导入本地运行环境，或填写下载链接" }
         guard let parsed = URL(string: u), parsed.scheme?.lowercased() == "https", parsed.host?.isEmpty == false else {
             return "仅支持 https:// 下载链接"
         }
@@ -108,7 +121,7 @@ final class BaseSetup: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.download === dl else { return }
                 let detail = total.map { "\(Self.mb(received)) / \(Self.mb($0))" } ?? Self.mb(received)
-                self.state = .working(title: "正在下载系统底包", detail: detail, fraction: total.map { Double(received) / Double(max($0, 1)) })
+                self.state = .working(title: "正在下载运行环境", detail: detail, fraction: total.map { Double(received) / Double(max($0, 1)) })
             }
         }, onResumeData: onResume, completion: { [weak self] result in
             DispatchQueue.main.async {
@@ -120,8 +133,8 @@ final class BaseSetup: ObservableObject {
                     self.install(cleanup: file) { inst, progress in try inst.installArchive(file, expectedSHA256: expected, progress: progress) }
                 case .failure(let e):
                     try? FileManager.default.removeItem(at: dest)
-                    let hint = self.resumable != nil ? "。可点「继续下载」从断点接着下载" : ""
-                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle : .failed("\(e)\(hint)")
+                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle
+                        : Self.failure(e, resumable: self.resumable != nil)
                 }
             }
         })
@@ -131,8 +144,8 @@ final class BaseSetup: ObservableObject {
     func chooseImport() {
         guard !isWorking else { return }
         let panel = NSOpenPanel()
-        panel.title = "导入系统底包"
-        panel.message = "选择底包压缩包（.tar.zst），或含 debian13-arm64.raw / .efi / manifest.json 的底包文件夹"
+        panel.title = "导入运行环境"
+        panel.message = "选择已下载的运行环境压缩包（.tar.zst），或解压后的文件夹"
         panel.prompt = "导入"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -145,7 +158,9 @@ final class BaseSetup: ObservableObject {
     func importItem(_ picked: URL) {
         guard !isWorking else { return }
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: picked.path, isDirectory: &isDir) else { state = .failed("找不到 \(picked.path)"); return }
+        guard FileManager.default.fileExists(atPath: picked.path, isDirectory: &isDir) else {
+            state = .failed("找不到所选文件，请重新选择。", detail: nil); return
+        }
         state = .working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil)
         if isDir.boolValue {
             install(cleanup: nil) { inst, progress in try inst.installDirectory(picked, progress: progress) }
@@ -190,7 +205,7 @@ final class BaseSetup: ObservableObject {
                     self.state = .idle
                     self.onInstalled(release)
                 case .failure(let e):
-                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle : .failed("\(e)")
+                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle : Self.failure(e, resumable: false)
                 }
             }
         }
@@ -198,11 +213,51 @@ final class BaseSetup: ObservableObject {
 
     static func describe(_ step: BaseInstaller.Step) -> State {
         switch step {
-        case .hashing(let f): return .working(title: "正在校验底包 SHA-256", detail: "\(Int(f * 100))%", fraction: f)
-        case .extracting(let f): return .working(title: "正在解压系统底包", detail: "\(Int(f * 100))%", fraction: f)
-        case .copying: return .working(title: "正在复制系统底包", detail: nil, fraction: nil)
-        case .verifying(let f): return .working(title: "正在校验完整性（SHA-256）", detail: "\(Int(f * 100))%", fraction: f)
+        case .hashing(let f): return .working(title: "正在校验下载的文件", detail: "\(Int(f * 100))%", fraction: f)
+        case .extracting(let f): return .working(title: "正在解压运行环境", detail: "\(Int(f * 100))%", fraction: f)
+        case .copying: return .working(title: "正在复制运行环境", detail: nil, fraction: nil)
+        case .verifying(let f): return .working(title: "正在校验完整性", detail: "\(Int(f * 100))%", fraction: f)
         case .installing: return .working(title: "正在安装…", detail: nil, fraction: 1)
+        }
+    }
+
+    /// A download / install error as the user should read it: what happened and what to do next.
+    /// The original text (hashes, errno, URL error) stays available as `detail`.
+    static func failure(_ error: Error, resumable: Bool) -> State {
+        let raw = "\(error)"
+        let resume = resumable ? "可点「继续下载」从断点接着下载。" : "请重试。"
+        switch error as? BaseDownload.Failure {
+        case .download(let ns)?:
+            return .failed(friendly(ns, resume: resume), detail: raw)
+        case .http(let code)?:
+            let msg = code == 404 || code == 410 ? "下载地址已失效（HTTP \(code)）。请更新 cchouse，或在「高级选项」里换一个下载地址。"
+                : "下载服务器暂时不可用（HTTP \(code)）。\(resume)"
+            return .failed(msg, detail: nil)
+        case nil:
+            break
+        }
+        if raw.contains("SHA-256 不匹配") {
+            return .failed("下载的文件没有通过校验（可能损坏或被篡改），已丢弃，没有做任何改动。请重新下载。", detail: raw)
+        }
+        if raw.contains("磁盘空间不足") { return .failed("磁盘空间不足：准备运行环境至少需要 3 GB 可用空间。清理后再试。", detail: nil) }
+        if raw.contains("这不是运行环境") || raw.contains("不支持的运行环境格式") || raw.contains("manifest") || raw.contains("校验失败") {
+            return .failed("所选文件不是可用的 cchouse 运行环境，或文件已损坏。没有做任何改动。", detail: raw)
+        }
+        return .failed("准备运行环境没有完成，现有数据未被改动。\(resume)", detail: raw)
+    }
+
+    static func friendly(_ ns: NSError, resume: String) -> String {
+        guard ns.domain == NSURLErrorDomain else { return "下载中断。\(resume)" }
+        switch ns.code {
+        case NSURLErrorNotConnectedToInternet: return "你的 Mac 没有联网。连上网络后\(resume)"
+        case NSURLErrorTimedOut: return "连接下载服务器超时。\(resume)"
+        case NSURLErrorNetworkConnectionLost: return "网络中断。\(resume)"
+        case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
+            return "连不上下载服务器（GitHub），你所在的网络可能无法直接访问。可稍后重试，或在「高级选项」里换镜像地址、导入已下载的文件。"
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateNotYetValid, NSURLErrorServerCertificateHasUnknownRoot:
+            return "与下载服务器的安全连接失败（网络可能被代理或劫持）。换个网络后\(resume)"
+        default: return "下载中断。\(resume)"
         }
     }
 
@@ -250,6 +305,16 @@ struct BaseResume: Codable, Equatable {
 
 /// One https download into the data root's run/ (same volume as base/), with progress, cancel and resume.
 final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    enum Failure: Error, CustomStringConvertible {
+        case http(Int), download(NSError)
+        var description: String {
+            switch self {
+            case .http(let c): return "下载失败（HTTP \(c)）"
+            case .download(let e): return "下载失败：\(e.localizedDescription)（\(e.domain) \(e.code)）"
+            }
+        }
+    }
+
     private let url: URL
     private let destination: URL
     private var session: URLSession?
@@ -314,7 +379,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            moved = .failure(BaseInstaller.Failure("下载失败（HTTP \(http.statusCode)）"))
+            moved = .failure(Failure.http(http.statusCode))
             return
         }
         // The temp file is deleted when this returns: move it now (into run/, next to base/).
@@ -343,7 +408,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         if wasCancelled {
             result = .failure(BaseInstaller.Failure.cancelled)
         } else if let error {
-            result = .failure(BaseInstaller.Failure("下载失败：\(error.localizedDescription)"))
+            result = .failure(Failure.download(error as NSError))
         } else {
             result = moved ?? .failure(BaseInstaller.Failure("下载失败：没有收到文件"))
         }

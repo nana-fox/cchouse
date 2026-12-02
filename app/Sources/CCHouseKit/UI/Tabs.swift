@@ -12,10 +12,14 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                if model.baseUpdateAvailable, rt.upgrading == nil {
+                    UpgradeBanner(text: "有新版运行环境可下载。更新后，各账号可一键升级并保留 Claude Code 登录态。",
+                                  working: model.baseSetup.isWorking, button: "下载更新") { model.updateBase() }
+                }
                 if let phase = rt.upgrading {
                     UpgradeBanner(text: UpgradeBanner.label(phase), working: true) {}
                 } else if model.upgradeAvailable(rt) {
-                    UpgradeBanner(text: "有新版系统底包，可升级环境：保留 Claude Code 登录态（内置浏览器需重新登录）、节点与项目文件夹", working: false) {
+                    UpgradeBanner(text: "这个账号可以换用新版运行环境：Claude Code 登录态、网络与项目文件夹都会保留（内置浏览器需重新登录）。", working: false) {
                         model.dialog = .upgrade(rt)
                     }
                 }
@@ -36,12 +40,13 @@ struct OverviewView: View {
 struct UpgradeBanner: View {
     var text: String
     var working: Bool
+    var button = "升级环境（保留 Claude Code 登录态）"
     var action: () -> Void
 
     static func label(_ p: UpgradeMigration.Phase) -> String {
         switch p {
         case .backingUp: return "正在升级环境：备份 Claude Code 登录态…"
-        case .cloning: return "正在升级环境：换用新版底包…"
+        case .cloning: return "正在升级环境：换用新版运行环境…"
         case .restoring: return "正在升级环境：恢复并校验 Claude Code 登录态…"
         }
     }
@@ -55,7 +60,7 @@ struct UpgradeBanner: View {
             if working {
                 ProgressView().controlSize(.small)
             } else {
-                Button("升级环境（保留 Claude Code 登录态）", action: action).buttonStyle(.ccPrimary)
+                Button(button, action: action).buttonStyle(.ccPrimary)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -111,25 +116,32 @@ struct ClaudeCard: View {
                     Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
                         .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                 }
-                HStack(spacing: 20) {
-                    QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
-                    QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
+                if s.rate5hPct == nil && s.rate7dPct == nil {
+                    // Usage is reported by Claude Code itself: nothing to show until it has run once.
+                    Text("运行一次 Claude Code 后显示额度").font(.system(size: 12.5)).foregroundStyle(Palette.ink3)
+                        .padding(.top, 12)
+                } else {
+                    HStack(spacing: 20) {
+                        QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
+                        QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
+                    }
+                    .padding(.top, 16)
                 }
-                .padding(.top, 16)
             } else if rt.mode == .offline {
-                // No outside connection: logging in needs a node first.
+                // No outside connection: logging in needs a network first.
                 HStack {
-                    Text("配置固定节点后即可登录 Claude").font(.system(size: 13)).foregroundStyle(Palette.ink2)
+                    Text("联网后即可登录 Claude").font(.system(size: 13)).foregroundStyle(Palette.ink2)
                     Spacer()
-                    Button("先配置节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                    Button("配置网络") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
                 }
             } else {
                 HStack {
-                    Text(rt.vmState == .running ? (s == nil ? (rt.claudeStatusError ?? "正在读取登录状态…") : "尚未登录 Claude") : "开机后显示登录状态与额度")
+                    Text(rt.vmState == .running ? (s == nil ? (rt.claudeStatusError ?? "正在读取登录状态…") : "尚未登录 Claude Code") : "开机后显示登录状态与额度")
                         .font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
                     Spacer()
                     if s?.loggedIn == false || rt.vmState == .stopped {
-                        Button("去登录") { model.setTab(.browser) }.buttonStyle(.ccPrimary)
+                        // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
+                        Button("在终端中登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
                     }
                 }
             }
@@ -188,34 +200,34 @@ struct NodeCard: View {
         }
     }
 
-    /// `.offline-empty`: no node yet, no outside connection.
+    /// `.offline-empty`: no network yet (accounts created offline by earlier versions).
     private var offlineCard: some View {
-        Card(label: "固定节点") {
-            Text("离线隔离").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+        Card(label: "网络") {
+            Text("未联网").font(.system(size: 12)).foregroundStyle(Palette.ink3)
         } content: {
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("尚未配置固定节点").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
-                    Text("当前环境无外网连接，配置固定节点后将启用零直连隔离通道。")
+                    Text("尚未配置网络").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Text("这个账号环境当前不联网。可先用你的 Mac 的网络，或绑定固定节点（出口 IP 固定、零直连）。")
                         .font(.system(size: 13)).foregroundStyle(Palette.ink2).lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                Button("配置固定节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.ccPrimary).fixedSize()
+                Button("配置网络") { model.sheet = .replaceNode(rt) }.buttonStyle(.ccPrimary).fixedSize()
             }
         }
     }
 
-    /// 本机网络 (VZNAT): text-mode IP hero + 升级为固定节点.
+    /// 本机网络 (VZNAT): a neutral state, with 绑定固定节点 one click away.
     private var hostDirectCard: some View {
-        Card(label: "固定节点") {
-            Button("升级为固定节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.ccPrimary)
+        Card(label: "网络") {
+            Button("绑定固定节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
         } content: {
             VStack(alignment: .leading, spacing: 6) {
-                Text("本机网络（未隔离出口 IP）")
+                Text("本机网络")
                     .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
                     .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                Text("通过 Mac 本机网络访问外网 · 随时可升级并锁定零直连")
+                Text("和你的 Mac 用同一个网络出口。绑定固定节点后出口 IP 固定，且断网时不会回落到本机网络。")
                     .font(.system(size: 13)).foregroundStyle(Palette.ink2)
             }
         }
@@ -223,7 +235,7 @@ struct NodeCard: View {
 
     private var fixedCard: some View {
         let probe = rt.config.lastProbe
-        return Card(label: "固定节点") {
+        return Card(label: "网络") {
             HStack(spacing: 8) {
                 Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测").font(.system(size: 12)).foregroundStyle(Palette.ink3)
                 if rt.phase == .online {
@@ -266,7 +278,7 @@ struct FoldersCard: View {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 13.5))
                         .foregroundStyle(Palette.ink3)
-                    Text("尚未添加项目文件夹，点击右上角「添加」建立 Mac 与客机目录映射。")
+                    Text("尚未添加项目文件夹，点击右上角「添加」建立 Mac 与账号环境的目录映射。")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Palette.ink3)
                 }
@@ -326,7 +338,7 @@ struct FolderRow: View {
                     NSPasteboard.general.setString(guestPath, forType: .string)
                     model.showToast("已复制 \(guestPath)")
                 }
-                .help("复制客机路径 \(guestPath)")
+                .help("复制账号环境路径 \(guestPath)")
                 actionButton("xmark", hovered: $delHover, hoverColor: Palette.red, hoverFill: 0, redFill: true) {
                     model.removeFolder(folder, from: rt)
                 }
@@ -402,7 +414,7 @@ struct BrowserView: View {
         }
         .background(Color(hex: 0xFAF9F6))
         .safeAreaInset(edge: .top, spacing: 0) {
-            if model.clipboardPaused.contains(rt.id), rt.config.clipboardSync, model.global.clipboardSync, !rt.showsDisconnect {
+            if model.clipboardPaused.contains(rt.id), rt.clipboardSyncEnabled, !rt.showsDisconnect {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.tap")
                     Text("剪贴板同步已暂停（页面是自动打开的）：点击页面后可粘贴")
@@ -420,11 +432,12 @@ struct BrowserView: View {
             // Placed at bottom-trailing (14pt inset) to stay clear of Chromium's top tab bar & window buttons.
             if BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect) {
                 HStack(spacing: 8) {
-                    Toggle(isOn: Binding(get: { rt.config.clipboardSync }, set: { rt.setClipboardSync($0) })) {
+                    Toggle(isOn: Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) })) {
                         Text("剪贴板同步")
                             .font(.system(size: 11.5))
                             .fixedSize(horizontal: true, vertical: false)
                     }
+                    .disabled(rt.legacyClipboardDisabled)
                     .toggleStyle(.checkbox).controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
                     .help("仅在本窗口前台显示该账号时同步纯文本，单次上限 1 MiB")
@@ -576,7 +589,7 @@ private struct TerminalDirectoryMenu: View {
 
     private var currentPath: String { rt.terminal.cwd ?? "~" }
     private var displayLabel: String {
-        if currentPath == "~" { return "~（客机家目录）" }
+        if currentPath == "~" { return "~（账号环境的家目录）" }
         return FolderPolicy.guestDisplay(currentPath)
     }
 
@@ -626,7 +639,7 @@ private struct TerminalDirectoryMenu: View {
                     }
                     Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
                 }
-                TerminalDirRow(label: "~（客机家目录）", selected: currentPath == "~") {
+                TerminalDirRow(label: "~（账号环境的家目录）", selected: currentPath == "~") {
                     open = false
                     rt.terminal.changeDirectory("~")
                 }

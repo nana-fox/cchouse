@@ -66,24 +66,24 @@ struct StatusDot: View {
 }
 
 extension AccountRuntime {
-    /// `podDotClass`: red (disconnected) / gray (stopped or offline) / amber halo (本机网络) / green halo.
+    /// `podDotClass`: red (disconnected) / gray (stopped or offline) / green halo (online, either network).
+    /// 本机网络 is a normal choice, not a warning: no amber.
     var dotColor: Color {
         if showsDisconnect { return Palette.red }
         if phase == .stopped || mode == .offline { return Palette.grayDot }
-        if mode == .hostDirect || bootedMode == .hostDirect { return Palette.amberDot }
         return Palette.green
     }
 
     /// Halo only on a live green/amber dot.
     var dotHalo: Bool { !showsDisconnect && phase == .online && mode != .offline }
 
-    /// The amber 本机网络 banner / chip: running on the Mac's network (VZNAT).
+    /// Running on the Mac's network (VZNAT).
     var isHostDirectLive: Bool { vmState == .running && bootedMode == .hostDirect && !showsDisconnect }
 
     var city: String {
         switch mode {
-        case .offline: return "未配置节点"
-        case .hostDirect: return "本机网络 · 未隔离 IP"
+        case .offline: return "未联网"
+        case .hostDirect: return "本机网络"
         case .fixedNode: break
         }
         guard let loc = config.lastProbe?.location, !loc.isEmpty else { return "未检测" }
@@ -96,14 +96,14 @@ extension AccountRuntime {
         if vmState == .starting || bootText != nil { return "正在启动…" }
         if showsDisconnect { return "已暂停联网" }
         if phase == .stopped { return "\(city) · 已关机" }
-        if mode == .offline { return "已就绪 · 未配置节点" }
+        if mode == .offline { return "已就绪 · 未联网" }
         return city
     }
 
     var statusLabel: String {
         if showsDisconnect { return "已暂停联网" }
         if phase == .stopped { return "已关机" }
-        if mode == .offline { return "已就绪 · 未配置节点" }
+        if mode == .offline { return "已就绪 · 未联网" }
         return city
     }
 }

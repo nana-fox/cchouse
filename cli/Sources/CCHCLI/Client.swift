@@ -4,11 +4,14 @@ import Foundation
 
 public enum ClientError: Error, CustomStringConvertible {
     case notRunning, io(String), server(String, code: String?)
+    /// `attach` from a directory not shared with the account yet (`folder_unshared`): ask, then retry.
+    case folderUnshared(path: String, identity: FolderIdentity, message: String)
     public var description: String {
         switch self {
         case .notRunning: return "cchouse 未运行（找不到 control.sock）"
         case .io(let s): return s
         case .server(let m, _): return m
+        case .folderUnshared(_, _, let m): return m
         }
     }
 }
@@ -67,7 +70,12 @@ public final class ControlConnection {
             line.append(b)
         }
         guard let r = ControlResponse.parse(line) else { throw ClientError.io("无法解析 cchouse 的响应") }
-        if !r.ok { throw ClientError.server(r.error ?? "失败", code: r.code) }
+        if !r.ok {
+            if r.code == "folder_unshared", let path = r.folderPath, let identity = r.shareToken.flatMap(AttachShare.identity(token:)) {
+                throw ClientError.folderUnshared(path: path, identity: identity, message: r.error ?? "当前目录未共享")
+            }
+            throw ClientError.server(r.error ?? "失败", code: r.code)
+        }
         return r
     }
 

@@ -16,6 +16,34 @@ import Virtualization
 final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualMachineDelegate {
     enum VMState: Equatable { case stopped, starting, running, stopping }
 
+    enum StartDisposition: Equatable {
+        case run, finishStop, startFailed, stopDetached, discard
+    }
+
+    enum StopDisposition: Equatable { case waitForStart, requestGraceful }
+
+    static func beginStopping(_ state: inout VMState) -> StopDisposition? {
+        switch state {
+        case .starting:
+            state = .stopping
+            return .waitForStart
+        case .running:
+            state = .stopping
+            return .requestGraceful
+        case .stopped, .stopping:
+            return nil
+        }
+    }
+
+    static func startDisposition(isCurrent: Bool, state: VMState, succeeded: Bool) -> StartDisposition {
+        guard isCurrent else { return succeeded ? .stopDetached : .discard }
+        switch state {
+        case .starting: return succeeded ? .run : .startFailed
+        case .stopping: return .finishStop
+        case .stopped, .running: return .discard
+        }
+    }
+
     @Published var config: AccountConfig
     @Published private(set) var vmState: VMState = .stopped
     @Published private(set) var netConnected = false
@@ -56,6 +84,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     let paths: CCHPaths
     private let store: AccountStore
+    let legacyClipboardDisabled: Bool
+    var clipboardSyncEnabled: Bool { config.clipboardSync && !legacyClipboardDisabled }
     private(set) var vm: VZVirtualMachine?
     private var gateway: Gateway?
     private var xray: XraySupervisor
@@ -79,28 +109,30 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Called with OAuth URLs and guest clipboard changes; wired by AppModel.
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
 
-    init(config: AccountConfig, store: AccountStore) {
+    init(config: AccountConfig, store: AccountStore, legacyClipboardDisabled: Bool = false) {
         self.config = config
         self.id = config.id
         self.store = store
+        self.legacyClipboardDisabled = legacyClipboardDisabled
         self.paths = store.paths
         self.xray = XraySupervisor(logURL: store.paths.logsDir(config.id).appendingPathComponent("xray.log"),
                                    pidfile: XraySupervisor.pidfile(runDir: store.paths.runDir, owner: config.id.rawValue))
         super.init()
         guest.onEvent = { [weak self] e in
-            guard let self else { return }
+            guard let self, self.vmState == .running else { return }
             if case .guiReady = e { self.guiReady = true; self.bootText = nil; self.flushStartWaiters(.success(())) }
             if case .clipboardChanged(let t) = e { self.flushClipboardWaiters(t) }
             self.onGuestEvent?(self, e)
         }
         guest.onConnected = { [weak self] in
+            guard self?.vmState == .running else { return }
             self?.guestScroll = .unknown // a new guestd may (not) have the uinput op
             self?.claudeRetry = 0
             self?.syncGuestClock()
             self?.sendDisplayScale()
             self?.refreshClaudeStatus()
             self?.guest.send(.ping) { r in
-                guard case .success(let body) = r else { return }
+                guard self?.vmState == .running, case .success(let body) = r else { return }
                 // guestd answers: the environment (PTY, control) is usable; don't make callers wait for X11.
                 self?.flushStartWaiters(.success(()))
                 if body["gui_ready"]?.bool == true { self?.guiReady = true; self?.bootText = nil }
@@ -160,10 +192,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             retryCount = 0
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
             machine.start { [weak self] r in
-                // A start that completes after this VM was torn down (and maybe replaced) is stale.
-                guard let self, self.vm === machine else { return }
-                switch r {
-                case .success:
+                // In particular a host_direct VM can finish starting after a fixed_node upgrade
+                // closed its lifecycle. Only its original .starting state may publish readiness.
+                let succeeded: Bool
+                if case .success = r { succeeded = true } else { succeeded = false }
+                let action = Self.startDisposition(isCurrent: self?.vm === machine, state: self?.vmState ?? .stopped,
+                                                   succeeded: succeeded)
+                switch action {
+                case .run:
+                    guard let self else { return }
                     self.vmState = .running
                     self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
                     self.guest.attach(to: machine)
@@ -174,8 +211,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                         self.bootText = nil
                         self.flushStartWaiters(.success(()))
                     }
-                case .failure(let e):
-                    self.teardown(error: e.localizedDescription)
+                case .finishStop:
+                    self?.finishStopping(machine)
+                case .startFailed:
+                    if case .failure(let e) = r { self?.teardown(error: e.localizedDescription) }
+                case .stopDetached:
+                    if machine.canStop { machine.stop { _ in } }
+                case .discard:
+                    break
                 }
             }
         } catch {
@@ -192,28 +235,47 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         dispatchPrecondition(condition: .onQueue(.main))
         if !force, upgrading != nil, !upgradeCall { return false }
         if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
-        guard let machine = vm, vmState == .running || vmState == .starting else { completion?(); return true }
+        var next = vmState
+        guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
         if let completion { stopWaiters.append(completion) }
-        vmState = .stopping
+        vmState = next
         // Close the arming gate *before* pausing: an in-flight probe/set_proxy either already finished
         // (and this pause revokes it) or is refused. Nothing re-arms during the grace period.
         netGate.close()
         pauseNetwork()
         terminal.close()
-        // Every path below acts only while `machine` is still *the* VM: a late callback of an old
-        // instance can never tear down one started after it.
-        let finish = { [weak self] in
-            guard let self, self.vm === machine else { return }
-            self.teardown(error: nil)
-        }
+        // VZ cannot stop a machine during its start operation. The start callback above owns its
+        // cancellation and retains the instance until it can stop or has failed to start.
+        if disposition == .waitForStart { return true }
         if machine.canRequestStop {
             try? machine.requestStop()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-            guard let self, self.vm === machine, self.vmState == .stopping else { return }
-            if machine.canStop { machine.stop { _ in finish() } } else { finish() }
+            self?.finishStopping(machine)
         }
         return true
+    }
+
+    private func finishStopping(_ machine: VZVirtualMachine) {
+        guard vm === machine, vmState == .stopping else { return }
+        switch machine.state {
+        case .stopped, .error:
+            teardown(error: nil)
+        default:
+            if machine.canStop {
+                machine.stop { [weak self] error in
+                    guard let self, self.vm === machine, self.vmState == .stopping else { return }
+                    if error == nil { self.teardown(error: nil) }
+                    else { self.retryStopping(machine) }
+                }
+            } else {
+                retryStopping(machine)
+            }
+        }
+    }
+
+    private func retryStopping(_ machine: VZVirtualMachine) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.finishStopping(machine) }
     }
     /// Callers of `stop` waiting for the teardown of the current VM.
     private var stopWaiters: [() -> Void] = []
@@ -246,7 +308,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         let which = ObjectIdentifier(virtualMachine)
-        let message = "虚拟机异常停止：\(error.localizedDescription)"
+        let message = "账号环境异常停止：\(error.localizedDescription)"
         Task { @MainActor [self] in
             guard isCurrent(which) else { return }
             teardown(error: message)
@@ -630,7 +692,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         dev.share = withMigrationShare(s.share)
         folderPins = s.pins
         noteFolderRejections(s.rejected)
-        if folderPins.contains(where: { !$0.isStillInPlace }) {
+        if folderPins.contains(where: { !$0.isStillShareable(dataRoot: paths.root.path) }) {
             if attempt < 2 { return remount(config.sharedFolders, attempt: attempt + 1) }
             dev.share = VZMultipleDirectoryShare(directories: [:])
             folderPins = []
@@ -655,7 +717,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// If any pinned folder was renamed or replaced between verification and VZ attaching, rebuild the
     /// share without it (the rebuild re-pins and reports the folder as needing re-authorization).
     private func recheckMountedFolders() {
-        guard folderPins.contains(where: { !$0.isStillInPlace }) else { return }
+        guard folderPins.contains(where: { !$0.isStillShareable(dataRoot: paths.root.path) }) else { return }
         remount(config.sharedFolders)
     }
 
@@ -665,8 +727,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func setClipboardSync(_ on: Bool) {
-        config.clipboardSync = on
-        try? store.save(config)
+        guard !legacyClipboardDisabled else { return }
+        var updated = config
+        updated.clipboardSync = on
+        if !on { config = updated }
+        do {
+            try store.save(updated)
+            if on { config = updated }
+        } catch { lastError = "无法保存剪贴板设置：\(error)" }
     }
 
     // MARK: browser view
@@ -714,7 +782,7 @@ extension AccountRuntime: UpgradeHost {
     }
 
     func upgradeExec(_ cmd: [String], timeout: TimeInterval, _ done: @escaping (Result<Int, Error>) -> Void) {
-        guard let vm, vmState == .running else { return done(.failure(RuntimeError("虚拟机未运行"))) }
+        guard let vm, vmState == .running else { return done(.failure(RuntimeError("账号环境未运行"))) }
         GuestExec.run(vm, cmd: cmd, timeout: timeout, done)
     }
 

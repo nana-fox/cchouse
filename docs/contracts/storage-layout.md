@@ -47,7 +47,7 @@
   "shared_folders": [
     {
       "id": "proj-1",
-      "host_path": "/Users/alex/projects/demo",
+      "host_path": "/Users/example/projects/demo",
       "guest_mount": "/mnt/share/demo",
       "read_only": false,
       "host_dev": 16777234,

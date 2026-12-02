@@ -68,7 +68,7 @@ final class MaintenanceCenter: ObservableObject {
             "在 cchouse 里关闭所有账号，退出 cchouse",
             "偏好设置 →「终端命令 cch」点「移除」（或删除 ~/.local/bin/cch、/usr/local/bin/cch 软链）",
             "把「应用程序」里的 cchouse 拖到废纸篓",
-            "删除数据目录 \(root)（含底包、全部账号磁盘与节点密钥，不可恢复）",
+            "删除数据目录 \(root)（含运行环境、全部账号磁盘与节点密钥，不可恢复）",
             "删除 ~/.cchouse（只是指向数据目录 run/ 的快捷链接）",
         ]
     }

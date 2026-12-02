@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Single window + main menu + menu bar extra. Closing the window keeps the app (and VMs) alive.
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     static weak var shared: AppDelegate?
 
     private(set) var model: AppModel!
@@ -15,6 +15,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var cancellables: Set<AnyCancellable> = []
     private var quitting = false
     private var signals: TerminationSignals?
+    private var quitHUD: NSPanel?
+
+    /// `cch` started the app in the background (`open -g --env CCH_LAUNCHED_BY_CLI=1`): it must not take
+    /// focus from the user's terminal. The window appears on Dock click / menu bar / OAuth as usual.
+    nonisolated static let launchedByCLIKey = "CCH_LAUNCHED_BY_CLI"
+    nonisolated static func showsWindowAtLaunch(environment: [String: String]) -> Bool {
+        environment[launchedByCLIKey] != "1"
+    }
 
     public override init() {
         super.init()
@@ -61,7 +69,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .sink { [weak self] in self?.refreshStatusItem() }
             .store(in: &cancellables)
         refreshStatusItem()
-        showMainWindow()
+        if Self.showsWindowAtLaunch(environment: ProcessInfo.processInfo.environment) { showMainWindow() }
+        unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
     }
 
     private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
@@ -70,9 +79,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "cchouse 无法使用这个数据目录"
-        alert.informativeText = "\(error)"
+        alert.informativeText = "\(error)\n\n数据目录：\(paths.root.path)"
         alert.addButton(withTitle: "退出")
-        alert.runModal()
+        alert.addButton(withTitle: "在访达中显示")
+        // Nothing is read or written here: revealing the folder only lets the user back it up / move it.
+        if alert.runModal() == .alertSecondButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([paths.root])
+        }
         NSApp.terminate(nil)
     }
 
@@ -120,8 +133,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         quitting = true
         guard let model else { return .terminateNow }
         if model.runtimes.allSatisfy({ $0.vmState == .stopped }) { return .terminateNow }
+        showQuitHUD(running: model.runtimes.filter { $0.vmState != .stopped }.count)
         model.stopAll { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
+    }
+
+    /// ⌘Q with accounts running: shutting the VMs down cleanly takes a few seconds, so say so.
+    private func showQuitHUD(running: Int) {
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 64),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.contentView = NSHostingView(rootView: QuitHUDView(text: "正在安全关闭 \(running) 个账号环境…"))
+        if let w = window, w.isVisible {
+            p.setFrameOrigin(NSPoint(x: w.frame.midX - 150, y: w.frame.midY - 32))
+        } else {
+            p.center()
+        }
+        p.orderFrontRegardless()
+        quitHUD = p
     }
 
     // MARK: window
@@ -188,8 +221,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let acctItem = NSMenuItem()
         let acct = NSMenu(title: "账号")
         acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
-        acct.addItem(.separator())
-        acct.addItem(withTitle: "导出诊断包…", action: #selector(exportDiagnostics), keyEquivalent: "").target = self
         acctItem.submenu = acct
         main.addItem(acctItem)
 
@@ -200,15 +231,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         winItem.submenu = win
         main.addItem(winItem)
         NSApp.windowsMenu = win
+
+        let helpItem = NSMenuItem()
+        let help = NSMenu(title: "帮助")
+        help.addItem(withTitle: "cchouse 使用说明", action: #selector(openGuide), keyEquivalent: "").target = self
+        help.addItem(withTitle: "报告问题…", action: #selector(reportIssue), keyEquivalent: "").target = self
+        help.addItem(.separator())
+        help.addItem(withTitle: "导出诊断包…", action: #selector(exportDiagnostics), keyEquivalent: "").target = self
+        helpItem.submenu = help
+        main.addItem(helpItem)
+        NSApp.helpMenu = help
         return main
     }
 
-    @objc private func about() { model.showToast("cchouse \(MaintenanceCenter.appVersion) · Apple Silicon 原生版"); showMainWindow() }
+    @objc private func about() { NSApp.activate(ignoringOtherApps: true); NSApp.orderFrontStandardAboutPanel(nil) }
     /// User-initiated only: opens 偏好设置 and asks GitHub once.
     @objc private func checkUpdates() { showMainWindow(); model.sheet = .preferences; model.maintenance.checkForUpdates() }
     @objc private func exportDiagnostics() { showMainWindow(); model.exportDiagnostics() }
     @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
-    @objc private func newAccount() { showMainWindow(); model.sheet = .newAccount(prefill: nil) }
+    @objc private func newAccount() { showMainWindow(); model.newAccount() }
+    static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
+    @objc private func openGuide() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("blob/main/README.md")) }
+    @objc private func reportIssue() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("issues")) }
+
+    /// ⌘N stays off until a runtime environment is installed (P0-2).
+    public func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(newAccount) { return model?.canCreateAccount ?? false }
+        return true
+    }
     @objc private func showMain() { showMainWindow() }
 
     // MARK: menu bar extra
@@ -248,10 +298,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             item.representedObject = rt.id.rawValue
             let color: NSColor = rt.showsDisconnect ? Palette.redNS
                 : (rt.phase == .stopped || rt.mode == .offline ? Palette.grayNS
-                    : (rt.mode == .hostDirect ? Palette.amberNS : Palette.greenNS))
+                    : Palette.greenNS)
             item.image = Self.dot(color)
             let detail = rt.showsDisconnect ? "已暂停" : (rt.phase == .stopped ? "已关机"
-                : (rt.mode == .hostDirect ? "本机网络" : (rt.mode == .offline ? "离线" : (rt.config.lastProbe?.location ?? "在线"))))
+                : (rt.mode == .hostDirect ? "本机网络" : (rt.mode == .offline ? "未联网" : (rt.config.lastProbe?.location ?? "在线"))))
             let title = NSMutableAttributedString(string: rt.config.displayName + "   ")
             title.append(NSAttributedString(string: detail, attributes: [.foregroundColor: NSColor.secondaryLabelColor,
                                                                           .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)]))
@@ -288,4 +338,18 @@ public func runCCHouse() {
     app.setActivationPolicy(.regular)
     app.appearance = NSAppearance(named: .aqua) // the design is light-only
     withExtendedLifetime(delegate) { app.run() }
+}
+
+/// The ⌘Q shutdown HUD (dark rounded panel, spinner + one line).
+private struct QuitHUDView: View {
+    var text: String
+    var body: some View {
+        HStack(spacing: 12) {
+            ProgressView().controlSize(.small).tint(.white)
+            Text(text).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+        }
+        .padding(.horizontal, 20)
+        .frame(width: 300, height: 64)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.black.opacity(0.78)))
+    }
 }

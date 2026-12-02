@@ -31,6 +31,8 @@ final class BaseInstaller: @unchecked Sendable {
     static let diskName = "debian13-arm64.raw"
     static let efiName = "debian13-arm64.efi"
     static let manifestName = "manifest.json"
+    /// SHA-256 of the archive the installed base was extracted from (absent for folder imports / unchecked archives).
+    static let archiveSHAName = ".archive-sha256"
     static let stagingPrefix = "base-staging-"
     static let downloadPrefix = "base-download-"
     /// Sparse raw (~2.3 GiB allocated) + EFI + headroom.
@@ -79,11 +81,13 @@ final class BaseInstaller: @unchecked Sendable {
         try checkFreeSpace()
         let extract = staging.appendingPathComponent("extract", isDirectory: true)
         try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: false)
-        // Trust first: a wrong or tampered archive is refused before tar or zstd ever sees it.
+        // Trust first: a wrong or tampered archive is refused before tar or zstd ever sees it. Case and a
+        // `sha256:` prefix don't matter; anything that is not a hash simply never matches.
+        let expectedSHA256 = expectedSHA256.map { BaseManifest.normalizeSHA256($0) ?? $0 }
         if let want = expectedSHA256 {
             progress(.hashing(0))
             let got = try sha256(archive) { f in progress(.hashing(f)) }
-            guard got == want else { throw Failure("底包 SHA-256 不匹配：期望 \(want)，实际 \(got)") }
+            guard got == want else { throw Failure("运行环境 SHA-256 不匹配：期望 \(want)，实际 \(got)") }
         }
         try self.extract(archive, into: extract, expectedSHA256: expectedSHA256, progress: progress)
         let staged = staging.appendingPathComponent("base", isDirectory: true)
@@ -93,6 +97,11 @@ final class BaseInstaller: @unchecked Sendable {
             try FileManager.default.moveItem(at: found.appendingPathComponent(name), to: staged.appendingPathComponent(name))
         }
         let release = try verify(staged, progress: progress)
+        // Which published archive this base came from (verified above): the app compares it with its
+        // built-in CCHBaseSHA256 to offer 「有新版运行环境」.
+        if let want = expectedSHA256 {
+            try FileOps.writeAtomically(Data((want + "\n").utf8), to: staged.appendingPathComponent(Self.archiveSHAName), mode: 0o644)
+        }
         try checkCancel()
         progress(.installing)
         try commit(staged)
@@ -136,7 +145,7 @@ final class BaseInstaller: @unchecked Sendable {
     private func checkFreeSpace() throws {
         let v = try? paths.runDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         if let free = v?.volumeAvailableCapacityForImportantUsage, free > 0, free < Self.requiredFreeBytes {
-            throw Failure("磁盘空间不足：安装系统底包至少需要 3 GB 可用空间")
+            throw Failure("磁盘空间不足：安装运行环境至少需要 3 GB 可用空间")
         }
     }
 
@@ -144,7 +153,7 @@ final class BaseInstaller: @unchecked Sendable {
     /// so a file swapped after the up-front check is still caught; output beyond `maxExtractedBytes` aborts.
     private func extract(_ archive: URL, into dir: URL, expectedSHA256: String?, progress: @escaping (Step) -> Void) throws {
         let input: FileHandle
-        do { input = try FileHandle(forReadingFrom: archive) } catch { throw Failure("无法读取底包文件：\(error.localizedDescription)") }
+        do { input = try FileHandle(forReadingFrom: archive) } catch { throw Failure("无法读取运行环境文件：\(error.localizedDescription)") }
         defer { try? input.close() }
         let total = max((try? FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)??.int64Value ?? 0, 1)
 
@@ -192,7 +201,7 @@ final class BaseInstaller: @unchecked Sendable {
         while true {
             try checkCancel()
             let chunk: Data
-            do { chunk = try input.read(upToCount: 1 << 20) ?? Data() } catch { throw Failure("读取底包文件失败：\(error.localizedDescription)") }
+            do { chunk = try input.read(upToCount: 1 << 20) ?? Data() } catch { throw Failure("读取运行环境文件失败：\(error.localizedDescription)") }
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
             read += Int64(chunk.count)
@@ -202,7 +211,7 @@ final class BaseInstaller: @unchecked Sendable {
                     decoder = try ZstdStream()
                 } else if !Self.isPlainTar(chunk) {
                     // gz / xz / bz2 would be decoded inside tar, out of reach of the size cap: refuse them.
-                    throw Failure("不支持的底包格式：请使用 .tar.zst 压缩包（或未压缩的 .tar）")
+                    throw Failure("不支持的运行环境格式：请使用 .tar.zst 压缩包（或未压缩的 .tar）")
                 }
             }
             if let decoder {
@@ -211,7 +220,7 @@ final class BaseInstaller: @unchecked Sendable {
                 _ = forward(chunk)
             }
             if overLimit {
-                throw Failure("底包解压后超过 \(limit >> 30) GB 上限，已中止（压缩包异常或不是 cchouse 底包）")
+                throw Failure("运行环境解压后超过 \(limit >> 30) GB 上限，已中止（压缩包异常或不是 cchouse 运行环境）")
             }
             if pipeBroken { break } // tar gave up: its own error says why
             let f = Double(read) / Double(total)
@@ -224,13 +233,13 @@ final class BaseInstaller: @unchecked Sendable {
         if !pipeBroken {
             if let want = expectedSHA256 {
                 let got = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard got == want else { throw Failure("底包文件在校验后被改动（SHA-256 不再匹配），请重新获取") }
+                guard got == want else { throw Failure("运行环境文件在校验后被改动（SHA-256 不再匹配），请重新获取") }
             }
-            if let decoder, !decoder.atFrameEnd { throw Failure("底包压缩包不完整（下载是否中断？），请重新获取") }
+            if let decoder, !decoder.atFrameEnd { throw Failure("运行环境压缩包不完整（下载是否中断？），请重新获取") }
         }
         guard p.terminationStatus == 0, !pipeBroken else {
             let msg = errText.firstLine
-            throw Failure("解压底包失败" + (msg.isEmpty ? "（tar 退出码 \(p.terminationStatus)）" : "：\(msg)"))
+            throw Failure("解压运行环境失败" + (msg.isEmpty ? "（tar 退出码 \(p.terminationStatus)）" : "：\(msg)"))
         }
     }
 
@@ -252,7 +261,7 @@ final class BaseInstaller: @unchecked Sendable {
         for c in candidates where [diskName, efiName, manifestName].allSatisfy({ isRegularFile(c.appendingPathComponent($0)) }) {
             return c
         }
-        throw Failure("这不是系统底包：根目录需要包含 \(diskName)、\(efiName) 与 \(manifestName)")
+        throw Failure("这不是运行环境：根目录需要包含 \(diskName)、\(efiName) 与 \(manifestName)")
     }
 
     private static func isRegularFile(_ url: URL) -> Bool {
@@ -273,11 +282,11 @@ final class BaseInstaller: @unchecked Sendable {
         let release = try BaseManifest.release(try Self.readManifest(staged.appendingPathComponent(Self.manifestName)))
         let disk = staged.appendingPathComponent(Self.diskName), efi = staged.appendingPathComponent(Self.efiName)
         let size = (try? FileManager.default.attributesOfItem(atPath: disk.path)[.size] as? NSNumber)??.uint64Value ?? 0
-        guard size == release.diskSize else { throw Failure("底包磁盘大小与 manifest 不符（\(size) ≠ \(release.diskSize)）") }
+        guard size == release.diskSize else { throw Failure("运行环境磁盘大小与 manifest 不符（\(size) ≠ \(release.diskSize)）") }
         progress(.verifying(0))
         let diskHash = try sha256(disk) { f in progress(.verifying(f)) }
-        guard diskHash == release.diskSHA256 else { throw Failure("底包磁盘校验失败（SHA-256 与 manifest 不符），文件可能已损坏") }
-        guard try sha256(efi, progress: nil) == release.efiSHA256 else { throw Failure("底包 EFI 校验失败（SHA-256 与 manifest 不符）") }
+        guard diskHash == release.diskSHA256 else { throw Failure("运行环境磁盘校验失败（SHA-256 与 manifest 不符），文件可能已损坏") }
+        guard try sha256(efi, progress: nil) == release.efiSHA256 else { throw Failure("运行环境 EFI 校验失败（SHA-256 与 manifest 不符）") }
         progress(.verifying(1))
         return release
     }
@@ -311,10 +320,10 @@ final class BaseInstaller: @unchecked Sendable {
         let base = paths.baseDir.path
         if fm.fileExists(atPath: base) {
             guard renamex_np(staged.path, base, UInt32(RENAME_SWAP)) == 0 else {
-                throw Failure("替换系统底包失败：\(String(cString: strerror(errno)))")
+                throw Failure("替换运行环境失败：\(String(cString: strerror(errno)))")
             }
         } else {
-            guard rename(staged.path, base) == 0 else { throw Failure("安装系统底包失败：\(String(cString: strerror(errno)))") }
+            guard rename(staged.path, base) == 0 else { throw Failure("安装运行环境失败：\(String(cString: strerror(errno)))") }
         }
     }
 
@@ -361,7 +370,7 @@ final class ZstdStream {
                     return (r, output.pos)
                 }
                 if ZSTD_isError(r) != 0 {
-                    throw BaseInstaller.Failure("底包压缩数据损坏（\(String(cString: ZSTD_getErrorName(r)))）")
+                    throw BaseInstaller.Failure("运行环境压缩数据损坏（\(String(cString: ZSTD_getErrorName(r)))）")
                 }
                 atFrameEnd = r == 0
                 if produced > 0, !sink(Data(out[0..<produced])) { return false }

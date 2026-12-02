@@ -3,7 +3,16 @@
 # /tmp/cch-m1-gate.XXXXXX. A failing / lying mktemp must abort with exit 1 before the EXIT trap exists.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d)" || exit 1
+planted=""
+cleanup() {
+  if [ -n "$planted" ]; then rm -f -- "$planted"; fi
+  rm -rf -- "$T"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 pass=0; failn=0
 ok() { pass=$((pass + 1)); }
 bad() { echo "FAIL: $*" >&2; failn=$((failn + 1)); }
@@ -31,10 +40,12 @@ done
 
 # A symlink planted at a pattern-matching path must not be followed or deleted.
 L="/tmp/cch-m1-gate.$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 6)"
-ln -s "$T/victim" "$L"
+ln -s "$T/victim" "$L" || exit 1
+planted="$L"
 rc="$(run_gate "$(shim planted "echo $L")")"
 if [ "$rc" = 1 ] && intact && [ -L "$L" ]; then ok; else bad "planted symlink: rc=$rc"; fi
-rm -f "$L"
+rm -f -- "$planted"
+planted=""
 
 # Real mktemp: the gate runs (unknown level → exit 2) and removes exactly its own directory.
 before="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
@@ -42,9 +53,47 @@ rc="$(run_gate /usr/bin)"
 after="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
 if [ "$rc" = 2 ] && intact && [ "$before" = "$after" ]; then ok; else bad "real mktemp: rc=$rc, leftover dirs"; fi
 
+# A failed clone and a HUP after a clone must both remove every file staged inside WORK.
+BASE="$T/input-base"
+mkdir -p "$BASE" "$REPO/app/build/cchouse.app/Contents/"{MacOS,Resources/bin} "$T/clone-shim"
+printf 'original\n' >"$BASE/debian13-arm64.raw"
+printf 'original EFI\n' >"$BASE/debian13-arm64.efi"
+printf '{"version":"fixture","capabilities":["share_bind","netmode_dhcp"]}\n' >"$BASE/manifest.json"
+for binary in MacOS/cchouse Resources/bin/cch; do
+  printf '#!/bin/sh\nexit 99\n' >"$REPO/app/build/cchouse.app/Contents/$binary"
+  chmod +x "$REPO/app/build/cchouse.app/Contents/$binary"
+done
+cat >"$T/clone-shim/cp" <<'SH'
+#!/bin/bash
+/bin/cp "$@" || exit
+destination="${@: -1}"
+case "$destination" in
+  */accounts/gate01/disk.raw)
+    printf '%s\n' "$destination" >"$CLONE_LOG"
+    touch "$TMPDIR/child-temp"
+    [ "$CLONE_MODE" != hup ] || kill -HUP "$PPID"
+    exit 1 ;;
+esac
+SH
+chmod +x "$T/clone-shim/cp"
+for mode in fail hup; do
+  log="$T/$mode.clone"
+  PATH="$T/clone-shim:$PATH" CCH_GATE_BASE="$BASE" CCH_GATE_NODES="" CCH_GATE_REPORT_DIR="$T" \
+    CLONE_LOG="$log" CLONE_MODE="$mode" /bin/bash "$REPO/scripts/m1-gate.sh" L2 >"$T/$mode.out" 2>&1
+  rc=$?
+  expected=1; [ "$mode" != hup ] || expected=129
+  if [ -s "$log" ]; then
+    work="$(cat "$log")"; work="${work%/home/accounts/gate01/disk.raw}"
+    if [ "$rc" = "$expected" ] && [ ! -e "$work" ] && [ -f "$BASE/debian13-arm64.raw" ] && intact; then
+      ok; continue
+    fi
+  fi
+  bad "$mode: rc=$rc, clone was not reached or work dir was left behind"
+done
+
 # Static guards: no bare rm -rf of WORK, trap registered only after validation.
 G="$HERE/scripts/m1-gate.sh"
-[ "$(grep -c 'rm -rf' "$G")" = 1 ] && grep -q 'if valid_work "$WORK"; then rm -rf -- "$WORK"' "$G" && ok || bad "single guarded rm -rf"
+[ "$(grep -c 'rm -rf' "$G")" = 1 ] && grep -q 'if valid_work "$WORK" && rm -rf -- "$WORK"' "$G" && ok || bad "single guarded rm -rf"
 v="$(grep -n 'could not create a private' "$G" | head -1 | cut -d: -f1)"; t="$(grep -n '^trap cleanup EXIT' "$G" | cut -d: -f1)"
 [ -n "$v" ] && [ -n "$t" ] && [ "$v" -lt "$t" ] && ok || bad "trap registered after validation"
 

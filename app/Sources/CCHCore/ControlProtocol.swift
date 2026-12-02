@@ -1,6 +1,26 @@
 import CryptoKit
 import Foundation
 
+/// `attach` from an unshared host directory: `cch` asks 「共享当前目录？[Y/n]」 in the terminal and
+/// re-sends `attach` with the answer. `allow` carries the identity the app reported, so the folder the
+/// user confirmed is exactly the one that gets shared (a swap in between is refused).
+public enum AttachShare: Equatable, Sendable {
+    /// First attempt: an unshared directory is answered with `folder_unshared` (nothing is shared).
+    case ask
+    case allow(FolderIdentity)
+    /// 「n」 / not now: run in the account home, share nothing.
+    case skip
+
+    /// `"<dev>:<ino>"` on the wire (JSON numbers are not safe for 64-bit inode values).
+    public static func token(_ id: FolderIdentity) -> String { "\(id.dev):\(id.ino)" }
+
+    public static func identity(token: String) -> FolderIdentity? {
+        let parts = token.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let d = UInt64(parts[0]), let i = UInt64(parts[1]) else { return nil }
+        return FolderIdentity(dev: d, ino: i)
+    }
+}
+
 /// `run/control.sock` protocol (storage-layout.md §4): one JSON request line per connection,
 /// one JSON response line; `attach` / `ssh_proxy` then upgrade the same socket to PTY frames / raw bytes.
 public enum ControlRequest: Equatable, Sendable {
@@ -8,7 +28,7 @@ public enum ControlRequest: Equatable, Sendable {
     case start(AccountID)
     case stop(AccountID)
     /// `cwd` is the caller's host directory (CLI) or a guest path; the app maps host paths onto shared folders.
-    case attach(AccountID, cols: Int, rows: Int, cwd: String?, exec: [String])
+    case attach(AccountID, cols: Int, rows: Int, cwd: String?, exec: [String], share: AttachShare = .ask)
     case sshProxy(AccountID)
     /// Integration checks (scripts/m1-gate.sh L2): host → guest `clipboard_set` over vsock 1024.
     case guestClipboardSet(AccountID, text: String)
@@ -39,7 +59,7 @@ public enum ControlRequest: Equatable, Sendable {
         switch self {
         case .list, .getDefault: return nil
         case .start(let a), .stop(let a), .sshProxy(let a), .setDefault(let a): return a
-        case .attach(let a, _, _, _, _): return a
+        case .attach(let a, _, _, _, _, _): return a
         case .guestClipboardSet(let a, _), .guestClipboardWait(let a, _): return a
         }
     }
@@ -47,8 +67,13 @@ public enum ControlRequest: Equatable, Sendable {
     public func line() -> Data {
         var obj: [String: Any] = ["cmd": cmd]
         if let a = account { obj["account"] = a.rawValue }
-        if case .attach(_, let cols, let rows, let cwd, let exec) = self {
+        if case .attach(_, let cols, let rows, let cwd, let exec, let share) = self {
             obj["cols"] = cols; obj["rows"] = rows; obj["cwd"] = cwd ?? NSNull(); obj["exec"] = exec
+            switch share {
+            case .ask: break
+            case .allow(let id): obj["share"] = "allow"; obj["share_token"] = AttachShare.token(id)
+            case .skip: obj["share"] = "skip"
+            }
         }
         if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
         if case .guestClipboardWait(_, let ms) = self { obj["timeout_ms"] = ms }
@@ -85,7 +110,18 @@ public enum ControlRequest: Equatable, Sendable {
             let cols = obj["cols"] as? Int ?? 80, rows = obj["rows"] as? Int ?? 24
             guard (1...1000).contains(cols), (1...1000).contains(rows) else { return .failure(.badArgs("bad size")) }
             let exec = obj["exec"] as? [String] ?? []
-            return .success(.attach(id, cols: cols, rows: rows, cwd: obj["cwd"] as? String, exec: exec))
+            let share: AttachShare
+            switch obj["share"] as? String {
+            case nil, "ask": share = .ask
+            case "skip": share = .skip
+            case "allow":
+                guard let t = obj["share_token"] as? String, let ident = AttachShare.identity(token: t) else {
+                    return .failure(.badArgs("share=allow needs share_token"))
+                }
+                share = .allow(ident)
+            default: return .failure(.badArgs("bad share"))
+            }
+            return .success(.attach(id, cols: cols, rows: rows, cwd: obj["cwd"] as? String, exec: exec, share: share))
         case "guest_clipboard_set":
             guard let text = obj["text"] as? String, !text.isEmpty, text.utf8.count <= maxProbeClipboardBytes else {
                 return .failure(.badArgs("text must be 1…\(maxProbeClipboardBytes) bytes"))
@@ -142,8 +178,9 @@ public enum ControlResponse {
         return encode(obj)
     }
 
-    public static func error(_ message: String, code: String? = nil) -> Data {
-        var obj: [String: Any] = ["ok": false, "error": message]
+    public static func error(_ message: String, code: String? = nil, extra: [String: Any] = [:]) -> Data {
+        var obj = extra
+        obj["ok"] = false; obj["error"] = message
         if let code { obj["code"] = code }
         return encode(obj)
     }
@@ -174,6 +211,11 @@ public enum ControlResponse {
         public var displayName: String?
         /// `attach` result: the guest working directory, nil when the host cwd is not shared.
         public var cwd: String?
+        /// `attach` result: why the session starts in the account home instead (printed by `cch`).
+        public var notice: String?
+        /// `folder_unshared`: the directory (`~/…` form) and its identity token for `share: allow`.
+        public var folderPath: String?
+        public var shareToken: String?
     }
 
     public static func parse(_ line: Data) -> Parsed? {
@@ -186,6 +228,7 @@ public enum ControlResponse {
         }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
-                      cwd: obj["cwd"] as? String)
+                      cwd: obj["cwd"] as? String, notice: obj["notice"] as? String,
+                      folderPath: obj["folder_path"] as? String, shareToken: obj["share_token"] as? String)
     }
 }

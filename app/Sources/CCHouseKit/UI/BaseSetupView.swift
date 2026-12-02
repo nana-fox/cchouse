@@ -1,8 +1,9 @@
 import CCHCore
 import SwiftUI
 
-/// 「获取系统底包」: the main window's first screen while base/ is missing or too old, and the
-/// 偏好设置 → 系统底包 sheet. Download (URL + optional SHA-256) or import (.tar.zst / folder).
+/// 「准备运行环境」: the main window's first screen while base/ is missing or too old, and the
+/// 偏好设置 → 运行环境 sheet. One button downloads the official archive (its SHA-256 is pinned in the
+/// app and checked before anything is extracted); a mirror URL and local import sit under 高级选项.
 struct BaseSetupView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var setup: BaseSetup
@@ -52,16 +53,20 @@ struct BaseSetupView: View {
         }
     }
 
-    private var title: String { model.baseOutdated && model.baseAvailable ? "更新系统底包" : "获取系统底包" }
+    @State private var advanced = false
+
+    private var updating: Bool { model.baseAvailable && (model.baseOutdated || model.baseUpdateAvailable) }
+    private var title: String { updating ? "更新运行环境" : "准备运行环境" }
 
     @ViewBuilder private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("所有账号共用的 Debian 13 隔离环境，只需安装一次，之后新建账号秒级克隆。底包不含任何个人信息；Claude Code 会在账号首次联网时自动安装。")
+            Text(updating ? "新版运行环境修复了问题并带来新能力。更新只替换共用的运行环境，已有账号不受影响；之后可在各账号概览里「升级环境」，Claude Code 登录态会保留。"
+                          : "首次使用需要下载\(BaseSetup.officialSizeMB.map { "约 \($0) MB " } ?? "")的隔离运行环境，只需一次；之后每个账号几秒就能建好。")
                 .font(.system(size: 13)).foregroundStyle(Palette.ink2).lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 18)
             if model.baseOutdated && model.baseAvailable {
-                NoteBox(tone: .amber, text: "当前底包\(model.baseVersion.map { "（\($0)）" } ?? "")版本过旧（缺少 ~/share、本机网络或 1x/2x 显示缩放支持）。请更新系统底包，之后可在各账号「升级环境」中保留 Claude Code 登录态换用新底包。")
+                NoteBox(tone: .amber, text: "当前运行环境\(model.baseVersion.map { "（\($0)）" } ?? "")版本过旧，这个版本的 cchouse 需要更新它才能新建账号。")
                     .padding(.bottom, 16)
             }
             switch setup.state {
@@ -86,7 +91,7 @@ struct BaseSetupView: View {
                 ProgressView().progressViewStyle(.linear).controlSize(.small).tint(Palette.accent)
             }
             HStack {
-                Text("校验通过前不会改动现有底包；下载中途取消或断网，可稍后从断点继续。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                Text("完成校验前不会改动现有数据；中途取消或断网，可稍后从断点继续。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                 Spacer()
                 Button("取消") { setup.cancel() }.buttonStyle(.cc)
             }
@@ -94,61 +99,99 @@ struct BaseSetupView: View {
         }
     }
 
+    private var primaryLabel: String {
+        if let r = setup.resumable { return r.receivedBytes.map { "继续下载（已下载 \(BaseSetup.mb($0))）" } ?? "继续下载" }
+        if setup.url.trimmingCharacters(in: .whitespacesAndNewlines) == BaseSetup.defaultURL, let mb = BaseSetup.officialSizeMB {
+            return updating ? "下载更新（约 \(mb) MB）" : "开始下载（约 \(mb) MB）"
+        }
+        return updating ? "下载更新" : "开始下载"
+    }
+
     @ViewBuilder private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if !setup.needsSource {
+                Button { setup.startDownload(resume: true) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: setup.resumable == nil ? "arrow.down.circle" : "arrow.clockwise.circle")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(primaryLabel)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(CCButtonStyle(kind: .primary, large: true))
+                .keyboardShortcut(.defaultAction)
+                .disabled(setup.downloadProblem != nil)
+            }
+            if case .failed(let msg, let detail) = setup.state { FailureNote(message: msg, detail: detail) }
+
+            DisclosureGroup(isExpanded: Binding(get: { advanced || setup.needsSource }, set: { advanced = $0 })) {
+                advancedOptions.padding(.top, 10)
+            } label: {
+                Text("高级选项（镜像地址 / 离线导入）").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+            }
+            .tint(Palette.ink3)
+        }
+    }
+
+    @ViewBuilder private var advancedOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("从链接下载").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Text("下载链接").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
                 NodeField(text: $setup.url, placeholder: "https://…/cchouse-base-arm64.tar.zst")
-                NodeField(text: $setup.sha256, placeholder: "SHA-256（可选，建议填写 Release 页公布的值）")
-                    .disabled(setup.usesOfficialSHA256)
+                // The official URL's hash is pinned in the app: no field to show or edit.
+                if !setup.usesOfficialSHA256 {
+                    NodeField(text: $setup.sha256, placeholder: "SHA-256（可选，建议填写发布页公布的值）")
+                }
             }
             if let p = setup.downloadProblem {
-                // Empty URL is a choice to make (import or paste a link), not an error.
                 Text(p).font(.system(size: 12)).foregroundStyle(setup.needsSource ? Palette.amber : Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if setup.usesOfficialSHA256 {
-                Text("官方底包：下载后强制校验内置的 SHA-256").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
             }
-            let resume = setup.resumable
-            Button { setup.startDownload(resume: true) } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: resume == nil ? "arrow.down.circle" : "arrow.clockwise.circle").font(.system(size: 12.5, weight: .semibold))
-                    Text(resume.map { r in r.receivedBytes.map { "继续下载（已下载 \(BaseSetup.mb($0))）" } ?? "继续下载" } ?? "下载并安装")
+            HStack(spacing: 8) {
+                if setup.url.trimmingCharacters(in: .whitespacesAndNewlines) != BaseSetup.defaultURL, !BaseSetup.defaultURL.isEmpty {
+                    Button("恢复官方地址") { setup.url = BaseSetup.defaultURL; setup.sha256 = "" }.buttonStyle(.cc)
                 }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(CCButtonStyle(kind: .primary, large: true))
-            .disabled(setup.downloadProblem != nil)
-            if resume != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("上次下载已中断，可从断点继续；完成后仍会完整校验 SHA-256。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("从头下载") { setup.startDownload(resume: false) }
-                        .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Palette.accent)
-                        .disabled(setup.downloadProblem != nil)
+                if setup.resumable != nil {
+                    Button("从头下载") { setup.startDownload(resume: false) }.buttonStyle(.cc).disabled(setup.downloadProblem != nil)
                 }
-            }
-
-            HStack(spacing: 10) {
-                Rectangle().fill(Palette.hairline2).frame(height: 0.5)
-                Text("或").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
-                Rectangle().fill(Palette.hairline2).frame(height: 0.5)
-            }
-            .padding(.vertical, 2)
-
-            Button { setup.chooseImport() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.and.arrow.down").font(.system(size: 12.5, weight: .semibold))
-                    Text("导入本地底包…")
+                if setup.needsSource {
+                    Button("下载") { setup.startDownload(resume: true) }.buttonStyle(.cc).disabled(setup.downloadProblem != nil)
                 }
-                .frame(maxWidth: .infinity)
+                Spacer(minLength: 0)
+                Button { setup.chooseImport() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.and.arrow.down").font(.system(size: 11.5, weight: .semibold))
+                        Text("导入本地运行环境…")
+                    }
+                }
+                .buttonStyle(.cc)
             }
-            .buttonStyle(CCButtonStyle(kind: .normal, large: true))
-            Text("支持 .tar.zst 压缩包，或含 debian13-arm64.raw / .efi / manifest.json 的底包文件夹。安装前校验 manifest 能力与 SHA-256。")
+            Text("可导入已下载的 .tar.zst 文件或解压后的文件夹；安装前同样会完整校验。")
                 .font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
 
-            if case .failed(let msg) = setup.state { ErrorNote(text: msg) }
+/// A failure in plain words, with the technical reason folded underneath (for bug reports).
+struct FailureNote: View {
+    let message: String
+    let detail: String?
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ErrorNote(text: message)
+            if let detail, !detail.isEmpty {
+                DisclosureGroup(isExpanded: $open) {
+                    Text(detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    Text("详细原因").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                }
+                .tint(Palette.ink3)
+            }
         }
     }
 }

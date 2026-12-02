@@ -104,7 +104,7 @@ final class BaseCapabilityTests: XCTestCase {
             XCTAssertThrowsError(try store.create(id: AccountID("nat")!, displayName: "n", tier: .light, network: .hostDirect,
                                                   node: nil, secret: nil, probe: nil)) { error in
                 guard case AccountStore.StoreError.baseTooOld = error else { return XCTFail("\(error)") }
-                XCTAssertEqual("\(error)", "当前底包版本过旧，请先在 cchouse 偏好设置中更新系统底包以支持本机网络模式")
+                XCTAssertEqual("\(error)", "当前运行环境版本过旧，请先在 cchouse 偏好设置中更新运行环境以支持本机网络模式")
             }
             XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(AccountID("nat")!).path))
         }

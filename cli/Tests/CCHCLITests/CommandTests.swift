@@ -113,11 +113,12 @@ final class CommandTests: XCTestCase {
     }
 
     func testAutoLaunchPassesCCHouseHome() {
-        XCTAssertEqual(AppLauncher.openArguments(environment: [:]), ["-g", "-b", "com.cchouse.app"])
-        XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": ""]), ["-g", "-b", "com.cchouse.app"])
+        let flag = ["--env", "CCH_LAUNCHED_BY_CLI=1"]
+        XCTAssertEqual(AppLauncher.openArguments(environment: [:]), ["-g"] + flag + ["-b", "com.cchouse.app"])
+        XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": ""]), ["-g"] + flag + ["-b", "com.cchouse.app"])
         // A custom HOME gets its own instance (-n) and the variable via --env (open does not inherit env).
         XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": "/tmp/x y"]),
-                       ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/x y", "-b", "com.cchouse.app"])
+                       ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/x y"] + flag + ["-b", "com.cchouse.app"])
     }
 
     func testOfflineAccountListedAsOffline() {
@@ -126,15 +127,90 @@ final class CommandTests: XCTestCase {
     }
 
     func testUnsharedCwdNotice() {
-        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，将在客机家目录运行")
+        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在账号环境的家目录（~）运行")
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: nil, guestCwd: nil))
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "", guestCwd: nil))
+        // The app's own explanation wins (home directory, credential folder, "n").
+        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x", guestCwd: nil, serverNotice: "「~」是你的整个家目录"), "「~」是你的整个家目录")
+        XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app", serverNotice: ""))
     }
 
-    func testAttachHintMentionsWindowAndTimeout() {
-        XCTAssertTrue(AttachHint.waitingForApproval.contains("cchouse 窗口"))
-        XCTAssertTrue(AttachHint.waitingForApproval.contains("自动拒绝"))
+    func testAttachHintNoLongerMentionsAWindow() {
+        XCTAssertEqual(AttachHint.waitingForBoot, "正在启动账号环境…")
+        XCTAssertFalse(AttachHint.waitingForBoot.contains("窗口"))
         XCTAssertLessThanOrEqual(AttachHint.delay, 3)
+    }
+
+    // MARK: v0.1.2 「共享当前目录？[Y/n]」
+
+    func testSharePromptAnswers() {
+        for yes in ["", "\n", "y", "Y", "yes", " YES ", "是", "好", "共享"] { XCTAssertTrue(SharePrompt.accepts(yes), yes) }
+        for no in [nil, "n", "N", "no", "否", "q", "yy"] as [String?] { XCTAssertFalse(SharePrompt.accepts(no), no ?? "EOF") }
+        let q = SharePrompt.question(path: "~/code/app", account: "work")
+        XCTAssertTrue(q.contains("~/code/app") && q.contains("work") && q.hasSuffix("[Y/n] "), q)
+        let ni = SharePrompt.nonInteractive(path: "~/code/app", account: "work")
+        XCTAssertTrue(ni.contains("不是交互式终端") && ni.contains("项目文件夹"), ni)
+    }
+
+    func testAttachRequestCarriesShareAnswer() throws {
+        let identity = FolderIdentity(dev: 16_777_234, ino: UInt64(Int64.max) + 7)
+        let cmd = Command.attach(id("cc01"), exec: ["claude"])
+        for share in [AttachShare.ask, .skip, .allow(identity)] {
+            let req = try XCTUnwrap(cmd.request(cols: 80, rows: 24, cwd: "/Users/x/code", share: share))
+            XCTAssertEqual(try ControlRequest.parse(req.line()).get(), req)
+            guard case .attach(_, _, _, let cwd, _, let sent) = req else { return XCTFail("\(req)") }
+            XCTAssertEqual(sent, share)
+            XCTAssertEqual(cwd, share == .skip ? nil : "/Users/x/code")
+        }
+        // Default: ask (no share field on the wire).
+        let first = try XCTUnwrap(cmd.request(cols: 80, rows: 24, cwd: "/x"))
+        XCTAssertFalse(String(decoding: first.line(), as: UTF8.self).contains("share"))
+        let decline = SharePrompt.reply("n", identity: identity)
+        let retry = Command.claudeAttach(id("cc01"), args: ["-c"], cols: 80, rows: 24, cwd: "/x", share: decline)
+        XCTAssertEqual(try ControlRequest.parse(retry.line()).get(),
+                       .attach(id("cc01"), cols: 80, rows: 24, cwd: nil, exec: ["claude", "-c"], share: .skip))
+        XCTAssertEqual(SharePrompt.reply("y", identity: identity), .allow(identity))
+    }
+
+    /// `folder_unshared` becomes a typed error carrying what `cch` needs to ask and retry.
+    func testFolderUnsharedResponseIsTyped() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cch-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("c.sock").path
+        let lfd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in raw.copyBytes(from: Array(path.utf8)); raw[path.utf8.count] = 0 }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        listen(lfd, 2)
+        defer { close(lfd) }
+        let identity = FolderIdentity(dev: 1, ino: 42)
+        let served = expectation(description: "server")
+        Thread.detachNewThread {
+            for reply in [ControlResponse.error("当前目录未共享", code: "folder_unshared",
+                                                extra: ["folder_path": "~/code/app", "share_token": AttachShare.token(identity)]),
+                          ControlResponse.error("当前目录未共享", code: "folder_unshared", extra: ["folder_path": "~/code/app"])] {
+                let c = accept(lfd, nil, nil)
+                var b: UInt8 = 0
+                while read(c, &b, 1) == 1, b != 0x0A {}
+                IO.writeAll(c, reply)
+                close(c)
+            }
+            served.fulfill()
+        }
+        let req = ControlRequest.attach(id("cc01"), cols: 80, rows: 24, cwd: "/Users/x/code/app", exec: [])
+        XCTAssertThrowsError(try ControlConnection(path: path).request(req)) { e in
+            guard case ClientError.folderUnshared(let p, let i, _) = e else { return XCTFail("\(e)") }
+            XCTAssertEqual(p, "~/code/app")
+            XCTAssertEqual(i, identity)
+        }
+        // No usable token: a plain server error (never an `allow` with a made-up identity).
+        XCTAssertThrowsError(try ControlConnection(path: path).request(req)) { e in
+            guard case ClientError.server(_, let code) = e else { return XCTFail("\(e)") }
+            XCTAssertEqual(code, "folder_unshared")
+        }
+        wait(for: [served], timeout: 5)
     }
 }

@@ -18,13 +18,13 @@
 
 ### 方式一：下载 `.dmg` 双击安装（最简单，推荐）
 1. 点这里打开下载页：**[前往 Releases 下载最新 `.dmg` →](https://github.com/nana-fox/cchouse/releases/latest)**
-2. 下载 `cchouse-v0.1.1-arm64.dmg` 并双击打开。
-3. 把 **cchouse** 图标拖进旁边的 **应用程序（Applications）** 文件夹，双击就能直接打开。
+2. 下载 `cchouse-v0.1.2-arm64.dmg` 并双击打开。
+3. 把 **cchouse** 图标拖进旁边的 **应用程序（Applications）** 文件夹，双击即可打开。
 
-> 已通过 Apple 官方签名公证，双击即开，不会弹“无法验证开发者”拦截窗。
+> 已通过 Apple Developer ID 签名与官方公证，不会触发“无法验证开发者”拦截（首次打开时按 macOS 常规提示点一下「打开」即可）。
 
 ### 方式二：终端一行命令自动装好
-打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App 和 `cch` 命令并打开）：
+打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App，并可按提示开启 `cch` 命令行工具）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
@@ -34,19 +34,18 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 
 ## 装完怎么用？（3 步上手）
 
-### 第 1 步：点一下「下载底包」（仅第一次）
-第一次打开 **cchouse**，点击界面上的 **获取系统底包 → 下载**（约 577 MB，支持断网续传）。
+### 第 1 步：准备运行环境（仅第一次）
+第一次打开 **cchouse**，点一下 **开始下载**（约 577 MB，断网可自动续传）。
 只需下载这一次，之后不管新建多少个账号，几秒钟就能建好。
 
-### 第 2 步：点「新建账号」
-给账号起个名字（比如 `work` 或 `personal`），然后选一种联网方式：
-- **没有代理节点？** 直接选 **本机网络**，立刻就能用上全部功能；以后有了节点随时可以一键切换。
-- **有独立代理节点？** 选 **固定节点（推荐）**，把你的节点链接（`vless://`、`trojan://`、`ss://`、`socks5://`）粘进去即可。软件会自动检测网络是否通畅、会不会漏本机 IP。
+### 第 2 步：新建账号
+给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
+- **没有代理节点？** 直接选 **先用本机网络**，立刻就能用上全部功能；以后有了节点随时可以一键绑定。
+- **有独立代理节点？** 选 **绑定固定节点（更安全）**，把你的节点链接（`vless://`、`trojan://`、`ss://`、`socks5://`）粘进去即可。软件会自动检测网络是否通畅、会不会漏本机 IP。
 
-### 第 3 步：登录 Claude，开始写代码
-1. 点顶部的 **浏览器**，像平时一样登录你的 Claude 账号。
-2. 回到 **概览** 页，点 **共享目录 → 添加**，选你要写代码的本机项目文件夹。
-3. 点顶部的 **终端**，输入 `claude` 回车——第一次运行会自动从 Anthropic 官方装好 Claude Code，装完直接开用！
+### 第 3 步：在终端登录 Claude Code，开始写代码
+1. 点 **打开终端**（或概览页里的 **在终端中登录**），输入 `claude` 回车——首次运行会自动从 Anthropic 官方安装 Claude Code，并自动拉起内置隔离浏览器完成授权，授权完自动切回终端。
+2. 在 **概览** 页点 **项目文件夹 → 添加**，选你要写代码的本机项目文件夹，即可在终端里直接读写。
 
 <p align="center">
   <img src="docs/screenshots/terminal.png" alt="cchouse 内置终端运行 Claude Code" width="900">
@@ -73,16 +72,16 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 常见疑问
 
 **Q：占多少硬盘空间？**
-- 公共底包下载约 **577 MB**（解压后约 1.5–2 GB）。
+- 共享运行环境下载约 **577 MB**（解压后约 1.5–2 GB）。
 - 每多建一个账号采用 Mac 原生克隆技术，不会重复占满几 GB，只占该账号新增文件的空间。随时可在 **偏好设置（`⌘,`）** 里查看空间占用。
 
 **Q：以后升级新版本，旧账号会丢吗？**
-- 不会。升级后在账号概览页点 **升级环境**，会自动保留你的 Claude Code 登录态、共享文件夹和固定节点配置（内置浏览器重新登录一下即可）。
+- 不会。升级新版 App 后，如果有新版运行环境，概览页顶部会自动提示更新；更新后点账号的 **升级环境**，会自动保留你的 Claude Code 登录态、共享文件夹和固定节点配置（内置浏览器重新登录一下即可）。
 
 **Q：不想用了怎么彻底卸载？**
 1. 退出 **cchouse**（`⌘Q`）。
 2. 把「应用程序」里的 **cchouse** 拖进废纸篓。
-3. 如需把所有账号环境和底包一起清掉，删除 `~/Library/Application Support/cchouse` 文件夹即可（如果装过命令行工具，再删掉 `~/.local/bin/cch` 或 `/usr/local/bin/cch`）。
+3. 如需把所有账号环境和运行环境一起清掉，删除 `~/Library/Application Support/cchouse` 与 `~/.cchouse`（如果装过命令行工具，再删掉 `~/.local/bin/cch` 或 `/usr/local/bin/cch`）。
 - 卸载**绝不会删除**你自己 Mac 上的项目代码。
 
 ---
@@ -105,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 - **本地 `0600` 密钥存储**：代理链接与凭据仅以 `0600` 权限原子写入 `$CCHOUSE_HOME/secrets/<账号ID>.json`，绝不写入 `config.json`、日志、`argv`、诊断包或客机磁盘。
 - **固定节点 vs. 本机网络（`VZNAT`）**：
   - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS），断网 ≤1 秒撤流。
-  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（界面以橙色圆点与顶部横幅提示），随时可升级为固定节点。
+  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
 - **SSH 登录**：公开底包不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
 - **老数据目录守卫**：`~/Library/Application Support/cchouse/` 带 `layout-version` 标记；遇到无标记非空目录或老 `cchouse-cli` 布局会直接拒绝启动，绝不覆盖数据。

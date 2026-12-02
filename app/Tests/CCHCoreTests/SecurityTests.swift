@@ -403,6 +403,35 @@ final class FolderTOCTOUTests: XCTestCase {
         }
     }
 
+    func testSystemAndDataVolumeRejectEvenAnAcknowledgedPin() throws {
+        for path in ["/System", "/System/Volumes", "/System/Volumes/Data"] {
+            let snapshot = try FolderPolicy.inspect(path)
+            let folder = FolderPolicy.makeFolder(snapshot, existing: [], sensitiveAck: true)
+            XCTAssertEqual(FolderPolicy.warning(for: snapshot, home: home, dataRoot: "/nonexistent-data"), .systemRoot)
+            XCTAssertThrowsError(try FolderPolicy.revalidate(snapshot, allowWarning: true, home: home, dataRoot: "/nonexistent-data")) {
+                XCTAssertEqual($0 as? FolderCheckError, .blocked(.systemRoot))
+            }
+            XCTAssertThrowsError(try FolderPolicy.pin(folder, home: home, dataRoot: "/nonexistent-data")) {
+                XCTAssertEqual($0 as? FolderCheckError, .blocked(.systemRoot))
+            }
+        }
+    }
+
+    func testFirmlinkIdentityDetectsDataRootAndCredentialAncestry() throws {
+        try FileManager.default.createDirectory(atPath: home + "/.ssh", withIntermediateDirectories: true)
+        let alias = "/System/Volumes/Data" + home
+        guard let physical = try? FolderPolicy.inspect(alias), physical.realPath == alias else {
+            throw XCTSkip("The test home has no separate Data volume spelling")
+        }
+        XCTAssertEqual(physical.identity, try FolderPolicy.inspect(home).identity)
+        let data = alias + "/future/cchouse"
+        XCTAssertTrue(FolderPolicy.overlapsDataRoot(home, dataRoot: data))
+        XCTAssertEqual(FolderPolicy.warning(for: home, home: alias, dataRoot: data), .dataDirectory)
+        XCTAssertEqual(FolderPolicy.warning(for: home, home: alias, dataRoot: "/nonexistent-data"), .homeDirectory)
+        XCTAssertEqual(FolderPolicy.warning(for: home + "/.ssh", home: alias, dataRoot: "/nonexistent-data"), .sensitive("~/.ssh"))
+        XCTAssertNil(FolderPolicy.warning(for: proj, home: alias, dataRoot: data))
+    }
+
     func testIdentityPersistsInConfigJSON() throws {
         let f = FolderPolicy.makeFolder(try FolderPolicy.inspect(proj), existing: [], sensitiveAck: true)
         let data = try JSONEncoder().encode(f)

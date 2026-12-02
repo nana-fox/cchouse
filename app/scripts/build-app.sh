@@ -61,6 +61,12 @@ cp "$(cd "$ROOT/cli" && swift build -c release --arch arm64 --show-bin-path)/cch
 cp "$LIB_DIR/cch-nethelper" "$OUT/Contents/Resources/bin/cch-nethelper"
 cp "$XRAY_DIR/xray" "$OUT/Contents/Resources/bin/xray"
 
+# Swift and Rust linkers can leave the build machine's absolute paths in their symbol/debug maps.
+# Strip the generated copies before signing so the finished bundle passes the artifact privacy gate.
+for f in "$OUT/Contents/MacOS/cchouse" "$OUT/Contents/Resources/bin/cch" "$OUT/Contents/Resources/bin/cch-nethelper"; do
+  if codesign --display "$f" >/dev/null 2>&1; then codesign --remove-signature "$f"; fi
+  /usr/bin/strip -S -x "$f"
+done
 for f in "$OUT/Contents/Resources/bin/"*; do
   codesign --force --sign - --options runtime "$f"
 done

@@ -86,6 +86,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var baseOutdated: Bool
     /// `manifest.json` version of the installed base (nil when absent / unreadable).
     @Published private(set) var baseVersion: String?
+    /// The runtime environment built into this app (Info.plist) is newer than the installed one (P0-8).
+    @Published private(set) var baseUpdateAvailable = false
     /// 获取系统底包 (download / import) — shared by the main onboarding page and the sheet.
     private(set) var baseSetup: BaseSetup!
     /// Installed base identity, for 「升级环境」 offers (BaseUpgradePolicy).
@@ -106,7 +108,6 @@ final class AppModel: ObservableObject {
     private var clipboardTimer: Timer?
     private var clipboard = ClipboardBridge()
     private var oauthTimer: Timer?
-    private let folderPrompter = FolderAccessPrompter()
     private var wakeObserver: NSObjectProtocol?
     /// Fires whenever any runtime changes (menu bar extra, sidebar dots).
     let anyChange = PassthroughSubject<Void, Never>()
@@ -131,8 +132,13 @@ final class AppModel: ObservableObject {
         baseAvailable = store.baseAvailable
         baseOutdated = Self.outdated(store)
         baseVersion = Self.version(store)
-        let loaded = store.loadAllReporting()
-        runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
+        baseUpdateAvailable = Self.officialUpdate(store)
+        var loaded = store.loadAllReporting()
+        var clipboardMigrationError: Error?
+        do { global = try store.migrateClipboardOptOut(global, accounts: &loaded) }
+        catch { clipboardMigrationError = error }
+        let legacyClipboardDisabled = !global.clipboardSync
+        runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store, legacyClipboardDisabled: legacyClipboardDisabled) }
         runtimes.forEach(wire)
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
@@ -141,26 +147,33 @@ final class AppModel: ObservableObject {
         store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }
         var recovered: [String] = []
         if !recovery.rolledBack.isEmpty {
-            recovered.append("上次「升级环境」未完成，已自动回滚到升级前的环境（Claude Code 登录态保留）："
+            recovered.append("上次「升级环境」没有完成，已自动恢复到升级前（Claude Code 登录态保留）："
                              + recovery.rolledBack.map(\.rawValue).joined(separator: "、"))
         }
         if !recovery.completed.isEmpty {
-            recovered.append("上次「升级环境」已校验通过，已完成收尾：" + recovery.completed.map(\.rawValue).joined(separator: "、"))
+            recovered.append("上次「升级环境」已完成收尾：" + recovery.completed.map(\.rawValue).joined(separator: "、"))
         }
         if !recovery.failed.isEmpty {
             // These accounts stay marked and are not loaded (a half-swapped disk is never booted).
             recovered.append("以下账号的升级回滚失败，暂不加载（升级前的磁盘保留在账号目录 .upgrade-old 中）：\n"
                              + recovery.failed.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
         }
-        if !recovered.isEmpty { dialog = .error(recovered.joined(separator: "\n\n")) }
+        // Only what still needs the user (an account that could not be loaded) is a dialog; an
+        // automatic recovery that worked is a toast once the window is up.
+        var blocking = recovered.filter { $0.hasPrefix("以下账号") }
+        let informational = recovered.filter { !$0.hasPrefix("以下账号") }
         if !loaded.failures.isEmpty {
-            let text = "以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
-            dialog = .error(recovered.isEmpty ? text : recovered.joined(separator: "\n\n") + "\n\n" + text)
+            blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
+        }
+        if let error = loaded.enumerationError { blocking.append("账号列表无法读取：\(error)") }
+        if clipboardMigrationError != nil { blocking.append("剪贴板设置暂未迁移，同步仍关闭。请重启 cchouse 重试。") }
+        if !blocking.isEmpty { dialog = .error(blocking.joined(separator: "\n\n")) }
+        if !informational.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.showToast(informational.joined(separator: "；"), duration: 6)
+            }
         }
         NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
-        folderPrompter.onTimeout = { [weak self] r in
-            self?.showToast("「\((r.snapshot.realPath as NSString).lastPathComponent)」超时未确认，已拒绝")
-        }
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
         clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
@@ -186,7 +199,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Removes run/control.sock on quit so the CLI sees "not running" immediately.
-    func shutdownControl() { folderPrompter.denyAll(); control?.stop(); control = nil }
+    func shutdownControl() { control?.stop(); control = nil }
 
     var selected: AccountRuntime? { runtimes.first { $0.id == selectedID } }
     func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
@@ -210,10 +223,39 @@ final class AppModel: ObservableObject {
         baseAvailable = store.baseAvailable
         baseOutdated = Self.outdated(store)
         baseVersion = Self.version(store)
+        baseUpdateAvailable = Self.officialUpdate(store)
     }
 
-    /// The main window shows 「获取系统底包」 instead of the welcome card.
+    /// The main window shows 「准备运行环境」 instead of the welcome card.
     var baseNeedsSetup: Bool { !baseAvailable || baseOutdated }
+
+    /// 「+ 新建账号」 / ⌘N: a new account clones the runtime environment, so it needs a usable one (P0-2).
+    var canCreateAccount: Bool { Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup) }
+    nonisolated static func canCreateAccount(baseNeedsSetup: Bool) -> Bool { !baseNeedsSetup }
+
+    /// Opens the new-account wizard, or (no usable runtime environment yet) the runtime setup instead.
+    func newAccount(prefill: String? = nil) {
+        guard canCreateAccount else {
+            AppDelegate.shared?.showMainWindow()
+            sheet = baseAvailable ? .baseSetup : nil // first run: the main page itself is the setup screen
+            return
+        }
+        sheet = .newAccount(prefill: prefill)
+    }
+
+    /// 「有新版运行环境」 → 下载更新: the runtime sheet, download started right away (official URL).
+    func updateBase() {
+        sheet = .baseSetup
+        baseSetup.url = BaseSetup.defaultURL
+        baseSetup.sha256 = ""
+        baseSetup.startDownload(resume: true)
+    }
+
+    private static func officialUpdate(_ store: AccountStore) -> Bool {
+        store.baseAvailable && BaseFreshness.officialUpdateAvailable(
+            officialSHA256: BaseSetup.officialSHA256, officialVersion: BaseSetup.officialVersion,
+            installedArchiveSHA256: store.baseArchiveSHA256, installedVersion: version(store))
+    }
 
     private static func outdated(_ store: AccountStore) -> Bool {
         store.baseAvailable && !store.baseCapabilities.isSuperset(of: BaseManifest.required)
@@ -228,7 +270,7 @@ final class AppModel: ObservableObject {
     private func baseInstalled(_ release: BaseManifest.Release) {
         refreshBase()
         if sheet?.id == Sheet.baseSetup.id { sheet = nil }
-        showToast("系统底包已就绪（\(release.version)）")
+        showToast("运行环境已就绪（\(release.version)）")
     }
 
     // MARK: cch CLI
@@ -324,7 +366,7 @@ final class AppModel: ObservableObject {
     // MARK: accounts
 
     func added(_ config: AccountConfig) -> AccountRuntime {
-        let rt = AccountRuntime(config: config, store: store)
+        let rt = AccountRuntime(config: config, store: store, legacyClipboardDisabled: !global.clipboardSync)
         wire(rt)
         runtimes.append(rt)
         selectedID = rt.id
@@ -333,6 +375,11 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: default account (`cch claude`)
+
+    /// ★默认 / 设为默认 only matter to `cch claude`: shown with 2+ accounts and the `cch` command installed.
+    var showsDefaultControls: Bool { Self.showsDefaultControls(accounts: runtimes.count, cliInstalled: cliInstalled) }
+    nonisolated static func showsDefaultControls(accounts: Int, cliInstalled: Bool) -> Bool { accounts >= 2 && cliInstalled }
+    var cliInstalled: Bool { if case .installed = cliStatus { return true }; return false }
 
     var defaultID: AccountID? { global.defaultAccount.flatMap { id in runtime(id)?.id } }
     func isDefault(_ rt: AccountRuntime) -> Bool { defaultID == rt.id }
@@ -403,7 +450,7 @@ final class AppModel: ObservableObject {
                 // A fresh clone carries the current base's capabilities (share root, host_direct DHCP).
                 rt.config = try self.store.reset(rt.id)
                 self.resetting = nil
-                self.tab = .browser
+                self.tab = .overview
                 rt.start { r in if case .success = r { self.showToast("\(rt.config.displayName) 已重置") } }
             } catch {
                 self.resetting = nil
@@ -469,7 +516,7 @@ final class AppModel: ObservableObject {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "选择"
-        panel.message = "选择要共享给 \(rt.config.displayName) 的项目文件夹（客机内为 ~/share/<别名>）"
+        panel.message = "选择要共享给 \(rt.config.displayName) 的项目文件夹（账号环境内为 ~/share/<别名>）"
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard let self, resp == .OK, let url = panel.url else { completion(nil); return }
             do {
@@ -526,21 +573,12 @@ final class AppModel: ObservableObject {
         })
     }
 
-    /// CLI `cch <account>` from an unshared directory → 允许访问文件夹？ (standalone window, queued,
-    /// auto-deny on timeout). `reply(true)` only if the folder was re-verified and saved.
-    func askFolderAccess(_ snap: FolderSnapshot, runtime rt: AccountRuntime, reply: @escaping (Bool) -> Void) {
-        folderPrompter.enqueue(.init(snapshot: snap, accountName: rt.config.displayName) { [weak self] ok in
-            guard ok, let self else { reply(false); return }
-            reply(self.addFolder(snap, to: rt))
-        })
-    }
-
     // MARK: toast
 
-    func showToast(_ message: String, undo: (() -> Void)? = nil) {
+    func showToast(_ message: String, undo: (() -> Void)? = nil, duration: TimeInterval? = nil) {
         toast = Toast(message: message, undo: undo)
         toastTimer?.invalidate()
-        toastTimer = mainTimer(withTimeInterval: undo == nil ? 2.2 : 4.5, repeats: false) { [weak self] _ in
+        toastTimer = mainTimer(withTimeInterval: duration ?? (undo == nil ? 2.2 : 4.5), repeats: false) { [weak self] _ in
             self?.toast = nil
         }
     }
@@ -548,7 +586,7 @@ final class AppModel: ObservableObject {
     // MARK: clipboard bridge (vsock only, foreground account only)
 
     private func context(for rt: AccountRuntime) -> ClipboardPolicy.Context {
-        ClipboardPolicy.Context(syncEnabled: global.clipboardSync && rt.config.clipboardSync,
+        ClipboardPolicy.Context(syncEnabled: rt.clipboardSyncEnabled,
                                 appActive: NSApp.isActive,
                                 windowKey: AppDelegate.shared?.window?.isKeyWindow ?? false,
                                 isSelectedAccount: selectedID == rt.id,
@@ -564,7 +602,7 @@ final class AppModel: ObservableObject {
         case .none:
             completion?()
         case .tooLarge:
-            showToast("剪贴板内容编码后超过 1 MiB，未同步到客机"); completion?()
+            showToast("剪贴板内容编码后超过 1 MiB，未同步到账号环境"); completion?()
         case .send(let req):
             rt.guest.send(req, timeout: 2) { _ in completion?() }
         }
@@ -637,6 +675,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 「在终端中登录」: the terminal runs `claude`; its OAuth link opens in this account's browser
+    /// (`oauth_url` above) and `watchOAuth` returns to the terminal once the login lands.
+    func loginInTerminal(_ rt: AccountRuntime) {
+        selectedID = rt.id
+        rt.terminal.run("claude")
+        setTab(.terminal)
+    }
+
     func cancelOAuth() { oauthPending = nil; oauthDone = nil; oauthTimer?.invalidate() }
 
     /// Links clicked in the built-in terminal open in the guest browser.
@@ -666,7 +712,6 @@ final class AppModel: ObservableObject {
     // MARK: prefs & quit
 
     func setTier(_ t: SizeTier) { global.defaultTier = t; store.saveState(global) }
-    func setClipboardSync(_ on: Bool) { global.clipboardSync = on; store.saveState(global) }
 
     func stopAll(completion: @escaping () -> Void) {
         let live = runtimes.filter { $0.vmState != .stopped }

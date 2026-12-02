@@ -44,10 +44,10 @@ extension BaseManifest {
 
         public var description: String {
             switch self {
-            case .unreadable: return "底包里的 manifest.json 无法解析"
-            case .missing(let field): return "底包 manifest.json 缺少校验信息（\(field)）"
+            case .unreadable: return "运行环境里的 manifest.json 无法解析"
+            case .missing(let field): return "运行环境 manifest.json 缺少校验信息（\(field)）"
             case .lacksCapabilities(let names):
-                return "底包版本过旧，缺少必需能力（\(names.joined(separator: "、"))），请使用新版底包"
+                return "运行环境版本过旧，缺少必需能力（\(names.joined(separator: "、"))），请使用新版运行环境"
             }
         }
     }

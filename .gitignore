@@ -18,3 +18,5 @@ target/
 .spike-cache/
 app/.cache/
 .runtime-qa*/
+
+.runtime/

@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
 
-root = Path(sys.argv[1])
+source = Path(sys.argv[1])
 dispatcher = r'''#!/usr/bin/env python3
 import json, os, shutil, sys
 from pathlib import Path
@@ -25,6 +27,8 @@ elif tool == 'lipo':
     print('arm64')
 elif tool == 'ditto':
     shutil.copytree(*args)
+    if os.environ.get('TEST_LEAK_AFTER_COPY') == '1':
+        (Path(args[1]) / 'Contents/Resources/copy-note.txt').write_text('/Users/' + 'bundle-fixture/private')
 elif tool == 'hdiutil' and args[0] == 'create':
     payload = Path(args[args.index('-srcfolder') + 1])
     assert (payload / 'Applications').readlink() == Path('/Applications')
@@ -46,6 +50,12 @@ elif tool == 'spctl':
 
 with tempfile.TemporaryDirectory() as directory:
     temp = Path(directory)
+    root = temp / 'repo'
+    (root / 'scripts').mkdir(parents=True)
+    for name in ('scripts/build-dmg.sh', 'scripts/privacy-audit.sh', 'scripts/privacy-audit.py',
+                 'LICENSE', 'THIRD_PARTY_NOTICES.md'):
+        shutil.copy2(source / name, root / name)
+    subprocess.run(['git', 'init', '-q', root], check=True)
     tools = temp / 'tools'
     tools.mkdir()
     runner = tools / 'dispatch'
@@ -78,6 +88,50 @@ with tempfile.TemporaryDirectory() as directory:
         dmg = out / 'cchouse-v0.1.1-arm64.dmg'
         digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
         assert (out / 'SHA256SUMS').read_text() == base_line + f'{digest}  {dmg.name}\n'
+
+    violation = root / 'README.md'
+    violation.write_text('fixture' + '@' + 'outlook.com\n')
+    result, output, events = run('privacy violation', CCH_ALLOW_ADHOC='1')
+    assert result.returncode != 0 and not events and not list(output.glob('*.dmg'))
+    assert 'worktree:README.md:1: personal-email' in result.stdout
+    assert 'privacy audit failed; packaging stopped' in result.stderr
+    assert {file.name for file in output.iterdir()} == {'SHA256SUMS'}
+    assert (output / 'SHA256SUMS').read_text() == base_line
+    violation.unlink()
+
+    def assert_bundle_blocked(case, prefix, path, kind, value, **env):
+        result, output, events = run(case, CCH_ALLOW_ADHOC='1', **env)
+        assert result.returncode != 0, (case, result.stderr)
+        assert any(line.startswith(f'{prefix}:{path}:') and line.endswith(f': {kind}')
+                   for line in result.stdout.splitlines()), result.stdout
+        assert value not in result.stdout + result.stderr
+        assert 'staged App privacy audit failed' in result.stderr
+        assert any(event[0] == 'ditto' for event in events)
+        assert not any(event[0] in ('hdiutil', 'xcrun') or event[:2] == ['codesign', '--force'] for event in events)
+        assert {file.name for file in output.iterdir()} == {'SHA256SUMS'}
+        assert (output / 'SHA256SUMS').read_text() == base_line
+
+    sample_home = '/Users/' + 'bundle-fixture/private'
+    resource = 'Contents/Resources/note.txt'
+    (app / resource).write_text(sample_home)
+    assert_bundle_blocked('bundle text', 'bundle', resource, 'personal-home-path', sample_home)
+    (app / resource).unlink()
+    localized = 'Contents/Resources/Localizable.strings'
+    (app / localized).write_text(sample_home, encoding='utf-16')
+    assert_bundle_blocked('UTF-16 text', 'bundle', localized, 'personal-home-path', sample_home)
+    (app / localized).unlink()
+    password = 'Q9rx' * 8
+    settings = 'Contents/Resources/settings.plist'
+    (app / settings).write_bytes(plistlib.dumps({'Settings': [{'password': password}]}, fmt=plistlib.FMT_BINARY))
+    assert_bundle_blocked('binary plist', 'bundle', settings, 'credential', password)
+    (app / settings).unlink()
+    token = 'ghp_' + 's' * 24
+    helper = 'Contents/Resources/bin/cch'
+    (app / helper).write_bytes(bytes.fromhex('cffaedfe') + b'\0' + token.encode() + b'\0')
+    assert_bundle_blocked('Mach-O strings', 'bundle strings', helper, 'credential', token)
+    (app / helper).write_bytes(b'fixture')
+    assert_bundle_blocked('staged copy', 'bundle', 'Contents/Resources/copy-note.txt',
+                          'personal-home-path', sample_home, TEST_LEAK_AFTER_COPY='1')
 
     identity = 'Developer ID Application: Fixture'
     for case, config in [
@@ -123,5 +177,5 @@ with tempfile.TemporaryDirectory() as directory:
     result, output, events = run('wrong certificate', TEST_DENY_CERT='1', **signing)
     assert result.returncode != 0 and not list(output.glob('*.dmg'))
     assert all(event[0] not in ('hdiutil', 'xcrun') for event in events)
-print('build-dmg: default refusal, ad-hoc opt-in, Developer ID requirement, notarization order, and Gatekeeper refusal passed')
+print('build-dmg: repository and staged bundle privacy gates, signing, notarization, and Gatekeeper refusal passed')
 PY

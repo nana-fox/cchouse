@@ -71,6 +71,22 @@ public enum BaseUpgradePolicy {
     }
 }
 
+/// 「有新版运行环境」: does the runtime environment built into this app (Info.plist `CCHBaseURL` /
+/// `CCHBaseSHA256` / optional `CCHBaseVersion`) differ from the installed one?
+public enum BaseFreshness {
+    /// - installedArchiveSHA: recorded at install time (`base/.archive-sha256`); nil for folder imports
+    ///   and bases installed before v0.1.2.
+    /// - Returns true only when the difference is certain: a recorded archive hash that differs from the
+    ///   official one, or (without a record) an official manifest version greater than the installed one.
+    public static func officialUpdateAvailable(officialSHA256: String?, officialVersion: String?,
+                                               installedArchiveSHA256: String?, installedVersion: String?) -> Bool {
+        guard let official = officialSHA256.flatMap(BaseManifest.normalizeSHA256) else { return false }
+        if let installed = installedArchiveSHA256.flatMap(BaseManifest.normalizeSHA256) { return installed != official }
+        guard let want = officialVersion, !want.isEmpty, let have = installedVersion, !have.isEmpty else { return false }
+        return want.compare(have, options: .numeric) == .orderedDescending
+    }
+}
+
 /// Scrubs free text (logs, error strings, routing tables) for the diagnostics bundle: proxy links,
 /// credentials-looking tokens, e-mails, home paths and public IP addresses never survive.
 public struct Redactor: Sendable {
@@ -172,7 +188,7 @@ public enum DiagnosticFields {
             ("dns", ["dns", "解析"]),
             ("auth", ["认证", "auth", "密码", "password"]),
             ("network", ["断网", "网络", "network", "connection", "连接"]),
-            ("vm", ["虚拟机", "virtualization", "vz", "磁盘", "disk"]),
+            ("vm", ["虚拟机", "异常停止", "未运行", "virtualization", "vz", "磁盘", "disk"]),
         ]
         for (code, keys) in table where keys.contains(where: { m.contains($0) }) { return code }
         return "other"

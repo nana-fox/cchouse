@@ -5,7 +5,19 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 G="$HERE/scripts/m1-gate.sh"; K="$HERE/scripts/m1-gate-kit.py"
 BIN="$HERE/app/build/cchouse.app/Contents/Resources/bin"
-T="$(mktemp -d)"; trap 'kill $SAMPLER 2>/dev/null; rm -rf "$T"' EXIT; SAMPLER=""
+T="$(mktemp -d)" || exit 1
+SAMPLER=""
+cleanup() {
+  if [ -n "$SAMPLER" ]; then
+    kill "$SAMPLER" 2>/dev/null
+    wait "$SAMPLER" 2>/dev/null
+  fi
+  rm -rf -- "$T"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 pass=0; failn=0
 ok() { pass=$((pass + 1)); }
 bad() { echo "FAIL: $*" >&2; failn=$((failn + 1)); }

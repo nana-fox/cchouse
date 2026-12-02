@@ -102,18 +102,18 @@ final class BaseResumeTests: XCTestCase {
 
 final class RedactorTests: XCTestCase {
     func testScrubsCredentialsAndPublicAddresses() {
-        let r = Redactor(literals: ["/Users/sample-person", "sample-person"])
+        let r = Redactor(literals: ["/Users/example", "example"])
         let input = """
         node vless://11111111-2222-4333-8444-555555555555@203.0.113.10:443?security=reality&pbk=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo&sid=0a1b#n
-        mail someone@example.com home /Users/sample-person/Projects/x and /Users/another/y
+        mail someone@example.com home /Users/example/Projects/x and /Users/alice/y
         exit 198.51.100.23 gw 192.168.1.1 lan 10.98.0.2/24 mask 255.255.255.0 cgnat 100.72.1.2 lo 127.0.0.1
         v6 2001:db8::8a2e:370:7334 lo ::1 at 12:30:45 sha \(String(repeating: "0f", count: 32))
         password=hunter2-secret token: QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5
         https://user:pass@example.net/path
         """
         let out = r.redact(input)
-        for leak in ["vless://", "11111111-2222", "203.0.113.10", "QUJDREVG", "someone@example.com", "sample-person",
-                     "/Users/another", "198.51.100.23", "2001:db8", "hunter2", "user:pass"] {
+        for leak in ["vless://", "11111111-2222", "203.0.113.10", "QUJDREVG", "someone@example.com", "example",
+                     "/Users/alice", "198.51.100.23", "2001:db8", "hunter2", "user:pass"] {
             XCTAssertFalse(out.contains(leak), "leaked \(leak) in:\n\(out)")
         }
         for kept in ["192.168.1.1", "10.98.0.2/24", "255.255.255.0", "100.72.1.2", "127.0.0.1", "::1", "12:30:45",
@@ -139,9 +139,9 @@ final class DiagnosticsExportTests: XCTestCase {
         try installBase(store, disk: "disk", version: "13.20261130.0800")
         // Extra / malformed manifest fields must not survive the allow-list.
         var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: store.paths.baseManifest)) as? [String: Any])
-        manifest["builder"] = "/Users/sample-person/build on 192.168.77.1 pw=Zq9x"
-        manifest["claude_code_version"] = "2.0.0 (sample-person)"
-        manifest["capabilities"] = ["share_bind", "netmode_dhcp", "display_scale", "/Users/sample-person", "gw 192.168.77.1"]
+        manifest["builder"] = "/Users/example/build on 192.168.77.1 pw=Zq9x"
+        manifest["claude_code_version"] = "2.0.0 (example-user)"
+        manifest["capabilities"] = ["share_bind", "netmode_dhcp", "display_scale", "/Users/example", "gw 192.168.77.1"]
         manifest["release_policy"] = ["requires_reset": false, "note": "Zq9x"]
         try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
 
@@ -164,7 +164,7 @@ final class DiagnosticsExportTests: XCTestCase {
             network: .fixedNode,
             proxy: .init(mode: "single", proto: "vless", endpointLabel: "VLESS · \(nodeHost):8443", keychainRef: "cchouse.proxy.cc01"),
             lastProbe: .init(ip: exitIP, location: "Synthetic City", isp: "Synthetic ISP", latencyMs: 88, checkedAt: Date()),
-            sharedFolders: [.init(id: "f1", hostPath: "/Users/sample-person/secret-project", guestMount: "/home/claude/share/secret-project")],
+            sharedFolders: [.init(id: "f1", hostPath: "/Users/example/secret-project", guestMount: "/home/claude/share/secret-project")],
             machineIdB64: "AAAA", guestCapabilities: [.shareBind, .netmodeDHCP], baseVersion: "13.20261130.0800")
         try store.save(config)
         try Data("2026-12-01T00:00:00Z xray: 连接上游失败\n2026-12-01T00:00:01Z xray: 已退出 (status 23)\n2026-12-01T00:00:02Z xray: \(password)\nleaked \(link) \(password)\n".utf8)
@@ -174,12 +174,12 @@ final class DiagnosticsExportTests: XCTestCase {
         var exporter = DiagnosticsExporter(
             paths: store.paths,
             accounts: [.init(config: config, vmState: "running", netConnected: false,
-                             lastError: "出口 IP 已变化（\(exitIP) → 192.0.2.9）\(ssLink) /Users/sample-person/secret-project 网关 192.168.77.1 pw=Zq9x",
-                             claudeLoggedIn: true, claudePlan: "Claude Max · sample-person's Workspace",
+                             lastError: "出口 IP 已变化（\(exitIP) → 192.0.2.9）\(ssLink) /Users/example/secret-project 网关 192.168.77.1 pw=Zq9x",
+                             claudeLoggedIn: true, claudePlan: "Claude Max · example-user's Workspace",
                              upgradeAvailable: false)],
             secretStore: .file, appVersion: "0.1.1", appBuild: "2",
             screens: [(2, CGSize(width: 1512, height: 982))])
-        exporter.redactor = Redactor(literals: ["/Users/sample-person", "sample-person"])
+        exporter.redactor = Redactor(literals: ["/Users/example", "example-user"])
         exporter.routingTable = { "default            \(exitIP)        UGScg          en0\ndefault  192.168.77.1  UGScIg  en1\n10.0.0/8  link#20  UCS  utun3\n" }
         let zip = work.appendingPathComponent("diag.zip")
         try exporter.export(to: zip)
@@ -207,7 +207,7 @@ final class DiagnosticsExportTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.contains("secrets") || $0.contains("console") || $0.contains("config.json") }, "\(names)")
 
         for needle in [uuid, password, pbk, nodeHost, exitIP, "192.0.2.9", email, "vless://", "ss://", "YWVzLTI1Ni1nY206",
-                       "sample-person", "secret-project", "Synthetic City", "Synthetic ISP", "personal-", "02:11:22:33:44:55",
+                       "example-user", "secret-project", "Synthetic City", "Synthetic ISP", "personal-", "02:11:22:33:44:55",
                        "cchouse.proxy.cc01", "192.168.77.1", "Zq9x", "/Users/", "Workspace", "2.0.0", "builder", "\"note\""] {
             XCTAssertEqual(text.components(separatedBy: needle).count - 1, 0, "diagnostics leaked \(needle)")
         }

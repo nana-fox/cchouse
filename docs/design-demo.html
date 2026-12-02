@@ -895,7 +895,7 @@ const state = {
       id: 'sandbox', name: 'sandbox', netMode: 'nat', status: 'running', disconnected: false, retryCount: 1,
       ip: '本机网络', city: '本机网络 · 未隔离 IP', isp: 'Mac 直连（VZNAT）', mode: '本机网络',
       lastCheckTime: '刚刚', activeDir: '~/share/projects', extTermCount: 0,
-      claude: { loggedIn: true, email: 'sandbox.dev@outlook.com', plan: 'Pro', updated: '10 分钟前', h5: 24, h5Reset: '3h 40m 后重置', d7: 19, d7Reset: '周日重置' },
+      claude: { loggedIn: true, email: 'sandbox@example.com', plan: 'Pro', updated: '10 分钟前', h5: 24, h5Reset: '3h 40m 后重置', d7: 19, d7Reset: '周日重置' },
       folders: [
         { alias: 'projects', host: '~/projects' }
       ],
@@ -1193,7 +1193,7 @@ function render() {
                 <span style="font-size:13px;color:var(--ink-2)">${isOffline ? '配置固定节点后即可登录 Claude' : '尚未登录 Claude'}</span>
                 ${isOffline
                   ? `<button class="btn sm" onclick="openWizard('configure')">先配置节点</button>`
-                  : `<button class="btn sm primary" onclick="setTab('browser')">去登录</button>`
+                  : `<button class="btn sm primary" onclick="setTab('terminal')">在终端中登录</button>`
                 }
               </div>
             `}
@@ -1578,32 +1578,34 @@ function baseCardHTML() {
   const job = state.baseJob;
   let body;
   if (job && !job.failed) {
-    const titles = { download: '正在下载系统底包', extract: '正在解压系统底包', verify: '正在校验完整性（SHA-256）' };
-    const detail = job.phase === 'download' ? `${Math.round(job.pct * 612)} MB / 612 MB` : `${Math.round(job.pct * 100)}%`;
+    const titles = { download: '正在下载运行环境', extract: '正在解压运行环境', verify: '正在校验完整性' };
+    const detail = job.phase === 'download' ? `${Math.round(job.pct * 577)} MB / 577 MB` : `${Math.round(job.pct * 100)}%`;
     body = `
       <div class="base-prog-head"><b>${titles[job.phase]}</b><span>${detail}</span></div>
       <div class="prog"><div style="width:${(job.pct * 100).toFixed(1)}%"></div></div>
-      <div class="base-prog-foot"><span>校验通过前不会改动现有底包；取消不会留下任何文件。</span><button class="btn sm" onclick="cancelBaseJob()">取消</button></div>`;
+      <div class="base-prog-foot"><span>首次启动需要下载一次；中途取消可稍后自动续传。</span><button class="btn sm" onclick="cancelBaseJob()">取消</button></div>`;
   } else {
     body = `
       <div class="base-form">
-        <div class="field">
-          <label>从链接下载</label>
-          <input id="baseUrl" value="${BASE_URL}" spellcheck="false">
-          <input id="baseSha" placeholder="SHA-256（可选，建议填写 Release 页公布的值）" spellcheck="false">
-        </div>
-        <button class="btn primary lg" style="width:100%;justify-content:center" onclick="startBaseJob('download')">下载并安装</button>
-        <div class="base-or">或</div>
-        <button class="btn lg" style="width:100%;justify-content:center" onclick="startBaseJob('import')">导入本地底包…</button>
-        <p class="base-hint">支持 .tar.zst 压缩包，或含 debian13-arm64.raw / .efi / manifest.json 的底包文件夹。安装前校验 manifest 能力与 SHA-256。</p>
+        <button class="btn primary lg" style="width:100%;justify-content:center" onclick="startBaseJob('download')">开始下载（约 577 MB）</button>
         ${job && job.failed ? `<div class="note-box red">${job.failed}</div>` : ''}
+        <details style="margin-top:10px;font-size:12px;color:var(--ink-3)">
+          <summary style="cursor:pointer;user-select:none">高级选项（镜像地址 / 离线导入）</summary>
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
+            <div class="field" style="margin:0">
+              <label>自定义下载链接</label>
+              <input id="baseUrl" value="${BASE_URL}" spellcheck="false">
+            </div>
+            <button class="btn sm" style="width:100%;justify-content:center" onclick="startBaseJob('import')">导入本地运行环境…</button>
+          </div>
+        </details>
       </div>`;
   }
   return `
     <div class="welcome-card base-card">
       <div class="welcome-emblem"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5 9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg></div>
-      <h2>获取系统底包</h2>
-      <p>所有账号共用的 Debian 13 隔离环境，只需安装一次，之后新建账号秒级克隆。底包不含任何个人信息；Claude Code 会在账号首次联网时自动安装。</p>
+      <h2>准备运行环境</h2>
+      <p>首次使用需要下载约 577 MB 的隔离运行环境，只需一次；之后每个账号几秒就能建好。</p>
       ${body}
     </div>`;
 }
@@ -1760,11 +1762,10 @@ function renderWizStep1() {
   if (isNew) {
     bodyHTML += `
       <div class="mode-tabs">
-        <button class="mode-tab ${wiz.netMode==='fixed'?'active':''}" onclick="setWizNetMode('fixed')">固定节点（推荐）</button>
-        <button class="mode-tab ${wiz.netMode==='offline'?'active':''}" onclick="setWizNetMode('offline')">暂不配置（离线）</button>
-        <button class="mode-tab ${wiz.netMode==='nat'?'active':''}" onclick="setWizNetMode('nat')">本机网络（未隔离 IP）</button>
+        <button class="mode-tab ${wiz.netMode==='nat'?'active':''}" onclick="setWizNetMode('nat')">先用本机网络</button>
+        <button class="mode-tab ${wiz.netMode==='fixed'?'active':''}" onclick="setWizNetMode('fixed')">绑定固定节点（更安全）</button>
       </div>
-      <div class="field"><label>名称</label><input value="${wiz.name}" placeholder="cc01" oninput="wiz.name=this.value"></div>
+      <div class="field"><label>名称</label><input value="${wiz.name}" placeholder="例如：工作号" oninput="wiz.name=this.value"></div>
     `;
   }
 

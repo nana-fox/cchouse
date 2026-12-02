@@ -70,43 +70,54 @@ if ! WORK="$(make_work)" || ! valid_work "$WORK"; then
 fi
 readonly WORK
 safe_rm_work() { # deletes WORK only if it still is exactly our temp dir
-  if valid_work "$WORK"; then rm -rf -- "$WORK"
-  else echo "m1-gate: refusing to delete unexpected work path" >&2; fi
+  if valid_work "$WORK" && rm -rf -- "$WORK"; then return 0; fi
+  echo "m1-gate: could not safely remove the temporary work directory" >&2
+  return 1
 }
 
-REPORT_DIR="${CCH_GATE_REPORT_DIR:-${TMPDIR:-/tmp}/cch-gate-reports}"
+CALLER_TMP="${TMPDIR:-/tmp}"
+REPORT_DIR="${CCH_GATE_REPORT_DIR:-$CALLER_TMP/cch-gate-reports}"
 REPORT="$REPORT_DIR/m1-gate-$STAMP.md"
 CCHOUSE_HOME="$WORK/home"   # exported only inside L2 (unit tests resolve the default root themselves)
 ACCT="gate01"        # fixed_node
 ACCT_OFF="gate02"    # offline
 ACCT_NAT="gate03"    # host_direct (only seeded when the base has netmode_dhcp)
-PIDS=()
+TLS_PID=""
 APP_PID=""
 FAILS=0 BLOCKED=0 PASSES=0
 SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
 GATE_EXIT_IP=""
 
-cleanup() {
-  local rc=$?
-  if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
-    local a
-    for a in "$ACCT" "$ACCT_OFF" "$ACCT_NAT"; do
-      [ -x "$BIN/cch" ] && timeout_run 30 "$BIN/cch" stop "$a" >/dev/null 2>&1
-    done
-    kill "$APP_PID" 2>/dev/null
-    for _ in $(seq 1 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
-    kill -9 "$APP_PID" 2>/dev/null
+stop_tls() {
+  if [ -n "$TLS_PID" ]; then
+    kill "$TLS_PID" 2>/dev/null
+    wait "$TLS_PID" 2>/dev/null
+    TLS_PID=""
   fi
-  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
-  sleep 0.3
-  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill -9 "$p" 2>/dev/null; done
-  # Children of the app (xray) that were started with this CCHOUSE_HOME.
-  valid_work "$WORK" && pkill -f "$WORK/" 2>/dev/null
-  safe_rm_work
+}
+
+cleanup() {
+  local rc=$? _
+  trap '' HUP INT TERM
+  stop_tls
+  if [ -n "$APP_PID" ]; then
+    # The app handles TERM by stopping its VMs. The private process group also covers its helpers.
+    kill -TERM "$APP_PID" 2>/dev/null
+    for _ in $(seq 1 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
+    kill -KILL -- "-$APP_PID" 2>/dev/null || kill -KILL "$APP_PID" 2>/dev/null
+    wait "$APP_PID" 2>/dev/null
+  fi
+  safe_rm_work || { [ "$rc" -ne 0 ] || rc=1; }
   exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Test/build subprocesses may leave temporary files when interrupted. Keep them under the EXIT trap.
+export TMPDIR="$WORK/tmp/"
+mkdir -p "$TMPDIR" || exit 1
 
 mkdir -p "$REPORT_DIR" 2>/dev/null
 
@@ -242,12 +253,12 @@ run_l1() {
   local tport; tport="$(free_port)"
   if openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 1 \
        -keyout "$WORK/n4.key" -out "$WORK/n4.crt" >/dev/null 2>&1; then
-    kit tls-server "$tport" "$WORK/n4.crt" "$WORK/n4.key" >/dev/null 2>&1 &
-    local tpid=$!; PIDS+=("$tpid")
+    python3 -I "$KIT" tls-server "$tport" "$WORK/n4.crt" "$WORK/n4.key" >/dev/null 2>&1 &
+    TLS_PID=$!
     sleep 0.5
     r="$(printf '{"exit":"vless://00000000-0000-4000-8000-000000000000@127.0.0.1:%s?security=reality&sni=localhost&pbk=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw&sid=01&fp=chrome&type=tcp&flow=xtls-rprx-vision"}' "$tport" |
       session stdin probe-exit)"
-    kill "$tpid" 2>/dev/null
+    stop_tls
     if [ "$(jget start_ok <<<"$r")" = True ]; then
       expect_code "N4 REALITY 公钥错误（探测结果，经 xray 证据归类）" tls_handshake_failed "$(jget results.0.refined <<<"$r")"
       expect_code "N4 xray-diagnostic 归类" tls_handshake_failed "$(jget diag <<<"$r")"
@@ -355,7 +366,7 @@ run_l2() {
   [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 ${APP}（先跑 L0）"; return; }
   local base="${CCH_GATE_BASE:-}"
   if [ -z "$base" ]; then
-    base="$(ls -dt "$ROOT"/guest-image/out* "${TMPDIR:-/tmp}"/claude-*/cch-smoke/base /tmp/claude-*/cch-smoke/base 2>/dev/null |
+    base="$(ls -dt "$ROOT"/guest-image/out* "$CALLER_TMP"/claude-*/cch-smoke/base /tmp/claude-*/cch-smoke/base 2>/dev/null |
       while read -r d; do [ -f "$d/debian13-arm64.raw" ] && echo "$d" && break; done)"
   fi
   case "$base" in *"Application Support/cchouse"*|*cchouse-cli*) fail "CCH_GATE_BASE 不能指向 cchouse 数据目录或其备份"; return ;; esac
@@ -391,7 +402,8 @@ run_l2() {
     pass "offline 账号无节点、无 secrets 文件"
   else fail "offline 账号带有节点或 secrets 文件"; fi
 
-  "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
+  python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
+    "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
   APP_PID=$!
   local i
   for ((i = 0; i < 150; i++)); do [ -S "$CCHOUSE_HOME/run/control.sock" ] && break; sleep 0.2; done

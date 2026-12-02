@@ -68,13 +68,16 @@ struct SidebarView: View {
                     }
                 }
             }
-            Button { model.sheet = .newAccount(prefill: nil) } label: {
+            Button { model.newAccount() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .medium))
                     Text("新建账号")
                 }
             }
             .buttonStyle(SidebarAddButtonStyle())
+            // Every account is cloned from the runtime environment: none can be created before it is ready.
+            .disabled(!model.canCreateAccount)
+            .help(model.canCreateAccount ? "新建账号（⌘N）" : "请先准备运行环境")
             .padding(.top, 10)
         }
         .padding(.top, 11).padding(.horizontal, 10).padding(.bottom, 12)
@@ -102,7 +105,7 @@ struct SidebarRow: View {
                         .tracking(-0.1)
                         .foregroundStyle(Palette.ink)
                         .lineLimit(1)
-                    if model.isDefault(rt) { DefaultPill() }
+                    if model.showsDefaultControls, model.isDefault(rt) { DefaultPill() }
                 }
                 Text(rt.sidebarSubtitle)
                     .font(.system(size: 11.5))
@@ -129,7 +132,7 @@ struct SidebarRow: View {
         .contextMenu {
             Button(rt.vmState == .stopped ? "启动" : "关机") { model.powerToggle(rt) }
             Button("打开浏览器") { model.selectedID = rt.id; model.setTab(.browser) }
-            if !model.isDefault(rt) { Button("设为默认账号") { model.setDefault(rt) } }
+            if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认账号") { model.setDefault(rt) } }
         }
     }
 }
@@ -144,8 +147,6 @@ struct WorkspaceView: View {
             ToolbarView(rt: rt)
             if rt.showsDisconnect {
                 DisconnectBanner(rt: rt)
-            } else if rt.isHostDirectLive {
-                NATBanner(rt: rt)
             }
             if !rt.showsDisconnect, model.oauthPending == rt.id || model.oauthDone == rt.id {
                 // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
@@ -190,7 +191,7 @@ struct ToolbarView: View {
                     StatusDot(color: rt.dotColor)
                     Text(rt.statusLabel).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 }
-                .foregroundStyle(rt.showsDisconnect ? Palette.red : (rt.isHostDirectLive ? Palette.amber : Palette.ink2))
+                .foregroundStyle(rt.showsDisconnect ? Palette.red : Palette.ink2)
             }
             .frame(minWidth: 185, alignment: .leading)
 
@@ -201,7 +202,7 @@ struct ToolbarView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
-                DefaultTagButton(rt: rt)
+                if model.showsDefaultControls { DefaultTagButton(rt: rt) }
                 Toggle("", isOn: Binding(get: { rt.vmState == .running || rt.vmState == .starting },
                                          set: { _ in model.powerToggle(rt) }))
                     .toggleStyle(.switch)
@@ -291,16 +292,14 @@ struct MoreMenu: View {
         .help("更多")
         .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 1) {
-                MoreMenuRow(title: "复制终端命令", code: "cch \(rt.id.rawValue)") {
-                    open = false
-                    copy("cch \(rt.id)")
+                if model.cliInstalled {
+                    MoreMenuRow(title: "复制终端命令", code: "cch \(rt.id.rawValue)") {
+                        open = false
+                        copy("cch \(rt.id)")
+                    }
+                    Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
                 }
-                MoreMenuRow(title: "复制 SSH 命令", code: "ssh cch-\(rt.id.rawValue)") {
-                    open = false
-                    copy("ssh -o ProxyCommand='cch ssh-proxy \(rt.id)' -o StrictHostKeyChecking=accept-new claude@cch-\(rt.id)")
-                }
-                Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
-                if !model.isDefault(rt) {
+                if model.showsDefaultControls, !model.isDefault(rt) {
                     MoreMenuRow(title: "设为默认账号", code: "cch claude") {
                         open = false
                         model.setDefault(rt)
@@ -419,7 +418,7 @@ struct DefaultTagButton: View {
                 .padding(.horizontal, 9)
                 .frame(height: 24)
                 .background(Capsule().fill(Palette.accentSoft))
-                .help("宿主机 cch claude 默认使用该账号")
+                .help("在你的 Mac 终端里运行 cch claude 时使用这个账号")
             } else {
                 Button { model.setDefault(rt) } label: {
                     Text("设为默认")
@@ -434,35 +433,10 @@ struct DefaultTagButton: View {
                 .buttonStyle(.plain)
                 .onHover { hovered = $0 }
                 .animation(.easeOut(duration: 0.12), value: hovered)
-                .help("设为宿主机 cch claude 默认目标")
+                .help("在你的 Mac 终端里运行 cch claude 时使用这个账号")
             }
         }
         .fixedSize()
-    }
-}
-
-/// `.nat-banner`: running on the Mac's own network (VZNAT) — files/environment isolated, egress IP not.
-struct NATBanner: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var rt: AccountRuntime
-
-    var body: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 8) {
-                WarnIcon()
-                (Text("当前使用本机网络（未隔离出口 IP）").bold().foregroundColor(Palette.natStrong)
-                 + Text(" · 仅隔离文件与环境，升级后将锁定零直连"))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 8)
-            Button("升级为固定节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.ccAmber)
-        }
-        .font(.system(size: 12.5))
-        .foregroundStyle(Palette.natText)
-        .padding(.horizontal, 22).padding(.vertical, 9)
-        .background(Palette.natBg)
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.natBorder).frame(height: 0.5) }
     }
 }
 
@@ -561,14 +535,14 @@ struct WelcomeView: View {
                 .foregroundStyle(Palette.ink)
                 .padding(.bottom, 8)
 
-            Text("每个账号拥有独立隔离环境与固定出口 IP，也支持先建离线环境或本机网络，随时升级锁定零直连。")
+            Text("每个账号都是一个独立的隔离环境。可以先用你的 Mac 的网络几秒建好，之后随时绑定固定节点（出口 IP 固定、零直连）。")
                 .font(.system(size: 13))
                 .foregroundStyle(Palette.ink2)
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 24)
 
-            Button { model.sheet = .newAccount(prefill: nil) } label: {
+            Button { model.newAccount() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12.5, weight: .semibold))
                     Text("新建第一个账号")

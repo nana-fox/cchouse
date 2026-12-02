@@ -20,6 +20,7 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown option: $1" ;;
   esac
 done
+(cd "$ROOT" && "$ROOT/scripts/privacy-audit.sh") || die 'privacy audit failed; packaging stopped'
 [ "$(uname -s)" = Darwin ] || die 'macOS required'
 identity="${CODESIGN_IDENTITY:--}"
 profile="${NOTARY_PROFILE:-}"
@@ -49,9 +50,11 @@ sum_lock="$out/.SHA256SUMS.lock"
 locked=no
 published=no
 cleanup() {
-  if [ "$published" = yes ]; then rm -f -- "$out/$name"; fi
-  if [ "$locked" = yes ]; then rmdir "$sum_lock"; fi
-  rm -rf -- "$work"
+  local status=$?
+  if [ "$published" = yes ]; then rm -f -- "$out/$name" || status=1; fi
+  if [ "$locked" = yes ]; then rmdir "$sum_lock" || status=1; fi
+  rm -rf -- "$work" || status=1
+  exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -59,6 +62,7 @@ trap 'exit 143' TERM HUP
 mkdir "$work/payload"
 stage_app="$work/payload/cchouse.app"
 ditto "$app" "$stage_app"
+"$ROOT/scripts/privacy-audit.sh" --bundle "$stage_app" || die 'staged App privacy audit failed; packaging stopped'
 ln -s /Applications "$work/payload/Applications"
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$work/payload/"
 

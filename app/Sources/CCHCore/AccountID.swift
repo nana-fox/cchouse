@@ -32,6 +32,32 @@ public struct AccountID: Hashable, Codable, Sendable, CustomStringConvertible, C
         return AccountID(String(out.prefix(32)).trimmingCharacters(in: CharacterSet(charactersIn: "-")))
     }
 
+    /// The ID for a new account named `displayName` (any language): the name transliterated to Latin
+    /// (「工作号」 → `gong-zuo-hao`), deduplicated against `taken` (`-2`, `-3`, …); `account-N` when
+    /// nothing usable remains (emoji, empty).
+    public static func make(forDisplayName displayName: String, taken: Set<String>) -> AccountID {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let latin = trimmed.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false) ?? trimmed
+        if let base = slug(from: latin) ?? slug(from: trimmed) {
+            if !taken.contains(base.rawValue) { return base }
+            for n in 2...999 {
+                let suffix = "-\(n)"
+                var head = String(base.rawValue.prefix(32 - suffix.count))
+                while head.hasSuffix("-") { head.removeLast() }
+                if let id = AccountID(head + suffix), !taken.contains(id.rawValue) { return id }
+            }
+        }
+        return fallback(taken: taken)
+    }
+
+    /// `account-1`, `account-2`, … — the first one not in `taken`.
+    public static func fallback(taken: Set<String>) -> AccountID {
+        var n = 1
+        while taken.contains("account-\(n)") { n += 1 }
+        return AccountID("account-\(n)")!
+    }
+
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         guard AccountID.isValid(raw) else {

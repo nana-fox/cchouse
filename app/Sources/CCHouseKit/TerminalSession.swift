@@ -44,6 +44,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private var attempt = 0
     private var decoder = PTYFrameDecoder()
     private var size = (cols: 120, rows: 36)
+    /// Typed into the next session once it opens (`run` before the PTY is up). Internal for tests.
+    private(set) var pendingInput: Data?
 
     lazy var view: TerminalView = {
         let v = TerminalView(frame: NSRect(x: 0, y: 0, width: 900, height: 560),
@@ -103,6 +105,17 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
             }
         }
         write(.open(cols: size.cols, rows: size.rows, cwd: cwd, cmd: []))
+        if let pending = pendingInput {
+            pendingInput = nil
+            write(.data(pending)) // the PTY buffers it until the shell reads its first line
+        }
+    }
+
+    /// Types `command` + Enter into the shell (「在终端中登录」 runs `claude`): now if the session is
+    /// live, else as soon as it opens. Ctrl-U first clears anything half-typed on the prompt.
+    func run(_ command: String) {
+        let bytes = Data(("\u{15}" + command + "\r").utf8)
+        if isLive { write(.data(bytes)) } else { pendingInput = bytes }
     }
 
     private func handle(_ f: PTYFrame) {
@@ -130,6 +143,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         l?.tearDown()
         isLive = false
         connecting = false
+        pendingInput = nil
     }
 
     /// Directory picker: change the live shell's directory (or open there).
@@ -189,7 +203,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     /// OSC 52 from guest programs: only into the host pasteboard while this terminal is in front.
     func clipboardCopy(source: TerminalView, content: Data) {
-        guard NSApp.isActive, source.window?.isKeyWindow == true, runtime?.config.clipboardSync == true,
+        guard NSApp.isActive, source.window?.isKeyWindow == true, runtime?.clipboardSyncEnabled == true,
               content.count <= GuestProtocol.clipboardMax, let text = String(data: content, encoding: .utf8) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

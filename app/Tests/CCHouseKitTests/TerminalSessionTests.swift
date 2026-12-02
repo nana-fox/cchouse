@@ -125,6 +125,30 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(frames.last?.payload, Data("cd '/mnt/share/it'\\''s'\r".utf8))
     }
 
+    /// 「在终端中登录」: `claude` typed before the session is up is sent right after the open frame,
+    /// once; while live it goes straight out; closing drops anything still queued.
+    func testRunQueuesUntilOpenThenSendsOnce() {
+        start()
+        session.run("claude")
+        XCTAssertNotNil(session.pendingInput)
+        adopt()
+        let frames = waitFrames(2)
+        XCTAssertEqual(frames.map(\.kind), [.open, .data])
+        XCTAssertEqual(frames.last?.payload, Data("\u{15}claude\r".utf8))
+        XCTAssertNil(session.pendingInput)
+        session.run("claude -c")
+        XCTAssertEqual(waitFrames(1).first?.payload, Data("\u{15}claude -c\r".utf8))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(drainPeer().isEmpty, "queued command must not be sent twice")
+    }
+
+    func testCloseDropsQueuedCommand() {
+        start()
+        session.run("claude")
+        session.close()
+        XCTAssertNil(session.pendingInput)
+    }
+
     func testCloseReleasesOnceAndNeverWritesAgain() {
         start()
         adopt()

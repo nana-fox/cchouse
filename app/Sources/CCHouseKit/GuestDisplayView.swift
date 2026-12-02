@@ -48,7 +48,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     private var scroll = ScrollMapper()
     private var flushScheduled = false
     /// Host-side GuestChannel failures (not an answer from guestd): never a reason to fall back for good.
-    private static let transientErrors: Set<String> = ["客机尚未就绪", "客机响应超时", "客机连接已断开", "写入失败"]
+    private static let transientErrors: Set<String> = ["账号环境尚未就绪", "账号环境响应超时", "账号环境连接已断开", "写入失败"]
 
     /// Precise deltas (trackpad, Magic Mouse, incl. the momentum phase) go to guestd's uinput hi-res
     /// wheel over vsock 1024 (`{"op":"scroll"}`); if that op is unavailable they are accumulated and

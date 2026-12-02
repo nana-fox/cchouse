@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install a GitHub Release without altering cchouse's data directory or shell profile.
+# Install a GitHub Release. Change the login-shell PATH only with terminal consent.
 set -eu
 
 repo=nana-fox/cchouse
@@ -40,7 +40,10 @@ cleanup() {
     fi
     [ -z "$staging" ] || rm -rf -- "$staging"
   fi
-  if [ "$mounted" = yes ] && ! hdiutil detach "$mountpoint" -force >/dev/null 2>&1; then
+  # A failed attach can leave no mount. Only retain the work directory if it may still be mounted.
+  if [ "$mounted" = yes ] && ! hdiutil detach "$mountpoint" -force >/dev/null 2>&1 &&
+     ! { work_device=$(stat -f %d "$work") && mount_device=$(stat -f %d "$mountpoint") &&
+         [ "$work_device" = "$mount_device" ]; } 2>/dev/null; then
     note "未能卸载安装镜像，请在访达中推出 ${mountpoint}。"
     [ "$status" != 0 ] || status=1
   else
@@ -196,12 +199,91 @@ else
     *) note "未能安装 ${link}，可从 App 偏好设置安装命令行工具。" ;;
   esac
 fi
-case ":${PATH:-}:" in
-  *":$bin:"*) ;;
-  *) note '如需在终端运行 cch，请将 export PATH="$HOME/.local/bin:$PATH" 加到 shell 配置。' ;;
-esac
+path_export='export PATH="$HOME/.local/bin:$PATH"'
+add_login_path() {
+  /usr/bin/perl - "$HOME" "$path_export" <<'PERL'
+use strict;
+use warnings;
+use Errno qw(ENOENT);
+use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW O_NONBLOCK LOCK_EX :mode);
+use File::Temp qw(tempfile);
+
+my ($home, $line) = @ARGV;
+my $dir_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+my $dir;
+sysopen($dir, "/", $dir_flags) && chdir($dir) or die "home directory";
+die "home directory" unless $home =~ m{\A/};
+for my $part (grep { length } split m{/}, $home) {
+    die "home directory" if $part eq "." || $part eq "..";
+    my $next;
+    sysopen($next, $part, $dir_flags) && chdir($next) or die "home directory";
+    $dir = $next;
+}
+flock($dir, LOCK_EX) or die "profile lock";
+
+my $profile = ".zprofile";
+my $content = "";
+my @original;
+if (sysopen(my $input, $profile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+    @original = stat($input);
+    die "invalid profile" unless @original && S_ISREG($original[2]) && $original[4] == $>;
+    while (1) {
+        my $length = read($input, my $chunk, 8192);
+        defined $length or die "profile read";
+        last unless $length;
+        $content .= $chunk;
+    }
+    close($input) or die "profile read";
+} elsif ($! != ENOENT) {
+    die "profile open";
+}
+exit 0 if $content =~ /^[ \t]*\Q$line\E(?:[ \t]+\#[^\n]*)?[ \t\r]*$/m;
+
+my ($output, $stage) = tempfile(".cch-zprofile.XXXXXX", DIR => ".", UNLINK => 1);
+my $separator = length($content) && $content !~ /\n\z/ ? "\n" : "";
+print {$output} $content, $separator, "$line\n" or die "profile write";
+close($output) or die "profile write";
+if (@original) {
+    chmod($original[2] & 0777, $stage) or die "profile permissions";
+    my @current = lstat($profile);
+    for my $field (0, 1, 2, 4, 5, 7, 9, 10) {
+        die "profile changed" unless @current && $current[$field] == $original[$field];
+    }
+    rename($stage, $profile) or die "profile replace";
+} else {
+    link($stage, $profile) or die "profile create";
+}
+PERL
+}
 
 hdiutil detach "$mountpoint" >/dev/null 2>&1 || die '无法卸载安装镜像。'
 mounted=no
 printf 'cchouse %s 已安装到 %s\n' "$version" "$target"
-open "$target" || die '已安装，但无法自动打开 App。'
+path_hint=no
+case ":${PATH:-}:" in
+  *":$bin:"*) ;;
+  *)
+    path_hint=yes
+    if answer=$(
+      {
+        printf '%s ' '是否将 ~/.local/bin 加入 ~/.zprofile，以便直接运行 cch？[Y/n]' >&3 &&
+          IFS= read -r reply <&3 && printf '%s' "$reply"
+      } 2>/dev/null 3<>/dev/tty
+    ); then
+      case "$answer" in
+        ''|y|Y)
+          if add_login_path 2>/dev/null; then
+            path_hint=no
+            note '已确认 ~/.zprofile 中的 PATH 设置。请打开新的终端窗口运行 cch。'
+          else
+            note '无法安全更新 ~/.zprofile。'
+          fi ;;
+      esac
+    fi ;;
+esac
+open_status=0
+open "$target" || { open_status=1; note '已安装，但无法自动打开 App。'; }
+if [ "$path_hint" = yes ]; then
+  note "请在终端执行 → $path_export"
+fi
+exit "$open_status"

@@ -141,21 +141,22 @@ final class ControlServer {
         case .stop:
             let accepted = rt.stop { self.finish(fd, ControlResponse.ok(["state": "stopped"])) }
             if !accepted { finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? "正在升级环境", code: "busy")) }
-        case .attach(_, let cols, let rows, let cwd, let exec):
-            resolveCwd(cwd, rt: rt, model: model) { guestCwd, denied in
-                if denied {
-                    self.finish(fd, ControlResponse.error("该文件夹未授权给 \(rt.id)", code: "folder_denied")); return
-                }
-                self.withRunningVM(rt) { vm in
-                    guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
-                    Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 60) { r in
-                        switch r {
-                        case .failure(let e): self.finish(fd, ControlResponse.error("终端服务不可用：\(e.localizedDescription)", code: "guest_unavailable"))
-                        case .success(let conn):
-                            let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
-                            open.withUnsafeBytes { _ = write(conn.fileDescriptor, $0.baseAddress!, $0.count) }
-                            self.bridge(client: fd, conn: conn, rt: rt, response: ControlResponse.ok(["cwd": guestCwd ?? NSNull()]))
-                        }
+        case .attach(_, let cols, let rows, let cwd, let exec, let share):
+            let guestCwd: String?, notice: String?
+            switch resolveCwd(cwd, share: share, rt: rt, model: model) {
+            case .success(let r): (guestCwd, notice) = r
+            case .failure(let e): finish(fd, e.data); return
+            }
+            withRunningVM(rt) { vm in
+                guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
+                Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 60) { r in
+                    switch r {
+                    case .failure(let e): self.finish(fd, ControlResponse.error("终端服务不可用：\(e.localizedDescription)", code: "guest_unavailable"))
+                    case .success(let conn):
+                        let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
+                        open.withUnsafeBytes { _ = write(conn.fileDescriptor, $0.baseAddress!, $0.count) }
+                        self.bridge(client: fd, conn: conn, rt: rt,
+                                    response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]))
                     }
                 }
             }
@@ -181,7 +182,7 @@ final class ControlServer {
             guard rt.vmState == .running else { finish(fd, ControlResponse.error("未开机", code: "not_running")); return }
             rt.nextGuestClipboard(timeout: Double(ms) / 1000) { text in
                 // Never echo the clipboard itself over the socket: digest + size only.
-                guard let text else { self.finish(fd, ControlResponse.error("客机剪贴板无变化", code: "timeout")); return }
+                guard let text else { self.finish(fd, ControlResponse.error("账号环境剪贴板无变化", code: "timeout")); return }
                 self.finish(fd, ControlResponse.ok(["sha256": GuestClipboardDigest.sha256Hex(text), "bytes": text.utf8.count]))
             }
         case .setDefault:
@@ -200,20 +201,33 @@ final class ControlServer {
         AccountSummary(id: rt.id.rawValue, displayName: rt.config.displayName, state: rt.phase)
     }
 
-    /// Maps the CLI's host cwd onto a shared folder; unknown folders ask the user (允许访问文件夹？).
-    private func resolveCwd(_ cwd: String?, rt: AccountRuntime, model: AppModel, done: @escaping (String?, Bool) -> Void) {
-        guard let cwd, !cwd.isEmpty else { done(nil, false); return }
-        if cwd.hasPrefix(FolderPolicy.guestRoot + "/") || cwd == FolderPolicy.guestRoot || cwd.hasPrefix("/home/") { done(FolderPolicy.reroot(cwd, to: rt.config.shareRoot), false); return }
-        if let g = FolderPolicy.guestPath(forHost: cwd, folders: rt.config.sharedFolders.filter { rt.folderIssues[$0.id] == nil }) {
-            done(g, false); return
-        }
-        // Resolve now (realpath + st_dev/st_ino): the prompt shows, and the approval binds to, this exact directory.
-        guard let snap = try? FolderPolicy.inspect(cwd) else { done(nil, false); return }
-        // Never offer $HOME / credential dirs from a CLI prompt; just start in the guest home.
-        if FolderPolicy.warning(for: snap.realPath, dataRoot: model.store.paths.root.path) != nil { done(nil, false); return }
-        model.askFolderAccess(snap, runtime: rt) { allowed in
-            guard allowed else { done(nil, true); return }
-            done(FolderPolicy.guestPath(forHost: snap.realPath, folders: rt.config.sharedFolders), false)
+    private struct Refusal: Error { let data: Data }
+
+    /// Maps the CLI's host cwd onto a shared folder. An unshared directory is never shared silently and
+    /// never through an app window: `cch` asks 「共享当前目录？[Y/n]」 in the user's terminal (AttachCwd).
+    private func resolveCwd(_ cwd: String?, share: AttachShare, rt: AccountRuntime,
+                            model: AppModel) -> Result<(String?, String?), Refusal> {
+        let usable = rt.config.sharedFolders.filter { rt.folderIssues[$0.id] == nil }
+        switch AttachCwd.resolve(cwd, share: share, folders: usable, shareRoot: rt.config.shareRoot,
+                                 dataRoot: model.store.paths.root.path) {
+        case .guest(let g): return .success((g, nil))
+        case .home(let notice): return .success((nil, notice))
+        case .ask(let snap):
+            let shown = FolderPolicy.display(snap.realPath)
+            return .failure(Refusal(data: ControlResponse.error(
+                "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「项目文件夹」里添加。",
+                code: "folder_unshared", extra: ["folder_path": shown, "share_token": AttachShare.token(snap.identity)])))
+        case .refuse(let m):
+            return .failure(Refusal(data: ControlResponse.error(m, code: "folder_changed")))
+        case .share(let snap):
+            do {
+                // Same checks as the app's 添加 path (revalidate + pin inside AccountRuntime.addFolder).
+                let f = try rt.addFolder(snap)
+                model.showToast("已共享 \(FolderPolicy.display(snap.realPath)) → \(FolderPolicy.guestDisplay(f.guestMount))（来自终端）")
+                return .success((FolderPolicy.guestPath(forHost: snap.realPath, folders: rt.config.sharedFolders) ?? f.guestMount, nil))
+            } catch {
+                return .failure(Refusal(data: ControlResponse.error("共享失败：\(error)", code: "share_failed")))
+            }
         }
     }
 

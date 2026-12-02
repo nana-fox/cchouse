@@ -138,8 +138,8 @@ enum VMFactory {
 
     /// Every boot and every hot-mount re-verifies each folder right before handing it to VZ:
     /// `FolderPolicy.pin` opens the directory (O_DIRECTORY|O_NOFOLLOW), checks st_dev/st_ino against
-    /// the approval, takes the kernel's canonical path via F_GETPATH and re-runs the sensitive-folder
-    /// and data-directory rules on it. Anything that no longer matches is left out.
+    /// the approval, takes the kernel's path via F_GETPATH and re-runs FolderPolicy's system-volume
+    /// and sensitive-directory checks, including vnode ancestry across firmlink spellings.
     ///
     /// VZ API boundary: `VZSharedDirectory` only accepts a URL, and the framework opens that path
     /// itself — an fd cannot be handed over. So the share is built from the *kernel* path of the

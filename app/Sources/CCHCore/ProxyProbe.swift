@@ -218,7 +218,7 @@ public enum NodeCheckError: Error, Equatable, CustomStringConvertible {
         switch self {
         case .unstableIP(let ips): return "每次测出的 IP 不同（\(ips.joined(separator: " / "))），请换一个固定 IP 节点。"
         case .reservedExit(let ip):
-            return "测出的出口 IP \(ip) 属于保留/内网地址段（常见于本机代理的 fake-ip），客机流量会被网关拒绝。请改用真实公网出口的节点。"
+            return "测出的出口 IP \(ip) 属于保留/内网地址段（常见于本机代理的 fake-ip），账号环境流量会被网关拒绝。请改用真实公网出口的节点。"
         }
     }
 }

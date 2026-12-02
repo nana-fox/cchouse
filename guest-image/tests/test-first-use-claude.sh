@@ -62,7 +62,7 @@ wrapper="$T/local/bin/claude"
 rc=0
 TEST_OFFLINE=1 "$wrapper" --version > "$T/offline" 2>&1 || rc=$?
 [ "$rc" = 69 ]
-grep -q '请先为客机联网' "$T/offline"
+grep -q '请先为账号环境联网' "$T/offline"
 [ ! -e "$HOME/.local/bin/claude" ]
 
 rc=0

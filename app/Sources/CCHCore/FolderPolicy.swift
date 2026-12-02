@@ -3,7 +3,7 @@ import Foundation
 
 /// st_dev / st_ino of a directory: survives renames of *other* paths, changes if the directory at a
 /// path is replaced (or a symlink is re-pointed).
-public struct FolderIdentity: Codable, Equatable, Sendable {
+public struct FolderIdentity: Codable, Hashable, Sendable {
     public var dev: UInt64
     public var ino: UInt64
     public init(dev: UInt64, ino: UInt64) { self.dev = dev; self.ino = ino }
@@ -13,6 +13,7 @@ public struct FolderIdentity: Codable, Equatable, Sendable {
 public struct FolderSnapshot: Equatable, Sendable {
     public var realPath: String
     public var identity: FolderIdentity
+    public init(realPath: String, identity: FolderIdentity) { self.realPath = realPath; self.identity = identity }
 }
 
 public enum FolderCheckError: Error, Equatable, CustomStringConvertible {
@@ -34,6 +35,7 @@ public final class PinnedFolder: @unchecked Sendable {
     public let fd: Int32
     public fileprivate(set) var path = ""
     public fileprivate(set) var identity = FolderIdentity(dev: 0, ino: 0)
+    fileprivate var sensitiveAck = false
     fileprivate init(fd: Int32) { self.fd = fd }
     deinit { close(fd) }
 
@@ -44,6 +46,12 @@ public final class PinnedFolder: @unchecked Sendable {
         var st = stat()
         guard lstat(path, &st) == 0 else { return false }
         return FolderIdentity(dev: UInt64(UInt32(bitPattern: st.st_dev)), ino: UInt64(st.st_ino)) == identity
+    }
+
+    public func isStillShareable(dataRoot: String) -> Bool {
+        guard isStillInPlace else { return false }
+        let snapshot = FolderSnapshot(realPath: path, identity: identity)
+        return (try? FolderPolicy.revalidate(snapshot, allowWarning: sensitiveAck, dataRoot: dataRoot)) != nil
     }
 }
 
@@ -75,7 +83,7 @@ public enum FolderPolicy {
         case empty, invalidChars, reserved, taken(String)
         public var description: String {
             switch self {
-            case .empty: return "请输入虚拟机内目录别名"
+            case .empty: return "请输入账号环境内目录别名"
             case .invalidChars: return "别名仅支持字母、数字、点、横线或下划线"
             case .reserved: return "非法目录名"
             case .taken(let a): return "别名 \"\(a)\" 已被占用，请换一个名称"
@@ -98,9 +106,9 @@ public enum FolderPolicy {
 
         public var message: String {
             switch self {
-            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有节点密钥），任何情况下都不能共享给客机。"
-            case .homeDirectory: return "这是你的整个家目录，客机将能读写里面所有文件（含密钥与浏览器数据）。建议只添加具体项目文件夹。"
-            case .sensitive(let name): return "「\(name)」存放密钥或凭据，挂进客机后账号环境可直接读取。确定要共享吗？"
+            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有节点密钥），任何情况下都不能共享给账号环境。"
+            case .homeDirectory: return "这是你的整个家目录，账号环境将能读写里面所有文件（含密钥与浏览器数据）。建议只添加具体项目文件夹。"
+            case .sensitive(let name): return "「\(name)」存放密钥或凭据，共享后账号环境可直接读取。确定要共享吗？"
             case .systemRoot: return "不能共享系统根目录。"
             }
         }
@@ -115,33 +123,99 @@ public enum FolderPolicy {
     /// `secrets/`, disks and the control socket.
     public static var defaultDataRoot: String { CCHPaths.resolve().root.path }
 
-    /// True when `p` (normalized) equals, lies inside, or contains the data directory — under both its
-    /// realpath and its lexical spelling (the directory may not exist yet, or be reached via a link).
-    public static func overlapsDataRoot(_ p: String, dataRoot: String) -> Bool {
-        var lexical = ((dataRoot as NSString).expandingTildeInPath as NSString).standardizingPath
-        while lexical.count > 1 && lexical.hasSuffix("/") { lexical.removeLast() }
-        for d in Set([normalize(dataRoot), lexical]) where !d.isEmpty {
-            if p == d || p.hasPrefix(d + "/") || d.hasPrefix(p == "/" ? "/" : p + "/") { return true }
-        }
-        return false
+    private static func includes(_ parent: String, _ path: String) -> Bool {
+        parent == path || path.hasPrefix(parent == "/" ? "/" : parent + "/")
     }
 
-    /// Returns a warning when `path` is `/`, overlaps the data directory, is $HOME, or contains/is a
-    /// credential dir. The first two are blocking.
+    private static func identity(_ st: stat) -> FolderIdentity {
+        FolderIdentity(dev: UInt64(UInt32(bitPattern: st.st_dev)), ino: UInt64(st.st_ino))
+    }
+
+    private static func directoryIdentity(_ path: String) -> FolderIdentity? {
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return identity(st)
+    }
+
+    /// Walk both spellings: macOS firmlinks can present the same vnode under different parents,
+    /// and realpath/F_GETPATH need not rewrite either spelling to the other.
+    private static func ancestors(_ path: String) -> Set<FolderIdentity> {
+        var result: Set<FolderIdentity> = []
+        for spelling in Set([path, normalize(path)]) {
+            var ancestor = spelling
+            while !ancestor.isEmpty {
+                if let id = directoryIdentity(ancestor) { result.insert(id) }
+                let parent = (ancestor as NSString).deletingLastPathComponent
+                if parent == ancestor { break }
+                ancestor = parent
+            }
+        }
+        return result
+    }
+
+    private static func contains(_ parent: String, identity parentID: FolderIdentity?, path: String) -> Bool {
+        let lexical = ((path as NSString).expandingTildeInPath as NSString).standardizingPath
+        if includes(parent, lexical) || includes(parent, normalize(path)) { return true }
+        return parentID.map { ancestors(lexical).contains($0) } ?? false
+    }
+
+    /// True when a directory is inside, equal to, or contains the data root, including firmlink aliases.
+    public static func overlapsDataRoot(_ p: String, dataRoot: String) -> Bool {
+        overlapsDataRoot(normalize(p), identity: directoryIdentity(p), dataRoot: dataRoot)
+    }
+
+    private static func overlapsDataRoot(_ p: String, identity id: FolderIdentity?, dataRoot: String) -> Bool {
+        let data = normalize(dataRoot)
+        return contains(p, identity: id, path: dataRoot)
+            || contains(data, identity: directoryIdentity(data), path: p)
+    }
+
+    /// System paths are blocked even with an acknowledgement. Every system volume is mounted
+    /// under /System (or is / itself); compare vnode identity for the roots as well.
     public static func warning(for path: String, home: String = NSHomeDirectory(),
                                dataRoot: String = FolderPolicy.defaultDataRoot) -> Warning? {
-        let p = normalize(path), h = normalize(home)
-        if p == "/" { return .systemRoot }
-        if overlapsDataRoot(p, dataRoot: dataRoot) { return .dataDirectory }
-        if p == h { return .homeDirectory }
-        if h.hasPrefix(p + "/") { return .homeDirectory } // ancestor of $HOME (e.g. /Users)
-        if p.hasPrefix(h + "/") {
-            let rel = String(p.dropFirst(h.count + 1))
-            if let first = rel.split(separator: "/").first, sensitiveNames.contains(String(first)) {
-                return .sensitive("~/" + first)
+        let p = normalize(path)
+        return warning(for: p, identity: directoryIdentity(p), home: home, dataRoot: dataRoot)
+    }
+
+    public static func warning(for snapshot: FolderSnapshot, home: String = NSHomeDirectory(),
+                               dataRoot: String = FolderPolicy.defaultDataRoot) -> Warning? {
+        warning(for: snapshot.realPath, identity: snapshot.identity, home: home, dataRoot: dataRoot)
+    }
+
+    private static func warning(for p: String, identity id: FolderIdentity?, home: String, dataRoot: String) -> Warning? {
+        if p == "/" || includes("/System", p) { return .systemRoot }
+        if let id {
+            var volume = statfs()
+            if statfs(p, &volume) == 0 {
+                let mount = withUnsafeBytes(of: volume.f_mntonname) {
+                    String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+                }
+                if (mount == "/" || includes("/System", mount)), id == directoryIdentity(mount) {
+                    return .systemRoot
+                }
+            }
+            if id == directoryIdentity("/System") { return .systemRoot }
+        }
+        if overlapsDataRoot(p, identity: id, dataRoot: dataRoot) { return .dataDirectory }
+        if isHomeOrAncestor(p, identity: id, home: home) { return .homeDirectory }
+        let h = normalize(home)
+        for name in sensitiveNames.sorted() {
+            let sensitive = h + "/" + name
+            if contains(normalize(sensitive), identity: directoryIdentity(sensitive), path: p)
+                || contains(p, identity: id, path: sensitive) {
+                return .sensitive("~/" + name)
             }
         }
         return nil
+    }
+
+    static func isHomeOrAncestor(_ snapshot: FolderSnapshot, home: String) -> Bool {
+        isHomeOrAncestor(snapshot.realPath, identity: snapshot.identity, home: home)
+    }
+
+    private static func isHomeOrAncestor(_ path: String, identity id: FolderIdentity?, home: String) -> Bool {
+        contains(path, identity: id, path: home)
     }
 
     /// realpath(3) for existing paths (the kernel's view, `/tmp` → `/private/tmp`); a lexical
@@ -168,7 +242,7 @@ public enum FolderPolicy {
         // lstat on the resolved path: it must itself be a directory, not another link.
         guard lstat(real, &st) == 0 else { throw FolderCheckError.missing(real) }
         guard (st.st_mode & S_IFMT) == S_IFDIR else { throw FolderCheckError.notDirectory(real) }
-        return FolderSnapshot(realPath: real, identity: FolderIdentity(dev: UInt64(UInt32(bitPattern: st.st_dev)), ino: UInt64(st.st_ino)))
+        return FolderSnapshot(realPath: real, identity: identity(st))
     }
 
     /// The approval moment (confirm dialog): `path` must still resolve to exactly what the user was
@@ -177,12 +251,12 @@ public enum FolderPolicy {
                                   dataRoot: String = FolderPolicy.defaultDataRoot) throws -> FolderSnapshot {
         let now = try inspect(shown.realPath)
         guard now == shown else { throw FolderCheckError.changed(shown.realPath) }
-        try check(now.realPath, acknowledged: allowWarning, home: home, dataRoot: dataRoot)
+        try check(now, acknowledged: allowWarning, home: home, dataRoot: dataRoot)
         return now
     }
 
-    private static func check(_ path: String, acknowledged: Bool, home: String, dataRoot: String) throws {
-        guard let w = warning(for: path, home: home, dataRoot: dataRoot) else { return }
+    private static func check(_ snapshot: FolderSnapshot, acknowledged: Bool, home: String, dataRoot: String) throws {
+        guard let w = warning(for: snapshot, home: home, dataRoot: dataRoot) else { return }
         if w.isBlocking { throw FolderCheckError.blocked(w) }
         if !acknowledged { throw FolderCheckError.sensitive(w) }
     }
@@ -214,11 +288,12 @@ public enum FolderPolicy {
         var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(fd, F_GETPATH, &buf) != -1 else { throw FolderCheckError.changed(f.hostPath) }
         let canonical = String(cString: buf)
-        let identity = FolderIdentity(dev: UInt64(UInt32(bitPattern: st.st_dev)), ino: UInt64(st.st_ino))
+        let identity = Self.identity(st)
         guard canonical == f.hostPath, identity == approved else { throw FolderCheckError.changed(f.hostPath) }
-        try check(canonical, acknowledged: f.sensitiveAck, home: home, dataRoot: dataRoot)
+        try check(FolderSnapshot(realPath: canonical, identity: identity), acknowledged: f.sensitiveAck, home: home, dataRoot: dataRoot)
         pinned.path = canonical
         pinned.identity = identity
+        pinned.sensitiveAck = f.sensitiveAck
         return pinned
     }
 

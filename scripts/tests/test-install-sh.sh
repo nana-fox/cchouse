@@ -2,15 +2,54 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 root = Path(sys.argv[1])
+prompt = '是否将 ~/.local/bin 加入 ~/.zprofile，以便直接运行 cch？[Y/n]'
+export = 'export PATH="$HOME/.local/bin:$PATH"'
+
+
+def run_pipeline(script, environment, reply):
+    child, terminal = pty.fork()
+    if child == 0:
+        os.execve('/bin/sh', ['/bin/sh', '-c', 'cat "$1" | /bin/bash', 'install-test', script], environment)
+    output = bytearray()
+    deadline = time.monotonic() + 15
+    try:
+        while select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                data = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                data = b''
+            if not data:
+                break
+            output.extend(data)
+            if reply is not None and prompt.encode() in output:
+                os.write(terminal, reply.encode() + b'\n')
+                reply = None
+        else:
+            os.killpg(child, signal.SIGKILL)
+            raise AssertionError(output.decode(errors='replace'))
+    finally:
+        os.close(terminal)
+        _, status = os.waitpid(child, 0)
+    return subprocess.CompletedProcess('install pipeline', os.waitstatus_to_exitcode(status),
+                                       stderr=output.decode().replace('\r\n', '\n'))
+
+
 tools = r'''#!/usr/bin/env python3
 import hashlib, json, os, plistlib, shutil, sys
 from pathlib import Path
@@ -49,6 +88,8 @@ elif name == 'hdiutil':
     assert args[0] in ('attach', 'detach')
     with open(os.environ['TEST_EVENTS'], 'a') as log:
         log.write(args[0] + '\n')
+    if os.environ.get('TEST_FAIL_MOUNT') == '1':
+        sys.exit(1)
     if args[0] == 'attach':
         assert '-readonly' in args and '-noautoopen' in args
         volume = Path(args[args.index('-mountpoint') + 1])
@@ -80,6 +121,8 @@ elif name == 'open':
     assert Path(args[0]).is_dir()
     with open(os.environ['TEST_EVENTS'], 'a') as log:
         log.write('open\n')
+    if os.environ.get('TEST_FAIL_OPEN') == '1':
+        sys.exit(1)
 else:
     sys.exit(1)
 '''
@@ -117,7 +160,7 @@ with tempfile.TemporaryDirectory() as directory:
 }
 ''' + move))
 
-    def run(case, **overrides):
+    def run(case, *, reply=None, profile=None, profile_mode=0o640, path_present=False, **overrides):
         path = temp / case
         home, applications = path / 'home', path / 'Applications'
         home.mkdir(parents=True)
@@ -129,6 +172,14 @@ with tempfile.TemporaryDirectory() as directory:
                            TEST_REAL_MKTEMP='/usr/bin/mktemp', TEST_EVENTS=str(log), TEST_BUNDLE=str(bundle),
                            TEST_SIGN_CHECKS=str(signing_log), TMPDIR=str(path), PATH=f'{binary_dir}:{os.environ["PATH"]}',
                            CCHOUSE_VERSION='v0.1.1', CCH_EXPECTED_TEAM_ID='', CCH_ALLOW_ADHOC='')
+        environment.pop('BASH_ENV', None)
+        if path_present:
+            environment['PATH'] = f'{home}/.local/bin:' + environment['PATH']
+        if isinstance(profile, Path):
+            (home / '.zprofile').symlink_to(profile)
+        elif profile is not None:
+            (home / '.zprofile').write_bytes(profile)
+            (home / '.zprofile').chmod(profile_mode)
         if case == 'foreign cch':
             bin_path = home / '.local/bin'
             bin_path.mkdir(parents=True)
@@ -153,11 +204,16 @@ with tempfile.TemporaryDirectory() as directory:
         if case == 'foreign app':
             (applications / 'cchouse.app').write_text('preserve this file\n')
         environment.update(overrides)
-        result = subprocess.run(['/bin/sh', script], env=environment, capture_output=True,
-                                encoding='utf-8', timeout=15)
+        if reply is not None:
+            result = run_pipeline(script, environment, reply)
+        else:
+            result = subprocess.run(['/bin/sh', script], env=environment, capture_output=True,
+                                    stdin=subprocess.DEVNULL, start_new_session=True,
+                                    encoding='utf-8', timeout=15)
         events = log.read_text().splitlines()
         assert not list(path.glob('cchouse-install.*')), result.stderr
         assert not list(applications.glob('.cchouse-install.*')), result.stderr
+        assert not list(home.glob('.cch-zprofile.*')), result.stderr
         if signing_log.exists():
             result.sign_checks = [json.loads(line) for line in signing_log.read_text().splitlines()]
         return result, home, applications, events
@@ -168,6 +224,9 @@ with tempfile.TemporaryDirectory() as directory:
     res, home, system, events = run('bad hash', TEST_BAD_HASH='1')
     assert res.returncode and 'SHA-256 不匹配' in res.stderr and 'attach' not in events
     assert not list(system.iterdir()) and not (home / 'Applications').exists()
+    res, _, system, events = run('failed mount', TEST_FAIL_MOUNT='1')
+    assert res.returncode and '无法挂载安装镜像' in res.stderr and events[-2:] == ['attach', 'detach']
+    assert not list(system.iterdir())
 
     for case, config in [
         ('wrong team', {'TEST_TEAM': 'XXXXXXXXXX'}),
@@ -197,7 +256,45 @@ with tempfile.TemporaryDirectory() as directory:
     ]
     assert events[-3:] == ['attach', 'detach', 'open']
     assert (home / '.local/bin/cch').resolve() == (system / 'cchouse.app/Contents/Resources/bin/cch').resolve(), res.stderr
-    assert 'export PATH=' in res.stderr
+    assert prompt not in res.stderr and res.stderr.splitlines()[-1].endswith(export)
+    assert not (home / '.zprofile').exists()
+
+    res, home, _, events = run('accept default in pipeline', reply='')
+    assert res.returncode == 0 and prompt in res.stderr and events[-1] == 'open', res.stderr
+    assert export not in res.stderr and (home / '.zprofile').read_bytes() == (export + '\n').encode(), res.stderr
+    assert (home / '.zprofile').stat().st_mode & 0o777 == 0o600
+
+    for label, reply in (('lowercase', 'y'), ('uppercase', 'Y')):
+        initial = b'# my zsh settings'
+        res, home, _, _ = run(f'accept {label} in pipeline', reply=reply, profile=initial)
+        assert res.returncode == 0 and prompt in res.stderr and export not in res.stderr, res.stderr
+        assert (home / '.zprofile').read_bytes() == initial + ('\n' + export + '\n').encode()
+        assert (home / '.zprofile').stat().st_mode & 0o777 == 0o640
+
+    previous = ('# my zsh settings\n' + export + '\n').encode()
+    res, home, _, _ = run('already configured profile', reply='', profile=previous)
+    assert res.returncode == 0 and prompt in res.stderr and export not in res.stderr, res.stderr
+    assert (home / '.zprofile').read_bytes() == previous
+
+    res, home, _, events = run('decline in pipeline', reply='n', profile=b'# keep me')
+    assert res.returncode == 0 and prompt in res.stderr and events[-1] == 'open', res.stderr
+    assert res.stderr.splitlines()[-1].endswith(export)
+    assert (home / '.zprofile').read_bytes() == b'# keep me'
+
+    outside = temp / 'other-profile'
+    outside.write_bytes(b'# keep me')
+    res, home, _, _ = run('refuse symlink profile', reply='y', profile=outside)
+    assert res.returncode == 0 and '无法安全更新 ~/.zprofile' in res.stderr, res.stderr
+    assert res.stderr.splitlines()[-1].endswith(export)
+    assert (home / '.zprofile').is_symlink() and outside.read_bytes() == b'# keep me'
+
+    res, home, _, _ = run('path already present', path_present=True, reply='n')
+    assert res.returncode == 0 and prompt not in res.stderr and export not in res.stderr, res.stderr
+    assert not (home / '.zprofile').exists()
+
+    res, _, _, _ = run('app open failure', TEST_FAIL_OPEN='1')
+    assert res.returncode == 1 and '无法自动打开 App' in res.stderr, res.stderr
+    assert res.stderr.splitlines()[-1].endswith(export)
 
     res, home, system, events = run('fallback', TEST_DENY_SYSTEM='1', CCHOUSE_VERSION='0.1.1')
     assert res.returncode == 0, res.stderr
@@ -225,5 +322,5 @@ with tempfile.TemporaryDirectory() as directory:
     res, _, system, events = run('foreign app')
     assert res.returncode != 0 and events[-1] == 'detach'
     assert (system / 'cchouse.app').read_text() == 'preserve this file\n'
-print('install.sh: platform, checksum, signing team, ad-hoc opt-in, fallback, symlink parents and racing cch passed')
+print('install.sh: platform, checksum, signing team, safe CLI install, and interactive/non-interactive PATH cases passed')
 PY

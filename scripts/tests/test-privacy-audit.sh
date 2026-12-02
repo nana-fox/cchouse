@@ -2,13 +2,18 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
+import contextlib
+import hashlib
+import io
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 
-scan = Path(sys.argv[1]) / 'scripts/privacy-audit.sh'
+repo = Path(sys.argv[1])
+scan = repo / 'scripts/privacy-audit.sh'
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     env = dict(os.environ, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
@@ -29,34 +34,138 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.run([scan, *args], cwd=root, capture_output=True, text=True)
 
     git('init', '-q')
+    license_path = root / 'LICENSE'
+    license_text = (repo / 'LICENSE').read_bytes()
+    assert 'nonstandard-mit-license' in run().stdout
+    license_path.write_bytes(license_text.replace(b'free of charge', b'for a fee'))
+    assert 'nonstandard-mit-license' in run().stdout
+    license_path.write_bytes(license_text + b'Additional license terms.\n')
+    assert 'nonstandard-mit-license' in run().stdout
+    license_path.unlink()
+    license_path.symlink_to(repo / 'LICENSE')
+    assert 'nonstandard-mit-license' in run().stdout
+    license_path.unlink()
+    license_path.write_bytes(license_text)
     sample = root / 'fixture.txt'
-    benign = '192.0.2.42 198.51.100.4 203.0.113.6 8.8.8.8 10.98.0.2\nsocks5://fixture:fixture@192.0.2.5:1080\n'
+    ss_scheme = 'ss://'
+    backslash = chr(92)
+    at = '@'
+    benign = (
+        '192.0.2.42 198.51.100.4 203.0.113.6 8.8.8.8 1.1.1.1\n'
+        '127.1.2.3 10.1.2.3 172.16.0.1 172.31.255.254 192.168.9.9 169.254.9.9\n'
+        '198.18.0.1 198.19.255.254 100.64.0.1 100.127.255.254 0.0.0.0 255.255.255.255\n'
+        'socks5://fixture:fixture@192.0.2.5:1080\n'
+        'socks5://fixture:fixture@example.com:1080\n'
+        'socks5://fixture:fixture@a.b.EXAMPLE.com.:1080\n'
+        'placeholder="vless://…@node.example.com:443?security=reality"\n'
+        'placeholder="socks5://…:…@gateway.demo.dev:1080"\n'
+        f'return shadowsocks("{ss_scheme}{backslash}(userinfo){at}{backslash}(whole[whole.index(after: at)...])")\n'
+        'let url = format!("ss://{safe}@{endpoint}{}", suffix);\n'
+        '/Users/you /Users/alice /Users/example noreply@github.com contact@example.com\n'
+        'systemctl enable getty@tty1.service serial-getty@hvc0.service\n'
+    )
     sample.write_text(benign)
     git('add', 'fixture.txt')
     assert run('--git-history').returncode == 0
 
-    values = ['/Users/' + 'privacy-audit-fixture/project', 'privacy-audit-fixture' + '@' + 'gmail.com',
+    values = ['/Users/' + 'privacy-audit-fixture/project', 'privacy-audit-fixture' + '@' + 'outlook.com',
               '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'ghp_' + 's' * 24,
-              '.'.join(['172', '17', '12', '13']), 'socks5://' + 'fixture:fixture@private-node.example.com:1080',
+              '.'.join(['172', '32', '12', '13']) + '.', f'socks5://fixture:fixture{at}node.example.com.demo.dev:1080',
               'https://example.com/subscription?token=' + 'A9z' * 8]
     sample.write_text('\n'.join(values) + '\n')
     (root / 'untracked.txt').write_text(values[1])
+    (root / '.gitignore').write_text('ignored.txt\n')
+    (root / 'ignored.txt').write_text(values[0])
+    for dirname in ('.git', '.runtime', 'app/.build', 'rust/target'):
+        skip = root / dirname
+        skip.mkdir(parents=True, exist_ok=True)
+        (skip / 'excluded.txt').write_text(values[1])
     git('add', 'fixture.txt')
     previous = commit(b'old fixture\n')
     current = run()
     assert current.returncode == 1, current.stderr
-    labels = ['personal-home-path', 'personal-gmail', 'private-key', 'credential', 'non-example-ipv4', 'uri-credential', 'uri-credential']
+    labels = ['personal-home-path', 'personal-email', 'private-key', 'credential', 'non-example-ipv4', 'uri-credential', 'uri-credential']
     for line, label in enumerate(labels, 1):
         assert f'worktree:fixture.txt:{line}: {label}' in current.stdout
     assert all(value not in current.stdout + current.stderr for value in values)
-    assert 'untracked.txt' not in current.stdout
+    assert 'worktree:untracked.txt:1: personal-email' in current.stdout
+    assert 'worktree:ignored.txt:1: personal-home-path' in current.stdout
+    assert 'excluded.txt' not in current.stdout
 
+    (root / 'untracked.txt').unlink()
+    (root / 'ignored.txt').unlink()
     sample.write_text(benign)
     git('add', 'fixture.txt')
     commit(b'clean fixture\n', previous)
     assert run().returncode == 0
     audit = run('--git-history')
-    assert audit.returncode == 1 and f'git:{previous}:fixture.txt:2: personal-gmail' in audit.stdout
+    assert audit.returncode == 1 and f'git:{previous}:fixture.txt:2: personal-email' in audit.stdout
     assert all(value not in audit.stdout + audit.stderr for value in values)
-print('privacy-audit: detects each category and historical deletion, reports locations only, and accepts reserved fixtures')
+
+    private_uri = f'socks5://literal:literal{at}gateway.demo.dev:1080'
+    sample.write_text('\n'.join([
+        f'vless://literal{at}node.demo.dev:443#…',
+        f'socks5://…:literal{at}gateway.demo.dev:1080',
+        f'socks5://literal:literal{at}…:1080',
+        private_uri + '?name={a}',
+        f'vless://literal{at}[broken:443',
+        'https://front.example.com/subscription?token=' + 'A9z' * 8,
+        'socks5://…:…@' + values[4].rstrip('.') + ':1080',
+        'socks5://' + 'ghp_' + 's' * 24 + '@example.com:1080',
+    ]) + '\n')
+    result = run()
+    assert result.returncode == 1, result.stderr
+    for line in range(1, 7):
+        assert f'worktree:fixture.txt:{line}: uri-credential' in result.stdout, result.stdout
+    assert 'worktree:fixture.txt:7: non-example-ipv4' in result.stdout
+    assert 'worktree:fixture.txt:7: uri-credential' not in result.stdout
+    assert 'worktree:fixture.txt:8: credential' in result.stdout
+
+    scanner = runpy.run_path(str(scan.with_suffix('.py')))
+    scan_globals = scanner['hits'].__globals__
+    fixture_path = b'app/Tests/BoundaryTests.swift'
+    def digest(line):
+        return hashlib.sha256(line).hexdigest()
+
+    public_ip = values[4].rstrip('.').encode()
+    fixture = b'assert("' + public_ip + b'")'
+    email = values[1].encode()
+    path = values[0].encode()
+    private_uri = private_uri.encode()
+    scan_globals['APPROVED_FIXTURES'] = {fixture_path: {
+        1: ('non-example-ipv4', digest(fixture)),
+        2: ('personal-email', digest(email)),  # forbidden even if registered
+        3: ('personal-home-path', digest(path)),  # forbidden even if registered
+        4: ('non-example-ipv4', digest(fixture + b' ' + private_uri)),
+    }}
+    hits = scanner['hits']
+    assert list(hits([fixture + b'\r\n'], fixture_path)) == []
+    assert (1, 'non-example-ipv4') in hits([fixture], b'docs/BoundaryTests.swift')
+    assert (1, 'non-example-ipv4') in hits([fixture])  # symlink targets and metadata
+    assert (2, 'non-example-ipv4') in hits([b'', fixture], fixture_path)
+    assert (1, 'non-example-ipv4') in hits([fixture + b' ' + public_ip], fixture_path)
+    assert (1, 'non-example-ipv4') in hits([fixture + b' // privacy-audit:allow-fixture'], fixture_path)
+    findings = list(hits([fixture, email, path, fixture + b' ' + private_uri], fixture_path))
+    assert (2, 'personal-email') in findings
+    assert (3, 'personal-home-path') in findings
+    assert (4, 'uri-credential') in findings
+    assert all(kind != 'non-example-ipv4' for _, kind in findings)
+
+    sample.write_text(benign)
+    test_source = root / os.fsdecode(fixture_path)
+    doc_source = root / 'docs/BoundaryTests.swift'
+    for source in (test_source, doc_source):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(fixture + b'\n')
+    git('add', os.fsdecode(fixture_path), 'docs/BoundaryTests.swift')
+    shared_blob_commit = commit(b'one blob in two locations\n', git('rev-parse', 'HEAD'))
+    findings_output = io.StringIO()
+    with contextlib.redirect_stdout(findings_output):
+        assert scanner['scan_worktree'](root) == 1
+        assert scanner['scan_history'](root) > 0
+    locations = findings_output.getvalue()
+    assert 'worktree:docs/BoundaryTests.swift:1: non-example-ipv4' in locations
+    assert f'git:{shared_blob_commit}:docs/BoundaryTests.swift:1: non-example-ipv4' in locations
+    assert 'app/Tests/BoundaryTests.swift:1: non-example-ipv4' not in locations
+print('privacy-audit: URI placeholders, exact test fixture exceptions, worktree scope, MIT, and history passed')
 PY
