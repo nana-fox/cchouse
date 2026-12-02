@@ -3,7 +3,7 @@ import CCHCore
 import CCHGateway
 import Combine
 import Foundation
-import Virtualization
+@preconcurrency import Virtualization
 
 /// One account: VM + in-process gateway + Xray upstream + guest control channel.
 ///
@@ -271,10 +271,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             teardown(error: nil)
         default:
             if machine.canStop {
+                nonisolated(unsafe) let target = machine
                 machine.stop { [weak self] error in
-                    guard let self, self.vm === machine, self.vmState == .stopping else { return }
-                    if error == nil { self.teardown(error: nil) }
-                    else { self.retryStopping(machine) }
+                    let failed = error != nil
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, self.vm === target, self.vmState == .stopping else { return }
+                            if !failed { self.teardown(error: nil) }
+                            else { self.retryStopping(target) }
+                        }
+                    }
                 }
             } else {
                 retryStopping(machine)
