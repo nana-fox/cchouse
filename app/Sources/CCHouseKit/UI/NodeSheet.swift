@@ -744,9 +744,7 @@ struct PreferencesSheet: View {
             }
             .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
             VStack(spacing: 16) {
-                row("新账号的配置", "CPU 与内存，只影响之后新建的账号") {
-                    TierSegmentedControl(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
-                }
+                TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
                 row("运行环境", model.baseAvailable ? (model.baseVersion ?? "未知版本") : "未安装", mono: model.baseAvailable) {
                     HStack(spacing: 8) {
                         if model.baseAvailable {
@@ -768,16 +766,19 @@ struct PreferencesSheet: View {
                 updateRow
                 usageRow
             }
-            .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 20)
+            .padding(.horizontal, Self.horizontalPadding).padding(.top, 4).padding(.bottom, 20)
             HStack { Spacer(); Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction) }
                 .padding(.horizontal, 22).padding(.vertical, 12)
                 .background(Color(hex: 0xF8F9FB))
                 .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
         }
-        .frame(width: 428)
+        .frame(width: Self.width)
         .background(Color.white)
         .onAppear { model.refreshDiskUsage() }
     }
+
+    static let width: CGFloat = 428
+    static let horizontalPadding: CGFloat = 22
 
     @ViewBuilder private var updateRow: some View {
         let current = MaintenanceCenter.appVersion
@@ -913,9 +914,43 @@ struct PreferencesSheet: View {
     }
 }
 
-private struct TierSegmentedControl: View {
+/// 偏好设置「新账号的配置」: title and description on top, the tiers full width below, so
+/// neither has to share the sheet's width with the other (issue #7).
+struct TierPreferenceRow: View {
+    @Binding var selection: SizeTier
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("新账号的配置").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                Text("CPU 与内存，只影响之后新建的账号").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            TierSegmentedControl(selection: $selection)
+        }
+    }
+}
+
+/// Equal-width segments that fill the row.
+struct TierSegmentedControl: View {
     @Binding var selection: SizeTier
     @Namespace private var ns
+
+    /// Horizontal space the control itself takes: outer padding plus the gaps between segments.
+    static let chrome: CGFloat = 2 * 2.5 + 2 * CGFloat(SizeTier.allCases.count - 1)
+
+    static func title(_ tier: SizeTier) -> String { "\(tier.label) \(tier.cpus) 核 / \(tier.memoryMiB / 1024) GB" }
+    static func accessibilityLabel(_ tier: SizeTier) -> String {
+        "\(tier.label)：\(tier.cpus) 核 CPU，\(tier.memoryMiB / 1024) GB 内存"
+    }
+
+    static func segmentLabel(_ tier: SizeTier, active: Bool) -> some View {
+        Text(title(tier))
+            .font(.system(size: 12, weight: active ? .semibold : .medium))
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+    }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -924,10 +959,9 @@ private struct TierSegmentedControl: View {
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) { selection = tier }
                 } label: {
-                    Text("\(tier.label) \(tier.cpus) 核 / \(tier.memoryMiB / 1024) GB")
-                        .font(.system(size: 12, weight: active ? .semibold : .medium))
+                    Self.segmentLabel(tier, active: active)
                         .foregroundStyle(active ? Palette.ink : Palette.ink2)
-                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity)
                         .frame(height: 24)
                         .background {
                             if active {
@@ -940,10 +974,14 @@ private struct TierSegmentedControl: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Self.accessibilityLabel(tier))
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .padding(2.5)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(hex: 0xEEF1F6)))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("新账号的配置")
     }
 }
 
