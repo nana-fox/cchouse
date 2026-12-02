@@ -96,7 +96,7 @@ rc=0
 "$wrapper" --version > "$T/missing-out" 2> "$T/missing-err" || rc=$?
 [ "$rc" = 69 ]
 [ ! -s "$T/missing-out" ]
-grep -Fq '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境，点击「下载 Claude Code」（走本机网络，不消耗节点流量）。' "$T/missing-err"
+grep -Fq '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → Claude Code，点击「下载」（走本机网络，不消耗节点流量）。' "$T/missing-err"
 [ ! -e "$TEST_DOWNLOADS" ]
 
 export CCH_ALLOW_VM_CLAUDE_INSTALL=1

@@ -29,7 +29,7 @@ if [ "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" = 1 ] && [ "$#" = 3 ] &&
   exit 0
 fi
 if [ "${CCH_ALLOW_VM_CLAUDE_INSTALL:-}" != 1 ]; then
-  echo '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境，点击「下载 Claude Code」（走本机网络，不消耗节点流量）。' >&2
+  echo '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → Claude Code，点击「下载」（走本机网络，不消耗节点流量）。' >&2
   exit 69
 fi
 if [ "$EUID" = 0 ]; then

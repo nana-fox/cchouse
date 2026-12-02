@@ -587,6 +587,68 @@ enum ClaudeLoginGuide {
     static func showsInTerminal(loggedIn: Bool?) -> Bool { loggedIn == false }
 }
 
+/// The hint above the terminal follows the account's next real step (Issue #26):
+/// download Claude Code → connect the network → the first-run login steps.
+enum TerminalGuide: Equatable {
+    case downloadClaudeCode(offline: Bool)
+    case connectNetwork
+    case login
+
+    /// Nothing once logged in or while the status is unknown (ClaudeLoginGuide.showsInTerminal).
+    static func current(claudeInstalled: Bool, mode: NetworkMode, loggedIn: Bool?) -> TerminalGuide? {
+        guard ClaudeLoginGuide.showsInTerminal(loggedIn: loggedIn) else { return nil }
+        if !claudeInstalled { return .downloadClaudeCode(offline: mode == .offline) }
+        return mode == .offline ? .connectNetwork : .login
+    }
+
+    var message: String {
+        switch self {
+        case .downloadClaudeCode(let offline):
+            let download = "还没有下载 Claude Code：点右侧「下载 Claude Code」，或在「偏好设置 → Claude Code」点「下载」。"
+            return offline ? download + "当前账号未联网，下载后还需配置网络、联网后才能登录授权 Claude Code。"
+                           : download + "下载完成后，在终端运行 claude 登录。"
+        case .connectNetwork:
+            return "当前账号未联网：点右侧「配置网络」并联网后，才能在终端运行 claude 登录授权 Claude Code。"
+        case .login:
+            return ClaudeLoginGuide.firstRun
+        }
+    }
+
+    /// Fixed-title button on the right; the download button follows the cache state (downloadAction).
+    var actionTitle: String? { self == .connectNetwork ? "配置网络" : nil }
+
+    enum DownloadAction: Equatable {
+        case download
+        case cancel(progress: Double?)
+        case retry
+
+        var title: String {
+            switch self {
+            case .download: return "下载 Claude Code"
+            case .cancel: return "取消"
+            case .retry: return "重试"
+            }
+        }
+    }
+
+    static func downloadAction(_ state: ClaudeCache.State) -> DownloadAction {
+        switch state {
+        case .idle: return .download
+        case .working(_, _, let fraction): return .cancel(progress: fraction)
+        case .failed: return .retry
+        }
+    }
+
+    /// Progress / failure line under the download hint.
+    static func downloadStatus(_ state: ClaudeCache.State) -> String? {
+        switch state {
+        case .idle: return nil
+        case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
+        case .failed(let msg, _): return "Claude Code 下载失败：\(msg)"
+        }
+    }
+}
+
 struct TerminalTabView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -615,17 +677,8 @@ struct TerminalTabView: View {
             .background(Color(hex: 0x191D26))
             .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
             .environment(\.colorScheme, .dark)
-            if ClaudeLoginGuide.showsInTerminal(loggedIn: rt.claude?.loggedIn) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "info.circle").font(.system(size: 11.5, weight: .medium))
-                    Text(ClaudeLoginGuide.firstRun).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .font(.system(size: 12))
-                .foregroundStyle(Color(hex: 0xBFDBFE))
-                .padding(.horizontal, 18).padding(.vertical, 8)
-                .background(Color(hex: 0x172036))
-                .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+            if let guide = TerminalGuide.current(claudeInstalled: model.claudeCache.isInstalled, mode: rt.mode, loggedIn: rt.claude?.loggedIn) {
+                TerminalGuideBar(guide: guide, cache: model.claudeCache) { model.sheet = .replaceNode(rt) }
             }
             TerminalRepresentable(session: rt.terminal)
                 .padding(.horizontal, 18).padding(.vertical, 14)
@@ -636,6 +689,66 @@ struct TerminalTabView: View {
         }
         .onChange(of: rt.vmState) { _, s in
             if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+        }
+    }
+}
+
+/// Dark strip between the terminal header and the terminal: the TerminalGuide text plus its action.
+private struct TerminalGuideBar: View {
+    @EnvironmentObject var model: AppModel
+    let guide: TerminalGuide
+    @ObservedObject var cache: ClaudeCache
+    let configureNetwork: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: icon).font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(failed ? Color(hex: 0xFCA5A5) : Color(hex: 0x93C5FD))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(guide == .login ? ClaudeLoginGuide.firstRun : guide.message)
+                    .foregroundStyle(Color(hex: 0xBFDBFE))
+                    .fixedSize(horizontal: false, vertical: true)
+                if case .downloadClaudeCode = guide, let status = TerminalGuide.downloadStatus(cache.state) {
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(failed ? Color(hex: 0xFCA5A5) : Color(hex: 0x9CA3AF))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if case .downloadClaudeCode = guide, case .cancel(let progress?) = TerminalGuide.downloadAction(cache.state) {
+                    ProgressView(value: progress).progressViewStyle(.linear).tint(Color(hex: 0x60A5FA)).frame(maxWidth: 320)
+                }
+            }
+            Spacer(minLength: 8)
+            action
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 18).padding(.vertical, 8)
+        .background(Color(hex: 0x172036))
+        .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder private var action: some View {
+        switch guide {
+        case .downloadClaudeCode:
+            let a = TerminalGuide.downloadAction(cache.state)
+            switch a {
+            case .cancel: Button(a.title) { model.cancelClaudeCode() }.buttonStyle(.cc).fixedSize()
+            case .download, .retry: Button(a.title) { model.downloadClaudeCode() }.buttonStyle(.ccPrimary).fixedSize()
+            }
+        case .connectNetwork:
+            Button(guide.actionTitle ?? "配置网络") { configureNetwork() }.buttonStyle(.ccPrimary).fixedSize()
+        case .login:
+            EmptyView()
+        }
+    }
+
+    private var failed: Bool { if case .failed = cache.state, case .downloadClaudeCode = guide { return true }; return false }
+    private var icon: String {
+        switch guide {
+        case .downloadClaudeCode: return failed ? "exclamationmark.triangle" : "arrow.down.circle"
+        case .connectNetwork: return "network.slash"
+        case .login: return "info.circle"
         }
     }
 }
