@@ -12,7 +12,44 @@ final class BaseSetup: ObservableObject {
         case failed(String, detail: String?)
     }
 
+    /// What the current work is doing (`.idle` when not working): drives the hint, the cancel button
+    /// and 偏好设置 → 运行环境 while the progress sheet is closed and the work continues in the background.
+    enum Phase: Equatable {
+        case idle, preparing, connecting, downloading, hashing, extracting, copying, verifying, installing, cancelling
+
+        /// Transferring bytes: a cancel keeps a resume point.
+        var isDownload: Bool { self == .connecting || self == .downloading }
+
+        /// Short status for 偏好设置 → 运行环境; nil when idle.
+        var statusText: String? {
+            switch self {
+            case .idle: return nil
+            case .preparing: return "正在准备"
+            case .connecting, .downloading: return "正在下载"
+            case .hashing, .verifying: return "正在校验"
+            case .extracting: return "正在解压"
+            case .copying: return "正在复制"
+            case .installing: return "正在安装"
+            case .cancelling: return "正在取消"
+            }
+        }
+
+        /// The hint under the progress bar, true for this phase only.
+        var footnote: String {
+            switch self {
+            case .connecting, .downloading: return "下载在后台进行，可随时关闭此窗口；中途取消或断网，可稍后从断点继续。"
+            case .cancelling: return "正在清理临时文件，现有数据不受影响。"
+            case .idle, .preparing, .hashing, .extracting, .copying, .verifying, .installing:
+                return "完成校验前不会改动现有数据；中途取消会回滚并清理临时文件。"
+            }
+        }
+
+        var cancelTitle: String { isDownload ? "取消下载" : "取消" }
+        var canCancel: Bool { self != .cancelling && self != .idle }
+    }
+
     @Published private(set) var state: State = .idle
+    @Published private(set) var phase: Phase = .idle
     @Published var url: String = BaseSetup.defaultURL
     @Published var sha256: String = BaseSetup.officialSHA256 ?? ""
 
@@ -68,6 +105,25 @@ final class BaseSetup: ObservableObject {
 
     var isWorking: Bool { if case .working = state { return true }; return false }
 
+    /// 偏好设置 → 运行环境, the line under the title.
+    nonisolated static func settingsSubtitle(phase: Phase, baseAvailable: Bool, baseVersion: String?) -> String {
+        if !baseAvailable, let s = phase.statusText { return s }
+        return baseAvailable ? (baseVersion ?? "未知版本") : "未安装"
+    }
+
+    /// 偏好设置 → 运行环境, the button that opens the runtime sheet.
+    nonisolated static func settingsButtonTitle(phase: Phase, baseAvailable: Bool, baseNeedsSetup: Bool) -> String {
+        if phase != .idle { return "查看进度" }
+        return baseNeedsSetup ? (baseAvailable ? "更新…" : "准备…") : "重新安装…"
+    }
+
+    private func set(_ state: State, _ phase: Phase) {
+        self.state = state
+        self.phase = Self.isWorking(state) ? phase : .idle
+    }
+
+    private static func isWorking(_ s: State) -> Bool { if case .working = s { return true }; return false }
+
     /// nil when the URL / SHA-256 fields can start a download, else what is wrong with them.
     var downloadProblem: String? {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -106,7 +162,7 @@ final class BaseSetup: ObservableObject {
         let saved = resume ? resumable : nil
         if saved == nil { discardResume() }
         let dest = runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
-        state = .working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: nil, fraction: nil)
+        set(.working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: nil, fraction: nil), .connecting)
         let dl = BaseDownload(url: remote, destination: dest)
         download = dl
         let onResume: (Data) -> Void = { [weak self] data in
@@ -121,7 +177,7 @@ final class BaseSetup: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.download === dl else { return }
                 let detail = total.map { "\(Self.mb(received)) / \(Self.mb($0))" } ?? Self.mb(received)
-                self.state = .working(title: "正在下载运行环境", detail: detail, fraction: total.map { Double(received) / Double(max($0, 1)) })
+                self.set(.working(title: "正在下载运行环境", detail: detail, fraction: total.map { Double(received) / Double(max($0, 1)) }), .downloading)
             }
         }, onResumeData: onResume, completion: { [weak self] result in
             DispatchQueue.main.async {
@@ -133,8 +189,8 @@ final class BaseSetup: ObservableObject {
                     self.install(cleanup: file) { inst, progress in try inst.installArchive(file, expectedSHA256: expected, progress: progress) }
                 case .failure(let e):
                     try? FileManager.default.removeItem(at: dest)
-                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle
-                        : Self.failure(e, resumable: self.resumable != nil)
+                    self.set((e as? BaseInstaller.Failure) == .cancelled ? .idle
+                        : Self.failure(e, resumable: self.resumable != nil), .idle)
                 }
             }
         })
@@ -159,9 +215,9 @@ final class BaseSetup: ObservableObject {
         guard !isWorking else { return }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: picked.path, isDirectory: &isDir) else {
-            state = .failed("找不到所选文件，请重新选择。", detail: nil); return
+            set(.failed("找不到所选文件，请重新选择。", detail: nil), .idle); return
         }
-        state = .working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil)
+        set(.working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil), .preparing)
         if isDir.boolValue {
             install(cleanup: nil) { inst, progress in try inst.installDirectory(picked, progress: progress) }
         } else {
@@ -177,13 +233,13 @@ final class BaseSetup: ObservableObject {
         download = nil
         if let installer {
             installer.cancel() // the install task reports back and returns to idle; nothing is kept
-            state = .working(title: "正在取消…", detail: nil, fraction: nil)
+            set(.working(title: "正在取消…", detail: nil, fraction: nil), .cancelling)
         } else {
-            state = .idle
+            set(.idle, .idle)
         }
     }
 
-    func dismissError() { if case .failed = state { state = .idle } }
+    func dismissError() { if case .failed = state { set(.idle, .idle) } }
 
     private func install(cleanup: URL?, _ work: @escaping @Sendable (BaseInstaller, @escaping (BaseInstaller.Step) -> Void) throws -> BaseManifest.Release) {
         let inst = BaseInstaller(store: store)
@@ -191,7 +247,7 @@ final class BaseSetup: ObservableObject {
         let progress: (BaseInstaller.Step) -> Void = { [weak self] step in
             DispatchQueue.main.async {
                 guard let self, self.installer === inst, !inst.isCancelled else { return }
-                self.state = Self.describe(step)
+                self.set(Self.describe(step), Self.phase(of: step))
             }
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -202,10 +258,10 @@ final class BaseSetup: ObservableObject {
                 self.installer = nil
                 switch result {
                 case .success(let release):
-                    self.state = .idle
+                    self.set(.idle, .idle)
                     self.onInstalled(release)
                 case .failure(let e):
-                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle : Self.failure(e, resumable: false)
+                    self.set((e as? BaseInstaller.Failure) == .cancelled ? .idle : Self.failure(e, resumable: false), .idle)
                 }
             }
         }
@@ -218,6 +274,16 @@ final class BaseSetup: ObservableObject {
         case .copying: return .working(title: "正在复制运行环境", detail: nil, fraction: nil)
         case .verifying(let f): return .working(title: "正在校验完整性", detail: "\(Int(f * 100))%", fraction: f)
         case .installing: return .working(title: "正在安装…", detail: nil, fraction: 1)
+        }
+    }
+
+    static func phase(of step: BaseInstaller.Step) -> Phase {
+        switch step {
+        case .hashing: return .hashing
+        case .extracting: return .extracting
+        case .copying: return .copying
+        case .verifying: return .verifying
+        case .installing: return .installing
         }
     }
 
