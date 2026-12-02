@@ -1,0 +1,69 @@
+name: Scheduled verification
+
+'on':
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  latest-xcode:
+    name: Compile with latest installed Xcode
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select latest Xcode and compatible Rust
+        run: |
+          developer="$(bash scripts/select-latest-xcode.sh)"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$developer" xcodebuild -version
+          rustup toolchain install 1.93.1 --profile minimal
+          rustup default 1.93.1
+      - uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
+        with:
+          workspaces: rust -> target
+          shared-key: scheduled-native
+          cache-workspace-crates: 'true'
+      - name: Compile the locked App and CLI in Release mode
+        run: bash scripts/ci-native.sh build
+
+  release-base:
+    name: Verify published runtime allocation
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare the official-archive App test
+        run: |
+          test "$(uname -m)" = arm64
+          developer="$(bash scripts/select-latest-xcode.sh)"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          rustup toolchain install 1.93.1 --profile minimal
+          rustup default 1.93.1
+          command -v zstd >/dev/null || brew install zstd
+      - uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
+        with:
+          workspaces: rust -> target
+          shared-key: scheduled-native
+          cache-workspace-crates: 'true'
+      - name: Verify SHA-256 and measure the shell and App installers
+        run: bash scripts/verify-release-base.sh --test-app

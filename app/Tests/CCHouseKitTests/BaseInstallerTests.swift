@@ -35,10 +35,11 @@ final class BaseInstallerTests: XCTestCase {
     /// raw (with a hole-friendly zero tail) + efi + manifest in `dir`.
     @discardableResult
     private func makeBase(in dir: URL, version: String = "0.1.0", capabilities: [String] = ["share_bind", "netmode_dhcp", "display_scale"],
-                          lieAboutDisk: Bool = false) throws -> Data {
+                          lieAboutDisk: Bool = false, disk customDisk: Data? = nil) throws -> Data {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var disk = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 7) })
         disk.append(Data(count: 2 << 20))
+        if let customDisk { disk = customDisk }
         let efi = Data("efi-\(version)".utf8)
         try disk.write(to: dir.appendingPathComponent(BaseInstaller.diskName))
         try efi.write(to: dir.appendingPathComponent(BaseInstaller.efiName))
@@ -307,6 +308,149 @@ final class BaseInstallerTests: XCTestCase {
             XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale", "netmode_dhcp", "share_bind"]))
         }
         XCTAssertFalse(store.baseAvailable)
+    }
+
+    // MARK: sparse disk (issue #1)
+
+    /// Like the official raw: 4 KiB of data at every MiB. APFS zero-fills gaps this small when they are only
+    /// skipped (lseek / ftruncate), which is how a 12 GiB raw with ~2 GiB of data ended up 8.93 GiB on disk.
+    private static func islandDisk(mib: Int) -> Data {
+        var disk = Data(count: mib << 20)
+        for i in 0..<mib {
+            for j in 0..<4096 { disk[(i << 20) + j] = UInt8(truncatingIfNeeded: (i &* 31) ^ (j &* 2_654_435_761 >> 5) | 1) }
+        }
+        return disk
+    }
+
+    private static func allocatedBytes(_ url: URL) -> Int64 {
+        var st = stat()
+        return lstat(url.path, &st) == 0 ? Int64(st.st_blocks) * 512 : -1
+    }
+
+    /// Turns every all-zero 4 KiB block of `url` into a hole, so bsdtar archives it as GNU sparse (export-release.sh).
+    private static func punchZeroBlocks(_ url: URL) throws {
+        let fd = open(url.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var st = stat()
+        fstat(fd, &st)
+        var buf = [UInt8](repeating: 0, count: 4096)
+        var off: off_t = 0
+        while off < st.st_size {
+            let n = pread(fd, &buf, 4096, off)
+            if n == 4096, buf.allSatisfy({ $0 == 0 }) {
+                var hole = fpunchhole_t(fp_flags: 0, reserved: 0, fp_offset: off, fp_length: 4096)
+                XCTAssertEqual(fcntl(fd, F_PUNCHHOLE, &hole), 0)
+            }
+            off += 4096
+        }
+    }
+
+    /// The three base files around `disk`, archived the way export-release.sh does (pax; GNU sparse when the
+    /// source raw has holes), zstd-compressed.
+    private func makeArchive(disk: Data, sparseSource: Bool, version: String = "sparse") throws -> URL {
+        let src = work.appendingPathComponent("src-\(UUID().uuidString)")
+        try makeBase(in: src, version: version, disk: disk)
+        let raw = src.appendingPathComponent(BaseInstaller.diskName)
+        if sparseSource { try Self.punchZeroBlocks(raw) }
+        let plain = work.appendingPathComponent("base-\(UUID().uuidString).tar")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        p.arguments = ["-c", "--format", "pax", "-f", plain.path, "-C", src.path, BaseInstaller.manifestName, BaseInstaller.diskName, BaseInstaller.efiName]
+        try p.run(); p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        let tarData = try Data(contentsOf: plain)
+        if sparseSource {
+            // The fixture really exercises the GNU sparse path: holes are not in the tar stream.
+            XCTAssertLessThan(tarData.count, disk.count / 8)
+            XCTAssertNotNil(tarData.range(of: Data("GNU.sparse.realsize".utf8)))
+        } else {
+            XCTAssertGreaterThan(tarData.count, disk.count)
+        }
+        let out = plain.appendingPathExtension("zst")
+        try Self.zstd(tarData).write(to: out)
+        return out
+    }
+
+    /// Issue #1: an official-style sparse archive must install sparse (data + small overhead), not zero-filled.
+    func testSparseArchiveInstallsSparse() throws {
+        let disk = Self.islandDisk(mib: 48)
+        let archive = try makeArchive(disk: disk, sparseSource: true)
+        _ = try install(archive, sha: Self.hex(try Data(contentsOf: archive)))
+        let raw = store.paths.baseDisk
+        XCTAssertEqual(try Data(contentsOf: raw), disk)
+        let allocated = Self.allocatedBytes(raw)
+        XCTAssertLessThanOrEqual(allocated, 2 << 20, "48 MiB raw with 192 KiB of data took \(allocated) bytes on disk")
+    }
+
+    /// The published archive itself (opt-in: `CCH_OFFICIAL_BASE_ARCHIVE=<path to cchouse-base-*.tar.zst>`,
+    /// optional `CCH_OFFICIAL_BASE_SHA256`): installs, verifies and stays within 3 GiB on disk.
+    func testOfficialArchiveInstallsSparse() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["CCH_OFFICIAL_BASE_ARCHIVE"], !path.isEmpty else { throw XCTSkip("CCH_OFFICIAL_BASE_ARCHIVE not set") }
+        let release = try install(URL(fileURLWithPath: path), sha: env["CCH_OFFICIAL_BASE_SHA256"])
+        let raw = store.paths.baseDisk
+        let size = (try FileManager.default.attributesOfItem(atPath: raw.path)[.size] as? NSNumber)?.uint64Value
+        XCTAssertEqual(size, release.diskSize)
+        let allocated = Self.allocatedBytes(raw)
+        print("official base: logical \(release.diskSize) bytes, allocated \(allocated) bytes")
+        XCTAssertLessThanOrEqual(allocated, 3 << 30)
+    }
+
+    /// Zero blocks inside the tar stream (a dense, non-sparse archive) become holes as well.
+    func testDenseArchiveZeroBlocksBecomeHoles() throws {
+        let disk = Self.islandDisk(mib: 48)
+        _ = try install(try makeArchive(disk: disk, sparseSource: false))
+        let raw = store.paths.baseDisk
+        XCTAssertEqual(try Data(contentsOf: raw), disk)
+        let allocated = Self.allocatedBytes(raw)
+        XCTAssertLessThanOrEqual(allocated, 2 << 20, "48 MiB raw with 192 KiB of data took \(allocated) bytes on disk")
+    }
+
+    /// The 16 GiB cap counts what a sparse member expands to, not only the (small) tar stream.
+    func testSparseLogicalSizeCountsAgainstCap() throws {
+        let archive = try makeArchive(disk: Self.islandDisk(mib: 48), sparseSource: true)
+        let inst = BaseInstaller(store: store)
+        inst.maxExtractedBytes = 16 << 20
+        XCTAssertThrowsError(try inst.installArchive(archive, expectedSHA256: nil) { _ in }) { e in
+            XCTAssertTrue("\(e)".contains("上限"), "\(e)")
+        }
+        XCTAssertFalse(store.baseAvailable)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    /// Only the three base files are ever written, at fixed names: `..` paths and links are refused, nothing
+    /// lands outside the staging directory.
+    func testHostileMembersRefused() throws {
+        let src = work.appendingPathComponent("hostile-\(UUID().uuidString)")
+        try makeBase(in: src)
+        let escape = work.appendingPathComponent("escaped.txt")
+        func archive(_ args: [String]) throws -> URL {
+            let out = work.appendingPathComponent("h-\(UUID().uuidString).tar")
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            p.arguments = ["-c", "--format", "pax", "-f", out.path, "-C", src.path] + args
+            try p.run(); p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0)
+            return out
+        }
+        try Data("x".utf8).write(to: src.appendingPathComponent("escaped.txt"))
+        let dotdot = try archive(["-s", ",^escaped.txt$,../escaped.txt,", "escaped.txt",
+                                  BaseInstaller.manifestName, BaseInstaller.diskName, BaseInstaller.efiName])
+        XCTAssertThrowsError(try install(dotdot))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: escape.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.runDir.deletingLastPathComponent().appendingPathComponent("escaped.txt").path))
+
+        let linkDir = work.appendingPathComponent("link-\(UUID().uuidString)")
+        try makeBase(in: linkDir)
+        try FileManager.default.removeItem(at: linkDir.appendingPathComponent(BaseInstaller.efiName))
+        try FileManager.default.createSymbolicLink(atPath: linkDir.appendingPathComponent(BaseInstaller.efiName).path,
+                                                   withDestinationPath: "/etc/hosts")
+        let linked = work.appendingPathComponent("link.tar")
+        try tar(linkDir, members: [BaseInstaller.manifestName, BaseInstaller.diskName, BaseInstaller.efiName], to: linked)
+        XCTAssertThrowsError(try install(linked))
+        XCTAssertFalse(store.baseAvailable)
+        XCTAssertEqual(runLeftovers(), [])
     }
 
     func testCleanLeftovers() throws {

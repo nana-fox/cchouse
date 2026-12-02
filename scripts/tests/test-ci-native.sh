@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+python3 -I - "$ROOT" <<'PY'
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+native = root / 'scripts/ci-native.sh'
+select = root / 'scripts/select-latest-xcode.sh'
+assert native.is_file() and select.is_file(), 'RED CI: locked native runner or latest Xcode selector is missing'
+with tempfile.TemporaryDirectory(prefix='cch-ci-native-') as name:
+    work = Path(name)
+    apps = work / 'Xcode apps'
+    for version in ('26.9', '26.10', '27.0'):
+        xcode = apps / f'Xcode_{version}.app/Contents'
+        tool = xcode / 'Developer/usr/bin/xcodebuild'
+        tool.parent.mkdir(parents=True)
+        tool.write_text('#!/bin/sh\nexit 0\n')
+        (xcode / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': version}))
+        if version != '27.0':
+            tool.chmod(0o755)
+    actual = subprocess.check_output(['bash', select, apps], text=True).strip()
+    assert Path(actual) == (apps / 'Xcode_26.10.app/Contents/Developer').resolve()
+
+    tools = work / 'bin'
+    tools.mkdir()
+    log = work / 'calls'
+    stub = tools / 'dispatch'
+    stub.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+tool = Path(sys.argv[0]).name
+if tool == 'uname':
+    print(os.environ.get('TEST_ARCH', 'arm64'))
+elif tool == 'cargo' or tool == 'swift':
+    with open(os.environ['TEST_CALLS'], 'a') as stream:
+        stream.write(json.dumps([tool, *sys.argv[1:]]) + '\\n')
+    if tool == 'cargo':
+        assert os.environ.get('RUSTFLAGS') == '-D warnings'
+        assert os.environ.get('CARGO_PROFILE_RELEASE_STRIP') == 'none'
+        assert 'CARGO_ENCODED_RUSTFLAGS' not in os.environ
+    elif os.environ.get('TEST_SWIFT_FAIL') == '1':
+        sys.exit(9)
+    elif '--filter' in sys.argv and os.environ.get('TEST_SKIP_APP_BASE') != '1':
+        assert Path(os.environ['CCH_OFFICIAL_BASE_ARCHIVE']).is_file()
+        assert len(os.environ['CCH_OFFICIAL_BASE_SHA256']) == 64
+        print("Test Case '-[CCHouseKitTests.BaseInstallerTests testOfficialArchiveInstallsSparse]' passed (1.0 seconds).")
+''')
+    stub.chmod(0o755)
+    for tool in ('uname', 'cargo', 'swift'):
+        (tools / tool).symlink_to(stub.name)
+    env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log),
+               CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='')
+
+    def run(mode, expected=0, **extra):
+        log.write_text('')
+        result = subprocess.run(['bash', native, mode], env=dict(env, **extra), capture_output=True, text=True)
+        assert result.returncode == expected, result.stderr
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def assert_swift(call, package):
+        assert call[0] == 'swift' and call[call.index('--package-path') + 1] == package
+        assert '--force-resolved-versions' in call and '--disable-index-store' in call
+        assert '-warnings-as-errors' in call and '-Werror' in call and '-fatal_warnings' in call
+
+    cold = run('test')
+    assert [call[:2] for call in cold] == [['cargo', 'build'], ['cargo', 'test'], ['swift', 'test'], ['swift', 'test']]
+    assert all('--locked' in call and '--release' in call for call in cold[:2])
+    assert_swift(cold[2], 'app')
+    assert_swift(cold[3], 'cli')
+    assert all('--skip-build' not in call for call in cold)
+    warm = run('test', CCH_APP_CACHE_HIT='true', CCH_CLI_CACHE_HIT='false')
+    assert '--skip-build' in warm[2] and '--skip-build' not in warm[3]
+    latest = run('build', CCH_APP_CACHE_HIT='true')
+    assert [call[:2] for call in latest] == [['cargo', 'build'], ['swift', 'build'], ['swift', 'build']]
+    assert all('--configuration' in call and 'release' in call and '--skip-build' not in call for call in latest[1:])
+    archive = work / 'official.tar.zst'
+    archive.touch()
+    base_env = dict(CCH_OFFICIAL_BASE_ARCHIVE=str(archive), CCH_OFFICIAL_BASE_SHA256='d' * 64)
+    base = run('app-base', **base_env)
+    assert [call[:2] for call in base] == [['cargo', 'build'], ['swift', 'test']]
+    assert_swift(base[1], 'app')
+    assert 'testOfficialArchiveInstallsSparse' in base[1]
+    assert run('app-base', expected=1, TEST_SKIP_APP_BASE='1', **base_env)
+    assert run('test', expected=1, TEST_ARCH='x86_64') == []
+    assert len(run('test', expected=9, TEST_SWIFT_FAIL='1')) == 3
+print('ci-native: lockfiles, strict warnings, exact cache hit, release builds, failures and numeric Xcode selection passed')
+PY

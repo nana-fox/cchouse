@@ -18,7 +18,7 @@
 
 ### 方式一：下载 `.dmg` 双击安装（最简单，推荐）
 1. 点这里打开下载页：**[前往 Releases 下载最新 `.dmg` →](https://github.com/nana-fox/cchouse/releases/latest)**
-2. 下载 `cchouse-v0.1.2-arm64.dmg` 并双击打开。
+2. 下载 `cchouse-v0.1.3-arm64.dmg` 并双击打开。
 3. 把 **cchouse** 图标拖进旁边的 **应用程序（Applications）** 文件夹，双击即可打开。
 
 > 已通过 Apple Developer ID 签名与官方公证，不会触发“无法验证开发者”拦截（首次打开时按 macOS 常规提示点一下「打开」即可）。

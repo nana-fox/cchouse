@@ -101,7 +101,7 @@ final class MaintenanceCenter: ObservableObject {
                 }
             }
         }
-        if let window { panel.beginSheetModal(for: window, completionHandler: run) } else { run(panel.runModal()) }
+        PanelPresenter.present(panel, over: window, completion: run)
     }
 }
 

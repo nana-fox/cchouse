@@ -1,0 +1,84 @@
+name: CI
+
+'on':
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scripts:
+    name: Privacy and shell checks
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Audit the worktree and run shell tests
+        env:
+          CCH_HOSTILE: '1'
+        run: |
+          test "$(uname -m)" = arm64
+          command -v zstd >/dev/null || brew install zstd
+          scripts/privacy-audit.sh
+          for test in scripts/tests/test-*.sh; do
+            bash "$test"
+          done
+
+  native:
+    name: Rust, App and CLI
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      RUSTFLAGS: -D warnings
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select toolchains and fingerprint their build identities
+        id: toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          test -x "$DEVELOPER_DIR/usr/bin/xcodebuild"
+          rustup toolchain install 1.93.1 --profile minimal
+          rustup default 1.93.1
+          xcodebuild -version
+          swift --version
+          rustc --version
+          fingerprint="$( { xcodebuild -version; swift --version; sw_vers -buildVersion; rustc -Vv; } | shasum -a 256 )"
+          echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust dependencies and workspace artifacts
+        uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
+        with:
+          workspaces: rust -> target
+          key: ci-${{ steps.toolchain.outputs.id }}
+          cache-workspace-crates: 'true'
+      - name: Cache App SwiftPM
+        id: app-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: app/.build
+          # A fallback must keep the linked Rust library inputs fixed, not only the Swift dependencies.
+          key: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-${{ hashFiles('app/Sources/**', 'app/Tests/**') }}
+          restore-keys: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-
+      - name: Cache CLI SwiftPM
+        id: cli-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: cli/.build
+          key: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-${{ hashFiles('app/Sources/CCHCore/**', 'cli/Sources/**', 'cli/Tests/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}
+          restore-keys: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-
+      - name: Build and test from the checked-in lockfiles
+        env:
+          CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
+          CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
+        run: bash scripts/ci-native.sh test

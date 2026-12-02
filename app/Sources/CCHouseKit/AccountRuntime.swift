@@ -22,7 +22,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     enum StopDisposition: Equatable { case waitForStart, requestGraceful }
 
-    static func beginStopping(_ state: inout VMState) -> StopDisposition? {
+    nonisolated static func beginStopping(_ state: inout VMState) -> StopDisposition? {
         switch state {
         case .starting:
             state = .stopping
@@ -35,13 +35,21 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
-    static func startDisposition(isCurrent: Bool, state: VMState, succeeded: Bool) -> StartDisposition {
+    nonisolated static func startDisposition(isCurrent: Bool, state: VMState, succeeded: Bool) -> StartDisposition {
         guard isCurrent else { return succeeded ? .stopDetached : .discard }
         switch state {
         case .starting: return succeeded ? .run : .startFailed
         case .stopping: return .finishStop
         case .stopped, .running: return .discard
         }
+    }
+
+    /// A finished `machine.start`: the only place that publishes `.running`, and only for the current machine
+    /// still `.starting`. A stop or upgrade that began meanwhile wins (no bounce back to `.running`).
+    nonisolated static func settleStart(_ state: inout VMState, isCurrent: Bool, succeeded: Bool) -> StartDisposition {
+        let action = startDisposition(isCurrent: isCurrent, state: state, succeeded: succeeded)
+        if action == .run { state = .running }
+        return action
     }
 
     @Published var config: AccountConfig
@@ -196,12 +204,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 // closed its lifecycle. Only its original .starting state may publish readiness.
                 let succeeded: Bool
                 if case .success = r { succeeded = true } else { succeeded = false }
-                let action = Self.startDisposition(isCurrent: self?.vm === machine, state: self?.vmState ?? .stopped,
-                                                   succeeded: succeeded)
+                var state = self?.vmState ?? .stopped
+                let action = Self.settleStart(&state, isCurrent: self?.vm === machine, succeeded: succeeded)
                 switch action {
                 case .run:
                     guard let self else { return }
-                    self.vmState = .running
+                    self.vmState = state
                     self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
                     self.guest.attach(to: machine)
                     self.startTimers()

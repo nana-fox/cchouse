@@ -87,6 +87,7 @@ APP_PID=""
 FAILS=0 BLOCKED=0 PASSES=0
 SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
 GATE_EXIT_IP=""
+HOST_EXIT_URL=https://api.ipify.org
 
 stop_tls() {
   if [ -n "$TLS_PID" ]; then
@@ -353,12 +354,14 @@ seed_account() { # seed_account ACCT MODE (clone of the temporary base; capabili
 }
 
 host_exit_ip() {
-  local u ip
-  for u in https://api.ipify.org https://ipinfo.io/ip; do
-    ip="$(curl -s -m 10 "$u" 2>/dev/null | tr -d '\r\n ')"
-    kit public-ipv4 "$ip" && { printf '%s' "$ip"; return 0; }
-  done
-  return 1
+  local ip
+  # VZNAT does not use the caller's application-layer proxy or curl config.
+  ip="$(
+    unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY ftp_proxy FTP_PROXY
+    curl -q --noproxy '*' -4 -fsS -m 10 "$HOST_EXIT_URL" 2>/dev/null | tr -d '\r\n '
+  )" || return 1
+  kit public-ipv4 "$ip" || return 1
+  printf '%s' "$ip"
 }
 
 run_l2() {
@@ -511,6 +514,9 @@ run_l2() {
   else fail "未共享目录下 cch claude 未提示或未运行：$(tail -1 "$WORK/claude.err" | scrub)"; fi
 
   # Egress through gateway → xray → node: guest exit must equal the node's exit and differ from the host's.
+  if [ "$NODES" != none ] || [ -n "$has_dhcp" ]; then
+    hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
+  fi
   if [ "$NODES" = none ]; then
     blocked "未提供真实节点：客机出口无法验证（当前为不可达占位节点，网关应 fail-closed）"
     if guest sh -c 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' >/dev/null 2>&1; then
@@ -527,16 +533,15 @@ run_l2() {
       expect="$GATE_EXIT_IP"
     fi
     [ -n "$expect" ] && SENSITIVE+=("$expect")
-    hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
     for ((i = 0; i < 20; i++)); do
-      gip="$(guest curl -s -m 10 https://api.ipify.org 2>/dev/null | tr -d '\r\n ')"; [ -n "$gip" ] && break; sleep 3
+      gip="$(guest curl -q --noproxy '*' -4 -fsS -m 10 "$HOST_EXIT_URL" 2>/dev/null | tr -d '\r\n ')"; [ -n "$gip" ] && break; sleep 3
     done
     [ -n "$gip" ] && SENSITIVE+=("$gip")
     if [ -z "$gip" ]; then fail "客机经节点出网失败"
     elif ! kit public-ipv4 "$gip"; then fail "客机出口不是公网 IPv4"
     elif [ -z "$expect" ]; then fail "无法确定节点期望出口（expect_ip 未给且 probe-exit 失败）"
-    elif [ -z "$hostip" ]; then fail "无法确定宿主出口 IP，不能证明客机未直连"
     elif [ "$gip" != "$expect" ]; then fail "客机出口与节点期望出口不一致"
+    elif [ -z "$hostip" ]; then blocked "宿主无法直连出口探测端点，环境不可比，不能验证客机与宿主出口不同"
     elif [ "$gip" = "$hostip" ]; then fail "客机出口与宿主出口相同（疑似直连或宿主同走该节点）"
     else pass "客机经 gateway → xray → 节点出网（= 节点出口，≠ 宿主出口）"; fi
   fi
@@ -583,7 +588,6 @@ run_l2_offline() {
 run_l2_host_direct() { # run_l2_host_direct HOST_EXIT_IP_OR_EMPTY
   local hostip="$1"
   log ""; log "### host_direct 账号（${ACCT_NAT}）"
-  [ -n "$hostip" ] || { hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip"); }
   if ! timeout_run 240 "$BIN/cch" start "$ACCT_NAT" >"$WORK/start-nat.out" 2>&1; then
     fail "cch start $ACCT_NAT 失败：$(tail -1 "$WORK/start-nat.out" | scrub)"; return
   fi
@@ -598,15 +602,21 @@ run_l2_host_direct() { # run_l2_host_direct HOST_EXIT_IP_OR_EMPTY
   if [ -z "$addr" ]; then fail "host_direct 客机未取得 IPv4 地址（DHCP）"
   elif [ "$addr" = 10.98.0.2 ]; then fail "host_direct 客机仍是网关静态地址 10.98.0.2（netmode 未切到 DHCP）"
   else pass "host_direct 客机经 DHCP 取得地址（非 10.98.0.2）"; fi
-  local gip=""
-  for ((i = 0; i < 10; i++)); do
-    gip="$(guest_on "$ACCT_NAT" curl -s -m 10 https://api.ipify.org 2>/dev/null | tr -d '\r\n ')"; [ -n "$gip" ] && break; sleep 3
+  local gip="" attempts=10
+  [ -n "$hostip" ] || attempts=1
+  for ((i = 0; i < attempts; i++)); do
+    gip="$(guest_on "$ACCT_NAT" curl -q --noproxy '*' -4 -fsS -m 10 "$HOST_EXIT_URL" 2>/dev/null | tr -d '\r\n ')"
+    if kit public-ipv4 "$gip"; then break; fi
+    gip=""
+    [ "$((i + 1))" -eq "$attempts" ] || sleep 3
   done
   [ -n "$gip" ] && SENSITIVE+=("$gip")
-  if [ -z "$gip" ]; then fail "host_direct 客机无法经本机网络出网"
-  elif [ -n "$hostip" ] && [ "$gip" != "$hostip" ]; then fail "host_direct 客机出口与宿主出口不一致"
-  elif [ -n "$hostip" ]; then pass "host_direct 客机经本机网络出网（= 宿主出口）"
-  else pass "host_direct 客机经本机网络出网"; fi
+  if [ -z "$hostip" ]; then
+    [ -z "$gip" ] || pass "host_direct 客机经本机网络出网"
+    blocked "host_direct 宿主无法直连同一出口探测端点，环境不可比"
+  elif [ -z "$gip" ]; then fail "host_direct 客机无法经本机网络出网"
+  elif [ "$gip" != "$hostip" ]; then fail "host_direct 客机出口与宿主出口不一致"
+  else pass "host_direct 客机经本机网络出网（= 宿主出口）"; fi
   if timeout_run 60 "$BIN/cch" stop "$ACCT_NAT" >/dev/null 2>&1; then pass "cch stop $ACCT_NAT"; else fail "cch stop $ACCT_NAT 失败"; fi
 }
 

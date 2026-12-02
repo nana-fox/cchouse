@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Shared locked native build for push tests and the latest-Xcode release compile.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+mode="${1:-}"
+case "$mode" in
+  test|build) ;;
+  app-base)
+    if [ ! -f "${CCH_OFFICIAL_BASE_ARCHIVE:-}" ] || [ -z "${CCH_OFFICIAL_BASE_SHA256:-}" ]; then
+      echo 'ci-native: app-base needs the downloaded archive and its pinned SHA-256' >&2
+      exit 2
+    fi ;;
+  *) echo 'usage: ci-native.sh test|build|app-base' >&2; exit 2 ;;
+esac
+if [ "$(uname -m)" != arm64 ]; then
+  echo 'ci-native: an Apple Silicon arm64 runner is required' >&2
+  exit 1
+fi
+
+unset CARGO_ENCODED_RUSTFLAGS
+export RUSTFLAGS='-D warnings' CARGO_TERM_COLOR=never MACOSX_DEPLOYMENT_TARGET=14.0
+# Match the release builder: stripping host proc-macro dylibs can make dyld reject
+# their LINKEDIT layout on newer macOS, before the actual workspace build runs.
+export CARGO_PROFILE_RELEASE_STRIP=none
+export CCH_NETHELPER="$ROOT/rust/target/release/cch-nethelper"
+cargo build --manifest-path rust/Cargo.toml --workspace --locked --release
+if [ "$mode" = test ]; then
+  cargo test --manifest-path rust/Cargo.toml --workspace --locked --release
+fi
+
+run_swift() {
+  local package="$1" cache_hit="$2" before start="$SECONDS" action="$mode"
+  local options=(--force-resolved-versions --disable-index-store
+                 -Xswiftc -warnings-as-errors -Xcc -Werror -Xlinker -fatal_warnings)
+  before="$(shasum -a 256 "$package/Package.resolved")"
+  if [ "$mode" = build ]; then
+    options+=(--configuration release)
+  elif [ "$mode" = app-base ]; then
+    action=test
+    options+=(--filter testOfficialArchiveInstallsSparse)
+  elif [ "$cache_hit" = true ]; then
+    # This signal is only set for an exact toolchain/locks/sources key, never for a restore prefix.
+    options+=(--skip-build)
+  fi
+  swift "$action" --package-path "$package" "${options[@]}"
+  if [ "$(shasum -a 256 "$package/Package.resolved")" != "$before" ]; then
+    echo "ci-native: $package/Package.resolved changed during a locked build" >&2
+    return 1
+  fi
+  printf 'Swift %s %s took %s s (exact cache hit: %s)\n' "$package" "$mode" "$((SECONDS - start))" "$cache_hit"
+}
+
+if [ "$mode" = app-base ]; then
+  log="$(mktemp)"
+  trap 'rm -f -- "$log"' EXIT
+  run_swift app false 2>&1 | tee "$log"
+  # SwiftPM can exit successfully with no matching tests or a skipped test.
+  if ! grep -Eq '^Test Case .*testOfficialArchiveInstallsSparse.* passed ' "$log"; then
+    echo 'ci-native: the official archive App test did not run and pass' >&2
+    exit 1
+  fi
+else
+  run_swift app "${CCH_APP_CACHE_HIT:-false}"
+  run_swift cli "${CCH_CLI_CACHE_HIT:-false}"
+fi

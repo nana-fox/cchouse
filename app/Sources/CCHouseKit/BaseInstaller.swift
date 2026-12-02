@@ -8,7 +8,8 @@ import libzstd
 /// release archive (`.tar.zst`, or an uncompressed `.tar`) or from an existing base directory.
 ///
 /// An expected archive SHA-256 is checked over the whole file before a single byte is unpacked, and the
-/// unpacked stream is capped (`maxExtractedBytes`) so a hostile archive cannot fill the disk.
+/// unpacked stream and what sparse members expand to are capped (`maxExtractedBytes`) so a hostile archive
+/// cannot fill the disk. Zero blocks are written as holes (BaseTarReader), so the 12 GiB raw takes ~2 GiB.
 /// Everything happens in `run/base-staging-<uuid>/`. `base/` is replaced by one atomic swap, and only
 /// after the manifest (hashes, required capabilities) and the SHA-256 of the staged files check out.
 /// Cancel, a bad archive or any error leaves `base/` exactly as it was and removes the staging dir.
@@ -35,7 +36,7 @@ final class BaseInstaller: @unchecked Sendable {
     static let archiveSHAName = ".archive-sha256"
     static let stagingPrefix = "base-staging-"
     static let downloadPrefix = "base-download-"
-    /// Sparse raw (~2.3 GiB allocated) + EFI + headroom.
+    /// Sparse raw (~2 GiB allocated, zero blocks stay holes) + EFI + headroom.
     static let requiredFreeBytes: Int64 = 3 << 30
     /// Ceiling on the decompressed tar stream (a 12 GiB raw + EFI + headers fits with room to spare).
     static let defaultMaxExtractedBytes: Int64 = 16 << 30
@@ -47,7 +48,6 @@ final class BaseInstaller: @unchecked Sendable {
     private var paths: CCHPaths { store.paths }
     private let lock = NSLock()
     private var cancelledFlag = false
-    private var tar: Process?
 
     init(store: AccountStore) { self.store = store }
 
@@ -56,9 +56,7 @@ final class BaseInstaller: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelledFlag = true
-        let t = tar
         lock.unlock()
-        if let t, t.isRunning { t.terminate() }
     }
 
     private func checkCancel() throws { if isCancelled { throw Failure.cancelled } }
@@ -81,7 +79,7 @@ final class BaseInstaller: @unchecked Sendable {
         try checkFreeSpace()
         let extract = staging.appendingPathComponent("extract", isDirectory: true)
         try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: false)
-        // Trust first: a wrong or tampered archive is refused before tar or zstd ever sees it. Case and a
+        // Trust first: a wrong or tampered archive is refused before zstd or the tar reader ever sees it. Case and a
         // `sha256:` prefix don't matter; anything that is not a hash simply never matches.
         let expectedSHA256 = expectedSHA256.map { BaseManifest.normalizeSHA256($0) ?? $0 }
         if let want = expectedSHA256 {
@@ -149,54 +147,32 @@ final class BaseInstaller: @unchecked Sendable {
         }
     }
 
-    /// archive → (zstd) → /usr/bin/tar -xS (holes stay holes) into `dir`. The bytes are hashed again on the way
-    /// so a file swapped after the up-front check is still caught; output beyond `maxExtractedBytes` aborts.
+    /// archive → (zstd) → BaseTarReader (only the three base files, holes stay holes) into `dir`. The bytes are
+    /// hashed again on the way so a file swapped after the up-front check is still caught; a decompressed
+    /// stream or logical (sparse) size beyond `maxExtractedBytes` aborts.
     private func extract(_ archive: URL, into dir: URL, expectedSHA256: String?, progress: @escaping (Step) -> Void) throws {
         let input: FileHandle
         do { input = try FileHandle(forReadingFrom: archive) } catch { throw Failure("无法读取运行环境文件：\(error.localizedDescription)") }
         defer { try? input.close() }
         let total = max((try? FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)??.int64Value ?? 0, 1)
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        // Default bsdtar safety stays on: no absolute paths, no `..`, no writing through symlinks.
-        p.arguments = ["-x", "-S", "-f", "-", "-C", dir.path]
-        let stdin = Pipe(), stderr = Pipe()
-        p.standardInput = stdin
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = stderr
-        let errText = LockedText()
-        stderr.fileHandleForReading.readabilityHandler = { h in errText.append(h.availableData) }
-        lock.lock()
-        if cancelledFlag { lock.unlock(); throw Failure.cancelled }
-        do { try p.run() } catch { lock.unlock(); throw Failure("无法启动解压：\(error.localizedDescription)") }
-        tar = p
-        lock.unlock()
-        let wfd = stdin.fileHandleForWriting.fileDescriptor
-        _ = fcntl(wfd, F_SETNOSIGPIPE, 1)
-        var tarFinished = false
-        defer {
-            if !tarFinished { if p.isRunning { p.terminate() }; try? stdin.fileHandleForWriting.close(); p.waitUntilExit() }
-            stderr.fileHandleForReading.readabilityHandler = nil
-            lock.lock(); tar = nil; lock.unlock()
-        }
-
+        let limit = maxExtractedBytes
+        let reader = BaseTarReader(into: dir, names: [Self.diskName, Self.efiName, Self.manifestName], maxLogicalBytes: limit)
         var hasher = SHA256()
         var decoder: ZstdStream?
         var sniffed = false
         var read: Int64 = 0
         var lastReported = -1.0
-        var pipeBroken = false
         var written: Int64 = 0
         var overLimit = false
-        let limit = maxExtractedBytes
-        /// Forwards one block to tar; false stops the stream (tar gave up, or the size cap was hit).
+        var readerError: Error?
+        /// Hands one block to the tar reader; false stops the stream (bad tar, or the size cap was hit).
         func forward(_ out: Data) -> Bool {
-            if pipeBroken || overLimit { return false }
+            if readerError != nil || overLimit { return false }
             written += Int64(out.count)
             if written > limit { overLimit = true; return false }
-            pipeBroken = !Self.writeAll(wfd, out)
-            return !pipeBroken
+            do { try reader.feed(out) } catch { readerError = error; return false }
+            return true
         }
         while true {
             try checkCancel()
@@ -210,7 +186,7 @@ final class BaseInstaller: @unchecked Sendable {
                 if chunk.starts(with: [0x28, 0xB5, 0x2F, 0xFD]) {
                     decoder = try ZstdStream()
                 } else if !Self.isPlainTar(chunk) {
-                    // gz / xz / bz2 would be decoded inside tar, out of reach of the size cap: refuse them.
+                    // Only zstd is decoded here, under the size cap: gz / xz / bz2 are refused.
                     throw Failure("不支持的运行环境格式：请使用 .tar.zst 压缩包（或未压缩的 .tar）")
                 }
             }
@@ -222,25 +198,17 @@ final class BaseInstaller: @unchecked Sendable {
             if overLimit {
                 throw Failure("运行环境解压后超过 \(limit >> 30) GB 上限，已中止（压缩包异常或不是 cchouse 运行环境）")
             }
-            if pipeBroken { break } // tar gave up: its own error says why
+            if let readerError { throw readerError }
             let f = Double(read) / Double(total)
             if f - lastReported >= 0.005 { lastReported = f; progress(.extracting(min(f, 1))) }
         }
-        try? stdin.fileHandleForWriting.close()
-        p.waitUntilExit()
-        tarFinished = true
         try checkCancel()
-        if !pipeBroken {
-            if let want = expectedSHA256 {
-                let got = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard got == want else { throw Failure("运行环境文件在校验后被改动（SHA-256 不再匹配），请重新获取") }
-            }
-            if let decoder, !decoder.atFrameEnd { throw Failure("运行环境压缩包不完整（下载是否中断？），请重新获取") }
+        if let want = expectedSHA256 {
+            let got = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard got == want else { throw Failure("运行环境文件在校验后被改动（SHA-256 不再匹配），请重新获取") }
         }
-        guard p.terminationStatus == 0, !pipeBroken else {
-            let msg = errText.firstLine
-            throw Failure("解压运行环境失败" + (msg.isEmpty ? "（tar 退出码 \(p.terminationStatus)）" : "：\(msg)"))
-        }
+        if let decoder, !decoder.atFrameEnd { throw Failure("运行环境压缩包不完整（下载是否中断？），请重新获取") }
+        try reader.finish()
     }
 
     /// ustar / GNU tar: "ustar" at offset 257 of the first header.
@@ -326,19 +294,6 @@ final class BaseInstaller: @unchecked Sendable {
             guard rename(staged.path, base) == 0 else { throw Failure("安装运行环境失败：\(String(cString: strerror(errno)))") }
         }
     }
-
-    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
-        data.withUnsafeBytes { raw -> Bool in
-            guard var p = raw.baseAddress else { return true }
-            var left = raw.count
-            while left > 0 {
-                let n = Darwin.write(fd, p, left)
-                if n < 0 { if errno == EINTR { continue }; return false }
-                p += n; left -= n
-            }
-            return true
-        }
-    }
 }
 
 /// Streaming zstd decoder (multi-frame; long windows up to 2 GiB as `zstd --long=31` writes).
@@ -378,17 +333,5 @@ final class ZstdStream {
             } while input.pos < input.size || full
             return true
         }
-    }
-}
-
-/// tar's stderr, collected off its pipe (bounded).
-private final class LockedText: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
-    func append(_ d: Data) { lock.lock(); if data.count < 8192 { data.append(d) }; lock.unlock() }
-    var firstLine: String {
-        lock.lock(); defer { lock.unlock() }
-        return String(decoding: data, as: UTF8.self).split(separator: "\n").first.map(String.init)?
-            .trimmingCharacters(in: .whitespaces) ?? ""
     }
 }

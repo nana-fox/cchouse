@@ -529,7 +529,7 @@ final class AppModel: ObservableObject {
                 self.showToast("\(error)"); completion(nil)
             }
         }
-        if let window { panel.beginSheetModal(for: window, completionHandler: handle) } else { handle(panel.runModal()) }
+        PanelPresenter.present(panel, over: window, completion: handle)
     }
 
     /// 确认添加 from the sheet. Sensitive locations still go through the confirmation dialog.
