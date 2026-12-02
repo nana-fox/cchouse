@@ -26,7 +26,7 @@ struct RootView: View {
             case .newAccount(let prefill): NodeSheet(wizard: NodeWizard(model: model, kind: .new, prefill: prefill))
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
             case .addFolder(let rt): FolderAddSheet(rt: rt)
-            case .preferences: PreferencesSheet()
+            case .preferences: PreferencesSheet(setup: model.baseSetup)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
             }
         }

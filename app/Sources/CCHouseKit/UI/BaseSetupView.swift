@@ -16,16 +16,18 @@ struct BaseSetupView: View {
                 HStack {
                     Text(title).font(.system(size: 16, weight: .semibold)).tracking(-0.2).foregroundStyle(Palette.ink)
                     Spacer()
+                    // Closing only hides the sheet: a running download / install continues in the background
+                    // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate cancel button.
                     Button { model.sheet = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .medium)) }
                         .buttonStyle(IconButtonStyle())
-                        .disabled(setup.isWorking)
+                        .keyboardShortcut(.cancelAction)
+                        .help(setup.isWorking ? "关闭（继续在后台进行）" : "关闭")
                 }
                 .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 6)
                 content.padding(.horizontal, 22).padding(.bottom, 22)
             }
             .frame(width: 460)
             .background(Color.white)
-            .interactiveDismissDisabled(setup.isWorking)
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack {
@@ -91,9 +93,10 @@ struct BaseSetupView: View {
                 ProgressView().progressViewStyle(.linear).controlSize(.small).tint(Palette.accent)
             }
             HStack {
-                Text("完成校验前不会改动现有数据；中途取消或断网，可稍后从断点继续。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                Text(setup.phase.footnote).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("取消") { setup.cancel() }.buttonStyle(.cc)
+                Button(setup.phase.cancelTitle) { setup.cancel() }.buttonStyle(.cc).disabled(!setup.phase.canCancel)
             }
             .padding(.top, 4)
         }

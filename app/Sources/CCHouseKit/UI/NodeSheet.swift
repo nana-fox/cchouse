@@ -730,6 +730,8 @@ struct StepRow: View {
 
 struct PreferencesSheet: View {
     @EnvironmentObject var model: AppModel
+    /// Observed directly: a download started on the first screen keeps changing it while this sheet is open.
+    @ObservedObject var setup: BaseSetup
 
     var body: some View {
         VStack(spacing: 0) {
@@ -747,19 +749,31 @@ struct PreferencesSheet: View {
                 row("新账号的配置", "CPU 与内存，只影响之后新建的账号") {
                     TierSegmentedControl(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
                 }
-                row("运行环境", model.baseAvailable ? (model.baseVersion ?? "未知版本") : "未安装", mono: model.baseAvailable) {
+                row("运行环境", BaseSetup.settingsSubtitle(phase: setup.phase, baseAvailable: model.baseAvailable, baseVersion: model.baseVersion),
+                    mono: model.baseAvailable) {
                     HStack(spacing: 8) {
-                        if model.baseAvailable {
+                        if let status = setup.phase.statusText {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text(status)
+                            }
+                            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                        } else if model.baseAvailable {
                             HStack(spacing: 5) {
                                 StatusDot(color: model.baseOutdated || model.baseUpdateAvailable ? Palette.amber : Palette.green)
                                 Text(model.baseOutdated ? "版本过旧" : (model.baseUpdateAvailable ? "有新版" : "已就绪"))
                             }
                             .font(.system(size: 12)).foregroundStyle(Palette.ink2)
                         }
-                        if model.baseUpdateAvailable && !model.baseNeedsSetup {
+                        if setup.isWorking {
+                            Button(BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
+                                                                 baseNeedsSetup: model.baseNeedsSetup)) { model.sheet = .baseSetup }
+                                .buttonStyle(.ccPrimary)
+                        } else if model.baseUpdateAvailable && !model.baseNeedsSetup {
                             Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
                         } else {
-                            Button(model.baseNeedsSetup ? (model.baseAvailable ? "更新…" : "准备…") : "重新安装…") { model.sheet = .baseSetup }
+                            Button(BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
+                                                                 baseNeedsSetup: model.baseNeedsSetup)) { model.sheet = .baseSetup }
                                 .buttonStyle(model.baseNeedsSetup ? .ccPrimary : .cc)
                         }
                     }
