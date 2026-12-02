@@ -653,6 +653,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             switch r {
             case .success(let body):
                 self.claude = ClaudeStatus(body: body)
+                self.terminal.noteClaudeLoggedIn(self.claude?.loggedIn)
                 self.claudeStatusError = nil
                 self.claudeRetry = 0
             case .failure(let e):

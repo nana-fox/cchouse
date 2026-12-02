@@ -18,16 +18,23 @@ fi
 
 install_claude() (
   umask 077
-  local pin_file pin state work
+  local pin_file pin state work install_timeout install_rc=0
   pin_file="$(dirname -- "$0")/../share/cchouse/claude-code-version"
   if ! pin="$(cat -- "$pin_file")" || [[ ! "$pin" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]]; then
     echo 'Claude Code 安装版本配置缺失或无效。' >&2
     exit 1
   fi
+  # Normalize leading zeroes before using the value in Bash arithmetic.
+  if [[ ! "${CCH_CLAUDE_INSTALL_TIMEOUT:-600}" =~ ^0*([1-9][0-9]*)$ ]] ||
+     ! printf -v install_timeout '%d' "${BASH_REMATCH[1]}" 2>/dev/null ||
+     ((install_timeout + 30 <= install_timeout)); then
+    echo 'CCH_CLAUDE_INSTALL_TIMEOUT 必须为正整数（秒），并能加上 30 秒锁等待余量。' >&2
+    exit 1
+  fi
   state="$HOME/.local/state/cchouse"
   mkdir -p -- "$state"
   exec 9>>"$state/claude-install.lock"
-  if ! flock -w 330 9; then
+  if ! flock -w "$((install_timeout + 30))" 9; then
     echo 'Claude Code 正在另一个终端安装，请稍后重试。' >&2
     exit 1
   fi
@@ -40,11 +47,18 @@ install_claude() (
       echo '无法连接 Claude Code 官方安装服务。请先为账号环境联网，再运行 claude。' >&2
       exit 69
     }
-  echo '正在从官方渠道安装 Claude Code…' >&2
+  echo "正在从官方渠道安装 Claude Code（${pin}），首次下载可能需要几分钟，请稍候…" >&2
   # The installer stays in the foreground on a guest PTY and cannot read
   # terminal input or pass the installation lock on to its descendants.
-  if ! timeout --foreground 300 /bin/bash "$work/install.sh" "$pin" </dev/null >&2 9>&- || ! installed; then
-    echo 'Claude Code 安装失败。请检查账号环境的网络后重试。' >&2
+  timeout --foreground "$install_timeout" /bin/bash "$work/install.sh" "$pin" </dev/null >&2 9>&- || install_rc=$?
+  if [ "$install_rc" = 124 ]; then
+    echo 'Claude Code 安装超时。请重新运行 claude 重试。' >&2
+    exit 124
+  elif [ "$install_rc" != 0 ]; then
+    echo "Claude Code 官方安装器返回错误（退出码 ${install_rc}）。请重新运行 claude 重试。" >&2
+    exit "$install_rc"
+  elif ! installed; then
+    echo 'Claude Code 官方安装器未生成可执行文件。请重新运行 claude 重试。' >&2
     exit 1
   fi
 )

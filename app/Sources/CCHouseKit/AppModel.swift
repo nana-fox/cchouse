@@ -679,7 +679,7 @@ final class AppModel: ObservableObject {
     /// (`oauth_url` above) and `watchOAuth` returns to the terminal once the login lands.
     func loginInTerminal(_ rt: AccountRuntime) {
         selectedID = rt.id
-        rt.terminal.run("claude")
+        rt.terminal.retryClaudeInstall()
         setTab(.terminal)
     }
 

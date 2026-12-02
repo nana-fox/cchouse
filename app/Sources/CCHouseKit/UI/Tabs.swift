@@ -541,7 +541,7 @@ struct IMEBar: View {
 
 /// What a first `claude` run asks for (Issue #11), shown on the 新建账号 ready page and above the terminal.
 enum ClaudeLoginGuide {
-    static let firstRun = "首次运行 Claude Code 时，在终端按回车接受默认主题，再选择已有的 Claude 订阅账号登录，等待内置浏览器自动打开即可。"
+    static let firstRun = "首次运行 Claude Code 会先自动下载安装（可能需要几分钟）；安装完成后在终端按回车接受默认主题，再选择已有的 Claude 订阅账号登录，等待内置浏览器自动打开即可。"
 
     /// Above the terminal only once the account is known not to be logged in.
     static func showsInTerminal(loggedIn: Bool?) -> Bool { loggedIn == false }
@@ -575,17 +575,39 @@ struct TerminalTabView: View {
             .background(Color(hex: 0x191D26))
             .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
             .environment(\.colorScheme, .dark)
-            if ClaudeLoginGuide.showsInTerminal(loggedIn: rt.claude?.loggedIn) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "info.circle").font(.system(size: 11.5, weight: .medium))
-                    Text(ClaudeLoginGuide.firstRun).fixedSize(horizontal: false, vertical: true)
+            switch rt.terminal.claudeInstall {
+            case .installing(let detail):
+                // Issue #18: the first `claude` downloads Claude Code for minutes; say so instead of the login hint.
+                HStack(alignment: .center, spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ClaudeInstallBanner.installingTitle).font(.system(size: 12, weight: .semibold))
+                        Text(detail ?? ClaudeInstallBanner.installingHint)
+                            .foregroundStyle(Color(hex: 0x93C5FD))
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
                     Spacer(minLength: 0)
                 }
-                .font(.system(size: 12))
-                .foregroundStyle(Color(hex: 0xBFDBFE))
-                .padding(.horizontal, 18).padding(.vertical, 8)
-                .background(Color(hex: 0x172036))
-                .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+                .modifier(TerminalBannerStyle(text: 0xBFDBFE, fill: 0x172036))
+            case .failed(let failure):
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12, weight: .medium))
+                    Text(failure.message).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(ClaudeInstallBanner.retryTitle) { model.loginInTerminal(rt) }
+                        .buttonStyle(.ccPrimary)
+                        .accessibilityIdentifier("terminal.claudeInstall.retry")
+                }
+                .modifier(TerminalBannerStyle(text: 0xFDE68A, fill: 0x2A2113))
+            case .idle:
+                if ClaudeLoginGuide.showsInTerminal(loggedIn: rt.claude?.loggedIn) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "info.circle").font(.system(size: 11.5, weight: .medium))
+                        Text(ClaudeLoginGuide.firstRun).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .modifier(TerminalBannerStyle(text: 0xBFDBFE, fill: 0x172036))
+                }
             }
             TerminalRepresentable(session: rt.terminal)
                 .padding(.horizontal, 18).padding(.vertical, 14)
@@ -597,6 +619,21 @@ struct TerminalTabView: View {
         .onChange(of: rt.vmState) { _, s in
             if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
         }
+    }
+}
+
+/// The strip between the terminal toolbar and the terminal (login hint / install progress / failure).
+private struct TerminalBannerStyle: ViewModifier {
+    let text: UInt32
+    let fill: UInt32
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 12))
+            .foregroundStyle(Color(hex: text))
+            .padding(.horizontal, 18).padding(.vertical, 8)
+            .background(Color(hex: fill))
+            .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
     }
 }
 

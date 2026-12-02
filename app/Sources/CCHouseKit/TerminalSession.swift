@@ -10,6 +10,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     @Published private(set) var isLive = false
     @Published private(set) var connecting = false
     @Published var cwd: String?
+    /// First-use Claude Code install as read from this terminal's output (Issue #18 banner).
+    @Published private(set) var claudeInstall: ClaudeInstallPhase = .idle
 
     /// Same color as the terminal tab's chrome (Tabs.swift `Color(hex: 0x13161D)`, sRGB) so no seam shows.
     static let background = NSColor(srgbRed: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1D / 255.0, alpha: 1)
@@ -46,6 +48,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private var size = (cols: 120, rows: 36)
     /// Typed into the next session once it opens (`run` before the PTY is up). Internal for tests.
     private(set) var pendingInput: Data?
+    private var installMonitor: ClaudeInstallMonitor
 
     lazy var view: TerminalView = {
         let v = TerminalView(frame: NSRect(x: 0, y: 0, width: 900, height: 560),
@@ -57,8 +60,9 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         return v
     }()
 
-    init(runtime: AccountRuntime?) {
+    init(runtime: AccountRuntime?, now: @escaping () -> Date = Date.init) {
         self.runtime = runtime
+        installMonitor = ClaudeInstallMonitor(now: now)
     }
 
     /// Opens a PTY in `cwd` (guest path) if none is live.
@@ -120,11 +124,37 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     private func handle(_ f: PTYFrame) {
         switch f.kind {
-        case .data: view.feed(byteArray: ArraySlice(f.payload))
+        case .data:
+            view.feed(byteArray: ArraySlice(f.payload))
+            ingest(f.payload)
         case .exit: ended(code: f.exitCode)
         case .error: view.feed(text: "\r\n\u{1b}[31m\(f.errorMessage ?? "error")\u{1b}[0m\r\n"); ended(code: nil)
         default: break
         }
+    }
+
+    /// PTY output → install state. Internal for tests.
+    func ingest(_ data: Data) {
+        installMonitor.feed(data)
+        publishInstallPhase()
+    }
+
+    /// `claude_status` arrived: a logged-in account has nothing left to install.
+    func noteClaudeLoggedIn(_ loggedIn: Bool?) {
+        installMonitor.noteLoggedIn(loggedIn)
+        publishInstallPhase()
+    }
+
+    /// 「重试安装」 / 「在终端中登录」: drop the previous failure and type `claude` again (queued until
+    /// the session opens). The wrapper installs Claude Code first if it is still missing.
+    func retryClaudeInstall() {
+        installMonitor.reset()
+        publishInstallPhase()
+        run("claude")
+    }
+
+    private func publishInstallPhase() {
+        if claudeInstall != installMonitor.phase { claudeInstall = installMonitor.phase }
     }
 
     private func ended(code: Int?) {
@@ -144,6 +174,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         isLive = false
         connecting = false
         pendingInput = nil
+        installMonitor.reset()
+        publishInstallPhase()
     }
 
     /// Directory picker: change the live shell's directory (or open there).
