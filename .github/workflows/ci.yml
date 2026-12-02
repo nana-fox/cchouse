@@ -23,11 +23,14 @@ jobs:
       - name: Audit the worktree and run shell tests
         env:
           CCH_HOSTILE: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
           test "$(uname -m)" = arm64
           command -v zstd >/dev/null || brew install zstd
           scripts/privacy-audit.sh
           for test in scripts/tests/test-*.sh; do
+            echo "=== Running $test ==="
             bash "$test"
           done
 

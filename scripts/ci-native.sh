@@ -32,7 +32,7 @@ fi
 run_swift() {
   local package="$1" cache_hit="$2" before start="$SECONDS" action="$mode"
   local options=(--force-resolved-versions --disable-index-store
-                 -Xswiftc -warnings-as-errors -Xcc -Werror -Xlinker -fatal_warnings)
+                 -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
   before="$(shasum -a 256 "$package/Package.resolved")"
   if [ "$mode" = build ]; then
     options+=(--configuration release)

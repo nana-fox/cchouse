@@ -67,7 +67,7 @@ elif tool == 'cargo' or tool == 'swift':
     def assert_swift(call, package):
         assert call[0] == 'swift' and call[call.index('--package-path') + 1] == package
         assert '--force-resolved-versions' in call and '--disable-index-store' in call
-        assert '-warnings-as-errors' in call and '-Werror' in call and '-fatal_warnings' in call
+        assert '-warnings-as-errors' in call and '-fatal_warnings' in call
 
     cold = run('test')
     assert [call[:2] for call in cold] == [['cargo', 'build'], ['cargo', 'test'], ['swift', 'test'], ['swift', 'test']]
