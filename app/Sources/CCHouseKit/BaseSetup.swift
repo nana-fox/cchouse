@@ -101,6 +101,31 @@ final class BaseSetup: ObservableObject {
     init(store: AccountStore, onInstalled: @escaping (BaseManifest.Release) -> Void) {
         self.store = store
         self.onInstalled = onInstalled
+        userCancelledDownload = BaseDownloadCancel.isMarked(runDir: store.paths.runDir)
+    }
+
+    /// Issue #24: the user clicked 「取消下载」 and has not resumed since (persisted per data root):
+    /// the first screen then waits for 「继续下载」 instead of starting by itself. A network error or
+    /// a crash is not a cancel and leaves this false.
+    @Published private(set) var userCancelledDownload: Bool
+
+    private func setUserCancelled(_ on: Bool) {
+        let runDir = store.paths.runDir
+        if on {
+            do { try BaseDownloadCancel.mark(runDir: runDir) } catch { NSLog("cchouse: base download cancel not saved: \(error)") }
+        } else {
+            BaseDownloadCancel.clear(runDir: runDir)
+        }
+        userCancelledDownload = on
+    }
+
+    /// The first screen's automatic start (first launch, or a resume point left by a network error /
+    /// crash). Never after the user cancelled: false, and nothing starts.
+    @discardableResult
+    func autoStartDownload() -> Bool {
+        guard !userCancelledDownload, !needsSource, downloadProblem == nil, state == .idle else { return false }
+        startDownload(resume: true)
+        return isWorking
     }
 
     var isWorking: Bool { if case .working = state { return true }; return false }
@@ -147,14 +172,27 @@ final class BaseSetup: ObservableObject {
     /// Bumped whenever the resume file changes (SwiftUI re-reads `resumable`).
     @Published private var resumeVersion = 0
 
+    /// Drops the resume point (and with it a pending 「取消下载」: there is nothing left to continue).
     func discardResume() {
         BaseResume.clear(runDir: store.paths.runDir)
+        resumeVersion += 1
+        if userCancelledDownload { setUserCancelled(false) }
+    }
+
+    /// Saves the resume point `dl` produced. It may arrive after cancel() returned (URLSession hands it
+    /// back asynchronously): still saved then, and a cancel mark stays. Ignored when another download
+    /// has started meanwhile, so a stale point never replaces the running transfer's.
+    func storeResumePoint(_ point: BaseResume, from dl: BaseDownload) {
+        if let current = download, current !== dl { return }
+        do { try point.save(runDir: store.paths.runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
         resumeVersion += 1
     }
 
     /// Download from the start, or (`resume`) continue from the saved point when it still matches.
+    /// Called for the user's own 「开始 / 继续下载」 (and the auto-start, which only runs without a cancel mark).
     func startDownload(resume: Bool = true) {
         guard !isWorking, downloadProblem == nil else { return }
+        if userCancelledDownload { setUserCancelled(false) }
         let urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let remote = URL(string: urlString) else { return }
         let expected = Self.expectedSHA256(url: url, typed: sha256)
@@ -169,8 +207,11 @@ final class BaseSetup: ObservableObject {
             let point = BaseResume(url: urlString, expectedSHA256: expected, resumeData: data,
                                    receivedBytes: BaseResume.receivedBytes(in: data))
             DispatchQueue.main.async {
-                do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
-                self?.resumeVersion += 1
+                guard let self else {
+                    do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
+                    return
+                }
+                self.storeResumePoint(point, from: dl)
             }
         }
         dl.start(resumeData: saved?.resumeData, progress: { [weak self] received, total in
@@ -229,6 +270,8 @@ final class BaseSetup: ObservableObject {
 
     /// A download stops with a resume point (「继续下载」); an install is rolled back completely.
     func cancel() {
+        // Remembered right away (not when the resume point arrives: there may be none, e.g. while connecting).
+        if download != nil { setUserCancelled(true) }
         download?.cancel() // its completion is then ignored (download === nil); the resume point arrives via onResumeData
         download = nil
         if let installer {
@@ -258,6 +301,7 @@ final class BaseSetup: ObservableObject {
                 self.installer = nil
                 switch result {
                 case .success(let release):
+                    if self.userCancelledDownload { self.setUserCancelled(false) }
                     self.set(.idle, .idle)
                     self.onInstalled(release)
                 case .failure(let e):
@@ -367,6 +411,25 @@ struct BaseResume: Codable, Equatable {
         guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
         return (plist["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
     }
+}
+
+/// Issue #24: the user cancelled the base download (`run/base-cancelled.plist`, 0600, atomic write).
+/// Per data root, never in global app preferences; only its presence matters. Not named `base-download-*`, which
+/// BaseInstaller.cleanLeftovers sweeps as a partial download.
+struct BaseDownloadCancel: Codable, Equatable {
+    var cancelledAt: Date
+
+    static let fileName = "base-cancelled.plist"
+    static func file(runDir: URL) -> URL { runDir.appendingPathComponent(fileName) }
+
+    static func isMarked(runDir: URL) -> Bool { FileManager.default.fileExists(atPath: file(runDir: runDir).path) }
+
+    static func mark(runDir: URL, at date: Date = Date()) throws {
+        let e = PropertyListEncoder(); e.outputFormat = .binary
+        try FileOps.writeAtomically(try e.encode(BaseDownloadCancel(cancelledAt: date)), to: file(runDir: runDir), mode: 0o600)
+    }
+
+    static func clear(runDir: URL) { try? FileManager.default.removeItem(at: file(runDir: runDir)) }
 }
 
 /// One https download into the data root's run/ (same volume as base/), with progress, cancel and resume.

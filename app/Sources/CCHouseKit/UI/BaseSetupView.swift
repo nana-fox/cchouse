@@ -71,8 +71,8 @@ struct BaseSetupView: View {
     private func autoStartIfNeeded() {
         guard !inSheet, !autoStarted else { return }
         autoStarted = true
-        if !model.baseAvailable && !setup.needsSource && setup.downloadProblem == nil && setup.state == .idle {
-            setup.startDownload(resume: true)
+        if !model.baseAvailable {
+            setup.autoStartDownload() // not after the user's own 「取消下载」 (Issue #24): 「继续下载」 waits for them
         } else if claudeStep && claudeCache.state == .idle {
             model.downloadClaudeCode()
         }
