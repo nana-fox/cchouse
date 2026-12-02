@@ -35,12 +35,15 @@ with tempfile.TemporaryDirectory() as directory:
     manifest_path = base / 'manifest.json'
     manifest_path.write_text(json.dumps(manifest))
     release = temp / 'release'
+    release.mkdir()
+    sums = release / 'SHA256SUMS'
+    existing_dmg = f"{'b' * 64}  cchouse-v0.1.0-beta-arm64.dmg\n".encode()
+    sums.write_bytes(existing_dmg)
     export = [root / 'guest-image/export-release.sh', '--base', base, '--out', release]
     subprocess.run(export, check=True, capture_output=True)
     bundle = release / 'cchouse-base-v0.1.0-beta-arm64.tar.zst'
-    sums = release / 'SHA256SUMS'
     prior = sums.read_bytes()
-    assert digest(bundle) == prior.decode().split()[0]
+    assert prior == existing_dmg + f'{digest(bundle)}  {bundle.name}\n'.encode()
     tar_bytes = subprocess.check_output(['zstd', '-qdc', bundle])
     with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as archive:
         assert archive.getmember(raw.name).sparse

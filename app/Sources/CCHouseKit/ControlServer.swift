@@ -139,7 +139,8 @@ final class ControlServer {
                 }
             }
         case .stop:
-            rt.stop { self.finish(fd, ControlResponse.ok(["state": "stopped"])) }
+            let accepted = rt.stop { self.finish(fd, ControlResponse.ok(["state": "stopped"])) }
+            if !accepted { finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? "正在升级环境", code: "busy")) }
         case .attach(_, let cols, let rows, let cwd, let exec):
             resolveCwd(cwd, rt: rt, model: model) { guestCwd, denied in
                 if denied {

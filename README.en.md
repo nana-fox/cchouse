@@ -1,0 +1,131 @@
+# cchouse
+
+[中文](README.md)
+
+**Run multiple Claude accounts side-by-side on your Mac — each in its own clean, isolated room with its own browser, terminal, and IP.**
+
+Built natively for Apple Silicon Macs (macOS 14+). 100% local — no cloud account, no sign-up, no tracking.
+
+<p align="center">
+  <img src="docs/screenshots/overview.png" alt="cchouse overview showing multiple isolated Claude accounts, quotas, exit IP, and shared folders" width="900">
+</p>
+
+---
+
+## Install in Seconds
+
+Requires an **Apple Silicon Mac (M1 / M2 / M3 / M4)** running **macOS 14+**.
+
+| Option 1: Download `.dmg` (Easiest) | Option 2: One-Line Command |
+| :--- | :--- |
+| **[Download latest `.dmg` from Releases →](https://github.com/nana-fox/cchouse/releases/latest)**<br><br>Open the `.dmg` and drag **cchouse** into **Applications**. Signed and Apple-notarized starting with `v0.1.1` — double-click to open with zero security popups. | Run in Terminal (downloads, verifies SHA-256, installs the app & `cch` CLI, and opens it):<br><br>`curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh \| bash` |
+
+---
+
+## Why cchouse?
+
+1. **One account, one clean room.** Every account gets its own isolated Linux environment, its own built-in browser, and its own terminal. Switching accounts never mixes cookies, logins, or history.
+2. **Zero IP leaks when using a fixed node.** Bind an account to a fixed residential or proxy node and all traffic stays locked inside it. If the node disconnects, internet pauses in under 1 second — it never silently falls back to your Mac's real IP.
+3. **100% local, zero cloud strings attached.** Everything runs on your Mac. Your credentials stay in local files on your disk, and each account can only see the exact project folders you choose to share.
+
+---
+
+## Get Started in 3 Steps
+
+### Step 1 — Download the base system (one-time, ~577 MB)
+Open **cchouse** and click **Download Base Image**. This downloads a clean open-source Linux + Chromium base (~577 MB, resumable if interrupted). New accounts clone from it in seconds.
+
+### Step 2 — Create your first account
+Click **New Account** and choose how it connects:
+- **No proxy node yet?** Choose **Local Network** to try everything in 1 minute. You can upgrade that account to a **Fixed Node** anytime later.
+- **Have a proxy link?** Choose **Fixed Node (Recommended)** — paste your `socks5://`, `vless://`, `trojan://`, or `ss://` link (single-hop or two-hop) and let cchouse verify it in 3 automatic checks.
+- **Offline mode** creates a completely disconnected sandbox (note: because it has no internet, it cannot download Claude Code on first run until you add a network).
+
+### Step 3 — Sign in & start coding
+1. Switch to the built-in **Browser** tab and sign in to your Claude account.
+2. Add a project folder on the **Overview** tab (`~/projects` → `~/share/projects`).
+3. Switch to the **Terminal** tab and run `claude` — Claude Code downloads and installs automatically the first time you run it!
+
+<p align="center">
+  <img src="docs/screenshots/terminal.png" alt="cchouse built-in terminal running Claude Code inside an isolated account" width="900">
+</p>
+
+Want to launch from your own Mac terminal (iTerm2, Ghostty, Warp, Terminal.app)? Install the `cch` command in **Preferences (`⌘,`)**, then run:
+
+```bash
+cch use work     # Set your default account
+cch claude       # Run Claude Code in the current project folder
+```
+
+---
+
+## How cchouse Compares
+
+| | **cchouse** | Browser Profiles + System Proxy | Docker Containers | Cloud VMs |
+| :--- | :---: | :---: | :---: | :---: |
+| True per-account isolation (browser + CLI) | **Yes** | Partial (CLI shares host) | No built-in browser | Yes |
+| Automatic kill-switch on proxy drop (≤1s) | **Yes** | No (easy to leak IP) | Manual setup | Manual setup |
+| Ready in <5 min with native Mac UI | **Yes** | Manual | High setup effort | Slow & monthly fee |
+| 100% local & free (no cloud subscription) | **Yes** | Yes | Yes | No |
+
+---
+
+## Disk Usage & Clean Uninstall
+
+- **Disk usage**: The shared base image is a ~577 MB download (~1.5–2 GB unpacked). Each additional account uses Apple APFS copy-on-write cloning, so it only takes space for files you actually change inside that account. You can check disk usage anytime in **Preferences (`⌘,`)**.
+- **Clean uninstall**:
+  1. Quit **cchouse** (`⌘Q`).
+  2. Drag `/Applications/cchouse.app` (or `~/Applications/cchouse.app`) to the Trash.
+  3. To also delete all accounts and base images, remove `~/Library/Application Support/cchouse` and `~/.local/bin/cch` (or `/usr/local/bin/cch`).
+  - Your Mac project folders (`~/projects/...`) are **never deleted or modified** when uninstalling.
+
+---
+
+<details>
+<summary><strong>Technical Architecture, Security Boundaries & Building from Source</strong></summary>
+
+### Architecture Overview
+
+| Layer | Technology | Role |
+| :--- | :--- | :--- |
+| **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | Single-window UI (`Overview \| Browser \| Terminal`), VM lifecycle, VirtioFS folder sharing, clipboard & IME bridge |
+| **Zero-Direct Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), single `VZFileHandleNetworkDeviceAttachment` NIC, ≤1s teardown |
+| **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
+| **Guest OS** | Debian 13 ARM64 + Chromium | Per-account APFS `clonefile` VM; public base image contains zero proprietary binaries |
+| **Host CLI** | Swift `cch` | Local Unix-socket client (`cch use`, `cch claude`, `cch ssh-proxy`), symlinks to `/usr/local/bin/cch` or falls back to `~/.local/bin/cch` |
+
+### Security & Isolation Boundaries
+
+- **Local Secret Storage (`0600`)**: Proxy URIs and credentials are written atomically with `0600` permissions to `$CCHOUSE_HOME/secrets/<account-id>.json`. They are never written to `config.json`, logs, `argv`, diagnostic bundles, or guest disks.
+- **Fixed Node vs. Local Network (`VZNAT`)**:
+  - **Fixed Node** enforces zero direct egress via `libcch_gateway.a`, pins domain `dial_ip` at setup (zero host DNS at runtime), and tears down flows within ≤1 second on disconnect.
+  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly marked with an amber indicator and banner; upgradeable to Fixed Node at any time).
+- **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.
+- **SSH Access**: The public base image ships with no build-host SSH public keys. Add your own public key to `~/.ssh/authorized_keys` inside the guest before using `cch ssh-proxy`.
+- **Data Directory Guard**: `~/Library/Application Support/cchouse/` is guarded by a `layout-version` marker; unmarked non-empty directories or legacy `cchouse-cli` layouts are refused rather than overwritten.
+
+### Building from Source
+
+Requires Apple Silicon **macOS 14+**, **Xcode 15+ / Swift 5.9+**, and **Rust (stable)**.
+
+```bash
+# 1. Build the Rust gateway static library and nethelper
+cd rust && cargo build --release && cd ..
+
+# 2. Run Swift unit tests
+cd app && swift test && cd ..
+
+# 3. Build and sign app/build/cchouse.app
+./app/scripts/build-app.sh
+
+# 4. (Optional) Build and export a local guest base image (.tar.zst)
+./guest-image/build.sh && ./guest-image/export-release.sh
+```
+
+### License & Third-Party Notices
+
+- `cchouse` is licensed under the **MIT License** — see [LICENSE](LICENSE).
+- `rust/cch-gateway/` retains its upstream **Apache License 2.0** — see [rust/cch-gateway/LICENSE](rust/cch-gateway/LICENSE) and [rust/cch-gateway/MODIFICATIONS.md](rust/cch-gateway/MODIFICATIONS.md).
+- Full third-party attributions and Debian GPL/LGPL source pointers are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+</details>

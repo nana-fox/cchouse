@@ -31,6 +31,10 @@ public enum GuestProtocol {
         /// Sets the guest wall clock to the host's (after connect and host wake). An older guestd
         /// ignores unknown ops, so this is always safe to send.
         case syncTime(unixSecs: Int)
+        /// v0.1.1: the Mac display's backing scale (1 = standard, 2 = Retina) for Xft.dpi / Chromium.
+        /// Sent after connect and whenever the window moves to a screen with another scale; an older
+        /// guestd ignores unknown ops.
+        case displayScale(Int)
 
         /// Per-request clamp: a burst larger than this is split by the sender.
         public static let scrollMax = 120 * 64
@@ -45,6 +49,7 @@ public enum GuestProtocol {
             case .claudeStatus: return "claude_status"
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
+            case .displayScale: return "display_scale"
             }
         }
 
@@ -57,6 +62,7 @@ public enum GuestProtocol {
             case .scroll(let dx, let dy) where abs(dx) > Request.scrollMax || abs(dy) > Request.scrollMax || (dx == 0 && dy == 0):
                 return "滚动量无效"
             case .syncTime(let t) where t <= 0: return "时间无效"
+            case .displayScale(let s) where s != 1 && s != 2: return "缩放比例只能是 1 或 2"
             default: return nil
             }
         }
@@ -68,6 +74,7 @@ public enum GuestProtocol {
             case .openURL(let u): obj["url"] = u
             case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
             case .syncTime(let t): obj["unix_secs"] = t
+            case .displayScale(let s): obj["scale"] = s
             default: break
             }
             var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])

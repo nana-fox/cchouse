@@ -357,12 +357,15 @@ struct NodeSheet: View {
         case .edit:
             if wizard.flavor == .new {
                 ModeTabs(selection: $wizard.netMode)
+                Text("还没有代理节点？可直接选「本机网络」先体验，稍后随时升级为固定节点；「离线」模式无法首次下载 Claude Code。")
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 field("名称") { NodeField(text: $wizard.name, placeholder: "cc01") }
                 if let e = wizard.nameError, wizard.createsWithoutNode { Text(e).font(.system(size: 12)).foregroundStyle(Palette.red) }
             }
             if wizard.createsWithoutNode {
                 if wizard.netMode == .offline {
-                    NoteBox(tone: .neutral, text: "先创建离线隔离环境（无外网连接），可先挂载项目文件夹熟悉环境；随时在概览页配置固定节点并锁定零直连。")
+                    NoteBox(tone: .neutral, text: "先创建离线隔离环境（无外网连接），可先挂载项目文件夹熟悉环境；离线时无法首次下载 Claude Code。随时在概览页配置固定节点并锁定零直连。")
                 } else {
                     NoteBox(tone: .amber, text: "仅隔离文件与环境，出口走 Mac 本机网络；随时可升级为固定节点并锁定零直连。")
                 }
@@ -753,6 +756,13 @@ struct PreferencesSheet: View {
                     }
                 }
                 cliRow
+                updateRow
+                row("诊断包", "零凭据、已脱敏，可附到 Issue") {
+                    Button(model.maintenance.exporting ? "正在导出…" : "导出诊断包…") { model.exportDiagnostics() }
+                        .buttonStyle(.cc)
+                        .disabled(model.maintenance.exporting)
+                }
+                usageRow
             }
             .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 20)
             HStack { Spacer(); Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction) }
@@ -762,6 +772,72 @@ struct PreferencesSheet: View {
         }
         .frame(width: 428)
         .background(Color.white)
+        .onAppear { model.refreshDiskUsage() }
+    }
+
+    @ViewBuilder private var updateRow: some View {
+        let current = MaintenanceCenter.appVersion
+        switch model.maintenance.update {
+        case .available(let v, let page):
+            row("检查更新", "当前 \(current) · 新版本 \(v)") {
+                Button("前往下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
+            }
+        case .checking:
+            row("检查更新", "当前 \(current) · 正在访问 GitHub…") {
+                ProgressView().controlSize(.small)
+            }
+        case .upToDate(let latest):
+            row("检查更新", "当前 \(current) · 已是最新（\(latest)）") {
+                Button("再次检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+            }
+        case .failed(let msg):
+            row("检查更新", msg) {
+                Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+            }
+        case .idle:
+            row("检查更新", "当前 \(current) · 只在点击时访问 GitHub") {
+                Button("检查更新") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+            }
+        }
+    }
+
+    @State private var showUninstall = false
+
+    @ViewBuilder private var usageRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            row("磁盘占用", model.maintenance.usage.map { "各项合计 \(DiskUsage.format($0.total))（按克隆统计）" } ?? "正在计算…") {
+                Button(showUninstall ? "收起" : "如何干净卸载") { showUninstall.toggle() }.buttonStyle(.ccGhost)
+            }
+            if let u = model.maintenance.usage {
+                VStack(alignment: .leading, spacing: 3) {
+                    usageLine("系统底包", u.base)
+                    ForEach(Array(u.accounts.enumerated()), id: \.offset) { _, a in usageLine(a.name, a.bytes) }
+                    Text("各账号磁盘是系统底包的 APFS 克隆，与底包共享数据块：单项按克隆统计，Mac 上的实际总占用远小于各项之和。")
+                        .font(.system(size: 11)).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 3)
+                }
+                .padding(.horizontal, 11).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
+            }
+            if showUninstall {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(model.maintenance.uninstallSteps.enumerated()), id: \.offset) { i, step in
+                        Text("\(i + 1). \(step)").font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 11).padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
+            }
+        }
+    }
+
+    private func usageLine(_ name: String, _ bytes: Int64) -> some View {
+        HStack {
+            Text(name).font(.system(size: 11.5)).foregroundStyle(Palette.ink2).lineLimit(1)
+            Spacer()
+            Text(DiskUsage.format(bytes)).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink3)
+        }
     }
 
     @ViewBuilder private var cliRow: some View {
@@ -880,6 +956,9 @@ struct DialogsModifier: ViewModifier {
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
+            case .upgrade(let rt):
+                Button("取消", role: .cancel) {}
+                Button("升级") { model.upgrade(rt) }
             case .delete(let rt):
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { model.delete(rt) }
@@ -893,6 +972,7 @@ struct DialogsModifier: ViewModifier {
             switch d {
             case .shutdown: Text("终端里还有运行中的会话，关机会结束当前任务，Claude 登录状态会保留。")
             case .reset(let rt): Text("会清除 \(rt.config.displayName) 的登录状态与临时软件；节点与项目文件夹会保留。")
+            case .upgrade(let rt): Text("用新版系统底包重建 \(rt.config.displayName) 的环境：Claude Code 登录态（~/.claude、~/.claude.json）、节点与项目文件夹（~/share）会保留，内置浏览器里的网页登录不保留、需重新登录；客机里自行安装的软件和 ~/share 以外的其他文件会被清除。过程中会自动启动、重启一次；任何一步失败都会回滚到升级前的环境。")
             case .delete: Text("会删除该账号的隔离环境与登录状态，不可恢复。项目文件夹里的本机代码不受影响。")
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m): Text(m)
@@ -906,6 +986,7 @@ struct DialogsModifier: ViewModifier {
         switch model.dialog {
         case .shutdown(let rt)?: return "关闭 \(rt.config.displayName)？"
         case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
+        case .upgrade(let rt)?: return "升级 \(rt.config.displayName) 的环境？"
         case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return "出错了"

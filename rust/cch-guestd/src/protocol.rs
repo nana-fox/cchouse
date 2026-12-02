@@ -28,13 +28,36 @@ pub struct Request {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
     Ping,
-    ClipboardSet { text: String },
-    PasteText { text: String },
-    OpenUrl { url: String },
-    Scroll { dx: i32, dy: i32 },
-    SyncTime { unix_secs: NonZeroU64 },
+    ClipboardSet {
+        text: String,
+    },
+    PasteText {
+        text: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+    DisplayScale {
+        #[serde(deserialize_with = "display_scale")]
+        scale: u8,
+    },
+    SyncTime {
+        unix_secs: NonZeroU64,
+    },
     DropCaches,
     ClaudeStatus,
+}
+
+fn display_scale<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let scale = u8::deserialize(deserializer)?;
+    match scale {
+        1 | 2 => Ok(scale),
+        _ => Err(serde::de::Error::custom("display scale must be 1 or 2")),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,6 +186,29 @@ mod tests {
         io::{BufReader, duplex},
         try_join,
     };
+
+    #[test]
+    fn display_scale_accepts_only_one_or_two() {
+        for expected in [1, 2] {
+            let wire = format!(r#"{{"id":"screen","op":"display_scale","scale":{expected}}}"#);
+            let request: Request = serde_json::from_str(&wire).unwrap();
+            assert_eq!(request.id, "screen");
+            assert!(
+                matches!(request.operation, Operation::DisplayScale { scale } if scale == expected)
+            );
+        }
+        for value in ["0", "3", "-1", "1.0", "1e0", "\"2\"", "true", "null", "256"] {
+            let wire = format!(r#"{{"id":"screen","op":"display_scale","scale":{value}}}"#);
+            assert!(serde_json::from_str::<Request>(&wire).is_err(), "{value}");
+            assert!(
+                serde_json::from_value::<Request>(serde_json::from_str(&wire).unwrap()).is_err(),
+                "{value}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<Request>(r#"{"id":"screen","op":"display_scale"}"#).is_err()
+        );
+    }
 
     #[test]
     fn sync_time_requires_positive_integer_unix_seconds() {

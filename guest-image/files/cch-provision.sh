@@ -22,14 +22,14 @@ step packages
 apt-get update
 apt-get install -y --no-install-recommends \
   xserver-xorg-core xserver-xorg-input-libinput xinit x11-xserver-utils x11-utils xauth \
-  openbox chromium xclip xdotool fonts-noto-cjk fonts-noto-color-emoji \
+  openbox chromium xsettingsd xclip xdotool fonts-noto-cjk fonts-noto-color-emoji \
   openssh-server sudo git curl ca-certificates python3 sqlite3 less procps iproute2 udev util-linux
 apt-get -y full-upgrade
 
 step guest-binaries
 install -m 0755 /mnt/seed/bin/cch-guestd /usr/local/bin/cch-guestd
 install -m 0755 /mnt/seed/bin/cch-open-url /usr/local/bin/cch-open-url
-for f in cch-chromium cch-resize-watch cch-statusline; do install -m 0755 "$F/$f" /usr/local/bin/$f; done
+for f in cch-chromium cch-resize-watch cch-set-display-scale cch-statusline; do install -m 0755 "$F/$f" /usr/local/bin/$f; done
 install -m 0755 "$F/claude" /usr/local/bin/claude
 install -D -m 0644 "$F/claude-code-version" /usr/local/share/cchouse/claude-code-version
 install -m 0644 "$F/cch-guestd.service" /etc/systemd/system/cch-guestd.service

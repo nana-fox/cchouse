@@ -18,6 +18,7 @@ EFI = "debian13-arm64.efi"
 MEMBERS = (MANIFEST, RAW, EFI)
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HEX256 = re.compile(r"[0-9a-f]{64}")
+SUM_LINE = re.compile(r"([0-9A-Fa-f]{64}) [ *](.+)")
 MANIFEST_LIMIT = 1024 * 1024
 MAX_UNPACKED = 16 * 1024**3
 # Keep the verified compressed snapshot bounded as well, allowing for zstd framing overhead.
@@ -128,8 +129,8 @@ def export(args):
         raise ValueError("release output must be outside the input base")
     out.mkdir(parents=True, exist_ok=True)
     archive_path, sums_path = out / filename, out / "SHA256SUMS"
-    if os.path.lexists(archive_path) or os.path.lexists(sums_path):
-        raise ValueError("output already exists; choose an empty release directory")
+    if os.path.lexists(archive_path):
+        raise ValueError("output archive already exists")
     tar_command = ["tar", "-c", "--format", "pax", *archive_options(), "-f", "-", "-C", str(base), *MEMBERS]
     with tempfile.TemporaryDirectory(prefix=".cch-base-export.", dir=out) as directory:
         stage = Path(directory)
@@ -141,14 +142,31 @@ def export(args):
                 archive.stdout.close()
             if archive.wait() != 0:
                 raise ValueError("tar creation failed")
-        sums = stage / "SHA256SUMS"
-        sums.write_text(f"{file_hash(compressed)}  {filename}\n", encoding="ascii")
-        os.link(compressed, archive_path)
+        digest = file_hash(compressed)
+        lock = out / ".SHA256SUMS.lock"
         try:
-            os.link(sums, sums_path)
-        except OSError:
-            archive_path.unlink()
-            raise
+            lock.mkdir()
+        except FileExistsError:
+            raise ValueError("SHA256SUMS is being updated by another packager; retry after it finishes") from None
+        try:
+            if sums_path.is_symlink() or (sums_path.exists() and not sums_path.is_file()):
+                raise ValueError("SHA256SUMS must be a regular file")
+            entries = sums_path.read_text(encoding="ascii").splitlines() if sums_path.exists() else []
+            sums = stage / "SHA256SUMS"
+            with sums.open("w", encoding="ascii") as stream:
+                for line in entries:
+                    match = SUM_LINE.fullmatch(line)
+                    if not match or match[2] != filename:
+                        stream.write(line + "\n")
+                stream.write(f"{digest}  {filename}\n")
+            os.link(compressed, archive_path)
+            try:
+                os.replace(sums, sums_path)
+            except BaseException:
+                archive_path.unlink()
+                raise
+        finally:
+            lock.rmdir()
     print(archive_path)
     print(sums_path)
 
@@ -157,7 +175,7 @@ def expected_checksum(sums, filename):
     matches = []
     with sums.open("r", encoding="ascii") as stream:
         for line in stream:
-            match = re.fullmatch(r"([0-9A-Fa-f]{64}) [ *](.+)", line.rstrip("\r\n"))
+            match = SUM_LINE.fullmatch(line.rstrip("\r\n"))
             if match and match[2] == filename:
                 matches.append(match[1].lower())
     if len(matches) != 1:

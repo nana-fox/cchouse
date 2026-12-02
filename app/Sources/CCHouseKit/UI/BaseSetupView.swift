@@ -61,7 +61,7 @@ struct BaseSetupView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 18)
             if model.baseOutdated && model.baseAvailable {
-                NoteBox(tone: .amber, text: "当前底包\(model.baseVersion.map { "（\($0)）" } ?? "")版本过旧，不支持 ~/share 与本机网络。已有账号不受影响，重置环境后改用新底包。")
+                NoteBox(tone: .amber, text: "当前底包\(model.baseVersion.map { "（\($0)）" } ?? "")版本过旧（缺少 ~/share、本机网络或 1x/2x 显示缩放支持）。请更新系统底包，之后可在各账号「升级环境」中保留 Claude Code 登录态换用新底包。")
                     .padding(.bottom, 16)
             }
             switch setup.state {
@@ -86,7 +86,7 @@ struct BaseSetupView: View {
                 ProgressView().progressViewStyle(.linear).controlSize(.small).tint(Palette.accent)
             }
             HStack {
-                Text("校验通过前不会改动现有底包；取消不会留下任何文件。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                Text("校验通过前不会改动现有底包；下载中途取消或断网，可稍后从断点继续。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                 Spacer()
                 Button("取消") { setup.cancel() }.buttonStyle(.cc)
             }
@@ -109,15 +109,25 @@ struct BaseSetupView: View {
             } else if setup.usesOfficialSHA256 {
                 Text("官方底包：下载后强制校验内置的 SHA-256").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
             }
-            Button { setup.startDownload() } label: {
+            let resume = setup.resumable
+            Button { setup.startDownload(resume: true) } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.down.circle").font(.system(size: 12.5, weight: .semibold))
-                    Text("下载并安装")
+                    Image(systemName: resume == nil ? "arrow.down.circle" : "arrow.clockwise.circle").font(.system(size: 12.5, weight: .semibold))
+                    Text(resume.map { r in r.receivedBytes.map { "继续下载（已下载 \(BaseSetup.mb($0))）" } ?? "继续下载" } ?? "下载并安装")
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(CCButtonStyle(kind: .primary, large: true))
             .disabled(setup.downloadProblem != nil)
+            if resume != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("上次下载已中断，可从断点继续；完成后仍会完整校验 SHA-256。").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("从头下载") { setup.startDownload(resume: false) }
+                        .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Palette.accent)
+                        .disabled(setup.downloadProblem != nil)
+                }
+            }
 
             HStack(spacing: 10) {
                 Rectangle().fill(Palette.hairline2).frame(height: 0.5)

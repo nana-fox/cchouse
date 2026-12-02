@@ -68,29 +68,60 @@ final class BaseSetup: ObservableObject {
         return nil
     }
 
-    func startDownload() {
-        guard !isWorking, downloadProblem == nil, let remote = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+    /// A saved resume point for the URL / hash currently in the form (「继续下载」), else nil.
+    var resumable: BaseResume? {
+        _ = resumeVersion
+        guard let r = BaseResume.load(runDir: store.paths.runDir),
+              r.matches(url: url, expectedSHA256: Self.expectedSHA256(url: url, typed: sha256)) else { return nil }
+        return r
+    }
+    /// Bumped whenever the resume file changes (SwiftUI re-reads `resumable`).
+    @Published private var resumeVersion = 0
+
+    func discardResume() {
+        BaseResume.clear(runDir: store.paths.runDir)
+        resumeVersion += 1
+    }
+
+    /// Download from the start, or (`resume`) continue from the saved point when it still matches.
+    func startDownload(resume: Bool = true) {
+        guard !isWorking, downloadProblem == nil else { return }
+        let urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let remote = URL(string: urlString) else { return }
         let expected = Self.expectedSHA256(url: url, typed: sha256)
-        let dest = store.paths.runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
-        state = .working(title: "正在连接…", detail: nil, fraction: nil)
+        let runDir = store.paths.runDir
+        let saved = resume ? resumable : nil
+        if saved == nil { discardResume() }
+        let dest = runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
+        state = .working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: nil, fraction: nil)
         let dl = BaseDownload(url: remote, destination: dest)
         download = dl
-        dl.start(progress: { [weak self] received, total in
+        let onResume: (Data) -> Void = { [weak self] data in
+            let point = BaseResume(url: urlString, expectedSHA256: expected, resumeData: data,
+                                   receivedBytes: BaseResume.receivedBytes(in: data))
+            DispatchQueue.main.async {
+                do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
+                self?.resumeVersion += 1
+            }
+        }
+        dl.start(resumeData: saved?.resumeData, progress: { [weak self] received, total in
             DispatchQueue.main.async {
                 guard let self, self.download === dl else { return }
                 let detail = total.map { "\(Self.mb(received)) / \(Self.mb($0))" } ?? Self.mb(received)
                 self.state = .working(title: "正在下载系统底包", detail: detail, fraction: total.map { Double(received) / Double(max($0, 1)) })
             }
-        }, completion: { [weak self] result in
+        }, onResumeData: onResume, completion: { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.download === dl else { try? FileManager.default.removeItem(at: dest); return }
                 self.download = nil
                 switch result {
                 case .success(let file):
+                    self.discardResume() // the bytes are complete; the hash-first install decides from here
                     self.install(cleanup: file) { inst, progress in try inst.installArchive(file, expectedSHA256: expected, progress: progress) }
                 case .failure(let e):
                     try? FileManager.default.removeItem(at: dest)
-                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle : .failed("\(e)")
+                    let hint = self.resumable != nil ? "。可点「继续下载」从断点接着下载" : ""
+                    self.state = (e as? BaseInstaller.Failure) == .cancelled ? .idle : .failed("\(e)\(hint)")
                 }
             }
         })
@@ -125,8 +156,9 @@ final class BaseSetup: ObservableObject {
         }
     }
 
+    /// A download stops with a resume point (「继续下载」); an install is rolled back completely.
     func cancel() {
-        download?.cancel()
+        download?.cancel() // its completion is then ignored (download === nil); the resume point arrives via onResumeData
         download = nil
         if let installer {
             installer.cancel() // the install task reports back and returns to idle; nothing is kept
@@ -179,39 +211,105 @@ final class BaseSetup: ObservableObject {
     }
 }
 
-/// One https download into the data root's run/ (same volume as base/), with progress and cancel.
+/// Resume point of an interrupted base download (`run/base-resume.plist`, 0600): URLSession's resume
+/// data plus what it belongs to. Only reused for the same URL and the same expected SHA-256; the
+/// finished archive is still hashed in full before anything is extracted.
+struct BaseResume: Codable, Equatable {
+    var url: String
+    var expectedSHA256: String?
+    var resumeData: Data
+    /// Bytes already on disk when the download stopped (for 「继续下载（已下载 X）」).
+    var receivedBytes: Int64?
+
+    static let fileName = "base-resume.plist"
+    static func file(runDir: URL) -> URL { runDir.appendingPathComponent(fileName) }
+
+    static func load(runDir: URL) -> BaseResume? {
+        guard let data = try? Data(contentsOf: file(runDir: runDir)) else { return nil }
+        return try? PropertyListDecoder().decode(BaseResume.self, from: data)
+    }
+
+    func save(runDir: URL) throws {
+        let e = PropertyListEncoder(); e.outputFormat = .binary
+        try FileOps.writeAtomically(try e.encode(self), to: Self.file(runDir: runDir), mode: 0o600)
+    }
+
+    static func clear(runDir: URL) { try? FileManager.default.removeItem(at: file(runDir: runDir)) }
+
+    /// The saved point applies to this download (same URL, same pinned / typed hash).
+    func matches(url: String, expectedSHA256: String?) -> Bool {
+        self.url == url.trimmingCharacters(in: .whitespacesAndNewlines) && self.expectedSHA256 == expectedSHA256
+    }
+
+    /// `NSURLSessionResumeBytesReceived` inside URLSession's resume data, when present.
+    static func receivedBytes(in data: Data) -> Int64? {
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+        return (plist["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
+    }
+}
+
+/// One https download into the data root's run/ (same volume as base/), with progress, cancel and resume.
 final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let url: URL
     private let destination: URL
     private var session: URLSession?
     private var progress: ((Int64, Int64?) -> Void)?
     private var completion: ((Result<URL, Error>) -> Void)?
+    /// Resume data URLSession produced when the transfer stopped (cancel or network error).
+    private var onResumeData: ((Data) -> Void)?
     private var moved: Result<URL, Error>?
     private var cancelled = false
+    private var resumedFrom: Data?
+    private var gotBytes = false
     private let lock = NSLock()
 
     init(url: URL, destination: URL) { self.url = url; self.destination = destination }
 
-    func start(progress: @escaping (Int64, Int64?) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
+    func start(resumeData: Data? = nil, progress: @escaping (Int64, Int64?) -> Void,
+               onResumeData: @escaping (Data) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
         self.progress = progress
         self.completion = completion
-        let config = URLSessionConfiguration.ephemeral
+        self.onResumeData = onResumeData
+        // Not ephemeral: resume data must refer to a partial file that outlives the session. No cache, no cookies.
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 6 * 3600
         let q = OperationQueue(); q.maxConcurrentOperationCount = 1
         let s = URLSession(configuration: config, delegate: self, delegateQueue: q)
         session = s
-        s.downloadTask(with: url).resume()
+        resumedFrom = resumeData
+        (resumeData.map { s.downloadTask(withResumeData: $0) } ?? s.downloadTask(with: url)).resume()
     }
 
+    /// Stops the transfer; URLSession hands back a resume point (via `onResumeData`) when the server allows one.
     func cancel() {
         lock.lock(); cancelled = true; lock.unlock()
-        session?.invalidateAndCancel()
+        guard let session else { return }
+        session.getAllTasks { [weak self] tasks in
+            let downloads = tasks.compactMap { $0 as? URLSessionDownloadTask }
+            guard !downloads.isEmpty else { return session.invalidateAndCancel() }
+            for t in downloads {
+                t.cancel { [weak self] data in
+                    if let data { self?.onResumeData?(data) }
+                }
+            }
+        }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        gotBytes = true
         progress?(totalBytesWritten, totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didResumeAtOffset fileOffset: Int64,
+                    expectedTotalBytes: Int64) {
+        progress?(fileOffset, expectedTotalBytes > 0 ? expectedTotalBytes : nil)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
@@ -231,6 +329,16 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock(); let wasCancelled = cancelled; lock.unlock()
+        let ns = error as NSError?
+        let resumeData = ns?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        if let resumeData { onResumeData?(resumeData) }
+        // A stale resume point (partial file gone, server file changed): start over once, from zero.
+        if !wasCancelled, resumedFrom != nil, !gotBytes, resumeData == nil, ns?.domain == NSURLErrorDomain {
+            resumedFrom = nil
+            moved = nil
+            session.downloadTask(with: url).resume()
+            return
+        }
         let result: Result<URL, Error>
         if wasCancelled {
             result = .failure(BaseInstaller.Failure.cancelled)
@@ -243,6 +351,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         let done = completion
         completion = nil
         progress = nil
+        onResumeData = nil
         done?(result)
     }
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Keep one maximized Chromium alive (⌘W on the last tab exits it). Profile stays on the local ext4 disk.
 while true; do
-  chromium --force-device-scale-factor=2 --no-first-run --no-default-browser-check \
+  chromium --no-first-run --no-default-browser-check \
     --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
     --disable-features=Translate,MediaRouter --lang=zh-CN about:blank
   sleep 1

@@ -1,0 +1,65 @@
+#!/bin/sh
+set -eu
+umask 077
+
+case "${1:-}" in
+    1|2) dpi=$((96 * $1)) ;;
+    --serve) ;;
+    *) exit 2 ;;
+esac
+
+state="$HOME/.local/state/cchouse"
+config="$state/xsettingsd.conf"
+pidfile="$state/xsettingsd.pid"
+mkdir -p "$state"
+exec 9>"$state/display-scale.lock"
+flock -w 1 9
+
+write_config() {
+    tmp=$(mktemp "$state/.dpi.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    printf 'Xft/DPI %s\n' "$(($1 * 1024))" > "$tmp"
+    mv -f -- "$tmp" "$config"
+    trap - EXIT
+}
+
+apply_xft() {
+    # guestd can receive the scale before X11 is ready. Autostart applies it again.
+    printf 'Xft.dpi: %s\n' "$1" | timeout 1 xrdb -merge >/dev/null 2>&1 || :
+}
+
+if [ "$1" = --serve ]; then
+    daemon=$(command -v xsettingsd)
+    if [ ! -f "$config" ]; then
+        write_config 96
+    fi
+    if grep -qx 'Xft/DPI 196608' "$config"; then
+        apply_xft 192
+    else
+        apply_xft 96
+    fi
+    printf '%s\n' "$$" > "$pidfile"
+    exec 9>&-
+    exec "$daemon" -c "$config"
+fi
+
+write_config "$dpi"
+apply_xft "$dpi"
+
+[ -f "$pidfile" ] || exit 0
+read -r pid < "$pidfile" || exit 0
+case "$pid" in ''|*[!0-9]*|0|1) exit 0 ;; esac
+daemon=$(command -v xsettingsd)
+expected=$(printf '%s\n-c\n%s' "$daemon" "$config")
+# xsettingsd loads its configuration before installing its SIGHUP handler.
+# A bounded wait covers a scale update arriving while Openbox starts it.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -r "/proc/$pid/status" ] || break
+    args=$(tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline") || break
+    if [ "$args" = "$expected" ] &&
+        grep -Eq '^SigCgt:[[:space:]]+[[:xdigit:]]*[13579bBdDfF]$' "/proc/$pid/status"; then
+        kill -HUP "$pid" 2>/dev/null || :
+        break
+    fi
+    sleep 0.05
+done

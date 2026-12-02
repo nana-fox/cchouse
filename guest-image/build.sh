@@ -54,6 +54,8 @@ for b in cch-guestd cch-open-url; do
   [ -x "$GUESTD_DIR/$b" ] || { echo "missing $GUESTD_DIR/$b (build rust/cch-guestd for aarch64-unknown-linux-musl)" >&2; exit 1; }
   file "$GUESTD_DIR/$b" | grep -q 'ELF 64-bit.*ARM aarch64' || { echo "$b is not a Linux aarch64 ELF" >&2; exit 1; }
 done
+grep -aq 'display_scale' "$GUESTD_DIR/cch-guestd" ||
+  { echo "cch-guestd lacks display_scale; rebuild the Linux aarch64 binaries" >&2; exit 1; }
 
 echo "== builder tool"
 (cd "$HERE/tool" && swift build -c release --arch arm64 2>&1 | tail -1)
@@ -145,6 +147,20 @@ GUESTD_SHA=$(shasum -a 256 "$GUESTD_DIR/cch-guestd" | cut -d' ' -f1)
 python3 -I "$HERE/scripts/write-manifest.py" "$STAGE/manifest.json" "$NAME" "$IMG.tar.xz" "$IMG_SHA512" \
   "$RAW_SHA" "$(stat -f %z "$STAGE/$NAME.raw")" "$EFI_SHA" "$GUESTD_SHA" "$CLAUDE_VER" "$CLAUDE_CODE_VERSION" "$INCLUDE_HOST_KEYS" \
   || { echo "manifest rejected (see above); image not exported" >&2; rm -rf "$STAGE"; exit 1; }
+# The builder installs the display-scale helper and requires a guestd that supports it.
+python3 -I - "$STAGE/manifest.json" <<'PY' || { echo "display_scale manifest update failed; image not exported" >&2; rm -rf "$STAGE"; exit 1; }
+import json
+import sys
+
+with open(sys.argv[1], "r+", encoding="utf-8") as manifest_file:
+    manifest = json.load(manifest_file)
+    if "display_scale" not in manifest["capabilities"]:
+        manifest["capabilities"].append("display_scale")
+        manifest_file.seek(0)
+        json.dump(manifest, manifest_file, indent=2)
+        manifest_file.write("\n")
+        manifest_file.truncate()
+PY
 for f in "$NAME.raw" "$NAME.efi" manifest.json; do mv -f "$STAGE/$f" "$OUT/$f"; done
 rmdir "$STAGE"
 rm -f "$WORK/disk.raw"

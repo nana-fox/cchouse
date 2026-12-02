@@ -2,7 +2,7 @@ import AppKit
 import CCHCore
 import Virtualization
 
-/// The embedded guest Chromium: 2x Retina scanout, live resize, ⌘ shortcuts go to the guest
+/// The embedded guest Chromium: scanout in the screen's real pixels (1x or 2x), live resize, ⌘ shortcuts go to the guest
 /// (guest maps Super→Ctrl), ⌘⇧I opens the native IME bar, ⌘V pushes the host clipboard first.
 final class GuestDisplayView: VZVirtualMachineView {
     weak var runtime: AccountRuntime?
@@ -18,6 +18,17 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    // 1x ↔ 2x: tell the guest when the window lands on a screen with another backing scale.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        runtime?.screenChanged(window?.screen)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        runtime?.screenChanged(window?.screen)
+    }
 
     private var isFocused: Bool {
         guard let fr = window?.firstResponder as? NSView else { return false }

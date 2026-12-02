@@ -312,6 +312,12 @@ struct MoreMenu: View {
                         model.restart(rt)
                     }
                 }
+                if model.upgradeAvailable(rt) {
+                    MoreMenuRow(title: "升级环境（保留 Claude Code 登录态）…") {
+                        open = false
+                        model.dialog = .upgrade(rt)
+                    }
+                }
                 MoreMenuRow(title: "重置环境…") {
                     open = false
                     model.dialog = .reset(rt)

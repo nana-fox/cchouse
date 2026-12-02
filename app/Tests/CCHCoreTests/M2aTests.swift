@@ -243,15 +243,18 @@ final class BaseManifestReleaseTests: XCTestCase {
     }
 
     func testRelease() throws {
-        let r = try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "future_thing"]))
+        let r = try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "display_scale", "future_thing"]))
         XCTAssertEqual(r.diskSHA256, h)
         XCTAssertEqual(r.efiSHA256, h)
         XCTAssertEqual(r.diskSize, 12)
         XCTAssertEqual(r.version, "0.1.0")
         XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind"]))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["netmode_dhcp"]))
+            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale", "netmode_dhcp"]))
         }
-        XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind", "netmode_dhcp"], disk: ["size_bytes": 1]))) {
+        XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind", "netmode_dhcp"]))) {
+            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale"]))
+        }
+        XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "display_scale"], disk: ["size_bytes": 1]))) {
             XCTAssertEqual($0 as? BaseManifest.ManifestError, .missing("disk.sha256"))
         }
         XCTAssertThrowsError(try BaseManifest.release(Data("{".utf8))) {

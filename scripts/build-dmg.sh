@@ -8,6 +8,7 @@ usage() { echo 'usage: build-dmg.sh VERSION [--out DIR] [--app PATH]'; }
 case "$1" in -h|--help) usage; exit 0 ;; esac
 version="$1"; shift
 [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die 'invalid version'
+if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then version="v$version"; fi
 out="$ROOT/dist"
 app="$ROOT/app/build/cchouse.app"
 while [ "$#" -gt 0 ]; do
@@ -22,8 +23,15 @@ done
 [ "$(uname -s)" = Darwin ] || die 'macOS required'
 identity="${CODESIGN_IDENTITY:--}"
 profile="${NOTARY_PROFILE:-}"
-if [ -n "$profile" ] && [ "$identity" = - ]; then
-  die 'NOTARY_PROFILE requires a Developer ID Application CODESIGN_IDENTITY'
+if [ "$identity" = - ]; then
+  [ "${CCH_ALLOW_ADHOC:-}" = 1 ] && [ -z "$profile" ] ||
+    die 'Release packaging requires Developer ID Application CODESIGN_IDENTITY and NOTARY_PROFILE. For local ad-hoc builds only, set CCH_ALLOW_ADHOC=1.'
+else
+  [ -n "$profile" ] || die 'Developer ID packaging requires NOTARY_PROFILE'
+  if [[ "$identity" != "Developer ID Application" && "$identity" != "Developer ID Application: "?* &&
+        ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+    die 'CODESIGN_IDENTITY must select a Developer ID Application certificate'
+  fi
 fi
 
 main="$app/Contents/MacOS/cchouse"
@@ -37,7 +45,15 @@ out="$(cd "$out" && pwd -P)"
 name="cchouse-$version-arm64.dmg"
 [ ! -e "$out/$name" ] && [ ! -L "$out/$name" ] || die 'output already exists'
 work="$(mktemp -d "$out/.cch-dmg.XXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
+sum_lock="$out/.SHA256SUMS.lock"
+locked=no
+published=no
+cleanup() {
+  if [ "$published" = yes ]; then rm -f -- "$out/$name"; fi
+  if [ "$locked" = yes ]; then rmdir "$sum_lock"; fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 mkdir "$work/payload"
@@ -56,16 +72,36 @@ done
 codesign --force --sign "$identity" --options runtime "${timestamp[@]}" \
   --entitlements "$ROOT/app/Resources/cchouse.entitlements" "$stage_app"
 codesign --verify --deep --strict "$stage_app"
+if [ "$identity" != - ]; then
+  codesign --verify -R='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$stage_app"
+fi
 
 dmg="$work/$name"
 hdiutil create -quiet -volname cchouse -srcfolder "$work/payload" -format UDZO "$dmg"
 codesign --force --sign "$identity" "${timestamp[@]}" "$dmg"
 if [ -n "$profile" ]; then
+  codesign --verify "$dmg"
   xcrun notarytool submit "$dmg" --keychain-profile "$profile" --wait
   xcrun stapler staple "$dmg"
   xcrun stapler validate "$dmg"
+  spctl --assess --type open --context context:primary-signature "$dmg"
 fi
 codesign --verify "$dmg"
 hdiutil verify "$dmg" >/dev/null
-ln "$dmg" "$out/$name"
-printf '%s\n' "$out/$name"
+
+# Hash after signing and stapling. Update the shared release checksum file atomically.
+digest="$(shasum -a 256 "$dmg")"
+mkdir "$sum_lock" || die 'SHA256SUMS is being updated by another packager; retry after it finishes'
+locked=yes
+[ ! -e "$out/$name" ] && [ ! -L "$out/$name" ] || die 'output already exists'
+sums="$out/SHA256SUMS"
+[ ! -L "$sums" ] && { [ ! -e "$sums" ] || [ -f "$sums" ]; } || die 'SHA256SUMS must be a regular file'
+if [ -f "$sums" ]; then
+  LC_ALL=C awk -v asset="$name" '{ entry = $2; sub(/^\*/, "", entry); if (entry != asset) print }' "$sums" > "$work/SHA256SUMS"
+fi
+printf '%s  %s\n' "${digest%% *}" "$name" >> "$work/SHA256SUMS"
+ln -h "$dmg" "$out/$name"
+published=yes
+mv -f "$work/SHA256SUMS" "$sums"
+published=no
+printf '%s\n' "$out/$name" "$sums"

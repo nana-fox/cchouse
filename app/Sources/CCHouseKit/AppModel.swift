@@ -24,6 +24,8 @@ final class AppModel: ObservableObject {
     enum Dialog: Identifiable {
         case shutdown(AccountRuntime)
         case reset(AccountRuntime)
+        /// 升级环境（保留登录态）.
+        case upgrade(AccountRuntime)
         case delete(AccountRuntime)
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
         case error(String)
@@ -32,6 +34,7 @@ final class AppModel: ObservableObject {
             switch self {
             case .shutdown(let r): return "shutdown-\(r.id)"
             case .reset(let r): return "reset-\(r.id)"
+            case .upgrade(let r): return "upgrade-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
             case .error(let m): return "error-\(m)"
@@ -70,7 +73,12 @@ final class AppModel: ObservableObject {
     @Published var imeVisible = false
     @Published var toast: Toast?
     @Published var dialog: Dialog?
-    @Published var sheet: Sheet?
+    @Published var sheet: Sheet? {
+        didSet {
+            // Changing the node restarts / re-arms the VM: not while 升级环境 owns it.
+            if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
+        }
+    }
     @Published var global: GlobalState
     @Published var resetting: AccountID?
     @Published private(set) var baseAvailable: Bool
@@ -80,6 +88,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var baseVersion: String?
     /// 获取系统底包 (download / import) — shared by the main onboarding page and the sheet.
     private(set) var baseSetup: BaseSetup!
+    /// Installed base identity, for 「升级环境」 offers (BaseUpgradePolicy).
+    @Published private(set) var baseInfo: BaseUpgradePolicy.Base
+    /// 检查更新 / 诊断包 / 磁盘占用.
+    let maintenance: MaintenanceCenter
+    private let netWatcher = HostNetworkWatcher()
+    private var upgrades: [AccountID: UpgradeMigration] = [:]
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
 
@@ -109,7 +123,11 @@ final class AppModel: ObservableObject {
         XraySupervisor.reapOrphans(runDir: paths.runDir)
         // Same lock: half-finished base installs / downloads of a killed instance are dropped, never adopted.
         BaseInstaller.cleanLeftovers(runDir: paths.runDir)
+        // An upgrade cut short (crash, force quit) goes back to the old disk, which still has the login.
+        let recovery = store.recoverInterruptedUpgrades()
         global = store.loadState()
+        maintenance = MaintenanceCenter(paths: paths)
+        baseInfo = store.baseInfo
         baseAvailable = store.baseAvailable
         baseOutdated = Self.outdated(store)
         baseVersion = Self.version(store)
@@ -121,8 +139,23 @@ final class AppModel: ObservableObject {
         baseSetup = BaseSetup(store: store) { [weak self] release in self?.baseInstalled(release) }
         normalizeDefault()
         store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }
+        var recovered: [String] = []
+        if !recovery.rolledBack.isEmpty {
+            recovered.append("上次「升级环境」未完成，已自动回滚到升级前的环境（Claude Code 登录态保留）："
+                             + recovery.rolledBack.map(\.rawValue).joined(separator: "、"))
+        }
+        if !recovery.completed.isEmpty {
+            recovered.append("上次「升级环境」已校验通过，已完成收尾：" + recovery.completed.map(\.rawValue).joined(separator: "、"))
+        }
+        if !recovery.failed.isEmpty {
+            // These accounts stay marked and are not loaded (a half-swapped disk is never booted).
+            recovered.append("以下账号的升级回滚失败，暂不加载（升级前的磁盘保留在账号目录 .upgrade-old 中）：\n"
+                             + recovery.failed.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
+        }
+        if !recovered.isEmpty { dialog = .error(recovered.joined(separator: "\n\n")) }
         if !loaded.failures.isEmpty {
-            dialog = .error("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
+            let text = "以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
+            dialog = .error(recovered.isEmpty ? text : recovered.joined(separator: "\n\n") + "\n\n" + text)
         }
         NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
         folderPrompter.onTimeout = { [weak self] r in
@@ -136,7 +169,14 @@ final class AppModel: ObservableObject {
                                                                          object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.runtimes.forEach { $0.syncGuestClock() } }
         }
+        // Wi-Fi ↔ wired etc.: running fixed-node accounts rebuild their upstream through the same node.
+        netWatcher.onChange = { [weak self] in
+            self?.runtimes.forEach { $0.hostNetworkChanged() }
+        }
+        netWatcher.start()
+        maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
+    private var maintenanceSink: AnyCancellable?
 
     /// Every refused write surfaces as an explicit error; nothing is written (AccountStore.ensureLayout).
     private(set) var layoutRefusals = 0
@@ -166,6 +206,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshBase() {
+        baseInfo = store.baseInfo
         baseAvailable = store.baseAvailable
         baseOutdated = Self.outdated(store)
         baseVersion = Self.version(store)
@@ -235,12 +276,21 @@ final class AppModel: ObservableObject {
         imeVisible = false
         guard let rt = selected else { return }
         if byUser { noteUserGesture(rt) }
-        if t != .overview, rt.vmState == .stopped { rt.start() }
+        if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil { rt.start() }
         if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
         if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
     }
 
+    /// 升级环境 owns the VM until it finishes (or a failed rollback blocked the account): every
+    /// lifecycle change (start/stop/restart/delete/reset/node) is refused with a toast instead.
+    func lifecycleAllowed(_ rt: AccountRuntime) -> Bool {
+        guard let refusal = rt.lifecycleRefusal else { return true }
+        showToast(refusal)
+        return false
+    }
+
     func powerToggle(_ rt: AccountRuntime) {
+        guard lifecycleAllowed(rt) else { return }
         switch rt.vmState {
         case .running, .starting:
             if rt.hasActiveTerminal { dialog = .shutdown(rt) } else { shutdown(rt) }
@@ -254,10 +304,12 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown(_ rt: AccountRuntime) {
+        guard lifecycleAllowed(rt) else { return }
         rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
     }
 
     func restart(_ rt: AccountRuntime) {
+        guard lifecycleAllowed(rt) else { return }
         rt.bootText = "正在重启 \(rt.config.displayName)…"
         rt.stop { [weak self] in
             rt.start { r in if case .success = r { self?.showToast("\(rt.config.displayName) 已重启") } }
@@ -323,6 +375,7 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ rt: AccountRuntime) {
+        guard upgrades[rt.id] == nil, lifecycleAllowed(rt) else { return }
         let name = rt.config.displayName
         rt.stop { [weak self] in
             guard let self else { return }
@@ -342,6 +395,7 @@ final class AppModel: ObservableObject {
 
     /// 重置环境: stop, re-clone disk + EFI from the golden image, boot into the browser.
     func reset(_ rt: AccountRuntime) {
+        guard upgrades[rt.id] == nil, lifecycleAllowed(rt) else { return }
         resetting = rt.id
         rt.stop { [weak self] in
             guard let self else { return }
@@ -356,6 +410,50 @@ final class AppModel: ObservableObject {
                 self.dialog = .error("重置失败：\(error)")
             }
         }
+    }
+
+    // MARK: 升级环境（保留登录态）
+
+    /// The installed base is newer than this account's disk (and usable by this app).
+    func upgradeAvailable(_ rt: AccountRuntime) -> Bool {
+        baseAvailable && !baseOutdated && rt.upgrading == nil && resetting != rt.id
+            && BaseUpgradePolicy.isAvailable(account: rt.config, base: baseInfo)
+    }
+
+    func upgrade(_ rt: AccountRuntime) {
+        guard upgrades[rt.id] == nil, resetting != rt.id, lifecycleAllowed(rt) else { return }
+        let m = UpgradeMigration(store: store, host: rt, id: rt.id) { [weak rt] phase in rt?.upgrading = phase }
+        upgrades[rt.id] = m
+        rt.upgrading = .backingUp
+        tab = .overview
+        m.run { [weak self, weak rt] r in
+            guard let self, let rt else { return }
+            self.upgrades[rt.id] = nil
+            rt.upgrading = nil
+            switch r {
+            case .success:
+                self.showToast(m.hadLoginState ? "\(rt.config.displayName) 已升级环境，Claude Code 登录态已保留（内置浏览器需重新登录）"
+                                               : "\(rt.config.displayName) 已升级环境")
+                rt.refreshClaudeStatus()
+            case .failure(let e):
+                self.dialog = .error("升级环境失败：\(e)")
+            }
+        }
+    }
+
+    // MARK: diagnostics
+
+    func exportDiagnostics() {
+        let states = runtimes.map { rt in
+            DiagnosticsExporter.AccountState(config: rt.config, vmState: "\(rt.vmState)", netConnected: rt.netConnected,
+                                             lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan,
+                                             upgradeAvailable: BaseUpgradePolicy.isAvailable(account: rt.config, base: baseInfo))
+        }
+        maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: AppDelegate.shared?.window)
+    }
+
+    func refreshDiskUsage() {
+        maintenance.refreshUsage(accounts: runtimes.map { ($0.id, $0.config.displayName) })
     }
 
     // MARK: folders
@@ -575,7 +673,7 @@ final class AppModel: ObservableObject {
         guard !live.isEmpty else { control?.stop(); completion(); return }
         var remaining = live.count
         for rt in live {
-            rt.stop {
+            rt.stop(force: true) {
                 remaining -= 1
                 if remaining == 0 { self.control?.stop(); completion() }
             }

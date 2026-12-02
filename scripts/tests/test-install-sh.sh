@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+python3 -I - "$ROOT" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+tools = r'''#!/usr/bin/env python3
+import hashlib, json, os, plistlib, shutil, sys
+from pathlib import Path
+
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if name == 'uname':
+    print(os.environ.get('TEST_ARCH', 'arm64') if args == ['-m'] else 'Darwin')
+elif name == 'sw_vers':
+    print(os.environ.get('TEST_OS', '14.4.0'))
+elif name == 'curl':
+    url = args[-1]
+    assert args[args.index('--proto') + 1] == args[args.index('--proto-redir') + 1] == '=https'
+    with open(os.environ['TEST_EVENTS'], 'a') as log:
+        log.write(url + '\n')
+    dest = Path(args[args.index('--output') + 1])
+    if url.endswith('/releases/latest'):
+        dest.write_text(json.dumps({'tag_name': 'v0.1.1'}))
+    elif url.endswith('/SHA256SUMS'):
+        digest = hashlib.sha256(b'isolated dmg fixture').hexdigest()
+        if os.environ.get('TEST_BAD_HASH') == '1':
+            digest = '0' * 64
+        dest.write_text(f'{digest}  cchouse-v0.1.1-arm64.dmg\n' +
+                        f'{digest}  cchouse-base-v0.1.1-arm64.tar.zst\n')
+    elif url.endswith('/cchouse-v0.1.1-arm64.dmg'):
+        dest.write_bytes(b'isolated dmg fixture')
+    else:
+        sys.exit(1)
+elif name == 'plutil':
+    file = Path(args[-1])
+    if args[1] == 'tag_name':
+        print(json.loads(file.read_text())['tag_name'])
+    else:
+        print(plistlib.loads(file.read_bytes())['CFBundleIdentifier'])
+elif name == 'hdiutil':
+    assert args[0] in ('attach', 'detach')
+    with open(os.environ['TEST_EVENTS'], 'a') as log:
+        log.write(args[0] + '\n')
+    if args[0] == 'attach':
+        assert '-readonly' in args and '-noautoopen' in args
+        volume = Path(args[args.index('-mountpoint') + 1])
+        shutil.copytree(os.environ['TEST_BUNDLE'], volume / 'cchouse.app')
+elif name == 'codesign':
+    with open(os.environ['TEST_SIGN_CHECKS'], 'a') as log:
+        log.write(json.dumps(args) + '\n')
+    if args[:2] == ['--display', '--verbose=4']:
+        team = os.environ.get('TEST_TEAM', 'LTLULSL8A2')
+        if os.environ.get('TEST_BAD_COPY') == '1' and '.cchouse-install.' in args[-1]:
+            team = 'XXXXXXXXXX'
+        if team:
+            print('TeamIdentifier=' + team, file=sys.stderr)
+    elif len(args) > 1 and args[0] == '--verify' and args[1].startswith('-R='):
+        team = os.environ.get('TEST_TEAM', 'LTLULSL8A2')
+        assert 'anchor apple generic' in args[1] and 'identifier "com.cchouse.app"' in args[1]
+        assert '1.2.840.113635.100.6.1.13' in args[1] and f'certificate leaf[subject.OU] = "{team}"' in args[1]
+        if os.environ.get('TEST_UNTRUSTED_CERT') == '1':
+            sys.exit(1)
+    else:
+        assert args[:3] == ['--verify', '--deep', '--strict']
+elif name == 'ditto':
+    shutil.copytree(*args)
+elif name == 'mktemp':
+    if args[-1].startswith(os.environ['TEST_APPLICATIONS'] + '/') and os.environ.get('TEST_DENY_SYSTEM') == '1':
+        sys.exit(1)
+    os.execv(os.environ['TEST_REAL_MKTEMP'], [name, *args])
+elif name == 'open':
+    assert Path(args[0]).is_dir()
+    with open(os.environ['TEST_EVENTS'], 'a') as log:
+        log.write('open\n')
+else:
+    sys.exit(1)
+'''
+
+with tempfile.TemporaryDirectory() as directory:
+    temp = Path(directory).resolve()
+    binary_dir = temp / 'tools'
+    binary_dir.mkdir()
+    dispatcher = binary_dir / 'dispatch'
+    dispatcher.write_text(tools)
+    dispatcher.chmod(0o755)
+    for tool in ('uname', 'sw_vers', 'curl', 'plutil', 'hdiutil', 'codesign', 'ditto', 'mktemp', 'open'):
+        (binary_dir / tool).symlink_to(dispatcher)
+    bundle = temp / 'fixture.app'
+    cli = bundle / 'Contents/Resources/bin/cch'
+    cli.parent.mkdir(parents=True)
+    cli.write_text('#!/bin/sh\nexit 0\n')
+    cli.chmod(0o755)
+    (bundle / 'Contents/Info.plist').write_text('''<?xml version="1.0"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.cchouse.app</string></dict></plist>''')
+
+    script = temp / 'install.sh'
+    source = (root / 'install.sh').read_text()
+    assert source.count('applications=/Applications\n') == 1
+    # Redirect the system target so this test never reaches the host's /Applications.
+    source = source.replace('applications=/Applications\n', 'applications="$TEST_APPLICATIONS"\n')
+    # Inject a concurrent writer at the last possible point before moving the old entry.
+    move = 'unless (rename("cch", $previous)) {'
+    assert source.count(move) == 1
+    script.write_text(source.replace(move, '''if ($ENV{TEST_RACING_CCH}) {
+    unlink("cch") or die $!;
+    open(my $foreign, ">", "cch") or die $!;
+    print {$foreign} "concurrent command\\n";
+    close($foreign) or die $!;
+}
+''' + move))
+
+    def run(case, **overrides):
+        path = temp / case
+        home, applications = path / 'home', path / 'Applications'
+        home.mkdir(parents=True)
+        applications.mkdir()
+        log = path / 'events'
+        log.touch()
+        signing_log = path / 'signing'
+        environment = dict(os.environ, HOME=str(home), TEST_APPLICATIONS=str(applications),
+                           TEST_REAL_MKTEMP='/usr/bin/mktemp', TEST_EVENTS=str(log), TEST_BUNDLE=str(bundle),
+                           TEST_SIGN_CHECKS=str(signing_log), TMPDIR=str(path), PATH=f'{binary_dir}:{os.environ["PATH"]}',
+                           CCHOUSE_VERSION='v0.1.1', CCH_EXPECTED_TEAM_ID='', CCH_ALLOW_ADHOC='')
+        if case == 'foreign cch':
+            bin_path = home / '.local/bin'
+            bin_path.mkdir(parents=True)
+            (bin_path / 'cch').write_text('preserve this command\n')
+        if case in ('managed cch', 'foreign cch symlink', 'racing cch'):
+            bin_path = home / '.local/bin'
+            bin_path.mkdir(parents=True)
+            suffix = 'elsewhere' if case == 'foreign cch symlink' else 'cchouse.app/Contents/Resources/bin/cch'
+            (bin_path / 'cch').symlink_to(applications / suffix)
+        if case in ('symlink local', 'symlink bin', 'symlink home'):
+            outside = path / 'outside'
+            outside.mkdir()
+            if case == 'symlink local':
+                (home / '.local').symlink_to(outside, target_is_directory=True)
+            elif case == 'symlink bin':
+                (home / '.local').mkdir()
+                (home / '.local/bin').symlink_to(outside, target_is_directory=True)
+            else:
+                alternate = path / 'linked-home'
+                alternate.symlink_to(home, target_is_directory=True)
+                environment['HOME'] = str(alternate)
+        if case == 'foreign app':
+            (applications / 'cchouse.app').write_text('preserve this file\n')
+        environment.update(overrides)
+        result = subprocess.run(['/bin/sh', script], env=environment, capture_output=True,
+                                encoding='utf-8', timeout=15)
+        events = log.read_text().splitlines()
+        assert not list(path.glob('cchouse-install.*')), result.stderr
+        assert not list(applications.glob('.cchouse-install.*')), result.stderr
+        if signing_log.exists():
+            result.sign_checks = [json.loads(line) for line in signing_log.read_text().splitlines()]
+        return result, home, applications, events
+
+    for case, overrides in [('wrong architecture', {'TEST_ARCH': 'x86_64'}), ('old system', {'TEST_OS': '13.6'})]:
+        res, _, _, events = run(case, **overrides)
+        assert res.returncode and not events
+    res, home, system, events = run('bad hash', TEST_BAD_HASH='1')
+    assert res.returncode and 'SHA-256 不匹配' in res.stderr and 'attach' not in events
+    assert not list(system.iterdir()) and not (home / 'Applications').exists()
+
+    for case, config in [
+        ('wrong team', {'TEST_TEAM': 'XXXXXXXXXX'}),
+        ('no team', {'TEST_TEAM': ''}),
+        ('ad-hoc without opt-in', {'TEST_TEAM': 'not set'}),
+        ('non-literal opt-in', {'TEST_TEAM': 'not set', 'CCH_ALLOW_ADHOC': 'true'}),
+        ('staged team mismatch', {'TEST_BAD_COPY': '1'}),
+        ('invalid certificate', {'TEST_UNTRUSTED_CERT': '1'}),
+    ]:
+        res, _, system, events = run(case, **config)
+        assert res.returncode and ('签名团队 ID' in res.stderr or 'Developer ID' in res.stderr), (case, res.stderr)
+        assert events[-1] == 'detach' and not list(system.iterdir())
+    res, _, _, events = run('invalid expected team', CCH_EXPECTED_TEAM_ID='not a team')
+    assert res.returncode and not events
+    res, _, _, events = run('custom team', CCH_EXPECTED_TEAM_ID='ABCDEFGHIJ', TEST_TEAM='ABCDEFGHIJ')
+    assert res.returncode == 0 and events[-1] == 'open', res.stderr
+    res, _, _, events = run('ad-hoc opt-in', TEST_TEAM='not set', CCH_ALLOW_ADHOC='1')
+    assert res.returncode == 0 and events[-1] == 'open', res.stderr
+    assert len(res.sign_checks) == 2 and all(args[:3] == ['--verify', '--deep', '--strict'] for args in res.sign_checks)
+
+    res, home, system, events = run('latest', CCHOUSE_VERSION='')
+    assert res.returncode == 0, res.stderr
+    assert events[:3] == [
+        'https://api.github.com/repos/nana-fox/cchouse/releases/latest',
+        'https://github.com/nana-fox/cchouse/releases/download/v0.1.1/SHA256SUMS',
+        'https://github.com/nana-fox/cchouse/releases/download/v0.1.1/cchouse-v0.1.1-arm64.dmg',
+    ]
+    assert events[-3:] == ['attach', 'detach', 'open']
+    assert (home / '.local/bin/cch').resolve() == (system / 'cchouse.app/Contents/Resources/bin/cch').resolve(), res.stderr
+    assert 'export PATH=' in res.stderr
+
+    res, home, system, events = run('fallback', TEST_DENY_SYSTEM='1', CCHOUSE_VERSION='0.1.1')
+    assert res.returncode == 0, res.stderr
+    assert not list(system.iterdir()) and events[-2:] == ['detach', 'open']
+    assert (home / '.local/bin/cch').resolve() == (home / 'Applications/cchouse.app/Contents/Resources/bin/cch').resolve()
+
+    res, home, _, _ = run('foreign cch')
+    assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+    assert (home / '.local/bin/cch').read_text() == 'preserve this command\n'
+    res, home, system, _ = run('foreign cch symlink')
+    assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+    assert (home / '.local/bin/cch').readlink() == system / 'elsewhere'
+    res, home, _, _ = run('managed cch', TEST_DENY_SYSTEM='1')
+    assert res.returncode == 0, res.stderr
+    assert (home / '.local/bin/cch').readlink() == home / 'Applications/cchouse.app/Contents/Resources/bin/cch'
+    res, home, _, _ = run('racing cch', TEST_DENY_SYSTEM='1', TEST_RACING_CCH='1')
+    assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+    assert (home / '.local/bin/cch').read_text() == 'concurrent command\n'
+    assert not list((home / '.local/bin').glob('.cch-link.*'))
+    for case in ('symlink local', 'symlink bin', 'symlink home'):
+        res, home, _, _ = run(case)
+        assert res.returncode == 0 and '父目录链' in res.stderr, (case, res.stderr)
+        assert not list((home.parent / 'outside').iterdir())
+        assert not (home / '.local/bin/cch').exists()
+    res, _, system, events = run('foreign app')
+    assert res.returncode != 0 and events[-1] == 'detach'
+    assert (system / 'cchouse.app').read_text() == 'preserve this file\n'
+print('install.sh: platform, checksum, signing team, ad-hoc opt-in, fallback, symlink parents and racing cch passed')
+PY

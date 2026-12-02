@@ -13,7 +13,8 @@ from urllib.parse import parse_qsl, urlsplit
 MAC_HOME = re.compile(rb"/Users/([a-zA-Z0-9._-]+)")
 EXAMPLE_USERS = {b"shared", b"example", b"username", b"user", b"me", b"you", b"alice", b"bob", b"x", b"test", b"tester"}
 GMAIL = re.compile(rb"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@gmail\.com\b", re.I)
-PRIVATE_KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----|PuTTY-User-Key-File-[23]:")
+PRIVATE_KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|-----BEGIN PGP "
+                         rb"PRIVATE KEY BLOCK-----|PuTTY-User-Key-File-[23]:")
 SSH_KEY = re.compile(rb"\b(?:ssh-(?:rsa|ed25519)|ecdsa-sha2-nistp(?:256|384|521)) +[A-Za-z0-9+/=]{32,}")
 TOKEN = re.compile(
     rb"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"

@@ -11,7 +11,8 @@ final class AccountStore {
     enum StoreError: Error, CustomStringConvertible {
         case baseMissing, exists(AccountID), notFound(AccountID)
         case illegalTransition(from: NetworkMode, to: NetworkMode), missingNode
-        case lockViolation(AccountID, NetworkMode), baseTooOld
+        case lockViolation(AccountID, NetworkMode), baseTooOld, upgradePending(AccountID)
+        case rollbackFailed(AccountID, cause: String, rollback: String)
         case idMismatch(dir: AccountID, config: AccountID)
         var description: String {
             switch self {
@@ -23,6 +24,9 @@ final class AccountStore {
             case .missingNode: return "固定节点模式必须提供节点"
             case .baseMissing: return "未找到系统底包，请先在 cchouse 中获取系统底包（首页或偏好设置 → 系统底包）"
             case .exists(let id): return "账号 \(id) 已存在"
+            case .upgradePending(let id): return "账号 \(id) 有一次未完成的环境升级（账号目录 .upgrade-old），请重启 cchouse 让它自动回滚"
+            case .rollbackFailed(let id, let cause, let rb):
+                return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。升级前的磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚"
             case .notFound(let id): return "账号 \(id) 不存在"
             }
         }
@@ -99,12 +103,18 @@ final class AccountStore {
 
     var baseCapabilities: Set<GuestCapability> { BaseManifest.capabilities(at: paths.baseManifest) }
 
+    /// Installed base identity (version, build time, capabilities) for BaseUpgradePolicy.
+    var baseInfo: BaseUpgradePolicy.Base { .init(manifest: try? Data(contentsOf: paths.baseManifest)) }
+
     func isFixedNodeLocked(_ id: AccountID) -> Bool { FileManager.default.fileExists(atPath: paths.fixedNodeLock(id).path) }
 
     /// config.json is user-editable, so the one-way lock is *not* proven by it: a separate lock file,
     /// written whenever the account is saved as `fixed_node` and never removed (except by delete, or when
     /// the very save that created it fails), wins.
-    func load(_ id: AccountID) throws -> AccountConfig {
+    /// An account with an unfinished upgrade (`.upgrade-old/` mark) is refused unless `allowPendingUpgrade`
+    /// (the upgrade itself): a half-swapped disk is never booted by a normal load.
+    func load(_ id: AccountID, allowPendingUpgrade: Bool = false) throws -> AccountConfig {
+        if !allowPendingUpgrade, upgradeState(id) != nil { throw StoreError.upgradePending(id) }
         let config = try AccountConfig.decode(Data(contentsOf: paths.configFile(id)))
         // The directory (disk, EFI, lock file) and the config must name the same account: no borrowing
         // another account's locked disk through a copied / renamed config.json.
@@ -130,7 +140,7 @@ final class AccountStore {
         if config.network != .fixedNode && isFixedNodeLocked(config.id) {
             throw StoreError.lockViolation(config.id, config.network)
         }
-        if let current = try? load(config.id), !NetworkMode.canTransition(from: current.network, to: config.network) {
+        if let current = try? load(config.id, allowPendingUpgrade: true), !NetworkMode.canTransition(from: current.network, to: config.network) {
             throw StoreError.illegalTransition(from: current.network, to: config.network)
         }
         // Lock first: if it cannot be written, the fixed_node config is not written either.
@@ -188,7 +198,7 @@ final class AccountStore {
                 network: network, proxy: proxy,
                 lastProbe: network == .fixedNode ? probe : nil, sharedFolders: [], clipboardSync: true, createdAt: Date(),
                 machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
-                guestCapabilities: caps)
+                guestCapabilities: caps, baseVersion: baseInfo.version)
             try save(config)
             return config
         } catch {
@@ -236,9 +246,172 @@ final class AccountStore {
             throw error
         }
         config.guestCapabilities = caps
+        config.baseVersion = baseInfo.version
         config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
         try save(config)
         return config
+    }
+
+    // MARK: 升级环境（保留登录态）
+
+    /// Host side of the guest's login-state backup (`claude-home.tgz`), shared into the VM while it runs.
+    func upgradeStaging(_ id: AccountID) -> URL { paths.accountDir(id).appendingPathComponent(".upgrade", isDirectory: true) }
+    /// The pre-upgrade disk, EFI store and config, kept until the restored login is confirmed.
+    func upgradeOld(_ id: AccountID) -> URL { paths.accountDir(id).appendingPathComponent(".upgrade-old", isDirectory: true) }
+
+    /// Fresh 0700 staging directory (any earlier leftover removed).
+    @discardableResult
+    func prepareUpgradeStaging(_ id: AccountID) throws -> URL {
+        try ensureLayout()
+        let dir = upgradeStaging(id)
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
+    /// Persisted phase of an upgrade (`.upgrade-old/state`): what a crash recovery must do.
+    enum UpgradeState: String {
+        /// Old disk being moved aside / new one cloned: roll back.
+        case swapping
+        /// New disk in place, login not yet confirmed: roll back.
+        case swapped
+        /// Restored login verified, old disk being deleted: finish the delete, never roll back.
+        case committing
+    }
+
+    private func upgradeStateFile(_ id: AccountID) -> URL { upgradeOld(id).appendingPathComponent("state") }
+
+    func upgradeState(_ id: AccountID) -> UpgradeState? {
+        guard FileManager.default.fileExists(atPath: upgradeOld(id).path) else { return nil }
+        let raw = (try? String(contentsOf: upgradeStateFile(id), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.flatMap(UpgradeState.init) ?? .swapping // dir without a readable state: treat as unfinished
+    }
+
+    private func setUpgradeState(_ id: AccountID, _ state: UpgradeState) throws {
+        try FileOps.writeAtomically(Data((state.rawValue + "\n").utf8), to: upgradeStateFile(id), mode: 0o600)
+    }
+
+    /// Swaps in a fresh clone of the current base (VM must be stopped). The old disk / EFI / config stay
+    /// in `.upgrade-old/` (with a persisted `state`) until `commitUpgrade` or `rollbackUpgrade`; node,
+    /// folders, MAC and identity are kept. A failed swap is rolled back here; if that fails too, both
+    /// errors are reported and the account stays marked (it is not loaded again until recovered).
+    @discardableResult
+    func beginUpgrade(_ id: AccountID) throws -> AccountConfig {
+        try ensureLayout()
+        guard baseAvailable else { throw StoreError.baseMissing }
+        var config = try load(id)
+        let base = baseInfo
+        if config.network == .hostDirect && !base.capabilities.contains(.netmodeDHCP) { throw StoreError.baseTooOld }
+        let fm = FileManager.default
+        let old = upgradeOld(id)
+        guard !fm.fileExists(atPath: old.path) else { throw StoreError.upgradePending(id) }
+        try fm.createDirectory(at: old, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try FileOps.writeAtomically(try config.encoded(), to: old.appendingPathComponent("config.json"), mode: 0o600)
+            try setUpgradeState(id, .swapping)
+        } catch {
+            try? fm.removeItem(at: old) // nothing moved yet
+            throw error
+        }
+        do {
+            try fm.moveItem(at: paths.disk(id), to: old.appendingPathComponent("disk.raw"))
+            if fm.fileExists(atPath: paths.efi(id).path) { try fm.moveItem(at: paths.efi(id), to: old.appendingPathComponent("efi.nvram")) }
+            try cloneDisks(id)
+            config.guestCapabilities = base.capabilities
+            config.baseVersion = base.version
+            config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
+            try save(config)
+            try setUpgradeState(id, .swapped)
+            return config
+        } catch {
+            do { try rollbackUpgrade(id) } catch let rb {
+                NSLog("cchouse: account \(id.rawValue) upgrade rollback failed: \(rb)")
+                throw StoreError.rollbackFailed(id, cause: "\(error)", rollback: "\(rb)")
+            }
+            throw error
+        }
+    }
+
+    /// The restored login was verified on the new disk: drop the old disk and the backup. The
+    /// `committing` mark goes first, so a crash half-way finishes the delete instead of rolling back.
+    func commitUpgrade(_ id: AccountID) throws {
+        try setUpgradeState(id, .committing)
+        try FileManager.default.removeItem(at: upgradeOld(id))
+        try? FileManager.default.removeItem(at: upgradeStaging(id))
+    }
+
+    /// Puts the pre-upgrade disk / EFI back and restores the disk-related config fields (capabilities,
+    /// base version, share root). Node, folders and other settings changed meanwhile are kept.
+    /// Throws (and keeps `.upgrade-old/` and its mark) when the account cannot be put back as it was.
+    @discardableResult
+    func rollbackUpgrade(_ id: AccountID) throws -> AccountConfig? {
+        let fm = FileManager.default
+        let old = upgradeOld(id)
+        guard let state = upgradeState(id) else { return nil }
+        guard state != .committing else {
+            // The new disk was already verified: finishing the commit is the only consistent outcome.
+            try fm.removeItem(at: old)
+            try? fm.removeItem(at: upgradeStaging(id))
+            return try load(id)
+        }
+        let oldDisk = old.appendingPathComponent("disk.raw"), oldEFI = old.appendingPathComponent("efi.nvram")
+        let beforeData = try? Data(contentsOf: old.appendingPathComponent("config.json"))
+        if beforeData == nil, !fm.fileExists(atPath: oldDisk.path), !fm.fileExists(atPath: oldEFI.path),
+           fm.fileExists(atPath: paths.disk(id).path) {
+            // Cut short before anything moved: the account is untouched.
+            try fm.removeItem(at: old)
+            try? fm.removeItem(at: upgradeStaging(id))
+            return try load(id)
+        }
+        if fm.fileExists(atPath: oldDisk.path) {
+            try? fm.removeItem(at: paths.disk(id))
+            try fm.moveItem(at: oldDisk, to: paths.disk(id))
+        } else if state == .swapped || !fm.fileExists(atPath: paths.disk(id).path) {
+            throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的磁盘")
+        } // else `swapping` before the move: the original disk never left
+        if fm.fileExists(atPath: oldEFI.path) {
+            try? fm.removeItem(at: paths.efi(id))
+            try fm.moveItem(at: oldEFI, to: paths.efi(id))
+        }
+        guard let beforeData else { throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的配置") }
+        let before = try AccountConfig.decode(beforeData)
+        var config = try load(id, allowPendingUpgrade: true)
+        config.guestCapabilities = before.guestCapabilities
+        config.baseVersion = before.baseVersion
+        config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
+        try save(config)
+        try fm.removeItem(at: old)
+        try? fm.removeItem(at: upgradeStaging(id))
+        return config
+    }
+
+    struct UpgradeRecovery {
+        var rolledBack: [AccountID] = []
+        var completed: [AccountID] = []
+        /// Still marked: these accounts are not loaded (load throws `upgradePending`) until fixed.
+        var failed: [(AccountID, Error)] = []
+    }
+
+    /// At launch: an upgrade cut short goes back to the old disk (it still has the login), or — when the
+    /// restored login had already been verified — finishes its commit.
+    func recoverInterruptedUpgrades() -> UpgradeRecovery {
+        var out = UpgradeRecovery()
+        guard DataLayout.check(paths.root) == nil,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) else { return out }
+        for id in names.compactMap(AccountID.init) {
+            guard let state = upgradeState(id) else {
+                try? FileManager.default.removeItem(at: upgradeStaging(id))
+                continue
+            }
+            do {
+                try rollbackUpgrade(id)
+                if state == .committing { out.completed.append(id) } else { out.rolledBack.append(id) }
+            } catch {
+                NSLog("cchouse: account \(id.rawValue) upgrade recovery failed: \(error)")
+                out.failed.append((id, error))
+            }
+        }
+        return out
     }
 
     func delete(_ id: AccountID) throws {

@@ -97,6 +97,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self?.guestScroll = .unknown // a new guestd may (not) have the uinput op
             self?.claudeRetry = 0
             self?.syncGuestClock()
+            self?.sendDisplayScale()
             self?.refreshClaudeStatus()
             self?.guest.send(.ping) { r in
                 guard case .success(let body) = r else { return }
@@ -110,9 +111,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     // MARK: lifecycle
 
     /// Boots the VM (idempotent). `completion` fires when the guest GUI is ready or start failed.
-    func start(displayPixels: CGSize = CGSize(width: 2560, height: 1600), bootText bootLabel: String? = nil,
+    func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
+        if let refusal = lifecycleRefusal {
+            completion?(.failure(RuntimeError(refusal)))
+            return
+        }
         if let completion {
             if vmState == .running && guiReady { completion(.success(())); return }
             startWaiters.append(completion)
@@ -137,7 +142,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 MainActor.assumeIsolated { self?.gatewayStateChanged(state, epoch: epoch) }
             }
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
-                                                 displayPixels: displayPixels,
+                                                 displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log")))
             noteFolderRejections(built.rejected)
             folderPins = built.pins
@@ -180,10 +185,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Graceful ACPI shutdown, then hard stop after a grace period.
     /// `completion` fires once the VM is really torn down (also when called again while already stopping).
-    func stop(completion: (() -> Void)? = nil) {
+    /// Refused (false, `completion` never fires) while 升级环境 owns the VM, unless `force` (app quit:
+    /// the persisted upgrade mark rolls the account back at next launch).
+    @discardableResult
+    func stop(force: Bool = false, completion: (() -> Void)? = nil) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
-        if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return }
-        guard let machine = vm, vmState == .running || vmState == .starting else { completion?(); return }
+        if !force, upgrading != nil, !upgradeCall { return false }
+        if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
+        guard let machine = vm, vmState == .running || vmState == .starting else { completion?(); return true }
         if let completion { stopWaiters.append(completion) }
         vmState = .stopping
         // Close the arming gate *before* pausing: an in-flight probe/set_proxy either already finished
@@ -204,13 +213,28 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             guard let self, self.vm === machine, self.vmState == .stopping else { return }
             if machine.canStop { machine.stop { _ in finish() } } else { finish() }
         }
+        return true
     }
     /// Callers of `stop` waiting for the teardown of the current VM.
     private var stopWaiters: [() -> Void] = []
 
     func restart() {
+        guard lifecycleRefusal == nil else { return }
         stop { [weak self] in self?.start() }
     }
+
+    /// Why start / stop / restart / node changes are refused right now (nil: allowed). While 升级环境
+    /// runs only the migration itself (`upgradeCall`) drives the VM; after a failed rollback the account
+    /// stays blocked until the next launch retries the recovery.
+    var lifecycleRefusal: String? {
+        if let lifecycleBlock { return lifecycleBlock }
+        if upgrading != nil && !upgradeCall { return "正在升级环境，请等待完成后再操作" }
+        return nil
+    }
+    /// Set when an upgrade rollback failed (the disk under the account is not trustworthy).
+    private(set) var lifecycleBlock: String?
+    /// True only while an UpgradeHost method is calling into start / stop.
+    private var upgradeCall = false
 
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         let which = ObjectIdentifier(virtualMachine)
@@ -270,6 +294,35 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func syncGuestClock() {
         guard vmState == .running || vmState == .starting else { return }
         guest.send(.syncTime(unixSecs: Int(Date().timeIntervalSince1970)))
+    }
+
+    // MARK: display scale (1x / 2x)
+
+    /// Backing scale of the screen showing this account (1 or 2); follows the window between screens.
+    private(set) var displayScale = DisplayMetrics.scale(of: NSScreen.main)
+
+    /// Window moved to another screen / the screen's scale changed (GuestDisplayView).
+    func screenChanged(_ screen: NSScreen?) {
+        let s = DisplayMetrics.scale(of: screen)
+        guard s != displayScale else { return }
+        displayScale = s
+        sendDisplayScale()
+    }
+
+    private func sendDisplayScale() {
+        guard guest.isConnected else { return }
+        guest.send(.displayScale(displayScale))
+    }
+
+    // MARK: host network changes
+
+    /// The Mac switched network path (Wi-Fi ↔ wired, new interface): a running fixed-node account
+    /// re-renders its Xray config and reconnects through the same node. Never any other route;
+    /// host_direct / offline are untouched. A hold for the user (exit IP changed) is respected.
+    func hostNetworkChanged() {
+        guard vmState == .running, mode == .fixedNode, bootedMode == .fixedNode, !holdForUser else { return }
+        retryCount = 0
+        reconnectNow(userInitiated: false)
     }
 
     private func flushStartWaiters(_ r: Result<Void, Error>) {
@@ -437,6 +490,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// `restarted` fires only for the host_direct upgrade, once the VM is back (or failed to boot).
     func applyNewNode(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?,
                       restarted: ((Result<Void, Error>) -> Void)? = nil) throws {
+        if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
         try store.ensureLayout()
         var c = config
         let from = c.network
@@ -573,7 +627,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard let vm, let dev = vm.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
             .first(where: { $0.tag == VMFactory.shareTag }) else { return }
         let s = VMFactory.share(for: folders, dataRoot: paths.root.path)
-        dev.share = s.share
+        dev.share = withMigrationShare(s.share)
         folderPins = s.pins
         noteFolderRejections(s.rejected)
         if folderPins.contains(where: { !$0.isStillInPlace }) {
@@ -583,6 +637,19 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             lastError = "共享文件夹在挂载过程中反复被替换或移动，已暂停全部文件夹共享，请检查后重新授权。"
         }
         guest.send(.dropCaches)
+    }
+
+    /// Temporary `.cchouse-migrate` entry (accounts/<id>/.upgrade/, inside our own data root) while an
+    /// upgrade moves the login state; never a user folder.
+    private var migrationShare: URL?
+    /// The restore phase only reads the backup: the guest gets the entry read-only.
+    private var migrationShareReadOnly = false
+
+    private func withMigrationShare(_ share: VZMultipleDirectoryShare) -> VZMultipleDirectoryShare {
+        guard let dir = migrationShare else { return share }
+        var dirs = share.directories
+        dirs[UpgradeScripts.shareName] = VZSharedDirectory(url: dir, readOnly: migrationShareReadOnly)
+        return VZMultipleDirectoryShare(directories: dirs)
     }
 
     /// If any pinned folder was renamed or replaced between verification and VZ attaching, rebuild the
@@ -606,6 +673,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var vmView: GuestDisplayView?
 
+    /// Set by AppModel while 升级环境 runs (UI shows progress, other actions wait).
+    @Published var upgrading: UpgradeMigration.Phase?
+
     func displayView() -> GuestDisplayView {
         if let v = vmView { v.virtualMachine = vm; return v }
         let v = GuestDisplayView(runtime: self)
@@ -621,6 +691,63 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Active terminal work that a shutdown would kill (design: confirm before 关机).
     var hasActiveTerminal: Bool { terminal.isLive || externalSessions > 0 }
+}
+
+extension AccountRuntime: UpgradeHost {
+    func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) {
+        if vmState == .running && guest.isConnected { return done(nil) }
+        upgradeCall = true
+        defer { upgradeCall = false }
+        if vmState == .stopping {
+            stop { [weak self] in self?.upgradeEnsureRunning(done) }
+            return
+        }
+        start(bootText: "正在启动 \(config.displayName)…") { r in
+            if case .failure(let e) = r { done(e) } else { done(nil) }
+        }
+    }
+
+    func upgradeAttach(_ dir: URL?, readOnly: Bool) {
+        migrationShare = dir
+        migrationShareReadOnly = readOnly
+        remount(config.sharedFolders)
+    }
+
+    func upgradeExec(_ cmd: [String], timeout: TimeInterval, _ done: @escaping (Result<Int, Error>) -> Void) {
+        guard let vm, vmState == .running else { return done(.failure(RuntimeError("虚拟机未运行"))) }
+        GuestExec.run(vm, cmd: cmd, timeout: timeout, done)
+    }
+
+    func upgradeStop(_ done: @escaping () -> Void) {
+        upgradeCall = true
+        defer { upgradeCall = false }
+        stop(completion: done)
+    }
+
+    func upgradeAdopt(_ c: AccountConfig) { config = c }
+
+    func upgradeBlock(_ reason: String) {
+        lifecycleBlock = "该账号升级回滚失败，已停用：请重启 cchouse 让它再次尝试回滚"
+        lastError = reason
+    }
+}
+
+/// Real pixels for the VZ scanout and the 1x / 2x scale handed to the guest.
+enum DisplayMetrics {
+    static func scale(of screen: NSScreen?) -> Int {
+        ((screen ?? NSScreen.main)?.backingScaleFactor ?? 2) >= 1.5 ? 2 : 1
+    }
+
+    /// The screen's size in physical pixels (VZ then follows the window via automaticallyReconfiguresDisplay).
+    static func initialPixels(screen: NSScreen?) -> CGSize {
+        guard let s = screen ?? NSScreen.main else { return CGSize(width: 2560, height: 1600) }
+        return pixels(points: s.frame.size, scale: s.backingScaleFactor)
+    }
+
+    static func pixels(points: CGSize, scale: CGFloat) -> CGSize {
+        let k = max(1, scale)
+        return CGSize(width: max(1024, (points.width * k).rounded()), height: max(640, (points.height * k).rounded()))
+    }
 }
 
 struct RuntimeError: Error, CustomStringConvertible, LocalizedError {

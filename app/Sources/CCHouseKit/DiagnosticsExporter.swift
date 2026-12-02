@@ -1,0 +1,157 @@
+import CCHCore
+import Darwin
+import Foundation
+
+/// 「导出诊断包」: a local .zip a user can attach to an issue. Built only from an allow-list of
+/// non-secret fields plus category-only logs, then every text file is passed through `Redactor`.
+/// Never read: `secrets/`, proxy links, `endpoint_label` (host:port), guest console output, exit IPs,
+/// e-mail addresses, display names, shared-folder paths. Free text is never copied: errors become
+/// `DiagnosticFields.errorCode` categories, the plan a known tier, routes carry no addresses.
+struct DiagnosticsExporter {
+    struct AccountState {
+        var config: AccountConfig
+        var vmState: String
+        var netConnected: Bool
+        var lastError: String?
+        var claudeLoggedIn: Bool?
+        var claudePlan: String?
+        var upgradeAvailable: Bool
+    }
+
+    let paths: CCHPaths
+    let accounts: [AccountState]
+    let secretStore: SecretStoreKind
+    let appVersion: String
+    let appBuild: String
+    var screens: [(scale: CGFloat, points: CGSize)] = []
+    var redactor = Redactor.forCurrentUser
+    /// `netstat -rn -f inet` (injectable for tests).
+    var routingTable: () -> String = { DiagnosticsExporter.run("/usr/sbin/netstat", ["-rn", "-f", "inet"]) }
+
+    static func stamp(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f.string(from: d)
+    }
+
+    /// Builds the bundle in a private temp directory and zips it to `dest` (replaced if present).
+    func export(to dest: URL) throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("cchouse-diag-" + UUID().uuidString, isDirectory: true)
+        let dir = work.appendingPathComponent("cchouse-diagnostics", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: work) }
+        try collect(into: dir)
+        let tmpZip = work.appendingPathComponent("out.zip")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        p.arguments = ["-c", "-k", "--norsrc", "--keepParent", dir.path, tmpZip.path]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw UpgradeMigration.Failure("压缩失败（ditto \(p.terminationStatus)）") }
+        try? fm.removeItem(at: dest)
+        try fm.moveItem(at: tmpZip, to: dest)
+    }
+
+    func collect(into dir: URL) throws {
+        func write(_ name: String, _ text: String) throws {
+            try FileOps.writeAtomically(Data(redactor.redact(text).utf8), to: dir.appendingPathComponent(name), mode: 0o600)
+        }
+        func json(_ obj: Any) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
+        }
+        let labels = accounts.indices.map { "account-\($0 + 1)" }
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("logs"), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+
+        try write("README.txt", """
+        cchouse 诊断包（本地生成，零遥测，不会自动上传）
+        包含：App 版本、macOS/机型/架构、显示缩放、底包 manifest 摘要、各账号非敏感状态、Xray 固定类别日志、路由摘要、磁盘占用。
+        不包含：secrets/ 节点密钥、节点链接与 host:port、任何 IP 地址（含网关）、邮箱、账号显示名、共享文件夹路径、错误原文（仅类别码）、客机控制台输出。
+        磁盘占用按 APFS 克隆统计：各账号与系统底包共享数据块，实际总占用远小于各项之和。
+        账号以 account-1、account-2… 编号。
+
+        """)
+
+        var summary: [String: Any] = [
+            "app_version": appVersion, "app_build": appBuild,
+            "macos": ProcessInfo.processInfo.operatingSystemVersionString,
+            "arch": Self.machine(), "hw_model": Self.sysctl("hw.model") ?? "unknown",
+            "cpu_count": ProcessInfo.processInfo.processorCount,
+            "memory_gib": Int(ProcessInfo.processInfo.physicalMemory >> 30),
+            "secret_store": secretStore.rawValue,
+            "generated_at": ISO8601DateFormatter().string(from: Date()),
+            "screens": screens.map { ["scale": Double($0.scale), "points": "\(Int($0.points.width))x\(Int($0.points.height))"] },
+            "base_installed": FileManager.default.fileExists(atPath: paths.baseDisk.path),
+        ]
+        var usage: [String: Any] = ["base_bytes": DiskUsage.allocatedBytes(paths.baseDir),
+                                    "accounting": "APFS clone accounting: accounts share the base's blocks; the real total is far below the sum"]
+        for (i, a) in accounts.enumerated() { usage[labels[i] + "_bytes"] = DiskUsage.allocatedBytes(paths.accountDir(a.config.id)) }
+        summary["disk_usage"] = usage
+        try write("summary.json", try json(summary))
+
+        try write("base-manifest.json", try json(Self.manifestSummary(try? Data(contentsOf: paths.baseManifest))))
+
+        var list: [[String: Any]] = []
+        for (i, a) in accounts.enumerated() {
+            let c = a.config
+            var o: [String: Any] = [
+                "label": labels[i], "network_mode": c.network.rawValue, "cpus": c.cpus, "memory_mib": c.memoryMiB,
+                "guest_capabilities": c.guestCapabilities.map(\.rawValue).sorted(),
+                "base_version": c.baseVersion ?? NSNull(), "upgrade_available": a.upgradeAvailable,
+                "shared_folders": c.sharedFolders.count, "shared_folders_read_only": c.sharedFolders.filter(\.readOnly).count,
+                "clipboard_sync": c.clipboardSync, "created_at": ISO8601DateFormatter().string(from: c.createdAt),
+                "vm_state": a.vmState, "net_connected": a.netConnected,
+                "fixed_node_locked": FileManager.default.fileExists(atPath: paths.fixedNodeLock(c.id).path),
+                "last_error_code": DiagnosticFields.errorCode(a.lastError) ?? NSNull(),
+                "claude_logged_in": a.claudeLoggedIn ?? NSNull(), "claude_plan": DiagnosticFields.plan(a.claudePlan) ?? NSNull(),
+            ]
+            if let p = c.proxy { o["proxy"] = ["protocol": p.proto, "mode": p.mode] }
+            if let probe = c.lastProbe {
+                o["last_probe"] = ["exit_ip": Redactor.keepsIPv4(probe.ip) ? "private" : "public(已打码)",
+                                   "latency_ms": probe.latencyMs, "checked_at": ISO8601DateFormatter().string(from: probe.checkedAt)]
+            }
+            list.append(o)
+            // Xray log: only well-formed category lines (XrayDiagnostics) survive; capped, and redacted again.
+            if let data = try? Data(contentsOf: paths.logsDir(c.id).appendingPathComponent("xray.log")) {
+                try write("logs/\(labels[i])-xray.log", XrayDiagnostics.sanitizedLog(String(decoding: data.suffix(64 * 1024), as: UTF8.self)))
+            }
+        }
+        try write("accounts.json", try json(list))
+        try write("routing.txt", Self.routingSummary(routingTable()))
+    }
+
+    static func manifestSummary(_ data: Data?) -> [String: Any] { DiagnosticFields.manifest(data) }
+
+    static func routingSummary(_ table: String) -> String { DiagnosticFields.routes(table) }
+
+    static func machine() -> String {
+        var u = utsname()
+        uname(&u)
+        return withUnsafeBytes(of: &u.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    static func sysctl(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+        return String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    static func run(_ tool: String, _ args: [String]) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data.prefix(256 * 1024), as: UTF8.self)
+    }
+}

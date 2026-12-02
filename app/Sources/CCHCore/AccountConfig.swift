@@ -135,6 +135,9 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     /// What the account's *cloned disk* supports (copied from the base manifest at create / reset).
     /// Empty for accounts cloned from a pre-M2a base: legacy `/mnt/share/<name>` paths, no host_direct.
     public var guestCapabilities: Set<GuestCapability>
+    /// `manifest.json` version of the base the disk was cloned from (create / reset / upgrade since v0.1.1);
+    /// nil for older accounts (BaseUpgradePolicy then falls back to the base's build time).
+    public var baseVersion: String?
 
     /// Where shared folders appear in this account's guest: `~/share` with `share_bind`, else `/mnt/share`.
     public var shareRoot: String {
@@ -144,12 +147,13 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public init(id: AccountID, displayName: String, macAddress: String, cpus: Int, memoryMiB: Int,
                 network: NetworkMode = .fixedNode, proxy: Proxy?, lastProbe: Probe? = nil, sharedFolders: [SharedFolder] = [],
                 clipboardSync: Bool = true, createdAt: Date = Date(), machineIdB64: String,
-                guestCapabilities: Set<GuestCapability> = []) {
+                guestCapabilities: Set<GuestCapability> = [], baseVersion: String? = nil) {
         self.id = id; self.displayName = displayName; self.macAddress = macAddress; self.cpus = cpus
         self.memoryMiB = memoryMiB; self.network = network; self.proxy = proxy; self.lastProbe = lastProbe
         self.sharedFolders = sharedFolders; self.clipboardSync = clipboardSync
         self.createdAt = createdAt; self.machineIdB64 = machineIdB64
         self.guestCapabilities = guestCapabilities
+        self.baseVersion = baseVersion
         self.sharedFolders = sharedFolders.map { $0.rooted(at: shareRoot) }
     }
 
@@ -157,6 +161,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         case id, displayName = "display_name", macAddress = "mac_address", cpus, memoryMiB = "memory_mib"
         case network, proxy, lastProbe = "last_probe", sharedFolders = "shared_folders", clipboardSync = "clipboard_sync"
         case createdAt = "created_at", machineIdB64 = "machine_id_b64", guestCapabilities = "guest_capabilities"
+        case baseVersion = "base_version"
     }
 
     public init(from decoder: Decoder) throws {
@@ -180,6 +185,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         machineIdB64 = try c.decodeIfPresent(String.self, forKey: .machineIdB64) ?? ""
         // Unknown capability names (a newer app wrote them) are ignored, never fatal.
         guestCapabilities = Set((try c.decodeIfPresent([String].self, forKey: .guestCapabilities) ?? []).compactMap(GuestCapability.init))
+        baseVersion = try? c.decodeIfPresent(String.self, forKey: .baseVersion)
         let root = shareRoot
         sharedFolders = sharedFolders.map { $0.rooted(at: root) }
     }
@@ -201,6 +207,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(machineIdB64, forKey: .machineIdB64)
         if !guestCapabilities.isEmpty { try c.encode(guestCapabilities.map(\.rawValue).sorted(), forKey: .guestCapabilities) }
+        try c.encodeIfPresent(baseVersion, forKey: .baseVersion)
     }
 
     public static func keychainRef(for id: AccountID) -> String { "cchouse.proxy.\(id.rawValue)" }

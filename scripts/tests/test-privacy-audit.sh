@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as directory:
     git('add', 'fixture.txt')
     assert run('--git-history').returncode == 0
 
-    values = ['/Users/' + 'privacy-audit-fixture/project', 'privacy-audit-fixture' + '@gmail.com',
+    values = ['/Users/' + 'privacy-audit-fixture/project', 'privacy-audit-fixture' + '@' + 'gmail.com',
               '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'ghp_' + 's' * 24,
               '.'.join(['172', '17', '12', '13']), 'socks5://' + 'fixture:fixture@private-node.example.com:1080',
               'https://example.com/subscription?token=' + 'A9z' * 8]

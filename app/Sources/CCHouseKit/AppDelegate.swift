@@ -162,6 +162,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let appItem = NSMenuItem()
         let app = NSMenu(title: "cchouse")
         app.addItem(withTitle: "关于 cchouse", action: #selector(about), keyEquivalent: "").target = self
+        app.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         app.addItem(.separator())
@@ -187,6 +188,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let acctItem = NSMenuItem()
         let acct = NSMenu(title: "账号")
         acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
+        acct.addItem(.separator())
+        acct.addItem(withTitle: "导出诊断包…", action: #selector(exportDiagnostics), keyEquivalent: "").target = self
         acctItem.submenu = acct
         main.addItem(acctItem)
 
@@ -200,7 +203,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return main
     }
 
-    @objc private func about() { model.showToast("cchouse 1.0 · Apple Silicon 原生版"); showMainWindow() }
+    @objc private func about() { model.showToast("cchouse \(MaintenanceCenter.appVersion) · Apple Silicon 原生版"); showMainWindow() }
+    /// User-initiated only: opens 偏好设置 and asks GitHub once.
+    @objc private func checkUpdates() { showMainWindow(); model.sheet = .preferences; model.maintenance.checkForUpdates() }
+    @objc private func exportDiagnostics() { showMainWindow(); model.exportDiagnostics() }
     @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
     @objc private func newAccount() { showMainWindow(); model.sheet = .newAccount(prefill: nil) }
     @objc private func showMain() { showMainWindow() }

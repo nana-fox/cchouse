@@ -120,6 +120,19 @@ impl Control {
                     .ok_or_else(|| invalid("scroll unavailable"))?;
                 wheel.scroll(dx, dy)?;
             }
+            Operation::DisplayScale { scale } => {
+                let mut command = self
+                    .desktop
+                    .user
+                    .command("/usr/local/bin/cch-set-display-scale", Spawn::default())?;
+                command.arg(scale.to_string());
+                let (status, _) = bounded_output(command, 4096, Duration::from_secs(3))
+                    .await
+                    .map_err(|_| invalid("display scale helper unavailable"))?;
+                if !status.success() {
+                    return Err(invalid("could not update display scale"));
+                }
+            }
             Operation::SyncTime { unix_secs } => {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
             }

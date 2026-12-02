@@ -6,6 +6,8 @@ public enum GuestCapability: String, Codable, Sendable, CaseIterable {
     case shareBind = "share_bind"
     /// `cch-netmode.service`: DHCP on the VZNAT NIC when the `cchnat` marker share is attached (host_direct).
     case netmodeDHCP = "netmode_dhcp"
+    /// v0.1.1: guestd applies `display_scale` (1x / 2x: Xft.dpi + Chromium scale) for non-Retina screens.
+    case displayScale = "display_scale"
 }
 
 public enum BaseManifest {
@@ -22,8 +24,9 @@ public enum BaseManifest {
 }
 
 extension BaseManifest {
-    /// What this app needs from a base it installs: `~/share` folders and host_direct accounts.
-    public static let required: Set<GuestCapability> = [.shareBind, .netmodeDHCP]
+    /// What this app needs from a base it installs: `~/share` folders, host_direct accounts and 1x / 2x
+    /// display scale. A base without all of them is 「版本过旧」 (offered an update; accounts on it an upgrade).
+    public static let required: Set<GuestCapability> = [.shareBind, .netmodeDHCP, .displayScale]
 
     /// The checkable facts of a release base (`write-manifest.py`): what the staged files must hash to.
     public struct Release: Equatable, Sendable {

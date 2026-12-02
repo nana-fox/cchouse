@@ -12,6 +12,13 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                if let phase = rt.upgrading {
+                    UpgradeBanner(text: UpgradeBanner.label(phase), working: true) {}
+                } else if model.upgradeAvailable(rt) {
+                    UpgradeBanner(text: "有新版系统底包，可升级环境：保留 Claude Code 登录态（内置浏览器需重新登录）、节点与项目文件夹", working: false) {
+                        model.dialog = .upgrade(rt)
+                    }
+                }
                 ClaudeCard(rt: rt)
                 NodeCard(rt: rt)
                 FoldersCard(rt: rt)
@@ -22,6 +29,38 @@ struct OverviewView: View {
         }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
+    }
+}
+
+/// 概览 top banner: 「升级环境（保留登录态）」 offer, or its progress.
+struct UpgradeBanner: View {
+    var text: String
+    var working: Bool
+    var action: () -> Void
+
+    static func label(_ p: UpgradeMigration.Phase) -> String {
+        switch p {
+        case .backingUp: return "正在升级环境：备份 Claude Code 登录态…"
+        case .cloning: return "正在升级环境：换用新版底包…"
+        case .restoring: return "正在升级环境：恢复并校验 Claude Code 登录态…"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: working ? "arrow.triangle.2.circlepath" : "sparkles").font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+            Text(text).font(.system(size: 12.5)).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if working {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("升级环境（保留 Claude Code 登录态）", action: action).buttonStyle(.ccPrimary)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0xEEF5FF)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.accent.opacity(0.22), lineWidth: 0.5))
     }
 }
 

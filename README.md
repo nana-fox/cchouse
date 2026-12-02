@@ -1,111 +1,137 @@
 # cchouse
 
-[简体中文](README.zh-CN.md)
+[English](README.en.md)
 
-**Native Apple Silicon macOS client for isolated multi-account Claude workspaces.**
+**在一台 Mac 上同时开多个独立的 Claude 账号——每个账号都有自己的浏览器、终端和网络环境，互不串号。**
 
-Run multiple Claude accounts side-by-side on macOS 14+ with per-account Linux VMs, an embedded browser and terminal, and a zero-direct-egress Rust gateway—completely local, with no cloud account, no forced login, and no telemetry.
+专为 M 系列芯片 Mac（M1 / M2 / M3 / M4，macOS 14+）打造。纯本地运行，免费开源，不用注册，不上传任何数据。
 
----
-
-## Why cchouse?
-
-- **100% Local & Native**: Built with SwiftUI/AppKit and Apple `Virtualization.framework` for Apple Silicon (macOS 14+). Zero cloud backend, zero telemetry, zero forced login.
-- **One Account, One Isolated VM**: Each account runs its own lightweight Debian 13 ARM64 VM with instant APFS `clonefile` provisioning and one-click environment reset.
-- **Zero-Direct-Egress Rust Gateway**: In Fixed Node mode, the guest VM has a single `VZFileHandleNetworkDeviceAttachment` NIC wired directly into the in-process `libcch_gateway.a` user-space stack (plus bundled Xray-core for VLESS/Trojan/SS and two-hop chains). If the upstream node drops or changes, active flows are torn down in **≤1 second**—never falling back to your Mac's direct connection.
-- **Three Explicit Network Modes**:
-  - **Fixed Node (Recommended)**: Strict zero-direct-egress isolation with domain `dial_ip` pinning (zero host DNS at runtime) and 3-step exit/DNS verification.
-  - **Offline**: Create an isolated environment with no internet access; configure a fixed node later whenever you are ready.
-  - **Local Network (Unisolated IP)**: Explicitly uses Apple `VZNATNetworkDeviceAttachment` to isolate files and environment while sharing your Mac's network—upgradeable to a Fixed Node at any time.
-- **Seamless Host CLI (`cch`)**: Switch default accounts with `cch use <account>` and run `cch claude` directly from your Mac terminal inside authorized project folders.
-- **Side-by-Side Folder Sharing (`~/share/`)**: Map specific Mac directories to `~/share/<alias>` inside the guest with explicit per-folder authorization, one-click path copy, and instant undo.
+<p align="center">
+  <img src="docs/screenshots/overview.png" alt="cchouse 主界面：多账号状态、Claude 额度、独立 IP 与共享项目文件夹" width="900">
+</p>
 
 ---
 
-## Quick Start (`v0.1.0-beta`)
+## 怎么安装？（二选一，1 分钟装好）
 
-### 1. Install `cchouse.app`
+> 适用电脑：**M1 / M2 / M3 / M4 芯片的 Mac**，系统 **macOS 14 及以上**。
 
-Download the latest `.dmg` from [GitHub Releases](../../releases) and drag `cchouse.app` into `/Applications`.
+### 方式一：下载 `.dmg` 双击安装（最简单，推荐）
+1. 点这里打开下载页：**[前往 Releases 下载最新 `.dmg` →](https://github.com/nana-fox/cchouse/releases/latest)**
+2. 下载 `cchouse-v0.1.1-arm64.dmg` 并双击打开。
+3. 把 **cchouse** 图标拖进旁边的 **应用程序（Applications）** 文件夹，双击就能直接打开。
 
-> **Unsigned Beta Note (`v0.1.0-beta`)**: The beta release is ad-hoc signed and not yet Apple-notarized. Before launching for the first time, clear the macOS quarantine attribute:
->
+> 已通过 Apple 官方签名公证，双击即开，不会弹“无法验证开发者”拦截窗。
+
+### 方式二：终端一行命令自动装好
+打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App 和 `cch` 命令并打开）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
+```
+
+---
+
+## 装完怎么用？（3 步上手）
+
+### 第 1 步：点一下「下载底包」（仅第一次）
+第一次打开 **cchouse**，点击界面上的 **获取系统底包 → 下载**（约 577 MB，支持断网续传）。
+只需下载这一次，之后不管新建多少个账号，几秒钟就能建好。
+
+### 第 2 步：点「新建账号」
+给账号起个名字（比如 `work` 或 `personal`），然后选一种联网方式：
+- **没有代理节点？** 直接选 **本机网络**，立刻就能用上全部功能；以后有了节点随时可以一键切换。
+- **有独立代理节点？** 选 **固定节点（推荐）**，把你的节点链接（`vless://`、`trojan://`、`ss://`、`socks5://`）粘进去即可。软件会自动检测网络是否通畅、会不会漏本机 IP。
+
+### 第 3 步：登录 Claude，开始写代码
+1. 点顶部的 **浏览器**，像平时一样登录你的 Claude 账号。
+2. 回到 **概览** 页，点 **共享目录 → 添加**，选你要写代码的本机项目文件夹。
+3. 点顶部的 **终端**，输入 `claude` 回车——第一次运行会自动从 Anthropic 官方装好 Claude Code，装完直接开用！
+
+<p align="center">
+  <img src="docs/screenshots/terminal.png" alt="cchouse 内置终端运行 Claude Code" width="900">
+</p>
+
+> **习惯用自己的 Mac 终端（iTerm2 / Ghostty / 系统终端）？**
+> 在菜单栏打开 **偏好设置（`⌘,`）**，点一下安装 `cch` 命令，以后在任何项目目录里直接敲：
 > ```bash
-> xattr -cr /Applications/cchouse.app
+> cch use work     # 切到 work 账号
+> cch claude       # 直接在这个目录启动 Claude Code
 > ```
 
-### 2. Get the Guest Base Image
+---
 
-On first launch, open **Preferences (`⌘,`)** or follow the onboarding prompt to **download the official Debian 13 ARM64 base image** (or import a local `.tar.zst` archive created by running `guest-image/build.sh` followed by `guest-image/export-release.sh`).
+## 它能帮你解决什么问题？
 
-- The public base image contains **no proprietary software and no Claude Code binary**—only open-source Debian 13 ARM64 and Chromium packages.
-- Claude Code is downloaded and installed automatically from Anthropic's official distribution **the first time you run `claude` inside an account VM** (not in the background on boot).
-
-### 3. Install the `cch` CLI
-
-Open **Preferences (`⌘,`)** inside `cchouse.app` and click **Install `cch` CLI** (avoids macOS `/usr/bin/cc`). It symlinks `/usr/local/bin/cch` when writable, and otherwise falls back automatically to `~/.local/bin/cch` with a `PATH` reminder.
-
-Once installed:
-
-```bash
-# Set your default account
-cch use work
-
-# Launch Claude Code inside the current project folder (prompts for folder access once)
-cch claude
-
-# Or open an interactive shell in a specific account VM (e.g., sandbox)
-cch sandbox
-```
-
-> **SSH Access Note**: The public base image contains **no pre-installed SSH public keys** from the build host. Before using `cch ssh-proxy`, add your own SSH public key to `~/.ssh/authorized_keys` inside the guest VM (via the built-in Terminal tab or `cch <account>`).
+1. **彻底不串号**：工作号、个人号、备用号同时开，每个账号都在独立小环境里，浏览器登录态和终端完全隔离。
+2. **断线不漏真实 IP**：绑定固定代理节点后，所有流量只走这个节点；节点一断，1 秒内自动断网保护，绝不会偷偷切回你家里的宽带。
+3. **不碰你电脑里的其他文件**：你只授权哪几个项目文件夹，Claude 就只能看到哪几个，电脑上的个人文档、相册完全看不到。
+4. **纯本地运行**：没有云端服务器，没有订阅费，你的账号和节点信息只存在自己电脑上。
 
 ---
 
-## Security & Isolation Boundaries
+## 常见疑问
 
-`cchouse` is designed to be transparent about what it isolates and what it does not:
+**Q：占多少硬盘空间？**
+- 公共底包下载约 **577 MB**（解压后约 1.5–2 GB）。
+- 每多建一个账号采用 Mac 原生克隆技术，不会重复占满几 GB，只占该账号新增文件的空间。随时可在 **偏好设置（`⌘,`）** 里查看空间占用。
 
-- **Local Secret Storage (`0600`)**: Proxy URIs and credentials are written atomically with `0600` permissions to `$CCHOUSE_HOME/secrets/<account-id>.json`. They are never stored in `config.json`, application logs, command-line `argv`, or inside the guest VM.
-- **Fixed Node vs. Local Network (VZNAT)**:
-  - **Fixed Node** enforces zero direct egress via `libcch_gateway.a` and tears down connections within ≤1 second on disconnect.
-  - **Local Network** intentionally uses macOS `VZNAT` and **does not isolate your exit IP**—it is clearly marked with an amber indicator and banner, and can be upgraded to a Fixed Node at any time.
-- **Live SQLite Databases**: VirtioFS (`~/share/`) is ideal for source code and project files, but live SQLite databases should stay on the guest's local disk (`~`) rather than a shared host mount to avoid cross-VM file-locking corruption.
-- **Data Directory Guard**: Default state lives in `~/Library/Application Support/cchouse/` with a `layout-version` marker. If `cchouse` detects an unmarked non-empty directory or a legacy `cchouse-cli` layout, it refuses to start rather than overwriting existing data.
+**Q：以后升级新版本，旧账号会丢吗？**
+- 不会。升级后在账号概览页点 **升级环境**，会自动保留你的 Claude Code 登录态、共享文件夹和固定节点配置（内置浏览器重新登录一下即可）。
+
+**Q：不想用了怎么彻底卸载？**
+1. 退出 **cchouse**（`⌘Q`）。
+2. 把「应用程序」里的 **cchouse** 拖进废纸篓。
+3. 如需把所有账号环境和底包一起清掉，删除 `~/Library/Application Support/cchouse` 文件夹即可（如果装过命令行工具，再删掉 `~/.local/bin/cch` 或 `/usr/local/bin/cch`）。
+- 卸载**绝不会删除**你自己 Mac 上的项目代码。
 
 ---
 
-## Architecture Overview
+<details>
+<summary><strong>技术架构、安全边界与从源码编译（开发者查看）</strong></summary>
 
-| Layer | Technology | Role |
+### 架构概览
+
+| 模块 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | Single-window UI (`Overview \| Browser \| Terminal`), VM lifecycle, VirtioFS sharing, clipboard & IME bridge |
-| **Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), zero-direct-egress policy, ≤1s teardown |
-| **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
-| **Guest OS** | Debian 13 ARM64 + Chromium | Per-account APFS-cloned VM running Claude web & Claude Code CLI |
-| **Host CLI** | Swift `cch` | Local Unix-socket control client (`cch use`, `cch claude`, `cch ssh-proxy`) |
+| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | 单窗口一体化界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
+| **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、≤1 秒撤流 |
+| **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
+| **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公开底包不含任何专有软件或凭据 |
+| **宿主机 CLI** | Swift `cch` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`） |
 
----
+### 安全与隔离边界
 
-## Building from Source
+- **本地 `0600` 密钥存储**：代理链接与凭据仅以 `0600` 权限原子写入 `$CCHOUSE_HOME/secrets/<账号ID>.json`，绝不写入 `config.json`、日志、`argv`、诊断包或客机磁盘。
+- **固定节点 vs. 本机网络（`VZNAT`）**：
+  - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS），断网 ≤1 秒撤流。
+  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（界面以橙色圆点与顶部横幅提示），随时可升级为固定节点。
+- **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
+- **SSH 登录**：公开底包不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
+- **老数据目录守卫**：`~/Library/Application Support/cchouse/` 带 `layout-version` 标记；遇到无标记非空目录或老 `cchouse-cli` 布局会直接拒绝启动，绝不覆盖数据。
 
-Requires an Apple Silicon Mac running **macOS 14+**, **Xcode 15+ / Swift 5.9+**, and **Rust (stable)**.
+### 从源码编译
+
+需要 Apple Silicon Mac（**macOS 14+**）、**Xcode 15+ / Swift 5.9+** 与 **Rust（stable）**。
 
 ```bash
-# 1. Build the Rust gateway static library and nethelper
+# 1. 编译 Rust 零直连网关静态库与探测工具
 cd rust && cargo build --release && cd ..
 
-# 2. Run Swift tests
+# 2. 运行 Swift 单元测试
 cd app && swift test && cd ..
 
-# 3. Build and ad-hoc sign app/build/cchouse.app
+# 3. 打包并签名 app/build/cchouse.app
 ./app/scripts/build-app.sh
+
+# 4. （可选）本地构建并导出 .tar.zst 系统底包
+./guest-image/build.sh && ./guest-image/export-release.sh
 ```
 
----
+### 开源协议与第三方声明
 
-## License
+- `cchouse` 主体采用 **MIT License** 开源，详见 [LICENSE](LICENSE)。
+- `rust/cch-gateway/` 保留上游 **Apache License 2.0**，详见 [rust/cch-gateway/LICENSE](rust/cch-gateway/LICENSE) 与 [rust/cch-gateway/MODIFICATIONS.md](rust/cch-gateway/MODIFICATIONS.md)。
+- 全部第三方开源组件及 Debian GPL/LGPL 源码指引见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-- `cchouse` is licensed under the **MIT License** — see [LICENSE](LICENSE).
-- `rust/cch-gateway/` retains its upstream **Apache License 2.0** — see [rust/cch-gateway/LICENSE](rust/cch-gateway/LICENSE) and [rust/cch-gateway/MODIFICATIONS.md](rust/cch-gateway/MODIFICATIONS.md).
-- Full third-party attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+</details>

@@ -27,7 +27,8 @@ final class ReservedIPv4Tests: XCTestCase {
                    "169.254.1.1", "172.16.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "not-an-ip", "01.2.3.4"] {
             XCTAssertTrue(ReservedIPv4.isReserved(ip), ip)
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "198.20.0.1", "172.32.0.1", "100.128.0.1", "203.0.113.11"] {
+        // RFC 5737 TEST-NET ranges count as reserved (policy.rs), so the public samples avoid them.
+        for ip in ["8.8.8.8", "1.1.1.1", "198.20.0.1", "172.32.0.1", "100.128.0.1", "9.9.9.9"] {
             XCTAssertFalse(ReservedIPv4.isReserved(ip), ip)
         }
     }

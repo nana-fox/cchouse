@@ -1,10 +1,17 @@
 #!/bin/sh
-# VZ automaticallyReconfiguresDisplay sends a virtio-gpu hotplug; bare Openbox does not apply it, so do it here.
+# Apply the virtio-gpu preferred mode on hotplug. X11 and Chromium retain their
+# native DPI behavior as the host changes the scanout size.
+export LC_ALL=C
 apply() {
-  out=$(xrandr | awk '/ connected/{print $1; exit}')
-  [ -n "$out" ] && xrandr --output "$out" --auto
+  output=$(xrandr --query) || return
+  out=$(printf '%s\n' "$output" | awk '
+    $2 == "connected" && $3 == "primary" { print $1; primary = 1; exit }
+    $2 == "connected" && !first { first = $1 }
+    END { if (!primary && first) print first }
+  ')
+  [ -z "$out" ] || xrandr --output "$out" --auto
 }
 apply
-udevadm monitor --udev --subsystem-match=drm | while read -r l; do
-  case "$l" in *change*) apply ;; esac
+udevadm monitor --udev --subsystem-match=drm | while IFS= read -r event; do
+  case "$event" in *change*) apply ;; esac
 done
