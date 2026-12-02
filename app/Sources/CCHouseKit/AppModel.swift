@@ -683,7 +683,20 @@ final class AppModel: ObservableObject {
         setTab(.terminal)
     }
 
-    func cancelOAuth() { oauthPending = nil; oauthDone = nil; oauthTimer?.invalidate() }
+    /// Login banner 「取消」 (Issue #12): stop waiting, go back to that account's terminal if it is the one
+    /// on screen (never booting it), and say how to start over.
+    func cancelOAuth() {
+        let id = oauthPending
+        oauthPending = nil
+        oauthDone = nil
+        oauthTimer?.invalidate()
+        oauthTimer = nil
+        guard let id else { return }
+        if selectedID == id, tab != .terminal {
+            if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
+        }
+        showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
+    }
 
     /// Links clicked in the built-in terminal open in the guest browser.
     /// The link comes from guest output, so this is a programmatic focus for clipboard purposes.

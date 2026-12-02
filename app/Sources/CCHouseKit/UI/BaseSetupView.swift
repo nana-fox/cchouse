@@ -124,15 +124,42 @@ struct BaseSetupView: View {
                 .buttonStyle(CCButtonStyle(kind: .primary, large: true))
                 .keyboardShortcut(.defaultAction)
                 .disabled(setup.downloadProblem != nil)
+                // Issue #8: with 高级选项 folded, the reason the button is disabled (and the way back) stays in view.
+                if let p = Self.foldedProblem(setup.downloadProblem, advancedVisible: advancedVisible) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(p).font(.system(size: 12)).foregroundStyle(Palette.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        restoreButton
+                    }
+                }
             }
             if case .failed(let msg, let detail) = setup.state { FailureNote(message: msg, detail: detail) }
 
-            DisclosureGroup(isExpanded: Binding(get: { advanced || setup.needsSource }, set: { advanced = $0 })) {
+            DisclosureGroup(isExpanded: Binding(get: { advancedVisible }, set: { advanced = $0 })) {
                 advancedOptions.padding(.top, 10)
             } label: {
                 Text("高级选项（镜像地址 / 离线导入）").font(.system(size: 12)).foregroundStyle(Palette.ink3)
             }
             .tint(Palette.ink3)
+        }
+    }
+
+    private var advancedVisible: Bool { advanced || setup.needsSource }
+
+    /// The download problem to show beside the primary button: only while 高级选项 (which shows it under the link) is folded.
+    static func foldedProblem(_ problem: String?, advancedVisible: Bool) -> String? {
+        advancedVisible ? nil : problem
+    }
+
+    /// 「恢复官方地址」 is offered whenever the link is not the built-in one (and there is one).
+    static func offersRestore(url: String, official: String = BaseSetup.defaultURL) -> Bool {
+        !official.isEmpty && url.trimmingCharacters(in: .whitespacesAndNewlines) != official
+    }
+
+    @ViewBuilder private var restoreButton: some View {
+        if Self.offersRestore(url: setup.url) {
+            Button("恢复官方地址") { setup.url = BaseSetup.defaultURL; setup.sha256 = "" }.buttonStyle(.cc)
         }
     }
 
@@ -151,9 +178,7 @@ struct BaseSetupView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
-                if setup.url.trimmingCharacters(in: .whitespacesAndNewlines) != BaseSetup.defaultURL, !BaseSetup.defaultURL.isEmpty {
-                    Button("恢复官方地址") { setup.url = BaseSetup.defaultURL; setup.sha256 = "" }.buttonStyle(.cc)
-                }
+                restoreButton
                 if setup.resumable != nil {
                     Button("从头下载") { setup.startDownload(resume: false) }.buttonStyle(.cc).disabled(setup.downloadProblem != nil)
                 }

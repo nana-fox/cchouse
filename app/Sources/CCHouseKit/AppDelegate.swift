@@ -252,7 +252,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func newAccount() { showMainWindow(); model.newAccount() }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
     @objc private func openGuide() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("blob/main/README.md")) }
-    @objc private func reportIssue() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("issues")) }
+    @objc private func reportIssue() {
+        guard let model else { return }
+        let runtimeVersion = model.baseAvailable ? (model.baseVersion ?? "") : nil
+        let url = MaintenanceCenter.reportIssueURL(runtimeVersion: runtimeVersion,
+                                                   appVersion: MaintenanceCenter.appVersion,
+                                                   appBuild: MaintenanceCenter.appBuild)
+        NSWorkspace.shared.open(url)
+    }
 
     /// ⌘N stays off until a runtime environment is installed (P0-2).
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {

@@ -95,6 +95,27 @@ struct SidebarRow: View {
 
     var body: some View {
         let active = model.selectedID == rt.id
+        // A real button (Issue #10): VoiceOver / accessibility clients see one switch control per account.
+        Button { model.selectedID = rt.id } label: { label(active: active) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.sidebarSubtitle))
+            .accessibilityAddTraits(Self.accessibilityTraits(active: active))
+            .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
+            .onHover { hover = $0 }
+            .animation(.easeOut(duration: 0.12), value: hover)
+            .animation(.easeOut(duration: 0.12), value: active)
+            .contextMenu {
+                Button(rt.vmState == .stopped ? "启动" : "关机") { model.powerToggle(rt) }
+                Button("打开浏览器") { model.selectedID = rt.id; model.setTab(.browser) }
+                if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认账号") { model.setDefault(rt) } }
+            }
+    }
+
+    static func accessibilityLabel(name: String, status: String) -> String { "\(name)，\(status)" }
+    static func accessibilityTraits(active: Bool) -> AccessibilityTraits { active ? [.isButton, .isSelected] : [.isButton] }
+    static func accessibilityIdentifier(_ id: AccountID) -> String { "sidebar.account.\(id.rawValue)" }
+
+    private func label(active: Bool) -> some View {
         HStack(spacing: 10) {
             StatusDot(color: rt.dotColor, size: 7.5, halo: rt.dotHalo)
                 .frame(width: 12, height: 12)
@@ -125,15 +146,6 @@ struct SidebarRow: View {
                 .strokeBorder(active ? Palette.hairline : .clear, lineWidth: 0.5)
         )
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .onHover { hover = $0 }
-        .animation(.easeOut(duration: 0.12), value: hover)
-        .animation(.easeOut(duration: 0.12), value: active)
-        .onTapGesture { model.selectedID = rt.id }
-        .contextMenu {
-            Button(rt.vmState == .stopped ? "启动" : "关机") { model.powerToggle(rt) }
-            Button("打开浏览器") { model.selectedID = rt.id; model.setTab(.browser) }
-            if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认账号") { model.setDefault(rt) } }
-        }
     }
 }
 

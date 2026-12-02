@@ -431,6 +431,8 @@ struct NodeSheet: View {
             }
             Text("下一步：在终端里运行 Claude Code 并登录。登录页会在这个账号自己的浏览器里打开，完成后自动回到终端。")
                 .font(.system(size: 12.5)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            Text(ClaudeLoginGuide.firstRun)
+                .font(.system(size: 12)).foregroundStyle(Palette.ink3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -794,27 +796,34 @@ struct PreferencesSheet: View {
     static let width: CGFloat = 428
     static let horizontalPadding: CGFloat = 22
 
+    /// The 检查更新 row's subtitle for each state.
+    static func updateSubtitle(_ state: UpdateChecker.State, current: String) -> String {
+        switch state {
+        case .available(let v, _): return "当前 \(current) · 新版本 \(v)"
+        case .checking: return "当前 \(current) · 正在访问 GitHub…"
+        case .upToDate(let latest): return "当前 \(current) · 已是最新（\(latest)）"
+        case .rateLimited: return "GitHub 匿名检查次数已用完，请稍后再试"
+        case .failed(let msg): return msg
+        case .idle: return "当前 \(current) · 只在点击时访问 GitHub"
+        }
+    }
+
     @ViewBuilder private var updateRow: some View {
-        let current = MaintenanceCenter.appVersion
-        switch model.maintenance.update {
-        case .available(let v, let page):
-            row("检查更新", "当前 \(current) · 新版本 \(v)") {
+        let state = model.maintenance.update
+        row("检查更新", Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
+            switch state {
+            case .available(_, let page):
                 Button("前往下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
-            }
-        case .checking:
-            row("检查更新", "当前 \(current) · 正在访问 GitHub…") {
+            case .checking:
                 ProgressView().controlSize(.small)
-            }
-        case .upToDate(let latest):
-            row("检查更新", "当前 \(current) · 已是最新（\(latest)）") {
+            case .upToDate:
                 Button("再次检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            }
-        case .failed(let msg):
-            row("检查更新", msg) {
+            case .rateLimited(let page):
+                // Issue #9: GitHub's anonymous API quota is used up; the release page needs no quota.
+                Button("打开 GitHub 发布页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
+            case .failed:
                 Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            }
-        case .idle:
-            row("检查更新", "当前 \(current) · 只在点击时访问 GitHub") {
+            case .idle:
                 Button("检查更新") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             }
         }

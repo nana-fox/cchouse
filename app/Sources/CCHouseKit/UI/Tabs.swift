@@ -539,6 +539,14 @@ struct IMEBar: View {
 
 // MARK: 终端
 
+/// What a first `claude` run asks for (Issue #11), shown on the 新建账号 ready page and above the terminal.
+enum ClaudeLoginGuide {
+    static let firstRun = "首次运行 Claude Code 时，在终端按回车接受默认主题，再选择已有的 Claude 订阅账号登录，等待内置浏览器自动打开即可。"
+
+    /// Above the terminal only once the account is known not to be logged in.
+    static func showsInTerminal(loggedIn: Bool?) -> Bool { loggedIn == false }
+}
+
 struct TerminalTabView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -567,6 +575,18 @@ struct TerminalTabView: View {
             .background(Color(hex: 0x191D26))
             .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
             .environment(\.colorScheme, .dark)
+            if ClaudeLoginGuide.showsInTerminal(loggedIn: rt.claude?.loggedIn) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "info.circle").font(.system(size: 11.5, weight: .medium))
+                    Text(ClaudeLoginGuide.firstRun).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(Color(hex: 0xBFDBFE))
+                .padding(.horizontal, 18).padding(.vertical, 8)
+                .background(Color(hex: 0x172036))
+                .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
+            }
             TerminalRepresentable(session: rt.terminal)
                 .padding(.horizontal, 18).padding(.vertical, 14)
                 .background(Color(hex: 0x13161D))

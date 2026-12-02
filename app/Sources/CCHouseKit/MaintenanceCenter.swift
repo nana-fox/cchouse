@@ -24,13 +24,9 @@ final class MaintenanceCenter: ObservableObject {
         guard update != .checking else { return }
         update = .checking
         let current = Self.appVersion
-        UpdateChecker.fetchLatest { [weak self] r in
+        UpdateChecker.fetchLatest(current: current) { [weak self] state in
             DispatchQueue.main.async {
-                guard let self else { return }
-                switch r {
-                case .success(let data): self.update = UpdateChecker.evaluate(data, current: current)
-                case .failure(let e): self.update = .failed("检查失败：\(e.localizedDescription)")
-                }
+                self?.update = state
             }
         }
     }
@@ -38,6 +34,41 @@ final class MaintenanceCenter: ObservableObject {
     func openReleasePage(_ url: URL) {
         guard UpdateChecker.isOfficialPage(url) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    nonisolated static func reportIssueURL(runtimeVersion: String?, appVersion: String, appBuild: String) -> URL {
+        // A manifest version can be arbitrary text. Accept whole version fields before redacting
+        // the body, since the diagnostics redactor intentionally preserves some local addresses.
+        func validated(_ value: String, pattern: String) -> String {
+            value.range(of: pattern, options: .regularExpression) == nil ? "未知" : value
+        }
+        let releaseVersion = #"[0-9]{1,3}(?:\.[0-9]{1,3}){2}(?:-(?:alpha|beta|preview|rc)(?:\.[0-9]{1,3})?)?"#
+        let app = appVersion == "开发版" ? "开发版" : validated(appVersion, pattern: #"\Av?\#(releaseVersion)\z"#)
+        let build = validated(appBuild, pattern: #"\A[0-9]{1,4}(?:\.[0-9]{1,2}){0,2}\z"#)
+        let runtime = runtimeVersion.map {
+            validated($0, pattern: #"\A(?:[0-9]{1,3}\.[0-9]{8}\.[0-9]{4}|v?\#(releaseVersion))\z"#)
+        } ?? "未安装"
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        #if arch(arm64)
+        let architecture = "arm64"
+        #else
+        let architecture = "x86_64"
+        #endif
+        let body = """
+        ### 环境信息
+
+        - App 版本：\(app)
+        - 构建号：\(build)
+        - macOS 版本：\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)
+        - 芯片架构：\(architecture)
+        - 运行环境版本：\(runtime)
+
+        如有需要，请通过「帮助 → 导出诊断包…」生成 ZIP，并手动附到此问题。
+        """
+        var url = URLComponents(string: "https://github.com/\(UpdateChecker.repo)/issues/new")!
+        url.queryItems = [URLQueryItem(name: "template", value: "bug_report.md"),
+                          URLQueryItem(name: "body", value: Redactor().redact(body))]
+        return url.url!
     }
 
     // MARK: 磁盘占用
@@ -109,16 +140,18 @@ final class MaintenanceCenter: ObservableObject {
 enum UpdateChecker {
     static let repo = "nana-fox/cchouse"
     static let latestAPI = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
+    static let releasesPageURL = URL(string: "https://github.com/\(repo)/releases/latest")!
 
-    enum State: Equatable {
+    enum State: Equatable, Sendable {
         case idle, checking
         case upToDate(String)
         case available(version: String, page: URL)
+        case rateLimited(URL)
         case failed(String)
     }
 
     /// Ephemeral session (no cookies, cache or stored credentials), generic User-Agent, 15 s.
-    static func fetchLatest(_ done: @escaping @Sendable (Result<Data, Error>) -> Void) {
+    static func fetchLatest(current: String, _ done: @escaping @Sendable (State) -> Void) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 20
@@ -129,13 +162,22 @@ enum UpdateChecker {
         let session = URLSession(configuration: config)
         session.dataTask(with: req) { data, resp, err in
             defer { session.finishTasksAndInvalidate() }
-            if let err { return done(.failure(err)) }
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data else {
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                return done(.failure(UpgradeMigration.Failure(code == 404 ? "还没有正式发布的版本" : "GitHub 返回 HTTP \(code)")))
-            }
-            done(.success(data))
+            done(evaluateResponse(data, response: resp, error: err, current: current))
         }.resume()
+    }
+
+    static func evaluateResponse(_ data: Data?, response: URLResponse?, error: Error?, current: String) -> State {
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        if code == 403, http?.value(forHTTPHeaderField: "x-ratelimit-remaining") == "0" {
+            return .rateLimited(Self.releasesPageURL)
+        }
+        if let error { return .failed("检查失败：\(error.localizedDescription)") }
+        guard code == 200, let data else {
+            let reason = code == 404 ? "还没有正式发布的版本" : "GitHub 返回 HTTP \(code)"
+            return .failed("检查失败：\(reason)")
+        }
+        return evaluate(data, current: current)
     }
 
     /// `tag_name` vs the running version; the page link is only ever this repository's release page.
@@ -146,7 +188,7 @@ enum UpdateChecker {
         }
         guard let mine = ReleaseVersion(current), mine < latest else { return .upToDate(latest.description) }
         let page = (obj["html_url"] as? String).flatMap(URL.init(string:)).flatMap { isOfficialPage($0) ? $0 : nil }
-            ?? URL(string: "https://github.com/\(repo)/releases/latest")!
+            ?? releasesPageURL
         return .available(version: latest.description, page: page)
     }
 
