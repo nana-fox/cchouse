@@ -4,10 +4,11 @@
 #
 # Enforces:
 # 1. Clean git worktree and Info.plist CFBundleShortVersionString == VERSION
-# 2. Deletes any stale app/build/cchouse.app before building fresh (with RUSTFLAGS path remapping)
-# 3. Runs full Swift tests (-warnings-as-errors), guest-image tests, build-dmg tests, and privacy audit
-# 4. Signs, notarizes, and builds DMG via scripts/build-dmg.sh
-# 5. Mounts the produced DMG read-only and verifies the bundled app's Info.plist version & codesign
+# 2. Builds and tests the locked Rust workspace in release mode with strict warnings and path remapping
+# 3. Runs Swift tests (-warnings-as-errors), guest-image, DMG, and release tests, and the privacy audit
+# 4. Deletes any stale app/build/cchouse.app before building and checking the version of a fresh app
+# 5. Signs, notarizes, and builds DMG via scripts/build-dmg.sh
+# 6. Mounts the produced DMG read-only and verifies the bundled app's Info.plist version & codesign
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release: $*" >&2; exit 1; }
@@ -33,15 +34,21 @@ plist_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RO
 [ "$plist_ver" = "$short_ver" ] || die "app/Resources/Info.plist has '$plist_ver', expected '$short_ver'"
 
 echo "== 1/4: tests & privacy audit"
+unset CARGO_ENCODED_RUSTFLAGS
+export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none CARGO_TERM_COLOR=never
+export RUSTFLAGS="-D warnings --remap-path-prefix=$HOME=/home --remap-path-prefix=$ROOT=/src"
+export CCH_NETHELPER="$ROOT/rust/target/release/cch-nethelper"
+cargo build --manifest-path "$ROOT/rust/Cargo.toml" --workspace --locked --release
+cargo test --manifest-path "$ROOT/rust/Cargo.toml" --workspace --locked --release -- --test-threads=1
 swift test --package-path app -Xswiftc -warnings-as-errors
 bash guest-image/tests/test-first-use-claude.sh
 bash scripts/tests/test-build-dmg.sh
+bash scripts/tests/test-release.sh
 bash scripts/privacy-audit.sh
 
 echo "== 2/4: clean & fresh app build ($short_ver)"
 rm -rf "$ROOT/app/build/cchouse.app"
-RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$ROOT=/src" \
-  bash "$ROOT/app/scripts/build-app.sh"
+bash "$ROOT/app/scripts/build-app.sh"
 built_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/app/build/cchouse.app/Contents/Info.plist")"
 [ "$built_ver" = "$short_ver" ] || die "freshly built app has '$built_ver', expected '$short_ver'"
 
