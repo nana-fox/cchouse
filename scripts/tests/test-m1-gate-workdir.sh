@@ -39,7 +39,7 @@ for c in "fails:exit 1" "empty:exit 0" "blank:echo" "repo:echo $REPO" "dot:echo 
 done
 
 # A symlink planted at a pattern-matching path must not be followed or deleted.
-L="/tmp/cch-m1-gate.$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 6)"
+L="/tmp/cch-m1-gate.$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_letters+string.digits) for _ in range(6)))')"
 ln -s "$T/victim" "$L" || exit 1
 planted="$L"
 rc="$(run_gate "$(shim planted "echo $L")")"
