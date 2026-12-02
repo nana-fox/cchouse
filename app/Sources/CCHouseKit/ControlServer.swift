@@ -124,7 +124,8 @@ final class ControlServer {
             return
         }
         if case .getDefault = req {
-            finish(fd, ControlResponse.defaultAccount(model.defaultID.flatMap(model.runtime).map(Self.summary)))
+            finish(fd, ControlResponse.defaultAccount(model.defaultID.flatMap(model.runtime).map(Self.summary),
+                                                      accountCount: model.runtimes.count))
             return
         }
         guard let id = req.account, let rt = model.runtime(id) else {
@@ -188,7 +189,7 @@ final class ControlServer {
         case .setDefault:
             do {
                 try model.setDefaultAccount(rt)
-                finish(fd, ControlResponse.defaultAccount(Self.summary(rt)))
+                finish(fd, ControlResponse.defaultAccount(Self.summary(rt), accountCount: model.runtimes.count))
             } catch {
                 finish(fd, ControlResponse.error("设为默认账号失败：\(error)", code: "state_write_failed"))
             }

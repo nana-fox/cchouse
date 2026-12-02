@@ -129,6 +129,21 @@ public enum ListFormat {
     }
 }
 
+/// Guidance when `get_default` returns no default account (Issue #16: distinguish 0 accounts from unset default).
+public enum DefaultAccountHint {
+    public static let noAccounts = "还没有账号。请先打开 cchouse 准备运行环境并创建第一个账号。"
+
+    public static func forClaude(accountCount: Int?) -> String {
+        if accountCount == 0 { return noAccounts }
+        return "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。"
+    }
+
+    public static func forUse(accountCount: Int?) -> String {
+        if accountCount == 0 { return noAccounts }
+        return "尚未设置默认账号。用 cch use <账号> 设置。"
+    }
+}
+
 /// How `cch` launches cchouse.app when it is not running.
 public enum AppLauncher {
     public static let bundleID = "com.cchouse.app"
