@@ -144,6 +144,18 @@ public enum DefaultAccountHint {
     }
 }
 
+/// Output line for `cch start <账号>` (Issue #27: offline accounts must not be reported as 「在线」).
+public enum StartFormat {
+    public static func render(id: AccountID, state: AccountPhase?) -> String {
+        switch state {
+        case .online: return "\(id.rawValue) 在线"
+        case .offline: return "\(id.rawValue) 已启动 · 未联网"
+        case .pausedDisconnected: return "\(id.rawValue) \(AccountPhase.pausedDisconnected.label)"
+        case .stopped, nil: return "\(id.rawValue) 已开机"
+        }
+    }
+}
+
 /// How `cch` launches cchouse.app when it is not running.
 public enum AppLauncher {
     public static let bundleID = "com.cchouse.app"
