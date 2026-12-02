@@ -1,0 +1,52 @@
+import Darwin
+import Foundation
+
+/// Owns the write side of one connection's fd: its own serial queue and generation (Codex P1: a write
+/// queued on a shared queue could land after the fd was closed and its number reused by another
+/// account's vsock connection — e.g. a clipboard payload crossing accounts).
+///
+/// Lifecycle: `write` enqueues; `cancelAndDrain()` (1) marks the writer dead, (2) `shutdown`s the fd so
+/// a write blocked on a stalled peer returns, (3) waits until every enqueued block has finished. Only
+/// after it returns may the caller close the fd. A dead writer never touches the fd again.
+public final class SerialFDWriter: @unchecked Sendable {
+    public let fd: Int32
+    public let generation: Int
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var dead = false
+
+    public init(fd: Int32, generation: Int, label: String = "cchouse.fdwriter") {
+        self.fd = fd
+        self.generation = generation
+        queue = DispatchQueue(label: "\(label).\(generation)")
+    }
+
+    public var isCancelled: Bool { lock.withLock { dead } }
+
+    /// Writes all of `data` in order. `onFailure` runs (on the writer queue) if the write fails while
+    /// the writer is still live; a cancelled writer drops data silently.
+    public func write(_ data: Data, onFailure: (@Sendable () -> Void)? = nil) {
+        queue.async { [self] in
+            var off = 0
+            let ok: Bool = data.withUnsafeBytes { raw in
+                while off < raw.count {
+                    // Re-check per chunk: cancellation may happen mid-payload.
+                    if isCancelled { return true }
+                    let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 { return false }
+                    off += n
+                }
+                return true
+            }
+            if !ok, !isCancelled { onFailure?() }
+        }
+    }
+
+    /// See type docs. Idempotent; must not be called from the writer's own queue.
+    public func cancelAndDrain() {
+        let first: Bool = lock.withLock { defer { dead = true }; return !dead }
+        if first { shutdown(fd, SHUT_RDWR) } // unblock a write stuck on a full socket buffer
+        queue.sync {}
+    }
+}

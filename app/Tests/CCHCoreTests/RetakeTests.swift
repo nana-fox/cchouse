@@ -1,0 +1,174 @@
+import Darwin
+import XCTest
+@testable import CCHCore
+
+/// m1-retake-plan.md §1: `layout-version` marker and the refusal to touch old cchouse-cli data.
+final class DataLayoutTests: XCTestCase {
+    var base: URL!
+    let fm = FileManager.default
+
+    override func setUpWithError() throws {
+        base = fm.temporaryDirectory.appendingPathComponent("cch-layout-\(UUID().uuidString)")
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? fm.removeItem(at: base) }
+
+    func marker(_ root: URL) -> String? { try? String(contentsOf: DataLayout.marker(in: root), encoding: .utf8) }
+
+    /// Snapshot of every path + content under `root`, to prove a refusal wrote nothing.
+    func tree(_ root: URL) -> [String: Data] {
+        var out: [String: Data] = [:]
+        let e = fm.enumerator(at: root, includingPropertiesForKeys: nil)
+        while let u = e?.nextObject() as? URL {
+            out[u.path.replacingOccurrences(of: root.path, with: "")] = (try? Data(contentsOf: u)) ?? Data()
+        }
+        return out
+    }
+
+    func testMissingRootIsCreatedWithMarker() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try DataLayout.prepare(root)
+        XCTAssertEqual(marker(root), "1\n")
+        var st = stat(); stat(root.path, &st)
+        XCTAssertEqual(st.st_mode & 0o777, 0o700)
+        stat(DataLayout.marker(in: root).path, &st)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+    }
+
+    func testEmptyRootGetsMarkerAndFinderLitterIsIgnored() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent(".DS_Store"))
+        try DataLayout.prepare(root)
+        XCTAssertEqual(marker(root)?.trimmingCharacters(in: .whitespacesAndNewlines), DataLayout.currentVersion)
+    }
+
+    func testMarkedRootIsAcceptedAndUntouched() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try DataLayout.prepare(root)
+        try fm.createDirectory(at: root.appendingPathComponent("accounts/cc01"), withIntermediateDirectories: true)
+        let before = tree(root)
+        try DataLayout.prepare(root)
+        XCTAssertEqual(tree(root), before)
+        XCTAssertNil(DataLayout.check(root))
+    }
+
+    func testLegacyInstanceEnvIsRefusedWithoutWriting() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try fm.createDirectory(at: root.appendingPathComponent("cc01"), withIntermediateDirectories: true)
+        try Data("NODE=socks5://secret\n".utf8).write(to: root.appendingPathComponent("cc01/instance.env"))
+        let before = tree(root)
+        XCTAssertThrowsError(try DataLayout.prepare(root)) { e in
+            guard case .legacyCLI(_, let evidence)? = e as? DataLayout.Refusal else { return XCTFail("\(e)") }
+            XCTAssertEqual(evidence, "cc01/instance.env")
+            XCTAssertTrue("\(e)".contains("cchouse-cli"))
+            XCTAssertTrue("\(e)".contains("备份或移走"))
+            XCTAssertFalse("\(e)".contains("secret"))
+        }
+        XCTAssertEqual(tree(root), before)
+        XCTAssertNil(marker(root))
+    }
+
+    func testLegacyFrontEnvIsRefusedEvenWithMarker() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try DataLayout.prepare(root)
+        try Data("FRONT=vless://x\n".utf8).write(to: root.appendingPathComponent("front.env"))
+        XCTAssertThrowsError(try DataLayout.prepare(root)) {
+            guard case .legacyCLI(_, "front.env")? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+        }
+    }
+
+    func testNonEmptyUnmarkedRootIsRefused() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try fm.createDirectory(at: root.appendingPathComponent("run"), withIntermediateDirectories: true)
+        let before = tree(root)
+        XCTAssertThrowsError(try DataLayout.prepare(root)) {
+            guard case .unmarked? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+        }
+        XCTAssertEqual(tree(root), before)
+    }
+
+    func testUnknownVersionAndFileRootAreRefused() throws {
+        let root = base.appendingPathComponent("cchouse")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("2\n".utf8).write(to: DataLayout.marker(in: root))
+        XCTAssertThrowsError(try DataLayout.prepare(root)) {
+            guard case .unsupportedVersion(_, "2")? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+        }
+        let file = base.appendingPathComponent("plain")
+        try Data("x".utf8).write(to: file)
+        XCTAssertThrowsError(try DataLayout.prepare(file)) {
+            guard case .notDirectory? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+        }
+    }
+
+    /// An explicit CCHOUSE_HOME goes through the same guard (resolve → prepare).
+    func testExplicitHomeIsGuardedToo() throws {
+        let root = base.appendingPathComponent("custom")
+        try fm.createDirectory(at: root.appendingPathComponent("qa01"), withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("qa01/instance.env"))
+        let paths = CCHPaths.resolve(environment: ["CCHOUSE_HOME": root.path])
+        XCTAssertEqual(paths.root, root.standardizedFileURL)
+        XCTAssertThrowsError(try DataLayout.prepare(paths.root))
+    }
+
+    func testDefaultRootIsCanonical() {
+        let p = CCHPaths.resolve(environment: [:])
+        XCTAssertTrue(p.root.path.hasSuffix("/Library/Application Support/cchouse"), p.root.path)
+    }
+}
+
+/// Host → guest clipboard is limited by the encoded NDJSON line, not the raw text (vsock 1024).
+final class ClipboardLineTests: XCTestCase {
+    func encodedSize(_ t: String) throws -> Int {
+        try GuestProtocol.Request.clipboardSet(t).line(id: GuestProtocol.maxRequestID).count
+    }
+
+    func testEscapeHeavyPayloadUnderRawLimitIsRejected() throws {
+        // 300 KiB of control characters → each becomes \u00XX (6 bytes): ~1.8 MiB encoded.
+        let ctl = String(repeating: "\u{01}", count: 300 * 1024)
+        XCTAssertLessThan(ctl.utf8.count, GuestProtocol.clipboardMax)
+        XCTAssertGreaterThan(try encodedSize(ctl), GuestProtocol.clipboardMax)
+        XCTAssertFalse(GuestProtocol.clipboardLineFits(ctl))
+        XCTAssertFalse(ClipboardPolicy.fitsHostToGuest(ctl))
+        XCTAssertNotNil(GuestProtocol.Request.clipboardSet(ctl).validate())
+
+        // Quotes and backslashes double.
+        let quotes = String(repeating: #"\""#, count: 300 * 1024)
+        XCTAssertGreaterThan(try encodedSize(quotes), GuestProtocol.clipboardMax)
+        XCTAssertFalse(GuestProtocol.clipboardLineFits(quotes))
+    }
+
+    func testBoundaryIsTheEncodedLine() throws {
+        // Find the largest all-quote payload whose line fits; one more character must not fit.
+        let overhead = try encodedSize("")
+        let n = (GuestProtocol.clipboardMax - overhead) / 2
+        let fits = String(repeating: "\"", count: n)
+        XCTAssertLessThanOrEqual(try encodedSize(fits), GuestProtocol.clipboardMax)
+        XCTAssertTrue(GuestProtocol.clipboardLineFits(fits))
+        XCTAssertFalse(GuestProtocol.clipboardLineFits(fits + "\""))
+        // Plain ASCII close to 1 MiB: raw fits but the JSON envelope pushes it over.
+        let ascii = String(repeating: "a", count: GuestProtocol.clipboardMax - 10)
+        XCTAssertFalse(GuestProtocol.clipboardLineFits(ascii))
+        XCTAssertTrue(GuestProtocol.clipboardLineFits(String(repeating: "a", count: GuestProtocol.clipboardMax - overhead)))
+    }
+
+    func testEveryAcceptedLineIsFarBelowVsockLimit() throws {
+        for t in ["", "hello", String(repeating: "中", count: 300_000), String(repeating: "\u{7}\\\"\n", count: 40_000)] {
+            if GuestProtocol.clipboardLineFits(t) {
+                let size = try encodedSize(t)
+                XCTAssertLessThanOrEqual(size, GuestProtocol.clipboardMax)
+                XCTAssertLessThan(size, GuestProtocol.maxLine)
+            }
+        }
+    }
+
+    func testBridgeRefusesEscapeHeavyText() {
+        var b = ClipboardBridge()
+        let id = AccountID("cc01")!
+        let ctx = ClipboardPolicy.Context(syncEnabled: true, appActive: true, windowKey: true, isSelectedAccount: true, browserVisible: true)
+        let ctl = String(repeating: "\u{01}", count: 300 * 1024)
+        XCTAssertEqual(b.hostPush(for: id, context: ctx, guestConnected: true, changeCount: 1, text: { ctl }), .tooLarge)
+        if case .send = b.hostPush(for: id, context: ctx, guestConnected: true, changeCount: 2, text: { "ok" }) {} else { XCTFail() }
+    }
+}

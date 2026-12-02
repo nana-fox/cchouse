@@ -1,0 +1,21 @@
+[package]
+name = "cch-nethelper"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+cch-gateway = { path = "../cch-gateway" }
+getrandom = "0.4"
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
+rustls = { version = "0.23", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize = "1"
+

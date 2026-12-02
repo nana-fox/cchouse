@@ -1,0 +1,7 @@
+# cchouse guest X session (user claude, display :0).
+xset s off -dpms
+# Host ⌘ arrives as Super: make it Ctrl so ⌘C/V/L/T/W/R hit Chromium's Ctrl shortcuts.
+setxkbmap -option altwin:ctrl_win
+echo 'Xft.dpi: 192' | xrdb -merge
+/usr/local/bin/cch-resize-watch >/tmp/cch-resize.log 2>&1 &
+/usr/local/bin/cch-chromium >/tmp/cch-chromium.log 2>&1 &

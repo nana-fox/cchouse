@@ -1,0 +1,113 @@
+#!/bin/bash
+# Runs once inside the builder VM (cloud-init runcmd, root, builder NAT network). Prints CCH-* markers on hvc0.
+set -euo pipefail
+LOG=/var/log/cch-provision.log
+exec >>"$LOG" 2>&1
+# Reopen hvc0 per write: the hvc0 getty vhangup()s the tty, so a long-lived fd would turn every marker into EIO.
+say() { { echo "$*" > /dev/hvc0; } 2>/dev/null || true; }
+step() { echo "== $*"; say "CCH-STEP $*"; }
+fail() {
+  say "CCH-PROVISION-FAILED line $1: $2"
+  tail -n 40 "$LOG" | while IFS= read -r l; do say "  | $l"; done
+}
+trap 'fail $LINENO "$BASH_COMMAND"' ERR
+export DEBIAN_FRONTEND=noninteractive
+
+step seed
+SEED=$(blkid -t TYPE=iso9660 -o device | head -n1)
+mkdir -p /mnt/seed && mount -o ro "$SEED" /mnt/seed
+F=/mnt/seed/files
+
+step packages
+apt-get update
+apt-get install -y --no-install-recommends \
+  xserver-xorg-core xserver-xorg-input-libinput xinit x11-xserver-utils x11-utils xauth \
+  openbox chromium xclip xdotool fonts-noto-cjk fonts-noto-color-emoji \
+  openssh-server sudo git curl ca-certificates python3 sqlite3 less procps iproute2 udev util-linux
+apt-get -y full-upgrade
+
+step guest-binaries
+install -m 0755 /mnt/seed/bin/cch-guestd /usr/local/bin/cch-guestd
+install -m 0755 /mnt/seed/bin/cch-open-url /usr/local/bin/cch-open-url
+for f in cch-chromium cch-resize-watch cch-statusline; do install -m 0755 "$F/$f" /usr/local/bin/$f; done
+install -m 0755 "$F/claude" /usr/local/bin/claude
+install -D -m 0644 "$F/claude-code-version" /usr/local/share/cchouse/claude-code-version
+install -m 0644 "$F/cch-guestd.service" /etc/systemd/system/cch-guestd.service
+install -m 0644 "$F/cch-ssh-hostkeys.service" /etc/systemd/system/cch-ssh-hostkeys.service
+install -m 0755 "$F/cch-netmode" /usr/local/bin/cch-netmode
+install -m 0644 "$F/cch-netmode.service" /etc/systemd/system/cch-netmode.service
+install -m 0644 -D "$F/autologin.conf" /etc/systemd/system/getty@tty1.service.d/autologin.conf
+install -m 0644 "$F/profile-cch.sh" /etc/profile.d/cch.sh
+echo 'BROWSER=/usr/local/bin/cch-open-url' >> /etc/environment
+install -m 0644 "$F/sshd-cch.conf" /etc/ssh/sshd_config.d/90-cch.conf
+install -m 0644 "$F/sysctl-90-cch.conf" /etc/sysctl.d/90-cch.conf
+install -m 0644 "$F/modules-cch.conf" /etc/modules-load.d/cch.conf
+install -m 0644 "$F/grub-99-cch.cfg" /etc/default/grub.d/99-cch.cfg
+
+step user-files
+H=/home/claude
+# Parents first and owned by claude: `install -D` would create them as root (breaks Chromium's profile + the installer).
+install -o claude -g claude -m 0755 -d $H/.config $H/.config/openbox
+install -o claude -g claude -m 0700 -d $H/.claude
+install -o claude -g claude -m 0644 "$F/openbox-rc.xml" $H/.config/openbox/rc.xml
+install -o claude -g claude -m 0644 "$F/openbox-autostart" $H/.config/openbox/autostart
+install -o claude -g claude -m 0644 "$F/bash_profile" $H/.bash_profile
+echo 'exec openbox-session' > $H/.xinitrc && chown claude:claude $H/.xinitrc
+install -o claude -g claude -m 0644 "$F/claude-settings.json" $H/.claude/settings.json
+if [ -s /mnt/seed/authorized_keys ]; then
+  install -o claude -g claude -m 0700 -d $H/.ssh
+  install -o claude -g claude -m 0600 /mnt/seed/authorized_keys $H/.ssh/authorized_keys
+fi
+
+step claude-code
+CLAUDE_PIN="$(tr -d '[:space:]' < "$F/claude-code-version")"
+[[ "$CLAUDE_PIN" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]]
+case "$(cat "$F/bake-claude")" in
+  0)
+    if [ -e "$H/.local/bin/claude" ] || [ -L "$H/.local/bin/claude" ] ||
+       [ -e "$H/.local/share/claude" ] || [ -L "$H/.local/share/claude" ]; then
+      echo 'Claude Code already present in an unbaked image' >&2
+      exit 1
+    fi
+    step 'claude-version on_first_use'
+    ;;
+  1)
+    GOT="$(su - claude -c '/usr/local/bin/claude --version' | head -n1)"
+    [[ "$GOT" == "$CLAUDE_PIN" || "$GOT" == "$CLAUDE_PIN (Claude Code)" ]]
+    step "claude-version $GOT"
+    ;;
+  *) exit 1 ;;
+esac
+
+test -z "$(find $H -not -user claude -print -quit)"
+step system
+systemctl enable cch-guestd.service cch-ssh-hostkeys.service cch-netmode.service ssh.service
+systemctl set-default multi-user.target
+# hvc0 is the host's output-only console log: no login prompt there (and no vhangup eating markers).
+systemctl mask serial-getty@hvc0.service
+mkdir -p /mnt/share
+grep -q '^cchshare ' /etc/fstab || echo 'cchshare /mnt/share virtiofs rw,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
+# M2a: each shared folder is ~/share/<alias> (bind of the virtiofs root); the empty dir stays when nothing is shared.
+install -o claude -g claude -m 0755 -d $H/share
+grep -q '^/mnt/share ' /etc/fstab || echo "/mnt/share $H/share none bind,nofail,x-systemd.requires-mounts-for=/mnt/share 0 0" >> /etc/fstab
+update-grub
+
+step network
+rm -f /etc/netplan/*.yaml
+install -m 0600 "$F/netplan-90-cch.yaml" /etc/netplan/90-cch.yaml
+touch /etc/cloud/cloud-init.disabled
+
+step scrub
+# Per-clone identity: SSH host keys regenerate on first boot, machine-id is re-created by systemd.
+rm -f /etc/ssh/ssh_host_*
+truncate -s 0 /etc/machine-id
+rm -f /var/lib/dbus/machine-id
+cloud-init clean --logs || true
+apt-get -y autoremove
+apt-get clean
+rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* $H/.cache
+journalctl --rotate && journalctl --vacuum-time=1s || true
+umount /mnt/seed
+sync
+fstrim -av || true
+say "CCH-PROVISIONED"

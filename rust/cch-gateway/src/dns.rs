@@ -1,0 +1,493 @@
+// Adapted and modified for cchouse S1 from Claude Manager cm-netstack. See MODIFICATIONS.md.
+//! DNS-over-TCP exchange and wire validation adapted from cm-netstack's DNS modules.
+//! Each gateway generation owns its guest DNS sockets. There are no background
+//! pool tasks. Health probes independently exercise a fresh SOCKS5 connection.
+
+use std::{collections::HashMap, io, time::Duration};
+
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, ResponseCode},
+    rr::{DNSClass, RData, RecordType},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::{Instant, timeout};
+
+use crate::config::{DNS, ProxyConfig};
+use crate::socks5;
+
+const HEADER_LEN: usize = 12;
+const DNS_TIMEOUT: Duration = Duration::from_secs(8);
+const DNS_IDLE: Duration = Duration::from_secs(10);
+const PROBE: &[u8] = &[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+const CACHE_ENTRIES: usize = 512;
+const CACHE_MAX_TTL: u32 = 300;
+const CACHE_MAX_REPLY: usize = 4096;
+
+struct CachedReply {
+    received_at: Instant,
+    expires_at: Instant,
+    message: Message,
+}
+
+#[derive(Default)]
+struct Cache(HashMap<Vec<u8>, CachedReply>);
+
+impl Cache {
+    fn get(&mut self, key: &[u8], id: u16, now: Instant) -> Option<Vec<u8>> {
+        let entry = self.0.get(key)?;
+        if now >= entry.expires_at {
+            self.0.remove(key);
+            return None;
+        }
+        let age = now.duration_since(entry.received_at).as_secs() as u32;
+        let mut reply = entry.message.clone();
+        reply.metadata.id = id;
+        for record in &mut reply.answers {
+            record.ttl = record.ttl.min(CACHE_MAX_TTL).saturating_sub(age);
+        }
+        reply.to_vec().ok()
+    }
+
+    fn insert(&mut self, key: &[u8], wire_len: usize, message: Message, now: Instant) {
+        if wire_len > CACHE_MAX_REPLY
+            || !is_complete_noerror(&message)
+            || !message.authorities.is_empty()
+            || !message.additionals.is_empty()
+            || !simple_edns(&message)
+            || !has_cacheable_owners(&message)
+        {
+            return;
+        }
+        // A nonzero DNS TTL is already at least one second. Never extend a
+        // short authoritative TTL, and never cache a zero-TTL or empty answer.
+        let Some(ttl) = message.answers.iter().map(|record| record.ttl).min() else {
+            return;
+        };
+        if ttl == 0 {
+            return;
+        }
+        if self.0.len() >= CACHE_ENTRIES
+            && !self.0.contains_key(key)
+            && let Some(victim) = self.0.iter().min_by_key(|(_, entry)| entry.expires_at)
+        {
+            let key = victim.0.clone();
+            self.0.remove(&key);
+        }
+        self.0.insert(
+            key.to_owned(),
+            CachedReply {
+                received_at: now,
+                expires_at: now + Duration::from_secs(u64::from(ttl.min(CACHE_MAX_TTL))),
+                message,
+            },
+        );
+    }
+}
+
+fn cacheable_type(kind: RecordType) -> bool {
+    matches!(kind, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+}
+
+fn is_complete_noerror(reply: &Message) -> bool {
+    reply.metadata.response_code == ResponseCode::NoError && !reply.metadata.truncation
+}
+
+fn has_cacheable_owners(reply: &Message) -> bool {
+    let [question] = reply.queries.as_slice() else {
+        return false;
+    };
+    // Each owner has either one distinct CNAME target or address records.
+    // Index by owner so records may arrive in any wire order.
+    let mut owners = HashMap::new();
+    for record in &reply.answers {
+        if record.dns_class != DNSClass::IN {
+            return false;
+        }
+        let target = match &record.data {
+            RData::CNAME(name) => Some(&name.0),
+            RData::A(_) | RData::AAAA(_) => None,
+            _ => return false,
+        };
+        if owners
+            .insert(&record.name, target)
+            .is_some_and(|previous| previous != target)
+        {
+            return false;
+        }
+    }
+
+    let mut owner = question.name();
+    // Every owner must be reached from the question. A chain may end with a
+    // CNAME whose target has no record here, but it may never revisit an owner.
+    for visited in 0..=owners.len() {
+        match owners.get(owner) {
+            Some(Some(target)) => owner = target,
+            Some(None) => return visited + 1 == owners.len(),
+            None => return visited != 0 && visited == owners.len(),
+        }
+    }
+    false
+}
+
+fn simple_edns(message: &Message) -> bool {
+    message
+        .edns
+        .as_ref()
+        .is_none_or(|edns| edns.version() == 0 && edns.options().options.is_empty())
+}
+
+#[derive(Default)]
+pub(crate) struct Pool {
+    lanes: [Mutex<Option<TcpStream>>; 2],
+    // The Pool is owned by a single upstream generation, like its TCP lanes.
+    cache: parking_lot::Mutex<Cache>,
+}
+
+impl Pool {
+    async fn acquire(&self) -> MutexGuard<'_, Option<TcpStream>> {
+        let [first, second] = &self.lanes;
+        if let Ok(lane) = first.try_lock() {
+            return lane;
+        }
+        if let Ok(lane) = second.try_lock() {
+            return lane;
+        }
+        tokio::select! {
+            lane = first.lock() => lane,
+            lane = second.lock() => lane,
+        }
+    }
+
+    async fn exchange(
+        &self,
+        proxy: &ProxyConfig,
+        wire: &[u8],
+        query: &Message,
+    ) -> io::Result<(Vec<u8>, Message)> {
+        let mut lane = self.acquire().await;
+        // The socket lives in this future until we receive and validate the
+        // entire reply. Cancellation or timeout therefore cannot leave partial
+        // DNS frames in an idle socket.
+        let mut stream = match lane.take() {
+            Some(mut stream) => match query_resolver(&mut stream, wire).await {
+                Ok(answer) => {
+                    let reply = validate_reply(&answer, query)?;
+                    *lane = Some(stream);
+                    return Ok((answer, reply));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    connect(proxy).await?
+                }
+                Err(error) => return Err(error),
+            },
+            None => connect(proxy).await?,
+        };
+        let answer = query_resolver(&mut stream, wire).await?;
+        let reply = validate_reply(&answer, query)?;
+        *lane = Some(stream);
+        Ok((answer, reply))
+    }
+
+    pub(crate) async fn udp(
+        &self,
+        proxy: &ProxyConfig,
+        wire: &[u8],
+        mtu: usize,
+    ) -> Option<Vec<u8>> {
+        let query = parse_query(wire)?;
+        let answer = self.answer(proxy, wire, &query).await?;
+        let udp_limit = query
+            .edns
+            .as_ref()
+            .map_or(512, |edns| usize::from(edns.max_payload()).max(512));
+        if answer.len() > mtu.min(udp_limit) {
+            return local_reply(&query, true);
+        }
+        Some(answer)
+    }
+
+    pub(crate) async fn tcp(
+        &self,
+        proxy: &ProxyConfig,
+        mut guest: impl AsyncReadExt + AsyncWriteExt + Unpin,
+    ) -> io::Result<()> {
+        while let Ok(Ok(wire)) = timeout(DNS_IDLE, read_message(&mut guest)).await {
+            let Some(query) = parse_query(&wire) else {
+                continue;
+            };
+            if let Some(answer) = self.answer(proxy, &wire, &query).await {
+                write_message(&mut guest, &answer).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn answer(&self, proxy: &ProxyConfig, wire: &[u8], query: &Message) -> Option<Vec<u8>> {
+        // Preserve the question spelling, flags and EDNS negotiation as part of
+        // the key. Only the transaction ID is local to the individual request.
+        let q = &query.queries[0];
+        let key = (wire.len() <= 512
+            && q.query_class() == DNSClass::IN
+            && cacheable_type(q.query_type())
+            && simple_edns(query))
+        .then_some(&wire[2..]);
+        if let Some(key) = key
+            && let Some(answer) = self
+                .cache
+                .lock()
+                .get(key, query.metadata.id, Instant::now())
+        {
+            return Some(answer);
+        }
+        match timeout(DNS_TIMEOUT, self.exchange(proxy, wire, query)).await {
+            Ok(Ok((answer, reply))) => {
+                if let Some(key) = key {
+                    self.cache
+                        .lock()
+                        .insert(key, answer.len(), reply, Instant::now());
+                }
+                Some(answer)
+            }
+            _ => local_reply(query, false),
+        }
+    }
+}
+
+pub(crate) async fn probe(proxy: &ProxyConfig) -> bool {
+    async {
+        let query = parse_query(PROBE).ok_or_else(|| io::Error::other("invalid health query"))?;
+        let mut stream = connect(proxy).await?;
+        let answer = query_resolver(&mut stream, PROBE).await?;
+        validate_probe_reply(&answer, &query)
+    }
+    .await
+    .is_ok()
+}
+
+fn validate_probe_reply(wire: &[u8], query: &Message) -> io::Result<()> {
+    if !is_complete_noerror(&validate_reply(wire, query)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS health reply failed or was truncated",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_query(wire: &[u8]) -> Option<Message> {
+    let query = Message::from_vec(wire).ok()?;
+    if query.metadata.message_type != MessageType::Query
+        || query.metadata.op_code != OpCode::Query
+        || query.queries.len() != 1
+        || !query.answers.is_empty()
+        || !query.authorities.is_empty()
+        || !query.additionals.is_empty()
+    {
+        return None;
+    }
+    Some(query)
+}
+
+fn validate_reply(wire: &[u8], query: &Message) -> io::Result<Message> {
+    let reply = Message::from_vec(wire).map_err(io::Error::other)?;
+    if reply.metadata.message_type != MessageType::Response
+        || reply.metadata.op_code != OpCode::Query
+        || reply.metadata.id != query.metadata.id
+        || reply.queries != query.queries
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS reply does not match query",
+        ));
+    }
+    Ok(reply)
+}
+
+async fn connect(proxy: &ProxyConfig) -> io::Result<TcpStream> {
+    socks5::connect(proxy, DNS).await.map_err(io::Error::other)
+}
+
+fn local_reply(query: &Message, truncated: bool) -> Option<Vec<u8>> {
+    let mut reply = Message::error_msg(
+        query.metadata.id,
+        OpCode::Query,
+        if truncated {
+            hickory_proto::op::ResponseCode::NoError
+        } else {
+            hickory_proto::op::ResponseCode::ServFail
+        },
+    );
+    reply.metadata.recursion_desired = query.metadata.recursion_desired;
+    reply.metadata.recursion_available = true;
+    reply.metadata.truncation = truncated;
+    reply.queries.clone_from(&query.queries);
+    reply.to_vec().ok()
+}
+
+async fn query_resolver(stream: &mut TcpStream, wire: &[u8]) -> io::Result<Vec<u8>> {
+    write_message(stream, wire).await?;
+    read_message(stream).await
+}
+
+async fn read_message(reader: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Vec<u8>> {
+    let len = usize::from(reader.read_u16().await?);
+    if len < HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short DNS message",
+        ));
+    }
+    let mut wire = vec![0; len];
+    reader.read_exact(&mut wire).await?;
+    Ok(wire)
+}
+
+async fn write_message(writer: &mut (impl AsyncWriteExt + Unpin), wire: &[u8]) -> io::Result<()> {
+    let len = u16::try_from(wire.len()).map_err(io::Error::other)?;
+    writer.write_u16(len).await?;
+    writer.write_all(wire).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::{
+        op::Query,
+        rr::{
+            Name, Record,
+            rdata::{A, AAAA, CNAME},
+        },
+    };
+
+    #[test]
+    fn probe_rejects_matching_errors_and_truncated_replies() {
+        let query = parse_query(PROBE).unwrap();
+        let mut reply = query.clone().into_response();
+        assert!(validate_probe_reply(&reply.to_vec().unwrap(), &query).is_ok());
+
+        for (code, truncated) in [
+            (ResponseCode::ServFail, false),
+            (ResponseCode::NXDomain, false),
+            (ResponseCode::Refused, false),
+            (ResponseCode::NoError, true),
+        ] {
+            reply.metadata.response_code = code;
+            reply.metadata.truncation = truncated;
+            let wire = reply.to_vec().unwrap();
+            assert!(validate_reply(&wire, &query).is_ok());
+            assert!(validate_probe_reply(&wire, &query).is_err());
+        }
+    }
+
+    #[test]
+    fn cache_accepts_only_owners_in_a_single_query_chain() {
+        let question = Name::from_ascii("query.example.").unwrap();
+        let middle = Name::from_ascii("middle.example.").unwrap();
+        let origin = Name::from_ascii("origin.example.").unwrap();
+        let foreign = Name::from_ascii("foreign.example.").unwrap();
+        let a = |name| Record::from_rdata(name, 60, RData::A(A::new(1, 1, 1, 1)));
+        let cname = |name, target| Record::from_rdata(name, 60, RData::CNAME(CNAME(target)));
+        let mut query = Message::new(1, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(question.clone(), RecordType::A));
+        let reply = query.into_response();
+        let now = Instant::now();
+
+        for (records, accepted) in [
+            (vec![a(question.clone())], true),
+            (vec![a(foreign.clone())], false),
+            (vec![a(question.clone()), a(foreign.clone())], false),
+            (
+                vec![
+                    a(origin.clone()),
+                    cname(middle.clone(), origin.clone()),
+                    cname(question.clone(), middle.clone()),
+                ],
+                true,
+            ),
+            (
+                vec![cname(question.clone(), middle.clone()), a(origin.clone())],
+                false,
+            ),
+            (vec![cname(question.clone(), middle.clone())], true),
+            (
+                vec![
+                    cname(question.clone(), middle.clone()),
+                    cname(middle.clone(), question.clone()),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    cname(question.clone(), middle.clone()),
+                    cname(question.clone(), origin),
+                ],
+                false,
+            ),
+            (vec![cname(question.clone(), middle), a(question)], false),
+        ] {
+            let mut answer = reply.clone();
+            answer.answers = records;
+            let mut cache = Cache::default();
+            cache.insert(b"key", answer.to_vec().unwrap().len(), answer, now);
+            assert_eq!(cache.get(b"key", 2, now).is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn caches_only_positive_answers_and_ages_their_ttl() {
+        let name = Name::from_ascii("cached.example.").unwrap();
+        let origin = Name::from_ascii("origin.example.").unwrap();
+        let mut query = Message::new(1, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(name.clone(), RecordType::AAAA));
+        let mut answer = query.into_response();
+        answer.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::CNAME(CNAME(origin.clone())),
+        ));
+        answer.add_answer(Record::from_rdata(
+            origin,
+            900,
+            RData::AAAA(AAAA("2001:4860::1".parse().unwrap())),
+        ));
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        for rcode in [
+            ResponseCode::ServFail,
+            ResponseCode::NXDomain,
+            ResponseCode::Refused,
+        ] {
+            let mut failed = answer.clone();
+            failed.metadata.response_code = rcode;
+            cache.insert(b"key", 80, failed, now);
+            assert!(cache.get(b"key", 2, now).is_none());
+        }
+        let mut zero_ttl = answer.clone();
+        zero_ttl.answers[0].ttl = 0;
+        cache.insert(b"key", 80, zero_ttl, now);
+        assert!(cache.get(b"key", 2, now).is_none());
+        cache.insert(b"key", 80, answer, now);
+        let hit = cache
+            .get(b"key", 42, now + Duration::from_secs(30))
+            .unwrap();
+        let reply = Message::from_vec(&hit).unwrap();
+        assert_eq!(reply.metadata.id, 42);
+        assert_eq!(reply.answers[0].ttl, 30);
+        assert_eq!(reply.answers[1].ttl, 270);
+        assert!(
+            cache
+                .get(b"key", 43, now + Duration::from_secs(60))
+                .is_none()
+        );
+    }
+}

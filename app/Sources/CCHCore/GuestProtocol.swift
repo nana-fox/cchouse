@@ -1,0 +1,198 @@
+import Foundation
+
+/// vsock 1024 NDJSON control channel (guest-vsock.md §2).
+public enum GuestProtocol {
+    public static let maxLine = 2 * 1024 * 1024
+    public static let clipboardMax = 1024 * 1024
+    public static let pasteMax = 64 * 1024
+    /// Longest request id the host will ever use (ids are decimal counters), for worst-case sizing.
+    public static let maxRequestID = String(UInt64.max)
+
+    /// A `clipboard_set` carrying `text`, JSON-encoded with the longest possible id plus the newline,
+    /// is at most `clipboardMax` bytes. Cheap pre-checks avoid encoding obviously small/large text.
+    public static func clipboardLineFits(_ text: String) -> Bool {
+        let raw = text.utf8.count
+        guard raw <= clipboardMax else { return false }
+        if raw * 6 + 128 <= clipboardMax { return true } // even all-\uXXXX escapes fit
+        guard let line = try? Request.clipboardSet(text).line(id: maxRequestID) else { return false }
+        return line.count <= clipboardMax
+    }
+
+    public enum Request: Equatable, Sendable {
+        case ping
+        case clipboardSet(String)
+        case pasteText(String)
+        case openURL(String)
+        case dropCaches
+        case claudeStatus
+        /// Smooth scroll via guestd uinput (M2a). Units are `REL_WHEEL_HI_RES`/`REL_HWHEEL_HI_RES`:
+        /// 120 = one wheel detent; `dy > 0` scrolls up (content moves down), `dx > 0` scrolls right.
+        case scroll(dx: Int, dy: Int)
+        /// Sets the guest wall clock to the host's (after connect and host wake). An older guestd
+        /// ignores unknown ops, so this is always safe to send.
+        case syncTime(unixSecs: Int)
+
+        /// Per-request clamp: a burst larger than this is split by the sender.
+        public static let scrollMax = 120 * 64
+
+        public var op: String {
+            switch self {
+            case .ping: return "ping"
+            case .clipboardSet: return "clipboard_set"
+            case .pasteText: return "paste_text"
+            case .openURL: return "open_url"
+            case .dropCaches: return "drop_caches"
+            case .claudeStatus: return "claude_status"
+            case .scroll: return "scroll"
+            case .syncTime: return "sync_time"
+            }
+        }
+
+        /// Size and scheme limits enforced host-side before sending.
+        public func validate() -> String? {
+            switch self {
+            case .clipboardSet(let t) where !GuestProtocol.clipboardLineFits(t): return "剪贴板编码后超过 1 MiB"
+            case .pasteText(let t) where t.utf8.count > GuestProtocol.pasteMax: return "输入超过 64 KiB"
+            case .openURL(let u) where !URLPolicy.isWebURL(u): return "只允许 http/https 链接"
+            case .scroll(let dx, let dy) where abs(dx) > Request.scrollMax || abs(dy) > Request.scrollMax || (dx == 0 && dy == 0):
+                return "滚动量无效"
+            case .syncTime(let t) where t <= 0: return "时间无效"
+            default: return nil
+            }
+        }
+
+        public func line(id: String) throws -> Data {
+            var obj: [String: Any] = ["id": id, "op": op]
+            switch self {
+            case .clipboardSet(let t), .pasteText(let t): obj["text"] = t
+            case .openURL(let u): obj["url"] = u
+            case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
+            case .syncTime(let t): obj["unix_secs"] = t
+            default: break
+            }
+            var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
+            data.append(0x0A)
+            return data
+        }
+    }
+
+    public enum Event: Equatable, Sendable {
+        case guiReady(width: Int, height: Int)
+        case clipboardChanged(String)
+        case oauthURL(String)
+        case unknown(String)
+    }
+
+    public enum Message: Sendable {
+        case response(id: String, ok: Bool, body: [String: SendableJSON])
+        case event(Event)
+    }
+
+    public static func decode(line: Data) -> Message? {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+        if let id = obj["id"] as? String {
+            return .response(id: id, ok: obj["ok"] as? Bool ?? false, body: obj.mapValues(SendableJSON.init))
+        }
+        guard let name = obj["event"] as? String else { return nil }
+        switch name {
+        case "gui_ready":
+            return .event(.guiReady(width: obj["width"] as? Int ?? 0, height: obj["height"] as? Int ?? 0))
+        case "clipboard_changed":
+            guard let t = obj["text"] as? String, t.utf8.count <= clipboardMax else { return nil }
+            return .event(.clipboardChanged(t))
+        case "oauth_url":
+            guard let u = obj["url"] as? String, URLPolicy.isWebURL(u) else { return nil }
+            return .event(.oauthURL(u))
+        default:
+            return .event(.unknown(name))
+        }
+    }
+}
+
+/// Minimal Sendable JSON value for response bodies.
+public enum SendableJSON: Equatable, Sendable {
+    case string(String), number(Double), bool(Bool), null, other
+
+    public init(_ any: Any) {
+        switch any {
+        case let n as NSNumber:
+            self = CFGetTypeID(n) == CFBooleanGetTypeID() ? .bool(n.boolValue) : .number(n.doubleValue)
+        case let s as String: self = .string(s)
+        case is NSNull: self = .null
+        default: self = .other
+        }
+    }
+
+    public var string: String? { if case .string(let s) = self { return s }; return nil }
+    public var double: Double? { if case .number(let d) = self { return d }; return nil }
+    public var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
+}
+
+/// Splits a byte stream on `\n` (bytes, not Characters: "\r\n" is one Swift Character).
+public struct LineSplitter: Sendable {
+    private var buffer = Data()
+    public let maxLine: Int
+    public private(set) var droppedOversized = 0
+    private var discarding = false
+
+    public init(maxLine: Int = GuestProtocol.maxLine) { self.maxLine = maxLine }
+
+    public mutating func feed(_ bytes: Data) -> [Data] {
+        var lines: [Data] = []
+        for byte in bytes {
+            if byte == 0x0A {
+                if discarding { discarding = false } else {
+                    var line = buffer
+                    if line.last == 0x0D { line.removeLast() }
+                    if !line.isEmpty { lines.append(line) }
+                }
+                buffer.removeAll(keepingCapacity: true)
+            } else if !discarding {
+                buffer.append(byte)
+                if buffer.count > maxLine {
+                    buffer.removeAll(); discarding = true; droppedOversized += 1
+                }
+            }
+        }
+        return lines
+    }
+}
+
+public enum URLPolicy {
+    public static func isWebURL(_ s: String) -> Bool {
+        guard let u = URL(string: s), let scheme = u.scheme?.lowercased(), let host = u.host, !host.isEmpty else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+}
+
+/// Claude login + quota snapshot from `claude_status`.
+public struct ClaudeStatus: Equatable, Sendable {
+    public var loggedIn: Bool
+    public var email: String?
+    public var plan: String?
+    public var rate5hPct: Double?
+    public var rate5hReset: String?
+    public var rate7dPct: Double?
+    public var rate7dReset: String?
+    public var source: String?
+    public var fetchedAt: Date
+
+    public init(loggedIn: Bool, email: String? = nil, plan: String? = nil, rate5hPct: Double? = nil, rate5hReset: String? = nil,
+                rate7dPct: Double? = nil, rate7dReset: String? = nil, source: String? = nil, fetchedAt: Date = Date()) {
+        self.loggedIn = loggedIn; self.email = email; self.plan = plan; self.rate5hPct = rate5hPct
+        self.rate5hReset = rate5hReset; self.rate7dPct = rate7dPct; self.rate7dReset = rate7dReset
+        self.source = source; self.fetchedAt = fetchedAt
+    }
+
+    public init(body: [String: SendableJSON], fetchedAt: Date = Date()) {
+        func str(_ k: String) -> String? {
+            if let s = body[k]?.string { return s }
+            if let d = body[k]?.double { return String(Int(d)) }
+            return nil
+        }
+        self.init(loggedIn: body["logged_in"]?.bool ?? false, email: str("email"), plan: str("plan"),
+                  rate5hPct: body["rate_5h_pct"]?.double, rate5hReset: str("rate_5h_reset"),
+                  rate7dPct: body["rate_7d_pct"]?.double, rate7dReset: str("rate_7d_reset"),
+                  source: str("source"), fetchedAt: fetchedAt)
+    }
+}

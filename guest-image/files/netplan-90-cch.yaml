@@ -1,0 +1,13 @@
+# Sole NIC = cch-gateway user-space stack. Static, IPv4 only; matched by name because every clone has its own MAC.
+network:
+  version: 2
+  ethernets:
+    nic:
+      match: {name: "en*"}
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      link-local: []
+      addresses: [10.98.0.2/24]
+      routes: [{to: default, via: 10.98.0.1}]
+      nameservers: {addresses: [10.98.0.1]}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Pick the NIC mode for this boot (cchouse host_direct marker -> DHCP)
+DefaultDependencies=no
+After=systemd-modules-load.service local-fs-pre.target systemd-udev-settle.service
+Before=systemd-networkd.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/cch-netmode
+
+[Install]
+WantedBy=sysinit.target

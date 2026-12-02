@@ -1,0 +1,253 @@
+import CCHCore
+import Darwin
+import XCTest
+@testable import CCHouseKit
+
+final class HostSecretStoreTests: XCTestCase {
+    /// AccountStore under XCTest uses memory and never writes secrets to the data directory.
+    func testAccountStoreUsesMemoryUnderTest() throws {
+        let paths = CCHPaths(root: FileManager.default.temporaryDirectory.appendingPathComponent("cch-kit-\(UUID().uuidString)"))
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        let store = AccountStore(paths: paths)
+        XCTAssertEqual(store.secrets.kind, .memory)
+        try store.secrets.save(ProxySecret(exit: "socks5://u:p@192.0.2.1:1080"), for: AccountID("cc01")!)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.root.appendingPathComponent("secrets").path))
+    }
+
+    func testInjectedFileStoreIsUsed() throws {
+        let paths = CCHPaths(root: FileManager.default.temporaryDirectory.appendingPathComponent("cch-kit-\(UUID().uuidString)"))
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        let store = AccountStore(paths: paths, secrets: FileSecretStore(root: paths.root))
+        XCTAssertEqual(store.secrets.kind, .file)
+        try store.secrets.save(ProxySecret(exit: "socks5://u:p@192.0.2.1:1080"), for: AccountID("cc01")!)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.root.appendingPathComponent("secrets/cc01.json").path))
+    }
+
+    /// The login-Keychain implementation is gone for good (storage-layout.md): no Security keychain calls.
+    func testNoKeychainCodeRemains() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources").standardizedFileURL
+        let e = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        var checked = 0
+        for case let f as URL in e where f.pathExtension == "swift" {
+            let text = try String(contentsOf: f, encoding: .utf8)
+            for needle in ["SecItem", "kSecClass", "KeychainSecretStore", "SecCodeCopySelf"] {
+                XCTAssertFalse(text.contains(needle), "\(f.lastPathComponent) contains \(needle)")
+            }
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 10)
+    }
+}
+
+/// Xray output goes through a Pipe → XrayDiagnosticLog; a child that echoes its whole config (as Xray
+/// does on some parse errors) — including a password with quotes, backslashes and %-escapes, which
+/// JSON-escapes into a different spelling — must leave zero bytes of it in xray.log.
+final class XrayLogRedactionTests: XCTestCase {
+    var dir: URL!
+    let uuid = "7c1e4a2b-5d3f-4b8a-9e6c-2f1a0b9d8e47"
+    /// Decoded trojan password: `Tr"0j\an/Pa%ss-HALF` (percent-encoded in the URI below).
+    let trojanPass = #"Tr"0j\an/Pa%ss-HALF"#
+    let pbk = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw"
+
+    override func setUpWithError() throws {
+        dir = URL(fileURLWithPath: FolderPolicy.realPath(NSTemporaryDirectory())!).appendingPathComponent("cch-xray-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        unsetenv("CCH_XRAY"); unsetenv("CCH_NETHELPER")
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    func testEchoedConfigNeverReachesDisk() throws {
+        let fake = dir.appendingPathComponent("xray")
+        let encoded = trojanPass.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        try """
+        #!/bin/sh
+        echo "Xray 26.11.9 started"
+        printf '[Error] infra/conf: failed to parse config: '
+        cat >&2
+        echo "[Error] proxy/trojan: bad password \(encoded) for \(uuid)" >&2
+        exit 23
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        chmod(fake.path, 0o755)
+        setenv("CCH_XRAY", fake.path, 1)
+        let helper = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../rust/target/release/cch-nethelper").standardizedFileURL.path
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: helper), "build rust/ first")
+        setenv("CCH_NETHELPER", helper, 1)
+
+        let log = dir.appendingPathComponent("xray.log")
+        let sup = XraySupervisor(logURL: log)
+        let secret = ProxySecret(exit: "trojan://\(encoded)@192.0.2.30:443?sni=example.com",
+                                 front: "vless://\(uuid)@192.0.2.20:443?security=reality&sni=example.com&pbk=\(pbk)&sid=a1b2&fp=chrome&type=tcp")
+        XCTAssertThrowsError(try sup.start(secret: secret))
+
+        // The termination handler writes the exit line last.
+        var text = ""
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            if text.contains("已退出") { break }
+            usleep(50_000)
+        }
+        XCTAssertTrue(text.contains("xray: 已退出 (status 23)"), "xray ran and exited: \(text)")
+        XCTAssertTrue(text.contains("xray: 配置被拒绝"), text)
+        let json = String(decoding: try JSONEncoder().encode(trojanPass), as: UTF8.self).dropFirst().dropLast()
+        for s in [trojanPass, String(json), encoded, "HALF", "0j", uuid, pbk, "a1b2", "192.0.2", "outbounds", "{"] {
+            XCTAssertFalse(text.contains(s), "leaked \(s): \(text)")
+        }
+        for line in text.split(separator: "\n") {
+            let label = line.split(separator: " ", maxSplits: 2).last.map(String.init)?.replacingOccurrences(of: " (status 23)", with: "") ?? ""
+            XCTAssertTrue(XrayDiagnostics.allLabels.contains(label), String(line))
+        }
+        var st = stat(); lstat(log.path, &st)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+    }
+}
+
+/// VirtioFS share construction: every folder is pinned (open fd) and checked against the data root.
+final class VMShareTests: XCTestCase {
+    var base: URL!
+    override func setUpWithError() throws {
+        base = URL(fileURLWithPath: FolderPolicy.realPath(NSTemporaryDirectory())!).appendingPathComponent("cch-share-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: base.appendingPathComponent("data/secrets"), withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: base) }
+
+    func testShareUsesPinnedKernelPathsAndRejectsDataRoot() throws {
+        let data = base.appendingPathComponent("data").path
+        let ok = FolderPolicy.makeFolder(try FolderPolicy.inspect(base.appendingPathComponent("proj").path), existing: [])
+        let secrets = FolderPolicy.makeFolder(try FolderPolicy.inspect(data + "/secrets"), existing: [ok], sensitiveAck: true)
+        let s = VMFactory.share(for: [ok, secrets], dataRoot: data)
+        XCTAssertEqual(Array(s.share.directories.keys), [ok.shareName])
+        XCTAssertEqual(s.share.directories[ok.shareName]?.url.path, ok.hostPath)
+        XCTAssertEqual(s.pins.map(\.path), [ok.hostPath])
+        XCTAssertTrue(s.pins.allSatisfy { fcntl($0.fd, F_GETFD) != -1 })
+        XCTAssertEqual(s.rejected.map(\.folder.id), [secrets.id])
+        XCTAssertTrue(s.rejected[0].reason.contains("数据目录"))
+    }
+
+    func testSwappedFolderIsLeftOut() throws {
+        let path = base.appendingPathComponent("proj").path
+        let f = FolderPolicy.makeFolder(try FolderPolicy.inspect(path), existing: [])
+        try FileManager.default.removeItem(atPath: path)
+        try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: base.appendingPathComponent("data").path)
+        let s = VMFactory.share(for: [f], dataRoot: "/nonexistent-data")
+        XCTAssertTrue(s.share.directories.isEmpty)
+        XCTAssertTrue(s.pins.isEmpty)
+        XCTAssertEqual(s.rejected.count, 1)
+    }
+}
+
+/// Release builds only trust helpers sealed in the .app bundle (m1-retake-plan.md §2.2 item 4).
+final class HelperLookupTests: XCTestCase {
+    func testDevelopmentFallbacksAreDebugOnly() throws {
+        let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CCHouseKit/XraySupervisor.swift").standardizedFileURL
+        let text = try String(contentsOf: src, encoding: .utf8)
+        let body = try XCTUnwrap(text.range(of: "static func candidates").map { String(text[$0.lowerBound...]) })
+        let fn = String(body[..<body.range(of: "static func find")!.lowerBound])
+        // Outside `#if DEBUG … #endif`, only the bundle's Resources/bin is consulted.
+        var releaseOnly = ""
+        var inDebug = false
+        for line in fn.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t == "#if DEBUG" { inDebug = true; continue }
+            if t == "#endif" { inDebug = false; continue }
+            if !inDebug { releaseOnly += t + "\n" }
+        }
+        XCTAssertTrue(releaseOnly.contains("resourceURL"))
+        for needle in ["environment[env]", "/opt/homebrew", "/usr/local", "executableURL"] {
+            XCTAssertFalse(releaseOnly.contains(needle), "release path consults \(needle)")
+        }
+        XCTAssertFalse(text.contains("XrayConfig.build"), "no Swift fallback config builder")
+    }
+
+    func testDebugStillHonorsOverrides() {
+        let c = Helpers.candidates("xray", env: "CCH_XRAY", environment: ["CCH_XRAY": "/tmp/x"])
+        #if DEBUG
+        XCTAssertEqual(c.first, "/tmp/x")
+        XCTAssertTrue(c.contains("/opt/homebrew/bin/xray"))
+        #else
+        XCTAssertFalse(c.contains("/tmp/x"))
+        #endif
+    }
+
+    func testAccountStoreRefusesLegacyRoot() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-legacy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("cc01"), withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("cc01/instance.env"))
+        let store = AccountStore(paths: CCHPaths(root: root))
+        XCTAssertThrowsError(try store.prepareDirectories())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("accounts").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("run").path))
+    }
+}
+
+/// P1-4: the data-root guard is never swallowed after launch.
+final class DataRootGuardTests: XCTestCase {
+    /// A refusal that turns up after startup is reported on *every* write and nothing is written.
+    func testEveryWriteRechecksTheRootAndReportsEachRefusal() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-reguard-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        var refusals: [DataLayout.Refusal] = []
+        store.onLayoutRefusal = { refusals.append($0) }
+        try store.prepareDirectories()
+        let id = AccountID("cc01")!
+        let config = AccountConfig(id: id, displayName: "x", macAddress: "02:00:00:00:00:01", cpus: 2, memoryMiB: 2048,
+                                   proxy: .init(mode: "single", proto: "socks5", endpointLabel: "e", keychainRef: "k"),
+                                   lastProbe: nil, sharedFolders: [], clipboardSync: true, createdAt: Date(), machineIdB64: "")
+        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: true)
+        try store.save(config)
+        XCTAssertTrue(refusals.isEmpty)
+
+        // cchouse-cli traces appear in the root after launch.
+        try Data().write(to: root.appendingPathComponent("front.env"))
+        let before = try Data(contentsOf: store.paths.configFile(id))
+        XCTAssertThrowsError(try store.save(config))
+        XCTAssertThrowsError(try store.save(config)) // second refusal is not swallowed either
+        store.saveState(GlobalState())
+        XCTAssertThrowsError(try store.reset(id))
+        XCTAssertThrowsError(try store.delete(id))
+        XCTAssertThrowsError(try store.create(id: AccountID("cc02")!, displayName: "y", tier: .standard,
+                                              node: try NodeURI.parse("socks5://u:p@192.0.2.1:1080").get(),
+                                              secret: ProxySecret(exit: "socks5://u:p@192.0.2.1:1080"), probe: nil))
+        XCTAssertEqual(refusals.count, 6)
+        XCTAssertTrue(refusals.allSatisfy { if case .legacyCLI = $0 { return true } else { return false } })
+        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.stateFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.paths.accountDir(id).path))
+        XCTAssertTrue(store.loadAll().isEmpty) // old data is not read either
+    }
+
+    /// A removed marker (root replaced under us) is refused, not silently re-adopted.
+    func testMissingMarkerRefusesWrites() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-reguard-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        try store.prepareDirectories()
+        try FileManager.default.removeItem(at: DataLayout.marker(in: root))
+        var n = 0
+        store.onLayoutRefusal = { _ in n += 1 }
+        store.saveState(GlobalState())
+        store.saveState(GlobalState())
+        XCTAssertEqual(n, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.stateFile.path))
+    }
+
+    /// AppModel must not swallow the guard (`try?`) and must surface each later refusal.
+    func testAppModelDoesNotSwallowGuard() throws {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
+        let model = try String(contentsOf: dir.appendingPathComponent("AppModel.swift"), encoding: .utf8)
+        XCTAssertFalse(model.contains("try? store.prepareDirectories"))
+        XCTAssertTrue(model.contains("init(paths: CCHPaths = .resolve()) throws"))
+        XCTAssertTrue(model.contains("store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }"))
+        let delegate = try String(contentsOf: dir.appendingPathComponent("AppDelegate.swift"), encoding: .utf8)
+        XCTAssertTrue(delegate.contains("model = try AppModel(paths: paths)"))
+        XCTAssertEqual(delegate.components(separatedBy: "refuseDataRoot(paths, error)").count - 1, 2)
+    }
+}

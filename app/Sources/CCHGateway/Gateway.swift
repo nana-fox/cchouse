@@ -1,0 +1,173 @@
+import CCHGatewayC
+import Darwin
+import Foundation
+
+/// Swift owner of one `CchGateway` handle (docs/contracts/gateway-ffi.md).
+///
+/// - `guestFD` is the `out[1]` end for `VZFileHandleNetworkDeviceAttachment`; it stays open until `stop()`.
+/// - Calls are serialized on a private queue. The C callback only hops the state to `onState`'s queue.
+/// - Every callback carries the *arming epoch* that was current when Rust emitted it. `pause()` and
+///   `setProxy()` each start a new epoch before calling into Rust, and `setProxy()` pauses first, so a
+///   `.pausedDisconnected` tagged with the epoch `setProxy()` returned can only mean that this upstream
+///   failed its probe (first or later) or the link died — never our own pause/revoke.
+public final class Gateway: @unchecked Sendable {
+    public enum State: Int32, Sendable {
+        case pausedDisconnected = 0, connected = 1
+    }
+
+    public enum Failure: Error, Equatable, CustomStringConvertible {
+        case invalid, io, flushFailed, stopped, code(Int32)
+        init(_ rc: Int32) {
+            switch rc {
+            case Int32(CCH_GATEWAY_INVALID): self = .invalid
+            case Int32(CCH_GATEWAY_IO): self = .io
+            case Int32(CCH_GATEWAY_FLUSH_FAILED): self = .flushFailed
+            default: self = .code(rc)
+            }
+        }
+        public var description: String {
+            switch self {
+            case .invalid: return "gateway: invalid argument"
+            case .io: return "gateway: I/O error"
+            case .flushFailed: return "gateway: guest reset flush failed (still paused)"
+            case .stopped: return "gateway: stopped"
+            case .code(let c): return "gateway: error \(c)"
+            }
+        }
+    }
+
+    /// Boxed callback context; kept alive until `cch_gateway_stop` returns.
+    private final class Context {
+        let queue: DispatchQueue
+        let handler: (State, UInt64) -> Void
+        private let lock = NSLock()
+        private var _epoch: UInt64 = 0
+        init(queue: DispatchQueue, handler: @escaping (State, UInt64) -> Void) { self.queue = queue; self.handler = handler }
+        var epoch: UInt64 { lock.withLock { _epoch } }
+        func advance() -> UInt64 { lock.withLock { _epoch &+= 1; return _epoch } }
+    }
+
+    public let guestFD: Int32
+    private var handle: OpaquePointer?
+    private let serial = DispatchQueue(label: "cchouse.gateway")
+    private let context: Unmanaged<Context>
+
+    /// Creates the socketpair and starts the gateway (PAUSED_DISCONNECTED).
+    public convenience init(callbackQueue: DispatchQueue = .main, onState: @escaping (State) -> Void) throws {
+        try self.init(callbackQueue: callbackQueue, onStateEpoch: { s, _ in onState(s) })
+    }
+
+    /// Same, with the arming epoch of each state change (see the type comment).
+    public init(callbackQueue: DispatchQueue = .main, onStateEpoch: @escaping (State, UInt64) -> Void) throws {
+        var fds: [Int32] = [-1, -1]
+        let rc = fds.withUnsafeMutableBufferPointer { cch_gateway_socketpair($0.baseAddress) }
+        guard rc == Int32(CCH_GATEWAY_OK) else { throw Failure(rc) }
+        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateEpoch))
+        var out: OpaquePointer?
+        let callback: CchGatewayStateCallback = { state, raw in
+            guard let raw else { return }
+            let ctx = Unmanaged<Context>.fromOpaque(raw).takeUnretainedValue()
+            let s = State(rawValue: state) ?? .pausedDisconnected
+            let epoch = ctx.epoch // read on the Rust thread, at emission time
+            ctx.queue.async { ctx.handler(s, epoch) }
+        }
+        let started = cch_gateway_start(fds[0], callback, ctx.toOpaque(), &out)
+        close(fds[0]) // start dup()s it (or failed); our copy is no longer needed
+        guard started == Int32(CCH_GATEWAY_OK), let out else {
+            close(fds[1]); ctx.release()
+            throw Failure(started)
+        }
+        handle = out
+        guestFD = fds[1]
+        context = ctx
+    }
+
+    deinit { stop() }
+
+    /// Points the gateway at a numeric IPv4 SOCKS5 endpoint (local Xray or a direct SOCKS5 node).
+    /// Old flows are revoked before return; wait for `.connected`. Returns this arming's epoch: the
+    /// gateway's first probe result (and any later loss) arrives tagged with it.
+    @discardableResult
+    public func setProxy(ipv4: String, port: UInt16, user: String?, pass: String?) throws -> UInt64 {
+        precondition((user == nil) == (pass == nil), "credentials must be both set or both nil")
+        return try serial.sync {
+            guard let h = handle else { throw Failure.stopped }
+            // Revoke under a throw-away epoch so the resulting PAUSED callback is never mistaken for
+            // this arming's probe failure; set_proxy then starts from paused and emits nothing itself.
+            _ = context.takeUnretainedValue().advance()
+            _ = cch_gateway_pause(h)
+            let epoch = context.takeUnretainedValue().advance()
+            let rc: Int32
+            if let user, let pass {
+                rc = cch_gateway_set_proxy(h, ipv4, port, user, pass)
+            } else {
+                rc = cch_gateway_set_proxy(h, ipv4, port, nil, nil)
+            }
+            guard rc == Int32(CCH_GATEWAY_OK) else { throw Failure(rc) }
+            return epoch
+        }
+    }
+
+    /// Cancels upstream connections (≤1 s). Always leaves the gateway paused.
+    @discardableResult
+    public func pause() -> Failure? {
+        serial.sync {
+            guard let h = handle else { return nil }
+            _ = context.takeUnretainedValue().advance()
+            let rc = cch_gateway_pause(h)
+            return rc == Int32(CCH_GATEWAY_OK) ? nil : Failure(rc)
+        }
+    }
+
+    /// Revokes, joins and frees the handle; closes the guest fd. Idempotent.
+    public func stop() {
+        serial.sync {
+            guard let h = handle else { return }
+            handle = nil
+            _ = cch_gateway_stop(h)
+            context.release()
+            close(guestFD)
+        }
+    }
+
+    public var isRunning: Bool { serial.sync { handle != nil } }
+}
+
+/// Reserved IPv4 space the gateway refuses to CONNECT to — read from the gateway itself
+/// (`cch_gateway_reserved_ipv4_ranges`, rust/cch-gateway/src/policy.rs). The Swift side keeps no copy.
+public enum ReservedIPv4 {
+    public struct Range: Equatable, Sendable, CustomStringConvertible {
+        public var network: UInt32
+        public var prefix: UInt8
+        public var mask: UInt32 { prefix == 0 ? 0 : UInt32.max << (32 - UInt32(prefix)) }
+        public var description: String {
+            "\(network >> 24).\(network >> 16 & 0xff).\(network >> 8 & 0xff).\(network & 0xff)/\(prefix)"
+        }
+    }
+
+    /// Process-lifetime table owned by the Rust library (no free needed).
+    public static let ranges: [Range] = {
+        let n = cch_gateway_reserved_ipv4_count()
+        guard n > 0, let p = cch_gateway_reserved_ipv4_ranges() else { return [] }
+        return UnsafeBufferPointer(start: p, count: n).map { Range(network: $0.network, prefix: $0.prefix) }
+    }()
+
+    /// Dotted-quad parse (strict: 4 decimal octets, no leading zeros). Non-IPv4 text is nil.
+    public static func parse(_ s: String) -> UInt32? {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var v: UInt32 = 0
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3, p.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  !(p.count > 1 && p.first == "0"), let o = UInt32(p), o <= 255 else { return nil }
+            v = v << 8 | o
+        }
+        return v
+    }
+
+    /// True for any address the gateway would refuse; unparsable text counts as reserved (fail closed).
+    public static func isReserved(_ s: String) -> Bool {
+        guard let ip = parse(s) else { return true }
+        return ranges.contains { ip & $0.mask == $0.network & $0.mask }
+    }
+}

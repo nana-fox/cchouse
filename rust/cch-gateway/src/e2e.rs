@@ -1,0 +1,924 @@
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    os::fd::OwnedFd,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use hickory_proto::{
+    op::{Message, MessageType},
+    rr::{RData, Record, rdata::A},
+};
+use smoltcp::wire::{
+    ArpOperation, EthernetFrame, EthernetProtocol, Icmpv4Packet, IpProtocol, Ipv4Packet,
+    TcpControl, TcpPacket, UdpPacket,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket, UnixDatagram},
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{
+    config::{DNS, LinkSpec, ProxyConfig},
+    gateway::{self, Change, Command, ProbeTiming, State},
+    link::{FrameLink, socket_pair},
+    testing::*,
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+const BUSINESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38471);
+const PENDING: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38472);
+const GUEST_DNS: SocketAddrV4 = SocketAddrV4::new(GW_IP, 53);
+const ECHO: &[u8] = b"cchouse-s1-echo";
+const QUERY: &[u8] =
+    b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02s1\x07invalid\x00\x00\x01\x00\x01";
+const HELD_ID: [u8; 2] = [9, 31];
+const CLOSE_AFTER_REPLY_ID: [u8; 2] = [9, 32];
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProxyEvent {
+    Connected(SocketAddrV4),
+    Echo(Vec<u8>),
+    Dns(Vec<u8>),
+    GuestDnsOpened,
+    // EOF or RST as seen by a live proxy peer, independent of the guest reset.
+    Closed(SocketAddrV4),
+}
+
+struct Proxy {
+    endpoint: SocketAddrV4,
+    events: mpsc::UnboundedReceiver<ProxyEvent>,
+    drop_probes: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl Proxy {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (send, events) = mpsc::unbounded_channel();
+        let drop_probes = Arc::new(AtomicBool::new(false));
+        let blackhole = Arc::clone(&drop_probes);
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, _) = accepted.unwrap();
+                        let events = send.clone();
+                        let blackhole = Arc::clone(&blackhole);
+                        connections.spawn(async move {
+                            let _ = serve(socket, events, blackhole).await;
+                        });
+                    }
+                    Some(_) = connections.join_next() => {}
+                }
+            }
+        });
+        Self {
+            endpoint,
+            events,
+            drop_probes,
+            task,
+        }
+    }
+
+    async fn expect(&mut self, matches: impl Fn(&ProxyEvent) -> bool) {
+        timeout(SECOND, async {
+            while let Some(event) = self.events.recv().await {
+                if matches(&event) {
+                    return;
+                }
+            }
+            panic!("proxy event channel closed");
+        })
+        .await
+        .expect("proxy event");
+    }
+
+    fn assert_only_probes(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            assert!(
+                matches!(event, ProxyEvent::Connected(DNS) | ProxyEvent::Closed(DNS)),
+                "unexpected proxy event {event:?}"
+            );
+        }
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve(
+    mut socket: TcpStream,
+    events: mpsc::UnboundedSender<ProxyEvent>,
+    blackhole: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let mut greeting = [0; 3];
+    socket.read_exact(&mut greeting).await?;
+    assert_eq!(greeting, [5, 1, 0]);
+    socket.write_all(&[5, 0]).await?;
+    let mut request = [0; 10];
+    socket.read_exact(&mut request).await?;
+    assert_eq!(&request[..4], &[5, 1, 0, 1]);
+    let addr = Ipv4Addr::new(request[4], request[5], request[6], request[7]);
+    let dst = SocketAddrV4::new(addr, u16::from_be_bytes([request[8], request[9]]));
+    let _ = events.send(ProxyEvent::Connected(dst));
+    if dst == PENDING {
+        assert!(
+            socket.read_u8().await.is_err(),
+            "pending CONNECT carried business bytes"
+        );
+        let _ = events.send(ProxyEvent::Closed(dst));
+        return Ok(());
+    }
+    assert!(
+        matches!(dst, BUSINESS | DNS),
+        "unexpected proxy destination {dst}"
+    );
+    socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let result = if dst == DNS {
+        let mut guest_dns = false;
+        let result = respond_dns(&mut socket, &events, &blackhole, &mut guest_dns).await;
+        if guest_dns {
+            let _ = events.send(ProxyEvent::Closed(DNS));
+        }
+        result
+    } else {
+        echo(&mut socket, &events).await
+    };
+    if dst != DNS {
+        let _ = events.send(ProxyEvent::Closed(dst));
+    }
+    result
+}
+
+async fn respond_dns(
+    socket: &mut TcpStream,
+    events: &mpsc::UnboundedSender<ProxyEvent>,
+    blackhole: &AtomicBool,
+    guest_dns: &mut bool,
+) -> io::Result<()> {
+    loop {
+        let len = socket.read_u16().await?;
+        let mut query = vec![0; usize::from(len)];
+        socket.read_exact(&mut query).await?;
+        let probe = query.starts_with(&[0, 0]);
+        if !probe {
+            if !*guest_dns {
+                let _ = events.send(ProxyEvent::GuestDnsOpened);
+                *guest_dns = true;
+            }
+            let _ = events.send(ProxyEvent::Dns(query.clone()));
+        }
+        if query.starts_with(&HELD_ID) || (probe && blackhole.load(Ordering::SeqCst)) {
+            let closure = socket.read_u8().await;
+            assert!(closure.is_err(), "held DNS handle still carried bytes");
+            return Ok(());
+        }
+        let mut answer = Message::from_vec(&query).unwrap().into_response();
+        let name = answer.queries[0].name();
+        if name.to_ascii() == "cache.invalid." {
+            answer.add_answer(Record::from_rdata(
+                name.clone(),
+                1,
+                RData::A(A(Ipv4Addr::new(1, 1, 1, 1))),
+            ));
+        }
+        let bytes = answer.to_vec().unwrap();
+        socket.write_u16(bytes.len().try_into().unwrap()).await?;
+        socket.write_all(&bytes).await?;
+        if probe || query.starts_with(&CLOSE_AFTER_REPLY_ID) {
+            socket.shutdown().await?;
+            return Ok(());
+        }
+    }
+}
+
+async fn echo(
+    socket: &mut TcpStream,
+    events: &mpsc::UnboundedSender<ProxyEvent>,
+) -> io::Result<()> {
+    let mut bytes = [0; 4096];
+    loop {
+        let len = socket.read(&mut bytes).await?;
+        if len == 0 {
+            return Ok(());
+        }
+        let _ = events.send(ProxyEvent::Echo(bytes[..len].to_vec()));
+        socket.write_all(&bytes[..len]).await?;
+    }
+}
+
+struct Harness {
+    nic: UnixDatagram,
+    commands: mpsc::UnboundedSender<Command>,
+    states: mpsc::UnboundedReceiver<State>,
+    task: JoinHandle<io::Result<()>>,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let (gateway, guest) = socket_pair().unwrap();
+        let link = FrameLink::unix_datagram(OwnedFd::from(gateway), LinkSpec::MTU).unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let nic = UnixDatagram::from_std(guest).unwrap();
+        let (commands, rx) = mpsc::unbounded_channel();
+        let (states, state_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(gateway::run_with_probe_timing(
+            link,
+            rx,
+            move |state| {
+                let _ = states.send(state);
+            },
+            ProbeTiming {
+                interval: Duration::from_millis(200),
+                timeout: Duration::from_millis(500),
+            },
+        ));
+        let mut h = Self {
+            nic,
+            commands,
+            states: state_rx,
+            task,
+        };
+        h.state(State::PausedDisconnected).await;
+        h.send(&arp(ArpOperation::Reply, GUEST_IP, GW_IP)).await;
+        h
+    }
+
+    fn submit(&self, change: Change) -> oneshot::Receiver<bool> {
+        let (done, reply) = oneshot::channel();
+        self.commands.send(Command { change, done }).unwrap();
+        reply
+    }
+
+    async fn command(&self, change: Change) {
+        assert!(
+            timeout(SECOND, self.submit(change)).await.unwrap().unwrap(),
+            "reset egress flush failed"
+        );
+    }
+
+    async fn configure(&mut self, endpoint: SocketAddrV4) {
+        self.command(Change::SetProxy(ProxyConfig {
+            endpoint,
+            auth: None,
+        }))
+        .await;
+    }
+
+    async fn state(&mut self, expected: State) {
+        let actual = timeout(SECOND, self.states.recv())
+            .await
+            .expect("state callback deadline");
+        assert_eq!(actual, Some(expected));
+    }
+
+    async fn send(&self, frame: &[u8]) {
+        assert_eq!(self.nic.send(frame).await.unwrap(), frame.len());
+    }
+
+    async fn until<T>(&self, parse: impl Fn(&[u8]) -> Option<T>) -> T {
+        timeout(SECOND, async {
+            let mut buf = [0; 1600];
+            loop {
+                let size = self.nic.recv(&mut buf).await.unwrap();
+                if let Some(result) = parse(&buf[..size]) {
+                    return result;
+                }
+            }
+        })
+        .await
+        .expect("Ethernet response within 1 second")
+    }
+
+    async fn tcp(&self, local_port: u16, remote: SocketAddrV4) -> Session {
+        self.send(&tcp(guest(local_port), remote, TcpControl::Syn, false))
+            .await;
+        let server_seq = self
+            .until(|frame| {
+                let t = get_tcp(frame, local_port)?;
+                assert!(!t.rst(), "SYN unexpectedly refused");
+                t.syn().then(|| t.seq_number().0.wrapping_add(1))
+            })
+            .await;
+        let session = Session {
+            local_port,
+            remote,
+            seq: 1001,
+            ack: server_seq,
+        };
+        session.send(self, &[]).await;
+        session
+    }
+
+    async fn refuses(&self, port: u16) {
+        self.send(&tcp(guest(port), BUSINESS, TcpControl::Syn, false))
+            .await;
+        self.until(|frame| {
+            let t = get_tcp(frame, port)?;
+            assert!(!t.syn(), "new TCP connection accepted while paused");
+            t.rst().then_some(())
+        })
+        .await;
+    }
+}
+
+struct Session {
+    local_port: u16,
+    remote: SocketAddrV4,
+    seq: i32,
+    ack: i32,
+}
+
+impl Session {
+    async fn send(&self, h: &Harness, bytes: &[u8]) {
+        let control = if bytes.is_empty() {
+            TcpControl::None
+        } else {
+            TcpControl::Psh
+        };
+        h.send(&tcp_segment(
+            guest(self.local_port),
+            self.remote,
+            control,
+            self.seq,
+            Some(self.ack),
+            bytes,
+        ))
+        .await;
+    }
+
+    async fn write(&mut self, h: &Harness, bytes: &[u8]) {
+        self.send(h, bytes).await;
+        self.seq = self.seq.wrapping_add(bytes.len().try_into().unwrap());
+    }
+
+    async fn receive(&mut self, h: &Harness, len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < len {
+            let expected = self.ack;
+            let data = h
+                .until(|frame| {
+                    let t = get_tcp(frame, self.local_port)?;
+                    assert!(!t.rst(), "stream was reset during echo");
+                    (t.seq_number().0 == expected && !t.payload().is_empty())
+                        .then(|| t.payload().to_vec())
+                })
+                .await;
+            self.ack = self.ack.wrapping_add(data.len().try_into().unwrap());
+            self.send(h, &[]).await;
+            out.extend(data);
+        }
+        out
+    }
+}
+
+async fn resets(h: &Harness, flows: &[&Session], pending_port: Option<u16>) {
+    let acknowledgments =
+        std::cell::RefCell::new(flows.iter().map(|flow| flow.ack).collect::<Vec<_>>());
+    let seen = std::cell::Cell::new(0);
+    h.until(|frame| {
+        for (index, flow) in flows.iter().enumerate() {
+            let Some(tcp) = get_tcp(frame, flow.local_port) else {
+                continue;
+            };
+            let expected = &mut acknowledgments.borrow_mut()[index];
+            if tcp.rst() {
+                assert_eq!(tcp.seq_number().0, *expected, "guest must accept the reset");
+                seen.set(seen.get() | (1 << index));
+            } else if tcp.seq_number().0 == *expected {
+                // In-flight TCP data or FIN precedes the reset on the guest link.
+                *expected = expected.wrapping_add(
+                    i32::try_from(tcp.payload().len()).unwrap() + i32::from(tcp.fin()),
+                );
+            }
+        }
+        if let Some(tcp) = pending_port.and_then(|port| get_tcp(frame, port)) {
+            assert!(!tcp.syn(), "proxy had not acknowledged CONNECT");
+            if tcp.rst() {
+                assert!(tcp.ack());
+                assert_eq!(tcp.ack_number().0, 1001);
+                seen.set(seen.get() | (1 << flows.len()));
+            }
+        }
+        let all = (1 << (flows.len() + usize::from(pending_port.is_some()))) - 1;
+        (seen.get() == all).then_some(())
+    })
+    .await;
+}
+
+fn ipv4(frame: &[u8], protocol: IpProtocol) -> Option<Ipv4Packet<&[u8]>> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(&frame[14..]).ok()?;
+    (ip.dst_addr() == GUEST_IP && ip.next_header() == protocol).then_some(ip)
+}
+
+fn get_tcp(frame: &[u8], port: u16) -> Option<TcpPacket<&[u8]>> {
+    let ip = ipv4(frame, IpProtocol::Tcp)?;
+    let tcp = TcpPacket::new_checked(
+        &frame[14 + usize::from(ip.header_len())..14 + usize::from(ip.total_len())],
+    )
+    .ok()?;
+    (tcp.dst_port() == port).then_some(tcp)
+}
+
+fn dns_wire(query: &[u8]) -> Vec<u8> {
+    let mut bytes = u16::try_from(query.len()).unwrap().to_be_bytes().to_vec();
+    bytes.extend(query);
+    bytes
+}
+
+async fn active(h: &Harness, port: u16) -> Session {
+    let mut session = h.tcp(port, BUSINESS).await;
+    for _ in 0..5 {
+        session.write(h, ECHO).await;
+        assert_eq!(session.receive(h, ECHO.len()).await, ECHO);
+    }
+    session
+}
+
+async fn held_queries(h: &Harness, proxy: &mut Proxy, tcp_port: u16) -> Session {
+    let mut held = QUERY.to_vec();
+    held[..2].copy_from_slice(&HELD_ID);
+    let mut tcp = h.tcp(tcp_port, GUEST_DNS).await;
+    tcp.write(h, &dns_wire(&held)).await;
+    h.send(&udp(guest(43000), GUEST_DNS, &held)).await;
+    for _ in 0..2 {
+        proxy
+            .expect(|event| matches!(event, ProxyEvent::Dns(q) if *q == held))
+            .await;
+    }
+    tcp
+}
+
+#[tokio::test]
+async fn gateway_only_proxy_and_filters() {
+    let mut proxy = Proxy::start().await;
+    println!("CCH_TEST_PROXY {}", proxy.endpoint);
+    let mut h = Harness::new().await;
+    h.refuses(41000).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut business = active(&h, 41001).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+
+    // UDP DNS to an arbitrary public IP must go to the gateway's fixed DNS via SOCKS5 TCP.
+    let requested = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53);
+    h.send(&udp(guest(41100), requested, QUERY)).await;
+    let answer = h
+        .until(|frame| {
+            let ip = ipv4(frame, IpProtocol::Udp)?;
+            (ip.src_addr() == *requested.ip()).then(|| {
+                UdpPacket::new_checked(ip.payload())
+                    .unwrap()
+                    .payload()
+                    .to_vec()
+            })
+        })
+        .await;
+    let answer = Message::from_vec(&answer).unwrap();
+    assert_eq!(answer.metadata.message_type, MessageType::Response);
+    assert_eq!(answer.metadata.id, 0x0123);
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Dns(q) if q == QUERY))
+        .await;
+
+    let mut tcp_dns = h.tcp(41002, requested).await;
+    tcp_dns.write(&h, &dns_wire(QUERY)).await;
+    let response = tcp_dns.receive(&h, QUERY.len() + 2).await;
+    assert_eq!(
+        Message::from_vec(&response[2..]).unwrap().metadata.id,
+        0x0123
+    );
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Dns(q) if q == QUERY))
+        .await;
+
+    let tcp_canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udp_canary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let v6_canary = UdpSocket::bind("[::1]:0").await.unwrap();
+    let local_tcp = tcp_canary.local_addr().unwrap().port();
+    let local_udp = udp_canary.local_addr().unwrap().port();
+    let reserved = [
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_tcp),
+        SocketAddrV4::new(Ipv4Addr::new(192, 168, 11, 12), 38471),
+        SocketAddrV4::new(Ipv4Addr::new(100, 64, 1, 2), 38471),
+        SocketAddrV4::new(Ipv4Addr::new(169, 254, 169, 254), 38471),
+        SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 38471),
+    ];
+    // Clear positive control records before verifying the negative cases.
+    while proxy.events.try_recv().is_ok() {}
+    for (i, dst) in reserved.into_iter().enumerate() {
+        h.send(&tcp(guest(41200 + i as u16), dst, TcpControl::Syn, false))
+            .await;
+        h.until(|frame| {
+            let ip = ipv4(frame, IpProtocol::Icmp)?;
+            let icmp = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+            (icmp.msg_code() == 13).then_some(())
+        })
+        .await;
+    }
+    for dst in [
+        SocketAddrV4::new(*BUSINESS.ip(), 443),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_udp),
+        SocketAddrV4::new(Ipv4Addr::new(192, 168, 11, 12), 53),
+        SocketAddrV4::new(GW_IP, 123),
+    ] {
+        h.send(&udp(guest(41401), dst, b"cchouse-s1-forbidden-udp"))
+            .await;
+        h.until(|frame| {
+            let ip = ipv4(frame, IpProtocol::Icmp)?;
+            let icmp = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+            (icmp.msg_code() == 3).then_some(())
+        })
+        .await;
+    }
+    h.send(&loopback_ipv6(v6_canary.local_addr().unwrap().port()))
+        .await;
+    let observed = tokio::select! {
+        _ = tcp_canary.accept() => "TCP direct",
+        _ = udp_canary.readable() => "UDP direct",
+        _ = v6_canary.readable() => "IPv6 direct",
+        _ = sleep(Duration::from_millis(100)) => "no direct canary traffic",
+    };
+    assert_eq!(observed, "no direct canary traffic");
+    proxy.assert_only_probes();
+    let outage = Instant::now();
+    proxy.drop_probes.store(true, Ordering::SeqCst);
+    resets(&h, &[&business, &tcp_dns], None).await;
+    h.state(State::PausedDisconnected).await;
+    h.refuses(41404).await;
+    assert!(outage.elapsed() < SECOND);
+    business.write(&h, b"post-outage").await;
+    h.send(&udp(guest(41405), requested, QUERY)).await;
+    sleep(Duration::from_millis(30)).await;
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(
+            matches!(
+                event,
+                ProxyEvent::Connected(DNS) | ProxyEvent::Closed(BUSINESS | DNS)
+            ),
+            "unexpected traffic during the outage: {event:?}"
+        );
+    }
+    println!(
+        "SOCKS positive controls: 5 TCP echoes, UDP and TCP DNS over CONNECT; blocked traffic: {observed}; outage revoked both guest flows"
+    );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+fn loopback_ipv6(port: u16) -> crate::link::Frame {
+    let bytes = b"cchouse-s1-forbidden-v6";
+    ethernet(GW_MAC, EthernetProtocol::Ipv6, 48 + bytes.len(), |buffer| {
+        buffer[0] = 0x60;
+        buffer[4..6].copy_from_slice(&(8 + u16::try_from(bytes.len()).unwrap()).to_be_bytes());
+        buffer[6] = 17;
+        buffer[7] = 64;
+        buffer[8..24]
+            .copy_from_slice(&std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).octets());
+        buffer[39] = 1;
+        buffer[40..42].copy_from_slice(&41402u16.to_be_bytes());
+        buffer[42..44].copy_from_slice(&port.to_be_bytes());
+        buffer[44..46].copy_from_slice(&(8 + u16::try_from(bytes.len()).unwrap()).to_be_bytes());
+        buffer[48..].copy_from_slice(bytes);
+        // IPv6 UDP checksum includes the pseudo-header. Carry-fold all 16-bit words.
+        let mut sum = 17 + 8 + u32::try_from(bytes.len()).unwrap();
+        for part in [&buffer[8..40], &buffer[40..]] {
+            for word in part.chunks(2) {
+                sum += u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)]));
+            }
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let checksum = !(sum as u16);
+        buffer[46..48].copy_from_slice(&checksum.to_be_bytes());
+    })
+}
+
+async fn udp_dns_round_trip(h: &Harness, port: u16, query: &[u8]) {
+    h.send(&udp(guest(port), GUEST_DNS, query)).await;
+    h.until(|frame| {
+        let ip = ipv4(frame, IpProtocol::Udp)?;
+        let packet = UdpPacket::new_checked(ip.payload()).ok()?;
+        if packet.dst_port() != port {
+            return None;
+        }
+        let answer = Message::from_vec(packet.payload()).unwrap();
+        assert_eq!(answer.metadata.message_type, MessageType::Response);
+        assert_eq!(answer.metadata.id.to_be_bytes(), query[..2]);
+        assert_eq!(
+            answer.metadata.response_code,
+            hickory_proto::op::ResponseCode::NoError
+        );
+        Some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gateway_dns_cache_hits_expires_and_is_discarded_on_reconfiguration() {
+    use hickory_proto::{
+        op::{OpCode, Query},
+        rr::{Name, RecordType},
+    };
+
+    fn query(id: u16) -> Vec<u8> {
+        let mut q = Message::new(id, MessageType::Query, OpCode::Query);
+        q.add_query(Query::query(
+            Name::from_ascii("cache.invalid.").unwrap(),
+            RecordType::A,
+        ));
+        q.to_vec().unwrap()
+    }
+
+    let mut first = Proxy::start().await;
+    let mut second = Proxy::start().await;
+    let mut h = Harness::new().await;
+    h.configure(first.endpoint).await;
+    h.state(State::Connected).await;
+
+    let cold = query(10);
+    udp_dns_round_trip(&h, 43301, &cold).await;
+    first
+        .expect(|event| *event == ProxyEvent::Dns(cold.clone()))
+        .await;
+    udp_dns_round_trip(&h, 43302, &query(11)).await;
+    first.assert_only_probes();
+
+    sleep(Duration::from_millis(1100)).await;
+    let expired = query(12);
+    udp_dns_round_trip(&h, 43303, &expired).await;
+    first
+        .expect(|event| *event == ProxyEvent::Dns(expired.clone()))
+        .await;
+
+    h.configure(second.endpoint).await;
+    h.state(State::PausedDisconnected).await;
+    h.state(State::Connected).await;
+    let changed = query(13);
+    udp_dns_round_trip(&h, 43304, &changed).await;
+    second
+        .expect(|event| *event == ProxyEvent::Dns(changed.clone()))
+        .await;
+
+    h.command(Change::Pause).await;
+    h.state(State::PausedDisconnected).await;
+    h.configure(second.endpoint).await;
+    h.state(State::Connected).await;
+    let resumed = query(14);
+    udp_dns_round_trip(&h, 43305, &resumed).await;
+    second
+        .expect(|event| *event == ProxyEvent::Dns(resumed.clone()))
+        .await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn gateway_reuses_dns_for_udp_and_tcp_reopens_and_revokes_idle_sockets() {
+    let mut proxy = Proxy::start().await;
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    udp_dns_round_trip(&h, 43101, QUERY).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::GuestDnsOpened)
+        .await;
+
+    let mut dns = h.tcp(43102, GUEST_DNS).await;
+    let mut second = QUERY.to_vec();
+    second[..2].copy_from_slice(&[9, 33]);
+    dns.write(&h, &dns_wire(&second)).await;
+    let reply = dns.receive(&h, QUERY.len() + 2).await;
+    let answer = Message::from_vec(&reply[2..]).unwrap();
+    assert_eq!(answer.metadata.id, 0x0921);
+    assert_eq!(
+        answer.metadata.response_code,
+        hickory_proto::op::ResponseCode::NoError
+    );
+    let mut exchanged = false;
+    while let Ok(event) = proxy.events.try_recv() {
+        assert_ne!(
+            event,
+            ProxyEvent::GuestDnsOpened,
+            "DNS/TCP failed to reuse the UDP query's upstream"
+        );
+        exchanged |= event == ProxyEvent::Dns(second.clone());
+    }
+    assert!(exchanged);
+
+    let mut closing = QUERY.to_vec();
+    closing[..2].copy_from_slice(&CLOSE_AFTER_REPLY_ID);
+    udp_dns_round_trip(&h, 43103, &closing).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::Closed(DNS))
+        .await;
+    udp_dns_round_trip(&h, 43104, QUERY).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::GuestDnsOpened)
+        .await;
+
+    let mut replacement = Proxy::start().await;
+    let start = Instant::now();
+    h.configure(replacement.endpoint).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::Closed(DNS))
+        .await;
+    assert!(
+        start.elapsed() < SECOND,
+        "old idle DNS pool survived switch"
+    );
+    h.state(State::PausedDisconnected).await;
+    h.state(State::Connected).await;
+
+    for (port, change, next) in [
+        (43105, Change::Pause, Some(replacement.endpoint)),
+        (43106, Change::Stop, None),
+    ] {
+        udp_dns_round_trip(&h, port, QUERY).await;
+        replacement
+            .expect(|event| *event == ProxyEvent::GuestDnsOpened)
+            .await;
+        let start = Instant::now();
+        h.command(change).await;
+        replacement
+            .expect(|event| *event == ProxyEvent::Closed(DNS))
+            .await;
+        assert!(
+            start.elapsed() < SECOND,
+            "idle DNS pool survived pause or stop"
+        );
+        h.state(State::PausedDisconnected).await;
+        if let Some(endpoint) = next {
+            h.configure(endpoint).await;
+            h.state(State::Connected).await;
+        }
+    }
+    h.task.await.unwrap().unwrap();
+    println!(
+        "guest UDP and TCP DNS shared one SOCKS5 lane; closed upstream reopened, idle lanes revoked at switch/pause/stop"
+    );
+}
+
+#[tokio::test]
+async fn gateway_revokes_live_tcp_and_both_dns_transports() {
+    for case in ["pause", "replacement", "shutdown", "probe-blackhole"] {
+        let mut proxy = Proxy::start().await;
+        let mut h = Harness::new().await;
+        h.configure(proxy.endpoint).await;
+        h.state(State::Connected).await;
+        let mut business = active(&h, 42001).await;
+        let dns = held_queries(&h, &mut proxy, 42002).await;
+        let pending_port = 42004;
+        h.send(&tcp(guest(pending_port), PENDING, TcpControl::Syn, false))
+            .await;
+        proxy
+            .expect(|event| *event == ProxyEvent::Connected(PENDING))
+            .await;
+        let replacement = Proxy::start().await;
+        let start = Instant::now();
+        let command = match case {
+            "pause" => Some(h.submit(Change::Pause)),
+            "replacement" => Some(h.submit(Change::SetProxy(ProxyConfig {
+                endpoint: replacement.endpoint,
+                auth: None,
+            }))),
+            "shutdown" => Some(h.submit(Change::Stop)),
+            _ => {
+                proxy.drop_probes.store(true, Ordering::SeqCst);
+                // Old data path remains open when only the health path blackholes.
+                business.write(&h, ECHO).await;
+                assert_eq!(business.receive(&h, ECHO.len()).await, ECHO);
+                None
+            }
+        };
+        resets(&h, &[&business, &dns], Some(pending_port)).await;
+        let reset_time = start.elapsed();
+        h.state(State::PausedDisconnected).await;
+        if let Some(command) = command {
+            assert!(timeout(SECOND, command).await.unwrap().unwrap(), "{case}");
+        }
+        let (tcp_closed, dns_closed, pending_closed) = (
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(0),
+            std::cell::Cell::new(false),
+        );
+        proxy
+            .expect(|event| {
+                match event {
+                    ProxyEvent::Closed(BUSINESS) => tcp_closed.set(true),
+                    ProxyEvent::Closed(DNS) => dns_closed.set(dns_closed.get() + 1),
+                    ProxyEvent::Closed(PENDING) => pending_closed.set(true),
+                    _ => {}
+                }
+                tcp_closed.get() && dns_closed.get() == 2 && pending_closed.get()
+            })
+            .await;
+        let settled = start.elapsed();
+        assert!(settled < SECOND, "{case} took {settled:?}");
+        println!(
+            "{case}: guest TCP, pending SYN and DNS RST at {reset_time:?}; state callback and four host sockets closed by {settled:?}"
+        );
+
+        match case {
+            "replacement" => {
+                h.state(State::Connected).await;
+                let _ = active(&h, 42003).await;
+            }
+            "shutdown" => {
+                h.task.await.unwrap().unwrap();
+                continue;
+            }
+            _ => {
+                let refused = Instant::now();
+                h.refuses(42003).await;
+                println!("{case}: fresh SYN rejected in {:?}", refused.elapsed());
+                business.write(&h, b"post-pause").await;
+                sleep(Duration::from_millis(30)).await;
+                proxy.assert_only_probes();
+            }
+        }
+        h.command(Change::Stop).await;
+        h.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gateway_reports_first_probe_timeout_and_accepts_reconfiguration() {
+    let mut proxy = Proxy::start().await;
+    proxy.drop_probes.store(true, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::Connected(DNS))
+        .await;
+
+    // The test proxy holds the first DNS response until the gateway times out.
+    // Harness::new has already consumed the initial paused state.
+    h.state(State::PausedDisconnected).await;
+    h.refuses(42104).await;
+    proxy.drop_probes.store(false, Ordering::SeqCst);
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn gateway_revokes_when_proxy_process_is_killed() {
+    let mut child = tokio::process::Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-socks.py"))
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut line = String::new();
+    timeout(
+        SECOND,
+        tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(stdout), &mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut h = Harness::new().await;
+    h.configure(line.trim().parse().unwrap()).await;
+    h.state(State::Connected).await;
+    let business = active(&h, 42101).await;
+    let dns = h.tcp(42102, GUEST_DNS).await;
+    let start = Instant::now();
+    child.start_kill().unwrap();
+    resets(&h, &[&business, &dns], None).await;
+    h.state(State::PausedDisconnected).await;
+    h.refuses(42103).await;
+    assert!(start.elapsed() < SECOND);
+    println!(
+        "SIGKILL: active TCP and idle guest DNS/TCP reset, paused state delivered and fresh SYN rejected by {:?}",
+        start.elapsed()
+    );
+    assert!(!child.wait().await.unwrap().success());
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}

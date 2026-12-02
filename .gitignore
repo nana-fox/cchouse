@@ -1,0 +1,20 @@
+# macOS / Xcode / Swift
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Rust
+target/
+
+# VM disks & downloaded images
+*.raw
+*.img
+*.qcow2
+*.tar.xz
+*.iso
+.spike-cache/
+app/.cache/
+.runtime-qa*/

@@ -1,0 +1,285 @@
+import AppKit
+import CCHCore
+import Combine
+import SwiftUI
+
+/// Single window + main menu + menu bar extra. Closing the window keeps the app (and VMs) alive.
+@MainActor
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    static weak var shared: AppDelegate?
+
+    private(set) var model: AppModel!
+    private(set) var window: NSWindow?
+    private var statusItem: NSStatusItem?
+    private var statusMenu = NSMenu()
+    private var cancellables: Set<AnyCancellable> = []
+    private var quitting = false
+    private var signals: TerminationSignals?
+
+    public override init() {
+        super.init()
+        AppDelegate.shared = self
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Old cchouse-cli data (or any unmarked, non-empty root) is never read or written: refuse to start.
+        let paths = CCHPaths.resolve()
+        do {
+            try DataLayout.prepare(paths.root)
+        } catch {
+            refuseDataRoot(paths, error)
+            return
+        }
+        // Single instance per CCHOUSE_HOME: a second copy would boot the same disk.raw twice.
+        if ControlServer.isLive(paths.controlSocket.path) {
+            let me = ProcessInfo.processInfo.processIdentifier
+            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.cchouse.app")
+                .first { $0.processIdentifier != me }?.activate()
+            NSApp.terminate(nil)
+            return
+        }
+        // The model re-checks the root itself (it may have changed since); a refusal there is fatal too.
+        do {
+            model = try AppModel(paths: paths)
+        } catch is InstanceLock.Busy {
+            // Another cchouse owns this data root (raced past the control.sock check): hand over, touch nothing.
+            let me = ProcessInfo.processInfo.processIdentifier
+            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.cchouse.app")
+                .first { $0.processIdentifier != me }?.activate()
+            NSApp.terminate(nil)
+            return
+        } catch {
+            refuseDataRoot(paths, error)
+            return
+        }
+        installTerminationSignals()
+        NSApp.mainMenu = buildMainMenu()
+        buildWindow()
+        buildStatusItem()
+        model.anyChange
+            .throttle(for: .milliseconds(200), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] in self?.refreshStatusItem() }
+            .store(in: &cancellables)
+        refreshStatusItem()
+        showMainWindow()
+    }
+
+    private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
+        NSLog("cchouse: refusing data root \(paths.root.path): \(error)")
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "cchouse 无法使用这个数据目录"
+        alert.informativeText = "\(error)"
+        alert.addButton(withTitle: "退出")
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) { model?.shutdownControl() }
+
+    /// `kill`, logout and launchd send SIGTERM; by default that kills the process with VMs mid-write.
+    /// The first SIGTERM/SIGINT stops every account gracefully, then quits; a second signal, or the
+    /// watchdog after `quitGrace` seconds, kills Xray and exits at once. Both run off the main thread,
+    /// so a busy main thread can never keep the process (and its xray / VirtualMachine.xpc) alive.
+    nonisolated static let quitGrace: TimeInterval = 20 // > AccountRuntime.stop's 12 s hard-stop fallback
+
+    private func installTerminationSignals() {
+        let grace = Self.quitGrace
+        let s = TerminationSignals(grace: grace, graceful: {
+            DispatchQueue.main.async { MainActor.assumeIsolated { AppDelegate.shared?.quitFromSignal() } }
+        }, force: {
+            NSLog("cchouse: forced exit (second signal or graceful quit exceeded \(Int(grace)) s)")
+            TerminationSignals.forceExit()
+        })
+        s.install()
+        signals = s
+    }
+
+    /// Never `NSApp.terminate` with VMs running from here: this runs inside a main-queue block, and
+    /// `.terminateLater` would spin AppKit's nested run loop *inside* that block — the serial main
+    /// queue could then never drain again (stop timeouts, guestDidStop, the stopAll completion all
+    /// starve), which is exactly the SIGTERM hang. Stop first; terminate once nothing is running.
+    func quitFromSignal() {
+        guard !quitting else { return }
+        quitting = true
+        guard let model, !model.runtimes.allSatisfy({ $0.vmState == .stopped }) else { NSApp.terminate(nil); return }
+        model.stopAll { NSApp.terminate(nil) } // quitting → applicationShouldTerminate says .terminateNow
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    /// Quit shuts every online account down gracefully first.
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !quitting else { return .terminateNow }
+        quitting = true
+        guard let model else { return .terminateNow }
+        if model.runtimes.allSatisfy({ $0.vmState == .stopped }) { return .terminateNow }
+        model.stopAll { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
+    // MARK: window
+
+    private func buildWindow() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.title = "cchouse"
+        w.appearance = NSAppearance(named: .aqua)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.isReleasedWhenClosed = false
+        w.minSize = NSSize(width: 940, height: 600)
+        w.delegate = self
+        w.contentView = NSHostingView(rootView: RootView().environmentObject(model))
+        if let frame = model.global.windowFrame { w.setFrame(from: frame) } else { w.center() }
+        w.setFrameAutosaveName("cchouse.main")
+        window = w
+    }
+
+    func showMainWindow() {
+        guard let w = window else { return }
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        model.global.windowFrame = window?.frameDescriptor
+        model.store.saveState(model.global)
+    }
+
+    // MARK: main menu
+
+    private func buildMainMenu() -> NSMenu {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let app = NSMenu(title: "cchouse")
+        app.addItem(withTitle: "关于 cchouse", action: #selector(about), keyEquivalent: "").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "隐藏 cchouse", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(.separator())
+        app.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = app
+        main.addItem(appItem)
+
+        // Text fields and the SwiftTerm terminal rely on the responder-chain edit actions.
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let acctItem = NSMenuItem()
+        let acct = NSMenu(title: "账号")
+        acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
+        acctItem.submenu = acct
+        main.addItem(acctItem)
+
+        let winItem = NSMenuItem()
+        let win = NSMenu(title: "窗口")
+        win.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        win.addItem(withTitle: "cchouse 主窗口", action: #selector(showMain), keyEquivalent: "0").target = self
+        winItem.submenu = win
+        main.addItem(winItem)
+        NSApp.windowsMenu = win
+        return main
+    }
+
+    @objc private func about() { model.showToast("cchouse 1.0 · Apple Silicon 原生版"); showMainWindow() }
+    @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
+    @objc private func newAccount() { showMainWindow(); model.sheet = .newAccount(prefill: nil) }
+    @objc private func showMain() { showMainWindow() }
+
+    // MARK: menu bar extra
+
+    private func buildStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusMenu.delegate = self
+        item.menu = statusMenu
+        statusItem = item
+    }
+
+    private func refreshStatusItem() {
+        guard let button = statusItem?.button, let model else { return }
+        let text: String, color: NSColor
+        if let d = model.firstDisconnected {
+            text = "\(d.config.displayName) 已暂停联网"; color = Palette.redNS
+        } else {
+            let n = model.onlineCount
+            text = "\(n) 个账号在线"; color = n > 0 ? Palette.greenNS : Palette.grayNS
+        }
+        let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 9)])
+        s.append(NSAttributedString(string: text, attributes: [.font: NSFont.menuBarFont(ofSize: 0)]))
+        button.attributedTitle = s
+    }
+
+    /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 退出. Never offers a direct-network bypass.
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        if model.runtimes.isEmpty {
+            let none = NSMenuItem(title: "暂无账号", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+        for rt in model.runtimes {
+            let item = NSMenuItem(title: rt.config.displayName, action: #selector(openAccount(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = rt.id.rawValue
+            let color: NSColor = rt.showsDisconnect ? Palette.redNS
+                : (rt.phase == .stopped || rt.mode == .offline ? Palette.grayNS
+                    : (rt.mode == .hostDirect ? Palette.amberNS : Palette.greenNS))
+            item.image = Self.dot(color)
+            let detail = rt.showsDisconnect ? "已暂停" : (rt.phase == .stopped ? "已关机"
+                : (rt.mode == .hostDirect ? "本机网络" : (rt.mode == .offline ? "离线" : (rt.config.lastProbe?.location ?? "在线"))))
+            let title = NSMutableAttributedString(string: rt.config.displayName + "   ")
+            title.append(NSAttributedString(string: detail, attributes: [.foregroundColor: NSColor.secondaryLabelColor,
+                                                                          .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)]))
+            item.attributedTitle = title
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "打开 cchouse", action: #selector(showMain), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    }
+
+    @objc private func openAccount(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let id = AccountID(raw) else { return }
+        showMainWindow()
+        model.selectedID = id
+        model.setTab(.browser)
+    }
+
+    static func dot(_ color: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 8, height: 8), flipped: false) { r in
+            color.setFill(); NSBezierPath(ovalIn: r).fill(); return true
+        }
+    }
+}
+
+/// Entry point used by the `cchouse` executable.
+@MainActor
+public func runCCHouse() {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.regular)
+    app.appearance = NSAppearance(named: .aqua) // the design is light-only
+    withExtendedLifetime(delegate) { app.run() }
+}

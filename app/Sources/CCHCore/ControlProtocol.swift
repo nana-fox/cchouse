@@ -1,0 +1,191 @@
+import CryptoKit
+import Foundation
+
+/// `run/control.sock` protocol (storage-layout.md §4): one JSON request line per connection,
+/// one JSON response line; `attach` / `ssh_proxy` then upgrade the same socket to PTY frames / raw bytes.
+public enum ControlRequest: Equatable, Sendable {
+    case list
+    case start(AccountID)
+    case stop(AccountID)
+    /// `cwd` is the caller's host directory (CLI) or a guest path; the app maps host paths onto shared folders.
+    case attach(AccountID, cols: Int, rows: Int, cwd: String?, exec: [String])
+    case sshProxy(AccountID)
+    /// Integration checks (scripts/m1-gate.sh L2): host → guest `clipboard_set` over vsock 1024.
+    case guestClipboardSet(AccountID, text: String)
+    /// Waits for the guest's next `clipboard_changed` event; the reply carries only sha256 + byte count.
+    case guestClipboardWait(AccountID, timeoutMs: Int)
+    /// `cch claude` / `cch use`: read or change the persisted default account (state.json).
+    case getDefault
+    case setDefault(AccountID)
+
+    /// guest_clipboard_set is a probe, not a transfer channel.
+    public static let maxProbeClipboardBytes = 4096
+
+    public var cmd: String {
+        switch self {
+        case .list: return "list"
+        case .start: return "start"
+        case .stop: return "stop"
+        case .attach: return "attach"
+        case .sshProxy: return "ssh_proxy"
+        case .guestClipboardSet: return "guest_clipboard_set"
+        case .guestClipboardWait: return "guest_clipboard_wait"
+        case .getDefault: return "get_default"
+        case .setDefault: return "set_default"
+        }
+    }
+
+    public var account: AccountID? {
+        switch self {
+        case .list, .getDefault: return nil
+        case .start(let a), .stop(let a), .sshProxy(let a), .setDefault(let a): return a
+        case .attach(let a, _, _, _, _): return a
+        case .guestClipboardSet(let a, _), .guestClipboardWait(let a, _): return a
+        }
+    }
+
+    public func line() -> Data {
+        var obj: [String: Any] = ["cmd": cmd]
+        if let a = account { obj["account"] = a.rawValue }
+        if case .attach(_, let cols, let rows, let cwd, let exec) = self {
+            obj["cols"] = cols; obj["rows"] = rows; obj["cwd"] = cwd ?? NSNull(); obj["exec"] = exec
+        }
+        if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
+        if case .guestClipboardWait(_, let ms) = self { obj["timeout_ms"] = ms }
+        var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+        data.append(0x0A)
+        return data
+    }
+
+    public enum ParseError: Error, Equatable, CustomStringConvertible {
+        case badJSON, unknownCommand(String), badAccount, badArgs(String)
+        public var description: String {
+            switch self {
+            case .badJSON: return "bad json"
+            case .unknownCommand(let c): return "unknown cmd \(c)"
+            case .badAccount: return "invalid account id"
+            case .badArgs(let s): return s
+            }
+        }
+    }
+
+    public static func parse(_ line: Data) -> Result<ControlRequest, ParseError> {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let cmd = obj["cmd"] as? String else {
+            return .failure(.badJSON)
+        }
+        if cmd == "list" { return .success(.list) }
+        if cmd == "get_default" { return .success(.getDefault) }
+        guard let raw = obj["account"] as? String, let id = AccountID(raw) else { return .failure(.badAccount) }
+        switch cmd {
+        case "start": return .success(.start(id))
+        case "stop": return .success(.stop(id))
+        case "ssh_proxy": return .success(.sshProxy(id))
+        case "set_default": return .success(.setDefault(id))
+        case "attach":
+            let cols = obj["cols"] as? Int ?? 80, rows = obj["rows"] as? Int ?? 24
+            guard (1...1000).contains(cols), (1...1000).contains(rows) else { return .failure(.badArgs("bad size")) }
+            let exec = obj["exec"] as? [String] ?? []
+            return .success(.attach(id, cols: cols, rows: rows, cwd: obj["cwd"] as? String, exec: exec))
+        case "guest_clipboard_set":
+            guard let text = obj["text"] as? String, !text.isEmpty, text.utf8.count <= maxProbeClipboardBytes else {
+                return .failure(.badArgs("text must be 1…\(maxProbeClipboardBytes) bytes"))
+            }
+            return .success(.guestClipboardSet(id, text: text))
+        case "guest_clipboard_wait":
+            let ms = obj["timeout_ms"] as? Int ?? 10_000
+            guard (100...60_000).contains(ms) else { return .failure(.badArgs("timeout_ms must be 100…60000")) }
+            return .success(.guestClipboardWait(id, timeoutMs: ms))
+        default:
+            return .failure(.unknownCommand(cmd))
+        }
+    }
+}
+
+/// `guest_clipboard_wait` answers with this digest so the clipboard text never crosses the socket.
+public enum GuestClipboardDigest {
+    public static func sha256Hex(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// The user-visible states (no 休眠).
+public enum AccountPhase: String, Codable, Sendable, Equatable {
+    case online
+    case stopped
+    case pausedDisconnected = "paused_disconnected"
+    /// Running in `offline` mode: the VM is up, but it has no network by design.
+    case offline
+
+    public var label: String {
+        switch self {
+        case .online: return "在线"
+        case .stopped: return "已关机"
+        case .pausedDisconnected: return "已暂停联网"
+        case .offline: return "离线"
+        }
+    }
+}
+
+public struct AccountSummary: Codable, Equatable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var state: AccountPhase
+
+    public init(id: String, displayName: String, state: AccountPhase) { self.id = id; self.displayName = displayName; self.state = state }
+
+    enum CodingKeys: String, CodingKey { case id, displayName = "display_name", state }
+}
+
+public enum ControlResponse {
+    public static func ok(_ extra: [String: Any] = [:]) -> Data {
+        var obj = extra; obj["ok"] = true
+        return encode(obj)
+    }
+
+    public static func error(_ message: String, code: String? = nil) -> Data {
+        var obj: [String: Any] = ["ok": false, "error": message]
+        if let code { obj["code"] = code }
+        return encode(obj)
+    }
+
+    /// `get_default` / `set_default` reply: `{"ok":true,"account":id|null,"display_name":...}`.
+    public static func defaultAccount(_ summary: AccountSummary?) -> Data {
+        ok(["account": summary?.id ?? NSNull(), "display_name": summary?.displayName ?? NSNull()])
+    }
+
+    public static func list(_ accounts: [AccountSummary]) -> Data {
+        let arr = accounts.map { ["id": $0.id, "display_name": $0.displayName, "state": $0.state.rawValue] }
+        return ok(["accounts": arr])
+    }
+
+    private static func encode(_ obj: [String: Any]) -> Data {
+        var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{\"ok\":false}".utf8)
+        data.append(0x0A)
+        return data
+    }
+
+    public struct Parsed: Sendable {
+        public var ok: Bool
+        public var error: String?
+        public var code: String?
+        public var accounts: [AccountSummary]
+        /// `get_default` / `set_default` result.
+        public var account: String?
+        public var displayName: String?
+        /// `attach` result: the guest working directory, nil when the host cwd is not shared.
+        public var cwd: String?
+    }
+
+    public static func parse(_ line: Data) -> Parsed? {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+        var accounts: [AccountSummary] = []
+        for a in obj["accounts"] as? [[String: Any]] ?? [] {
+            if let id = a["id"] as? String, let s = a["state"] as? String, let st = AccountPhase(rawValue: s) {
+                accounts.append(AccountSummary(id: id, displayName: a["display_name"] as? String ?? id, state: st))
+            }
+        }
+        return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
+                      accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
+                      cwd: obj["cwd"] as? String)
+    }
+}

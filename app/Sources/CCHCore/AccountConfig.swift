@@ -1,0 +1,261 @@
+import Foundation
+
+/// How an account's VM reaches the network (M2a). Upgrades are one-way toward `fixed_node`.
+public enum NetworkMode: String, Codable, Sendable, CaseIterable {
+    /// Zero-direct gateway + fixed proxy node (the only isolated mode).
+    case fixedNode = "fixed_node"
+    /// Gateway NIC present but never armed: no outside connectivity at all.
+    case offline
+    /// VZNAT through the Mac's own network. Isolates files/environment only, not the egress IP.
+    case hostDirect = "host_direct"
+
+    /// offline → fixed_node (hot) and host_direct → fixed_node (restart) only; never back.
+    public static func canTransition(from: NetworkMode, to: NetworkMode) -> Bool {
+        from == to || to == .fixedNode
+    }
+
+    /// Whether switching needs a VM restart (NIC type changes).
+    public static func needsRestart(from: NetworkMode, to: NetworkMode) -> Bool {
+        (from == .hostDirect) != (to == .hostDirect)
+    }
+}
+
+/// `accounts/<id>/config.json` (storage-layout.md §2). Never holds secrets.
+public struct AccountConfig: Codable, Equatable, Sendable {
+    public struct Proxy: Codable, Equatable, Sendable {
+        /// `single` or `two_hop`.
+        public var mode: String
+        public var proto: String
+        public var endpointLabel: String
+        public var keychainRef: String
+
+        public init(mode: String, proto: String, endpointLabel: String, keychainRef: String) {
+            self.mode = mode; self.proto = proto; self.endpointLabel = endpointLabel; self.keychainRef = keychainRef
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case mode, proto = "protocol", endpointLabel = "endpoint_label", keychainRef = "keychain_ref"
+        }
+    }
+
+    public struct Probe: Codable, Equatable, Sendable {
+        public var ip: String
+        public var location: String
+        public var isp: String
+        public var latencyMs: Int
+        public var checkedAt: Date
+
+        public init(ip: String, location: String, isp: String, latencyMs: Int, checkedAt: Date) {
+            self.ip = ip; self.location = location; self.isp = isp; self.latencyMs = latencyMs; self.checkedAt = checkedAt
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case ip, location, isp, latencyMs = "latency_ms", checkedAt = "checked_at"
+        }
+    }
+
+    public struct SharedFolder: Codable, Equatable, Sendable, Identifiable {
+        public var id: String
+        /// realpath(3) of the approved directory.
+        public var hostPath: String
+        public var guestMount: String
+        public var readOnly: Bool
+        /// Identity (st_dev / st_ino) of the directory the user approved. Re-checked at every boot and
+        /// hot-mount; a mismatch (replaced dir, swapped symlink) refuses the mount until re-approved.
+        /// Absent in configs written before M1b → treated as "needs re-authorization".
+        public var hostDev: UInt64?
+        public var hostIno: UInt64?
+        /// The user explicitly accepted a sensitive-folder warning for this exact directory.
+        public var sensitiveAck: Bool
+
+        public init(id: String, hostPath: String, guestMount: String, readOnly: Bool = false,
+                    identity: FolderIdentity? = nil, sensitiveAck: Bool = false) {
+            self.id = id; self.hostPath = hostPath; self.guestMount = guestMount; self.readOnly = readOnly
+            self.hostDev = identity?.dev; self.hostIno = identity?.ino; self.sensitiveAck = sensitiveAck
+        }
+
+        /// Directory name under the share root (the VZMultipleDirectoryShare key / guest alias).
+        public var shareName: String { (guestMount as NSString).lastPathComponent }
+
+        /// The same folder under another share root (`/mnt/share` ↔ `/home/claude/share`); other paths unchanged.
+        public func rooted(at root: String) -> SharedFolder {
+            var f = self
+            f.guestMount = FolderPolicy.reroot(guestMount, to: root)
+            return f
+        }
+
+        public var identity: FolderIdentity? {
+            guard let d = hostDev, let i = hostIno else { return nil }
+            return FolderIdentity(dev: d, ino: i)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id, hostPath = "host_path", guestMount = "guest_mount", readOnly = "read_only"
+            case hostDev = "host_dev", hostIno = "host_ino", sensitiveAck = "sensitive_ack"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            hostPath = try c.decode(String.self, forKey: .hostPath)
+            // Re-rooted for the account's disk by AccountConfig (`shareRoot`), never unconditionally.
+            guestMount = try c.decode(String.self, forKey: .guestMount)
+            readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+            hostDev = try c.decodeIfPresent(UInt64.self, forKey: .hostDev)
+            hostIno = try c.decodeIfPresent(UInt64.self, forKey: .hostIno)
+            sensitiveAck = try c.decodeIfPresent(Bool.self, forKey: .sensitiveAck) ?? false
+        }
+
+        /// Contract keys always; the M1b extension keys only when they carry information.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(hostPath, forKey: .hostPath)
+            try c.encode(guestMount, forKey: .guestMount)
+            try c.encode(readOnly, forKey: .readOnly)
+            try c.encodeIfPresent(hostDev, forKey: .hostDev)
+            try c.encodeIfPresent(hostIno, forKey: .hostIno)
+            if sensitiveAck { try c.encode(true, forKey: .sensitiveAck) }
+        }
+    }
+
+    public var id: AccountID
+    public var displayName: String
+    public var macAddress: String
+    public var cpus: Int
+    public var memoryMiB: Int
+    public var network: NetworkMode
+    /// Present only in `fixed_node` mode.
+    public var proxy: Proxy?
+    public var lastProbe: Probe?
+    public var sharedFolders: [SharedFolder]
+    public var clipboardSync: Bool
+    public var createdAt: Date
+    public var machineIdB64: String
+    /// What the account's *cloned disk* supports (copied from the base manifest at create / reset).
+    /// Empty for accounts cloned from a pre-M2a base: legacy `/mnt/share/<name>` paths, no host_direct.
+    public var guestCapabilities: Set<GuestCapability>
+
+    /// Where shared folders appear in this account's guest: `~/share` with `share_bind`, else `/mnt/share`.
+    public var shareRoot: String {
+        guestCapabilities.contains(.shareBind) ? FolderPolicy.guestShareRoot : FolderPolicy.guestRoot
+    }
+
+    public init(id: AccountID, displayName: String, macAddress: String, cpus: Int, memoryMiB: Int,
+                network: NetworkMode = .fixedNode, proxy: Proxy?, lastProbe: Probe? = nil, sharedFolders: [SharedFolder] = [],
+                clipboardSync: Bool = true, createdAt: Date = Date(), machineIdB64: String,
+                guestCapabilities: Set<GuestCapability> = []) {
+        self.id = id; self.displayName = displayName; self.macAddress = macAddress; self.cpus = cpus
+        self.memoryMiB = memoryMiB; self.network = network; self.proxy = proxy; self.lastProbe = lastProbe
+        self.sharedFolders = sharedFolders; self.clipboardSync = clipboardSync
+        self.createdAt = createdAt; self.machineIdB64 = machineIdB64
+        self.guestCapabilities = guestCapabilities
+        self.sharedFolders = sharedFolders.map { $0.rooted(at: shareRoot) }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, displayName = "display_name", macAddress = "mac_address", cpus, memoryMiB = "memory_mib"
+        case network, proxy, lastProbe = "last_probe", sharedFolders = "shared_folders", clipboardSync = "clipboard_sync"
+        case createdAt = "created_at", machineIdB64 = "machine_id_b64", guestCapabilities = "guest_capabilities"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(AccountID.self, forKey: .id)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? id.rawValue
+        macAddress = try c.decode(String.self, forKey: .macAddress)
+        cpus = try c.decode(Int.self, forKey: .cpus)
+        memoryMiB = try c.decode(Int.self, forKey: .memoryMiB)
+        // Configs written before M2a have no `network` block: they are fixed-node accounts.
+        network = try c.decodeIfPresent(NetworkBlock.self, forKey: .network)?.mode ?? .fixedNode
+        proxy = try c.decodeIfPresent(Proxy.self, forKey: .proxy)
+        if network == .fixedNode && proxy == nil {
+            throw DecodingError.keyNotFound(CodingKeys.proxy, .init(codingPath: c.codingPath, debugDescription: "fixed_node requires proxy"))
+        }
+        lastProbe = try c.decodeIfPresent(Probe.self, forKey: .lastProbe)
+        sharedFolders = try c.decodeIfPresent([SharedFolder].self, forKey: .sharedFolders) ?? []
+        clipboardSync = try c.decodeIfPresent(Bool.self, forKey: .clipboardSync) ?? true
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date(timeIntervalSince1970: 0)
+        // Generated on first boot when absent (the storage-layout.md §2 example omits it).
+        machineIdB64 = try c.decodeIfPresent(String.self, forKey: .machineIdB64) ?? ""
+        // Unknown capability names (a newer app wrote them) are ignored, never fatal.
+        guestCapabilities = Set((try c.decodeIfPresent([String].self, forKey: .guestCapabilities) ?? []).compactMap(GuestCapability.init))
+        let root = shareRoot
+        sharedFolders = sharedFolders.map { $0.rooted(at: root) }
+    }
+
+    private struct NetworkBlock: Codable { var mode: NetworkMode }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(displayName, forKey: .displayName)
+        try c.encode(macAddress, forKey: .macAddress)
+        try c.encode(cpus, forKey: .cpus)
+        try c.encode(memoryMiB, forKey: .memoryMiB)
+        try c.encode(NetworkBlock(mode: network), forKey: .network)
+        try c.encodeIfPresent(proxy, forKey: .proxy)
+        try c.encodeIfPresent(lastProbe, forKey: .lastProbe)
+        try c.encode(sharedFolders, forKey: .sharedFolders)
+        try c.encode(clipboardSync, forKey: .clipboardSync)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(machineIdB64, forKey: .machineIdB64)
+        if !guestCapabilities.isEmpty { try c.encode(guestCapabilities.map(\.rawValue).sorted(), forKey: .guestCapabilities) }
+    }
+
+    public static func keychainRef(for id: AccountID) -> String { "cchouse.proxy.\(id.rawValue)" }
+
+    public static let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+
+    public static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
+    public func encoded() throws -> Data { try AccountConfig.encoder.encode(self) }
+    public static func decode(_ data: Data) throws -> AccountConfig { try decoder.decode(AccountConfig.self, from: data) }
+}
+
+/// VM size presets from the preferences sheet (轻量 / 标准).
+public enum SizeTier: String, Codable, Sendable, CaseIterable {
+    case light, standard
+    public var cpus: Int { self == .light ? 2 : 4 }
+    public var memoryMiB: Int { self == .light ? 3072 : 6144 }
+    public var label: String { self == .light ? "轻量" : "标准" }
+}
+
+/// Global `state.json`.
+public struct GlobalState: Codable, Equatable, Sendable {
+    public var selectedAccount: AccountID?
+    public var defaultTier: SizeTier
+    public var clipboardSync: Bool
+    public var windowFrame: String?
+    /// Target of `cch claude` (M2a).
+    public var defaultAccount: AccountID?
+
+    public init(selectedAccount: AccountID? = nil, defaultTier: SizeTier = .light, clipboardSync: Bool = true,
+                windowFrame: String? = nil, defaultAccount: AccountID? = nil) {
+        self.selectedAccount = selectedAccount; self.defaultTier = defaultTier
+        self.clipboardSync = clipboardSync; self.windowFrame = windowFrame; self.defaultAccount = defaultAccount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case selectedAccount = "selected_account", defaultTier = "default_tier"
+        case clipboardSync = "clipboard_sync", windowFrame = "window_frame", defaultAccount = "default_account"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selectedAccount = try? c.decodeIfPresent(AccountID.self, forKey: .selectedAccount)
+        defaultTier = (try? c.decodeIfPresent(SizeTier.self, forKey: .defaultTier)) ?? .light
+        clipboardSync = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardSync)) ?? true
+        windowFrame = try? c.decodeIfPresent(String.self, forKey: .windowFrame)
+        defaultAccount = try? c.decodeIfPresent(AccountID.self, forKey: .defaultAccount)
+    }
+}

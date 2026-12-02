@@ -1,0 +1,214 @@
+import CCHCore
+import Darwin
+import Foundation
+import Virtualization
+
+enum VsockPort {
+    static let control: UInt32 = 1024
+    static let pty: UInt32 = 1025
+    static let ssh: UInt32 = 1026
+}
+
+/// Opens vsock connections to `cch-guestd`. Must be used on the VM's queue (main).
+@MainActor
+enum Vsock {
+    static func connect(_ vm: VZVirtualMachine, port: UInt32, completion: @escaping (Result<VZVirtioSocketConnection, Error>) -> Void) {
+        guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else {
+            completion(.failure(NSError(domain: "cchouse", code: 1, userInfo: [NSLocalizedDescriptionKey: "no vsock device"])))
+            return
+        }
+        dev.connect(toPort: port) { completion($0) }
+    }
+
+    /// Retries until the guest daemon listens (boot) or `attempts` run out.
+    static func connectRetrying(_ vm: VZVirtualMachine, port: UInt32, attempts: Int = 120, delay: TimeInterval = 0.5,
+                                completion: @escaping (Result<VZVirtioSocketConnection, Error>) -> Void) {
+        connect(vm, port: port) { r in
+            switch r {
+            case .success: completion(r)
+            case .failure where attempts > 1 && vm.state == .running:
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    connectRetrying(vm, port: port, attempts: attempts - 1, delay: delay, completion: completion)
+                }
+            case .failure: completion(r)
+            }
+        }
+    }
+}
+
+/// Full-duplex byte copy between two fds on dedicated threads; half-closes on EOF, calls `done` once.
+final class FDBridge {
+    private let a: Int32, b: Int32
+    private let keepAlive: [AnyObject]
+    private let lock = NSLock()
+    private var finished = 0
+    private let done: () -> Void
+
+    init(_ a: Int32, _ b: Int32, keepAlive: [AnyObject] = [], done: @escaping () -> Void) {
+        self.a = a; self.b = b; self.keepAlive = keepAlive; self.done = done
+    }
+
+    func start() {
+        Thread.detachNewThread { [self] in pump(from: a, to: b) }
+        Thread.detachNewThread { [self] in pump(from: b, to: a) }
+    }
+
+    private func pump(from src: Int32, to dst: Int32) {
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        outer: while true {
+            let n = read(src, &buf, buf.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            var off = 0
+            while off < n {
+                let w = buf.withUnsafeBytes { write(dst, $0.baseAddress! + off, n - off) }
+                if w < 0 && errno == EINTR { continue }
+                if w <= 0 { break outer }
+                off += w
+            }
+        }
+        shutdown(dst, SHUT_WR)
+        lock.lock(); finished += 1; let all = finished == 2; lock.unlock()
+        if all { done() }
+        else {
+            // The other direction may be blocked on a peer that never closes; force it after a grace period.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
+                // Under the lock: once finished hits 2, `done` may close both fds and the numbers
+                // can be reused, so a late shutdown must never run outside this check.
+                lock.lock(); defer { lock.unlock() }
+                if finished < 2 { shutdown(a, SHUT_RDWR); shutdown(b, SHUT_RDWR) }
+            }
+        }
+    }
+}
+
+/// vsock 1024 NDJSON control client with request/response correlation and event fan-out.
+@MainActor
+final class GuestChannel {
+    typealias Body = [String: SendableJSON]
+
+    private var connection: VZVirtioSocketConnection?
+    /// The live connection's reader and writer. Each connection gets its own writer (own serial
+    /// queue + generation); it is cancelled and drained before the fd is released.
+    private var readHandle: FileHandle?
+    private var writer: SerialFDWriter?
+    private var generation = 0
+    private var splitter = LineSplitter()
+    private var nextID = 1
+    private var pending: [String: (Result<Body, Error>) -> Void] = [:]
+    private weak var vm: VZVirtualMachine?
+    private var closed = false
+
+    var onEvent: ((GuestProtocol.Event) -> Void)?
+    var onConnected: (() -> Void)?
+    private(set) var isConnected = false
+
+    struct GuestError: Error, CustomStringConvertible {
+        let message: String
+        var description: String { message }
+    }
+
+    /// Starts (re)connecting; called on main once the VM is running.
+    func attach(to vm: VZVirtualMachine) {
+        self.vm = vm
+        closed = false
+        dial()
+    }
+
+    private func dial() {
+        guard !closed, let vm else { return }
+        Vsock.connectRetrying(vm, port: VsockPort.control) { [weak self] r in
+            guard let self, !self.closed else { return }
+            switch r {
+            case .success(let conn): self.adopt(conn)
+            case .failure:
+                if vm.state == .running {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.dial() }
+                }
+            }
+        }
+    }
+
+    private func adopt(_ conn: VZVirtioSocketConnection) {
+        dropConnection() // never two live connections
+        generation += 1
+        connection = conn
+        splitter = LineSplitter()
+        isConnected = true
+        let fd = conn.fileDescriptor
+        writer = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.guest.write")
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        readHandle = handle
+        handle.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            // Stop the EOF event flood (M0 learning) right here, not in the main hop: while main is
+            // busy (e.g. inside NSApp.terminate) the handler would otherwise re-fire on EOF forever,
+            // pinning a core and piling blocks onto the main queue.
+            if data.isEmpty { h.readabilityHandler = nil }
+            DispatchQueue.main.async {
+                guard let self, self.connection === conn else { return }
+                if data.isEmpty {
+                    self.dropConnection()
+                    if !self.closed { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.dial() } }
+                    return
+                }
+                for line in self.splitter.feed(data) { self.handle(line) }
+            }
+        }
+        onConnected?()
+    }
+
+    private func handle(_ line: Data) {
+        switch GuestProtocol.decode(line: line) {
+        case .response(let id, let ok, let body)?:
+            guard let cb = pending.removeValue(forKey: id) else { return }
+            cb(ok ? .success(body) : .failure(GuestError(message: body["error"]?.string ?? "guest error")))
+        case .event(let e)?:
+            onEvent?(e)
+        case nil:
+            break
+        }
+    }
+
+    /// Order matters: stop reading, cancel + drain this connection's writes, then release the fd.
+    /// After this returns nothing queued for the old connection can reach a reused fd number.
+    private func dropConnection() {
+        readHandle?.readabilityHandler = nil
+        readHandle = nil
+        writer?.cancelAndDrain()
+        writer = nil
+        connection?.close()
+        connection = nil
+        isConnected = false
+        let waiting = pending
+        pending.removeAll()
+        for cb in waiting.values { cb(.failure(GuestError(message: "客机连接已断开"))) }
+    }
+
+    func close() {
+        closed = true
+        dropConnection()
+    }
+
+    /// Sends a request; completion on main. Fails fast when not connected or over limits.
+    func send(_ req: GuestProtocol.Request, timeout: TimeInterval = 10, completion: ((Result<Body, Error>) -> Void)? = nil) {
+        let cb = completion ?? { _ in }
+        if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
+        guard connection != nil, let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "客机尚未就绪"))); return }
+        let id = String(nextID); nextID += 1
+        guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return }
+        // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
+        guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return }
+        pending[id] = cb
+        let gen = w.generation
+        w.write(line) { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.pending.removeValue(forKey: id)?(.failure(GuestError(message: "写入失败")))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.pending.removeValue(forKey: id)?(.failure(GuestError(message: "客机响应超时")))
+        }
+    }
+}

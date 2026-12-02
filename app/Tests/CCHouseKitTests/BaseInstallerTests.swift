@@ -1,0 +1,396 @@
+import CCHCore
+import CryptoKit
+import Darwin
+import XCTest
+import libzstd
+@testable import CCHouseKit
+
+/// Real /usr/bin/tar + real libzstd, tiny stand-in base files: no mocks.
+final class BaseInstallerTests: XCTestCase {
+    private var root: URL!
+    private var store: AccountStore!
+    private var work: URL!
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-base-\(UUID().uuidString)")
+        // No prepareDirectories(): it would point ~/.cchouse/run at this temp root.
+        try DataLayout.prepare(root)
+        store = AccountStore(paths: CCHPaths(root: root))
+        for d in [store.paths.baseDir, store.paths.accountsDir, store.paths.runDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        work = FileManager.default.temporaryDirectory.appendingPathComponent("cch-base-src-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: work)
+    }
+
+    // MARK: fixtures
+
+    private static func hex(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
+
+    /// raw (with a hole-friendly zero tail) + efi + manifest in `dir`.
+    @discardableResult
+    private func makeBase(in dir: URL, version: String = "0.1.0", capabilities: [String] = ["share_bind", "netmode_dhcp"],
+                          lieAboutDisk: Bool = false) throws -> Data {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var disk = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 7) })
+        disk.append(Data(count: 2 << 20))
+        let efi = Data("efi-\(version)".utf8)
+        try disk.write(to: dir.appendingPathComponent(BaseInstaller.diskName))
+        try efi.write(to: dir.appendingPathComponent(BaseInstaller.efiName))
+        let manifest: [String: Any] = [
+            "name": "debian13-arm64", "version": version, "capabilities": capabilities,
+            "disk": ["sha256": lieAboutDisk ? String(repeating: "0", count: 64) : Self.hex(disk), "size_bytes": disk.count],
+            "efi": ["sha256": Self.hex(efi)],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: dir.appendingPathComponent(BaseInstaller.manifestName))
+        return disk
+    }
+
+    private func tar(_ dir: URL, members: [String], to out: URL) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        p.arguments = ["-c", "-f", out.path, "-C", dir.path] + members
+        try p.run(); p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+    }
+
+    private static func zstd(_ data: Data) -> Data {
+        var out = Data(count: ZSTD_compressBound(data.count))
+        let n = out.withUnsafeMutableBytes { o in
+            data.withUnsafeBytes { i in ZSTD_compress(o.baseAddress, o.count, i.baseAddress, i.count, 3) }
+        }
+        precondition(ZSTD_isError(n) == 0)
+        return out.prefix(n)
+    }
+
+    /// `.tar.zst` with the three files at the archive root (export-release.sh layout).
+    private func makeArchive(nested: Bool = false, compress: Bool = true, version: String = "0.1.0",
+                             capabilities: [String] = ["share_bind", "netmode_dhcp"], lieAboutDisk: Bool = false) throws -> URL {
+        let src = work.appendingPathComponent("src-\(UUID().uuidString)")
+        let filesDir = nested ? src.appendingPathComponent("cchouse-base") : src
+        try makeBase(in: filesDir, version: version, capabilities: capabilities, lieAboutDisk: lieAboutDisk)
+        let plain = work.appendingPathComponent("base-\(UUID().uuidString).tar")
+        let members = nested ? ["cchouse-base"] : [BaseInstaller.diskName, BaseInstaller.efiName, BaseInstaller.manifestName]
+        try tar(src, members: members, to: plain)
+        guard compress else { return plain }
+        let out = plain.appendingPathExtension("zst")
+        try Self.zstd(try Data(contentsOf: plain)).write(to: out)
+        return out
+    }
+
+    private func installedVersion() -> String? {
+        guard let d = try? Data(contentsOf: store.paths.baseManifest),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return o["version"] as? String
+    }
+
+    private func runLeftovers() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)) ?? [])
+            .filter { $0.hasPrefix(BaseInstaller.stagingPrefix) }
+    }
+
+    private func install(_ archive: URL, sha: String? = nil) throws -> BaseManifest.Release {
+        try BaseInstaller(store: store).installArchive(archive, expectedSHA256: sha) { _ in }
+    }
+
+    // MARK: archive
+
+    func testArchiveInstallsAtomicallyAndKeepsFilesPrivate() throws {
+        let archive = try makeArchive()
+        var steps: [BaseInstaller.Step] = []
+        let release = try BaseInstaller(store: store).installArchive(archive, expectedSHA256: Self.hex(try Data(contentsOf: archive))) { steps.append($0) }
+        XCTAssertEqual(release.version, "0.1.0")
+        XCTAssertTrue(store.baseAvailable)
+        XCTAssertEqual(store.baseCapabilities, BaseManifest.required)
+        XCTAssertEqual(steps.last, .installing)
+        XCTAssertTrue(steps.contains(.verifying(1)))
+        let mode = try FileManager.default.attributesOfItem(atPath: store.paths.baseDisk.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testReplacesExistingBaseAndDropsOldOne() throws {
+        try makeBase(in: store.paths.baseDir, version: "old", capabilities: ["share_bind"])
+        XCTAssertEqual(installedVersion(), "old")
+        _ = try install(try makeArchive(version: "new"))
+        XCTAssertEqual(installedVersion(), "new")
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testNestedTopFolderAndPlainTarAccepted() throws {
+        _ = try install(try makeArchive(nested: true, compress: true, version: "nested"))
+        XCTAssertEqual(installedVersion(), "nested")
+        _ = try install(try makeArchive(compress: false, version: "plain"))
+        XCTAssertEqual(installedVersion(), "plain")
+    }
+
+    func testArchiveSHAMismatchLeavesBaseUntouched() throws {
+        try makeBase(in: store.paths.baseDir, version: "keep")
+        XCTAssertThrowsError(try install(try makeArchive(version: "evil"), sha: String(repeating: "a", count: 64))) { e in
+            XCTAssertTrue("\(e)".contains("SHA-256 不匹配"), "\(e)")
+        }
+        XCTAssertEqual(installedVersion(), "keep")
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testTruncatedArchiveRejected() throws {
+        try makeBase(in: store.paths.baseDir, version: "keep")
+        let archive = try makeArchive(version: "cut")
+        let data = try Data(contentsOf: archive)
+        try data.prefix(data.count / 2).write(to: archive)
+        XCTAssertThrowsError(try install(archive))
+        XCTAssertEqual(installedVersion(), "keep")
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testCorruptZstdRejected() throws {
+        let archive = try makeArchive()
+        var data = try Data(contentsOf: archive)
+        for i in stride(from: 64, to: data.count - 16, by: 97) { data[i] ^= 0x5A }
+        try data.write(to: archive)
+        XCTAssertThrowsError(try install(archive))
+        XCTAssertFalse(store.baseAvailable)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testOldManifestWithoutRequiredCapabilitiesRejected() throws {
+        XCTAssertThrowsError(try install(try makeArchive(capabilities: ["share_bind"]))) { e in
+            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["netmode_dhcp"]))
+        }
+        XCTAssertFalse(store.baseAvailable)
+    }
+
+    func testDiskNotMatchingManifestRejected() throws {
+        XCTAssertThrowsError(try install(try makeArchive(lieAboutDisk: true))) { e in
+            XCTAssertTrue("\(e)".contains("磁盘校验失败"), "\(e)")
+        }
+        XCTAssertFalse(store.baseAvailable)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testNonBaseArchiveRejected() throws {
+        let src = work.appendingPathComponent("junk")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try Data("hi".utf8).write(to: src.appendingPathComponent("readme.txt"))
+        let out = work.appendingPathComponent("junk.tar")
+        try tar(src, members: ["readme.txt"], to: out)
+        XCTAssertThrowsError(try install(out)) { e in XCTAssertTrue("\(e)".contains("这不是系统底包"), "\(e)") }
+        let garbage = work.appendingPathComponent("garbage.tar.zst")
+        try Data(repeating: 7, count: 4096).write(to: garbage)
+        XCTAssertThrowsError(try install(garbage))
+        XCTAssertFalse(store.baseAvailable)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testCancelLeavesNothing() throws {
+        try makeBase(in: store.paths.baseDir, version: "keep")
+        let inst = BaseInstaller(store: store)
+        inst.cancel()
+        XCTAssertThrowsError(try inst.installArchive(try makeArchive(), expectedSHA256: nil) { _ in }) { e in
+            XCTAssertEqual(e as? BaseInstaller.Failure, .cancelled)
+        }
+        // Cancel mid-verify (from the progress callback) as the UI would.
+        let inst2 = BaseInstaller(store: store)
+        XCTAssertThrowsError(try inst2.installArchive(try makeArchive(), expectedSHA256: nil) { step in
+            if case .verifying = step { inst2.cancel() }
+        }) { e in XCTAssertEqual(e as? BaseInstaller.Failure, .cancelled) }
+        XCTAssertEqual(installedVersion(), "keep")
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testSHA256CheckedBeforeAnythingIsUnpacked() throws {
+        let archive = try makeArchive()
+        var steps: [BaseInstaller.Step] = []
+        XCTAssertThrowsError(try BaseInstaller(store: store).installArchive(archive, expectedSHA256: String(repeating: "b", count: 64)) {
+            steps.append($0)
+        })
+        XCTAssertTrue(steps.contains { if case .hashing = $0 { return true }; return false })
+        XCTAssertFalse(steps.contains { if case .extracting = $0 { return true }; return false }, "\(steps)")
+        steps = []
+        _ = try BaseInstaller(store: store).installArchive(archive, expectedSHA256: Self.hex(try Data(contentsOf: archive))) { steps.append($0) }
+        let firstExtract = steps.firstIndex { if case .extracting = $0 { return true }; return false }
+        let lastHash = steps.lastIndex { if case .hashing = $0 { return true }; return false }
+        XCTAssertNotNil(firstExtract); XCTAssertNotNil(lastHash)
+        XCTAssertLessThan(lastHash!, firstExtract!)
+    }
+
+    /// A small zstd file that inflates past the cap is stopped mid-stream, nothing installed.
+    func testDecompressionBombStopped() throws {
+        let src = work.appendingPathComponent("bomb")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try Data(count: 64 << 20).write(to: src.appendingPathComponent("zeros"))
+        let plain = work.appendingPathComponent("bomb.tar")
+        try tar(src, members: ["zeros"], to: plain)
+        let bomb = work.appendingPathComponent("bomb.tar.zst")
+        try Self.zstd(try Data(contentsOf: plain)).write(to: bomb)
+        XCTAssertLessThan(try Data(contentsOf: bomb).count, 1 << 20)
+        let inst = BaseInstaller(store: store)
+        inst.maxExtractedBytes = 8 << 20
+        XCTAssertThrowsError(try inst.installArchive(bomb, expectedSHA256: nil) { _ in }) { e in
+            XCTAssertTrue("\(e)".contains("上限"), "\(e)")
+        }
+        XCTAssertFalse(store.baseAvailable)
+        XCTAssertEqual(runLeftovers(), [])
+        XCTAssertEqual(BaseInstaller.defaultMaxExtractedBytes, 16 << 30)
+    }
+
+    /// gzip / xz would be inflated inside tar where the cap cannot see it: refused up front.
+    func testGzipArchiveRefused() throws {
+        let src = work.appendingPathComponent("gz")
+        try makeBase(in: src)
+        let gz = work.appendingPathComponent("base.tar.gz")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        p.arguments = ["-czf", gz.path, "-C", src.path, BaseInstaller.diskName, BaseInstaller.efiName, BaseInstaller.manifestName]
+        try p.run(); p.waitUntilExit()
+        XCTAssertThrowsError(try install(gz)) { e in XCTAssertTrue("\(e)".contains("不支持的底包格式"), "\(e)") }
+        XCTAssertFalse(store.baseAvailable)
+    }
+
+    func testOfficialSHAIsForcedForOfficialURL() {
+        let official = "https://example.com/cchouse-base.tar.zst"
+        let pinned = String(repeating: "c", count: 64), typed = String(repeating: "d", count: 64)
+        XCTAssertEqual(BaseSetup.expectedSHA256(url: " \(official) ", typed: typed, officialURL: official, officialSHA: pinned), pinned)
+        XCTAssertEqual(BaseSetup.expectedSHA256(url: official, typed: "", officialURL: official, officialSHA: pinned), pinned)
+        XCTAssertEqual(BaseSetup.expectedSHA256(url: "https://mirror.example/x.tar.zst", typed: typed, officialURL: official, officialSHA: pinned), typed)
+        XCTAssertNil(BaseSetup.expectedSHA256(url: "https://mirror.example/x.tar.zst", typed: "", officialURL: official, officialSHA: pinned))
+        XCTAssertEqual(BaseSetup.expectedSHA256(url: official, typed: typed, officialURL: official, officialSHA: nil), typed)
+    }
+
+    // MARK: directory
+
+    func testDirectoryImport() throws {
+        let dir = work.appendingPathComponent("unpacked")
+        try makeBase(in: dir.appendingPathComponent("inner"), version: "dir")
+        let release = try BaseInstaller(store: store).installDirectory(dir) { _ in }
+        XCTAssertEqual(release.version, "dir")
+        XCTAssertEqual(installedVersion(), "dir")
+        // The source is copied, never moved.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("inner/\(BaseInstaller.diskName)").path))
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testDirectoryImportRejectsOldBaseBeforeCopying() throws {
+        let dir = work.appendingPathComponent("old")
+        try makeBase(in: dir, capabilities: [])
+        XCTAssertThrowsError(try BaseInstaller(store: store).installDirectory(dir) { _ in }) { e in
+            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["netmode_dhcp", "share_bind"]))
+        }
+        XCTAssertFalse(store.baseAvailable)
+    }
+
+    func testCleanLeftovers() throws {
+        let run = store.paths.runDir
+        for n in ["base-staging-x", "base-download-y.part", "control.sock"] {
+            try Data().write(to: run.appendingPathComponent(n))
+        }
+        BaseInstaller.cleanLeftovers(runDir: run)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: run.path), ["control.sock"])
+    }
+}
+
+final class CLIInstallerTests: XCTestCase {
+    private var dir: URL!
+    private var bundled: String!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("cch-cli-\(UUID().uuidString)")
+        let app = dir.appendingPathComponent("cchouse.app/Contents/Resources/bin")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        bundled = app.appendingPathComponent("cch").path
+        try Data("#!/bin/sh\n".utf8).write(to: URL(fileURLWithPath: bundled))
+        chmod(bundled, 0o755)
+    }
+
+    override func tearDownWithError() throws {
+        chmod(dir.appendingPathComponent("sys").path, 0o755)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func installer(sysWritable: Bool) throws -> CLIInstaller {
+        let sys = dir.appendingPathComponent("sys")
+        try FileManager.default.createDirectory(at: sys, withIntermediateDirectories: true)
+        chmod(sys.path, sysWritable ? 0o755 : 0o555)
+        return CLIInstaller(bundled: bundled, links: [sys.appendingPathComponent("cch").path, dir.appendingPathComponent("user/bin/cch").path])
+    }
+
+    func testPrefersFirstWritableDirAndUninstalls() throws {
+        let inst = try installer(sysWritable: true)
+        XCTAssertEqual(inst.status, .notInstalled)
+        let at = try inst.install()
+        XCTAssertEqual(at, inst.links[0])
+        XCTAssertEqual(inst.status, .installed(inst.links[0]))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: at), bundled)
+        XCTAssertEqual(inst.uninstall(), [])
+        XCTAssertEqual(inst.status, .notInstalled)
+    }
+
+    func testFallsBackToUserDirWhenSystemDirReadOnly() throws {
+        let inst = try installer(sysWritable: false)
+        let at = try inst.install()
+        XCTAssertEqual(at, inst.links[1])
+        XCTAssertEqual(inst.status, .installed(inst.links[1]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inst.links[0]))
+    }
+
+    func testStaleLinkFromOtherCchouseCopyRepaired() throws {
+        let inst = try installer(sysWritable: true)
+        // A dangling link left by a moved / deleted cchouse.app, and one from the old cli/scripts/install.sh dev build.
+        XCTAssertEqual(symlink("/Volumes/Gone/cchouse.app/Contents/Resources/bin/cch", inst.links[0]), 0)
+        XCTAssertEqual(CLIInstaller.classify(inst.links[0], bundled: bundled), .stale)
+        XCTAssertEqual(inst.status, .stale(inst.links[0]))
+        XCTAssertEqual(try inst.install(), inst.links[0])
+        XCTAssertEqual(inst.status, .installed(inst.links[0]))
+        XCTAssertTrue(CLIInstaller.isCchouseBinary("/Users/alex/src/cchouse/cli/.build/arm64-apple-macosx/release/cch"))
+        XCTAssertTrue(CLIInstaller.isCchouseBinary("/Applications/cchouse 2.app/Contents/Resources/bin/cch"))
+        XCTAssertFalse(CLIInstaller.isCchouseBinary("/opt/homebrew/bin/cch"))
+        XCTAssertFalse(CLIInstaller.isCchouseBinary("/Applications/Other.app/Contents/Resources/bin/cch"))
+    }
+
+    /// A regular `cch` at the preferred path: refused with a clear error, file kept, nothing installed anywhere.
+    func testRegularFileConflictIsNeverOverwritten() throws {
+        let inst = try installer(sysWritable: true)
+        try Data("#!/bin/sh\necho other\n".utf8).write(to: URL(fileURLWithPath: inst.links[0]))
+        XCTAssertEqual(inst.status, .foreign(inst.links[0]))
+        XCTAssertThrowsError(try inst.install()) { e in
+            XCTAssertTrue("\(e)".contains("无法安装：\(inst.links[0]) 已存在一个不属于 cchouse 的文件"), "\(e)")
+            XCTAssertTrue("\(e)".contains("已保留原文件"), "\(e)")
+        }
+        XCTAssertEqual(try String(contentsOfFile: inst.links[0]), "#!/bin/sh\necho other\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inst.links[1]))
+        XCTAssertEqual(inst.uninstall(), [])
+        XCTAssertEqual(try String(contentsOfFile: inst.links[0]), "#!/bin/sh\necho other\n")
+    }
+
+    /// Symlinks to another program (live or dangling) at either path are conflicts too.
+    func testForeignSymlinkConflictIsNeverOverwritten() throws {
+        for target in ["/bin/ls", "/opt/elsewhere/bin/cch"] {
+            let inst = try installer(sysWritable: true)
+            let userDir = (inst.links[1] as NSString).deletingLastPathComponent
+            try FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true)
+            unlink(inst.links[1])
+            XCTAssertEqual(symlink(target, inst.links[1]), 0)
+            XCTAssertEqual(CLIInstaller.classify(inst.links[1], bundled: bundled), .foreign)
+            XCTAssertThrowsError(try inst.install()) { e in
+                XCTAssertTrue("\(e)".contains("指向其他程序的符号链接"), "\(e)")
+            }
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: inst.links[1]), target)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: inst.links[0]))
+            XCTAssertEqual(inst.uninstall(), [])
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: inst.links[1]), target)
+            XCTAssertNotNil(CLIInstaller.conflict(in: inst.links, bundled: bundled))
+        }
+    }
+
+    func testUnavailableOutsideBundleAndPathHint() {
+        XCTAssertEqual(CLIInstaller(bundled: nil, links: ["/tmp/x"]).status, .unavailable)
+        XCTAssertNotNil(CLIInstaller.pathHint(for: CLIInstaller.userLink))
+        XCTAssertNil(CLIInstaller.pathHint(for: CLIInstaller.systemLink))
+        XCTAssertEqual(CLIInstaller.shellQuote("a'b"), #"'a'\''b'"#)
+    }
+}

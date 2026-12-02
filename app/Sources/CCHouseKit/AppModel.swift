@@ -1,0 +1,589 @@
+import AppKit
+import CCHCore
+import Combine
+import Foundation
+
+/// App-wide state behind the single window, the menu bar extra and the control socket.
+@MainActor
+final class AppModel: ObservableObject {
+    static weak var shared: AppModel?
+
+    enum Tab: String, CaseIterable, Identifiable {
+        case overview, browser, terminal
+        var id: String { rawValue }
+        var title: String { self == .overview ? "概览" : (self == .browser ? "浏览器" : "终端") }
+    }
+
+    struct Toast: Identifiable, Equatable {
+        let id = UUID()
+        var message: String
+        var undo: (() -> Void)?
+        static func == (a: Toast, b: Toast) -> Bool { a.id == b.id }
+    }
+
+    enum Dialog: Identifiable {
+        case shutdown(AccountRuntime)
+        case reset(AccountRuntime)
+        case delete(AccountRuntime)
+        case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
+        case error(String)
+
+        var id: String {
+            switch self {
+            case .shutdown(let r): return "shutdown-\(r.id)"
+            case .reset(let r): return "reset-\(r.id)"
+            case .delete(let r): return "delete-\(r.id)"
+            case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
+            case .error(let m): return "error-\(m)"
+            }
+        }
+    }
+
+    enum Sheet: Identifiable {
+        case newAccount(prefill: String?)
+        /// 更换 / 配置 / 升级 node (the wizard picks its flavor from the account's network mode).
+        case replaceNode(AccountRuntime)
+        /// 添加项目文件夹 (Mac 目录 ↔ ~/share/<alias>).
+        case addFolder(AccountRuntime)
+        case preferences
+        /// 获取 / 更新系统底包 (download or import).
+        case baseSetup
+        var id: String {
+            switch self {
+            case .newAccount: return "new"
+            case .replaceNode(let r): return "replace-\(r.id)"
+            case .addFolder(let r): return "folder-\(r.id)"
+            case .preferences: return "prefs"
+            case .baseSetup: return "base"
+            }
+        }
+    }
+
+    @Published private(set) var runtimes: [AccountRuntime] = []
+    @Published var selectedID: AccountID? { didSet { if oldValue != selectedID { selectionChanged() } } }
+    @Published var tab: Tab = .overview
+    @Published var oauthPending: AccountID?
+    /// OAuth auto-switch just finished for this account (brief confirmation in the status bar).
+    @Published var oauthDone: AccountID?
+    /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
+    @Published private(set) var clipboardPaused: Set<AccountID> = []
+    @Published var imeVisible = false
+    @Published var toast: Toast?
+    @Published var dialog: Dialog?
+    @Published var sheet: Sheet?
+    @Published var global: GlobalState
+    @Published var resetting: AccountID?
+    @Published private(set) var baseAvailable: Bool
+    /// Base present but missing a capability this app needs (pre-M2a image): offer an update.
+    @Published private(set) var baseOutdated: Bool
+    /// `manifest.json` version of the installed base (nil when absent / unreadable).
+    @Published private(set) var baseVersion: String?
+    /// 获取系统底包 (download / import) — shared by the main onboarding page and the sheet.
+    private(set) var baseSetup: BaseSetup!
+    /// 偏好设置 → cch 命令行工具.
+    @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
+
+    let store: AccountStore
+    /// Exclusive per-data-root lock, held for the life of the process (released by the kernel on exit).
+    private let instanceLock: InstanceLock
+    private var control: ControlServer?
+    private var bag: [AccountID: AnyCancellable] = [:]
+    private var toastTimer: Timer?
+    private var clipboardTimer: Timer?
+    private var clipboard = ClipboardBridge()
+    private var oauthTimer: Timer?
+    private let folderPrompter = FolderAccessPrompter()
+    private var wakeObserver: NSObjectProtocol?
+    /// Fires whenever any runtime changes (menu bar extra, sidebar dots).
+    let anyChange = PassthroughSubject<Void, Never>()
+
+    /// Throws `DataLayout.Refusal` when the data root is not ours (AppDelegate alerts and quits);
+    /// a refusal that turns up later, on any write, is shown every time via `layoutRefused`.
+    init(paths: CCHPaths = .resolve()) throws {
+        store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        // Only the instance holding run/app.lock may reap: a second copy must never kill a live
+        // instance's Xray children (it throws InstanceLock.Busy and AppDelegate quits).
+        instanceLock = try InstanceLock.acquire(paths.runDir.appendingPathComponent("app.lock"))
+        // Before any account starts: kill Xray children orphaned by a crashed previous instance.
+        XraySupervisor.reapOrphans(runDir: paths.runDir)
+        // Same lock: half-finished base installs / downloads of a killed instance are dropped, never adopted.
+        BaseInstaller.cleanLeftovers(runDir: paths.runDir)
+        global = store.loadState()
+        baseAvailable = store.baseAvailable
+        baseOutdated = Self.outdated(store)
+        baseVersion = Self.version(store)
+        let loaded = store.loadAllReporting()
+        runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store) }
+        runtimes.forEach(wire)
+        selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
+        AppModel.shared = self
+        baseSetup = BaseSetup(store: store) { [weak self] release in self?.baseInstalled(release) }
+        normalizeDefault()
+        store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }
+        if !loaded.failures.isEmpty {
+            dialog = .error("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
+        }
+        NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
+        folderPrompter.onTimeout = { [weak self] r in
+            self?.showToast("「\((r.snapshot.realPath as NSString).lastPathComponent)」超时未确认，已拒绝")
+        }
+        let server = ControlServer(path: paths.controlSocket, model: self)
+        do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
+        clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
+        // A VM that slept with the Mac resumes with a stale clock: re-sync every running guest on wake.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+                                                                         object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.runtimes.forEach { $0.syncGuestClock() } }
+        }
+    }
+
+    /// Every refused write surfaces as an explicit error; nothing is written (AccountStore.ensureLayout).
+    private(set) var layoutRefusals = 0
+    func layoutRefused(_ r: DataLayout.Refusal) {
+        layoutRefusals += 1
+        dialog = .error("cchouse 无法使用这个数据目录，本次操作未保存：\(r)")
+    }
+
+    /// Removes run/control.sock on quit so the CLI sees "not running" immediately.
+    func shutdownControl() { folderPrompter.denyAll(); control?.stop(); control = nil }
+
+    var selected: AccountRuntime? { runtimes.first { $0.id == selectedID } }
+    func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
+
+    private func wire(_ rt: AccountRuntime) {
+        rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
+        bag[rt.id] = rt.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.anyChange.send() }
+        }
+    }
+
+    private func selectionChanged() {
+        imeVisible = false
+        global.selectedAccount = selectedID
+        store.saveState(global)
+        anyChange.send()
+    }
+
+    func refreshBase() {
+        baseAvailable = store.baseAvailable
+        baseOutdated = Self.outdated(store)
+        baseVersion = Self.version(store)
+    }
+
+    /// The main window shows 「获取系统底包」 instead of the welcome card.
+    var baseNeedsSetup: Bool { !baseAvailable || baseOutdated }
+
+    private static func outdated(_ store: AccountStore) -> Bool {
+        store.baseAvailable && !store.baseCapabilities.isSuperset(of: BaseManifest.required)
+    }
+
+    private static func version(_ store: AccountStore) -> String? {
+        guard store.baseAvailable, let d = try? Data(contentsOf: store.paths.baseManifest),
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return obj["version"] as? String
+    }
+
+    private func baseInstalled(_ release: BaseManifest.Release) {
+        refreshBase()
+        if sheet?.id == Sheet.baseSetup.id { sheet = nil }
+        showToast("系统底包已就绪（\(release.version)）")
+    }
+
+    // MARK: cch CLI
+
+    func refreshCLI() { cliStatus = CLIInstaller.current.status }
+
+    /// Links `cch` (/usr/local/bin if writable, else ~/.local/bin); errors become a toast.
+    func installCLI() {
+        let inst = CLIInstaller.current
+        do {
+            let at = try inst.install()
+            refreshCLI()
+            showToast("已安装 cch → \(at)")
+        } catch {
+            refreshCLI()
+            showToast("\(error)")
+        }
+    }
+
+    /// /usr/local/bin through the administrator prompt (when it is not writable for this user).
+    func installCLIAsAdmin() {
+        guard let bundled = CLIInstaller.current.bundled else { showToast("只有从 cchouse.app 运行时才能安装 cch"); return }
+        do {
+            try CLIInstaller.runPrivileged(link: bundled)
+            refreshCLI()
+            showToast("已安装 cch → \(CLIInstaller.systemLink)")
+        } catch { refreshCLI(); showToast("\(error)") }
+    }
+
+    func uninstallCLI() {
+        let left = CLIInstaller.current.uninstall()
+        if left.contains(CLIInstaller.systemLink) {
+            do { try CLIInstaller.runPrivileged(link: nil) } catch { refreshCLI(); showToast("\(error)"); return }
+        }
+        refreshCLI()
+        showToast("已移除 cch 命令行工具")
+    }
+
+    // MARK: tabs & power
+
+    /// Browser/terminal on a stopped account boots it first (design: 正在启动 …).
+    /// `byUser: false` for app-initiated switches (they must not count as a clipboard gesture).
+    func setTab(_ t: Tab, byUser: Bool = true) {
+        tab = t
+        imeVisible = false
+        guard let rt = selected else { return }
+        if byUser { noteUserGesture(rt) }
+        if t != .overview, rt.vmState == .stopped { rt.start() }
+        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
+        if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
+    }
+
+    func powerToggle(_ rt: AccountRuntime) {
+        switch rt.vmState {
+        case .running, .starting:
+            if rt.hasActiveTerminal { dialog = .shutdown(rt) } else { shutdown(rt) }
+        case .stopped:
+            rt.start { [weak self] r in
+                if case .success = r { self?.showToast("\(rt.config.displayName) 已就绪") }
+            }
+        case .stopping:
+            break
+        }
+    }
+
+    func shutdown(_ rt: AccountRuntime) {
+        rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+    }
+
+    func restart(_ rt: AccountRuntime) {
+        rt.bootText = "正在重启 \(rt.config.displayName)…"
+        rt.stop { [weak self] in
+            rt.start { r in if case .success = r { self?.showToast("\(rt.config.displayName) 已重启") } }
+        }
+    }
+
+    /// `~/share` when the account shares folders (all of them are visible there), else the guest home.
+    static func defaultTerminalCwd(_ c: AccountConfig) -> String? {
+        c.sharedFolders.isEmpty ? nil : c.shareRoot
+    }
+
+    // MARK: accounts
+
+    func added(_ config: AccountConfig) -> AccountRuntime {
+        let rt = AccountRuntime(config: config, store: store)
+        wire(rt)
+        runtimes.append(rt)
+        selectedID = rt.id
+        normalizeDefault()
+        return rt
+    }
+
+    // MARK: default account (`cch claude`)
+
+    var defaultID: AccountID? { global.defaultAccount.flatMap { id in runtime(id)?.id } }
+    func isDefault(_ rt: AccountRuntime) -> Bool { defaultID == rt.id }
+
+    /// UI entry points: a failed write is shown, never toasted as success.
+    func setDefault(_ rt: AccountRuntime, toast: Bool = true) {
+        do {
+            try setDefaultAccount(rt)
+            if toast { showToast("已将 \(rt.config.displayName) 设为默认账号（cch claude）") }
+        } catch {
+            dialog = .error("设为默认账号失败：\(error)")
+        }
+    }
+
+    /// `cch use` / UI: persists first; memory changes only after state.json was written.
+    func setDefaultAccount(_ rt: AccountRuntime) throws {
+        guard runtime(rt.id) != nil else { throw AccountStore.StoreError.notFound(rt.id) }
+        if try Self.commitDefault(rt.id, state: &global, store: store) { anyChange.send() }
+    }
+
+    /// Writes `default_account = id` to state.json, then (only on success) updates `state`. Returns whether it changed.
+    nonisolated static func commitDefault(_ id: AccountID, state: inout GlobalState, store: AccountStore) throws -> Bool {
+        // Skip only when memory *and* state.json already agree: an auto-default that failed to persist
+        // must not make `cch use <same id>` report success without writing.
+        guard state.defaultAccount != id || store.loadState().defaultAccount != id else { return false }
+        var next = state
+        next.defaultAccount = id
+        try store.writeState(next)
+        state = next
+        return true
+    }
+
+    /// Keeps `default_account` pointing at an existing account: the first account becomes the default,
+    /// and deleting the default hands it to the first remaining one.
+    private func normalizeDefault() {
+        let want = defaultID ?? runtimes.first?.id
+        guard want != global.defaultAccount else { return }
+        global.defaultAccount = want
+        store.saveState(global)
+    }
+
+    func delete(_ rt: AccountRuntime) {
+        let name = rt.config.displayName
+        rt.stop { [weak self] in
+            guard let self else { return }
+            do {
+                try self.store.delete(rt.id)
+                self.runtimes.removeAll { $0.id == rt.id }
+                self.bag[rt.id] = nil
+                if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
+                self.normalizeDefault()
+                self.tab = .overview
+                self.showToast("已删除 \(name)")
+            } catch {
+                self.dialog = .error("删除失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 重置环境: stop, re-clone disk + EFI from the golden image, boot into the browser.
+    func reset(_ rt: AccountRuntime) {
+        resetting = rt.id
+        rt.stop { [weak self] in
+            guard let self else { return }
+            do {
+                // A fresh clone carries the current base's capabilities (share root, host_direct DHCP).
+                rt.config = try self.store.reset(rt.id)
+                self.resetting = nil
+                self.tab = .browser
+                rt.start { r in if case .success = r { self.showToast("\(rt.config.displayName) 已重置") } }
+            } catch {
+                self.resetting = nil
+                self.dialog = .error("重置失败：\(error)")
+            }
+        }
+    }
+
+    // MARK: folders
+
+    /// 「＋ 添加」: the side-by-side sheet (left: NSOpenPanel 选择文件夹…, right: ~/share/<alias>).
+    func pickFolder(for rt: AccountRuntime) { sheet = .addFolder(rt) }
+
+    /// The native folder chooser behind 「选择文件夹…」. Returns what the user picked (real path +
+    /// identity); every later step re-checks against it. Blocking locations are refused right here.
+    func chooseFolder(for rt: AccountRuntime, in window: NSWindow?, completion: @escaping (FolderSnapshot?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        panel.message = "选择要共享给 \(rt.config.displayName) 的项目文件夹（客机内为 ~/share/<别名>）"
+        let handle: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self, resp == .OK, let url = panel.url else { completion(nil); return }
+            do {
+                let snap = try FolderPolicy.inspect(url.path)
+                if let w = FolderPolicy.warning(for: snap.realPath, dataRoot: self.store.paths.root.path), w.isBlocking {
+                    self.showToast(w.message); completion(nil); return
+                }
+                completion(snap)
+            } catch {
+                self.showToast("\(error)"); completion(nil)
+            }
+        }
+        if let window { panel.beginSheetModal(for: window, completionHandler: handle) } else { handle(panel.runModal()) }
+    }
+
+    /// 确认添加 from the sheet. Sensitive locations still go through the confirmation dialog.
+    /// Returns false when nothing was added (yet).
+    @discardableResult
+    func confirmFolder(_ snap: FolderSnapshot, alias: String, to rt: AccountRuntime) -> Bool {
+        if rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
+            showToast("已在列表中"); return false
+        }
+        if let w = FolderPolicy.warning(for: snap.realPath, dataRoot: store.paths.root.path) {
+            dialog = w.isBlocking ? .error(w.message) : .folderWarning(rt, snapshot: snap, warning: w, alias: alias)
+            return false
+        }
+        return addFolder(snap, to: rt, alias: alias)
+    }
+
+    @discardableResult
+    func addFolder(_ snap: FolderSnapshot, to rt: AccountRuntime, sensitiveAck: Bool = false, alias: String? = nil) -> Bool {
+        do {
+            let f = try rt.addFolder(snap, sensitiveAck: sensitiveAck, alias: alias)
+            showToast("已添加 \(FolderPolicy.guestDisplay(f.guestMount))")
+            return true
+        } catch {
+            dialog = .error("添加失败：\(error)")
+            return false
+        }
+    }
+
+    func removeFolder(_ folder: AccountConfig.SharedFolder, from rt: AccountRuntime) {
+        let before = rt.config.sharedFolders
+        guard let idx = before.firstIndex(of: folder) else { return }
+        var after = before
+        after.remove(at: idx)
+        do { try rt.setFolders(after) } catch { dialog = .error("移除失败"); return }
+        showToast("已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
+            guard let rt else { return }
+            var restored = rt.config.sharedFolders
+            restored.insert(folder, at: min(idx, restored.count))
+            try? rt.setFolders(restored)
+            self?.showToast("已撤销")
+        })
+    }
+
+    /// CLI `cch <account>` from an unshared directory → 允许访问文件夹？ (standalone window, queued,
+    /// auto-deny on timeout). `reply(true)` only if the folder was re-verified and saved.
+    func askFolderAccess(_ snap: FolderSnapshot, runtime rt: AccountRuntime, reply: @escaping (Bool) -> Void) {
+        folderPrompter.enqueue(.init(snapshot: snap, accountName: rt.config.displayName) { [weak self] ok in
+            guard ok, let self else { reply(false); return }
+            reply(self.addFolder(snap, to: rt))
+        })
+    }
+
+    // MARK: toast
+
+    func showToast(_ message: String, undo: (() -> Void)? = nil) {
+        toast = Toast(message: message, undo: undo)
+        toastTimer?.invalidate()
+        toastTimer = mainTimer(withTimeInterval: undo == nil ? 2.2 : 4.5, repeats: false) { [weak self] _ in
+            self?.toast = nil
+        }
+    }
+
+    // MARK: clipboard bridge (vsock only, foreground account only)
+
+    private func context(for rt: AccountRuntime) -> ClipboardPolicy.Context {
+        ClipboardPolicy.Context(syncEnabled: global.clipboardSync && rt.config.clipboardSync,
+                                appActive: NSApp.isActive,
+                                windowKey: AppDelegate.shared?.window?.isKeyWindow ?? false,
+                                isSelectedAccount: selectedID == rt.id,
+                                browserVisible: tab == .browser)
+    }
+
+    /// Host → guest when the pasteboard changed since the last push. Completion always runs.
+    /// Suspended after a programmatic focus (oauth_url, terminal link) until `noteUserGesture`.
+    func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
+        let pb = NSPasteboard.general
+        switch clipboard.hostPush(for: rt.id, context: context(for: rt), guestConnected: rt.guest.isConnected,
+                                  changeCount: pb.changeCount, text: { pb.string(forType: .string) }) {
+        case .none:
+            completion?()
+        case .tooLarge:
+            showToast("剪贴板内容编码后超过 1 MiB，未同步到客机"); completion?()
+        case .send(let req):
+            rt.guest.send(req, timeout: 2) { _ in completion?() }
+        }
+    }
+
+    /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
+    func noteUserGesture(_ rt: AccountRuntime) {
+        clipboard.userGesture(rt.id)
+        if clipboardPaused.contains(rt.id) { clipboardPaused.remove(rt.id) }
+    }
+
+    /// The app focused `rt`'s browser on its own: suspend host→guest clipboard until the user acts.
+    private func programmaticFocus(_ rt: AccountRuntime) {
+        clipboard.programmaticFocus(rt.id)
+        clipboardPaused.insert(rt.id)
+    }
+
+    private func clipboardTick() {
+        guard NSApp.isActive, tab == .browser, let rt = selected, rt.vmState == .running else { return }
+        pushHostClipboard(to: rt, completion: nil)
+    }
+
+    private func guestEvent(_ rt: AccountRuntime, _ e: GuestProtocol.Event) {
+        switch e {
+        case .clipboardChanged(let text):
+            guard ClipboardPolicy.mayExchange(context(for: rt)), ClipboardPolicy.fits(text) else { return }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
+        case .oauthURL:
+            // cch-guestd already opened the URL in guest Chromium; bring that browser forward — as a
+            // programmatic focus, so the host clipboard is not pushed until the user acts in it.
+            programmaticFocus(rt)
+            AppDelegate.shared?.showMainWindow()
+            selectedID = rt.id
+            oauthDone = nil
+            oauthPending = rt.id
+            setTab(.browser, byUser: false)
+            watchOAuth(rt)
+        case .guiReady, .unknown:
+            break
+        }
+    }
+
+    /// Returns to the terminal once `claude_status` reports a login.
+    private func watchOAuth(_ rt: AccountRuntime) {
+        oauthTimer?.invalidate()
+        let started = Date()
+        oauthTimer = mainTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
+            guard let self, self.oauthPending == rt.id else { t.invalidate(); return }
+            guard Date().timeIntervalSince(started) < 600 else {
+                t.invalidate()
+                self.oauthPending = nil
+                self.showToast("\(rt.config.displayName) 的登录等待已超时，可在终端重新运行 claude 登录")
+                return
+            }
+            rt.guest.send(.claudeStatus) { r in
+                guard case .success(let body) = r, ClaudeStatus(body: body).loggedIn, self.oauthPending == rt.id else { return }
+                t.invalidate()
+                rt.refreshClaudeStatus()
+                self.oauthPending = nil
+                self.oauthDone = rt.id
+                self.setTab(.terminal, byUser: false)
+                self.showToast("\(rt.config.displayName) 已登录")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                    if self.oauthDone == rt.id { self.oauthDone = nil }
+                }
+            }
+        }
+    }
+
+    func cancelOAuth() { oauthPending = nil; oauthDone = nil; oauthTimer?.invalidate() }
+
+    /// Links clicked in the built-in terminal open in the guest browser.
+    /// The link comes from guest output, so this is a programmatic focus for clipboard purposes.
+    func showGuestBrowser(for rt: AccountRuntime) {
+        programmaticFocus(rt)
+        selectedID = rt.id
+        setTab(.browser, byUser: false)
+    }
+
+    // MARK: IME bar (⌘⇧I)
+
+    func toggleIME() {
+        guard tab == .browser, selected?.vmState == .running else { return }
+        imeVisible.toggle()
+    }
+
+    func sendIME(_ text: String) {
+        guard let rt = selected, !text.isEmpty else { return }
+        imeVisible = false
+        rt.guest.send(.pasteText(text)) { [weak self] r in
+            if case .failure(let e) = r { self?.showToast("输入失败：\(e)") }
+            if let v = rt.vmView { v.window?.makeFirstResponder(v) }
+        }
+    }
+
+    // MARK: prefs & quit
+
+    func setTier(_ t: SizeTier) { global.defaultTier = t; store.saveState(global) }
+    func setClipboardSync(_ on: Bool) { global.clipboardSync = on; store.saveState(global) }
+
+    func stopAll(completion: @escaping () -> Void) {
+        let live = runtimes.filter { $0.vmState != .stopped }
+        guard !live.isEmpty else { control?.stop(); completion(); return }
+        var remaining = live.count
+        for rt in live {
+            rt.stop {
+                remaining -= 1
+                if remaining == 0 { self.control?.stop(); completion() }
+            }
+        }
+    }
+
+    /// Tray 「N 个账号在线」: running and connected; host_direct counts, offline (`.offline` phase) does not.
+    var onlineCount: Int { runtimes.filter { $0.phase == .online }.count }
+    var firstDisconnected: AccountRuntime? { runtimes.first { $0.showsDisconnect } }
+
+}

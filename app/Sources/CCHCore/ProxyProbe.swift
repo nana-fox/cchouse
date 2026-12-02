@@ -1,0 +1,224 @@
+import Foundation
+
+/// Node checks through a SOCKS5 upstream (the gateway's numeric IPv4 proxy: local Xray or a direct node).
+///
+/// `cch-nethelper` is the only authority (m1-retake-plan.md §2.2 item 4); Swift opens no socket of
+/// its own. Every check is a *complete* exchange, never a first-byte heuristic:
+/// - `exitIP` → `probe-exit`: SOCKS5 CONNECT by name (remote DNS), a full TLS handshake with
+///   certificate verification (rustls, system roots), then the HTTPS exit lookup. A local Xray accepts
+///   CONNECT before dialing out, so only a finished TLS session proves the chain (front, REALITY/TLS
+///   to the node, node → target) actually works.
+/// - `dnsCheck` → `probe-dns`: the guest's DNS path (TCP 8.8.8.8:53 through the upstream), rejecting
+///   fake-ip / reserved answers.
+/// - `run` → `probe`: both, for the runtime's (re)connect health check.
+/// Failures come back classified (`NetHelperFailure`). There is no plaintext-HTTP fallback.
+public struct ProxyProbe: Sendable {
+    public struct Endpoint: Sendable, Equatable {
+        public var ipv4: String, port: UInt16, user: String?, pass: String?
+        public init(ipv4: String, port: UInt16, user: String? = nil, pass: String? = nil) {
+            self.ipv4 = ipv4; self.port = port; self.user = user; self.pass = pass
+        }
+    }
+
+    public struct Result: Sendable, Equatable {
+        public var ip: String, location: String, isp: String, latencyMs: Int
+        public init(ip: String, location: String, isp: String, latencyMs: Int) {
+            self.ip = ip; self.location = location; self.isp = isp; self.latencyMs = latencyMs
+        }
+    }
+
+    public enum ProbeError: Error, Equatable, CustomStringConvertible {
+        case notIPv4, timeout
+        case helperMissing, helper(String)
+        /// `cch-nethelper` failed with a classified error.
+        case nethelper(NetHelperFailure)
+
+        public var description: String {
+            switch self {
+            case .notIPv4: return "代理地址必须是 IPv4"
+            case .timeout: return "超时：节点在限定时间内没有应答"
+            case .helperMissing: return "缺少 cch-nethelper，无法安全检测出口（请用 app/scripts/build-app.sh 构建完整的 cchouse.app）"
+            case .helper(let s): return "出口检测失败：\(s)"
+            case .nethelper(let f): return f.description
+            }
+        }
+
+        /// The user must change something (node / local proxy settings); retrying the same node won't help.
+        public var needsUserAction: Bool {
+            switch self {
+            case .helperMissing, .notIPv4: return true
+            case .nethelper(let f): return f.needsUserAction
+            default: return false
+            }
+        }
+    }
+
+    /// nethelper subcommands, one per check.
+    public enum Command: String, Sendable {
+        case full = "probe", exit = "probe-exit", dns = "probe-dns"
+    }
+
+    public var proxy: Endpoint
+    public var timeout: TimeInterval
+
+    public init(proxy: Endpoint, timeout: TimeInterval = 10) { self.proxy = proxy; self.timeout = timeout }
+
+    /// Runtime health check: DNS path + exit IP (`probe`).
+    public func run(helper: URL?) throws -> Result { try parse(call(.full, helper: helper)) }
+
+    /// Wizard steps 1–2: full TLS through the chain + exit IP (`probe-exit`).
+    public func exitIP(helper: URL?) throws -> Result { try parse(call(.exit, helper: helper)) }
+
+    /// Wizard step 3: guest DNS path through the upstream (`probe-dns`).
+    public func dnsCheck(helper: URL?) throws { _ = try call(.dns, helper: helper) }
+
+    /// JSON request for nethelper (stdin only — credentials never reach argv).
+    func request() throws -> Data {
+        let timeoutMs = Int(min(max(timeout, 1), 15) * 1000)
+        var req: [String: Any] = ["proxy": "\(proxy.ipv4):\(proxy.port)", "timeout_ms": timeoutMs]
+        if let u = proxy.user { req["auth"] = ["username": u, "password": proxy.pass ?? ""] }
+        return try JSONSerialization.data(withJSONObject: req)
+    }
+
+    private func call(_ command: Command, helper: URL?) throws -> Data {
+        guard IPv4.isLiteral(proxy.ipv4) else { throw ProbeError.notIPv4 }
+        guard let helper else { throw ProbeError.helperMissing }
+        let wall = min(max(timeout, 1), 15) + 5
+        let (status, out, err) = try Self.runHelper(helper, args: [command.rawValue], stdin: request(), timeout: wall)
+        // nethelper prints fixed messages only (never request fields); classified, capped.
+        guard status == 0 else { throw ProbeError.nethelper(NetHelperFailure(stderr: err, status: status)) }
+        return out
+    }
+
+    private func parse(_ out: Data) throws -> Result {
+        guard let o = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
+              let ip = o["ip"] as? String, !ip.isEmpty else { throw ProbeError.helper("输出格式错误") }
+        let latency = (o["latency_ms"] as? NSNumber)?.intValue ?? 0
+        return Result(ip: ip, location: (o["location"] as? String) ?? "", isp: (o["isp"] as? String) ?? "", latencyMs: latency)
+    }
+
+    /// Runs `binary args…` with `stdin`, a minimal environment and a hard wall-clock limit.
+    public static func runHelper(_ binary: URL, args: [String], stdin: Data, timeout: TimeInterval) throws -> (Int32, Data, Data) {
+        let p = Process()
+        p.executableURL = binary
+        p.arguments = args
+        p.environment = ["PATH": "/usr/bin:/bin"]
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
+        do { try p.run() } catch { throw ProbeError.helper("无法运行 cch-nethelper：\(error.localizedDescription)") }
+        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+        defer { killer.cancel() }
+        try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
+        try? inPipe.fileHandleForWriting.close()
+        var err = Data()
+        let errDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { err = errPipe.fileHandleForReading.readDataToEndOfFile(); errDone.signal() }
+        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
+        p.waitUntilExit()
+        if p.terminationReason == .uncaughtSignal { throw ProbeError.timeout }
+        return (p.terminationStatus, out, err)
+    }
+}
+
+/// The wizard's three checks, in display order.
+public enum NodeCheckStep: Int, CaseIterable, Sendable {
+    /// `probe-exit`: complete TLS handshake (verified certificate) through the whole chain.
+    case connectivity = 0
+    /// Two more `probe-exit` runs: the same, non-reserved exit IP three times.
+    case stableIP = 1
+    /// `probe-dns`: gateway-path DNS (TCP 8.8.8.8:53 via the node) answers with public addresses.
+    case dns = 2
+
+    public var title: String {
+        switch self {
+        case .connectivity: return "节点连通性"
+        case .stableIP: return "连续 3 次 IP 一致"
+        case .dns: return "网址查询也走节点"
+        }
+    }
+}
+
+/// One step's display state. `notRun` is final: the check was never executed because an earlier one failed.
+public enum NodeCheckState: Equatable, Sendable {
+    case waiting, running, ok(String), failed(String), notRun
+
+    public var label: String {
+        switch self {
+        case .waiting: return "等待"
+        case .running: return "检测中…"
+        case .ok(let s), .failed(let s): return s
+        case .notRun: return "未执行"
+        }
+    }
+
+    public var isFailed: Bool { if case .failed = self { return true }; return false }
+}
+
+/// Wizard failure attribution: which step a failure belongs to, and the resulting row states.
+public enum NodeCheckReport {
+    /// The step whose check actually failed. Each step runs its own nethelper command, so a failure
+    /// belongs to the running step — never to a later row that has not run (step 3 only runs probe-dns).
+    /// Exceptions in step 1's `probe-exit`: an HTTP-level lookup failure (`exit_lookup_failed`) means the
+    /// TLS chain worked, and a reserved / fake-ip exit (`dns_hijack_fake_ip`) is a bad exit IP — both
+    /// are step 2's (出口 IP).
+    public static func step(for error: Error, during current: NodeCheckStep) -> NodeCheckStep {
+        guard case .nethelper(let f)? = error as? ProxyProbe.ProbeError else { return current }
+        switch f.kind {
+        case .exitLookup where current == .connectivity, .dnsHijack where current == .connectivity: return .stableIP
+        default: return current
+        }
+    }
+
+    /// Xray's SOCKS inbound answers CONNECT before dialing, so a REALITY/TLS failure to the node reaches
+    /// nethelper only as a closed stream (`upstream_connect_failed`). When the same attempt's Xray
+    /// categories prove a handshake failure, report that instead.
+    public static func refine(_ error: Error, xrayFailures: [String]) -> Error {
+        guard case .nethelper(var f)? = error as? ProxyProbe.ProbeError, f.kind == .upstreamConnect,
+              xrayFailures.contains(where: { $0.contains("REALITY") || $0.contains("TLS") }) else { return error }
+        f.kind = .tlsHandshake
+        f.code = "tls_handshake_failed"
+        return ProxyProbe.ProbeError.nethelper(f)
+    }
+
+    /// Short red label for the failed row.
+    public static func label(for error: Error) -> String {
+        switch error as? ProxyProbe.ProbeError {
+        case .nethelper(let f)?: return f.title
+        case .timeout?: return "超时"
+        case .helperMissing?: return "缺少组件"
+        default: return "失败"
+        }
+    }
+
+    /// States after a failure at `failed`: earlier successes stay, the failed row is red, and every
+    /// other row (including a row that was running when the failure struck) is `notRun`.
+    public static func states(_ current: [NodeCheckState], failedAt failed: NodeCheckStep, label: String) -> [NodeCheckState] {
+        current.enumerated().map { i, s in
+            if i == failed.rawValue { return .failed(label) }
+            if case .ok = s { return s }
+            return .notRun
+        }
+    }
+
+    /// Full multi-line message for the error bar (complete text, selectable).
+    public static func message(for error: Error, at step: NodeCheckStep, xrayDiagnostics: [String] = []) -> String {
+        var lines = ["「\(step.title)」未通过：\(error)"]
+        if !xrayDiagnostics.isEmpty { lines.append("Xray 诊断：" + xrayDiagnostics.joined(separator: "、")) }
+        return lines.joined(separator: "\n")
+    }
+}
+
+public enum NodeCheckError: Error, Equatable, CustomStringConvertible {
+    case unstableIP([String])
+    /// The reported exit is in the gateway's reserved table (fake-ip / private): guest traffic would be refused.
+    case reservedExit(String)
+    public var description: String {
+        switch self {
+        case .unstableIP(let ips): return "每次测出的 IP 不同（\(ips.joined(separator: " / "))），请换一个固定 IP 节点。"
+        case .reservedExit(let ip):
+            return "测出的出口 IP \(ip) 属于保留/内网地址段（常见于本机代理的 fake-ip），客机流量会被网关拒绝。请改用真实公网出口的节点。"
+        }
+    }
+}

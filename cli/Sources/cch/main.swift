@@ -1,0 +1,161 @@
+import CCHCLI
+import CCHCore
+import Darwin
+import Foundation
+
+setvbuf(stdout, nil, _IONBF, 0)
+
+func fail(_ msg: String, code: Int32 = 1) -> Never {
+    RawTTY.restore()
+    FileHandle.standardError.write(Data("cch: \(msg)\n".utf8))
+    exit(code)
+}
+
+let command: Command
+switch Command.parse(Array(CommandLine.arguments.dropFirst())) {
+case .success(let c): command = c
+case .failure(let e): fail("\(e)\n\n\(Command.usage)", code: 2)
+}
+if command == .help { print(Command.usage); exit(0) }
+
+/// Connects, launching cchouse.app once (up to ~15 s) when it is not running. `list` never launches it.
+func connect() -> ControlConnection {
+    let paths = SocketLocator.candidates()
+    do { return try ControlConnection.open(candidates: paths) } catch ClientError.notRunning {
+        if command == .list { fail("cchouse 未运行。") }
+        FileHandle.standardError.write(Data("cch: 正在启动 cchouse…\n".utf8))
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = AppLauncher.openArguments(environment: ProcessInfo.processInfo.environment)
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+        for _ in 0..<60 {
+            usleep(250_000)
+            if let c = try? ControlConnection.open(candidates: paths) { return c }
+        }
+        fail("无法启动 cchouse（找不到 \(paths[0])）")
+    } catch {
+        fail("\(error)")
+    }
+}
+
+let size = RawTTY.size()
+let cwd = FileManager.default.currentDirectoryPath
+let req = command.request(cols: size.cols, rows: size.rows, cwd: cwd)!
+let conn = connect()
+do { try conn.send(req.line()) } catch { fail("\(error)") }
+
+/// PTY session over an attach connection whose request line was already sent. Never returns: exits
+/// with the guest command's exit code.
+func runAttach(_ conn: ControlConnection, account: AccountID) -> Never {
+    // The app may be waiting on 允许访问文件夹？ — say where to look instead of hanging silently.
+    let hint = DispatchWorkItem {
+        FileHandle.standardError.write(Data("cch: \(AttachHint.waitingForApproval)\n".utf8))
+    }
+    DispatchQueue.global().asyncAfter(deadline: .now() + AttachHint.delay, execute: hint)
+    do {
+        let r = try conn.readResponse()
+        hint.cancel()
+        if let notice = AttachHint.cwdNotice(sentCwd: cwd, guestCwd: r.cwd) {
+            FileHandle.standardError.write(Data("cch: \(notice)\n".utf8))
+        }
+    } catch ClientError.server(let m, let code) where code == "folder_denied" {
+        hint.cancel()
+        fail("\(m)。可在 cchouse「概览 → 项目文件夹」里添加后重试。")
+    } catch { hint.cancel(); fail("\(error)") }
+
+    let fd = conn.fd
+    let writeLock = NSLock()
+    func sendFrame(_ f: PTYFrame) { writeLock.lock(); IO.writeAll(fd, f.encoded()); writeLock.unlock() }
+
+    RawTTY.enable()
+
+    // SIGWINCH → RESIZE.
+    signal(SIGWINCH, SIG_IGN)
+    let winch = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .global())
+    var last = size
+    winch.setEventHandler {
+        let s = RawTTY.size()
+        guard s != last else { return }
+        last = s
+        sendFrame(.resize(cols: s.cols, rows: s.rows))
+    }
+    winch.resume()
+
+    // stdin → DATA.
+    Thread.detachNewThread {
+        while let d = IO.read(STDIN_FILENO, max: 16 * 1024) { sendFrame(.data(d)) }
+    }
+
+    // socket → stdout until EXIT / ERROR / EOF.
+    var decoder = PTYFrameDecoder()
+    while let chunk = IO.read(fd) {
+        let frames: [PTYFrame]
+        do { frames = try decoder.feed(chunk) } catch { fail("终端数据损坏：\(error)") }
+        for f in frames {
+            switch f.kind {
+            case .data: IO.writeAll(STDOUT_FILENO, f.payload)
+            case .exit: RawTTY.restore(); exit(Int32(truncatingIfNeeded: f.exitCode ?? 0))
+            case .error: fail(f.errorMessage ?? "客机终端错误")
+            case .open, .resize: break
+            }
+        }
+    }
+    _ = winch
+    fail("与 \(account.rawValue) 的连接已断开", code: 255)
+}
+
+switch command {
+case .help:
+    exit(0)
+
+case .list:
+    do { print(ListFormat.render(try conn.readResponse().accounts)) } catch { fail("\(error)") }
+
+case .start(let id):
+    if isatty(STDERR_FILENO) == 1 { FileHandle.standardError.write(Data("正在开机 \(id.rawValue)…\n".utf8)) }
+    do { _ = try conn.readResponse(); print("\(id.rawValue) 在线") } catch { fail("\(error)") }
+
+case .stop(let id):
+    do { _ = try conn.readResponse(); print("\(id.rawValue) 已关机") } catch { fail("\(error)") }
+
+case .sshProxy:
+    // Raw bytes both ways; ssh owns stdin/stdout. Half-close the socket when ssh closes its side.
+    do { _ = try conn.readResponse() } catch { fail("\(error)") }
+    let fd = conn.fd
+    Thread.detachNewThread {
+        while let d = IO.read(STDIN_FILENO) { if !IO.writeAll(fd, d) { break } }
+        shutdown(fd, SHUT_WR)
+    }
+    while let d = IO.read(fd) { if !IO.writeAll(STDOUT_FILENO, d) { break } }
+    exit(0)
+
+case .use(let id):
+    do {
+        let r = try conn.readResponse()
+        guard let def = r.account else {
+            if id == nil { print("尚未设置默认账号。用 cch use <账号> 设置。"); exit(0) }
+            fail("设置失败")
+        }
+        let name = (r.displayName ?? def) == def ? "" : "（\(r.displayName ?? "")）"
+        print(id == nil ? "默认账号：\(def)\(name)" : "已将 \(def)\(name) 设为默认账号（cch claude）")
+    } catch { fail("\(error)") }
+
+case .claude(let args):
+    let account: AccountID
+    do {
+        let r = try conn.readResponse()
+        guard let raw = r.account, let id = AccountID(raw) else {
+            fail("尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+        }
+        account = id
+    } catch { fail("\(error)") }
+    let attach = connect()
+    do {
+        try attach.send(Command.claudeAttach(account, args: args, cols: size.cols, rows: size.rows, cwd: cwd).line())
+    } catch { fail("\(error)") }
+    runAttach(attach, account: account)
+
+case .attach(let id, _):
+    runAttach(conn, account: id)
+}

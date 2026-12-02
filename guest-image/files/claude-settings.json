@@ -1,0 +1,4 @@
+{
+  "statusLine": { "type": "command", "command": "/usr/local/bin/cch-statusline" },
+  "env": { "DISABLE_AUTOUPDATER": "1" }
+}

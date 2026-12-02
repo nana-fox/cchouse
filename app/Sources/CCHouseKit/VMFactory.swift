@@ -1,0 +1,167 @@
+import CCHCore
+import Foundation
+import Virtualization
+
+/// Builds the per-account VZ configuration (m1-plan.md §3, gateway-ffi.md §1).
+enum VMFactory {
+    static let shareTag = "cchshare"
+    /// Read-only, empty virtiofs share present *only* in `host_direct`: the guest image's
+    /// `cch-netmode` unit sees this tag and switches the NIC from the static gateway address to DHCP.
+    static let natMarkerTag = "cchnat"
+
+    struct Inputs {
+        var config: AccountConfig
+        var paths: CCHPaths
+        /// The mode to boot with (normally `config.network`).
+        var network: NetworkMode
+        /// `out[1]` of `cch_gateway_socketpair`: the guest's ONLY network device in `fixed_node` /
+        /// `offline`. Must be nil in `host_direct`.
+        var gatewayFD: Int32?
+        var displayPixels: CGSize
+        var consoleLog: URL
+    }
+
+    struct IsolationError: Error, CustomStringConvertible {
+        var description: String
+    }
+
+    /// Folders refused at build time (changed identity / needs re-authorization), with the reason.
+    typealias Rejected = [(folder: AccountConfig.SharedFolder, reason: String)]
+
+    /// A built configuration plus the folder fds that must stay open while the VM may use them.
+    struct Built {
+        var config: VZVirtualMachineConfiguration
+        var rejected: Rejected
+        var pins: [PinnedFolder]
+    }
+
+    /// One share for VZ plus its pins (see `share(for:dataRoot:)`).
+    struct Share {
+        var share: VZMultipleDirectoryShare
+        var rejected: Rejected
+        var pins: [PinnedFolder]
+    }
+
+    static func make(_ i: Inputs) throws -> Built {
+        let c = VZVirtualMachineConfiguration()
+        let id = i.config.id
+        c.cpuCount = max(VZVirtualMachineConfiguration.minimumAllowedCPUCount,
+                         min(i.config.cpus, VZVirtualMachineConfiguration.maximumAllowedCPUCount))
+        c.memorySize = max(VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+                           min(UInt64(i.config.memoryMiB) * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize))
+
+        let platform = VZGenericPlatformConfiguration()
+        if let data = Data(base64Encoded: i.config.machineIdB64), let mid = VZGenericMachineIdentifier(dataRepresentation: data) {
+            platform.machineIdentifier = mid
+        }
+        c.platform = platform
+
+        let boot = VZEFIBootLoader()
+        boot.variableStore = VZEFIVariableStore(url: i.paths.efi(id))
+        c.bootLoader = boot
+
+        // Disk: conservative .cached + .fsync (M0 §7 open risk; see guest-image/tests/soak-disk.sh).
+        let disk = try VZDiskImageStorageDeviceAttachment(url: i.paths.disk(id), readOnly: false,
+                                                          cachingMode: .cached, synchronizationMode: .fsync)
+        c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+
+        // Network: exactly one NIC. fixed_node / offline: bound to the gateway socketpair — no NAT, no
+        // bridge, no fallback. host_direct (explicit user choice, 未隔离 IP): one VZNAT NIC, nothing else.
+        let nic = VZVirtioNetworkDeviceConfiguration()
+        switch (i.network, i.gatewayFD) {
+        case (.fixedNode, let fd?), (.offline, let fd?):
+            nic.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
+        case (.hostDirect, nil):
+            nic.attachment = VZNATNetworkDeviceAttachment()
+        default:
+            throw IsolationError(description: "网络隔离校验失败：\(i.network.rawValue) 模式网卡参数不匹配")
+        }
+        if let mac = VZMACAddress(string: i.config.macAddress) { nic.macAddress = mac }
+        c.networkDevices = [nic]
+
+        let gpu = VZVirtioGraphicsDeviceConfiguration()
+        gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: Int(i.displayPixels.width),
+                                                              heightInPixels: Int(i.displayPixels.height))]
+        c.graphicsDevices = [gpu]
+        c.keyboards = [VZUSBKeyboardConfiguration()]
+        c.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+
+        c.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+        c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        c.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+        // Shared project folders: one virtiofs tag, one directory per folder under /mnt/share.
+        let fs = VZVirtioFileSystemDeviceConfiguration(tag: shareTag)
+        let folders = share(for: i.config.sharedFolders, dataRoot: i.paths.root.path)
+        fs.share = folders.share
+        c.directorySharingDevices = [fs]
+        if i.network == .hostDirect {
+            let marker = i.paths.accountDir(id).appendingPathComponent("nat-marker", isDirectory: true)
+            try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o500])
+            let m = VZVirtioFileSystemDeviceConfiguration(tag: natMarkerTag)
+            m.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: marker, readOnly: true))
+            c.directorySharingDevices.append(m)
+        }
+
+        // hvc0 → console.log (readiness markers, kernel messages). Output only.
+        FileManager.default.createFile(atPath: i.consoleLog.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        if let out = try? FileHandle(forWritingTo: i.consoleLog) {
+            out.truncateFile(atOffset: 0)
+            let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+            serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: out)
+            c.serialPorts = [serial]
+        }
+        // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
+
+        try c.validate()
+        try assertIsolation(c, mode: i.network)
+        return Built(config: c, rejected: folders.rejected, pins: folders.pins)
+    }
+
+    /// Defense in depth: exactly one NIC, no console devices. `fixed_node` / `offline` must have the
+    /// gateway file-handle NIC and no NAT anywhere; only the explicit `host_direct` branch may carry one
+    /// VZNAT NIC.
+    static func assertIsolation(_ c: VZVirtualMachineConfiguration, mode: NetworkMode = .fixedNode) throws {
+        let nics = c.networkDevices.map(\.attachment)
+        let ok: Bool
+        switch mode {
+        case .fixedNode, .offline:
+            ok = nics.count == 1 && nics[0] is VZFileHandleNetworkDeviceAttachment && !nics.contains { $0 is VZNATNetworkDeviceAttachment }
+                && !c.directorySharingDevices.contains { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == natMarkerTag }
+        case .hostDirect:
+            ok = nics.count == 1 && nics[0] is VZNATNetworkDeviceAttachment
+        }
+        guard ok, c.consoleDevices.isEmpty else {
+            throw IsolationError(description: mode == .hostDirect ? "网络校验失败：本机网络模式只允许一张 NAT 网卡" : "网络隔离校验失败：只允许一张网关网卡")
+        }
+    }
+
+    /// Every boot and every hot-mount re-verifies each folder right before handing it to VZ:
+    /// `FolderPolicy.pin` opens the directory (O_DIRECTORY|O_NOFOLLOW), checks st_dev/st_ino against
+    /// the approval, takes the kernel's canonical path via F_GETPATH and re-runs the sensitive-folder
+    /// and data-directory rules on it. Anything that no longer matches is left out.
+    ///
+    /// VZ API boundary: `VZSharedDirectory` only accepts a URL, and the framework opens that path
+    /// itself — an fd cannot be handed over. So the share is built from the *kernel* path of the
+    /// verified fd (not the stored string), and the caller keeps every `PinnedFolder` open for as long
+    /// as the share is live: the approved inode stays referenced (its st_ino can't be recycled by a
+    /// recreated directory), and `AccountRuntime` re-checks `isStillInPlace` after VZ has attached
+    /// and on every hot-mount, dropping any folder that was renamed or replaced in between.
+    static func share(for folders: [AccountConfig.SharedFolder], dataRoot: String) -> Share {
+        var dirs: [String: VZSharedDirectory] = [:]
+        var rejected: Rejected = []
+        var pins: [PinnedFolder] = []
+        for f in folders {
+            do {
+                let pin = try FolderPolicy.pin(f, dataRoot: dataRoot)
+                dirs[f.shareName] = VZSharedDirectory(url: URL(fileURLWithPath: pin.path, isDirectory: true), readOnly: f.readOnly)
+                pins.append(pin)
+            } catch FolderCheckError.missing {
+                continue // folder temporarily gone (unmounted volume): just not shared
+            } catch {
+                rejected.append((f, "\(error)"))
+            }
+        }
+        return Share(share: VZMultipleDirectoryShare(directories: dirs), rejected: rejected, pins: pins)
+    }
+}

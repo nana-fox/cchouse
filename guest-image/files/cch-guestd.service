@@ -1,0 +1,14 @@
+[Unit]
+Description=cchouse guest daemon (vsock 1024 control, 1025 PTY, 1026 SSH)
+After=systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+# Root only for drop_caches; GUI commands and PTYs drop to CCH_GUEST_USER.
+Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority
+ExecStart=/usr/local/bin/cch-guestd
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

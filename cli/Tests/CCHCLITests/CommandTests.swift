@@ -1,0 +1,140 @@
+import CCHCLI
+import CCHCore
+import Darwin
+import XCTest
+
+final class CommandTests: XCTestCase {
+    func id(_ s: String) -> AccountID { AccountID(s)! }
+
+    func testParse() {
+        XCTAssertEqual(try Command.parse([]).get(), .help)
+        XCTAssertEqual(try Command.parse(["list"]).get(), .list)
+        XCTAssertEqual(try Command.parse(["start", "cc01"]).get(), .start(id("cc01")))
+        XCTAssertEqual(try Command.parse(["stop", "cc01"]).get(), .stop(id("cc01")))
+        XCTAssertEqual(try Command.parse(["ssh-proxy", "work"]).get(), .sshProxy(id("work")))
+        XCTAssertEqual(try Command.parse(["cc01"]).get(), .attach(id("cc01"), exec: []))
+        XCTAssertEqual(try Command.parse(["cc01", "--", "claude", "-c"]).get(), .attach(id("cc01"), exec: ["claude", "-c"]))
+        XCTAssertEqual(try Command.parse(["attach", "list"]).get(), .attach(id("list"), exec: []))
+    }
+
+    func testParseErrors() {
+        XCTAssertEqual(Command.parse(["start"]), .failure(.missingAccount("start")))
+        XCTAssertEqual(Command.parse(["Bad_Name"]), .failure(.badAccount("Bad_Name")))
+        XCTAssertEqual(Command.parse(["cc01", "claude"]), .failure(.unexpected("claude")))
+        XCTAssertEqual(Command.parse(["stop", "a", "b"]), .failure(.unexpected("b")))
+        XCTAssertEqual(Command.parse(["list", "x"]), .failure(.unexpected("x")))
+    }
+
+    func testDefaultAccountCommands() throws {
+        XCTAssertEqual(try Command.parse(["use"]).get(), .use(nil))
+        XCTAssertEqual(try Command.parse(["use", "cc01"]).get(), .use(id("cc01")))
+        XCTAssertEqual(Command.parse(["use", "Bad"]), .failure(.badAccount("Bad")))
+        XCTAssertEqual(Command.parse(["use", "a", "b"]), .failure(.unexpected("b")))
+        XCTAssertEqual(try Command.parse(["claude"]).get(), .claude([]))
+        XCTAssertEqual(try Command.parse(["claude", "-c", "--model", "x"]).get(), .claude(["-c", "--model", "x"]))
+        XCTAssertEqual(try Command.parse(["claude", "--", "--help"]).get(), .claude(["--help"]))
+        // Accounts literally named `use` / `claude` stay reachable through `attach`.
+        XCTAssertEqual(try Command.parse(["attach", "claude"]).get(), .attach(id("claude"), exec: []))
+
+        XCTAssertEqual(Command.use(id("cc01")).request(cols: 80, rows: 24, cwd: nil), .setDefault(id("cc01")))
+        XCTAssertEqual(Command.use(nil).request(cols: 80, rows: 24, cwd: nil), .getDefault)
+        XCTAssertEqual(Command.claude(["-c"]).request(cols: 80, rows: 24, cwd: nil), .getDefault)
+        let attach = Command.claudeAttach(id("cc01"), args: ["-c"], cols: 120, rows: 40, cwd: "/Users/x/p")
+        XCTAssertEqual(attach, .attach(id("cc01"), cols: 120, rows: 40, cwd: "/Users/x/p", exec: ["claude", "-c"]))
+        XCTAssertEqual(try ControlRequest.parse(attach.line().dropLast()).get(), attach)
+        XCTAssertEqual(try ControlRequest.parse(ControlRequest.setDefault(id("cc01")).line().dropLast()).get(), .setDefault(id("cc01")))
+    }
+
+    func testRequestCarriesCwdAndClampsSize() throws {
+        let r = Command.attach(id("cc01"), exec: ["bash"]).request(cols: 5000, rows: 0, cwd: "/Users/x/code")
+        XCTAssertEqual(r, .attach(id("cc01"), cols: 1000, rows: 1, cwd: "/Users/x/code", exec: ["bash"]))
+        let parsed = try ControlRequest.parse(r!.line().dropLast()).get()
+        XCTAssertEqual(parsed, r)
+        XCTAssertNil(Command.help.request(cols: 80, rows: 24, cwd: nil))
+    }
+
+    func testSocketLocator() {
+        XCTAssertEqual(SocketLocator.candidates(environment: ["CCHOUSE_HOME": "/tmp/cch-test"]), ["/tmp/cch-test/run/control.sock"])
+        let def = SocketLocator.candidates(environment: ["HOME": NSHomeDirectory()])
+        XCTAssertTrue(def[0].hasSuffix("Library/Application Support/cchouse/run/control.sock"), def[0])
+        XCTAssertTrue(def.contains { $0.hasSuffix(".cchouse/run/control.sock") })
+    }
+
+    func testListFormat() {
+        let s = ListFormat.render([AccountSummary(id: "cc01", displayName: "cc01", state: .online),
+                                   AccountSummary(id: "work", displayName: "工作号", state: .pausedDisconnected)])
+        XCTAssertEqual(s, "cc01  在线\nwork  已暂停联网  工作号")
+    }
+
+    /// End-to-end against a fake control.sock: request line, OK, then PTY frames on the same socket.
+    func testControlConnectionUpgrade() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cch-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("c.sock").path
+
+        let lfd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in raw.copyBytes(from: Array(path.utf8)); raw[path.utf8.count] = 0 }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        listen(lfd, 1)
+        defer { close(lfd) }
+
+        let got = expectation(description: "server")
+        var seen = Data()
+        Thread.detachNewThread {
+            let c = accept(lfd, nil, nil)
+            var b: UInt8 = 0
+            while read(c, &b, 1) == 1, b != 0x0A { seen.append(b) }
+            IO.writeAll(c, ControlResponse.ok(["cwd": "/mnt/share/code"]))
+            IO.writeAll(c, PTYFrame.data(Data("hi".utf8)).encoded())
+            IO.writeAll(c, PTYFrame(.exit, Data("{\"code\":3}".utf8)).encoded())
+            close(c)
+            got.fulfill()
+        }
+
+        XCTAssertThrowsError(try ControlConnection.open(candidates: [dir.appendingPathComponent("none.sock").path]))
+        let conn = try ControlConnection.open(candidates: [dir.appendingPathComponent("none.sock").path, path])
+        let req = ControlRequest.attach(id("cc01"), cols: 80, rows: 24, cwd: "/Users/x/code", exec: [])
+        XCTAssertTrue(try conn.request(req).ok)
+        var dec = PTYFrameDecoder()
+        var frames: [PTYFrame] = []
+        while let d = IO.read(conn.fd) { frames += try dec.feed(d) }
+        wait(for: [got], timeout: 5)
+        XCTAssertEqual(try ControlRequest.parse(seen).get(), req)
+        XCTAssertEqual(frames.map(\.kind), [.data, .exit])
+        XCTAssertEqual(frames.last?.exitCode, 3)
+    }
+
+    func testServerErrorSurfaces() {
+        let e = ClientError.server("账号不存在：x", code: "not_found")
+        XCTAssertEqual(e.description, "账号不存在：x")
+    }
+
+    func testAutoLaunchPassesCCHouseHome() {
+        XCTAssertEqual(AppLauncher.openArguments(environment: [:]), ["-g", "-b", "com.cchouse.app"])
+        XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": ""]), ["-g", "-b", "com.cchouse.app"])
+        // A custom HOME gets its own instance (-n) and the variable via --env (open does not inherit env).
+        XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": "/tmp/x y"]),
+                       ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/x y", "-b", "com.cchouse.app"])
+    }
+
+    func testOfflineAccountListedAsOffline() {
+        let s = ListFormat.render([AccountSummary(id: "lab", displayName: "lab", state: .offline)])
+        XCTAssertTrue(s.contains("离线"), s)
+    }
+
+    func testUnsharedCwdNotice() {
+        XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，将在客机家目录运行")
+        XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
+        XCTAssertNil(AttachHint.cwdNotice(sentCwd: nil, guestCwd: nil))
+        XCTAssertNil(AttachHint.cwdNotice(sentCwd: "", guestCwd: nil))
+    }
+
+    func testAttachHintMentionsWindowAndTimeout() {
+        XCTAssertTrue(AttachHint.waitingForApproval.contains("cchouse 窗口"))
+        XCTAssertTrue(AttachHint.waitingForApproval.contains("自动拒绝"))
+        XCTAssertLessThanOrEqual(AttachHint.delay, 3)
+    }
+}

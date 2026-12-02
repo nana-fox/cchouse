@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# M1 no-mock integration gate (docs/contracts/m1-retake-plan.md §2.2 item 6, §3 gate B: L0–L2).
+#
+#   L0  build + every unit test: rust (cargo build/test --release), app swift build/test, cli swift test,
+#       guest-image + scripts test-*.sh, app/scripts/build-app.sh (bundled cch / cch-nethelper / pinned xray).
+#   L1  real cch-nethelper + real xray from the built bundle:
+#         positive — your node(s) from $CCH_GATE_NODES → xray-config → xray → probe-exit (3× stable,
+#                    public) → probe-dns (no fake-ip);
+#         negative — secret-free bad nodes must fail with exactly the right classified error code
+#                    (N4: REALITY against a loopback TLS server that is not REALITY → tls_handshake_failed);
+#         resolve-dial-ip — a public name resolves over DoH to a public IPv4; an IP literal → invalid_config.
+#   L2  real gateway + VM + guestd + cch + VirtioFS + clipboard, headless: the built app runs against a
+#       fresh temporary CCHOUSE_HOME seeded from $CCH_GATE_BASE; cch start / exec, guestd active,
+#       VirtioFS both ways, clipboard over vsock both ways (control.sock guest_clipboard_set /
+#       guest_clipboard_wait → guestd clipboard_set / clipboard_changed), egress strictly via the node.
+#       The host NSPasteboard side of the bridge is focus-gated by design and stays an L3 manual check.
+#       M2a: base-manifest capabilities copied into the clone, the fixed_node lock file, shared folders at
+#       ~/share/<name> (share_bind) with cwd mapping, `cch use` / `cch claude` (default account, unshared-cwd
+#       hint), an offline account (「离线」, no egress, no DNS, no secrets file) and a host_direct account
+#       (needs netmode_dhcp: DHCP address instead of the gateway's 10.98.0.2, egress via the Mac).
+#
+# Usage: scripts/m1-gate.sh [L0] [L1] [L2]        (default: all three)
+#   CCH_GATE_NODES  file with `exit=<link>`, optional `front=<link>` and optional `expect_ip=<IPv4>` (the
+#                   node's known exit; otherwise L1's probe-exit result is the expectation). Required for
+#                   L1 positive / L2 egress (missing → BLOCKED, non-zero exit).
+#   CCH_GATE_BASE   golden image dir (debian13-arm64.raw/.efi/manifest.json); default: the newest
+#                   guest-image build output. Cloned with APFS clonefile, never modified.
+#   CCH_GATE_LABEL  free text put in the report (e.g. "clash-tun-on").
+#   CCH_GATE_REPORT_DIR  default ${TMPDIR:-/tmp}/cch-gate-reports.
+#
+# Credentials: this shell never holds a node link. scripts/m1-gate-kit.py reads $CCH_GATE_NODES itself
+# and hands links to nethelper / xray over stdin only (`xray run -c stdin:`); Xray's raw output stays in
+# that process's memory and only fixed category labels / nethelper's xray-diagnostic code come back.
+# Nothing secret is ever an argument. Exit IPs (sensitive, not credentials) reach the kit on fd 3.
+#
+# Never touches ~/Library/Application Support/cchouse or any backup of it: everything runs under a
+# private /tmp/cch-m1-gate.XXXXXX that the EXIT trap removes (only that path, re-validated) after
+# stopping the VM, the app and xray. If that directory cannot be created and verified, nothing runs.
+set -uo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KIT="$ROOT/scripts/m1-gate-kit.py"
+APP="$ROOT/app/build/cchouse.app"
+BIN="$APP/Contents/Resources/bin"
+LEVELS="${*:-L0 L1 L2}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+
+# ---------------------------------------------------------------- private work dir (P0)
+# Only a fresh, real, user-owned directory matching this exact pattern may ever be deleted.
+WORK_RE='^(/private)?/tmp/cch-m1-gate\.[A-Za-z0-9]{6}$'
+valid_work() { # valid_work path → 0 iff it is our private temp dir
+  local d="${1:-}"
+  [ -n "$d" ] && [[ "$d" =~ $WORK_RE ]] && [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]
+}
+make_work() {
+  local t c
+  t="$(mktemp -d /tmp/cch-m1-gate.XXXXXX 2>/dev/null)" || return 1
+  [ -n "$t" ] || return 1
+  valid_work "$t" || return 1
+  # Canonical path (/tmp → /private/tmp): shared-folder host_path must equal the cwd cch reports.
+  c="$(cd "$t" 2>/dev/null && pwd -P)" || return 1
+  valid_work "$c" || return 1
+  [ "$c" != "$ROOT" ] || return 1
+  printf '%s' "$c"
+}
+if ! WORK="$(make_work)" || ! valid_work "$WORK"; then
+  echo "m1-gate: could not create a private /tmp/cch-m1-gate.* directory; aborting (nothing was deleted)" >&2
+  exit 1
+fi
+readonly WORK
+safe_rm_work() { # deletes WORK only if it still is exactly our temp dir
+  if valid_work "$WORK"; then rm -rf -- "$WORK"
+  else echo "m1-gate: refusing to delete unexpected work path" >&2; fi
+}
+
+REPORT_DIR="${CCH_GATE_REPORT_DIR:-${TMPDIR:-/tmp}/cch-gate-reports}"
+REPORT="$REPORT_DIR/m1-gate-$STAMP.md"
+CCHOUSE_HOME="$WORK/home"   # exported only inside L2 (unit tests resolve the default root themselves)
+ACCT="gate01"        # fixed_node
+ACCT_OFF="gate02"    # offline
+ACCT_NAT="gate03"    # host_direct (only seeded when the base has netmode_dhcp)
+PIDS=()
+APP_PID=""
+FAILS=0 BLOCKED=0 PASSES=0
+SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
+GATE_EXIT_IP=""
+
+cleanup() {
+  local rc=$?
+  if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
+    local a
+    for a in "$ACCT" "$ACCT_OFF" "$ACCT_NAT"; do
+      [ -x "$BIN/cch" ] && timeout_run 30 "$BIN/cch" stop "$a" >/dev/null 2>&1
+    done
+    kill "$APP_PID" 2>/dev/null
+    for _ in $(seq 1 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
+    kill -9 "$APP_PID" 2>/dev/null
+  fi
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
+  sleep 0.3
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill -9 "$p" 2>/dev/null; done
+  # Children of the app (xray) that were started with this CCHOUSE_HOME.
+  valid_work "$WORK" && pkill -f "$WORK/" 2>/dev/null
+  safe_rm_work
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+mkdir -p "$REPORT_DIR" 2>/dev/null
+
+# ---------------------------------------------------------------- helpers
+log() { printf '%s\n' "$*" | tee -a "$REPORT" >/dev/null; printf '%s\n' "$*" >&2; }
+pass() { PASSES=$((PASSES + 1)); log "- ✅ $1"; }
+fail() { FAILS=$((FAILS + 1)); log "- ❌ $1"; }
+blocked() { BLOCKED=$((BLOCKED + 1)); log "- ⛔ BLOCKED: $1"; }
+section() { log ""; log "## $1"; }
+kit() { python3 -I "$KIT" "$@"; }
+sensitive_fd3() { printf '%s\n' ${SENSITIVE[@]+"${SENSITIVE[@]}"}; }
+scrub() { kit scrub --fd3 3< <(sensitive_fd3); }
+
+# jget KEY.PATH… : reads one JSON document on stdin, prints the value at each dotted path ("" if absent).
+jget() { python3 -I -c '
+import json, sys
+try: doc = json.load(sys.stdin)
+except Exception: doc = None
+for path in sys.argv[1:]:
+    v = doc
+    for k in path.split("."):
+        if isinstance(v, list) and k.isdigit() and int(k) < len(v): v = v[int(k)]
+        elif isinstance(v, dict): v = v.get(k)
+        else: v = None
+    print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v))' "$@"; }
+
+# Category counts → "label×n …" (labels come from the kit's fixed table only).
+cats_line() { python3 -I -c '
+import json, sys
+c = json.loads(sys.argv[1] or "{}")
+print(" ".join("%s×%d" % (k, v) for k, v in sorted(c.items())) or "（无）")' "$1"; }
+
+# Runs a command, keeps only its last few lines in a private file (never in the report unscrubbed).
+step() { # step "name" cmd...
+  local name="$1"; shift
+  local out="$WORK/step-$(echo "$name" | tr -c 'a-zA-Z0-9' '_').log"
+  "$@" >"$out" 2>&1
+  local rc=$?
+  if [ $rc -eq 0 ]; then pass "$name"; return 0; fi
+  fail "${name}（退出码 ${rc}；末尾输出见下）"
+  tail -n 15 "$out" | sed 's/^/      /' | scrub >>"$REPORT"
+  return 1
+}
+
+free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+
+timeout_run() { # timeout_run seconds cmd...
+  local secs="$1"; shift
+  "$@" 0<&0 & local p=$!   # explicit stdin: async jobs otherwise get /dev/null
+  ( sleep "$secs"; kill "$p" 2>/dev/null ) & local w=$!
+  wait "$p"; local rc=$?
+  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  return "$rc"
+}
+
+expect_code() { # expect_code "name" expected actual
+  if [ -n "$3" ] && [ "$3" = "$2" ]; then pass "$1 → $3"; else fail "$1：期望 $2，实际 ${3:-（无错误码/未失败）}"; fi
+}
+
+case "${CCH_GATE_NODES:-}" in
+  *"Application Support/cchouse"*|*cchouse-cli*) echo "m1-gate: refusing to read nodes from a cchouse data directory or its backup" >&2; exit 2 ;;
+esac
+NODES="$(kit nodes-summary)"
+
+{
+  echo "# M1 gate report $STAMP"
+  echo ""
+  echo "- levels: $LEVELS"
+  echo "- label: ${CCH_GATE_LABEL:-（未标注，请用 CCH_GATE_LABEL 标注 Clash TUN 开/关）}"
+  echo "- host: $(sw_vers -productVersion 2>/dev/null) $(uname -m)"
+  echo "- git: $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)$(git -C "$ROOT" diff --quiet 2>/dev/null || echo ' (dirty)')"
+  if [ "$NODES" = none ]; then echo "- nodes: 未提供"; else echo "- nodes: 已提供（${NODES}）"; fi
+} >"$REPORT" 2>/dev/null
+# A report that cannot be written can never be scanned or shown: stop before running anything.
+if [ ! -f "$REPORT" ] || [ ! -w "$REPORT" ]; then
+  echo "m1-gate: cannot write report under $REPORT_DIR" >&2; exit 1
+fi
+
+# ---------------------------------------------------------------- L0
+rust_release() (
+  cd "$ROOT/rust" || exit
+  # Cargo's encoded form preserves paths containing spaces as one argument.
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"$'\x1f'"--remap-path-prefix=$PWD=/src"
+  export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none
+  cargo "$@" --locked --release
+)
+
+run_l0() {
+  section "L0 · 构建与全量单测"
+  step "rust: cargo build --release" rust_release build
+  step "rust: cargo test --release" rust_release test
+  step "app: swift build" bash -c "cd '$ROOT/app' && swift build"
+  step "app: swift test" bash -c "cd '$ROOT/app' && CCH_NETHELPER='$ROOT/rust/target/release/cch-nethelper' swift test"
+  step "cli: swift test" bash -c "cd '$ROOT/cli' && swift test"
+  # Only the hermetic test-*.sh (soak-disk.sh boots VMs from a data root and is not a unit test).
+  for t in "$ROOT"/guest-image/tests/test-*.sh "$ROOT"/scripts/tests/test-*.sh; do
+    [ -f "$t" ] && step "$(basename "$(dirname "$(dirname "$t")")"): $(basename "$t")" bash "$t"
+  done
+  step "app/scripts/build-app.sh" "$ROOT/app/scripts/build-app.sh"
+}
+
+# ---------------------------------------------------------------- L1
+# session NODE_SRC PROBE… → JSON on stdout (node from the nodes file, or a secret-free link on stdin).
+session() { local src="$1"; shift; local a=() p; for p in "$@"; do a+=(--probe "$p"); done; kit xray-session "$BIN" --node "$src" "${a[@]}"; }
+
+run_l1() {
+  section "L1 · 真 nethelper + xray"
+  for h in cch-nethelper xray; do
+    [ -x "$BIN/$h" ] || { fail "缺少 $BIN/${h}（先跑 L0 或 app/scripts/build-app.sh）"; return; }
+  done
+  log "- xray: $("$BIN/xray" version | head -1 | awk '{print $1, $2}')（配置经 stdin，原始输出不落盘）"
+
+  log ""; log "### 负向（无凭据坏节点，错误码严格匹配）"
+  local r
+  # N1: nothing listens on TEST-NET-1 → direct SOCKS5 probe cannot connect.
+  printf '%s' '{"proxy":"192.0.2.1:1080","timeout_ms":4000}' |
+    timeout_run 20 "$BIN/cch-nethelper" probe-exit >/dev/null 2>"$WORK/n1.err"
+  expect_code "N1 直连 SOCKS5 不可达" upstream_connect_failed "$(head -1 "$WORK/n1.err" | jget error_code)"
+
+  # N2/N3: unreachable exit behind xray; then wrong inbound credentials.
+  r="$(printf '%s' '{"exit":"socks5://gate:gate@192.0.2.1:1080"}' | session stdin probe-exit probe-exit:badauth)"
+  if [ "$(jget start_ok <<<"$r")" = True ]; then
+    expect_code "N2 xray → 不可达出口" upstream_connect_failed "$(jget results.0.refined <<<"$r")"
+    expect_code "N3 SOCKS 认证错误" proxy_auth_failed "$(jget results.1.refined <<<"$r")"
+    log "    xray 诊断类别：$(cats_line "$(jget categories <<<"$r")")"
+  else
+    fail "N2 xray 未能启动（$(jget start_code <<<"$r")）"
+  fi
+
+  # N4: VLESS REALITY with a made-up key against a loopback TLS server that is not a REALITY server.
+  # Loopback keeps host routing (Clash TUN, captive DNS) out of it, so Xray always reaches the handshake:
+  # the probe must be classified exactly tls_handshake_failed, from Xray's own evidence.
+  local tport; tport="$(free_port)"
+  if openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 1 \
+       -keyout "$WORK/n4.key" -out "$WORK/n4.crt" >/dev/null 2>&1; then
+    kit tls-server "$tport" "$WORK/n4.crt" "$WORK/n4.key" >/dev/null 2>&1 &
+    local tpid=$!; PIDS+=("$tpid")
+    sleep 0.5
+    r="$(printf '{"exit":"vless://00000000-0000-4000-8000-000000000000@127.0.0.1:%s?security=reality&sni=localhost&pbk=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw&sid=01&fp=chrome&type=tcp&flow=xtls-rprx-vision"}' "$tport" |
+      session stdin probe-exit)"
+    kill "$tpid" 2>/dev/null
+    if [ "$(jget start_ok <<<"$r")" = True ]; then
+      expect_code "N4 REALITY 公钥错误（探测结果，经 xray 证据归类）" tls_handshake_failed "$(jget results.0.refined <<<"$r")"
+      expect_code "N4 xray-diagnostic 归类" tls_handshake_failed "$(jget diag <<<"$r")"
+      log "    xray 诊断类别：$(cats_line "$(jget categories <<<"$r")")"
+    else
+      fail "N4 xray 未能启动（$(jget start_code <<<"$r")）"
+    fi
+  else
+    fail "N4 无法生成本地 TLS 证书（openssl）"
+  fi
+
+  # N5: malformed link is rejected before any I/O.
+  r="$(printf '%s' '{"exit":"vless://not-a-node"}' | session stdin probe-exit)"
+  local n5; n5="$(jget start_code <<<"$r")"
+  if [ "$n5" = invalid_config ] || [ "$n5" = invalid_request ]; then pass "N5 非法节点链接 → $n5"
+  else fail "N5 非法节点链接：期望 invalid_config，实际 ${n5:-（已启动）}"; fi
+
+  log ""; log "### resolve-dial-ip（宿主 DoH 解析节点拨号 IP，无凭据）"
+  r="$(printf '%s' '{"host":"dns.google","timeout_ms":8000}' | timeout_run 30 "$BIN/cch-nethelper" resolve-dial-ip 2>"$WORK/d1.err")"
+  local dip dsrc; dip="$(jget ip <<<"$r")"; dsrc="$(jget source <<<"$r")"
+  if [ "$(jget host <<<"$r")" = dns.google ] && kit public-ipv4 "$dip" && { [ "$dsrc" = google_doh ] || [ "$dsrc" = cloudflare_doh ]; }; then
+    pass "D1 resolve-dial-ip 公共域名 → 公网 IPv4（${dsrc}）"
+  else
+    fail "D1 resolve-dial-ip 未得到公网 IPv4（$(head -1 "$WORK/d1.err" | jget error_code)）"
+  fi
+  printf '%s' '{"host":"203.0.113.9","timeout_ms":4000}' |
+    timeout_run 20 "$BIN/cch-nethelper" resolve-dial-ip >/dev/null 2>"$WORK/d2.err"
+  expect_code "D2 resolve-dial-ip 拒绝 IP 字面量" invalid_config "$(head -1 "$WORK/d2.err" | jget error_code)"
+
+  log ""; log "### 正向（真实节点）"
+  if [ "$NODES" = none ]; then
+    blocked "未提供 CCH_GATE_NODES（exit=… [front=…]）：真实节点正向无法验证"
+    return
+  fi
+  r="$(session nodes probe-exit probe-exit probe-exit probe-dns)"
+  if [ "$(jget start_ok <<<"$r")" != True ]; then fail "P0 xray-config/启动失败（$(jget start_code <<<"$r")）"; return; fi
+  pass "P0 nethelper 生成配置（stdin），xray 经 stdin 启动"
+  local i ip ips=()
+  for i in 0 1 2; do
+    if [ "$(jget results.$i.ok <<<"$r")" = True ]; then
+      ip="$(jget results.$i.ip <<<"$r")"; ips+=("$ip"); SENSITIVE+=("$ip")
+    else
+      fail "P1 第 $((i + 1)) 次出口查询失败（$(jget results.$i.refined <<<"$r")）"
+      log "    xray 诊断类别：$(cats_line "$(jget categories <<<"$r")")"; return
+    fi
+  done
+  if [ "${ips[0]}" = "${ips[1]}" ] && [ "${ips[1]}" = "${ips[2]}" ]; then pass "P1 出口 IP 三次一致"; else fail "P1 出口 IP 不稳定"; fi
+  if kit public-ipv4 "${ips[0]}"; then pass "P2 出口 IP 为公网 IPv4（非保留 / fake-ip）"
+  else fail "P2 出口 IP 落在保留网段（fake-ip / 本地代理劫持？）"; fi
+  if [ "$(jget results.3.ok <<<"$r")" = True ]; then pass "P3 经节点 DNS（TCP 8.8.8.8:53）正常、无 fake-ip"
+  else fail "P3 DNS 检查失败（$(jget results.3.refined <<<"$r")）"; fi
+  GATE_EXIT_IP="${ips[0]}"
+  log "    xray 诊断类别：$(cats_line "$(jget categories <<<"$r")")"
+}
+
+# ---------------------------------------------------------------- L2
+guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps without a GUI approval prompt)
+  local a="$1"; shift
+  (cd "$SHARE" && timeout_run 45 "$BIN/cch" "$a" -- "$@" </dev/null 2>>"$WORK/cch.err")
+}
+guest() { guest_on "$ACCT" "$@"; }
+# list_state ACCT → that account's `cch list` line (id, state label, name)
+list_state() { timeout_run 15 "$BIN/cch" list 2>/dev/null | awk -v a="$1" '$1 == a'; }
+# cch_claude DIR args… → `cch claude` (default account) run from DIR; stderr to $WORK/claude.err
+cch_claude() { local d="$1"; shift; (cd "$d" && timeout_run 360 "$BIN/cch" claude "$@" </dev/null 2>"$WORK/claude.err"); }
+# As the desktop user on :0 (same display / Xauthority as cch-guestd.service).
+guest_x() { # guest_x 'shell snippet'
+  local xc="export DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority; $1"
+  guest sh -c "if [ \$(id -u) = 0 ]; then sudo -u claude sh -c '$xc'; else sh -c '$xc'; fi"
+}
+control() { # control JSON → response line (request on stdin, never argv)
+  printf '%s' "$1" | timeout_run 90 python3 -I "$KIT" control "$CCHOUSE_HOME/run/control.sock"
+}
+
+seed_base() {
+  local base="$1"
+  mkdir -p "$CCHOUSE_HOME"/{base,run,secrets,accounts}
+  chmod 700 "$CCHOUSE_HOME" "$CCHOUSE_HOME/secrets"
+  printf '1\n' >"$CCHOUSE_HOME/layout-version"
+  for f in debian13-arm64.raw debian13-arm64.efi manifest.json; do
+    cp -c "$base/$f" "$CCHOUSE_HOME/base/$f" || return 1
+  done
+}
+seed_account() { # seed_account ACCT MODE (clone of the temporary base; capabilities from its manifest)
+  local acct="$1" mode="$2" dir="$CCHOUSE_HOME/accounts/$1"
+  mkdir -p "$dir/logs"
+  cp -c "$CCHOUSE_HOME/base/debian13-arm64.raw" "$dir/disk.raw" || return 1
+  cp -c "$CCHOUSE_HOME/base/debian13-arm64.efi" "$dir/efi.nvram" || return 1
+  chmod 600 "$dir/disk.raw" "$dir/efi.nvram"
+  # fixed_node: node links go nodes file → 0600 secrets/<id>.json inside the kit; other modes get no secrets file.
+  kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode"
+}
+
+host_exit_ip() {
+  local u ip
+  for u in https://api.ipify.org https://ipinfo.io/ip; do
+    ip="$(curl -s -m 10 "$u" 2>/dev/null | tr -d '\r\n ')"
+    kit public-ipv4 "$ip" && { printf '%s' "$ip"; return 0; }
+  done
+  return 1
+}
+
+run_l2() {
+  section "L2 · 真 gateway + VM + guestd + cch + VirtioFS + 剪贴板（无头）"
+  [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 ${APP}（先跑 L0）"; return; }
+  local base="${CCH_GATE_BASE:-}"
+  if [ -z "$base" ]; then
+    base="$(ls -dt "$ROOT"/guest-image/out* "${TMPDIR:-/tmp}"/claude-*/cch-smoke/base /tmp/claude-*/cch-smoke/base 2>/dev/null |
+      while read -r d; do [ -f "$d/debian13-arm64.raw" ] && echo "$d" && break; done)"
+  fi
+  case "$base" in *"Application Support/cchouse"*|*cchouse-cli*) fail "CCH_GATE_BASE 不能指向 cchouse 数据目录或其备份"; return ;; esac
+  if [ -z "$base" ] || [ ! -f "$base/debian13-arm64.raw" ]; then
+    blocked "找不到底包（设置 CCH_GATE_BASE=含 debian13-arm64.raw/.efi/manifest.json 的目录）"; return
+  fi
+  export CCHOUSE_HOME
+  log "- 底包：$(jget version <"$base/manifest.json")"
+
+  # M2a guest capabilities of this base (copied into every clone, like the app's create).
+  local caps share_root="/mnt/share" has_dhcp=""
+  caps="$(jget capabilities <"$base/manifest.json")"
+  case "$caps" in *'"share_bind"'*) share_root="/home/claude/share" ;; esac
+  case "$caps" in *'"netmode_dhcp"'*) has_dhcp=1 ;; esac
+  if [ "$share_root" = /home/claude/share ] && [ -n "$has_dhcp" ]; then
+    pass "底包 M2a 能力：share_bind + netmode_dhcp"
+  else
+    blocked "底包缺 M2a 能力（capabilities=${caps:-无}）：~/share / host_direct 无法验证，请重建底包"
+  fi
+
+  # Without a real node the VM still boots (gateway fails closed); egress is then BLOCKED.
+  # All accounts are seeded before the app starts (it loads accounts once, at launch).
+  SHARE="$WORK/share-gate"; mkdir -p "$SHARE"
+  { seed_base "$base" && seed_account "$ACCT" fixed_node && seed_account "$ACCT_OFF" offline; } ||
+    { fail "无法在临时 CCHOUSE_HOME 建立测试账号"; return; }
+  if [ -n "$has_dhcp" ]; then seed_account "$ACCT_NAT" host_direct || { fail "无法建立 host_direct 测试账号"; return; }; fi
+  pass "临时 CCHOUSE_HOME 已建立（layout-version=1，账号由底包 clone，节点经 kit 写入 0600 secrets）"
+  if [ "$(jget guest_capabilities <"$CCHOUSE_HOME/accounts/$ACCT/config.json")" = "$(jget capabilities <"$base/manifest.json" |
+        python3 -I -c 'import json,sys; c=sorted(x for x in json.loads(sys.stdin.read() or "[]") if x in ("share_bind","netmode_dhcp")); print(json.dumps(c) if c else "")')" ]; then
+    pass "账号 guest_capabilities 取自底包 manifest"
+  else fail "账号 guest_capabilities 与底包 manifest 不一致"; fi
+  if [ ! -e "$CCHOUSE_HOME/secrets/$ACCT_OFF.json" ] && [ -z "$(jget proxy <"$CCHOUSE_HOME/accounts/$ACCT_OFF/config.json")" ]; then
+    pass "offline 账号无节点、无 secrets 文件"
+  else fail "offline 账号带有节点或 secrets 文件"; fi
+
+  "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
+  APP_PID=$!
+  local i
+  for ((i = 0; i < 150; i++)); do [ -S "$CCHOUSE_HOME/run/control.sock" ] && break; sleep 0.2; done
+  if [ ! -S "$CCHOUSE_HOME/run/control.sock" ]; then fail "app 未创建 control.sock"; return; fi
+  pass "app 启动并监听 control.sock"
+  # cch finds the socket through CCHOUSE_HOME (exported above); `list` never launches anything.
+  local hostip=""
+  if timeout_run 15 "$BIN/cch" list 2>&1 | grep -q "$ACCT"; then pass "cch list 列出 $ACCT"; else fail "cch list 未列出 $ACCT"; fi
+  # The app heals a missing lock of a fixed_node config at load: the one-way lock is now on disk.
+  if [ -f "$CCHOUSE_HOME/accounts/$ACCT/.fixed-node-locked" ] && [ ! -e "$CCHOUSE_HOME/accounts/$ACCT_OFF/.fixed-node-locked" ]; then
+    pass "fixed_node 单向锁文件已建立（offline 账号无锁）"
+  else fail "fixed_node 锁文件状态不符"; fi
+
+  if ! timeout_run 240 "$BIN/cch" start "$ACCT" >"$WORK/start.out" 2>&1; then
+    fail "cch start 失败：$(tail -1 "$WORK/start.out" | scrub)"; return
+  fi
+  pass "cch start：VM 开机、guestd 上线"
+
+  local ok=""
+  for ((i = 0; i < 6; i++)); do
+    if guest true >/dev/null; then ok=1; break; fi; sleep 3
+  done
+  if [ -z "$ok" ]; then
+    fail "cch $ACCT -- true 不通：$(tail -2 "$WORK/cch.err" | tr '\n' ' ' | scrub)"; return
+  fi
+  pass "cch exec 往返（PTY 退出码透传）"
+  guest sh -c 'exit 7' >/dev/null 2>&1; [ $? -eq 7 ] && pass "退出码 7 透传" || fail "退出码未透传"
+
+  if guest systemctl is-active --quiet cch-guestd; then pass "客机 cch-guestd active"; else fail "客机 cch-guestd 非 active"; fi
+
+  # VirtioFS both ways, at ~/share/<name> on a share_bind base (/mnt/share/<name> on an older one).
+  local mount="$share_root/$(basename "$SHARE")" token; token="$(openssl rand -hex 8)"
+  if [ "$(guest pwd 2>/dev/null | tr -d '\r\n')" = "$mount" ]; then pass "宿主共享目录 cwd → 客机 $mount"
+  else fail "宿主共享目录 cwd 未映射到客机 $mount"; fi
+  echo "host-$token" >"$SHARE/from-host.txt"
+  if guest cat "$mount/from-host.txt" 2>/dev/null | tr -d '\r' | grep -q "host-$token"; then pass "VirtioFS 宿主 → 客机"
+  else fail "VirtioFS 宿主 → 客机不可见"; fi
+  guest sh -c "echo guest-$token > '$mount/from-guest.txt'" >/dev/null 2>&1
+  if grep -q "guest-$token" "$SHARE/from-guest.txt" 2>/dev/null; then pass "VirtioFS 客机 → 宿主"
+  else fail "VirtioFS 客机 → 宿主不可见"; fi
+  if [ "$(guest sh -c "ls '$share_root'" 2>/dev/null | tr -d '\r')" = "$(basename "$SHARE")" ]; then
+    pass "客机仅见已授权共享（${share_root}）"
+  else fail "客机 $share_root 内容与授权不符"; fi
+
+  # Clipboard over the real vsock channel (guestd port 1024), both directions.
+  # host → guest: control guest_clipboard_set → guestd clipboard_set → guest X clipboard.
+  local c1="clip-h2g-$token" resp got=""
+  resp="$(control "{\"cmd\":\"guest_clipboard_set\",\"account\":\"$ACCT\",\"text\":\"$c1\"}")"
+  if [ "$(jget ok <<<"$resp")" = True ]; then
+    for ((i = 0; i < 5; i++)); do
+      got="$(guest_x 'xclip -selection clipboard -o' 2>/dev/null | tr -d '\r')"
+      [ "$got" = "$c1" ] && break; sleep 1
+    done
+    if [ "$got" = "$c1" ]; then pass "剪贴板 宿主 → 客机（vsock clipboard_set → 客机 X 剪贴板）"
+    else fail "剪贴板 宿主 → 客机：客机 X 剪贴板未收到（vsock 已应答）"; fi
+  else
+    fail "剪贴板 宿主 → 客机：guest_clipboard_set 失败（$(jget code <<<"$resp")）"
+  fi
+  # guest → host: a new guest X selection owner → guestd clipboard_changed event over vsock.
+  local c2="clip-g2h-$token" want
+  want="$(printf '%s' "$c2" | shasum -a 256 | awk '{print $1}')"
+  control "{\"cmd\":\"guest_clipboard_wait\",\"account\":\"$ACCT\",\"timeout_ms\":20000}" >"$WORK/clipwait.json" 2>/dev/null &
+  local wpid=$!
+  sleep 0.5
+  # xclip's owner process dies with the exec session's PTY: keep the session open across guestd's 300 ms polls.
+  guest_x "printf %s $c2 | xclip -selection clipboard -i >/dev/null 2>&1; sleep 3" >/dev/null 2>&1
+  wait "$wpid"
+  resp="$(cat "$WORK/clipwait.json" 2>/dev/null)"
+  if [ "$(jget ok <<<"$resp")" = True ] && [ "$(jget sha256 <<<"$resp")" = "$want" ]; then
+    pass "剪贴板 客机 → 宿主（vsock clipboard_changed 事件，sha256 一致）"
+  else
+    fail "剪贴板 客机 → 宿主：未收到一致的 clipboard_changed（$(jget code <<<"$resp")）"
+  fi
+  log "- ℹ️ 宿主 NSPasteboard 一侧受前台/焦点门控（ClipboardPolicy），无头无法真实触发，列入 L3 人工项。"
+
+  # cch use / cch claude: the default account, persisted in state.json, is what `cch claude` runs in.
+  local out
+  out="$(timeout_run 15 "$BIN/cch" use "$ACCT" 2>&1)"
+  if [ $? -eq 0 ] && grep -q "已将 $ACCT" <<<"$out" && [ "$(jget default_account <"$CCHOUSE_HOME/state.json")" = "$ACCT" ]; then
+    pass "cch use $ACCT 设为默认账号（写入 state.json）"
+  else fail "cch use $ACCT 失败：$(tail -1 <<<"$out" | scrub)"; fi
+  if timeout_run 15 "$BIN/cch" use 2>&1 | grep -q "默认账号：$ACCT"; then pass "cch use 显示默认账号"
+  else fail "cch use 未显示默认账号 $ACCT"; fi
+  local claude_rc=0 offline_install=0
+  if [ "$NODES" = none ] && [ "$(jget release_policy.claude_code_baked <"$base/manifest.json")" = False ]; then
+    offline_install=1
+  fi
+  out="$(cch_claude "$SHARE" --version | tr -d '\r')" || claude_rc=$?
+  if [ "$offline_install" = 1 ]; then
+    if [ "$claude_rc" = 69 ] && grep -q '请先为客机联网' <<<"$out" && ! grep -q '未共享' "$WORK/claude.err"; then
+      pass 'cch claude 进入默认账号和共享目录，首次离线安装返回退出码 69 和联网提示'
+    else fail 'cch claude 首次离线安装行为不符'; fi
+    blocked '未提供真实节点，无法验证 Claude Code 首次下载及执行'
+  elif [ "$claude_rc" = 0 ] && grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' <<<"$out" && ! grep -q '未共享' "$WORK/claude.err"; then
+    pass 'cch claude --version 在默认账号、共享目录内运行'
+  else fail "cch claude --version 失败：$(tail -1 "$WORK/claude.err" | scrub)"; fi
+  # The isolated data root is a "never share" location: no approval prompt, the guest home instead + a hint.
+  claude_rc=0
+  out="$(cch_claude "$CCHOUSE_HOME" --version | tr -d '\r')" || claude_rc=$?
+  if grep -q '当前目录未共享，将在客机家目录运行' "$WORK/claude.err" && {
+    { [ "$offline_install" = 1 ] && [ "$claude_rc" = 69 ] && grep -q '请先为客机联网' <<<"$out"; } ||
+    { [ "$claude_rc" = 0 ] && grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' <<<"$out"; }
+  }; then
+    pass '未共享目录下 cch claude 在客机家目录运行并提示'
+  else fail "未共享目录下 cch claude 未提示或未运行：$(tail -1 "$WORK/claude.err" | scrub)"; fi
+
+  # Egress through gateway → xray → node: guest exit must equal the node's exit and differ from the host's.
+  if [ "$NODES" = none ]; then
+    blocked "未提供真实节点：客机出口无法验证（当前为不可达占位节点，网关应 fail-closed）"
+    if guest sh -c 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' >/dev/null 2>&1; then
+      fail "占位节点下客机仍能出网（不应直连）"
+    else pass "占位节点下客机无法出网（零直连）"; fi
+  else
+    local expect gip=""
+    expect="$(kit nodes-expect-ip)"
+    if [ -z "$expect" ]; then
+      if [ -z "$GATE_EXIT_IP" ]; then
+        local r; r="$(session nodes probe-exit)"
+        [ "$(jget results.0.ok <<<"$r")" = True ] && GATE_EXIT_IP="$(jget results.0.ip <<<"$r")"
+      fi
+      expect="$GATE_EXIT_IP"
+    fi
+    [ -n "$expect" ] && SENSITIVE+=("$expect")
+    hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
+    for ((i = 0; i < 20; i++)); do
+      gip="$(guest curl -s -m 10 https://api.ipify.org 2>/dev/null | tr -d '\r\n ')"; [ -n "$gip" ] && break; sleep 3
+    done
+    [ -n "$gip" ] && SENSITIVE+=("$gip")
+    if [ -z "$gip" ]; then fail "客机经节点出网失败"
+    elif ! kit public-ipv4 "$gip"; then fail "客机出口不是公网 IPv4"
+    elif [ -z "$expect" ]; then fail "无法确定节点期望出口（expect_ip 未给且 probe-exit 失败）"
+    elif [ -z "$hostip" ]; then fail "无法确定宿主出口 IP，不能证明客机未直连"
+    elif [ "$gip" != "$expect" ]; then fail "客机出口与节点期望出口不一致"
+    elif [ "$gip" = "$hostip" ]; then fail "客机出口与宿主出口相同（疑似直连或宿主同走该节点）"
+    else pass "客机经 gateway → xray → 节点出网（= 节点出口，≠ 宿主出口）"; fi
+  fi
+
+  if timeout_run 60 "$BIN/cch" stop "$ACCT" >/dev/null 2>&1; then pass "cch stop 关机"; else fail "cch stop 失败"; fi
+
+  run_l2_offline
+  if [ -n "$has_dhcp" ]; then run_l2_host_direct "$hostip"
+  else blocked "底包无 netmode_dhcp：host_direct（本机网络）账号无法验证"; fi
+
+  # Everything this run wrote (app data root minus the product secrets store, app/cch output) is scanned
+  # for node credentials (config.json legitimately stores last_probe.ip, so exit IPs are only scrubbed
+  # from the shareable $REPORT on line 592 via --fd3).
+  if kit leak-scan "$WORK" --exclude secrets --exclude disk.raw --exclude efi.nvram --exclude debian13-arm64.raw \
+       --exclude debian13-arm64.efi >/dev/null; then
+    pass "临时数据目录与运行输出零明文凭据"
+  else fail "临时数据目录（除 secrets/）或运行输出出现明文凭据"; fi
+}
+
+# offline: the VM runs with the gateway NIC never armed — no egress, no DNS, shown as 「离线」.
+run_l2_offline() {
+  log ""; log "### offline 账号（${ACCT_OFF}）"
+  if ! timeout_run 240 "$BIN/cch" start "$ACCT_OFF" >"$WORK/start-off.out" 2>&1; then
+    fail "cch start $ACCT_OFF 失败：$(tail -1 "$WORK/start-off.out" | scrub)"; return
+  fi
+  pass "offline 账号开机、guestd 上线"
+  if list_state "$ACCT_OFF" | grep -q "离线"; then pass "cch list 显示 $ACCT_OFF 「离线」"
+  else fail "cch list 未显示 $ACCT_OFF 为「离线」（$(list_state "$ACCT_OFF" | awk '{print $2}')）"; fi
+  local ok="" i
+  for ((i = 0; i < 6; i++)); do guest_on "$ACCT_OFF" true >/dev/null && { ok=1; break; }; sleep 3; done
+  if [ -z "$ok" ]; then fail "cch $ACCT_OFF -- true 不通"
+  else
+    if guest_on "$ACCT_OFF" sh -c 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' >/dev/null 2>&1; then
+      fail "offline 账号仍能出网"
+    else pass "offline 账号无法出网"; fi
+    if guest_on "$ACCT_OFF" sh -c 'getent hosts www.gstatic.com' >/dev/null 2>&1; then
+      fail "offline 账号仍能解析 DNS"
+    else pass "offline 账号无 DNS"; fi
+  fi
+  if timeout_run 60 "$BIN/cch" stop "$ACCT_OFF" >/dev/null 2>&1; then pass "cch stop $ACCT_OFF"; else fail "cch stop $ACCT_OFF 失败"; fi
+}
+
+# host_direct: VZNAT through the Mac (DHCP lease, not the gateway's 10.98.0.2); not isolated by design.
+run_l2_host_direct() { # run_l2_host_direct HOST_EXIT_IP_OR_EMPTY
+  local hostip="$1"
+  log ""; log "### host_direct 账号（${ACCT_NAT}）"
+  [ -n "$hostip" ] || { hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip"); }
+  if ! timeout_run 240 "$BIN/cch" start "$ACCT_NAT" >"$WORK/start-nat.out" 2>&1; then
+    fail "cch start $ACCT_NAT 失败：$(tail -1 "$WORK/start-nat.out" | scrub)"; return
+  fi
+  pass "host_direct 账号开机、guestd 上线"
+  if list_state "$ACCT_NAT" | grep -q "在线"; then pass "cch list 显示 $ACCT_NAT 「在线」"
+  else fail "cch list 未显示 $ACCT_NAT 为「在线」"; fi
+  local addr="" i
+  for ((i = 0; i < 10; i++)); do
+    addr="$(guest_on "$ACCT_NAT" sh -c "ip -4 -o addr show scope global | awk '{print \$4}' | cut -d/ -f1 | head -1" 2>/dev/null | tr -d '\r\n ')"
+    [ -n "$addr" ] && break; sleep 3
+  done
+  if [ -z "$addr" ]; then fail "host_direct 客机未取得 IPv4 地址（DHCP）"
+  elif [ "$addr" = 10.98.0.2 ]; then fail "host_direct 客机仍是网关静态地址 10.98.0.2（netmode 未切到 DHCP）"
+  else pass "host_direct 客机经 DHCP 取得地址（非 10.98.0.2）"; fi
+  local gip=""
+  for ((i = 0; i < 10; i++)); do
+    gip="$(guest_on "$ACCT_NAT" curl -s -m 10 https://api.ipify.org 2>/dev/null | tr -d '\r\n ')"; [ -n "$gip" ] && break; sleep 3
+  done
+  [ -n "$gip" ] && SENSITIVE+=("$gip")
+  if [ -z "$gip" ]; then fail "host_direct 客机无法经本机网络出网"
+  elif [ -n "$hostip" ] && [ "$gip" != "$hostip" ]; then fail "host_direct 客机出口与宿主出口不一致"
+  elif [ -n "$hostip" ]; then pass "host_direct 客机经本机网络出网（= 宿主出口）"
+  else pass "host_direct 客机经本机网络出网"; fi
+  if timeout_run 60 "$BIN/cch" stop "$ACCT_NAT" >/dev/null 2>&1; then pass "cch stop $ACCT_NAT"; else fail "cch stop $ACCT_NAT 失败"; fi
+}
+
+# ---------------------------------------------------------------- run
+for lv in $LEVELS; do
+  case "$lv" in
+    L0) run_l0 ;;
+    L1) run_l1 ;;
+    L2) run_l2 ;;
+    *) echo "m1-gate: unknown level $lv (L0 L1 L2)" >&2; exit 2 ;;
+  esac
+done
+
+section "结论"
+log "- 通过 $PASSES · 失败 $FAILS · 阻塞 $BLOCKED"
+
+# Zero plaintext credentials in the report (exit IPs count as sensitive too).
+kit leak-scan "$REPORT" --fd3 3< <(sensitive_fd3) >/dev/null; SCAN=$?
+if [ "$SCAN" = 1 ]; then
+  rm -f "$REPORT"
+  echo "m1-gate: report contained a node secret and was deleted" >&2
+  exit 3
+elif [ "$SCAN" != 0 ]; then
+  echo "m1-gate: report scan failed (missing / unreadable report); result not trusted" >&2
+  exit 3
+fi
+if ! echo "- 报告明文凭据扫描：0 命中" >>"$REPORT"; then echo "m1-gate: cannot write report" >&2; exit 3; fi
+
+if [ "$FAILS" -gt 0 ]; then VERDICT="FAIL"; RC=1
+elif [ "$BLOCKED" -gt 0 ]; then VERDICT="BLOCKED"; RC=4
+else VERDICT="PASS"; RC=0; fi
+if ! echo "- 结果：**$VERDICT**" >>"$REPORT"; then echo "m1-gate: cannot write report" >&2; exit 3; fi
+echo "m1-gate: $VERDICT — report: $REPORT" >&2
+exit "$RC"

@@ -1,0 +1,48 @@
+#!/bin/sh
+# Boot-time NIC mode (M2a network.mode). cchouse attaches the read-only virtiofs tag `cchnat` only to a
+# host_direct VM (VZNAT NIC): then the NIC takes DHCP from the host NAT. Otherwise (fixed_node / offline:
+# the cch-gateway socketpair) nothing is written and netplan's static 10.98.0.2/24 applies.
+# Runs before systemd-networkd; the drop-in lives in /run, so every boot re-decides from the VM's devices.
+set -u
+NET=/run/systemd/network/05-cch-nat.network
+
+has_tag() {
+  for t in /sys/fs/virtiofs/*/tag; do
+    [ -r "$t" ] && [ "$(cat "$t")" = cchnat ] && return 0
+  done
+  # Kernels without the sysfs tag list: a trial read-only mount.
+  d=$(mktemp -d /run/cch-netmode.XXXXXX) || return 1
+  if mount -t virtiofs -o ro cchnat "$d" 2>/dev/null; then
+    umount "$d"; rmdir "$d"; return 0
+  fi
+  rmdir "$d"; return 1
+}
+
+rm -f "$NET"
+if has_tag; then
+  mkdir -p /run/systemd/network
+  cat > "$NET" <<'EOF'
+# cch-netmode: host_direct (VZNAT). Overrides netplan's static gateway address for this boot only.
+[Match]
+Name=en*
+
+[Network]
+DHCP=ipv4
+IPv6AcceptRA=no
+LinkLocalAddressing=no
+
+[DHCPv4]
+UseDNS=yes
+UseRoutes=yes
+EOF
+  # VZNATNetworkDeviceAttachment's default gateway, which also answers DNS.
+  MODE=host_direct; DNS=192.168.64.1
+else
+  MODE=gateway; DNS=10.98.0.1
+fi
+# A plain resolv.conf (no systemd-resolved) is not fed by DHCP: point it at this boot's resolver.
+if [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+  printf 'nameserver %s\n' "$DNS" > /etc/resolv.conf
+fi
+echo "cch-netmode: $MODE"
+exit 0

@@ -1,0 +1,10 @@
+#!/bin/sh
+# VZ automaticallyReconfiguresDisplay sends a virtio-gpu hotplug; bare Openbox does not apply it, so do it here.
+apply() {
+  out=$(xrandr | awk '/ connected/{print $1; exit}')
+  [ -n "$out" ] && xrandr --output "$out" --auto
+}
+apply
+udevadm monitor --udev --subsystem-match=drm | while read -r l; do
+  case "$l" in *change*) apply ;; esac
+done

@@ -1,0 +1,192 @@
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, TcpStream},
+    time::{Duration, Instant},
+};
+
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    rr::{Name, RData, RecordType},
+};
+use zeroize::Zeroizing;
+
+use crate::{Auth, Error, ProbeRequest, Result};
+
+// Match the guest gateway's resolver and transport. A host or relay intercepting
+// port 53 may answer with fake IPs even if the proxy's domain CONNECT succeeds.
+const RESOLVER: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
+const CHECK_NAME: &str = "www.gstatic.com.";
+
+pub(crate) fn check(request: &ProbeRequest, deadline: Instant) -> Result<()> {
+    let mut tunnel = tunnel(request, deadline)?;
+    let name = Name::from_ascii(CHECK_NAME).expect("fixed DNS probe name");
+    for kind in [RecordType::A, RecordType::AAAA] {
+        let mut id = [0; 2];
+        getrandom::fill(&mut id).map_err(|_| Error::Entropy)?;
+        let mut query = Message::new(u16::from_be_bytes(id), MessageType::Query, OpCode::Query);
+        query.metadata.recursion_desired = true;
+        query.add_query(Query::query(name.clone(), kind));
+        let reply = exchange(&mut tunnel, &query).map_err(|_| Error::DnsProbe)?;
+        let mut seen = false;
+        for record in reply.answers {
+            let addr = match record.data {
+                RData::A(addr) => IpAddr::V4(addr.0),
+                RData::AAAA(addr) => IpAddr::V6(addr.0),
+                _ => continue,
+            };
+            check_address(addr)?;
+            seen |= matches!(
+                (kind, addr),
+                (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+            );
+        }
+        // Some networks don't serve AAAA. A known public IPv4 name must still
+        // produce an A answer, otherwise this route isn't ready for guest DNS.
+        if kind == RecordType::A && !seen {
+            return Err(Error::DnsProbe);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_address(address: IpAddr) -> Result<()> {
+    let restricted = match address {
+        IpAddr::V4(ip) => cch_gateway::is_reserved_ipv4(ip),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(cch_gateway::is_reserved_ipv4)
+        }
+    };
+    if restricted {
+        return Err(Error::DnsHijackFakeIp(address));
+    }
+    Ok(())
+}
+
+fn tunnel(request: &ProbeRequest, deadline: Instant) -> Result<DeadlineStream> {
+    let socket = remaining(deadline)
+        .and_then(|timeout| TcpStream::connect_timeout(&request.proxy, timeout))
+        .map_err(|_| Error::UpstreamConnect)?;
+    let mut stream = DeadlineStream { socket, deadline };
+    let method = if request.auth.is_some() { 2 } else { 0 };
+    let mut response = [0; 2];
+    stream
+        .write_all(&[5, 1, method])
+        .and_then(|()| stream.read_exact(&mut response))
+        .map_err(|_| Error::UpstreamConnect)?;
+    if response != [5, method] {
+        return Err(if response[0] == 5 {
+            Error::ProxyAuth
+        } else {
+            Error::UpstreamConnect
+        });
+    }
+    if let Some(auth) = &request.auth {
+        authenticate(&mut stream, auth)?;
+    }
+    connect_resolver(&mut stream).map_err(|_| Error::DnsProbe)?;
+    Ok(stream)
+}
+
+fn connect_resolver(stream: &mut DeadlineStream) -> io::Result<()> {
+    let [a, b, c, d] = RESOLVER.octets();
+    stream.write_all(&[5, 1, 0, 1, a, b, c, d, 0, 53])?;
+    let mut response = [0; 4];
+    stream.read_exact(&mut response)?;
+    if response[..3] != [5, 0, 0] {
+        return Err(io::Error::other("SOCKS5 DNS CONNECT refused"));
+    }
+    let bound_len = match response[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut size = [0];
+            stream.read_exact(&mut size)?;
+            usize::from(size[0])
+        }
+        _ => return Err(io::Error::other("invalid SOCKS5 reply")),
+    };
+    stream.read_exact(&mut [0; 257][..bound_len + 2])?;
+    Ok(())
+}
+
+fn authenticate(stream: &mut DeadlineStream, auth: &Auth) -> Result<()> {
+    let user = auth.username.as_bytes();
+    let pass = auth.password.as_bytes();
+    let user_len = u8::try_from(user.len()).map_err(|_| Error::ProxyAuth)?;
+    let pass_len = u8::try_from(pass.len()).map_err(|_| Error::ProxyAuth)?;
+    let mut request = Zeroizing::new(Vec::with_capacity(user.len() + pass.len() + 3));
+    request.extend([1, user_len]);
+    request.extend(user);
+    request.push(pass_len);
+    request.extend(pass);
+    let mut response = [0; 2];
+    stream
+        .write_all(&request)
+        .and_then(|()| stream.read_exact(&mut response))
+        .map_err(|_| Error::UpstreamConnect)?;
+    if response != [1, 0] {
+        return Err(Error::ProxyAuth);
+    }
+    Ok(())
+}
+
+fn exchange(stream: &mut (impl Read + Write), query: &Message) -> io::Result<Message> {
+    let wire = query.to_vec().map_err(io::Error::other)?;
+    let len = u16::try_from(wire.len()).map_err(io::Error::other)?;
+    stream.write_all(&len.to_be_bytes())?;
+    stream.write_all(&wire)?;
+    let mut len = [0; 2];
+    stream.read_exact(&mut len)?;
+    let mut wire = vec![0; usize::from(u16::from_be_bytes(len))];
+    stream.read_exact(&mut wire)?;
+    let reply = Message::from_vec(&wire).map_err(io::Error::other)?;
+    if reply.metadata.message_type != MessageType::Response
+        || reply.metadata.id != query.metadata.id
+        || reply.metadata.op_code != query.metadata.op_code
+        || reply.metadata.response_code != ResponseCode::NoError
+        || reply.metadata.truncation
+        || reply.queries != query.queries
+    {
+        return Err(io::Error::other("invalid DNS probe reply"));
+    }
+    Ok(reply)
+}
+
+pub(crate) fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+struct DeadlineStream {
+    socket: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.socket.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket
+            .set_write_timeout(Some(remaining(self.deadline)?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}

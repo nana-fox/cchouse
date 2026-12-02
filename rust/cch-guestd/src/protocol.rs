@@ -1,0 +1,239 @@
+use std::{io, num::NonZeroU64};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+};
+use url::Url;
+
+pub const CONTROL_PORT: u32 = 1024;
+pub const PTY_PORT: u32 = 1025;
+pub const SSH_PORT: u32 = 1026;
+pub const OPEN_URL_SOCKET: &str = "/run/cch-guestd/open-url.sock";
+pub const MAX_LINE: usize = 2 * 1024 * 1024;
+pub const MAX_CLIPBOARD: usize = 1024 * 1024;
+pub const MAX_PASTE: usize = 64 * 1024;
+pub const MAX_URL: usize = 16 * 1024;
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct Request {
+    pub id: String,
+    #[serde(flatten)]
+    pub operation: Operation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Operation {
+    Ping,
+    ClipboardSet { text: String },
+    PasteText { text: String },
+    OpenUrl { url: String },
+    Scroll { dx: i32, dy: i32 },
+    SyncTime { unix_secs: NonZeroU64 },
+    DropCaches,
+    ClaudeStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct OpenUrl {
+    pub url: String,
+}
+
+pub fn validate_url(url: &str) -> io::Result<()> {
+    if url.len() > MAX_URL
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return Err(invalid("URL must use http:// or https://"));
+    }
+    let parsed = Url::parse(url).map_err(|_| invalid("invalid URL"))?;
+    if parsed.host().is_none() {
+        return Err(invalid("URL requires a host"));
+    }
+    Ok(())
+}
+
+pub fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+pub async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<bool> {
+    line.clear();
+    let count = reader
+        .take((limit + 1) as u64)
+        .read_until(b'\n', line)
+        .await?;
+    if count == 0 {
+        return Ok(false);
+    }
+    if line.last() != Some(&b'\n') || line.len() > limit + 1 {
+        return Err(invalid("NDJSON line is oversized or incomplete"));
+    }
+    line.pop();
+    Ok(true)
+}
+
+pub fn line(value: &Value, limit: usize) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(value)?;
+    if line.len() > limit {
+        return Err(invalid("NDJSON response exceeds the line limit"));
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+pub const OPEN: u8 = 0x01;
+pub const DATA: u8 = 0x02;
+pub const RESIZE: u8 = 0x03;
+pub const EXIT: u8 = 0x04;
+pub const ERROR: u8 = 0x05;
+
+pub struct Frame {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+pub struct Dimensions {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Dimensions {
+    pub fn check(&self) -> io::Result<()> {
+        if self.cols == 0 || self.rows == 0 {
+            return Err(invalid("PTY dimensions must be nonzero"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PtyOpen {
+    #[serde(flatten)]
+    pub size: Dimensions,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
+    let mut kind = [0; 1];
+    if reader.read(&mut kind).await? == 0 {
+        return Ok(None);
+    }
+    let len = reader.read_u32().await? as usize;
+    if len > MAX_FRAME {
+        return Err(invalid("PTY frame too large"));
+    }
+    let mut payload = vec![0; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(Frame {
+        kind: kind[0],
+        payload,
+    }))
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(invalid("PTY frame too large"));
+    }
+    let mut header = [kind, 0, 0, 0, 0];
+    header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(payload).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{BufReader, duplex},
+        try_join,
+    };
+
+    #[test]
+    fn sync_time_requires_positive_integer_unix_seconds() {
+        let request: Request =
+            serde_json::from_str(r#"{"id":"wake","op":"sync_time","unix_secs":1796180000}"#)
+                .unwrap();
+        assert_eq!(request.id, "wake");
+        assert!(
+            matches!(request.operation, Operation::SyncTime { unix_secs }
+            if unix_secs.get() == 1_796_180_000)
+        );
+
+        for value in [
+            "0",
+            "-1",
+            "1.5",
+            "1e3",
+            "\"123\"",
+            "true",
+            "null",
+            "18446744073709551616",
+        ] {
+            let wire = format!(r#"{{"id":"wake","op":"sync_time","unix_secs":{value}}}"#);
+            assert!(serde_json::from_str::<Request>(&wire).is_err(), "{value}");
+        }
+        assert!(serde_json::from_str::<Request>(r#"{"id":"wake","op":"sync_time"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn ndjson_does_not_consume_the_next_message_and_caps_input() {
+        let wire: &[u8] = b"abc\nnext\noverlimit\n";
+        let mut reader = BufReader::with_capacity(2, wire);
+        let mut line = Vec::new();
+        assert!(read_line(&mut reader, &mut line, 4).await.unwrap());
+        assert_eq!(&line, b"abc");
+        assert!(read_line(&mut reader, &mut line, 4).await.unwrap());
+        assert_eq!(&line, b"next");
+        assert!(read_line(&mut reader, &mut line, 4).await.is_err());
+        assert!(line.len() <= 5);
+    }
+
+    #[tokio::test]
+    async fn pty_framing_survives_fragmented_io_and_rejects_excessive_lengths() {
+        let (mut client, mut server) = duplex(2);
+        let (_, frame) = try_join!(
+            write_frame(&mut client, DATA, b"\x00\xff\x01"),
+            read_frame(&mut server),
+        )
+        .unwrap();
+        let data = frame.unwrap();
+        assert_eq!(data.kind, DATA);
+        assert_eq!(data.payload, [0, 255, 1]);
+        let oversized = [OPEN, 0xff, 0xff, 0xff, 0xff];
+        assert!(read_frame(&mut oversized.as_slice()).await.is_err());
+        assert!(read_frame(&mut [EXIT, 0, 0, 0].as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn rejects_non_web_or_confused_urls() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "--incognito",
+            " https://example.com",
+            "https://example.com\n",
+            "https://",
+            "data:text/html,test",
+        ] {
+            assert!(validate_url(url).is_err(), "{url}");
+        }
+        assert!(validate_url("https://example.com/oauth?code=a%20b").is_ok());
+        assert!(validate_url("http://127.0.0.1:3123/callback").is_ok());
+    }
+}
