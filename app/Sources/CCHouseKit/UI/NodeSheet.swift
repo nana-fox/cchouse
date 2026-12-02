@@ -63,6 +63,7 @@ final class NodeWizard: ObservableObject {
     @Published var steps: [StepState] = [.waiting, .waiting, .waiting]
     @Published var elapsed = 0
     @Published private(set) var dial: Dial = .notNeeded
+    @Published private(set) var buildingName: String?
     private var result: ProxyProbe.Result?
     private var timer: Timer?
     private var bag: Set<AnyCancellable> = []
@@ -287,6 +288,7 @@ final class NodeWizard: ObservableObject {
     func createWithoutNode() {
         guard createsWithoutNode, nameError == nil, let id = accountID, model.canCreateAccount else { return }
         let display = displayName
+        buildingName = display
         phase = .building(0.35, "正在准备账号环境…")
         elapsed = 0
         timer = mainTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.elapsed += 1 }
@@ -337,6 +339,7 @@ final class NodeWizard: ObservableObject {
         case .new:
             guard let id = accountID, nameError == nil, model.canCreateAccount else { return }
             let display = displayName
+            buildingName = display
             phase = .building(0.3, "正在准备账号环境并锁定入口地址…")
             elapsed = 0
             timer = mainTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.elapsed += 1 }
@@ -386,6 +389,8 @@ struct NodeSheet: View {
                 .font(.system(size: 13)).foregroundStyle(Palette.ink2)
                 .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 20)
 
+            Spacer(minLength: 0)
+
             HStack { footer }
                 .padding(.horizontal, 22).padding(.vertical, 12)
                 .background(Color(hex: 0xF8F9FB))
@@ -395,6 +400,7 @@ struct NodeSheet: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(Color.white)
         .interactiveDismissDisabled(isBuilding)
+        .fittedSheet()
     }
 
     private var isBuilding: Bool { if case .building = wizard.phase { return true }; return false }
@@ -411,8 +417,10 @@ struct NodeSheet: View {
                     Text("终端命令：cch \(id.rawValue)").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink3)
                 }
             }
-            if wizard.createsWithoutNode {
-                NoteBox(tone: .neutral, text: "和你的 Mac 用同一个网络出口，适合先上手。之后可在概览的「网络」里随时绑定固定节点：出口 IP 固定，断网时也不会回落到本机网络。")
+            if wizard.flavor == .new && wizard.netMode == .hostDirect {
+                NoteBox(tone: .neutral, text: "和你的 Mac 用同一个网络出口（不隔离 IP），适合先上手。之后可在概览的「网络」里随时绑定固定节点：出口 IP 固定，断网时也不会回落到本机网络。")
+            } else if wizard.flavor == .new && wizard.netMode == .offline {
+                NoteBox(tone: .neutral, text: "完全断网创建，不连接外部网络；内置只读缓存的 Claude Code 仍可本地启动。之后可在概览的「网络」里随时绑定固定节点再登录。")
             } else {
                 nodeFields
             }
@@ -430,10 +438,15 @@ struct NodeSheet: View {
                 Text("\(model.runtime(id)?.config.displayName ?? id.rawValue) 已就绪").bold().foregroundStyle(Palette.ink)
                 Spacer()
             }
-            Text("下一步：在终端里运行 Claude Code 并登录。登录页会在这个账号自己的浏览器里打开，完成后自动回到终端。")
-                .font(.system(size: 12.5)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-            Text(ClaudeLoginGuide.firstRun)
-                .font(.system(size: 12)).foregroundStyle(Palette.ink3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            if wizard.netMode == .offline {
+                Text("账号已离线创建完成。可在概览的「网络」里绑定固定节点后再登录 Claude，或直接打开终端。")
+                    .font(.system(size: 12.5)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("下一步：在终端里运行 Claude Code 并登录。登录页会在这个账号自己的浏览器里打开，完成后自动回到终端。")
+                    .font(.system(size: 12.5)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                Text(ClaudeLoginGuide.firstRun)
+                    .font(.system(size: 12)).foregroundStyle(Palette.ink3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -518,7 +531,7 @@ struct NodeSheet: View {
 
     @ViewBuilder private func buildingRows(_ p: Double, _ msg: String) -> some View {
             HStack {
-                Text("正在创建 \(wizard.displayName)").bold().foregroundStyle(Palette.ink)
+                Text("正在创建 \(wizard.buildingName ?? wizard.displayName)").bold().foregroundStyle(Palette.ink)
                 Spacer()
                 Text(String(format: "%02d:%02d", wizard.elapsed / 60, wizard.elapsed % 60))
                     .font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.ink3)
@@ -575,11 +588,16 @@ struct NodeSheet: View {
             }
             .buttonStyle(.cc)
             Spacer()
-            Button("打开终端，运行 Claude") {
-                model.sheet = nil
-                if let rt = model.runtime(id) { model.loginInTerminal(rt) }
+            if wizard.netMode == .offline {
+                Button("进入概览") { model.sheet = nil }
+                    .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            } else {
+                Button("打开终端，运行 Claude") {
+                    model.sheet = nil
+                    if let rt = model.runtime(id) { model.loginInTerminal(rt) }
+                }
+                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
             }
-            .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         }
     }
 
@@ -608,12 +626,15 @@ struct NodeSheet: View {
     }
 }
 
-/// `.mode-tabs`: 先用本机网络 / 绑定固定节点（更安全）. (离线 is no longer offered for new accounts:
-/// it cannot even install Claude Code.)
+/// `.mode-tabs`: 绑定固定节点（推荐） / 本机网络 / 离线创建.
 private struct ModeTabs: View {
     @Binding var selection: NetworkMode
     @State private var hovered: NetworkMode?
-    static let order: [(NetworkMode, String)] = [(.fixedNode, "绑定固定节点（推荐）"), (.hostDirect, "本机网络（不隔离 IP）")]
+    static let order: [(NetworkMode, String)] = [
+        (.fixedNode, "绑定固定节点（推荐）"),
+        (.hostDirect, "本机网络"),
+        (.offline, "离线创建"),
+    ]
 
     var body: some View {
         HStack(spacing: 2) {
@@ -1095,6 +1116,16 @@ struct DialogsModifier: ViewModifier {
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return "出错了"
         case nil: return ""
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func fittedSheet() -> some View {
+        if #available(macOS 15.0, *) {
+            self.presentationSizing(.fitted)
+        } else {
+            self
         }
     }
 }

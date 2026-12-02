@@ -547,7 +547,7 @@ struct WelcomeView: View {
                 .foregroundStyle(Palette.ink)
                 .padding(.bottom, 8)
 
-            Text("每个账号都是一个独立的隔离环境。可以先用你的 Mac 的网络几秒建好，之后随时绑定固定节点（出口 IP 固定、零直连）。")
+            Text("每个账号都是一个独立的隔离环境，推荐绑定固定节点（出口 IP 固定、零直连），也支持先用本机网络或离线创建。")
                 .font(.system(size: 13))
                 .foregroundStyle(Palette.ink2)
                 .lineSpacing(4)
