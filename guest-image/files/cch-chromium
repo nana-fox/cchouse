@@ -3,6 +3,8 @@
 while true; do
   chromium --no-first-run --no-default-browser-check \
     --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
+    --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync \
+    --metrics-recording-only --no-pings --disable-breakpad --disable-client-side-phishing-detection \
     --disable-features=Translate,MediaRouter --lang=zh-CN about:blank
   sleep 1
 done

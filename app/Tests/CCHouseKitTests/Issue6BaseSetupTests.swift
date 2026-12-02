@@ -79,7 +79,18 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertTrue(src.contains("BaseSetup.settingsButtonTitle("))
         XCTAssertTrue(src.contains("BaseSetup.settingsSubtitle("))
         let root = try source("UI/RootView.swift")
-        XCTAssertTrue(root.contains("PreferencesSheet(setup: model.baseSetup)"))
+        XCTAssertTrue(root.contains("PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)"))
+        XCTAssertTrue(src.contains("@ObservedObject var claudeCache: ClaudeCache"))
+    }
+
+    /// 偏好设置 → Claude Code: version when downloaded, the host-network hint when not, live progress while working.
+    func testClaudeCodeSettingsSubtitle() {
+        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.idle, installed: "2.1.334"), "2.1.334")
+        XCTAssertTrue(PreferencesSheet.claudeSubtitle(.idle, installed: nil).contains("不消耗节点流量"))
+        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.working(title: "正在下载", detail: "12 / 140 MB", fraction: 0.1), installed: nil),
+                       "正在下载 · 12 / 140 MB")
+        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.working(title: "正在校验", detail: nil, fraction: nil), installed: "2.1.334"), "正在校验")
+        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.failed("网络不可用", detail: nil), installed: nil), "网络不可用")
     }
 
     // MARK: progress sheet

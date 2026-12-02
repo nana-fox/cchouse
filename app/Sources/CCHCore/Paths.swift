@@ -21,6 +21,9 @@ public struct CCHPaths: Sendable, Equatable {
     public var baseDisk: URL { baseDir.appendingPathComponent("debian13-arm64.raw") }
     public var baseEFI: URL { baseDir.appendingPathComponent("debian13-arm64.efi") }
     public var baseManifest: URL { baseDir.appendingPathComponent("manifest.json") }
+    public var claudeCacheDir: URL { root.appendingPathComponent("claude-bin", isDirectory: true) }
+    public var claudeVersionsDir: URL { claudeCacheDir.appendingPathComponent("versions", isDirectory: true) }
+    public var claudeCurrentFile: URL { claudeCacheDir.appendingPathComponent("current") }
     public var accountsDir: URL { root.appendingPathComponent("accounts", isDirectory: true) }
     public var runDir: URL { root.appendingPathComponent("run", isDirectory: true) }
     public var controlSocket: URL { runDir.appendingPathComponent("control.sock") }

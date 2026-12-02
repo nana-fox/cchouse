@@ -72,7 +72,7 @@ case "$(cat "$F/bake-claude")" in
     step 'claude-version on_first_use'
     ;;
   1)
-    GOT="$(su - claude -c '/usr/local/bin/claude --version' | head -n1)"
+    GOT="$(su - claude -c 'CCH_ALLOW_VM_CLAUDE_INSTALL=1 /usr/local/bin/claude --version' | head -n1)"
     [[ "$GOT" == "$CLAUDE_PIN" || "$GOT" == "$CLAUDE_PIN (Claude Code)" ]]
     step "claude-version $GOT"
     ;;
@@ -85,8 +85,10 @@ systemctl enable cch-guestd.service cch-ssh-hostkeys.service cch-netmode.service
 systemctl set-default multi-user.target
 # hvc0 is the host's output-only console log: no login prompt there (and no vhangup eating markers).
 systemctl mask serial-getty@hvc0.service
-mkdir -p /mnt/share
+systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+mkdir -p /mnt/share /mnt/cchclaude
 grep -q '^cchshare ' /etc/fstab || echo 'cchshare /mnt/share virtiofs rw,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
+grep -q '^cchclaude ' /etc/fstab || echo 'cchclaude /mnt/cchclaude virtiofs ro,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
 # M2a: each shared folder is ~/share/<alias> (bind of the virtiofs root); the empty dir stays when nothing is shared.
 install -o claude -g claude -m 0755 -d $H/share
 grep -q '^/mnt/share ' /etc/fstab || echo "/mnt/share $H/share none bind,nofail,x-systemd.requires-mounts-for=/mnt/share 0 0" >> /etc/fstab

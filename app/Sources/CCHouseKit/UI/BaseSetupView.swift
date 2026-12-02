@@ -1,12 +1,20 @@
 import CCHCore
 import SwiftUI
 
+/// Shared wording for the Claude Code download (setup page, 偏好设置, 概览 banner).
+enum ClaudeCodeText {
+    static let size = "约 140 MB"
+    static let why = "走你的 Mac 本机网络，所有账号共用，不消耗节点流量"
+}
+
 /// 「准备运行环境」: the main window's first screen while base/ is missing or too old, and the
 /// 偏好设置 → 运行环境 sheet. One button downloads the official archive (its SHA-256 is pinned in the
 /// app and checked before anything is extracted); a mirror URL and local import sit under 高级选项.
+/// Once the runtime environment is installed the same screen moves on to Claude Code (step 2).
 struct BaseSetupView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var setup: BaseSetup
+    @ObservedObject var claudeCache: ClaudeCache
     /// Presented as a sheet (close button, no canvas) rather than as the main page.
     var inSheet = false
 
@@ -21,7 +29,7 @@ struct BaseSetupView: View {
                     Button { model.sheet = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .medium)) }
                         .buttonStyle(IconButtonStyle())
                         .keyboardShortcut(.cancelAction)
-                        .help(setup.isWorking ? "关闭（继续在后台进行）" : "关闭")
+                        .help(setup.isWorking || claudeCache.isWorking ? "关闭（继续在后台进行）" : "关闭")
                 }
                 .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 6)
                 content.padding(.horizontal, 22).padding(.bottom, 22)
@@ -34,7 +42,7 @@ struct BaseSetupView: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(LinearGradient(colors: [Color(hex: 0x2B8FFF), Color(hex: 0x0066D6)], startPoint: .topLeading, endPoint: .bottomTrailing))
                         .shadow(color: Palette.accent.opacity(0.24), radius: 8, x: 0, y: 4)
-                    Image(systemName: "shippingbox.fill").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                    Image(systemName: claudeStep ? "terminal.fill" : "shippingbox.fill").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
                 }
                 .frame(width: 42, height: 42)
                 .padding(.bottom, 18)
@@ -58,29 +66,85 @@ struct BaseSetupView: View {
     @State private var advanced = false
 
     private var updating: Bool { model.baseAvailable && (model.baseOutdated || model.baseUpdateAvailable) }
-    private var title: String { updating ? "更新运行环境" : "准备运行环境" }
+    private var title: String { claudeStep ? "准备 Claude Code" : (updating ? "更新运行环境" : "准备运行环境") }
+
+    /// Runtime environment ready, Claude Code still missing: only step 2 is left (never the runtime again).
+    private var claudeStep: Bool { !setup.isWorking && model.claudeNeedsSetup }
+
+    /// First setup (not an update): both steps are shown, so the hand-over to Claude Code is expected.
+    private var firstSetup: Bool { !updating && (!model.baseAvailable || claudeStep) }
 
     @ViewBuilder private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(updating ? "新版运行环境修复了问题并带来新能力。更新只替换共用的运行环境，已有账号不受影响；之后可在各账号概览里「升级环境」，Claude Code 登录态会保留。"
-                          : "首次使用需要下载\(BaseSetup.officialSizeMB.map { "约 \($0) MB " } ?? "")的隔离运行环境，只需一次；之后每个账号几秒就能建好。")
+            Text(intro)
                 .font(.system(size: 13)).foregroundStyle(Palette.ink2).lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 18)
-            if model.baseOutdated && model.baseAvailable {
-                NoteBox(tone: .amber, text: "当前运行环境\(model.baseVersion.map { "（\($0)）" } ?? "")版本过旧，这个版本的 cchouse 需要更新它才能新建账号。")
-                    .padding(.bottom, 16)
+                .padding(.bottom, firstSetup ? 14 : 18)
+            if firstSetup {
+                SetupSteps(baseDone: claudeStep, baseActive: setup.isWorking)
+                    .padding(.bottom, 18)
             }
-            switch setup.state {
-            case .working(let t, let detail, let fraction):
-                progress(t, detail, fraction)
-            case .idle, .failed:
-                form
+            if claudeStep {
+                claudeContent
+            } else {
+                if model.baseOutdated && model.baseAvailable {
+                    NoteBox(tone: .amber, text: "当前运行环境\(model.baseVersion.map { "（\($0)）" } ?? "")版本过旧，这个版本的 cchouse 需要更新它才能新建账号。")
+                        .padding(.bottom, 16)
+                }
+                switch setup.state {
+                case .working(let t, let detail, let fraction):
+                    progress(t, detail, fraction, footnote: setup.phase.footnote, cancelTitle: setup.phase.cancelTitle,
+                             canCancel: setup.phase.canCancel) { setup.cancel() }
+                case .idle, .failed:
+                    form
+                }
             }
         }
     }
 
-    @ViewBuilder private func progress(_ title: String, _ detail: String?, _ fraction: Double?) -> some View {
+    private var intro: String {
+        if claudeStep {
+            return "运行环境已就绪。最后一步：下载 Claude Code（\(ClaudeCodeText.size)），\(ClaudeCodeText.why)。"
+        }
+        if updating {
+            return "新版运行环境修复了问题并带来新能力。更新只替换共用的运行环境，已有账号不受影响；之后可在各账号概览里「升级环境」，Claude Code 登录态会保留。"
+        }
+        let base = BaseSetup.officialSizeMB.map { "约 \($0) MB " } ?? ""
+        return "首次使用需要下载\(base)的隔离运行环境，完成后自动下载 Claude Code（\(ClaudeCodeText.size)，\(ClaudeCodeText.why)）。只需一次；之后每个账号几秒就能建好。"
+    }
+
+    /// Step 2: download / progress / retry for Claude Code, with 「稍后」 as the way out.
+    @ViewBuilder private var claudeContent: some View {
+        switch claudeCache.state {
+        case .working(let t, let detail, let fraction):
+            progress(t, detail, fraction, footnote: "下载在后台进行，可随时关闭此窗口；运行环境不会重新下载。",
+                     cancelTitle: "取消", canCancel: true) { model.cancelClaudeCode() }
+        case .idle, .failed:
+            VStack(alignment: .leading, spacing: 12) {
+                if case .failed(let msg, let detail) = claudeCache.state { FailureNote(message: msg, detail: detail) }
+                Button { model.downloadClaudeCode() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: claudeFailed ? "arrow.clockwise.circle" : "arrow.down.circle")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(claudeFailed ? "重试下载 Claude Code" : "下载 Claude Code（\(ClaudeCodeText.size)）")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(CCButtonStyle(kind: .primary, large: true))
+                .keyboardShortcut(.defaultAction)
+                HStack {
+                    Spacer()
+                    Button("稍后在偏好设置中下载") { model.deferClaudeCode() }.buttonStyle(.ccGhost)
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    private var claudeFailed: Bool { if case .failed = claudeCache.state { return true }; return false }
+
+    @ViewBuilder private func progress(_ title: String, _ detail: String?, _ fraction: Double?, footnote: String,
+                                       cancelTitle: String, canCancel: Bool, cancel: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
@@ -93,10 +157,10 @@ struct BaseSetupView: View {
                 ProgressView().progressViewStyle(.linear).controlSize(.small).tint(Palette.accent)
             }
             HStack {
-                Text(setup.phase.footnote).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                Text(footnote).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button(setup.phase.cancelTitle) { setup.cancel() }.buttonStyle(.cc).disabled(!setup.phase.canCancel)
+                Button(cancelTitle, action: cancel).buttonStyle(.cc).disabled(!canCancel)
             }
             .padding(.top, 4)
         }
@@ -197,6 +261,38 @@ struct BaseSetupView: View {
             Text("可导入已下载的 .tar.zst 文件或解压后的文件夹；安装前同样会完整校验。")
                 .font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// 「① 运行环境 → ② Claude Code」: where the first setup is, so the second download is expected.
+struct SetupSteps: View {
+    var baseDone: Bool
+    var baseActive: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            step(1, "运行环境", done: baseDone, active: baseActive || !baseDone)
+            Rectangle().fill(Palette.hairline2).frame(width: 18, height: 0.5)
+            step(2, "Claude Code", done: false, active: baseDone)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func step(_ n: Int, _ title: String, done: Bool, active: Bool) -> some View {
+        HStack(spacing: 6) {
+            ZStack {
+                Circle().fill(done ? Palette.green : (active ? Palette.accent : Palette.planBadge))
+                if done {
+                    Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(.white)
+                } else {
+                    Text("\(n)").font(.system(size: 10, weight: .semibold)).foregroundStyle(active ? .white : Palette.ink3)
+                }
+            }
+            .frame(width: 17, height: 17)
+            Text(title).font(.system(size: 12, weight: active && !done ? .semibold : .regular))
+                .foregroundStyle(active || done ? Palette.ink : Palette.ink3)
         }
     }
 }

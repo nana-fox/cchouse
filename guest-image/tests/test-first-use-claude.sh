@@ -2,9 +2,11 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf -- "$T"' EXIT
-mkdir -p "$T/bin" "$T/local/bin" "$T/local/share/cchouse" "$T/home"
-cp "$HERE/files/claude" "$T/local/bin/claude"
-printf '%s\n' 2.1.333 > "$T/local/share/cchouse/claude-code-version"
+mkdir -p "$T/bin" "$T/local/bin" "$T/local/share/cchouse" "$T/home" "$T/cache/versions"
+# Use a temporary stand-in for the fixed guest mount point.
+sed "s|/mnt/cchclaude|$T/cache|g" "$HERE/files/claude" > "$T/local/bin/claude"
+chmod +x "$T/local/bin/claude"
+printf '%s\n' 2.1.334 > "$T/local/share/cchouse/claude-code-version"
 
 # Hermetic downloader and Linux-only command adapters for running this test on macOS.
 export TEST_REAL_TIMEOUT="$(command -v timeout || command -v gtimeout || true)"
@@ -32,7 +34,7 @@ while [ "$1" != -o ]; do shift; done
 cat > "$2" <<'INSTALL'
 #!/bin/bash
 set -eu
-[ "$1" = 2.1.333 ]
+[ "$1" = 2.1.334 ]
 [ ! -t 0 ]
 if read -r unexpected || ( : <&9 ) 2>/dev/null; then exit 65; fi
 sleep "${TEST_INSTALL_DELAY:-0}"
@@ -55,10 +57,49 @@ INSTALL
 SH
 chmod +x "$T/bin/"*
 export HOME="$T/home" PATH="$T/bin:$PATH" TEST_DOWNLOADS="$T/downloads"
+unset CCH_ALLOW_VM_CLAUDE_INSTALL
 wrapper="$T/local/bin/claude"
 
-[ "$(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "$wrapper" auth status --json)" = '{"loggedIn":false}' ]
+mkdir -p "$T/cache/versions/2.1.334-preview.1" "$T/escaped"
+cat > "$T/cache/versions/2.1.334-preview.1/claude" <<'SH'
+#!/bin/bash
+printf 'cache <%s>\n' "$@"
+SH
+cp "$T/cache/versions/2.1.334-preview.1/claude" "$T/cache/claude"
+cp "$T/cache/claude" "$T/escaped/claude"
+chmod +x "$T/cache/versions/2.1.334-preview.1/claude" "$T/cache/claude" "$T/escaped/claude"
+printf '%s\n' 2.1.334-preview.1 > "$T/cache/current"
+printf 'cache <--flag>\ncache <two words>\n' > "$T/expected"
+"$wrapper" --flag 'two words' > "$T/args"
+cmp "$T/expected" "$T/args"
+printf %s 2.1.334-preview.1 > "$T/cache/current"
+[ "$("$wrapper" --version)" = 'cache <--version>' ]
 [ ! -e "$TEST_DOWNLOADS" ]
+
+rm "$T/cache/current"
+[ "$("$wrapper" --version)" = 'cache <--version>' ]
+rm "$T/cache/claude"
+
+for marker in '../../escaped\n' '2.1.334-preview.1\n../../escaped\n' '2.1.334-pre\0view.1\n'; do
+  printf '%b' "$marker" > "$T/cache/current"
+  rc=0
+  "$wrapper" --version > "$T/traversal-out" 2> "$T/traversal-err" || rc=$?
+  [ "$rc" = 69 ]
+  [ ! -s "$T/traversal-out" ]
+  [ ! -e "$TEST_DOWNLOADS" ]
+done
+rm "$T/cache/current"
+
+[ "$(CCH_ALLOW_VM_CLAUDE_INSTALL=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "$wrapper" auth status --json)" = '{"loggedIn":false}' ]
+[ ! -e "$TEST_DOWNLOADS" ]
+rc=0
+"$wrapper" --version > "$T/missing-out" 2> "$T/missing-err" || rc=$?
+[ "$rc" = 69 ]
+[ ! -s "$T/missing-out" ]
+grep -Fq '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境，点击「下载 Claude Code」（走本机网络，不消耗节点流量）。' "$T/missing-err"
+[ ! -e "$TEST_DOWNLOADS" ]
+
+export CCH_ALLOW_VM_CLAUDE_INSTALL=1
 rc=0
 TEST_OFFLINE=1 "$wrapper" --version > "$T/offline" 2>&1 || rc=$?
 [ "$rc" = 69 ]
@@ -134,4 +175,4 @@ with open(os.environ['TEST_DOWNLOADS']) as log:
     assert log.readlines() == ['download\n']
 subprocess.run([wrapper, 'update'], check=True, timeout=5)
 PY
-echo 'first-use Claude: two foreground PTYs share one installation and the update path acquires no retained lock'
+echo 'first-use Claude: cache and offline status avoid curl, unsafe current and missing cache fail closed, opt-in installation is serialized'

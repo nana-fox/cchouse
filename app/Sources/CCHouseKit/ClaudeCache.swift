@@ -1,0 +1,551 @@
+import CCHCore
+import Combine
+import CryptoKit
+import Darwin
+import Foundation
+import os
+
+@MainActor
+final class ClaudeCache: ObservableObject {
+    enum State: Equatable, Sendable {
+        case idle
+        case working(title: String, detail: String?, fraction: Double?)
+        case failed(String, detail: String?)
+    }
+
+    @Published private(set) var installedVersion: String?
+    @Published private(set) var state: State = .idle
+
+    var isInstalled: Bool { installedVersion != nil }
+    var isWorking: Bool { if case .working = state { return true }; return false }
+
+    private let paths: CCHPaths
+    private let configuration: URLSessionConfiguration
+    private var work: Task<Void, Never>?
+    private var operation: UUID?
+    private var completions: [(Bool) -> Void] = []
+
+    convenience init(paths: CCHPaths) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 15 * 60
+        self.init(paths: paths, configuration: config)
+    }
+
+    init(paths: CCHPaths, configuration: URLSessionConfiguration) {
+        self.paths = paths
+        self.configuration = configuration
+        refresh()
+    }
+
+    func refresh() {
+        installedVersion = ClaudeCacheStorage.current(in: paths)
+    }
+
+    func ensureLatest(forceCheck: Bool = true, onDone: ((Bool) -> Void)? = nil) {
+        if let onDone { completions.append(onDone) }
+        guard work == nil else { return }
+        let id = UUID()
+        operation = id
+        let update: @MainActor @Sendable (State) -> Void = { [weak self] state in
+            guard let self, self.operation == id, self.work?.isCancelled == false else { return }
+            self.state = state
+        }
+        work = Task { [weak self, paths, configuration] in
+            let result: Result<Void, Error>
+            do {
+                try await ClaudeCacheInstaller.install(paths: paths, configuration: configuration, forceCheck: forceCheck) { state in
+                    Task { @MainActor in update(state) }
+                }
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            self?.finish(result)
+        }
+        state = .working(title: "正在检查 Claude Code", detail: nil, fraction: nil)
+    }
+
+    func cancel() { work?.cancel() }
+
+    func clearError() {
+        if case .failed = state { state = .idle }
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        let cancelled = work?.isCancelled == true
+        operation = nil
+        refresh()
+        let succeeded: Bool
+        switch result {
+        case .success:
+            succeeded = true
+            state = .idle
+        case .failure(let error):
+            succeeded = false
+            state = cancelled ? .idle : .failed("无法准备 Claude Code", detail: error.localizedDescription)
+        }
+        let callbacks = completions
+        completions.removeAll()
+        work = nil
+        callbacks.forEach { $0(succeeded) }
+    }
+}
+
+private enum ClaudeCacheError: LocalizedError {
+    case http(Int)
+    case invalidResponse
+    case invalidVersion
+    case invalidManifest
+    case invalidSize
+    case invalidChecksum
+    case incompleteZstd
+    case invalidDirectory
+
+    var errorDescription: String? {
+        switch self {
+        case .http(let status): return "Claude Code 下载服务返回 HTTP \(status)。"
+        case .invalidResponse: return "Claude Code 下载服务返回了无效响应。"
+        case .invalidVersion: return "Claude Code 版本号无效。"
+        case .invalidManifest: return "Claude Code 下载清单无效或缺少 Linux ARM64 文件。"
+        case .invalidSize: return "Claude Code 文件大小与下载清单不符。"
+        case .invalidChecksum: return "Claude Code 文件的 SHA-256 与下载清单不符。"
+        case .incompleteZstd: return "Claude Code 的 zstd 压缩包不完整。"
+        case .invalidDirectory: return "Claude Code 缓存路径必须是本地目录。"
+        }
+    }
+}
+
+private struct ClaudeArtifact: Codable, Equatable, Sendable {
+    let checksum: String
+    let size: Int64
+
+    var isValid: Bool {
+        size > 0 && checksum.range(of: #"\A[0-9A-Fa-f]{64}\z"#, options: .regularExpression) != nil
+    }
+}
+
+private struct ClaudeManifest: Decodable {
+    static let maxCompressedBytes: Int64 = 512 << 20
+    static let maxBinaryBytes: Int64 = 1024 << 20
+
+    struct Platforms: Decodable {
+        let linuxARM64: ClaudeArtifact?
+        enum CodingKeys: String, CodingKey { case linuxARM64 = "linux-arm64" }
+    }
+    let version: String
+    let platforms: Platforms
+
+    static func artifact(in data: Data, version: String, maxSize: Int64 = maxBinaryBytes) throws -> ClaudeArtifact? {
+        guard let manifest = try? JSONDecoder().decode(Self.self, from: data), manifest.version == version else {
+            throw ClaudeCacheError.invalidManifest
+        }
+        let artifact = manifest.platforms.linuxARM64
+        if let artifact, !artifact.isValid || artifact.size > maxSize { throw ClaudeCacheError.invalidManifest }
+        return artifact
+    }
+}
+
+enum ClaudeCacheStorage {
+    private static let fm = FileManager.default
+
+    static func validVersion(_ version: String) -> Bool {
+        version.range(of: #"\A[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[A-Za-z0-9._-]+)?\z"#,
+                      options: .regularExpression) != nil
+    }
+
+    private static func attributes(_ url: URL) -> [FileAttributeKey: Any]? {
+        try? fm.attributesOfItem(atPath: url.path)
+    }
+
+    private static func ensureDirectory(_ url: URL) throws {
+        if attributes(url) == nil {
+            do {
+                try fm.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+            } catch where attributes(url)?[.type] as? FileAttributeType == .typeDirectory {
+                // Another cache writer or VM created it first.
+            }
+        }
+        guard attributes(url)?[.type] as? FileAttributeType == .typeDirectory else {
+            throw ClaudeCacheError.invalidDirectory
+        }
+    }
+
+    static func prepareShare(in paths: CCHPaths) throws {
+        try DataLayout.prepare(paths.root)
+        try ensureDirectory(paths.claudeCacheDir)
+    }
+
+    static func prepareVersions(in paths: CCHPaths) throws {
+        try prepareShare(in: paths)
+        try ensureDirectory(paths.claudeVersionsDir)
+    }
+
+    static func directory(for version: String, in paths: CCHPaths) -> URL {
+        paths.claudeVersionsDir.appendingPathComponent(version, isDirectory: true)
+    }
+
+    private static func readSmallFile(_ url: URL, max: Int) -> Data? {
+        guard let attrs = attributes(url), attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.intValue, size <= max,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: max + 1), data.count <= max else { return nil }
+        return data
+    }
+
+    fileprivate static func receipt(for version: String, in paths: CCHPaths) -> ClaudeArtifact? {
+        guard let data = readSmallFile(directory(for: version, in: paths).appendingPathComponent("manifest.json"), max: 1024),
+              let receipt = try? JSONDecoder().decode(ClaudeArtifact.self, from: data), receipt.isValid else { return nil }
+        return receipt
+    }
+
+    static func current(in paths: CCHPaths) -> String? {
+        guard attributes(paths.claudeCacheDir)?[.type] as? FileAttributeType == .typeDirectory,
+              attributes(paths.claudeVersionsDir)?[.type] as? FileAttributeType == .typeDirectory,
+              let data = readSmallFile(paths.claudeCurrentFile, max: 256),
+              let marker = String(data: data, encoding: .utf8) else { return nil }
+        let version = marker.hasSuffix("\n") ? String(marker.dropLast()) : marker
+        guard validVersion(version), let size = binarySize(for: version, in: paths) else { return nil }
+        if let artifact = receipt(for: version, in: paths), artifact.size != size { return nil }
+        return version
+    }
+
+    private static func binarySize(for version: String, in paths: CCHPaths) -> Int64? {
+        let dir = directory(for: version, in: paths)
+        let binary = dir.appendingPathComponent("claude")
+        guard attributes(dir)?[.type] as? FileAttributeType == .typeDirectory,
+              let attrs = attributes(binary), attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0,
+              fm.isExecutableFile(atPath: binary.path) else { return nil }
+        return size
+    }
+
+    fileprivate static func matches(_ artifact: ClaudeArtifact, version: String, in paths: CCHPaths) throws -> Bool {
+        guard binarySize(for: version, in: paths) == artifact.size else { return false }
+        let url = directory(for: version, in: paths).appendingPathComponent("claude")
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var digest = ClaudeDigest(expected: artifact)
+        do {
+            try ClaudeCacheInstaller.readChunks(input) { try digest.consume($0) }
+            try digest.verify()
+            return true
+        } catch ClaudeCacheError.invalidChecksum {
+            return false
+        } catch ClaudeCacheError.invalidSize {
+            return false
+        }
+    }
+
+    fileprivate static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths) throws {
+        let binary = staged.appendingPathComponent("claude")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        try FileOps.writeAtomically(JSONEncoder().encode(artifact), to: staged.appendingPathComponent("manifest.json"))
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
+
+        // Writers stage independently. Serialize publication and pruning across app processes.
+        let lockURL = paths.claudeCacheDir.appendingPathComponent(".install.lock")
+        let fd = open(lockURL.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        try Task.checkCancellation()
+        let previous = current(in: paths)
+        let destination = directory(for: version, in: paths)
+        let existing = attributes(destination)
+        if let existing, existing[.type] as? FileAttributeType != .typeDirectory {
+            throw ClaudeCacheError.invalidDirectory
+        }
+
+        // Publish the verified binary and its receipt as a unit, then switch the marker.
+        let result = existing == nil
+            ? rename(staged.path, destination.path)
+            : renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP))
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        do {
+            try FileOps.writeAtomically(Data((version + "\n").utf8), to: paths.claudeCurrentFile)
+        } catch {
+            if existing == nil {
+                _ = rename(destination.path, staged.path)
+            } else {
+                _ = renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP))
+            }
+            throw error
+        }
+        prune(in: paths, current: version, previous: previous)
+    }
+
+    private static func prune(in paths: CCHPaths, current: String, previous: String?) {
+        guard let entries = try? fm.contentsOfDirectory(at: paths.claudeVersionsDir, includingPropertiesForKeys: nil) else { return }
+        let older = entries.compactMap { url -> (URL, Date)? in
+            guard url.lastPathComponent != current, validVersion(url.lastPathComponent),
+                  let attrs = attributes(url), attrs[.type] as? FileAttributeType == .typeDirectory else { return nil }
+            return (url, attrs[.modificationDate] as? Date ?? .distantPast)
+        }
+        let keep = previous.flatMap { version in older.first { $0.0.lastPathComponent == version } }
+            ?? older.max { $0.1 < $1.1 }
+        for (url, _) in older where url != keep?.0 { try? fm.removeItem(at: url) }
+    }
+}
+
+private struct ClaudeDigest {
+    let expected: ClaudeArtifact
+    private(set) var count: Int64 = 0
+    private var hash = SHA256()
+
+    init(expected: ClaudeArtifact) { self.expected = expected }
+
+    mutating func consume(_ data: Data) throws {
+        guard Int64(data.count) <= expected.size - count else { throw ClaudeCacheError.invalidSize }
+        count += Int64(data.count)
+        hash.update(data: data)
+    }
+
+    func verify() throws {
+        guard count == expected.size else { throw ClaudeCacheError.invalidSize }
+        let hex = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard hex == expected.checksum.lowercased() else { throw ClaudeCacheError.invalidChecksum }
+    }
+}
+
+private enum ClaudeCacheInstaller {
+    private static let releases = URL(string: "https://downloads.claude.ai/claude-code-releases")!
+
+    static func install(paths: CCHPaths, configuration: URLSessionConfiguration, forceCheck: Bool,
+                        progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
+        try Task.checkCancellation()
+        try ClaudeCacheStorage.prepareVersions(in: paths)
+        let installed = ClaudeCacheStorage.current(in: paths)
+        let receipt = installed.flatMap { ClaudeCacheStorage.receipt(for: $0, in: paths) }
+        if !forceCheck, let installed, let receipt,
+           try ClaudeCacheStorage.matches(receipt, version: installed, in: paths) { return }
+
+        let session = URLSession(configuration: configuration, delegate: ClaudeHTTPSDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let latestURL = releases.appendingPathComponent("latest")
+        let latest = try await metadata(at: latestURL, session: session, limit: 256)
+        guard let version = String(data: latest, encoding: .utf8)?.trimmingCharacters(in: .newlines),
+              ClaudeCacheStorage.validVersion(version) else { throw ClaudeCacheError.invalidVersion }
+        if forceCheck, installed == version, let receipt,
+           try ClaudeCacheStorage.matches(receipt, version: version, in: paths) { return }
+
+        let release = releases.appendingPathComponent(version, isDirectory: true)
+        let rawManifest = try await metadata(at: release.appendingPathComponent("manifest.json"), session: session)
+        guard let raw = try ClaudeManifest.artifact(in: rawManifest, version: version) else {
+            throw ClaudeCacheError.invalidManifest
+        }
+        if installed == version, receipt != raw,
+           try ClaudeCacheStorage.matches(raw, version: version, in: paths) { return }
+
+        let fm = FileManager.default
+        let workspace = paths.claudeCacheDir.appendingPathComponent(".install-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: workspace) }
+        let staged = workspace.appendingPathComponent("release", isDirectory: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: false)
+        let binary = staged.appendingPathComponent("claude")
+        let platform = release.appendingPathComponent("linux-arm64", isDirectory: true)
+        let archive = workspace.appendingPathComponent("claude.zst")
+
+        let zstdManifest = try await ifAvailable {
+            try await metadata(at: release.appendingPathComponent("manifest.zst.json"), session: session)
+        }
+        let compressed = try zstdManifest.flatMap {
+            try ClaudeManifest.artifact(in: $0, version: version, maxSize: ClaudeManifest.maxCompressedBytes)
+        }
+        var downloadedCompressed = false
+        if let compressed {
+            downloadedCompressed = try await ifAvailable {
+                try await download(platform.appendingPathComponent("claude.zst"), to: archive, artifact: compressed,
+                                   version: version, configuration: configuration, progress: progress)
+            } != nil
+        }
+        if downloadedCompressed {
+            progress(.working(title: "正在解压并校验 Claude Code", detail: version, fraction: nil))
+            try decompress(archive, to: binary, expected: raw)
+        } else {
+            try await download(platform.appendingPathComponent("claude"), to: binary, artifact: raw,
+                               version: version, configuration: configuration, progress: progress)
+        }
+        try ClaudeCacheStorage.publish(staged, artifact: raw, version: version, in: paths)
+    }
+
+    /// Missing compressed assets can fall back to raw. Integrity and transport errors stop the install.
+    private static func ifAvailable<T>(_ fetch: () async throws -> T) async throws -> T? {
+        do { return try await fetch() }
+        catch ClaudeCacheError.http(404) { return nil }
+        catch ClaudeCacheError.http(410) { return nil }
+    }
+
+    private static func metadata(at url: URL, session: URLSession, limit: Int = 64 << 10) async throws -> Data {
+        let (bytes, response) = try await session.bytes(for: URLRequest(url: url))
+        try ClaudeHTTPSDelegate.validate(response)
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw ClaudeCacheError.invalidResponse }
+            data.append(byte)
+        }
+        return data
+    }
+
+    fileprivate static func readChunks(_ input: FileHandle, consume: (Data) throws -> Void) throws {
+        while true {
+            try Task.checkCancellation()
+            guard let data = try input.read(upToCount: 1 << 20), !data.isEmpty else { return }
+            try consume(data)
+        }
+    }
+
+    private static func outputFile(_ url: URL) throws -> FileHandle {
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private static func decompress(_ source: URL, to destination: URL, expected: ClaudeArtifact) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let output = try outputFile(destination)
+        defer { try? output.close() }
+        let decoder = try ZstdStream()
+        var digest = ClaudeDigest(expected: expected)
+        try readChunks(input) { chunk in
+            var failure: Error?
+            try decoder.feed(chunk) { data in
+                do {
+                    try Task.checkCancellation()
+                    try digest.consume(data)
+                    try output.write(contentsOf: data)
+                    return true
+                } catch {
+                    failure = error
+                    return false
+                }
+            }
+            if let failure { throw failure }
+        }
+        guard decoder.atFrameEnd else { throw ClaudeCacheError.incompleteZstd }
+        try digest.verify()
+        try output.synchronize()
+    }
+
+    private enum Transfer {
+        case pending
+        case running(URLSessionDataTask)
+        case cancelled
+    }
+
+    private static func download(_ url: URL, to destination: URL, artifact: ClaudeArtifact, version: String,
+                                 configuration: URLSessionConfiguration,
+                                 progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
+        try Task.checkCancellation()
+        let file = try outputFile(destination)
+        let transfer = OSAllocatedUnfairLock(initialState: Transfer.pending)
+        func report(_ fraction: Double) {
+            progress(.working(title: "正在下载 Claude Code", detail: version, fraction: fraction))
+        }
+        report(0)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                let delegate = ClaudePayloadDelegate(file: file, artifact: artifact, progress: report, completion: completion)
+                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                let task = session.dataTask(with: url)
+                transfer.withLock { state in
+                    if case .cancelled = state {
+                        task.cancel()
+                    } else {
+                        state = .running(task)
+                        task.resume()
+                    }
+                }
+            }
+        } onCancel: {
+            transfer.withLock { state in
+                if case .running(let task) = state { task.cancel() }
+                state = .cancelled
+            }
+        }
+        try Task.checkCancellation()
+    }
+}
+
+private class ClaudeHTTPSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static func allowedURL(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return host == "downloads.claude.ai" || host.hasSuffix(".claude.ai") || host == "storage.googleapis.com"
+    }
+
+    static func validate(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse, allowedURL(http.url) else {
+            throw ClaudeCacheError.invalidResponse
+        }
+        guard http.statusCode == 200 else { throw ClaudeCacheError.http(http.statusCode) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(Self.allowedURL(request.url) ? request : nil)
+    }
+}
+
+/// A dedicated URLSession serial delegate queue owns the output handle and digest until transfer completion.
+private final class ClaudePayloadDelegate: ClaudeHTTPSDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    private let file: FileHandle
+    private let progress: (Double) -> Void
+    private let completion: CheckedContinuation<Void, Error>
+    private var digest: ClaudeDigest
+    private var failure: Error?
+    private var reported = 0.0
+
+    init(file: FileHandle, artifact: ClaudeArtifact, progress: @escaping (Double) -> Void,
+         completion: CheckedContinuation<Void, Error>) {
+        self.file = file
+        self.progress = progress
+        self.completion = completion
+        self.digest = ClaudeDigest(expected: artifact)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            try Self.validate(response)
+            completionHandler(.allow)
+        } catch {
+            failure = error
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        do {
+            try digest.consume(data)
+            try file.write(contentsOf: data)
+            let fraction = Double(digest.count) / Double(digest.expected.size)
+            if fraction - reported >= 0.01 || fraction == 1 {
+                reported = fraction
+                progress(fraction)
+            }
+        } catch {
+            failure = error
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        do {
+            if let failure = failure ?? error { throw failure }
+            try digest.verify()
+            try file.synchronize()
+            try file.close()
+            completion.resume()
+        } catch {
+            try? file.close()
+            completion.resume(throwing: error)
+        }
+    }
+}

@@ -94,6 +94,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var baseInfo: BaseUpgradePolicy.Base
     /// 检查更新 / 诊断包 / 磁盘占用.
     let maintenance: MaintenanceCenter
+    /// Claude Code downloaded once on the Mac (host network) and shared by every account.
+    let claudeCache: ClaudeCache
+    /// 「稍后在偏好设置中下载」: the main page stops asking for Claude Code until the next launch.
+    @Published private(set) var claudeSetupDeferred = false
     private let netWatcher = HostNetworkWatcher()
     private var upgrades: [AccountID: UpgradeMigration] = [:]
     /// 偏好设置 → cch 命令行工具.
@@ -128,6 +132,7 @@ final class AppModel: ObservableObject {
         let recovery = store.recoverInterruptedUpgrades()
         global = store.loadState()
         maintenance = MaintenanceCenter(paths: paths)
+        claudeCache = ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
         baseAvailable = store.baseAvailable
         baseOutdated = Self.outdated(store)
@@ -188,8 +193,11 @@ final class AppModel: ObservableObject {
         }
         netWatcher.start()
         maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        claudeSink = claudeCache.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        claudeCache.refresh()
     }
     private var maintenanceSink: AnyCancellable?
+    private var claudeSink: AnyCancellable?
 
     /// Every refused write surfaces as an explicit error; nothing is written (AccountStore.ensureLayout).
     private(set) var layoutRefusals = 0
@@ -228,6 +236,12 @@ final class AppModel: ObservableObject {
 
     /// The main window shows 「准备运行环境」 instead of the welcome card.
     var baseNeedsSetup: Bool { !baseAvailable || baseOutdated }
+
+    /// Runtime environment ready, Claude Code not downloaded yet (first run cut short, or skipped).
+    var claudeNeedsSetup: Bool { !baseNeedsSetup && !claudeCache.isInstalled }
+
+    /// The main page (no account selected) is the setup screen: runtime first, then Claude Code.
+    var showsSetupPage: Bool { baseNeedsSetup || (claudeNeedsSetup && !claudeSetupDeferred) }
 
     /// 「+ 新建账号」 / ⌘N: a new account clones the runtime environment, so it needs a usable one (P0-2).
     var canCreateAccount: Bool { Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup) }
@@ -269,8 +283,48 @@ final class AppModel: ObservableObject {
 
     private func baseInstalled(_ release: BaseManifest.Release) {
         refreshBase()
+        guard !claudeCache.isInstalled else {
+            if sheet?.id == Sheet.baseSetup.id { sheet = nil }
+            showToast("运行环境已就绪（\(release.version)）")
+            return
+        }
+        // Second step of the same setup: the sheet / main page stays and shows the Claude Code progress;
+        // a failure stays there with a retry that never downloads the runtime environment again.
+        showToast("运行环境已就绪，正在下载 Claude Code…")
+        downloadClaudeCode()
+    }
+
+    // MARK: Claude Code (shared, host network)
+
+    /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
+    func downloadClaudeCode() {
+        claudeSetupDeferred = false
+        guard !claudeCache.isWorking else { return }
+        claudeCache.clearError()
+        let before = claudeCache.installedVersion
+        claudeCache.ensureLatest(forceCheck: true) { [weak self] ok in
+            self?.claudeCodeFinished(ok, before: before)
+        }
+    }
+
+    func cancelClaudeCode() { claudeCache.cancel() }
+
+    /// 「稍后在偏好设置中下载」.
+    func deferClaudeCode() {
+        claudeSetupDeferred = true
         if sheet?.id == Sheet.baseSetup.id { sheet = nil }
-        showToast("运行环境已就绪（\(release.version)）")
+    }
+
+    private func claudeCodeFinished(_ ok: Bool, before: String?) {
+        guard ok, let version = claudeCache.installedVersion else { return } // failed / cancelled: the UI shows the state
+        if sheet?.id == Sheet.baseSetup.id, !baseNeedsSetup { sheet = nil }
+        if before == nil {
+            showToast("Claude Code 已就绪（\(version)），所有账号共用")
+        } else if before != version {
+            showToast("Claude Code 已更新到 \(version)")
+        } else {
+            showToast("Claude Code 已是最新（\(version)）")
+        }
     }
 
     // MARK: cch CLI

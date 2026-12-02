@@ -11,8 +11,8 @@ struct RootView: View {
             Group {
                 if let rt = model.selected {
                     WorkspaceView(rt: rt).id(rt.id)
-                } else if model.baseNeedsSetup {
-                    BaseSetupView(setup: model.baseSetup)
+                } else if model.showsSetupPage {
+                    BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache)
                 } else {
                     WelcomeView()
                 }
@@ -26,8 +26,8 @@ struct RootView: View {
             case .newAccount(let prefill): NodeSheet(wizard: NodeWizard(model: model, kind: .new, prefill: prefill))
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
             case .addFolder(let rt): FolderAddSheet(rt: rt)
-            case .preferences: PreferencesSheet(setup: model.baseSetup)
-            case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
+            case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
+            case .baseSetup: BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: true)
             }
         }
         .modifier(DialogsModifier())

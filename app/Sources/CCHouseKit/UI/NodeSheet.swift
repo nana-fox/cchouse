@@ -734,6 +734,8 @@ struct PreferencesSheet: View {
     @EnvironmentObject var model: AppModel
     /// Observed directly: a download started on the first screen keeps changing it while this sheet is open.
     @ObservedObject var setup: BaseSetup
+    /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
+    @ObservedObject var claudeCache: ClaudeCache
 
     var body: some View {
         VStack(spacing: 0) {
@@ -778,6 +780,7 @@ struct PreferencesSheet: View {
                         }
                     }
                 }
+                claudeRow
                 cliRow
                 updateRow
                 usageRow
@@ -805,6 +808,40 @@ struct PreferencesSheet: View {
         case .rateLimited: return "GitHub 匿名检查次数已用完，请稍后再试"
         case .failed(let msg): return msg
         case .idle: return "当前 \(current) · 只在点击时访问 GitHub"
+        }
+    }
+
+    /// 偏好设置 → Claude Code, the line under the title.
+    static func claudeSubtitle(_ state: ClaudeCache.State, installed: String?) -> String {
+        switch state {
+        case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
+        case .failed(let msg, _): return msg
+        case .idle: return installed ?? "未下载（建议走本机网络提前下载，不消耗节点流量）"
+        }
+    }
+
+    @ViewBuilder private var claudeRow: some View {
+        let failed: Bool = { if case .failed = claudeCache.state { return true }; return false }()
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Claude Code").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                Text(Self.claudeSubtitle(claudeCache.state, installed: claudeCache.installedVersion))
+                    .font(.system(size: 12, design: claudeCache.state == .idle && claudeCache.isInstalled ? .monospaced : .default))
+                    .foregroundStyle(failed ? Palette.red : Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+                if case .working(_, _, let fraction?) = claudeCache.state {
+                    WizardProgressBar(value: fraction).padding(.top, 4)
+                }
+            }
+            Spacer(minLength: 12)
+            if claudeCache.isWorking {
+                Button("取消") { model.cancelClaudeCode() }.buttonStyle(.cc)
+            } else if claudeCache.isInstalled {
+                Button("检查更新") { model.downloadClaudeCode() }.buttonStyle(.cc)
+            } else {
+                Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
+                    .help("下载 Claude Code（\(ClaudeCodeText.size)），\(ClaudeCodeText.why)")
+            }
         }
     }
 

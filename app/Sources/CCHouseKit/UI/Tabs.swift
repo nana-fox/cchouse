@@ -12,6 +12,9 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                if model.baseAvailable, !model.claudeCache.isInstalled {
+                    ClaudeCodeBanner(cache: model.claudeCache)
+                }
                 if model.baseUpdateAvailable, rt.upgrading == nil {
                     UpgradeBanner(text: "有新版运行环境可下载。更新后，各账号可一键升级并保留 Claude Code 登录态。",
                                   working: model.baseSetup.isWorking, button: "下载更新") { model.updateBase() }
@@ -33,6 +36,43 @@ struct OverviewView: View {
         }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
+    }
+}
+
+/// 概览 top banner while the shared Claude Code is missing: one click downloads it over the Mac's network.
+struct ClaudeCodeBanner: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var cache: ClaudeCache
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(failed ? Palette.red : Palette.accent)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(text).font(.system(size: 12.5)).foregroundStyle(failed ? Palette.red : Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if case .working(_, _, let fraction?) = cache.state { WizardProgressBar(value: fraction) }
+            }
+            Spacer(minLength: 8)
+            if cache.isWorking {
+                Button("取消") { model.cancelClaudeCode() }.buttonStyle(.cc)
+            } else {
+                Button(failed ? "重试" : "下载 Claude Code") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0xEEF5FF)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.accent.opacity(0.22), lineWidth: 0.5))
+    }
+
+    private var failed: Bool { if case .failed = cache.state { return true }; return false }
+    private var icon: String { cache.isWorking ? "arrow.down.circle" : (failed ? "exclamationmark.triangle" : "terminal") }
+
+    private var text: String {
+        switch cache.state {
+        case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
+        case .failed(let msg, _): return "Claude Code 下载失败：\(msg)"
+        case .idle: return "还没有下载 Claude Code。用本机网络下载一次（\(ClaudeCodeText.size)），所有账号共用，不消耗节点流量。"
+        }
     }
 }
 

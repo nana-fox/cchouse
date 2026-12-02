@@ -5,6 +5,7 @@ import Virtualization
 /// Builds the per-account VZ configuration (m1-plan.md §3, gateway-ffi.md §1).
 enum VMFactory {
     static let shareTag = "cchshare"
+    static let claudeCacheTag = "cchclaude"
     /// Read-only, empty virtiofs share present *only* in `host_direct`: the guest image's
     /// `cch-netmode` unit sees this tag and switches the NIC from the static gateway address to DHCP.
     static let natMarkerTag = "cchnat"
@@ -43,6 +44,14 @@ enum VMFactory {
     }
 
     static func make(_ i: Inputs) throws -> Built {
+        let built = try buildConfiguration(i)
+        try built.config.validate()
+        try assertIsolation(built.config, mode: i.network)
+        return built
+    }
+
+    // Constructing and inspecting a configuration does not require the virtualization entitlement.
+    static func buildConfiguration(_ i: Inputs) throws -> Built {
         let c = VZVirtualMachineConfiguration()
         let id = i.config.id
         c.cpuCount = max(VZVirtualMachineConfiguration.minimumAllowedCPUCount,
@@ -94,7 +103,10 @@ enum VMFactory {
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: shareTag)
         let folders = share(for: i.config.sharedFolders, dataRoot: i.paths.root.path)
         fs.share = folders.share
-        c.directorySharingDevices = [fs]
+        try ClaudeCacheStorage.prepareShare(in: i.paths)
+        let claude = VZVirtioFileSystemDeviceConfiguration(tag: claudeCacheTag)
+        claude.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: i.paths.claudeCacheDir, readOnly: true))
+        c.directorySharingDevices = [fs, claude]
         if i.network == .hostDirect {
             let marker = i.paths.accountDir(id).appendingPathComponent("nat-marker", isDirectory: true)
             try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o500])
@@ -113,8 +125,6 @@ enum VMFactory {
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
-        try c.validate()
-        try assertIsolation(c, mode: i.network)
         return Built(config: c, rejected: folders.rejected, pins: folders.pins)
     }
 
