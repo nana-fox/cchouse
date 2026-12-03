@@ -1,0 +1,42 @@
+[
+  {
+    "deferred" : false,
+    "entry" : "CLI 后台启动",
+    "id" : "cli-background",
+    "latestRequests" : 0,
+    "sheet" : "—",
+    "windowVisible" : false
+  },
+  {
+    "deferred" : false,
+    "entry" : "Dock 首次打开",
+    "id" : "first-window-dock",
+    "latestRequests" : 1,
+    "sheet" : "claude-setup",
+    "windowVisible" : true
+  },
+  {
+    "deferred" : false,
+    "entry" : "关闭弹窗后再次打开",
+    "id" : "reopen-after-dock",
+    "latestRequests" : 1,
+    "sheet" : "—",
+    "windowVisible" : true
+  },
+  {
+    "deferred" : false,
+    "entry" : "菜单首次打开",
+    "id" : "first-window-menu",
+    "latestRequests" : 1,
+    "sheet" : "claude-setup",
+    "windowVisible" : true
+  },
+  {
+    "deferred" : true,
+    "entry" : "选择「稍后」后再次打开",
+    "id" : "later-after-menu",
+    "latestRequests" : 1,
+    "sheet" : "—",
+    "windowVisible" : true
+  }
+]
