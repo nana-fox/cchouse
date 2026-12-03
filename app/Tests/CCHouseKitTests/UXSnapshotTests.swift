@@ -563,24 +563,44 @@ final class UXSnapshotTests: XCTestCase {
             if let renderer {
                 try (renderer + "\n").write(to: rendererPath, atomically: true, encoding: .utf8)
             }
+        } else if let renderer {
+            let hostedPath = Self.shotsDir.appendingPathComponent("hosted", isDirectory: true)
+                .appendingPathComponent(path.lastPathComponent)
+            let baselines = try [path, hostedPath].map { candidate in
+                let record = candidate.deletingPathExtension().appendingPathExtension("renderer.txt")
+                let identifier = try String(contentsOf: record, encoding: .utf8).trimmingCharacters(in: .newlines)
+                return (path: candidate, renderer: identifier)
+            }
+            let matching = baselines.first { $0.renderer == renderer }
+            let hostedCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+            // Runner updates can change the build number without changing the rendered pixels.
+            // CI still runs the exact comparison against its baseline when the identifier changes.
+            guard let baseline = matching ?? (hostedCI ? baselines.last : nil) else {
+                let available = baselines.map { $0.renderer }.joined(separator: ", ")
+                throw XCTSkip("\(name): no pixel baseline for \(renderer). Available: \(available).")
+            }
+            if baseline.renderer != renderer {
+                print("\(name): renderer changed from \(baseline.renderer) to \(renderer), comparing hosted baseline exactly")
+            }
+            let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: baseline.path)), name)
+            print("\(name): comparing \(baseline.path.deletingLastPathComponent().lastPathComponent)/\(path.lastPathComponent) on \(renderer)")
+            try compareShot(name, baseline: saved, renderedPNG: png)
         } else {
             let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: path)), name)
             XCTAssertGreaterThan(saved.pixelsWide, 0, name)
             XCTAssertGreaterThan(saved.pixelsHigh, 0, name)
-            guard let renderer else { return }
-            let baseline = try String(contentsOf: rendererPath, encoding: .utf8).trimmingCharacters(in: .newlines)
-            guard baseline == renderer else {
-                throw XCTSkip("\(name) pixels not compared (baseline: \(baseline). Current: \(renderer).)")
-            }
-            try compareShot(name, baseline: saved, renderedPNG: png)
         }
     }
 
     private func rendererID(scale: CGFloat) throws -> String {
         var size = 0
-        try XCTSkipIf(sysctlbyname("kern.osversion", nil, &size, nil, 0) != 0, "macOS build could not be read")
+        guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         var version = [UInt8](repeating: 0, count: size)
-        try XCTSkipIf(sysctlbyname("kern.osversion", &version, &size, nil, 0) != 0, "macOS build could not be read")
+        guard sysctlbyname("kern.osversion", &version, &size, nil, 0) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         let build = String(decoding: version.prefix(while: { $0 != 0 }), as: UTF8.self)
         return "macOS build \(build), \(scale)x"
     }

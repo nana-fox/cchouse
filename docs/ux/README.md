@@ -67,7 +67,9 @@ flowchart TD
 
 环境升级确认框显示目标版本，并固定该底包的磁盘、EFI 和版本身份。底包在确认或登录态备份期间变化时，需要重新确认。有终端或 SSH 会话（包括连接中）时需要先退出会话。升级期间工作区留在概览，终端和浏览器不可用。概览中的「添加」「移除」「配置／绑定节点／更换」「检测」和「登录」随账号写入限制禁用，控件提示显示当前原因，「复制路径」仍可用。解绑浏览器时丢弃排队的输入。新运行环境连接 guestd 后才提交升级。
 
-概览控件状态见 [L2 矩阵](matrix/overview.md)。L3 的 `workspace-upgrade-locked` 沿用 720 × 600 pt 的实际工作区。测试在与基线相同的 macOS 构建和背板倍率上精确比较解码后的像素，差异图和实际图写到测试临时目录。其他渲染环境报告像素比较跳过，仍运行概览控件无障碍检查和矩阵检查。重录这张基线时运行 `CCH_UPDATE_SHOTS=1 swift test --package-path app --filter testRenderWorkspaceUpgradeLocked`，并一起提交 PNG 和渲染环境记录。
+概览控件状态见 [L2 矩阵](matrix/overview.md)。L3 的 `workspace-upgrade-locked` 沿用 720 × 600 pt 的实际工作区。按 macOS 构建及背板倍率匹配 `shots/` 的本机基线或 `shots/hosted/` 的 runner 基线，再精确比较解码像素。差异图和实际图写到测试临时目录。
+
+GitHub Actions 的渲染环境标识变化时，记录标识并继续精确比较 hosted 基线。基线缺失、尺寸不同或像素不同都会失败。本机找不到匹配基线时，该像素用例报告跳过，概览控件无障碍检查和矩阵检查继续运行。用 `CCH_UPDATE_SHOTS=1 swift test --package-path app --filter testRenderWorkspaceUpgradeLocked` 录制本机图。Hosted 图由 runner 实际渲染。更新任一基线时，PNG 和对应的 `.renderer.txt` 一并提交。
 
 旧升级仅剩可验证的准备目录时，原盘可直接沿用。无法读取旧升级阶段或无法确认旧版回滚结果时，保留账号原件与事务目录，禁用该账号的启动，并提供「在访达中显示」。
 
