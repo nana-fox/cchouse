@@ -81,6 +81,17 @@ final class ProbeTests: XCTestCase {
         }
     }
 
+    func testRuntimeProbeUsesSharedColdBudgetWithoutChangingWizardDefault() throws {
+        let helper = try fakeHelper(stdout: #"{ "ip": "198.51.100.7" }"#)
+        let probe = ProxyProbe(proxy: .init(ipv4: "127.0.0.1", port: 1))
+        _ = try probe.run(helper: helper)
+        let runtime = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: tmp.appendingPathComponent("stdin"))) as? [String: Any])
+        XCTAssertEqual(runtime["timeout_ms"] as? Int, 20_000)
+        _ = try probe.exitIP(helper: helper)
+        let wizard = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: tmp.appendingPathComponent("stdin"))) as? [String: Any])
+        XCTAssertEqual(wizard["timeout_ms"] as? Int, 10_000)
+    }
+
     func testMissingHelperIsHardFailureNotHTTPFallback() {
         let probe = ProxyProbe(proxy: .init(ipv4: "127.0.0.1", port: 1))
         XCTAssertThrowsError(try probe.exitIP(helper: nil)) {

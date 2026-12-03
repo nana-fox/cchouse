@@ -1,8 +1,8 @@
 use std::{
-    collections::VecDeque,
     future::{Future, poll_fn},
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddrV4},
+    pin::Pin,
     task::Poll,
     time::Duration,
 };
@@ -11,7 +11,7 @@ use socket2::SockRef;
 use tokio::{
     net::TcpStream,
     sync::Mutex,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -25,41 +25,26 @@ const CANDIDATES: [SocketAddrV4; 3] = [
     SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
     SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53),
 ];
-const MAX_SAMPLES: usize = 32;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
     pub(crate) connect: Duration,
     pub(crate) cold_query: Duration,
-    pub(crate) initial_rtt: Duration,
-    pub(crate) stall_floor: Duration,
-    pub(crate) warm_min: Duration,
-    pub(crate) warm_max: Duration,
-    pub(crate) jitter_margin: Duration,
-    pub(crate) recheck_floor: Duration,
-    pub(crate) query_spacing: Duration,
+    pub(crate) cold_limit: Duration,
+    pub(crate) stall: Duration,
+    pub(crate) warm_query: Duration,
+    pub(crate) recheck: Duration,
 }
 
 pub(crate) const PRODUCTION: Timing = Timing {
     connect: Duration::from_secs(12),
     cold_query: Duration::from_secs(4),
-    initial_rtt: Duration::from_millis(1500),
-    stall_floor: Duration::from_secs(2),
-    warm_min: Duration::from_secs(1),
-    warm_max: Duration::from_secs(8),
-    jitter_margin: Duration::from_millis(250),
-    recheck_floor: Duration::from_secs(5),
-    query_spacing: Duration::from_secs(1),
+    cold_limit: Duration::from_millis(19_500),
+    stall: Duration::from_secs(2),
+    // Both warm paths share this window. A stalled sibling can consume at
+    // most four seconds after a successful reply, and the next round four more.
+    warm_query: Duration::from_secs(4),
+    recheck: Duration::from_millis(1500),
 };
-
-impl Timing {
-    fn remaining_cold_query(self, dial_started: Instant) -> Duration {
-        // Xray may acknowledge the local CONNECT before the outer dial and
-        // handshake are done. The first DNS response must fit the whole cold
-        // exchange window, with at least the reserved DNS time.
-        self.connect.saturating_sub(dial_started.elapsed()) + self.cold_query
-    }
-}
 
 pub(crate) static STEADY_DIALS: DialLimiter = DialLimiter::new(Duration::from_millis(500));
 
@@ -93,17 +78,15 @@ struct Connection {
 }
 
 impl Connection {
-    async fn connect(proxy: &ProxyConfig, target: SocketAddrV4, budget: Duration) -> Option<Self> {
-        let stream = socks5::connect_until(proxy, target, Instant::now() + budget)
-            .await
-            .ok()?;
+    async fn connect(proxy: &ProxyConfig, target: SocketAddrV4, deadline: Instant) -> Option<Self> {
+        let stream = socks5::connect_until(proxy, target, deadline).await.ok()?;
         Some(Self { stream, next_id: 0 })
     }
 
-    async fn query(&mut self, budget: Duration) -> bool {
+    async fn query(&mut self, deadline: Instant) -> bool {
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
-        timeout(budget, dns::probe(&mut self.stream, id))
+        timeout_at(deadline, dns::probe(&mut self.stream, id))
             .await
             .unwrap_or(false)
     }
@@ -121,170 +104,202 @@ impl Connection {
     }
 }
 
-pub(crate) struct Health {
-    primary: SocketAddrV4,
-    backup: Option<SocketAddrV4>,
+struct Path {
+    target: SocketAddrV4,
     connection: Option<Connection>,
-    samples: VecDeque<Duration>,
-    p95: Duration,
-    warm: Duration,
-    next_query: Instant,
+}
+
+impl Path {
+    fn discard_closed(&mut self) {
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| !connection.can_reuse())
+            && let Some(connection) = self.connection.take()
+        {
+            connection.close();
+        }
+    }
+
+    async fn warm_query(path: &mut Option<Self>, deadline: Instant) -> bool {
+        let Some(path) = path.as_mut() else {
+            return false;
+        };
+        let Some(mut connection) = path.connection.take() else {
+            return false;
+        };
+        if connection.query(deadline).await {
+            path.connection = Some(connection);
+            true
+        } else {
+            connection.close();
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Check {
+    pub(crate) due: Instant,
+    deadline: Instant,
+    warm: bool,
+}
+
+pub(crate) struct Health {
+    paths: [Option<Path>; 2],
     next_round: Instant,
+    last_verified: Instant,
     timing: Timing,
 }
 
 impl Health {
     pub(crate) async fn admit(proxy: &ProxyConfig, timing: Timing) -> Option<Self> {
-        let mut candidates = CANDIDATES.map(|target| {
-            Some(Box::pin(async move {
-                let dial_started = Instant::now();
-                let mut connection = Connection::connect(proxy, target, timing.connect).await?;
-                if connection
-                    .query(timing.remaining_cold_query(dial_started))
-                    .await
-                {
-                    Some(connection)
-                } else {
-                    connection.close();
-                    None
-                }
-            }))
-        });
-        let mut primary = None;
-        let mut backup = None;
-        loop {
-            let result = poll_fn(|cx| {
-                for (index, attempt) in candidates.iter_mut().enumerate() {
-                    if let Some(future) = attempt
-                        && let Poll::Ready(result) = future.as_mut().poll(cx)
-                    {
-                        *attempt = None;
-                        return Poll::Ready(Some((CANDIDATES[index], result)));
-                    }
-                }
-                if candidates.iter().all(Option::is_none) {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-            let Some((target, connection)) = result else {
-                break;
-            };
-            if let Some(connection) = connection {
-                if primary.is_none() {
-                    primary = Some((target, connection));
-                } else {
-                    connection.close();
-                    backup = Some(target);
+        let deadline = Instant::now() + timing.connect + timing.cold_query;
+        let mut candidates =
+            CANDIDATES.map(|target| Some(Box::pin(cold_query(proxy, target, timing, deadline))));
+        let mut paths = [None, None];
+        for path in &mut paths {
+            while let Some((index, connection)) = next_finished(&mut candidates).await {
+                if let Some(connection) = connection {
+                    *path = Some(Path {
+                        target: CANDIDATES[index],
+                        connection: Some(connection),
+                    });
                     break;
                 }
             }
         }
-        let (primary, connection) = primary?;
-        let now = Instant::now();
+        paths[0].as_ref()?;
         Some(Self {
-            primary,
-            backup,
-            connection: Some(connection),
-            samples: VecDeque::new(),
-            p95: timing.initial_rtt,
-            warm: timing.warm_max,
-            next_query: now + timing.query_spacing,
-            next_round: now,
+            paths,
+            next_round: Instant::now(),
+            last_verified: Instant::now(),
             timing,
         })
     }
 
-    pub(crate) fn due(&self, activity: &Activity) -> Option<Instant> {
-        let stall = self.timing.stall_floor.max(self.p95 * 2);
-        activity
-            .next_check(stall)
-            .map(|due| due.max(self.next_round))
+    pub(crate) fn due(&mut self, activity: &Activity) -> Option<Check> {
+        let waiting = activity.next_check(Duration::ZERO)?;
+        for path in self.paths.iter_mut().flatten() {
+            path.discard_closed();
+        }
+        let warm = self
+            .paths
+            .iter()
+            .flatten()
+            .any(|path| path.connection.is_some());
+        if warm {
+            let due = (waiting + self.timing.stall).max(self.next_round);
+            Some(Check {
+                due,
+                deadline: due + self.timing.warm_query,
+                warm,
+            })
+        } else {
+            // Reserve the entire cold window at the first unanswered request.
+            // Rate-limiter queueing does not extend the deadline.
+            Some(Check {
+                due: waiting.max(self.next_round),
+                deadline: waiting.max(self.last_verified) + self.timing.cold_limit,
+                warm,
+            })
+        }
     }
 
     pub(crate) async fn confirm(
         &mut self,
         proxy: &ProxyConfig,
-        activity: &Activity,
         limiter: &DialLimiter,
-        began: Instant,
+        check: Check,
     ) -> bool {
-        let mut reachable = self.check_primary(proxy, limiter).await;
-        if !reachable && !activity.received_since(began) {
-            let target = self.backup.unwrap_or(self.primary);
-            if let Some(connection) = self.cold(proxy, target, limiter).await {
-                if self.backup.is_some() {
-                    self.backup = Some(self.primary);
-                    self.primary = target;
-                }
-                self.connection = Some(connection);
-                reachable = true;
-            }
+        let reachable = if check.warm {
+            let [first, second] = self.paths.each_mut();
+            let (first, second) = tokio::join!(
+                Path::warm_query(first, check.deadline),
+                Path::warm_query(second, check.deadline),
+            );
+            first || second
+        } else {
+            self.wake(proxy, limiter, check.deadline).await
+        };
+        let completed = Instant::now();
+        // Another warm round gets its own full reply window. Two four-second
+        // windows plus the 1.5-second gap still fit the active-loss bound.
+        self.next_round = completed + self.timing.recheck;
+        if reachable {
+            self.last_verified = completed;
         }
-        self.next_round = Instant::now() + self.timing.recheck_floor.max(self.warm * 2);
         reachable
     }
 
-    async fn check_primary(&mut self, proxy: &ProxyConfig, limiter: &DialLimiter) -> bool {
-        if let Some(mut connection) = self.connection.take() {
-            if connection.can_reuse() {
-                let sent = self.wait_to_query().await;
-                if connection.query(self.warm).await {
-                    self.record_sample(sent.elapsed());
-                    self.connection = Some(connection);
-                    return true;
-                }
-                connection.close();
-                return false;
-            }
-            connection.close();
-        }
-        self.connection = self.cold(proxy, self.primary, limiter).await;
-        self.connection.is_some()
-    }
-
-    async fn cold(
+    async fn wake(
         &mut self,
         proxy: &ProxyConfig,
-        target: SocketAddrV4,
         limiter: &DialLimiter,
-    ) -> Option<Connection> {
-        // Waiting for a rate slot does not consume any connect/query budget.
-        limiter.acquire().await;
-        let dial_started = Instant::now();
-        let mut connection = Connection::connect(proxy, target, self.timing.connect).await?;
-        let query_budget = self.timing.remaining_cold_query(dial_started);
-        self.wait_to_query().await;
-        if connection.query(query_budget).await {
-            Some(connection)
+        deadline: Instant,
+    ) -> bool {
+        let timing = self.timing;
+        let mut attempts = self.paths.each_ref().map(|path| {
+            path.as_ref().map(|path| {
+                let target = path.target;
+                Box::pin(async move {
+                    timeout_at(deadline, limiter.acquire()).await.ok()?;
+                    cold_query(proxy, target, timing, deadline).await
+                })
+            })
+        });
+        while let Some((index, result)) = next_finished(&mut attempts).await {
+            if let Some(connection) = result {
+                self.paths[index]
+                    .as_mut()
+                    .expect("verified target")
+                    .connection = Some(connection);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+async fn cold_query(
+    proxy: &ProxyConfig,
+    target: SocketAddrV4,
+    timing: Timing,
+    deadline: Instant,
+) -> Option<Connection> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let mut connection =
+        Connection::connect(proxy, target, deadline.min(now + timing.connect)).await?;
+    // Xray can send a local CONNECT reply before the outer dial and
+    // handshake. The remaining deadline covers the first DNS response.
+    if connection.query(deadline).await {
+        Some(connection)
+    } else {
+        connection.close();
+        None
+    }
+}
+
+async fn next_finished<F: Future, const N: usize>(
+    attempts: &mut [Option<Pin<Box<F>>>; N],
+) -> Option<(usize, F::Output)> {
+    poll_fn(|cx| {
+        for (index, attempt) in attempts.iter_mut().enumerate() {
+            if let Some(future) = attempt
+                && let Poll::Ready(result) = future.as_mut().poll(cx)
+            {
+                *attempt = None;
+                return Poll::Ready(Some((index, result)));
+            }
+        }
+        if attempts.iter().all(Option::is_none) {
+            Poll::Ready(None)
         } else {
-            connection.close();
-            None
+            Poll::Pending
         }
-    }
-
-    async fn wait_to_query(&mut self) -> Instant {
-        sleep_until(self.next_query).await;
-        let sent = Instant::now();
-        self.next_query = sent + self.timing.query_spacing;
-        sent
-    }
-
-    fn record_sample(&mut self, rtt: Duration) {
-        if self.samples.len() == MAX_SAMPLES {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(rtt);
-        if self.samples.len() < 3 {
-            return;
-        }
-        let mut sorted: Vec<_> = self.samples.iter().copied().collect();
-        sorted.sort_unstable();
-        let p50 = sorted[(sorted.len() - 1) / 2];
-        self.p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
-        self.warm = (self.p95 * 2 + (self.p95 - p50) * 4 + self.timing.jitter_margin)
-            .clamp(self.timing.warm_min, self.timing.warm_max);
-    }
+    })
+    .await
 }

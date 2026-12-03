@@ -169,7 +169,7 @@ impl Gateway {
                 result
             };
             let notify = Arc::clone(&self.notify);
-            let due = self.health.as_ref().and_then(|health| {
+            let due = self.health.as_mut().and_then(|health| {
                 self.upstream
                     .as_ref()
                     .and_then(|upstream| health.due(&upstream.activity))
@@ -218,16 +218,18 @@ impl Gateway {
                         }
                     }
                 }
-                () = wait_for_check(due) => {
+                () = wait_for_check(due.map(|check| check.due)) => {
                     let upstream = Arc::clone(self.upstream.as_ref().expect("health has an upstream"));
                     if let Some(mut health) = self.health.take() {
                         // The timer and an activity notification may be ready at the same time.
                         let began = Instant::now();
-                        if health.due(&upstream.activity).is_some_and(|at| at <= began) {
+                        if let Some(check) = health.due(&upstream.activity)
+                            && check.due <= began
+                        {
                             let limiter = self.limiter;
                             self.probes.spawn(async move {
                                 let reachable = health
-                                    .confirm(&upstream.proxy, &upstream.activity, limiter, began)
+                                    .confirm(&upstream.proxy, limiter, check)
                                     .await;
                                 ProbeResult::Confirmation { health, began, reachable }
                             });
