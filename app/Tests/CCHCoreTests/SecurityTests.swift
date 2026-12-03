@@ -66,7 +66,7 @@ final class SecretStoreTests: XCTestCase {
         try s.save(ProxySecret(exit: "socks5://u:q@192.0.2.1:1080"), for: id)
         XCTAssertEqual(mode(s.file(id)), 0o600)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s.directory.path), ["cc01.json"])
-        s.delete(id)
+        try s.delete(id)
         XCTAssertNil(try s.load(id))
     }
 
@@ -75,7 +75,7 @@ final class SecretStoreTests: XCTestCase {
         try s.save(secret, for: id)
         chmod(s.file(id).path, 0o644)
         XCTAssertThrowsError(try s.load(id))
-        s.delete(id)
+        try s.delete(id)
         let elsewhere = root.appendingPathComponent("elsewhere.json")
         try FileOps.writeAtomically(JSONEncoder().encode(secret), to: elsewhere, mode: 0o600)
         try FileManager.default.createSymbolicLink(atPath: s.file(id).path, withDestinationPath: elsewhere.path)

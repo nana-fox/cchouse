@@ -7,6 +7,7 @@ import XCTest
 /// #10 (sidebar accounts as real buttons), #11 (first-run Claude Code hint, now frozen off), #12 (cancelling the login banner).
 @MainActor
 final class V014UITests: XCTestCase {
+    // Source lint for wiring and terminology.
     private func source(_ path: String) throws -> String {
         try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/CCHouseKit/\(path)").standardizedFileURL, encoding: .utf8)
@@ -58,7 +59,7 @@ final class V014UITests: XCTestCase {
     }
 
     /// The real setup: an http mirror disables the button; the folded form gets the reason and the restore button.
-    func testInvalidMirrorKeepsReasonAndRestoreOnFirstScreen() throws {
+    func testSourceLintInvalidMirrorKeepsReasonAndRestoreOnFirstScreen() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-v014-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in }
@@ -77,7 +78,7 @@ final class V014UITests: XCTestCase {
 
     // MARK: #9 GitHub rate limit
 
-    func testRateLimitedUpdateRowIsPlainAndOpensReleasePage() throws {
+    func testSourceLintRateLimitedUpdateRowIsPlainAndOpensReleasePage() throws {
         let page = URL(string: "https://github.com/nana-fox/cchouse/releases")!
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "检查次数用完")
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前 0.1.4")
@@ -98,7 +99,7 @@ final class V014UITests: XCTestCase {
         XCTAssertEqual(SidebarRow.accessibilityIdentifier(AccountID("cc01")!), "sidebar.account.cc01")
     }
 
-    func testSidebarRowIsANativeButton() throws {
+    func testSourceLintSidebarRowIsANativeButton() throws {
         let src = try source("UI/RootView.swift")
         let row = try XCTUnwrap(src.components(separatedBy: "struct SidebarRow: View").last?
             .components(separatedBy: "struct WorkspaceView").first)
@@ -120,7 +121,7 @@ final class V014UITests: XCTestCase {
         for word in jargon { XCTAssertFalse(hint.contains(word), word) }
     }
 
-    func testNoLoginGuideOnTheReadyPageOrAboveTheTerminal() throws {
+    func testSourceLintNoLoginGuideOnTheReadyPageOrAboveTheTerminal() throws {
         let sheet = try source("UI/NodeSheet.swift")
         let ready = try XCTUnwrap(sheet.components(separatedBy: "case .ready(let id):").dropFirst().first?
             .components(separatedBy: "private var nodeFields").first)

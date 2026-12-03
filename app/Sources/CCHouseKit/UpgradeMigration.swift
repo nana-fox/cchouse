@@ -178,12 +178,12 @@ final class UpgradeMigration {
         }
         swapped = true
         host.upgradeAdopt(config)
-        guard hadLoginState else { return succeed(config) }
         progress(.restoring)
         host.upgradeEnsureRunning { [weak self] err in
             guard let self else { return }
             guard self.active else { return self.cancelled() }
             if let err { return self.fail("新环境启动失败：\(err.localizedDescription)") }
+            guard self.hadLoginState else { return self.succeed(config) }
             // The guest only reads the backup now; it must still be the plain file the backup produced.
             guard let staging = self.staging, Self.isUsableArchive(staging.appendingPathComponent(UpgradeScripts.archiveName)) else {
                 return self.fail("恢复登录态失败：备份文件已不是普通文件")

@@ -105,6 +105,9 @@ final class AppModel: ObservableObject {
     /// Exclusive per-data-root lock, held for the life of the process (released by the kernel on exit).
     private let instanceLock: InstanceLock
     private var control: ControlServer?
+    @Published private(set) var isQuitting = false
+    private var quitWaiters: [() -> Void] = []
+    private var quitFinished = false
     private var bag: [AccountID: AnyCancellable] = [:]
     private var toastTimer: Timer?
     private var clipboardTimer: Timer?
@@ -186,11 +189,14 @@ final class AppModel: ObservableObject {
         if !loaded.failures.isEmpty {
             blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
         }
+        if !recovery.cleanupFailures.isEmpty {
+            blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
+        }
         if let error = loaded.enumerationError { blocking.append("账号列表无法读取：\(error)") }
         if clipboardMigrationError != nil { blocking.append("剪贴板设置暂未迁移，同步仍关闭。请重启 cchouse 重试。") }
         if !blocking.isEmpty {
             let message = blocking.joined(separator: "\n\n")
-            dialog = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty
+            dialog = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty || !loaded.failures.isEmpty || !recovery.cleanupFailures.isEmpty
                 ? .recoveryError(message) : .error(message)
         }
         if !informational.isEmpty {
@@ -242,6 +248,7 @@ final class AppModel: ObservableObject {
 
     private func selectionChanged() {
         imeVisible = false
+        if tab != .overview, selected?.lifecycleRefusal != nil { tab = .overview }
         global.selectedAccount = selectedID
         store.saveState(global)
         anyChange.send()
@@ -274,7 +281,7 @@ final class AppModel: ObservableObject {
     /// 「+ 新建账号」 / 菜单 / ⌘N: a new account clones the runtime environment, so it needs a usable one (P0-2),
     /// and nothing is created while the runtime environment or Claude Code is being prepared (docs/ux/README.md §3.3).
     var canCreateAccount: Bool {
-        Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup, baseWorking: baseSetup?.isWorking ?? false,
+        !isQuitting && Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup, baseWorking: baseSetup?.isWorking ?? false,
                               claudeWorking: claudeCache.isWorking)
     }
     nonisolated static func canCreateAccount(baseNeedsSetup: Bool, baseWorking: Bool = false, claudeWorking: Bool = false) -> Bool {
@@ -283,6 +290,7 @@ final class AppModel: ObservableObject {
 
     /// Opens the new-account wizard, or (no usable runtime environment yet) the runtime setup instead.
     func newAccount(prefill: String? = nil) {
+        guard !isQuitting else { return }
         guard canCreateAccount else {
             AppDelegate.shared?.showMainWindow()
             sheet = baseAvailable ? .baseSetup : nil // first run: the main page itself is the setup screen
@@ -403,6 +411,8 @@ final class AppModel: ObservableObject {
     /// Browser/terminal on a stopped account boots it first (design: 正在启动 …).
     /// `byUser: false` for app-initiated switches (they must not count as a clipboard gesture).
     func setTab(_ t: Tab, byUser: Bool = true) {
+        guard !isQuitting else { return }
+        if t != .overview, let rt = selected, !lifecycleAllowed(rt) { return }
         tab = t
         imeVisible = false
         guard let rt = selected else { return }
@@ -496,6 +506,7 @@ final class AppModel: ObservableObject {
 
     /// `cch use` / UI: persists first; memory changes only after state.json was written.
     func setDefaultAccount(_ rt: AccountRuntime) throws {
+        guard !isQuitting else { throw RuntimeError("cchouse 正在退出") }
         guard runtime(rt.id) != nil else { throw AccountStore.StoreError.notFound(rt.id) }
         if try Self.commitDefault(rt.id, state: &global, store: store) { anyChange.send() }
     }
@@ -528,14 +539,20 @@ final class AppModel: ObservableObject {
             self?.dialog = .error("删除失败：\(error.localizedDescription)")
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
-            try self.store.delete(rt.id)
+            var cleanupError: AccountStore.StoreError?
+            do { try self.store.delete(rt.id) }
+            catch let error as AccountStore.StoreError {
+                guard case .deleteCleanup = error else { throw error }
+                cleanupError = error
+            }
             rt.finishOperation(owner)
             self.runtimes.removeAll { $0.id == rt.id }
             self.bag[rt.id] = nil
             if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
             self.normalizeDefault()
             self.tab = .overview
-            self.showToast("已删除 \(name)")
+            if let cleanupError { self.dialog = .error(String(describing: cleanupError)) }
+            else { self.showToast("已删除 \(name)") }
         }
     }
 
@@ -576,7 +593,8 @@ final class AppModel: ObservableObject {
     }
 
     func presentUpgradeConfirmation(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt), requireCurrentCloneBase() else { return }
+        if let refusal = rt.upgradeAdmissionRefusal { showToast(refusal); return }
+        guard requireCurrentCloneBase() else { return }
         do {
             dialog = .upgrade(rt, try store.upgradeTarget(for: rt.id))
         } catch {
@@ -585,7 +603,7 @@ final class AppModel: ObservableObject {
     }
 
     func upgrade(_ rt: AccountRuntime, confirmedTarget: AccountStore.UpgradeTarget) {
-        guard lifecycleAllowed(rt) else { return }
+        if let refusal = rt.upgradeAdmissionRefusal { showToast(refusal); return }
         do {
             _ = try store.upgradeTarget(for: rt.id, matching: confirmedTarget)
         } catch {
@@ -599,7 +617,8 @@ final class AppModel: ObservableObject {
         }
         upgrades[rt.id] = migration
         rt.upgrading = .backingUp
-        tab = .overview
+        rt.vmView?.virtualMachine = nil
+        if selectedID == rt.id { tab = .overview }
         migration.run { [weak self, weak rt] r in
             guard let self, let rt, self.upgrades[rt.id] === migration else { return }
             self.upgrades[rt.id] = nil
@@ -664,6 +683,7 @@ final class AppModel: ObservableObject {
     /// The native folder chooser behind 「＋ 添加」. Returns what the user picked (real path +
     /// identity); every later step re-checks against it. Blocking locations are refused right here.
     func chooseFolder(for rt: AccountRuntime, in window: NSWindow?, completion: @escaping (FolderSnapshot?) -> Void) {
+        guard lifecycleAllowed(rt) else { completion(nil); return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -689,6 +709,7 @@ final class AppModel: ObservableObject {
     /// Returns false when nothing was added (yet).
     @discardableResult
     func confirmFolder(_ snap: FolderSnapshot, alias: String, to rt: AccountRuntime) -> Bool {
+        guard lifecycleAllowed(rt) else { return false }
         if rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
             showToast("已在列表中"); return false
         }
@@ -749,6 +770,7 @@ final class AppModel: ObservableObject {
     /// Host → guest when the pasteboard changed since the last push. Completion always runs.
     /// Suspended after a programmatic focus (oauth_url, terminal link) until `noteUserGesture`.
     func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
+        guard rt.lifecycleRefusal == nil else { completion?(); return }
         let pb = NSPasteboard.general
         switch clipboard.hostPush(for: rt.id, context: context(for: rt), guestConnected: rt.guest.isConnected,
                                   changeCount: pb.changeCount, text: { pb.string(forType: .string) }) {
@@ -826,6 +848,7 @@ final class AppModel: ObservableObject {
     /// 「在终端中登录」: the terminal runs `claude`; its OAuth link opens in this account's browser
     /// (`oauth_url` above) and `watchOAuth` returns to the terminal once the login lands.
     func loginInTerminal(_ rt: AccountRuntime) {
+        guard lifecycleAllowed(rt) else { return }
         selectedID = rt.id
         rt.terminal.run("claude")
         setTab(.terminal)
@@ -848,6 +871,7 @@ final class AppModel: ObservableObject {
     /// Links clicked in the built-in terminal open in the guest browser.
     /// The link comes from guest output, so this is a programmatic focus for clipboard purposes.
     func showGuestBrowser(for rt: AccountRuntime) {
+        guard rt.lifecycleRefusal == nil else { return }
         programmaticFocus(rt)
         selectedID = rt.id
         setTab(.browser, byUser: false)
@@ -874,15 +898,37 @@ final class AppModel: ObservableObject {
     func setTier(_ t: SizeTier) { global.defaultTier = t; store.saveState(global) }
 
     func stopAll(completion: @escaping () -> Void) {
+        if quitFinished { completion(); return }
+        quitWaiters.append(completion)
+        guard !isQuitting else { return }
+        isQuitting = true
+        tab = .overview
+        runtimes.forEach { $0.closeAdmission() }
+        if let control {
+            control.drainForShutdown { self.stopAllVMs() }
+        } else {
+            stopAllVMs()
+        }
+    }
+
+    private func stopAllVMs() {
         let live = runtimes.filter { $0.vmState != .stopped || $0.operation != nil }
-        guard !live.isEmpty else { control?.stop(); completion(); return }
         var remaining = live.count
+        if remaining == 0 { finishQuit() }
         for rt in live {
             rt.stop(force: true) {
                 remaining -= 1
-                if remaining == 0 { self.control?.stop(); completion() }
+                if remaining == 0 { self.finishQuit() }
             }
         }
+    }
+
+    private func finishQuit() {
+        shutdownControl()
+        quitFinished = true
+        let waiters = quitWaiters
+        quitWaiters.removeAll()
+        waiters.forEach { $0() }
     }
 
     /// Tray 「N 个账号在线」: running and connected; host_direct counts, offline (`.offline` phase) does not.

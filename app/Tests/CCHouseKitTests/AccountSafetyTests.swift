@@ -1,5 +1,6 @@
 import CCHCore
 import CryptoKit
+import Darwin
 import XCTest
 @testable import CCHouseKit
 
@@ -115,15 +116,188 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(steps, ["old VM stopping", "restart VM starting"])
     }
 
-    func testDestructiveCallbacksUseOneOwnerAndVMScopedReadiness() throws {
-        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
-        let runtime = try String(contentsOf: dir.appendingPathComponent("AccountRuntime.swift"), encoding: .utf8)
-        let model = try String(contentsOf: dir.appendingPathComponent("AppModel.swift"), encoding: .utf8)
-        XCTAssertTrue(runtime.contains("beginOperation("))
-        XCTAssertTrue(runtime.contains("requireStopped("))
-        XCTAssertTrue(runtime.contains("readyVM"))
-        XCTAssertTrue(model.contains("runStoppedOperation("))
+    func testUpgradeBlocksNewSharesAndRejectsAnExistingWriteSession() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.externalSessionOpened()
+        let duringSession = rt.beginOperation(.upgrade)
+        XCTAssertNil(duringSession, "An accepted CLI PTY or SSH request is already a writer")
+        if let duringSession { rt.finishOperation(duringSession) }
+        rt.externalSessionClosed()
+        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
+        XCTAssertThrowsError(try rt.setFolders([]), "A public share must not write while migration owns the VM")
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let selected = try XCTUnwrap(model.selected)
+        let modelPermit = try XCTUnwrap(selected.beginOperation(.upgrade))
+        model.setTab(.browser)
+        XCTAssertEqual(model.tab, .overview)
+        model.setTab(.terminal)
+        XCTAssertEqual(model.tab, .overview)
+        selected.finishOperation(modelPermit)
+        rt.finishOperation(permit)
+        XCTAssertNoThrow(try rt.setFolders([]))
+    }
+
+    func testShutdownClosesAdmissionForAlreadyStoppedAccounts() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        var finished = false
+        model.stopAll { finished = true }
+        XCTAssertTrue(finished)
+        XCTAssertNotNil(rt.lifecycleRefusal)
+        XCTAssertNil(rt.beginOperation(.reset))
+        model.setTab(.terminal)
+        XCTAssertEqual(model.tab, .overview)
+    }
+
+    func testControlSocketRefusesPTYSSHAndAnApprovedShareDuringUpgrade() async throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let project = store.paths.root.deletingLastPathComponent().appendingPathComponent("cch-project-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: project) }
+        let folder = try FolderPolicy.inspect(project.path)
+        let socket = store.paths.controlSocket.path
+        let configBefore = try Data(contentsOf: store.paths.configFile(id))
+        let ask = ControlRequest.attach(id, cols: 80, rows: 24, cwd: project.path, exec: [], share: .ask)
+        let challenge = try await Self.control(ask, socket: socket)
+        XCTAssertEqual(challenge.code, "folder_unshared")
+        XCTAssertEqual(challenge.shareToken, AttachShare.token(folder.identity))
+
+        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
+        let attach = ControlRequest.attach(id, cols: 80, rows: 24, cwd: nil, exec: [], share: .skip)
+        let share = ControlRequest.attach(id, cols: 80, rows: 24, cwd: project.path, exec: [], share: .allow(folder.identity))
+        for request in [ControlRequest.start(id), .sshProxy(id), attach, share] {
+            let response = try await Self.control(request, socket: socket)
+            XCTAssertFalse(response.ok)
+            XCTAssertEqual(response.code, "busy", request.cmd)
+        }
+        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configBefore)
+        XCTAssertEqual(rt.vmState, .stopped)
+        rt.finishOperation(permit)
+    }
+
+    private nonisolated static func control(_ request: ControlRequest, socket path: String) async throws -> ControlResponse.Parsed {
+        try await Task.detached {
+            var address = try XCTUnwrap(ControlServer.address(path))
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw RuntimeError("fixture socket failed") }
+            defer { close(fd) }
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard result == 0 else { throw RuntimeError("fixture connect failed") }
+            let requestLine = request.line()
+            guard requestLine.withUnsafeBytes({ write(fd, $0.baseAddress!, $0.count) }) == requestLine.count else {
+                throw RuntimeError("fixture write failed")
+            }
+            var reply = Data(), byte: UInt8 = 0
+            while read(fd, &byte, 1) == 1, byte != 10 { reply.append(byte) }
+            return try XCTUnwrap(ControlResponse.parse(reply))
+        }.value
+    }
+
+    func testSecretUnlinkFailureLeavesAHiddenDeletionForStartupToRetry() throws {
+        let store = try fixture()
+        let files = FileSecretStore(root: store.paths.root)
+        try store.save(config(.fixedNode))
+        try files.save(ProxySecret(exit: "socks5://192.0.2.1:1080"), for: id)
+        let file = files.file(id)
+        XCTAssertEqual(chflags(file.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(file.path, 0) }
+        XCTAssertThrowsError(try store.delete(id)) {
+            guard case AccountStore.StoreError.deleteCleanup = $0 else { return XCTFail("\($0)") }
+        }
+        XCTAssertTrue(store.loadAll().isEmpty)
+        XCTAssertNotNil(try files.load(id))
+        XCTAssertFalse(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(chflags(file.path, 0), 0)
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertNil(try files.load(id))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: store.paths.accountsDir.path).isEmpty)
+    }
+
+    func testRecoverySweepsSecretScratchButProtectsAnUnloadableOwnersCredential() throws {
+        let store = try fixture()
+        let files = FileSecretStore(root: store.paths.root)
+        let orphan = AccountID("orphan")!
+        let credential = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try files.save(credential, for: orphan)
+        try files.stageReplacement(credential, for: orphan)
+        try files.save(credential, for: id)
+        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: false)
+        let scratch = [".orphan.json.123.456.tmp", "..orphan.replacement.123.456.tmp"]
+        for name in scratch { try Data().write(to: files.directory.appendingPathComponent(name)) }
+        let unknown = files.directory.appendingPathComponent(".manual-copy.tmp")
+        try Data().write(to: unknown)
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(try files.load(id), credential)
+        XCTAssertNil(try files.load(orphan))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: files.directory.path)),
+                       ["safety.json", unknown.lastPathComponent])
+    }
+
+    func testWizardSkipsAnAccountIDWhenItsDirectoryExistsButCannotLoad() throws {
+        let store = try fixture()
+        let blocked = AccountID("work")!
+        try FileManager.default.createDirectory(at: store.paths.accountDir(blocked), withIntermediateDirectories: false)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        XCTAssertTrue(model.runtimes.isEmpty)
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        wizard.name = "Work"
+        XCTAssertEqual(wizard.accountID?.rawValue, "work-2")
+    }
+
+    func testStartChecksAnUpgradeJournalCreatedAfterRuntimeLoaded() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        let journal = store.upgradeOld(id)
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        try Data("swapped".utf8).write(to: journal.appendingPathComponent("state"))
+        XCTAssertNotNil(rt.lifecycleRefusal)
+        XCTAssertNil(rt.beginOperation(.restart))
+        var error: Error?
+        rt.start { result in if case .failure(let failure) = result { error = failure } }
+        XCTAssertTrue(String(describing: error).contains("未完成的升级"))
+        XCTAssertNil(rt.vm)
+    }
+
+    func testUnknownLegacyUpgradePhaseKeepsFilesAndPresentsFinderRecovery() throws {
+        for phase in [nil, Data([0xff]), Data("unsupported".utf8)] {
+            let store = try fixture()
+            let old = config(.offline, version: "13.20260101.1200")
+            let current = config(.offline, version: "13.20260201.1200")
+            try store.save(current)
+            try Data("possibly upgraded disk".utf8).write(to: store.paths.disk(id))
+            try Data("possibly upgraded EFI".utf8).write(to: store.paths.efi(id))
+            let journal = store.upgradeOld(id)
+            let snapshot = journal.appendingPathComponent("config.json")
+            try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+            try old.encoded().write(to: snapshot)
+            if let phase { try phase.write(to: journal.appendingPathComponent("state")) }
+            let model = try AppModel(paths: store.paths)
+            defer { model.shutdownControl() }
+            XCTAssertNil(model.selected)
+            guard case .recoveryError? = model.dialog else { XCTFail("Provide the Finder recovery dialog"); continue }
+            XCTAssertEqual(try Data(contentsOf: snapshot), try old.encoded())
+            XCTAssertEqual(try AccountConfig.decode(Data(contentsOf: store.paths.configFile(id))), current)
+            XCTAssertEqual(try String(contentsOf: store.paths.disk(id), encoding: .utf8), "possibly upgraded disk")
+            XCTAssertEqual(try String(contentsOf: store.paths.efi(id), encoding: .utf8), "possibly upgraded EFI")
+        }
     }
 
     func testChangedEFIWithSameDiskDoesNotUseTheApprovedTarget() throws {

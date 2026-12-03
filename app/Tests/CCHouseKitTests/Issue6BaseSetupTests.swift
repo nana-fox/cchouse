@@ -8,6 +8,7 @@ import XCTest
 final class Issue6BaseSetupTests: XCTestCase {
     private typealias Phase = BaseSetup.Phase
 
+    // Source lint for wiring and terminology.
     private func source(_ path: String) throws -> String {
         try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/CCHouseKit/\(path)").standardizedFileURL, encoding: .utf8)
@@ -73,7 +74,7 @@ final class Issue6BaseSetupTests: XCTestCase {
     }
 
     /// The preferences sheet re-renders on the setup's own changes (it used to observe AppModel only).
-    func testPreferencesObservesBaseSetup() throws {
+    func testSourceLintPreferencesObservesBaseSetup() throws {
         let src = try source("UI/NodeSheet.swift")
         XCTAssertTrue(src.contains("@ObservedObject var setup: BaseSetup"))
         XCTAssertTrue(src.contains("BaseSetup.settingsButtonTitle("))
@@ -111,7 +112,7 @@ final class Issue6BaseSetupTests: XCTestCase {
     }
 
     /// Close button / Esc dismiss the sheet while work runs; cancel is a separate, Esc-free button.
-    func testProgressSheetCanBeClosedWhileWorking() throws {
+    func testSourceLintProgressSheetCanBeClosedWhileWorking() throws {
         let src = try source("UI/BaseSetupView.swift")
         XCTAssertFalse(src.contains(".interactiveDismissDisabled(setup.isWorking)"))
         XCTAssertFalse(src.contains(".disabled(setup.isWorking)"))

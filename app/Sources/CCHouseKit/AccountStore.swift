@@ -11,13 +11,16 @@ final class AccountStore {
     private let convenienceRunLink: () -> URL
     /// Node secrets: `$CCHOUSE_HOME/secrets/` (0600 files); memory under tests.
     let secrets: SecretStore
+    /// Test observer for durable steps. Called after the corresponding file operation returns.
+    var diskCheckpoint: (String) -> Void = { _ in }
 
     enum StoreError: Error, CustomStringConvertible {
         case baseMissing, exists(AccountID), notFound(AccountID)
         case illegalTransition(from: NetworkMode, to: NetworkMode), missingNode
         case lockViolation(AccountID, NetworkMode), baseTooOld, upgradePending(AccountID)
         case resetPending(AccountID), bindingPending(AccountID), bindingRequired
-        case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID)
+        case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID), ambiguousUpgrade(AccountID)
+        case deleteCleanup(AccountID, String)
         case rollbackFailed(AccountID, cause: String, rollback: String)
         case idMismatch(dir: AccountID, config: AccountID)
         var description: String {
@@ -31,6 +34,8 @@ final class AccountStore {
             case .upgradeTargetChanged: return "运行环境在备份期间已更换或与弹框时不同，请重新打开升级确认"
             case .uncertainLegacyRollback(let id):
                 return "无法确认账号 \(id) 当前磁盘属于升级前的环境。请先复制整个账号目录保留原件，再从升级前的备份恢复或联系支持。"
+            case .ambiguousUpgrade(let id):
+                return "账号 \(id) 的升级记录缺失或无法读取。请复制整个账号目录保留原件，再从升级前的备份恢复或联系支持。"
             case .noUpgradeTarget: return "当前运行环境不能作为这个账号的升级目标"
             case .baseTooOld: return "当前运行环境版本过旧，请先选择「更新运行环境」"
             case .illegalTransition(let a, let b): return "不允许从 \(a.rawValue) 切换到 \(b.rawValue)（固定节点为单向锁定）"
@@ -40,6 +45,8 @@ final class AccountStore {
             case .upgradePending(let id): return "账号 \(id) 有一次未完成的环境升级（账号目录 .upgrade-old），请重启 cchouse 让它自动回滚"
             case .rollbackFailed(let id, let cause, let rb):
                 return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。升级前的磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚"
+            case .deleteCleanup(let id, let reason):
+                return "账号 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
             case .notFound(let id): return "账号 \(id) 不存在"
             }
         }
@@ -215,7 +222,10 @@ final class AccountStore {
         // Lock first: if it cannot be written, the fixed_node config is not written either.
         // (Checked after `load` above, which heals the lock of an on-disk fixed_node config.)
         let newLock = config.network == .fixedNode && !isFixedNodeLocked(config.id)
-        if config.network == .fixedNode { try writeFixedNodeLock(config.id) }
+        if config.network == .fixedNode {
+            try writeFixedNodeLock(config.id)
+            diskCheckpoint("config.fixedNodeLock")
+        }
         do {
             try FileOps.writeAtomically(config.encoded(), to: paths.configFile(config.id), mode: 0o600)
         } catch {
@@ -250,18 +260,25 @@ final class AccountStore {
         try ensureLayout()
         let id = target.id
         let current = try load(id)
-        guard current.network != .fixedNode, target.network == .fixedNode, target.proxy != nil,
+        guard target.network == .fixedNode, target.proxy != nil,
               NetworkMode.canTransition(from: current.network, to: target.network) else {
             throw StoreError.illegalTransition(from: current.network, to: target.network)
         }
         let url = bindingIntentURL(id)
         var intent = try BindingIntent(original: current.encoded(), target: target.encoded())
         try FileOps.writeAtomically(JSONEncoder().encode(intent), to: url, mode: 0o600)
+        diskCheckpoint("node.intent")
         try checkpoint(.intentWritten)
-        try secrets.save(secret, for: id)
+        if current.network == .fixedNode {
+            try secrets.stageReplacement(secret, for: id)
+        } else {
+            try secrets.save(secret, for: id)
+        }
+        diskCheckpoint("node.secret")
         try checkpoint(.secretWritten)
         intent.ready = true
         try FileOps.writeAtomically(JSONEncoder().encode(intent), to: url, mode: 0o600)
+        diskCheckpoint("node.ready")
         try checkpoint(.readyWritten)
         try finishBinding(intent, id: id, checkpoint: checkpoint)
     }
@@ -273,20 +290,33 @@ final class AccountStore {
         let original = try AccountConfig.decode(intent.original)
         let target = try AccountConfig.decode(intent.target)
         let current = try AccountConfig.decode(Data(contentsOf: configURL))
-        guard original.id == id, target.id == id, original.network != .fixedNode, target.network == .fixedNode,
+        guard original.id == id, target.id == id, target.network == .fixedNode,
               target.proxy != nil, NetworkMode.canTransition(from: original.network, to: target.network),
               current == original || current == target else { throw StoreError.bindingPending(id) }
         if !intent.ready {
-            guard current == original, !isFixedNodeLocked(id) else { throw StoreError.bindingPending(id) }
-            secrets.delete(id)
+            guard current == original else { throw StoreError.bindingPending(id) }
+            if original.network == .fixedNode {
+                try secrets.discardReplacement(id)
+            } else {
+                guard !isFixedNodeLocked(id) else { throw StoreError.bindingPending(id) }
+                try secrets.delete(id)
+            }
         } else {
-            // A ready intent is irreversible. Even a missing credential must not enable NAT.
+            // Ready is irreversible. For an existing fixed account replace credentials only now.
+            if original.network == .fixedNode {
+                try secrets.promoteReplacement(id)
+                diskCheckpoint("node.promoted")
+            }
+            guard try secrets.load(id) != nil else { throw StoreError.missingNode }
             try writeFixedNodeLock(id)
+            diskCheckpoint("node.lock")
             try checkpoint(.lockWritten)
             if current != target { try FileOps.writeAtomically(intent.target, to: configURL, mode: 0o600) }
+            diskCheckpoint("node.config")
             try checkpoint(.configWritten)
         }
         try FileManager.default.removeItem(at: url)
+        diskCheckpoint("node.cleanup")
     }
 
     private func recoverBinding(_ id: AccountID) throws {
@@ -310,6 +340,11 @@ final class AccountStore {
         try FileOps.writeAtomically(try e.encode(s), to: paths.stateFile, mode: 0o600)
     }
 
+    var takenAccountIDs: Set<String> {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)) ?? []
+        return Set(names.compactMap { AccountID($0)?.rawValue })
+    }
+
     /// clonefile the golden disk + EFI store, mint MAC + machine identifier, persist config and secret.
     /// `node`/`secret` are required for `fixed_node` and must be nil otherwise (offline / host_direct
     /// accounts hold no secret at all).
@@ -324,12 +359,18 @@ final class AccountStore {
             default: proxy = nil
             }
             let base = try requireCloneBase()
-            let dir = paths.accountDir(id)
-            guard !FileManager.default.fileExists(atPath: dir.path) else { throw StoreError.exists(id) }
-            try FileManager.default.createDirectory(at: paths.logsDir(id), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let fm = FileManager.default
+            let destination = paths.accountDir(id)
+            guard !takenAccountIDs.contains(id.rawValue), try secrets.load(id) == nil else { throw StoreError.exists(id) }
+            let dir = paths.accountsDir.appendingPathComponent(".creating-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            diskCheckpoint("create.directory")
+            var storedSecret = false
             do {
-                try cloneDisks(id)
-                if network == .fixedNode, let secret { try secrets.save(secret, for: id) }
+                try fm.createDirectory(at: dir.appendingPathComponent("logs"), withIntermediateDirectories: false,
+                                       attributes: [.posixPermissions: 0o700])
+                diskCheckpoint("create.logs")
+                try cloneDisks(in: dir, operation: "create")
                 let config = AccountConfig(
                     id: id, displayName: displayName,
                     macAddress: VZMACAddress.randomLocallyAdministered().string,
@@ -338,13 +379,29 @@ final class AccountStore {
                     lastProbe: network == .fixedNode ? probe : nil, sharedFolders: [], clipboardSync: true, createdAt: Date(),
                     machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
                     guestCapabilities: base.capabilities, baseVersion: base.version, baseDiskSHA256: base.diskSHA256)
-                try save(config)
+                if network == .fixedNode, let secret {
+                    try secrets.save(secret, for: id)
+                    storedSecret = true
+                    diskCheckpoint("create.secret")
+                    try FileOps.writeAtomically(Data("fixed_node\n".utf8), to: dir.appendingPathComponent(".fixed-node-locked"), mode: 0o600)
+                    diskCheckpoint("create.lock")
+                }
+                try FileOps.writeAtomically(config.encoded(), to: dir.appendingPathComponent("config.json"), mode: 0o600)
+                diskCheckpoint("create.config")
+                try renameExclusively(dir, to: destination)
+                diskCheckpoint("create.publish")
                 return config
             } catch {
-                try? FileManager.default.removeItem(at: dir)
-                secrets.delete(id)
+                if storedSecret { try? secrets.delete(id) }
+                try? fm.removeItem(at: dir)
                 throw error
             }
+        }
+    }
+
+    private func renameExclusively(_ source: URL, to destination: URL) throws {
+        guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 
@@ -354,11 +411,16 @@ final class AccountStore {
               endpointLabel: node.preview, keychainRef: AccountConfig.keychainRef(for: id))
     }
 
-    private func cloneDisks(_ id: AccountID) throws {
-        try FileOps.clone(paths.baseDisk, to: paths.disk(id))
-        try FileOps.clone(paths.baseEFI, to: paths.efi(id))
-        chmod(paths.disk(id).path, 0o600)
-        chmod(paths.efi(id).path, 0o600)
+    private func cloneDisks(in dir: URL, operation: String) throws {
+        let disk = dir.appendingPathComponent("disk.raw"), efi = dir.appendingPathComponent("efi.nvram")
+        try FileOps.clone(paths.baseDisk, to: disk)
+        diskCheckpoint(operation + ".cloneDisk")
+        chmod(disk.path, 0o600)
+        diskCheckpoint(operation + ".diskMode")
+        try FileOps.clone(paths.baseEFI, to: efi)
+        diskCheckpoint(operation + ".cloneEFI")
+        chmod(efi.path, 0o600)
+        diskCheckpoint(operation + ".efiMode")
     }
 
     enum ResetPhase: String {
@@ -392,24 +454,33 @@ final class AccountStore {
             let journal = resetJournal(id)
             let fm = FileManager.default
             try fm.createDirectory(at: journal, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            diskCheckpoint("reset.directory")
             do {
                 try FileOps.writeAtomically(Data(contentsOf: paths.configFile(id)),
                                             to: journal.appendingPathComponent("config.json"), mode: 0o600)
+                                            diskCheckpoint("reset.backupConfig")
                 try fm.linkItem(at: paths.disk(id), to: journal.appendingPathComponent("old-disk.raw"))
+                diskCheckpoint("reset.backupDisk")
                 if fm.fileExists(atPath: paths.efi(id).path) {
                     try fm.linkItem(at: paths.efi(id), to: journal.appendingPathComponent("old-efi.nvram"))
+                    diskCheckpoint("reset.backupEFI")
                 }
                 try FileOps.clone(paths.baseDisk, to: journal.appendingPathComponent("disk.raw"))
+                diskCheckpoint("reset.cloneDisk")
                 try FileOps.clone(paths.baseEFI, to: journal.appendingPathComponent("efi.nvram"))
+                diskCheckpoint("reset.cloneEFI")
                 try markReset(.prepared, journal: journal)
+                diskCheckpoint("reset.prepared")
                 try checkpoint(.beforeConfig)
                 config.guestCapabilities = base.capabilities
                 config.baseVersion = base.version
                 config.baseDiskSHA256 = base.diskSHA256
                 config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
                 try save(config, allowPendingReset: true)
+                diskCheckpoint("reset.config")
                 try checkpoint(.afterConfig)
                 try markReset(.installing, journal: journal)
+                diskCheckpoint("reset.installing")
             } catch {
                 // In `prepared` the disks have never moved. If restoring config fails, keep the journal
                 // intact and make the account non-bootable until recovery can retry.
@@ -429,8 +500,10 @@ final class AccountStore {
 
     private func installResetDisks(_ id: AccountID, journal: URL, afterDisk: () throws -> Void = {}) throws {
         try replaceWithClone(journal.appendingPathComponent("disk.raw"), at: paths.disk(id), journal: journal)
+        diskCheckpoint("reset.installDisk")
         try afterDisk()
         try replaceWithClone(journal.appendingPathComponent("efi.nvram"), at: paths.efi(id), journal: journal)
+        diskCheckpoint("reset.installEFI")
         try retireJournal(journal)
     }
 
@@ -471,11 +544,12 @@ final class AccountStore {
 
     private func replaceWithClone(_ original: URL, at destination: URL, journal: URL) throws {
         let scratch = journal.appendingPathComponent("replacement.tmp")
-        try? FileManager.default.removeItem(at: scratch)
+        if (try? FileManager.default.removeItem(at: scratch)) != nil { diskCheckpoint("journal.clearReplacement") }
         try FileOps.clone(original, to: scratch)
-        guard chmod(scratch.path, 0o600) == 0, rename(scratch.path, destination.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        diskCheckpoint("journal.cloneReplacement." + original.lastPathComponent)
+        guard chmod(scratch.path, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        diskCheckpoint("journal.replacementMode")
+        guard rename(scratch.path, destination.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     }
 
     private func retiredJournal(_ journal: URL) -> URL { journal.appendingPathExtension("retired") }
@@ -484,11 +558,13 @@ final class AccountStore {
     /// mistake a partially deleted backup for an unfinished transaction.
     private func retireJournal(_ journal: URL) throws {
         let retired = retiredJournal(journal)
-        try? FileManager.default.removeItem(at: retired)
+        if (try? FileManager.default.removeItem(at: retired)) != nil { diskCheckpoint("journal.clearRetired") }
         guard rename(journal.path, retired.path) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+        diskCheckpoint("journal.retired")
         try? FileManager.default.removeItem(at: retired)
+        diskCheckpoint("journal.cleaned")
     }
 
     // MARK: 升级环境（保留登录态）
@@ -503,8 +579,9 @@ final class AccountStore {
     func prepareUpgradeStaging(_ id: AccountID) throws -> URL {
         try ensureLayout()
         let dir = upgradeStaging(id)
-        try? FileManager.default.removeItem(at: dir)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        cleanupUpgradeStaging(id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        diskCheckpoint("upgrade.createStaging")
         return dir
     }
 
@@ -516,6 +593,7 @@ final class AccountStore {
         case swapped
         /// Restored login verified, old disk being deleted: finish the delete, never roll back.
         case committing
+        case ambiguous // recovery-only. Never written to disk.
     }
 
     private func upgradeStateFile(_ id: AccountID) -> URL { upgradeOld(id).appendingPathComponent("state") }
@@ -523,7 +601,7 @@ final class AccountStore {
     func upgradeState(_ id: AccountID) -> UpgradeState? {
         guard FileManager.default.fileExists(atPath: upgradeOld(id).path) else { return nil }
         let raw = (try? String(contentsOf: upgradeStateFile(id), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(UpgradeState.init) ?? .swapping // dir without a readable state: treat as unfinished
+        return raw.flatMap(UpgradeState.init) ?? .ambiguous
     }
 
     private func setUpgradeState(_ id: AccountID, _ state: UpgradeState) throws {
@@ -573,28 +651,49 @@ final class AccountStore {
             let fm = FileManager.default
             let old = upgradeOld(id)
             guard !fm.fileExists(atPath: old.path) else { throw StoreError.upgradePending(id) }
-            try fm.createDirectory(at: old, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // The retired name is already safe for startup to sweep. Publish the entire initial
+            // journal in one rename so a newly-created live journal always has a known phase.
+            let preparing = retiredJournal(old)
+            if fm.fileExists(atPath: preparing.path) {
+                try fm.removeItem(at: preparing)
+                diskCheckpoint("upgrade.clearRetired")
+            }
+            try fm.createDirectory(at: preparing, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            diskCheckpoint("upgrade.directory")
             do {
-                try FileOps.writeAtomically(try config.encoded(), to: old.appendingPathComponent("config.json"), mode: 0o600)
+                try FileOps.writeAtomically(try config.encoded(), to: preparing.appendingPathComponent("config.json"), mode: 0o600)
+                diskCheckpoint("upgrade.backupConfig")
                 if !fm.fileExists(atPath: paths.efi(id).path) {
-                    try FileOps.writeAtomically(Data(), to: old.appendingPathComponent("no-efi"), mode: 0o600)
+                    try FileOps.writeAtomically(Data(), to: preparing.appendingPathComponent("no-efi"), mode: 0o600)
+                    diskCheckpoint("upgrade.noEFI")
                 }
-                try FileOps.writeAtomically(Data(), to: old.appendingPathComponent("retains-backups"), mode: 0o600)
-                try setUpgradeState(id, .swapping)
+                try FileOps.writeAtomically(Data(), to: preparing.appendingPathComponent("retains-backups"), mode: 0o600)
+                diskCheckpoint("upgrade.backupMarker")
+                try FileOps.writeAtomically(Data("swapping\n".utf8),
+                                            to: preparing.appendingPathComponent("state"), mode: 0o600)
+                diskCheckpoint("upgrade.swapping")
+                try renameExclusively(preparing, to: old)
+                diskCheckpoint("upgrade.publish")
             } catch {
-                try? fm.removeItem(at: old) // nothing moved yet
+                try? fm.removeItem(at: preparing) // nothing moved yet
                 throw error
             }
             do {
                 try fm.moveItem(at: paths.disk(id), to: old.appendingPathComponent("disk.raw"))
-                if fm.fileExists(atPath: paths.efi(id).path) { try fm.moveItem(at: paths.efi(id), to: old.appendingPathComponent("efi.nvram")) }
-                try cloneDisks(id)
+                diskCheckpoint("upgrade.moveDisk")
+                if fm.fileExists(atPath: paths.efi(id).path) {
+                    try fm.moveItem(at: paths.efi(id), to: old.appendingPathComponent("efi.nvram"))
+                    diskCheckpoint("upgrade.moveEFI")
+                }
+                try cloneDisks(in: paths.accountDir(id), operation: "upgrade")
                 config.guestCapabilities = base.capabilities
                 config.baseVersion = base.version
                 config.baseDiskSHA256 = base.diskSHA256
                 config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
                 try save(config)
+                diskCheckpoint("upgrade.config")
                 try setUpgradeState(id, .swapped)
+                diskCheckpoint("upgrade.swapped")
                 return config
             } catch {
                 do { try rollbackUpgrade(id) } catch let rb {
@@ -610,8 +709,9 @@ final class AccountStore {
     /// `committing` mark goes first, so a crash half-way finishes the delete instead of rolling back.
     func commitUpgrade(_ id: AccountID) throws {
         try setUpgradeState(id, .committing)
+        diskCheckpoint("upgrade.committing")
         try retireJournal(upgradeOld(id))
-        try? FileManager.default.removeItem(at: upgradeStaging(id))
+        cleanupUpgradeStaging(id)
     }
 
     /// Puts the pre-upgrade disk / EFI back and restores the disk-related config fields (capabilities,
@@ -622,10 +722,13 @@ final class AccountStore {
         let fm = FileManager.default
         let old = upgradeOld(id)
         guard let state = upgradeState(id) else { return nil }
+        // A legacy directory may have been partly removed during commit. The presence of a live
+        // disk and even a saved old config cannot distinguish that from an interrupted setup.
+        guard state != .ambiguous else { throw StoreError.ambiguousUpgrade(id) }
         guard state != .committing else {
             // The new disk was already verified: finishing the commit is the only consistent outcome.
             try retireJournal(old)
-            try? fm.removeItem(at: upgradeStaging(id))
+            cleanupUpgradeStaging(id)
             return try load(id)
         }
         let oldDisk = old.appendingPathComponent("disk.raw"), oldEFI = old.appendingPathComponent("efi.nvram")
@@ -634,7 +737,7 @@ final class AccountStore {
            fm.fileExists(atPath: paths.disk(id).path) {
             // Cut short before anything moved: the account is untouched.
             try retireJournal(old)
-            try? fm.removeItem(at: upgradeStaging(id))
+            cleanupUpgradeStaging(id)
             return try load(id)
         }
         let hasOldDisk = fm.fileExists(atPath: oldDisk.path)
@@ -645,7 +748,7 @@ final class AccountStore {
                 throw StoreError.uncertainLegacyRollback(id)
             }
             try retireJournal(old)
-            try? fm.removeItem(at: upgradeStaging(id))
+            cleanupUpgradeStaging(id)
             return current
         }
         if !hasOldDisk && !fm.fileExists(atPath: paths.disk(id).path) {
@@ -655,21 +758,33 @@ final class AccountStore {
         let before = try AccountConfig.decode(beforeData)
         var config = try load(id, allowPendingUpgrade: true)
         // Restoring via clones leaves the original backups in place across failure or force quit.
-        if hasOldDisk { try replaceWithClone(oldDisk, at: paths.disk(id), journal: old) }
+        if hasOldDisk {
+            try replaceWithClone(oldDisk, at: paths.disk(id), journal: old)
+            diskCheckpoint("upgrade.rollbackDisk")
+        }
         if fm.fileExists(atPath: oldEFI.path) {
             try replaceWithClone(oldEFI, at: paths.efi(id), journal: old)
+            diskCheckpoint("upgrade.rollbackEFI")
         } else if fm.fileExists(atPath: old.appendingPathComponent("no-efi").path),
                   fm.fileExists(atPath: paths.efi(id).path) {
             try fm.removeItem(at: paths.efi(id))
+            diskCheckpoint("upgrade.rollbackRemoveEFI")
         }
         config.guestCapabilities = before.guestCapabilities
         config.baseVersion = before.baseVersion
         config.baseDiskSHA256 = before.baseDiskSHA256
         config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
         try save(config)
+        diskCheckpoint("upgrade.rollbackConfig")
         try retireJournal(old)
-        try? fm.removeItem(at: upgradeStaging(id))
+        cleanupUpgradeStaging(id)
         return config
+    }
+
+    private func cleanupUpgradeStaging(_ id: AccountID) {
+        if (try? FileManager.default.removeItem(at: upgradeStaging(id))) != nil {
+            diskCheckpoint("upgrade.cleanupStaging")
+        }
     }
 
     /// Legacy rollback moved both backups home, then atomically wrote the old source metadata.
@@ -707,6 +822,7 @@ final class AccountStore {
         var resetFailed: [(AccountID, Error)] = []
         /// Still marked: these accounts are not loaded (load throws `upgradePending`) until fixed.
         var failed: [(AccountID, Error)] = []
+        var cleanupFailures: [Error] = []
     }
 
     /// At launch: an upgrade cut short goes back to the old disk (it still has the login), or — when the
@@ -715,6 +831,7 @@ final class AccountStore {
         var out = UpgradeRecovery()
         guard DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) else { return out }
+        recoverAccountDirectories(names, failures: &out.cleanupFailures)
         for id in names.compactMap(AccountID.init) {
             if bindingPending(id) {
                 do {
@@ -725,9 +842,8 @@ final class AccountStore {
                     continue
                 }
             }
-            for journal in [resetJournal(id), legacyReset(id), upgradeOld(id)] {
-                try? FileManager.default.removeItem(at: retiredJournal(journal))
-            }
+            let journals = [resetJournal(id), legacyReset(id)] + (upgradeState(id) == .ambiguous ? [] : [upgradeOld(id)])
+            for journal in journals { try? FileManager.default.removeItem(at: retiredJournal(journal)) }
             if resetPending(id) {
                 do {
                     try recoverInterruptedReset(id)
@@ -752,9 +868,57 @@ final class AccountStore {
         return out
     }
 
+    private func recoverAccountDirectories(_ names: [String], failures: inout [Error]) {
+        let fm = FileManager.default
+        for name in names {
+            if name.hasPrefix(".creating-"), UUID(uuidString: String(name.dropFirst(".creating-".count))) != nil {
+                do { try fm.removeItem(at: paths.accountsDir.appendingPathComponent(name)) }
+                catch { failures.append(error) }
+            }
+            if name.hasPrefix(".deleting-"), UUID(uuidString: String(name.dropFirst(".deleting-".count))) != nil {
+                let staged = paths.accountsDir.appendingPathComponent(name)
+                let config = (try? Data(contentsOf: staged.appendingPathComponent("config.json"))).flatMap { try? AccountConfig.decode($0) }
+                let id = config?.id
+                do { try finishDeletion(staged, id: id) }
+                catch { failures.append(error) }
+            }
+        }
+        do {
+            // Derive ownership from a successful directory enumeration. A readdir error is not
+            // evidence that the store is empty or that any credential has become orphaned.
+            let taken = Set(names.compactMap(AccountID.init))
+            if let files = secrets as? FileSecretStore {
+                try files.clearAbandonedWrites(keepingReplacementsFor: Set(taken.filter(bindingPending)))
+            }
+            for id in try secrets.accountIDs() where !taken.contains(id) {
+                do { try secrets.delete(id) }
+                catch { failures.append(error) }
+            }
+        } catch { failures.append(error) }
+    }
+
+    /// A tombstone is only published after checking the live account. Once hidden, it is never
+    /// loaded again. If another account now owns the ID, its credential belongs to that account.
+    private func finishDeletion(_ staged: URL, id: AccountID?) throws {
+        if let id {
+            var st = stat()
+            if lstat(paths.accountDir(id).path, &st) != 0 {
+                guard errno == ENOENT else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                try secrets.delete(id)
+                diskCheckpoint("delete.secret")
+            }
+        }
+        try FileManager.default.removeItem(at: staged)
+        diskCheckpoint("delete.directory")
+    }
+
     func delete(_ id: AccountID) throws {
         try ensureLayout()
-        secrets.delete(id)
-        try FileManager.default.removeItem(at: paths.accountDir(id))
+        _ = try load(id)
+        let staged = paths.accountsDir.appendingPathComponent(".deleting-\(UUID().uuidString)", isDirectory: true)
+        try renameExclusively(paths.accountDir(id), to: staged)
+        diskCheckpoint("delete.hide")
+        do { try finishDeletion(staged, id: id) }
+        catch { throw StoreError.deleteCleanup(id, String(describing: error)) }
     }
 }

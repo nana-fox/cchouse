@@ -124,7 +124,7 @@ final class NodeWizard: ObservableObject {
     /// The account's ID (directory name, `cch <id>`), derived from the display name — never typed.
     var accountID: AccountID? {
         guard !isReplace else { return nil }
-        return AccountID.make(forDisplayName: displayName, taken: Set(model.runtimes.map(\.id.rawValue)))
+        return AccountID.make(forDisplayName: displayName, taken: model.store.takenAccountIDs)
     }
 
     nonisolated static func displayName(typed: String, existing: [String]) -> String {

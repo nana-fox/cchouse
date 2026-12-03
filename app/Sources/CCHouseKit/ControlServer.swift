@@ -10,6 +10,12 @@ final class ControlServer {
     private var listenFD: Int32 = -1
     private weak var model: AppModel?
     private var live: [ObjectIdentifier: FDBridge] = [:]
+    private var requests: Set<Int32> = []
+    private var connecting: [Int32: AccountRuntime] = [:]
+    private var drained: (() -> Void)?
+    private var pendingReplies = 0
+
+    private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
 
     init(path: URL, model: AppModel) {
         self.path = path.path
@@ -58,8 +64,15 @@ final class ControlServer {
     }
 
     func stop() {
-        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        stopListening()
         unlink(path)
+    }
+
+    private func stopListening() {
+        guard listenFD >= 0 else { return }
+        shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
+        listenFD = -1
     }
 
     nonisolated private func acceptLoop(_ fd: Int32) {
@@ -73,7 +86,10 @@ final class ControlServer {
             guard getpeereid(c, &uid, &gid) == 0, uid == getuid() else { close(c); continue }
             var one: Int32 = 1
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            Thread.detachNewThread { [weak self] in self?.serve(c) }
+            Thread.detachNewThread { [weak self] in
+                guard let self else { close(c); return }
+                self.serve(c)
+            }
         }
     }
 
@@ -92,6 +108,15 @@ final class ControlServer {
     }
 
     nonisolated private func reply(_ fd: Int32, _ data: Data) {
+        // A local client that never reads must not hold shutdown indefinitely. Reset the timeout
+        // after the handshake so it does not apply to streaming PTY and SSH traffic.
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        let size = socklen_t(MemoryLayout<timeval>.size)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size)
+        defer {
+            timeout.tv_sec = 0
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size)
+        }
         data.withUnsafeBytes { raw in
             var off = 0
             while off < raw.count {
@@ -109,16 +134,49 @@ final class ControlServer {
         case .failure(let e): reply(fd, ControlResponse.error(e.description, code: "bad_request")); close(fd); return
         case .success(let r): req = r
         }
-        DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.dispatch(req, fd) } }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { close(fd); return }
+            self.dispatch(req, fd)
+        }
     }
 
-    nonisolated private func finish(_ fd: Int32, _ data: Data) {
-        DispatchQueue.global().async { [self] in self.reply(fd, data); close(fd) }
+    private func finish(_ fd: Int32, _ data: Data) {
+        guard requests.remove(fd) != nil else { return }
+        connecting.removeValue(forKey: fd)?.externalSessionClosed()
+        pendingReplies += 1
+        DispatchQueue.global().async { [self] in
+            reply(fd, data)
+            close(fd)
+            DispatchQueue.main.async {
+                self.pendingReplies -= 1
+                self.finishDrain()
+            }
+        }
+    }
+
+    /// Reject new dispatch first, complete accepted requests with a shutdown response, then drain
+    /// existing bridged sessions before the model asks Virtualization.framework to stop the VMs.
+    func drainForShutdown(_ completion: @escaping () -> Void) {
+        stopListening()
+        for fd in Array(requests) { finish(fd, Self.shutdownResponse) }
+        drained = completion
+        live.values.forEach { $0.cancel() }
+        finishDrain()
+    }
+
+    private func finishDrain() {
+        guard live.isEmpty, pendingReplies == 0, let drained else { return }
+        self.drained = nil
+        drained()
     }
 
     // Runs on main.
     private func dispatch(_ req: ControlRequest, _ fd: Int32) {
-        guard let model else { finish(fd, ControlResponse.error("app shutting down")); return }
+        guard let model, !model.isQuitting else {
+            DispatchQueue.global().async { [self] in reply(fd, Self.shutdownResponse); close(fd) }
+            return
+        }
+        requests.insert(fd)
         if case .list = req {
             finish(fd, ControlResponse.list(model.runtimes.map { AccountSummary(id: $0.id.rawValue, displayName: $0.config.displayName, state: $0.phase) }))
             return
@@ -129,6 +187,10 @@ final class ControlServer {
         }
         guard let id = req.account, let rt = model.runtime(id) else {
             finish(fd, ControlResponse.error("账号不存在：\(req.account?.rawValue ?? "")", code: "not_found")); return
+        }
+        if let refusal = rt.lifecycleRefusal {
+            finish(fd, ControlResponse.error(refusal, code: "busy"))
+            return
         }
         switch req {
         case .start:
@@ -147,9 +209,12 @@ final class ControlServer {
             case .success(let r): (guestCwd, notice) = r
             case .failure(let e): finish(fd, e.data); return
             }
+            reserveSession(fd, rt)
             withRunningVM(rt) { vm in
+                guard self.requests.contains(fd) else { return }
                 guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
                 Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 60) { r in
+                    guard self.canConnect(fd, vm, rt, r) else { return }
                     switch r {
                     case .failure(let e): self.finish(fd, ControlResponse.error("终端服务不可用：\(e.localizedDescription)", code: "guest_unavailable"))
                     case .success(let conn):
@@ -161,9 +226,12 @@ final class ControlServer {
                 }
             }
         case .sshProxy:
-            withRunningVM(rt, needGUI: false) { vm in
+            reserveSession(fd, rt)
+            withRunningVM(rt) { vm in
+                guard self.requests.contains(fd) else { return }
                 guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
                 Vsock.connectRetrying(vm, port: VsockPort.ssh, attempts: 60) { r in
+                    guard self.canConnect(fd, vm, rt, r) else { return }
                     switch r {
                     case .failure(let e): self.finish(fd, ControlResponse.error("SSH 转发不可用：\(e.localizedDescription)", code: "guest_unavailable"))
                     case .success(let conn): self.bridge(client: fd, conn: conn, rt: rt, response: ControlResponse.ok())
@@ -231,14 +299,30 @@ final class ControlServer {
         }
     }
 
-    private func withRunningVM(_ rt: AccountRuntime, needGUI: Bool = true, _ body: @escaping (VZVirtualMachine?) -> Void) {
+    private func withRunningVM(_ rt: AccountRuntime, _ body: @escaping (VZVirtualMachine?) -> Void) {
         if rt.vmState == .running, let vm = rt.vm { body(vm); return }
         rt.start { _ in body(rt.vmState == .running ? rt.vm : nil) }
     }
 
-    private func bridge(client fd: Int32, conn: VZVirtioSocketConnection, rt: AccountRuntime, response: Data) {
-        reply(fd, response)
+    private func reserveSession(_ fd: Int32, _ rt: AccountRuntime) {
+        connecting[fd] = rt
         rt.externalSessionOpened()
+    }
+
+    private func canConnect(_ fd: Int32, _ vm: VZVirtualMachine, _ rt: AccountRuntime,
+                            _ result: Result<VZVirtioSocketConnection, Error>) -> Bool {
+        guard requests.contains(fd), rt.lifecycleRefusal == nil, rt.vm === vm, rt.vmState == .running else {
+            if case .success(let connection) = result { connection.close() }
+            finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? "账号环境已停止", code: "busy"))
+            return false
+        }
+        return true
+    }
+
+    private func bridge(client fd: Int32, conn: VZVirtioSocketConnection, rt: AccountRuntime, response: Data) {
+        requests.remove(fd)
+        connecting.removeValue(forKey: fd) // the running bridge now owns the reservation
+        reply(fd, response)
         var key: ObjectIdentifier!
         let b = FDBridge(fd, conn.fileDescriptor, keepAlive: [conn]) { [weak self] in
             DispatchQueue.main.async {
@@ -246,6 +330,7 @@ final class ControlServer {
                 close(fd)
                 rt.externalSessionClosed()
                 self?.live.removeValue(forKey: key)
+                self?.finishDrain()
             }
         }
         key = ObjectIdentifier(b)

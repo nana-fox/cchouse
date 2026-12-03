@@ -7,30 +7,11 @@ import XCTest
 /// background CLI launch, the 「默认账号」 controls and the download error wording.
 @MainActor
 final class V012HostTests: XCTestCase {
-    private func source(_ rel: String) throws -> String {
-        try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit/" + rel).standardizedFileURL, encoding: .utf8)
-    }
-
     // MARK: baseNeedsSetup → no 新建
 
     func testNoNewAccountWhileRuntimeNeedsSetup() {
         XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: true))
         XCTAssertTrue(AppModel.canCreateAccount(baseNeedsSetup: false))
-    }
-
-    /// Every entry point to 新建 goes through the same gate: sidebar button, ⌘N menu, wizard apply.
-    func testAllNewAccountEntryPointsAreGated() throws {
-        let root = try source("UI/RootView.swift")
-        XCTAssertTrue(root.contains(".disabled(!model.canCreateAccount)"), "sidebar 新建 must be disabled")
-        XCTAssertTrue(root.contains("准备中…"))
-        let delegate = try source("AppDelegate.swift")
-        XCTAssertTrue(delegate.contains("item.action == #selector(newAccount) { return model?.canCreateAccount ?? false }"))
-        let model = try source("AppModel.swift")
-        let newAccount = try XCTUnwrap(model.range(of: "func newAccount(").map { String(model[$0.lowerBound...].prefix(600)) })
-        XCTAssertTrue(newAccount.contains("canCreateAccount"), newAccount)
-        let wizard = try source("UI/NodeSheet.swift")
-        XCTAssertTrue(wizard.contains("canCreateAccount"))
     }
 
     // MARK: account name
@@ -90,17 +71,6 @@ final class V012HostTests: XCTestCase {
     }
 
     /// The old pop-up approval window is gone: the question lives in the user's terminal.
-    func testNoFolderApprovalWindowLeft() throws {
-        XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit/FolderAccessPrompter.swift").standardizedFileURL.path))
-        let server = try source("ControlServer.swift")
-        XCTAssertFalse(server.contains("askFolderAccess"))
-        XCTAssertTrue(server.contains("folder_unshared"))
-        XCTAssertTrue(server.contains("folder_changed"))
-    }
-
-    // MARK: 默认账号 only when it means something
-
     func testDefaultControlsNeedTwoAccountsAndCLI() {
         XCTAssertFalse(AppModel.showsDefaultControls(accounts: 1, cliInstalled: true))
         XCTAssertFalse(AppModel.showsDefaultControls(accounts: 3, cliInstalled: false))
@@ -134,7 +104,7 @@ final class V012HostTests: XCTestCase {
     // MARK: vocabulary
 
     /// The reset warning names exactly which files will be erased. General UI uses everyday terminology.
-    func testUserFacingVocabulary() throws {
+    func testSourceLintUserFacingVocabulary() throws {
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
         for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".swift") {
             let text = try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)

@@ -53,6 +53,12 @@ final class FDBridge {
         Thread.detachNewThread { [self] in pump(from: b, to: a) }
     }
 
+    func cancel() {
+        lock.withLock {
+            if finished < 2 { shutdown(a, SHUT_RDWR); shutdown(b, SHUT_RDWR) }
+        }
+    }
+
     private func pump(from src: Int32, to dst: Int32) {
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
         outer: while true {

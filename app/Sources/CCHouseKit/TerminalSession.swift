@@ -63,7 +63,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     /// Opens a PTY in `cwd` (guest path) if none is live.
     func ensureOpen(cwd: String?) {
-        guard !isLive, !connecting, let runtime, let vm = runtime.vm, runtime.vmState == .running else { return }
+        guard !isLive, !connecting, let runtime, runtime.lifecycleRefusal == nil, let vm = runtime.vm, runtime.vmState == .running else { return }
         connecting = true
         self.cwd = cwd
         attempt += 1
@@ -78,6 +78,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
             case .failure(let e):
                 self.view.feed(text: "\r\n\u{1b}[31m无法连接终端服务：\(e.localizedDescription)\u{1b}[0m\r\n")
             case .success(let conn):
+                guard runtime.lifecycleRefusal == nil, runtime.vm === vm else { conn.close(); return }
                 self.adopt(fd: conn.fileDescriptor, owner: conn, release: { conn.close() }, cwd: cwd)
             }
         }
@@ -114,6 +115,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// Types `command` + Enter into the shell (「在终端中登录」 runs `claude`): now if the session is
     /// live, else as soon as it opens. Ctrl-U first clears anything half-typed on the prompt.
     func run(_ command: String) {
+        guard runtime?.lifecycleRefusal == nil else { return }
         let bytes = Data(("\u{15}" + command + "\r").utf8)
         if isLive { write(.data(bytes)) } else { pendingInput = bytes }
     }

@@ -181,7 +181,7 @@ struct WorkspaceView: View {
                 EmptyView()
             }
             ZStack {
-                switch model.tab {
+                switch rt.lifecycleRefusal == nil ? model.tab : .overview {
                 case .overview: OverviewView(rt: rt)
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
@@ -217,6 +217,7 @@ struct ToolbarView: View {
             LiquidGlassSegmentedControl(selection: Binding(get: { model.tab }, set: { tab in
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
             }))
+            .disabled(rt.lifecycleRefusal != nil)
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {

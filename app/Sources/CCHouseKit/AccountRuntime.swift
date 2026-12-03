@@ -352,10 +352,21 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     @Published private(set) var operation: OperationPermit?
+    private var admissionClosed = false
+
+    func closeAdmission() {
+        admissionClosed = true
+        terminal.close()
+        vmView?.virtualMachine = nil
+    }
+
+    var upgradeAdmissionRefusal: String? {
+        lifecycleRefusal ?? (hasActiveTerminal ? "请先退出终端和 SSH 会话，再升级环境" : nil)
+    }
     var isResetting: Bool { operation?.kind == .reset }
 
     func beginOperation(_ kind: OperationKind) -> OperationPermit? {
-        guard lifecycleRefusal == nil else { return nil }
+        guard (kind == .upgrade ? upgradeAdmissionRefusal : lifecycleRefusal) == nil else { return nil }
         let permit = OperationPermit(kind: kind)
         operation = permit
         return permit
@@ -398,7 +409,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var lifecycleRefusal: String? { lifecycleRefusal(for: nil) }
 
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
+        if admissionClosed { return "cchouse 正在退出" }
         if let lifecycleBlock { return lifecycleBlock }
+        if store.upgradeState(id) != nil && (owner?.kind != .upgrade || owner != operation) {
+            return "账号有未完成的升级，请重启 cchouse 恢复"
+        }
         if store.resetPending(id) { return "正在恢复账号环境，请重启 cchouse" }
         if store.bindingPending(id) { return "节点绑定尚未恢复，请重启 cchouse" }
         if owner != operation { return operation?.kind.status ?? "账号操作已取消" }
@@ -634,6 +649,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// 重试 button / retry loop: same node, fresh Xray, fresh credentials.
     func reconnectNow(userInitiated: Bool = true) {
         guard vmState == .running || vmState == .starting, mode == .fixedNode, bootedMode == .fixedNode else { return }
+        guard !store.bindingPending(id) else { pauseNetwork(); return }
         if userInitiated { retryCount += 1; holdForUser = false }
         guard let secret = try? store.secrets.load(id) else { lastError = "没有找到该账号的节点信息（\(store.secrets.kind.label)）"; return }
         pauseNetwork()
@@ -741,11 +757,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         updated.network = .fixedNode
         updated.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
         updated.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
-        if from == .fixedNode {
-            try store.secrets.save(secret, for: id)
-            try store.save(updated)
-        } else {
-            try store.bindFixedNode(updated, secret: secret)
+        do { try store.bindFixedNode(updated, secret: secret) }
+        catch {
+            if from == .fixedNode, store.bindingPending(id) { pauseNetwork() }
+            throw error
         }
         config = updated
     }
@@ -836,6 +851,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
+        if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
         // Save-time check for every folder this call introduces (adds and undo-restores).
         let known = Set(config.sharedFolders.map(\.id))
         for f in folders where !known.contains(f.id) { _ = try FolderPolicy.verify(f, dataRoot: paths.root.path) }
@@ -896,7 +912,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func setClipboardSync(_ on: Bool) {
-        guard !legacyClipboardDisabled else { return }
+        guard !legacyClipboardDisabled, lifecycleRefusal == nil else { return }
         var updated = config
         updated.clipboardSync = on
         if !on { config = updated }
@@ -914,9 +930,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published var upgrading: UpgradeMigration.Phase?
 
     func displayView() -> GuestDisplayView {
-        if let v = vmView { v.virtualMachine = vm; return v }
+        let visibleVM = lifecycleRefusal == nil ? vm : nil
+        if let v = vmView { v.virtualMachine = visibleVM; return v }
         let v = GuestDisplayView(runtime: self)
-        v.virtualMachine = vm
+        v.virtualMachine = visibleVM
         vmView = v
         return v
     }
@@ -927,11 +944,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func externalSessionClosed() { externalSessions = max(0, externalSessions - 1) }
 
     /// Active terminal work that a shutdown would kill (design: confirm before 关机).
-    var hasActiveTerminal: Bool { terminal.isLive || externalSessions > 0 }
+    var hasActiveTerminal: Bool { terminal.isLive || terminal.connecting || externalSessions > 0 }
 }
 
 extension AccountRuntime: UpgradeHost {
-    var upgradeIsActive: Bool { operation?.kind == .upgrade }
+    var upgradeIsActive: Bool { !admissionClosed && operation?.kind == .upgrade }
     var upgradeCanChangeDisks: Bool { upgradeIsActive && vm == nil && vmState == .stopped }
 
     func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) {
@@ -942,7 +959,10 @@ extension AccountRuntime: UpgradeHost {
             return
         }
         start(bootText: "正在启动 \(config.displayName)…", owner: permit) { r in
-            if case .failure(let e) = r { done(e) } else { done(nil) }
+            switch r {
+            case .failure(let error): done(error)
+            case .success: done(self.guest.isConnected ? nil : RuntimeError("账号环境服务尚未就绪"))
+            }
         }
     }
 

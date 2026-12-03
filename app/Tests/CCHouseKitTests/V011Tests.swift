@@ -684,7 +684,11 @@ final class UpgradeMigrationTests: XCTestCase {
         var upgradeCanChangeDisks = true
         var onStop: (Int) -> Void = { _ in }
 
-        func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) { log.append("run"); done(nil) }
+        var failRun: Int?
+        func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) {
+            log.append("run")
+            done(log.filter { $0 == "run" }.count == failRun ? RuntimeError("guestd not ready") : nil)
+        }
         func upgradeAttach(_ dir: URL?, readOnly: Bool) {
             attached = dir
             if dir != nil { attachedReadOnly.append(readOnly) }
@@ -717,6 +721,19 @@ final class UpgradeMigrationTests: XCTestCase {
         let m = UpgradeMigration(store: store, host: host, id: id, confirmedTarget: try! store.upgradeTarget(for: id))
         m.run { result = $0 }
         return (result!, m) // the fake host completes synchronously
+    }
+
+    func testUpgradeWithoutLoginKeepsOldDiskIfNewGuestNeverBecomesReady() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let host = FakeHost()
+        host.backupCode = UpgradeScripts.nothingToKeep
+        host.failRun = 2
+        let (result, _) = run(store, host)
+        XCTAssertThrowsError(try result.get())
+        XCTAssertEqual(host.log.filter { $0 == "run" }.count, 2)
+        XCTAssertFalse(host.log.contains("restore"))
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
     }
 
     func testChangedTargetDuringBackupCannotReplaceAccountDisk() throws {

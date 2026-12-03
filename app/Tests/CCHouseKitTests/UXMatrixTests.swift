@@ -128,6 +128,8 @@ final class UXMatrixTests: XCTestCase {
             let operation: String
             let status: String
             let canBeginAnotherOperation: Bool
+            let canEnterGuest: Bool
+            let canBeginUpgrade: Bool
         }
         let root = URL(fileURLWithPath: "/tmp/cch-ops-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -136,24 +138,42 @@ final class UXMatrixTests: XCTestCase {
         let id = AccountID("ops")!
         let config = AccountConfig(id: id, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        try store.save(config)
         let runtime = AccountRuntime(config: config, store: store)
-        var rows = [Row(operation: "空闲", status: runtime.lifecycleRefusal ?? "—",
-                        canBeginAnotherOperation: runtime.lifecycleRefusal == nil)]
+        func row(_ name: String) -> Row {
+            Row(operation: name, status: runtime.lifecycleRefusal ?? runtime.upgradeAdmissionRefusal ?? "—",
+                canBeginAnotherOperation: runtime.lifecycleRefusal == nil,
+                canEnterGuest: runtime.lifecycleRefusal == nil, canBeginUpgrade: runtime.upgradeAdmissionRefusal == nil)
+        }
+        var rows = [row("空闲")]
         let actions: [(String, AccountRuntime.OperationKind)] = [
-            ("重启", .restart), ("重置", .reset), ("升级", .upgrade), ("绑定固定节点", .bind),
+            ("重启", .restart), ("重置", .reset), ("升级", .upgrade), ("绑定固定节点", .bind), ("删除", .delete),
         ]
         for (name, action) in actions {
             let permit = try XCTUnwrap(runtime.beginOperation(action))
-            rows.append(Row(operation: name, status: runtime.lifecycleRefusal ?? "—",
-                            canBeginAnotherOperation: runtime.lifecycleRefusal == nil))
+            rows.append(row(name))
             runtime.finishOperation(permit)
         }
+        runtime.externalSessionOpened()
+        rows.append(row("终端或 SSH 会话已接收"))
+        runtime.externalSessionClosed()
+        for (name, journal) in [("待恢复重置", store.resetJournal(id)), ("待恢复升级", store.upgradeOld(id))] {
+            try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+            rows.append(row(name))
+            try FileManager.default.removeItem(at: journal)
+        }
+        let binding = store.paths.accountDir(id).appendingPathComponent(".fixed-node-binding.json")
+        try Data().write(to: binding)
+        rows.append(row("待恢复节点绑定"))
+        try FileManager.default.removeItem(at: binding)
+        runtime.closeAdmission()
+        rows.append(row("退出"))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try assertGolden("account-operation.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
-        let header = "# 账号操作互斥\n\n| 正在进行 | 界面状态 | 可开始其他账号操作 |\n| --- | --- | --- |\n"
+        let header = "# 账号操作互斥\n\n| 状态 | 界面状态 | 可开始其他账号操作 | 可进入客机或修改共享 | 可升级 |\n| --- | --- | --- | --- | --- |\n"
         try assertGolden("account-operation.md", header + rows.map {
-            "| \($0.operation) | \($0.status) | \(bit($0.canBeginAnotherOperation)) |\n"
+            "| \($0.operation) | \($0.status) | \(bit($0.canBeginAnotherOperation)) | \(bit($0.canEnterGuest)) | \(bit($0.canBeginUpgrade)) |\n"
         }.joined())
     }
 

@@ -14,6 +14,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var statusMenu = NSMenu()
     private var cancellables: Set<AnyCancellable> = []
     private var quitting = false
+    private var quitDrained = false
+    private var appKitQuitPending = false
     private var signals: TerminationSignals?
     private var quitHUD: NSPanel?
 
@@ -120,8 +122,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     func quitFromSignal() {
         guard !quitting else { return }
         quitting = true
-        guard let model, !model.runtimes.allSatisfy({ $0.vmState == .stopped }) else { NSApp.terminate(nil); return }
-        model.stopAll { NSApp.terminate(nil) } // quitting → applicationShouldTerminate says .terminateNow
+        guard let model else { NSApp.terminate(nil); return }
+        model.stopAll { [self] in
+            quitDrained = true
+            if appKitQuitPending { NSApp.reply(toApplicationShouldTerminate: true) }
+            else { NSApp.terminate(nil) }
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -133,12 +139,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// Quit shuts every online account down gracefully first.
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateNow }
-        quitting = true
-        guard let model else { return .terminateNow }
-        if model.runtimes.allSatisfy({ $0.vmState == .stopped }) { return .terminateNow }
-        showQuitHUD(running: model.runtimes.filter { $0.vmState != .stopped }.count)
-        model.stopAll { NSApp.reply(toApplicationShouldTerminate: true) }
+        guard !quitDrained, let model else { return .terminateNow }
+        if !quitting {
+            quitting = true
+            let running = model.runtimes.filter { $0.vmState != .stopped }.count
+            if running > 0 { showQuitHUD(running: running) }
+            model.stopAll { [self] in
+                quitDrained = true
+                if appKitQuitPending { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+        }
+        // A second Quit never bypasses the drain. A synchronous drain need not start a nested loop.
+        if quitDrained { return .terminateNow }
+        appKitQuitPending = true
         return .terminateLater
     }
 

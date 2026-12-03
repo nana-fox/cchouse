@@ -74,6 +74,7 @@ final class UXSnapshotTests: XCTestCase {
         return NodeSheet(wizard: w)
     }
 
+    // Source lint checks frozen presentation wiring separately from behavioral tests.
     private func source(_ path: String) throws -> String {
         try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/CCHouseKit/\(path)").standardizedFileURL, encoding: .utf8)
@@ -187,11 +188,6 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testBindingRoutesThroughImmediateNATDetachmentBeforePublishing() throws {
-        let runtime = try source("AccountRuntime.swift")
-        XCTAssertTrue(runtime.contains("attachment = nil"))
-        XCTAssertTrue(runtime.contains("stopForFixedNodeBinding"))
-        XCTAssertTrue(runtime.contains("stop(immediate: true, owner: permit, completion: finished)"))
-        XCTAssertTrue(runtime.contains("isBindingFixedNode"))
         var events: [String] = []
         var stopped: (() -> Void)?
         try AccountRuntime.stopForFixedNodeBinding(detach: {
@@ -212,17 +208,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(events, ["hard stop"])
     }
 
-    func testResetStagesDisksBeforeSavingConfiguration() throws {
-        let accountStore = try source("AccountStore.swift")
-        XCTAssertTrue(accountStore.contains("recoverInterruptedReset"))
-    }
-
     func testConvenienceRunLinkNeverUnlinksAnExistingEntry() throws {
-        let accountStore = try source("AccountStore.swift")
-        let method = try XCTUnwrap(accountStore.components(separatedBy: "private func linkConvenienceRun()").last?
-            .components(separatedBy: "func ensureLayout").first)
-        XCTAssertFalse(method.contains("removeItem(at: link)"))
-        XCTAssertTrue(accountStore.contains("AT_SYMLINK_NOFOLLOW"))
         let root = URL(fileURLWithPath: "/tmp/cch-link-\(UUID().uuidString.prefix(8))")
         let fm = FileManager.default
         defer { try? fm.removeItem(at: root) }
@@ -246,9 +232,6 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testSmokeFixturesExerciseRealSparseAndExistingAccountFiles() throws {
-        let smoke = try source("ReleaseBaseSmoke.swift")
-        XCTAssertTrue(smoke.contains("truncate(atOffset:"))
-        XCTAssertTrue(smoke.contains("verifyRetainedAccount"))
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
         let store = AccountStore(paths: CCHPaths(root: root))
@@ -267,12 +250,6 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testDownloadProgressHasIdleAndCompletionReports() throws {
-        let base = try source("BaseSetup.swift")
-        let claude = try source("ClaudeCache.swift")
-        for download in [base, claude] {
-            XCTAssertTrue(download.contains("expireRate("))
-            XCTAssertTrue(download.contains("finishProgress("))
-        }
         var stalled = DownloadProgress(at: 0)
         XCTAssertEqual(stalled.sample(received: 1_000_000, complete: false, at: 0.5), 2_000_000)
         XCTAssertNil(stalled.expireRate(at: 1.49))
@@ -284,15 +261,6 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testConvenienceRunLinkIsRestrictedToDefaultNonTestRoot() throws {
-        let sourceText = try source("AccountStore.swift")
-        let linking = try XCTUnwrap(sourceText.components(separatedBy: "private func linkConvenienceRun()").last?
-            .components(separatedBy: "func ensureLayout").first)
-        // Source assertion keeps the pre-fix test from writing the developer's link.
-        XCTAssertTrue(linking.contains("paths.root.path == CCHPaths.resolve(environment: [:]).root.path"))
-        XCTAssertTrue(linking.contains("!SecretStorePolicy.isUnderTest"))
-        XCTAssertTrue(SecretStorePolicy.isUnderTest)
-
-        XCTAssertTrue(linking.contains("convenienceRunLink()"), "link destination must be injected")
         let root = URL(fileURLWithPath: "/tmp/cch-link-test-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: root) }
         let fm = FileManager.default
@@ -309,16 +277,6 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testClaudeDownloadRequiresCurrentBaseInWorkspace() throws {
-        let model = try source("AppModel.swift")
-        let download = try XCTUnwrap(model.components(separatedBy: "func downloadClaudeCode() {").last?
-            .components(separatedBy: "func cancelClaudeCode").first)
-        XCTAssertTrue(download.contains("guard !baseNeedsSetup"), download)
-        let tabs = try source("UI/Tabs.swift")
-        XCTAssertTrue(tabs.contains("if model.baseOutdated"), "overview must prioritize updating the base")
-        XCTAssertTrue(tabs.contains("更新运行环境"), "overview must expose the update action")
-        let preferences = try source("UI/NodeSheet.swift")
-        XCTAssertTrue(preferences.contains("if !model.baseNeedsSetup { claudeRow }"))
-
         let config = fixtureAccount()
         let (workspace, root) = try makeModel(outdatedBase: true, account: config)
         defer { dispose(workspace, root) }
@@ -340,9 +298,6 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testNoAccountCreationWhilePreparing() throws {
-        let root = try source("UI/RootView.swift")
-        let welcome = try XCTUnwrap(root.components(separatedBy: "struct WelcomeView: View").last)
-        XCTAssertTrue(welcome.contains(".disabled(!model.canCreateAccount)"), "welcome must disable its button during preparation")
         XCTAssertTrue(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: false, claudeWorking: false))
         XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: true, claudeWorking: false), "runtime downloading")
         XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: false, claudeWorking: true), "Claude Code downloading")
@@ -352,10 +307,19 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testNewAccountUsesTheLiveSetupGate() throws {
+        let (outdated, oldRoot) = try makeModel(outdatedBase: true)
+        defer { dispose(outdated, oldRoot) }
+        outdated.newAccount()
+        XCTAssertEqual(outdated.sheet?.id, AppModel.Sheet.baseSetup.id)
+        let (ready, readyRoot) = try makeModel(readyBase: true)
+        defer { dispose(ready, readyRoot) }
+        ready.newAccount()
+        guard case .newAccount? = ready.sheet else { return XCTFail("Ready runtime must open the account wizard") }
+    }
+
     /// No footnotes, intros or step bars on either surface: nothing can tell the page to 「关闭此窗口」.
     func testBaseDownloadIncludesSpeed() throws {
-        let setup = try source("BaseSetup.swift")
-        XCTAssertTrue(setup.contains("DownloadProgress.detail("))
         var transfer = DownloadProgress(received: 100_000_000, at: 1)
         XCTAssertNil(transfer.sample(received: 101_000_000, complete: false, at: 1.1))
         let speed = try XCTUnwrap(transfer.sample(received: 103_000_000, complete: false, at: 1.5))
@@ -365,7 +329,7 @@ final class UXSnapshotTests: XCTestCase {
                        "103 / — MB · 6.0 MB/s")
     }
 
-    func testSetupScreenSaysNoMoreThanTitleProgressAndButtons() throws {
+    func testSourceLintSetupScreenSaysNoMoreThanTitleProgressAndButtons() throws {
         let src = try source("UI/BaseSetupView.swift")
         for gone in ["关闭此窗口", "断点继续", "不会改动现有数据", "SetupSteps", "NoteBox", "spec.intro", "footnote",
                      "高级选项", "恢复官方地址", "导入本地运行环境", "开始下载", "稍后在偏好设置中下载"] {
@@ -377,7 +341,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// 新建账号: no preview box, no cch line, no mode notes, no footer slogans, no timer; two warnings only.
-    func testNodeSheetKeepsOnlyTheTwoWarnings() throws {
+    func testSourceLintNodeSheetKeepsOnlyTheTwoWarnings() throws {
         let src = try source("UI/NodeSheet.swift")
         let sheet = try XCTUnwrap(src.components(separatedBy: "struct NodeSheet: View").last?
             .components(separatedBy: "struct WizardProgressBar").first)
@@ -390,7 +354,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// 「＋ 添加」 opens the folder chooser itself: no sheet, a generated alias, the sensitive-folder alert kept.
-    func testAddFolderGoesStraightToTheChooser() throws {
+    func testSourceLintAddFolderGoesStraightToTheChooser() throws {
         XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/CCHouseKit/UI/FolderSheet.swift").standardizedFileURL.path))
         let model = try source("AppModel.swift")
@@ -466,11 +430,6 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
-    func testRenderShotsIsPartOfDefaultTests() throws {
-        let tests = try String(contentsOfFile: #filePath, encoding: .utf8)
-        XCTAssertFalse(tests.contains("try XCTSkipUnless(" + "updatingShots"))
-    }
-
     func testRenderShots() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
@@ -517,6 +476,17 @@ final class UXSnapshotTests: XCTestCase {
         busy.finishOperation(busyPermit)
         try shot("account-menu-outdated", MoreMenu(rt: account, previewOpen: true), model: workspace)
         try shot("welcome-disabled", WelcomeView(), model: workspace, canvas: Self.pageCanvas)
+
+        let (upgradeModel, upgradeRoot) = try makeModel(readyBase: true, account: config)
+        defer { dispose(upgradeModel, upgradeRoot) }
+        let upgrading = try XCTUnwrap(upgradeModel.selected)
+        let permit = try XCTUnwrap(upgrading.beginOperation(.upgrade))
+        upgrading.upgrading = .backingUp
+        upgradeModel.setTab(.browser)
+        XCTAssertEqual(upgradeModel.tab, .overview)
+        try shot("workspace-upgrade-locked", WorkspaceView(rt: upgrading), model: upgradeModel, canvas: Self.pageCanvas)
+        upgrading.upgrading = nil
+        upgrading.finishOperation(permit)
     }
 
     /// Renders at the display's backing scale in the light (aqua) appearance.

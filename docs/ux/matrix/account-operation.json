@@ -1,27 +1,79 @@
 [
   {
     "canBeginAnotherOperation" : true,
+    "canBeginUpgrade" : true,
+    "canEnterGuest" : true,
     "operation" : "空闲",
     "status" : "—"
   },
   {
     "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
     "operation" : "重启",
     "status" : "正在重启账号环境"
   },
   {
     "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
     "operation" : "重置",
     "status" : "正在重置账号环境"
   },
   {
     "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
     "operation" : "升级",
     "status" : "正在升级环境，请等待完成后再操作"
   },
   {
     "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
     "operation" : "绑定固定节点",
     "status" : "正在切换到固定节点…"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
+    "operation" : "删除",
+    "status" : "正在删除账号"
+  },
+  {
+    "canBeginAnotherOperation" : true,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : true,
+    "operation" : "终端或 SSH 会话已接收",
+    "status" : "请先退出终端和 SSH 会话，再升级环境"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
+    "operation" : "待恢复重置",
+    "status" : "正在恢复账号环境，请重启 cchouse"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
+    "operation" : "待恢复升级",
+    "status" : "账号有未完成的升级，请重启 cchouse 恢复"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
+    "operation" : "待恢复节点绑定",
+    "status" : "节点绑定尚未恢复，请重启 cchouse"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
+    "operation" : "退出",
+    "status" : "cchouse 正在退出"
   }
 ]
