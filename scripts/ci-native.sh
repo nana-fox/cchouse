@@ -41,6 +41,7 @@ run_swift() {
   local package="$1" cache_hit="$2" before start="$SECONDS" action="$mode"
   local options=(--force-resolved-versions --disable-index-store
                  -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
+  local runner=(swift)
   before="$(shasum -a 256 "$package/Package.resolved")"
   if [ "$mode" = build ]; then
     options+=(--configuration release)
@@ -51,7 +52,10 @@ run_swift() {
     # This signal is only set for an exact toolchain/locks/sources key, never for a restore prefix.
     options+=(--skip-build)
   fi
-  swift "$action" --package-path "$package" "${options[@]}"
+  if [ "$mode" = test ] && [ "$package" = app ]; then
+    runner=(bash "$ROOT/scripts/with-case-sensitive-apfs.sh" swift)
+  fi
+  "${runner[@]}" "$action" --package-path "$package" "${options[@]}"
   if [ "$(shasum -a 256 "$package/Package.resolved")" != "$before" ]; then
     echo "ci-native: $package/Package.resolved changed during a locked build" >&2
     return 1

@@ -248,7 +248,8 @@ run_l0() {
   step "rust: cargo build --release" rust_release build
   step "rust: cargo test --release" rust_release test
   step "app: swift build" bash -c "cd '$ROOT/app' && swift build"
-  step "app: swift test" bash -c "cd '$ROOT/app' && CCH_NETHELPER='$ROOT/rust/target/release/cch-nethelper' swift test"
+  step "app: swift test" env CCH_NETHELPER="$ROOT/rust/target/release/cch-nethelper" \
+    bash "$ROOT/scripts/with-case-sensitive-apfs.sh" swift test --package-path "$ROOT/app"
   step "cli: swift test" bash -c "cd '$ROOT/cli' && swift test"
   # Only the hermetic test-*.sh (soak-disk.sh boots VMs from a data root and is not a unit test).
   for t in "$ROOT"/guest-image/tests/test-*.sh "$ROOT"/scripts/tests/test-*.sh; do

@@ -9,6 +9,7 @@ enum VMFactory {
     /// Read-only, empty virtiofs share present *only* in `host_direct`: the guest image's
     /// `cch-netmode` unit sees this tag and switches the NIC from the static gateway address to DHCP.
     static let natMarkerTag = "cchnat"
+    static let natMarkerDirectoryName = "nat-marker"
 
     struct Inputs {
         var config: AccountConfig
@@ -108,7 +109,7 @@ enum VMFactory {
         claude.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: i.paths.claudeCacheDir, readOnly: true))
         c.directorySharingDevices = [fs, claude]
         if i.network == .hostDirect {
-            let marker = i.paths.accountDir(id).appendingPathComponent("nat-marker", isDirectory: true)
+            let marker = i.paths.accountDir(id).appendingPathComponent(natMarkerDirectoryName, isDirectory: true)
             try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o500])
             let m = VZVirtioFileSystemDeviceConfiguration(tag: natMarkerTag)
             m.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: marker, readOnly: true))

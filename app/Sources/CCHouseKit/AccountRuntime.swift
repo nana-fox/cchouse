@@ -420,6 +420,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if admissionClosed { return "cchouse 正在退出" }
         if let lifecycleBlock { return lifecycleBlock }
+        // The active migration owns its journal until commit or rollback finishes.
+        if let operation, operation.kind == .upgrade, owner != operation { return operation.kind.status }
         if store.bindingPending(id) { return "节点绑定尚未恢复，请重启 cchouse" }
         if store.upgradeState(id) != nil && (owner?.kind != .upgrade || owner != operation) {
             return "账号有未完成的升级，请重启 cchouse 恢复"
@@ -804,6 +806,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         updated.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
         try store.bindFixedNode(updated, secret: secret) {
             if $0 == .intentWritten { bindingRetry = nil }
+        }
+        if mode == .hostDirect, vm == nil, vmState == .stopped {
+            store.cleanupStaleNATMarker(id)
         }
         config = updated
     }

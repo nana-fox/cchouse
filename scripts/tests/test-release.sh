@@ -228,6 +228,10 @@ with tempfile.TemporaryDirectory() as temp:
     runner.chmod(0o755)
     for tool in ("git", "gh", "codesign", "hdiutil", "xcrun", "spctl", "lipo", "ditto", "rustc"):
         (runner.parent / tool).symlink_to(runner)
+    script("scripts/with-case-sensitive-apfs.sh", '''
+[[ "$1 $2 $3 $4" == 'swift test --package-path app' ]]
+exec "$@"
+''')
     script("tools/swift", '''
 [ "$CCH_NETHELPER" = "$CCH_GATEWAY_LIB_DIR/cch-nethelper" ] && [ -x "$CCH_NETHELPER" ]
 [[ "$CCHOUSE_HOME" == /tmp/cch-release-build.*/test-home ]]

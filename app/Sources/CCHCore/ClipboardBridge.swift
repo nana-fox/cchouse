@@ -41,4 +41,9 @@ public struct ClipboardBridge: Sendable {
 
     /// The guest just wrote the host pasteboard (now at `changeCount`): don't echo it back.
     public mutating func guestWrote(_ id: AccountID, changeCount: Int) { lastPushed[id] = changeCount }
+
+    /// Keep a newer host or guest update when the previous send fails asynchronously.
+    public mutating func hostPushFailed(for id: AccountID, changeCount: Int) {
+        if lastPushed[id] == changeCount { lastPushed.removeValue(forKey: id) }
+    }
 }
