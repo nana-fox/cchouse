@@ -21,6 +21,8 @@
 2. 下载最新 Release 的 Apple Silicon `.dmg` 并双击打开。
 3. 把 **cchouse** 图标拖进旁边的 **应用程序（Applications）** 文件夹，双击即可打开。
 
+> 升级前，请先按 `⌘Q` 退出正在运行的 cchouse，再替换 App 或运行一键安装。
+
 > 已通过 Apple Developer ID 签名与官方公证，不会触发“无法验证开发者”拦截（首次打开时按 macOS 常规提示点一下「打开」即可）。
 
 ### 方式二：终端一行命令自动装好
@@ -62,7 +64,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 它能帮你解决什么问题？
 
 1. **彻底不串号**：工作号、个人号、备用号同时开，每个账号都在独立小环境里，浏览器登录态和终端完全隔离。
-2. **断线不漏真实 IP**：绑定固定代理节点后，所有流量只走这个节点；节点一断，1 秒内自动断网保护，绝不会偷偷切回你家里的宽带。
+2. **断线不漏真实 IP**：绑定固定节点后，显式断网、代理进程退出或换节点会在 1 秒内撤流。上游静默卡死由健康探测触发断网，最长约 23 秒。整个过程绝不回退到本机直连。
 3. **不碰你电脑里的其他文件**：你只授权哪几个项目文件夹，Claude 就只能看到哪几个，电脑上的个人文档、相册完全看不到。
 4. **纯本地运行**：没有云端服务器，没有订阅费，你的账号和节点信息只存在自己电脑上。
 
@@ -93,7 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 | 模块 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
 | **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | 单窗口一体化界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
-| **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、≤1 秒撤流 |
+| **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、受控撤流 |
 | **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
 | **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公开底包不含任何专有软件或凭据 |
 | **宿主机 CLI** | Swift `cch` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`） |
@@ -102,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 
 - **本地 `0600` 密钥存储**：代理链接与凭据仅以 `0600` 权限原子写入 `$CCHOUSE_HOME/secrets/<账号ID>.json`，绝不写入 `config.json`、日志、`argv`、诊断包或客机磁盘。
 - **固定节点 vs. 本机网络（`VZNAT`）**：
-  - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS），断网 ≤1 秒撤流。
+  - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS）。显式断网、代理进程退出或换节点在 1 秒内撤流。上游静默卡死等健康探测触发断网，最长约 23 秒，期间绝不回退直连。
   - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
 - **读写共享目录**允许客机改动宿主文件。客机写入的 `.git/hooks`、`.envrc` 或 `.vscode/tasks.json` 等文件，可能在宿主运行 Git、加载目录环境或运行 IDE 任务时被执行。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
@@ -129,24 +131,24 @@ cd app && swift test && cd ..
 
 ### 发布验收
 
-正式 App 由 `scripts/release.sh` 发布。默认的 `--dry-run` 清理重编、执行官方归档用例并验证本机开发镜像。正式发布时，从干净的候选提交运行以下命令，并配置团队 `LTLULSL8A2` 的 `CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`。将 `VERSION` 设为候选版本号。
+正式 App 由 `scripts/release.sh` 发布。默认的 `--dry-run` 清理重编、执行官方归档用例并验证本机开发镜像。正式发布时，从干净的候选提交运行以下命令，并配置团队 `LTLULSL8A2` 的 `CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`。将 `VERSION` 设为候选版本号，`NOTES` 设为已定稿的发布说明文件。仅在显式开发测试中设置 `CCH_ALLOW_ADHOC=1`。一键安装在该标志下跳过公证与发布团队检查，仍校验文件摘要及 App 签名完整性。
 
 ```bash
 evidence="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-release-evidence.XXXXXX")"
 mkdir -m 700 "$evidence/fresh-install" "$evidence/previous-base-upgrade"
-scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence"
+scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence" --notes-file "$NOTES"
 ```
 
 正式发布要求候选等于最新的 `origin/main`，且同一提交的 `ci.yml` push 运行已通过。脚本会打印公证后 DMG 的路径和 SHA-256，然后暂停。真机演练在同一提交的干净 checkout 上运行以下命令，把 `evidence` 设为发布终端创建的同一个私有目录。
 
 ```bash
-CCH_GATE_DMG="$DMG" CCH_GATE_BASE="$BASE" CCH_GATE_NODES="$NODES" \
+CCH_GATE_DMG="$DMG" CCH_GATE_BASE_ARCHIVE="$ARCHIVE" CCH_GATE_NODES="$NODES" \
   CCH_GATE_REPORT_DIR="$evidence" scripts/m1-gate.sh L2
 ```
 
-`BASE` 指向解包后的官方底包目录，`NODES` 指向私有节点文件。L2 生成 `m1-result.json` 和扫描过的 `m1-result.md`。用隔离数据目录验证 README 首装及上一版真实底包和旧账号升级，确认旧账号能启动并保留 Claude Code 登录态。将两项通过的关键截图分别保存到 `fresh-install/` 和 `previous-base-upgrade/`，再在发布终端按回车。验收记录会写入 CI run ID、L2 报告摘要及截图文件名和 SHA-256，L2 报告作为发布附件。
+`ARCHIVE` 指向候选 App 锁定的官方 `.tar.zst` 底包，`NODES` 指向私有节点文件。L2 按候选 App 的 SHA-256 解包并验证 raw/EFI 和 manifest 版本。L2 生成 `m1-result.json` 和扫描过的 `m1-result.md`。用隔离数据目录验证 README 首装及上一版真实底包和旧账号升级，确认旧账号能启动并保留 Claude Code 登录态。将两项通过的关键截图分别保存到 `fresh-install/` 和 `previous-base-upgrade/`，再在发布终端按回车。验收记录会写入 CI run ID、L2 报告摘要及截图文件名和 SHA-256，L2 报告作为发布附件。
 
-脚本上传草稿并回读附件，再公开 Release。带后缀的版本发布为预发布版。正式版只有在版本号达到当前 Latest 时才会接替 Latest。失败时先删除本次草稿，然后按对象 ID 删除本次远端和本地标签，保留本地已验收文件。若网络或权限阻断清理，按错误中给出的发布标记与标签对象 ID 检查远端。确认仍是本次草稿后删除草稿，再删除对象 ID 匹配的标签。若丢失响应时 Release 已公开，保留已完整验证的发布。
+脚本将通过隐私扫描的说明写入草稿，回读说明和附件后再公开 Release。带后缀的版本发布为预发布版。正式版只有在版本号达到当前 Latest 时才会接替 Latest。失败时先删除本次草稿，然后按对象 ID 删除本次远端和本地标签，保留本地已验收文件。若网络或权限阻断清理，按错误中给出的发布标记与标签对象 ID 检查远端。确认仍是本次草稿后删除草稿，再删除对象 ID 匹配的标签。若丢失响应时 Release 已公开，保留已完整验证的发布。
 
 ### 开源协议与第三方声明
 

@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import shutil
+import socket
 
 root = Path(sys.argv[1])
 prompt = '是否将 ~/.local/bin 加入 ~/.zprofile，以便直接运行 cch？[Y/n]'
@@ -94,7 +96,21 @@ elif name == 'hdiutil':
         assert '-readonly' in args and '-noautoopen' in args
         volume = Path(args[args.index('-mountpoint') + 1])
         shutil.copytree(os.environ['TEST_BUNDLE'], volume / 'cchouse.app')
+elif name == 'lsappinfo':
+    assert args == ['find', 'bundleID=com.cchouse.app']
+    if (os.environ.get('TEST_RUNNING_APP') == '1' or
+        (os.environ.get('TEST_START_AFTER_STAGING') == '1' and Path(os.environ['TEST_EVENTS'] + '.staged').exists()) or
+        (os.environ.get('TEST_START_AFTER_BACKUP') == '1' and
+         list(Path(os.environ['TEST_APPLICATIONS']).glob('.cchouse-install.*/previous.app')))):
+        print("ASN:fixture")
+    else:
+        sys.exit(1)
+elif name == 'xcode-select':
+    assert args == ['-p']
+    sys.exit(1 if os.environ.get('TEST_NO_CLT') == '1' else 0)
 elif name == 'xcrun':
+    Path(os.environ["TEST_EVENTS"] + ".xcrun").touch()
+    assert os.environ.get('TEST_NO_CLT') != '1', "invoked xcrun without CLT"
     if args == ['--find', 'stapler']:
         sys.exit(1 if os.environ.get('TEST_NO_STAPLER') == '1' else 0)
     assert args[:2] == ['stapler', 'validate'] and Path(args[-1]).read_bytes() == b'isolated dmg fixture'
@@ -102,9 +118,12 @@ elif name == 'xcrun':
 elif name == 'spctl':
     assert args[:6] == ['--assess', '--type', 'open', '--context', 'context:primary-signature', '--verbose=4']
     print('source=' + os.environ.get('TEST_GATEKEEPER_SOURCE', 'Notarized Developer ID'), file=sys.stderr)
+    sys.exit(1 if os.environ.get('TEST_GATEKEEPER_DISABLED') == '1' else 0)
 elif name == 'codesign':
     with open(os.environ['TEST_SIGN_CHECKS'], 'a') as log:
         log.write(json.dumps(args) + '\n')
+    if args[:2] == ['--verify', '-R=anchor apple generic and notarized'] and args[-1].endswith('.dmg'):
+        sys.exit(0 if os.environ.get('TEST_CODESIGN_NOTARIZED') == '1' else 1)
     if args[:2] == ['--display', '--verbose=4']:
         team = os.environ.get('TEST_TEAM', 'LTLULSL8A2')
         if os.environ.get('TEST_BAD_COPY') == '1' and '.cchouse-install.' in args[-1]:
@@ -121,6 +140,7 @@ elif name == 'codesign':
         assert args[:3] == ['--verify', '--deep', '--strict']
 elif name == 'ditto':
     shutil.copytree(*args)
+    Path(os.environ['TEST_EVENTS'] + '.staged').touch()
 elif name == 'mktemp':
     if args[-1].startswith(os.environ['TEST_APPLICATIONS'] + '/') and os.environ.get('TEST_DENY_SYSTEM') == '1':
         sys.exit(1)
@@ -142,7 +162,7 @@ with tempfile.TemporaryDirectory() as directory:
     dispatcher = binary_dir / 'dispatch'
     dispatcher.write_text(tools)
     dispatcher.chmod(0o755)
-    for tool in ('uname', 'sw_vers', 'curl', 'plutil', 'hdiutil', 'xcrun', 'spctl', 'codesign', 'ditto', 'mktemp', 'open'):
+    for tool in ('uname', 'sw_vers', 'curl', 'plutil', 'hdiutil', 'lsappinfo', 'xcode-select', 'xcrun', 'spctl', 'codesign', 'ditto', 'mktemp', 'open'):
         (binary_dir / tool).symlink_to(dispatcher)
     bundle = temp / 'fixture.app'
     cli = bundle / 'Contents/Resources/bin/cch'
@@ -181,6 +201,7 @@ with tempfile.TemporaryDirectory() as directory:
                            TEST_SIGN_CHECKS=str(signing_log), TMPDIR=str(path), PATH=f'{binary_dir}:{os.environ["PATH"]}',
                            CCHOUSE_VERSION='v0.1.1', CCH_EXPECTED_TEAM_ID='', CCH_ALLOW_ADHOC='')
         environment.pop('BASH_ENV', None)
+        environment.pop('CCHOUSE_HOME', None)
         if path_present:
             environment['PATH'] = f'{home}/.local/bin:' + environment['PATH']
         if isinstance(profile, Path):
@@ -211,6 +232,10 @@ with tempfile.TemporaryDirectory() as directory:
                 environment['HOME'] = str(alternate)
         if case == 'foreign app':
             (applications / 'cchouse.app').write_text('preserve this file\n')
+        if case in ('running app', 'app started during staging', 'app started after backup', 'normal replacement', 'live control socket'):
+            previous = applications / 'cchouse.app'
+            shutil.copytree(bundle, previous)
+            (previous / 'old-version').write_text('previous bundle\n')
         environment.update(overrides)
         if reply is not None:
             result = run_pipeline(script, environment, reply)
@@ -219,8 +244,14 @@ with tempfile.TemporaryDirectory() as directory:
                                     stdin=subprocess.DEVNULL, start_new_session=True,
                                     encoding='utf-8', timeout=15)
         events = log.read_text().splitlines()
+        if overrides.get('TEST_NO_CLT') == '1' or overrides.get('CCH_ALLOW_ADHOC') == '1':
+            assert not (path / 'events.xcrun').exists(), (case, "unexpected xcrun")
         assert not list(path.glob('cchouse-install.*')), result.stderr
-        assert not list(applications.glob('.cchouse-install.*')), result.stderr
+        stages = list(applications.glob('.cchouse-install.*'))
+        if case == 'app started after backup':
+            assert len(stages) == 1 and (stages[0] / 'previous.app/old-version').is_file(), result.stderr
+        else:
+            assert not stages, result.stderr
         assert not list(home.glob('.cch-zprofile.*')), result.stderr
         if signing_log.exists():
             result.sign_checks = [json.loads(line) for line in signing_log.read_text().splitlines()]
@@ -235,7 +266,38 @@ with tempfile.TemporaryDirectory() as directory:
     res, _, system, events = run('missing stapled ticket', TEST_NOTARY_FAIL='1')
     assert res.returncode and '公证' in res.stderr and 'attach' not in events, res
     assert not list(system.iterdir())
+    for case, config in (
+        ('running app', {'TEST_RUNNING_APP': '1'}),
+        ('app started during staging', {'TEST_START_AFTER_STAGING': '1'}),
+    ):
+        res, _, system, events = run(case, **config)
+        assert res.returncode and '⌘Q' in res.stderr and 'open' not in events, res
+        assert (system / 'cchouse.app/old-version').read_text() == 'previous bundle\n'
+    with tempfile.TemporaryDirectory(prefix='cch-installer-sock-', dir='/tmp') as root:
+        run_dir = Path(root) / 'run'
+        run_dir.mkdir()
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(run_dir / 'control.sock'))
+            server.listen()
+            res, _, system, events = run('live control socket', CCHOUSE_HOME=root)
+        assert res.returncode and '⌘Q' in res.stderr and 'open' not in events, res
+        assert (system / 'cchouse.app/old-version').is_file()
+    res, _, _, events = run('app started after backup', TEST_START_AFTER_BACKUP='1')
+    assert res.returncode and '⌘Q' in res.stderr and 'open' not in events, res
+    res, _, system, events = run('normal replacement')
+    assert res.returncode == 0 and events[-1] == 'open', res
+    assert (system / 'cchouse.app/Contents/Resources/bin/cch').is_file()
+    assert not (system / 'cchouse.app/old-version').exists()
+    res, _, _, events = run('stock macOS without CLT', TEST_NO_CLT='1')
+    assert res.returncode == 0 and 'attach' in events, res
     res, _, _, events = run('stock macOS Gatekeeper', TEST_NO_STAPLER='1')
+    assert res.returncode == 0 and 'attach' in events, res
+    res, _, _, events = run('Gatekeeper disabled with notarized DMG', TEST_NO_STAPLER='1',
+                            TEST_GATEKEEPER_DISABLED='1', TEST_GATEKEEPER_SOURCE='override=security disabled',
+                            TEST_CODESIGN_NOTARIZED='1')
+    assert res.returncode == 0 and 'attach' in events, res
+    res, _, _, events = run('Gatekeeper not a positive verdict', TEST_NO_STAPLER='1',
+                            TEST_GATEKEEPER_SOURCE='override=security disabled', TEST_CODESIGN_NOTARIZED='1')
     assert res.returncode == 0 and 'attach' in events, res
     res, _, system, events = run('Gatekeeper without notarization', TEST_NO_STAPLER='1', TEST_GATEKEEPER_SOURCE='Developer ID')
     assert res.returncode and '公证' in res.stderr and 'attach' not in events, res
@@ -258,7 +320,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert res.returncode and not events
     res, _, _, events = run('custom team', CCH_EXPECTED_TEAM_ID='ABCDEFGHIJ', TEST_TEAM='ABCDEFGHIJ')
     assert res.returncode == 0 and events[-1] == 'open', res.stderr
-    res, _, _, events = run('ad-hoc opt-in', TEST_TEAM='not set', CCH_ALLOW_ADHOC='1')
+    res, _, _, events = run('ad-hoc opt-in', TEST_TEAM='not set', CCH_ALLOW_ADHOC='1', TEST_NOTARY_FAIL='1')
     assert res.returncode == 0 and events[-1] == 'open', res.stderr
     assert len(res.sign_checks) == 2 and all(args[:3] == ['--verify', '--deep', '--strict'] for args in res.sign_checks)
 

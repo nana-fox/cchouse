@@ -29,7 +29,7 @@ jobs:
           test "$(uname -m)" = arm64
           command -v zstd >/dev/null || brew install zstd
           scripts/privacy-audit.sh
-          for test in scripts/tests/test-*.sh; do
+          for test in scripts/tests/test-*.sh guest-image/tests/test-*.sh; do
             echo "=== Running $test ==="
             bash "$test"
           done

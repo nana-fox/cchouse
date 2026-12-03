@@ -429,13 +429,14 @@ def cmd_leak_scan(args):
 
 
 def cmd_write_result(args):
-    report, digest, commit, levels, verdict, passes, fails, blocked = args
+    report, digest, commit, levels, verdict, passes, fails, blocked, base_archive, base_version, base_disk = args
     directory = os.path.dirname(report)
     with open(report, "rb") as stream:
         report_hash = hashlib.sha256(stream.read()).hexdigest()
     result = {
         "dmg_sha256": digest, "app_commit": commit, "levels": levels, "verdict": verdict,
         "passes": int(passes), "fails": int(fails), "blocked": int(blocked), "report_sha256": report_hash,
+        "base_archive_sha256": base_archive, "base_version": base_version, "base_disk_sha256": base_disk,
     }
     # Publish a complete 0600 receipt without replacing another run's evidence.
     fd, temporary = tempfile.mkstemp(prefix=".m1-result.", dir=directory)

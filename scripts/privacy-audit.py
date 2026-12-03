@@ -351,9 +351,18 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--git-history", action="store_true", help="also inspect all reachable Git commits and blobs")
     scope.add_argument("--bundle", type=Path, help="inspect a staged .app before packaging")
+    scope.add_argument("--text", type=Path, help="inspect a UTF-8 release note file")
     args = parser.parse_args()
     try:
-        if args.bundle is not None:
+        if args.text is not None:
+            if not args.text.is_file():
+                raise ValueError("expected a regular text file")
+            data = args.text.read_bytes()
+            data.decode("utf-8")
+            if b"\0" in data:
+                raise ValueError("release notes are not plain text")
+            failures = report(hits(data.splitlines()), b"<release-notes>", "text:")
+        elif args.bundle is not None:
             failures = scan_bundle(args.bundle)
         else:
             root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()

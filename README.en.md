@@ -20,12 +20,14 @@ Requires an **Apple Silicon Mac (M1 / M2 / M3 / M4)** running **macOS 14+**.
 | :--- | :--- |
 | **[Download latest `.dmg` from Releases →](https://github.com/nana-fox/cchouse/releases/latest)**<br><br>Open the `.dmg` and drag **cchouse** into **Applications**. Signed and Apple-notarized — no "unidentified developer" warning. | Run in Terminal (downloads, verifies SHA-256, installs the app, and optionally enables the `cch` CLI):<br><br>`curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh \| bash` |
 
+Quit cchouse with `⌘Q` before replacing the App or running the one-line installer to upgrade.
+
 ---
 
 ## Why cchouse?
 
 1. **One account, one clean room.** Every account gets its own isolated Linux environment, its own built-in browser, and its own terminal. Switching accounts never mixes cookies, logins, or history.
-2. **Zero IP leaks when using a fixed node.** Bind an account to a fixed residential or proxy node and all traffic stays locked inside it. If the node disconnects, internet pauses in under 1 second — it never silently falls back to your Mac's real IP.
+2. **Zero IP leaks when using a fixed node.** Bind an account to a fixed residential or proxy node and all traffic stays locked inside it. An explicit disconnect, proxy process exit, or node switch tears down flows within one second. A silent upstream stall can take up to about 23 seconds for the health check to cut connectivity. Traffic never falls back to your Mac’s direct connection.
 3. **100% local, zero cloud strings attached.** Everything runs on your Mac. Your credentials stay in local files on your disk, and each account can only see the exact project folders you choose to share.
 
 ---
@@ -62,7 +64,7 @@ cch claude       # Run Claude Code in the current project folder
 | | **cchouse** | Browser Profiles + System Proxy | Docker Containers | Cloud VMs |
 | :--- | :---: | :---: | :---: | :---: |
 | True per-account isolation (browser + CLI) | **Yes** | Partial (CLI shares host) | No built-in browser | Yes |
-| Automatic kill-switch on proxy drop (≤1s) | **Yes** | No (easy to leak IP) | Manual setup | Manual setup |
+| Automatic kill-switch on proxy failure | **Yes** | No (easy to leak IP) | Manual setup | Manual setup |
 | Ready in <5 min with native Mac UI | **Yes** | Manual | High setup effort | Slow & monthly fee |
 | 100% local & free (no cloud subscription) | **Yes** | Yes | Yes | No |
 
@@ -87,7 +89,7 @@ cch claude       # Run Claude Code in the current project folder
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
 | **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | Single-window UI (`Overview \| Browser \| Terminal`), VM lifecycle, VirtioFS folder sharing, clipboard & IME bridge |
-| **Zero-Direct Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), single `VZFileHandleNetworkDeviceAttachment` NIC, ≤1s teardown |
+| **Zero-Direct Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), single `VZFileHandleNetworkDeviceAttachment` NIC, controlled flow teardown |
 | **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
 | **Guest OS** | Debian 13 ARM64 + Chromium | Per-account APFS `clonefile` VM; public base image contains zero proprietary binaries |
 | **Host CLI** | Swift `cch` | Local Unix-socket client (`cch use`, `cch claude`, `cch ssh-proxy`), symlinks to `/usr/local/bin/cch` or falls back to `~/.local/bin/cch` |
@@ -96,7 +98,7 @@ cch claude       # Run Claude Code in the current project folder
 
 - **Local Secret Storage (`0600`)**: Proxy URIs and credentials are written atomically with `0600` permissions to `$CCHOUSE_HOME/secrets/<account-id>.json`. They are never written to `config.json`, logs, `argv`, diagnostic bundles, or guest disks.
 - **Fixed Node vs. Local Network (`VZNAT`)**:
-  - **Fixed Node** enforces zero direct egress via `libcch_gateway.a`, pins domain `dial_ip` at setup (zero host DNS at runtime), and tears down flows within ≤1 second on disconnect.
+  - **Fixed Node** enforces zero direct egress via `libcch_gateway.a`, pins domain `dial_ip` at setup (zero host DNS at runtime), and tears down flows within one second on explicit disconnect, proxy process exit, or node switch. A silent upstream stall can take up to about 23 seconds for the health check to cut connectivity. Traffic never falls back to a direct connection.
   - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Fixed Node at any time). Accounts using Local Network share the same macOS NAT subnet and can reach each other’s listening services.
 - **Writable Shared Folders** let the guest change files on the Mac. Files written by the guest, such as `.git/hooks`, `.envrc`, and `.vscode/tasks.json`, may run on the host when you use Git, load the directory environment, or run IDE tasks there.
 - **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.
@@ -123,24 +125,24 @@ cd app && swift test && cd ..
 
 ### Release Acceptance
 
-Use `scripts/release.sh` to publish the App. Its default `--dry-run` builds from scratch, runs the official archive test, and verifies a local development image. For publication, start from the clean candidate commit and configure `CODESIGN_IDENTITY` and `NOTARY_PROFILE` for team `LTLULSL8A2`. Set `VERSION` to the candidate version.
+Use `scripts/release.sh` to publish the App. Its default `--dry-run` builds from scratch, runs the official archive test, and verifies a local development image. For publication, start from the clean candidate commit and configure `CODESIGN_IDENTITY` and `NOTARY_PROFILE` for team `LTLULSL8A2`. Set `VERSION` to the candidate version and `NOTES` to the finalized release notes file. Use `CCH_ALLOW_ADHOC=1` exclusively for development testing. The installer skips notarization and publisher-team checks in that mode and still verifies the file digest and App signature integrity.
 
 ```bash
 evidence="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-release-evidence.XXXXXX")"
 mkdir -m 700 "$evidence/fresh-install" "$evidence/previous-base-upgrade"
-scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence"
+scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence" --notes-file "$NOTES"
 ```
 
 Publication requires the exact current `origin/main` commit and a successful `ci.yml` push run for that commit. The script prints the notarized DMG path and SHA-256, then pauses. In a clean checkout of the same commit, run L2 on a Mac with `evidence` set to the private directory created in the release terminal.
 
 ```bash
-CCH_GATE_DMG="$DMG" CCH_GATE_BASE="$BASE" CCH_GATE_NODES="$NODES" \
+CCH_GATE_DMG="$DMG" CCH_GATE_BASE_ARCHIVE="$ARCHIVE" CCH_GATE_NODES="$NODES" \
   CCH_GATE_REPORT_DIR="$evidence" scripts/m1-gate.sh L2
 ```
 
-Set `BASE` to the extracted official runtime and `NODES` to a private node file. L2 writes `m1-result.json` and the scanned `m1-result.md`. In isolated data directories, verify a fresh install from this README and upgrade an existing account from the previous published runtime. Check that the upgraded account boots and preserves Claude Code sign-in. Save screenshots of the passing scenarios in `fresh-install/` and `previous-base-upgrade/`, then press Return in the release terminal. The acceptance record includes the CI run ID, the L2 report digest, and the screenshot filenames and SHA-256 values. The L2 report is included as a release attachment.
+Set `ARCHIVE` to the official runtime `.tar.zst` pinned by the candidate App and `NODES` to a private node file. L2 verifies the candidate’s archive pin, unpacks it, and checks the raw image, EFI, and manifest version. L2 writes `m1-result.json` and the scanned `m1-result.md`. In isolated data directories, verify a fresh install from this README and upgrade an existing account from the previous published runtime. Check that the upgraded account boots and preserves Claude Code sign-in. Save screenshots of the passing scenarios in `fresh-install/` and `previous-base-upgrade/`, then press Return in the release terminal. The acceptance record includes the CI run ID, the L2 report digest, and the screenshot filenames and SHA-256 values. The L2 report is included as a release attachment.
 
-The script uploads to a draft, downloads and verifies every attachment, then publishes. Versions with a suffix become prereleases. A stable version must be at least as high as the current Latest to replace it. On failure it deletes its draft first, then removes its remote and local tags by object ID. Locally accepted files remain available. If connectivity or permissions interrupt cleanup, check the release marker and tag object ID printed by the script. Delete the matching draft before removing tags with the matching object ID. If a response was lost after the release went public, keep the fully verified release.
+The script saves privacy-checked release notes in the draft and reads back the notes and attachments before publishing. Versions with a suffix become prereleases. A stable version must be at least as high as the current Latest to replace it. On failure it deletes its draft first, then removes its remote and local tags by object ID. Locally accepted files remain available. If connectivity or permissions interrupt cleanup, check the release marker and tag object ID printed by the script. Delete the matching draft before removing tags with the matching object ID. If a response was lost after the release went public, keep the fully verified release.
 
 ### License & Third-Party Notices
 

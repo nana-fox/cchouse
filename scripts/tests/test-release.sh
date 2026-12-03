@@ -96,18 +96,27 @@ elif tool == "gh":
         assert "--json" in args
         status = "in_progress" if case == "ci-pending" else "completed"
         failure = case == "ci-failure" or (case == "ci-failed-before-tag" and state["fetches"] == 2)
-        print(f"12345 {commit} main push {status} {'failure' if failure else 'success'}")
+        # Return malformed fields despite correct request filters, only on the pre-tag query.
+        second = state["fetches"] == 2
+        sha = "3" * 40 if second and case == "ci-wrong-sha" else commit
+        branch = "feature" if second and case == "ci-wrong-branch" else "main"
+        event = "pull_request" if second and case == "ci-wrong-event" else "push"
+        extra = " trailing" if second and case == "ci-extra-field" else ""
+        print(f"12345 {sha} {branch} {event} {status} {'failure' if failure else 'success'}{extra}")
     elif args[:2] == ["api", "--hostname"]:
         assert args[2] == "github.com"
         if "--paginate" in args:
             if not state["remote"]:
                 save(checked_release_rows=True)
             if state["draft"] or state["public"]:
-                assert state["notes"].strip("<!--> ") in args[-1]
+                assert state["notes"].strip().splitlines()[-1].strip("<!--> ") in args[-1]
                 print(f'42\t{str(state["draft"]).lower()}\ttrue')
         elif args[3] == "repos/nana-fox/cchouse/releases/latest":
             promoted_tag = case == "newer-latest" or (case == "latest-moved-before-promotion" and state["draft"])
             print("v0.1.10" if promoted_tag else "v0.1.6")
+        elif args[3:] == ["repos/nana-fox/cchouse/releases/42", "--jq", ".body"]:
+            body = state["notes"]
+            print(body.replace("Release fixture", "Altered fixture") if case == "notes-readback" else body)
         elif args[3:6] == ["--method", "DELETE", "repos/nana-fox/cchouse/releases/42"]:
             assert state["draft"] and not state["public"]
             save(draft=False)
@@ -134,7 +143,9 @@ elif tool == "gh":
             upload_dir.mkdir()
             for path in paths:
                 shutil.copy2(path, upload_dir / path.name)
-            save(draft=True, notes=args[args.index("--notes") + 1])
+            body = Path(args[args.index("--notes-file") + 1]).read_text()
+            assert body.startswith("## Release fixture\n") and body.strip().endswith("-->")
+            save(draft=True, notes=body)
             if case == "upload-fails":
                 sys.exit(1)
         elif args[1] == "download":
@@ -248,8 +259,13 @@ chmod +x "$target/aarch64-apple-darwin/release/cch-nethelper"
 echo built-rust
 ''')
     for test in ("guest-image/tests/test-first-use-claude.sh", "scripts/tests/test-build-dmg.sh",
-                 "scripts/tests/test-release.sh", "scripts/privacy-audit.sh"):
+                 "scripts/tests/test-release.sh"):
         script(test, ':')
+    script("scripts/privacy-audit.sh", '''
+if [ "${1:-}" = --text ]; then
+  exec python3 -I "$TEST_PRIVACY_AUDIT" "$@"
+fi
+''')
     script("app/scripts/build-app.sh", '''
 [ "$1" = --release ]
 test -f "$CCH_RELEASE_BUILD_MARKER"
@@ -289,17 +305,30 @@ echo "PASS testOfficialArchiveInstallsSparse"
         events.touch()
         output = area / "output"
         proof = area / "evidence"
+        notes = area / "notes.md"
+        if case == "empty-notes":
+            notes.write_text("   \n")
+        elif case == "private-notes":
+            notes.write_text("private hostname under /Users/" + "fixture-notes-user/ secret checkout\n")
+        else:
+            notes.write_text("## Release fixture\n\n- Tested candidate\n")
         if evidence:
             proof.mkdir(mode=0o700)
             evidence_commit = "3" * 40 if case == "wrong-evidence-commit" else commit
             evidence_digest = "c" * 64 if case == "wrong-digest" else digest
             verdict = {"blocked-result": "BLOCKED", "failed-result": "FAIL"}.get(case, "PASS")
+            evidence_base = "d" * 64 if case == "wrong-evidence-base" else info["CCHBaseSHA256"]
+            base_version = info["CCHBaseVersion"]
+            disk_sha = "e" * 64
             report = (f"# M1 gate report fixture\n- levels: L2\n- 候选 App 提交：{evidence_commit}\n"
-                      f"- 候选 DMG SHA-256：{evidence_digest}\n- 通过 31 · 失败 {int(verdict == 'FAIL')} · "
+                      f"- 候选 DMG SHA-256：{evidence_digest}\n- 官方底包归档 SHA-256：{evidence_base}\n"
+                      f"- 底包磁盘 SHA-256：{disk_sha}\n- 底包：{base_version}\n"
+                      f"- 通过 31 · 失败 {int(verdict == 'FAIL')} · "
                       f"阻塞 {int(verdict == 'BLOCKED')}\n- 报告明文凭据扫描：0 命中\n- 结果：**{verdict}**\n")
             data = dict(dmg_sha256=evidence_digest, app_commit=evidence_commit, levels="L2", verdict=verdict,
                         passes=31, fails=int(verdict == "FAIL"), blocked=int(verdict == "BLOCKED"),
-                        report_sha256=hashlib.sha256(report.encode()).hexdigest())
+                        report_sha256=hashlib.sha256(report.encode()).hexdigest(),
+                        base_archive_sha256=evidence_base, base_version=base_version, base_disk_sha256=disk_sha)
             if case == "incomplete-evidence":
                 del data["verdict"]
             if case != "missing-report":
@@ -316,10 +345,13 @@ echo "PASS testOfficialArchiveInstallsSparse"
             dict(info, CFBundleShortVersionString=version_tag[1:])))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
-                   STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag)
+                   STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
+                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"))
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
         flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case == "explicit" else [])
+        if publish and case != "missing-notes":
+            flags += ["--notes-file", notes]
         command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags]
         if publish and wait_for_m1:
             master, terminal = os.openpty()
@@ -362,6 +394,20 @@ echo "PASS testOfficialArchiveInstallsSparse"
         assert_guard(specific_guard)
         sys.exit(0)
 
+    ci_field_cases = ("ci-wrong-sha", "ci-wrong-branch", "ci-wrong-event", "ci-extra-field")
+
+    def assert_ci_field(case):
+        result, _, events, state = run(case, publish=True)
+        assert result.returncode != 0 and "no matching ci.yml push run" in result.stderr, (case, result)
+        assert state["fetches"] == 2 and not git_mutations(events), events
+        print(f"PASS second CI field guard {case}")
+
+    specific_ci_field = os.environ.get("TEST_RELEASE_CI_FIELD")
+    if specific_ci_field:
+        assert specific_ci_field in ci_field_cases
+        assert_ci_field(specific_ci_field)
+        sys.exit(0)
+
     for case in ("default", "explicit"):
         result, output, events, state = run(case)
         assert result.returncode == 0, result
@@ -388,6 +434,9 @@ echo "PASS testOfficialArchiveInstallsSparse"
         ("ci-failure", "CI conclusion is not success", {}),
         ("ci-pending", "CI run has not completed", {}),
         ("newer-latest", "older than current Latest", {}),
+        ("missing-notes", "requires --notes-file", {}),
+        ("empty-notes", "must be a non-empty text file", {}),
+        ("private-notes", "release notes privacy audit failed", {}),
     ]:
         result, output, events, _ = run(case, publish=True, evidence=case != "absent-proof", **overrides)
         assert result.returncode != 0 and message in result.stderr, result
@@ -403,8 +452,12 @@ echo "PASS testOfficialArchiveInstallsSparse"
         "missing-report": "missing regular evidence file: m1-result.md",
         "altered-report": "M1 report SHA-256 does not match",
         "wrong-evidence-commit": "M1 result does not match",
+        "wrong-evidence-base": "M1 base archive digest or version does not match",
         "missing-screenshots": "missing screenshots directory",
     }
+    for case in ci_field_cases:
+        assert_ci_field(case)
+
     for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "no-ticket", "gatekeeper-fails",
                  "stale-commit", "wrong-bundle", "smoke-fails", "official-fails", "wrong-digest", "incomplete-evidence",
                  *evidence_refusals, "main-moved-before-tag", "ci-failed-before-tag"):
@@ -419,7 +472,7 @@ echo "PASS testOfficialArchiveInstallsSparse"
     for case in guards:
         assert_guard(case)
 
-    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion", *(f"bad-download-{a}" for a in assets)):
+    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion", "notes-readback", *(f"bad-download-{a}" for a in assets)):
         result, output, events, state = run(case, publish=True)
         assert result.returncode != 0 and output.exists() and git_mutations(events), (case, result)
         assert not any(state[k] for k in ("local", "remote", "draft", "public")), (case, state, result)
@@ -440,6 +493,7 @@ echo "PASS testOfficialArchiveInstallsSparse"
     assert record["official_archive_test"] == "pass" and record["real_mac"]["m1_l2"] == "pass"
     assert record["ci_run_id"] == 12345 and state["fetches"] == 2
     assert record["m1_gate"]["report_sha256"] == hashlib.sha256((output / "m1-gate.md").read_bytes()).hexdigest()
+    assert record["m1_gate"]["base_archive_sha256"] == info["CCHBaseSHA256"]
     for scenario in ("fresh_install", "previous_base_upgrade"):
         assert record["screenshots"][scenario] == [{"name": "01 screenshot.png",
                                                      "sha256": hashlib.sha256(b"\x89PNG\r\n\x1a\nfixture").hexdigest()}]

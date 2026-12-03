@@ -22,6 +22,8 @@ app_cache = daily_steps.find { |step| step.dig('with', 'path') == 'app/.build' }
 require_check(app_cache.fetch('restore-keys').include?('rust/Cargo.lock'),
               'App prefix restore could reuse a test bundle linked against different Rust inputs')
 require_check(daily_commands.include?('scripts/ci-native.sh test'), 'locked native test entry point is missing')
+require_check(daily_commands.include?('guest-image/tests/test-*.sh'), 'guest image fixtures are missing from push CI')
+require_check(!daily_commands.include?('soak-disk.sh'), 'the real VM disk soak reached push CI')
 require_check(!daily_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached the push workflow')
 require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'weekly/manual triggers are missing')
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')

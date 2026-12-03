@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
-  echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
+  echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR --notes-file FILE'
 }
 
 [ "$#" -gt 0 ] || { usage >&2; exit 2; }
@@ -14,15 +14,15 @@ case "$1" in -h|--help) usage; exit 0 ;; esac
 version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
-mode="" out="" evidence="" wait_for_m1=no
+mode="" out="" evidence="" notes="" wait_for_m1=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish)
       [ -z "$mode" ] || die 'select one release mode'
       mode="$1"; shift ;;
-    --out|--m1-evidence)
+    --out|--m1-evidence|--notes-file)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a path"
-      if [ "$1" = --out ]; then out="$2"; else evidence="$2"; fi
+      case "$1" in --out) out="$2" ;; --m1-evidence) evidence="$2" ;; --notes-file) notes="$2" ;; esac
       shift 2 ;;
     --wait-for-m1) wait_for_m1=yes; shift ;;
     *) die "unknown option: $1" ;;
@@ -31,6 +31,7 @@ done
 mode="${mode:---dry-run}"
 case "$out" in ''|/*) ;; *) out="$PWD/$out" ;; esac
 case "$evidence" in ''|/*) ;; *) evidence="$PWD/$evidence" ;; esac
+case "$notes" in ''|/*) ;; *) notes="$PWD/$notes" ;; esac
 
 cd "$ROOT"
 . "$ROOT/scripts/dmg-package.sh"
@@ -86,6 +87,7 @@ if [[ "$version" = *-* ]]; then prerelease=(--prerelease); make_latest=false; fi
 if [ "$mode" = --publish ]; then
   [ "$wait_for_m1" = yes ] || die '--publish requires --wait-for-m1'
   [ -t 0 ] || die '--wait-for-m1 requires an interactive terminal'
+  [ -n "$notes" ] || die '--publish requires --notes-file'
   [ -n "$evidence" ] && [ -d "$evidence" ] && [ ! -L "$evidence" ] &&
     [ "$(stat -f '%Lp:%u' "$evidence")" = "700:$(id -u)" ] ||
     die '--publish requires a private M1 evidence directory (mktemp -d)'
@@ -117,6 +119,9 @@ else
   [ -z "$evidence" ] && [ "$wait_for_m1" = no ] || die 'M1 evidence options require --publish'
 fi
 
+if [ -n "$notes" ] && { [ ! -f "$notes" ] || ! LC_ALL=C grep -q '[^[:space:]]' "$notes"; }; then
+  die '--notes-file must be a non-empty text file'
+fi
 bash "$ROOT/scripts/privacy-audit.sh" || die 'worktree privacy audit failed'
 out="${out:-$ROOT/app/build/releases/$tag$suffix}"
 out="${out%/}"
@@ -196,6 +201,13 @@ trap 'exit 143' TERM HUP
 
 work="$(mktemp -d "$(dirname "$out")/cch-release.XXXXXX")"
 marker="cchouse-release-$(basename "$work")-$commit"
+draft_notes="$work/release-notes.md"
+if [ -n "$notes" ]; then
+  cp "$notes" "$draft_notes"
+  LC_ALL=C grep -q '[^[:space:]]' "$draft_notes" || die '--notes-file must be a non-empty text file'
+  bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
+  printf '\n\n<!-- %s -->\n' "$marker" >>"$draft_notes"
+fi
 artifacts="$work/candidate"
 mkdir "$artifacts"
 name="cchouse-$tag-arm64$suffix.dmg"
@@ -290,7 +302,7 @@ if [ "$mode" = --publish ]; then
   git push --no-follow-tags --force-with-lease="$ref:" origin "$ref:$ref"
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote annotated tag does not match'
   release_attempted=yes
-  gh_release create "$tag" --verify-tag --draft "${prerelease[@]+"${prerelease[@]}"}" --title "cchouse $tag" --notes "<!-- $marker -->" "${paths[@]}"
+  gh_release create "$tag" --verify-tag --draft "${prerelease[@]+"${prerelease[@]}"}" --title "cchouse $tag" --notes-file "$draft_notes" "${paths[@]}"
   row="$(release_rows)" || die 'unable to locate release draft'
   IFS=$'\t' read -r id draft owned <<<"$row"
   [[ "$row" != *$'\n'* && "$id" =~ ^[0-9]+$ && "$draft" = true && "$owned" = true ]] || die 'unable to identify owned release draft'
@@ -302,6 +314,9 @@ if [ "$mode" = --publish ]; then
   done
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
   verify_latest_version
+  remote_notes="$(gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
+    die 'unable to read back draft release notes'
+  [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
   if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent; then
     [ "$(release_rows)" = "$id"$'\tfalse\ttrue' ] || die 'unable to publish verified draft'
   fi

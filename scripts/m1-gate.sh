@@ -27,6 +27,7 @@
 #                   L1 positive / L2 egress (missing → BLOCKED, non-zero exit).
 #   CCH_GATE_BASE   golden image dir (debian13-arm64.raw/.efi/manifest.json); default: the newest
 #                   guest-image build output. Cloned with APFS clonefile, never modified.
+#   CCH_GATE_BASE_ARCHIVE  official .tar.zst required with CCH_GATE_DMG.
 #   CCH_GATE_DMG    final candidate DMG to mount read-only (L2 only, no local App build).
 #                   Writes m1-result.md and a 0600 m1-result.json in a private report directory.
 #   CCH_GATE_LABEL  free text put in the report (e.g. "clash-tun-on").
@@ -90,6 +91,7 @@ APP_PID=""
 DMG_MOUNT=""
 DMG_SHA=""
 APP_COMMIT=""
+BASE_ARCHIVE_SHA="" BASE_VERSION="" BASE_DISK_SHA=""
 FAILS=0 BLOCKED=0 PASSES=0
 SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
 GATE_EXIT_IP=""
@@ -469,8 +471,18 @@ host_exit_ip() {
   printf '%s' "$ip"
 }
 
+unpack_candidate_base() {
+  local archive="$1" out="$2" pin="$3" sums="$WORK/base-SHA256SUMS"
+  # base-unpack takes a private snapshot, compares its SHA-256 with this pin before
+  # decoding it, then verifies public archive policy and the raw/EFI hashes.
+  [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s  %s\n' "$pin" "${archive##*/}" >"$sums" || return 1
+  CCHOUSE_HOME="$CCHOUSE_HOME" bash "$ROOT/scripts/base-unpack.sh" "$archive" --sha256 "$sums" --out "$out"
+}
+
 run_l2() {
   section "L2 · 真 gateway + VM + guestd + cch + VirtioFS + 剪贴板（无头）"
+  local base="${CCH_GATE_BASE:-}" pin="" pinned_version=""
   if [ -n "${CCH_GATE_DMG:-}" ]; then
     [ "$LEVELS" = L2 ] && [ -f "$CCH_GATE_DMG" ] || { fail "CCH_GATE_DMG 只用于 L2 且必须是镜像文件"; return; }
     DMG_SHA="$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" || { fail "无法计算候选镜像 SHA-256"; return; }
@@ -490,9 +502,21 @@ run_l2() {
     fi
     log "- 候选 App 提交：$APP_COMMIT"
     log "- 候选 DMG SHA-256：$DMG_SHA"
+    local archive="${CCH_GATE_BASE_ARCHIVE:-}"
+    if [ -z "$archive" ]; then
+      blocked '候选 L2 必须通过 CCH_GATE_BASE_ARCHIVE 提供官方底包归档'
+      return
+    fi
+    if [ ! -f "$archive" ]; then fail '候选 L2 的官方底包归档文件不存在'; return; fi
+    pin="$(/usr/libexec/PlistBuddy -c 'Print :CCHBaseSHA256' "$APP/Contents/Info.plist" | tr '[:upper:]' '[:lower:]')"
+    pinned_version="$(/usr/libexec/PlistBuddy -c 'Print :CCHBaseVersion' "$APP/Contents/Info.plist")"
+    base="$WORK/pinned-base"
+    if [ -z "$pinned_version" ] || ! unpack_candidate_base "$archive" "$base" "$pin" >"$WORK/base-unpack.out" 2>&1; then
+      fail '官方底包归档或 raw/EFI 摘要校验失败'
+      return
+    fi
   fi
   [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 ${APP}（先跑 L0）"; return; }
-  local base="${CCH_GATE_BASE:-}"
   if [ -z "$base" ]; then
     base="$(ls -dt "$ROOT"/guest-image/out* "$CALLER_TMP"/claude-*/cch-smoke/base /tmp/claude-*/cch-smoke/base 2>/dev/null |
       while read -r d; do [ -f "$d/debian13-arm64.raw" ] && echo "$d" && break; done)"
@@ -502,9 +526,6 @@ run_l2() {
     blocked "找不到底包（设置 CCH_GATE_BASE=含 debian13-arm64.raw/.efi/manifest.json 的目录）"; return
   fi
   export CCHOUSE_HOME
-  log "- 底包：$(jget version <"$base/manifest.json")"
-
-  local claude_version
   if ! swiftc -warnings-as-errors "$ROOT/app/Sources/CCHCore/BaseManifest.swift" "$ROOT/scripts/m1-gate-manifest.swift" \
        -o "$WORK/gate-manifest" >"$WORK/manifest-build.out" 2>&1; then
     fail "无法编译正式底包解析器"
@@ -514,7 +535,23 @@ run_l2() {
     blocked "底包未满足 App 的正式能力或 manifest 校验，请使用当前运行环境"
     return
   fi
+  local version
+  version="$(jget base_version <"$WORK/base-metadata.json")"
+  if [ -n "${CCH_GATE_DMG:-}" ]; then
+    if [ "$version" != "$pinned_version" ]; then fail '底包版本与候选 App 固定的官方版本不符'; return; fi
+    BASE_ARCHIVE_SHA="$pin"
+    BASE_VERSION="$version"
+    BASE_DISK_SHA="$(jget base_disk_sha256 <"$WORK/base-metadata.json")"
+    log "- 官方底包归档 SHA-256：$BASE_ARCHIVE_SHA"
+    log "- 底包磁盘 SHA-256：$BASE_DISK_SHA"
+  fi
+  log "- 底包：$version"
   pass "底包通过正式 manifest 解析并包含全部必需能力"
+  run_l2_vm "$base"
+}
+
+run_l2_vm() {
+  local base="$1" claude_version
   # Without a real node the VM still boots (gateway fails closed); egress is then BLOCKED.
   SHARE="$WORK/share-gate"; mkdir -p "$SHARE"
   { seed_base "$base" "$CCHOUSE_HOME" && seed_account "$ACCT" fixed_node &&
@@ -768,7 +805,8 @@ if [ -n "${CCH_GATE_DMG:-}" ]; then
   trap '' HUP INT TERM
   trap - EXIT
   cleanup_work || exit 1
-  kit write-result "$REPORT" "$DMG_SHA" "$APP_COMMIT" "$LEVELS" "$VERDICT" "$PASSES" "$FAILS" "$BLOCKED" || exit 3
+  kit write-result "$REPORT" "$DMG_SHA" "$APP_COMMIT" "$LEVELS" "$VERDICT" "$PASSES" "$FAILS" "$BLOCKED" \
+    "$BASE_ARCHIVE_SHA" "$BASE_VERSION" "$BASE_DISK_SHA" || exit 3
 fi
 echo "m1-gate: $VERDICT — report: $REPORT" >&2
 exit "$RC"

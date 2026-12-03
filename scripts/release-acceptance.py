@@ -34,7 +34,7 @@ def screenshots(directory):
     return images
 
 
-def verify_mac_evidence(directory, commit, digest):
+def verify_mac_evidence(directory, commit, digest, base_pin, base_version):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("private M1 evidence directory is missing")
     stat = directory.stat()
@@ -53,6 +53,12 @@ def verify_mac_evidence(directory, commit, digest):
             or counts[0] <= 0 or counts[1:] != [0, 0]):
         raise ValueError("M1 L2 must be PASS with no failures or blocks")
 
+    disk_sha = result.get("base_disk_sha256")
+    if result.get("base_archive_sha256") != base_pin.lower() or result.get("base_version") != base_version:
+        raise ValueError("M1 base archive digest or version does not match the candidate App pin")
+    if not isinstance(disk_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", disk_sha):
+        raise ValueError("missing or invalid M1 base disk SHA-256")
+
     report = regular_file(directory / "m1-result.md").read_bytes()
     if hashlib.sha256(report).hexdigest() != result.get("report_sha256"):
         raise ValueError("M1 report SHA-256 does not match the result")
@@ -61,6 +67,9 @@ def verify_mac_evidence(directory, commit, digest):
         "- levels: L2",
         f"- 候选 App 提交：{commit}",
         f"- 候选 DMG SHA-256：{digest}",
+        f"- 官方底包归档 SHA-256：{base_pin.lower()}",
+        f"- 底包磁盘 SHA-256：{disk_sha}",
+        f"- 底包：{base_version}",
         f"- 通过 {counts[0]} · 失败 0 · 阻塞 0",
     }
     if not required.issubset(lines) or lines[-2:] != ["- 报告明文凭据扫描：0 命中", "- 结果：**PASS**"]:
@@ -70,7 +79,9 @@ def verify_mac_evidence(directory, commit, digest):
         scenario.replace("-", "_"): screenshots(directory / scenario)
         for scenario in ("fresh-install", "previous-base-upgrade")
     }
-    metadata = {key: result[key] for key in ("levels", "verdict", "passes", "fails", "blocked", "report_sha256")}
+    fields = ("levels", "verdict", "passes", "fails", "blocked", "report_sha256",
+              "base_archive_sha256", "base_version", "base_disk_sha256")
+    metadata = {key: result[key] for key in fields}
     return metadata, report, shots
 
 
@@ -97,7 +108,8 @@ def main():
         if not args.evidence or not args.ci_run or args.ci_run < 1 or not args.report_out:
             parser.error("publish requires final-DMG M1 evidence and a successful CI run")
         try:
-            m1, report, shots = verify_mac_evidence(args.evidence, args.commit, args.digest)
+            m1, report, shots = verify_mac_evidence(
+                args.evidence, args.commit, args.digest, info["CCHBaseSHA256"], info["CCHBaseVersion"])
             with args.report_out.open("xb") as stream:
                 stream.write(report)
         except (OSError, ValueError) as error:

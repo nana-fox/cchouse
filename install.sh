@@ -18,6 +18,26 @@ if [ "${CCH_ALLOW_ADHOC:-}" != 1 ]; then
   [ "${#team_id}" -eq 10 ] || die '预期的签名团队 ID 格式无效。'
 fi
 
+app_is_running() {
+  if running=$(lsappinfo find "bundleID=$bundle_id" 2>/dev/null) && [ -n "$running" ]; then
+    return 0
+  fi
+  default_root="$HOME/Library/Application Support/cchouse"
+  for root in "${CCHOUSE_HOME:-$default_root}" "$default_root"; do
+    socket="$root/run/control.sock"
+    [ -S "$socket" ] || continue
+    # Probe liveness without sending a command or turning a stale socket file into a permanent lock.
+    if /usr/bin/perl -MIO::Socket::UNIX -MSocket=SOCK_STREAM -e '
+      exit(IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $ARGV[0], Timeout => 1) ? 0 : 1)
+    ' "$socket" >/dev/null 2>&1; then return 0; fi
+  done
+  return 1
+}
+require_app_stopped() {
+  if app_is_running; then die 'cchouse 正在运行，请先按 ⌘Q 退出后再安装。'; fi
+}
+require_app_stopped
+
 umask 077
 work=$(mktemp -d "${TMPDIR:-/tmp}/cchouse-install.XXXXXX")
 mountpoint="$work/volume"
@@ -29,7 +49,10 @@ cleanup() {
   trap - 0
   if [ -n "$staging" ]; then
     if [ -d "$staging/previous.app" ]; then
-      if [ "$status" = 0 ]; then
+      if app_is_running; then
+        note "cchouse 正在运行，旧版本已保留在 $staging/previous.app。"
+        staging=
+      elif [ "$status" = 0 ]; then
         rm -rf -- "$staging/previous.app"
       elif [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$staging/previous.app" "$target"; then
         :
@@ -82,14 +105,20 @@ expected=$(awk -v wanted="$name" '
 download "$release/$name" "$work/$name" || die '无法下载安装镜像。'
 digest=$(shasum -a 256 "$work/$name") || die '无法读取 DMG SHA-256。'
 [ "${digest%% *}" = "$expected" ] || die 'DMG SHA-256 不匹配，已取消安装。'
-# Stapler requires Apple developer tools. Stock macOS verifies notarization via Gatekeeper.
-if xcrun --find stapler >/dev/null 2>&1; then
-  xcrun stapler validate "$work/$name" >/dev/null 2>&1 || die 'DMG 公证票据校验失败。'
-else
-  assessment=$(LC_ALL=C spctl --assess --type open --context context:primary-signature \
-    --verbose=4 "$work/$name" 2>&1) || die 'DMG 公证校验失败。'
-  printf '%s\n' "$assessment" | grep -Fxq 'source=Notarized Developer ID' || die 'DMG 未通过公证校验。'
-fi
+verify_dmg_notarization() {
+  [ "${CCH_ALLOW_ADHOC:-}" != 1 ] || return 0
+  # Query xcode-select first. Running the xcrun shim on a stock Mac can prompt to install CLT.
+  if xcode-select -p >/dev/null 2>&1 && xcrun --find stapler >/dev/null 2>&1; then
+    xcrun stapler validate "$1" >/dev/null 2>&1 || die 'DMG 公证票据校验失败。'
+  elif ! assessment=$(LC_ALL=C spctl --assess --type open --context context:primary-signature \
+           --verbose=4 "$1" 2>&1) ||
+       ! printf '%s\n' "$assessment" | grep -Fxq 'source=Notarized Developer ID'; then
+    # A disabled Gatekeeper assessment is not notarization evidence.
+    codesign --verify -R='anchor apple generic and notarized' "$1" >/dev/null 2>&1 ||
+      die 'DMG 未通过公证校验。'
+  fi
+}
+verify_dmg_notarization "$work/$name"
 
 mkdir "$mountpoint"
 mounted=yes
@@ -124,10 +153,13 @@ if [ -e "$target" ] || [ -L "$target" ]; then
 fi
 ditto "$source_app" "$staging/cchouse.app" || die '无法复制 cchouse.app。'
 verify_app "$staging/cchouse.app"
+require_app_stopped
 if [ -d "$target" ]; then
   mv "$target" "$staging/previous.app" || die '无法备份现有 cchouse.app。'
+  require_app_stopped
 fi
 mv -n "$staging/cchouse.app" "$applications/" && [ ! -e "$staging/cchouse.app" ] || die '无法安装 cchouse.app。'
+require_app_stopped
 rm -rf -- "$staging"
 staging=
 
@@ -290,7 +322,9 @@ case ":${PATH:-}:" in
     fi ;;
 esac
 open_status=0
-open "$target" || { open_status=1; note '已安装，但无法自动打开 App。'; }
+if ! app_is_running; then
+  open "$target" || { open_status=1; note '已安装，但无法自动打开 App。'; }
+fi
 if [ "$path_hint" = yes ]; then
   note "请在终端执行 → $path_export"
 fi
