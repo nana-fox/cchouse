@@ -939,6 +939,13 @@ final class AppModel: ObservableObject {
     }
 
     private func finishQuit() {
+        // Issue #24: a 「取消」 right before quitting still gets its resume point onto disk (at most 1 s).
+        guard let baseSetup else { return completeQuit() }
+        baseSetup.whenCancelledTransfersSettle(timeout: 1) { [self] in completeQuit() }
+    }
+
+    private func completeQuit() {
+        guard !quitFinished else { return }
         shutdownControl()
         quitFinished = true
         let waiters = quitWaiters

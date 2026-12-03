@@ -104,7 +104,7 @@ final class Issue6BaseSetupTests: XCTestCase {
 
     /// Cancelled while still connecting (no resume data): paused at once, 「重新下载」, and a relaunch keeps it paused.
     func testIssue24CancelWhileConnectingStaysPausedAcrossRelaunch() throws {
-        let root = makeRoot()
+        let root = try preparedRoot()
         let first = launch(root)
         XCTAssertFalse(first.downloadPaused)
         XCTAssertEqual(screen(first).autoAction, .downloadBase, "a fresh data root still prepares by itself")
@@ -245,12 +245,14 @@ final class Issue6BaseSetupTests: XCTestCase {
         let root = try preparedRoot()
         let o = try origin(.stall)
         let setup = launch(root, from: o)
+        let before = partialDownloads()
         setup.startDownload(resume: true)
         waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
         setup.discardResume() // before URLSession's resume data can reach the main queue
         letLateCallbacksLand()
         XCTAssertNil(BaseResume.load(runDir: runDir(root)), "late callback of a discarded transfer")
+        XCTAssertEqual(partialDownloads().subtracting(before), [], "the refused point's partial file is deleted too")
         XCTAssertTrue(setup.downloadPaused)
         XCTAssertFalse(setup.isWorking)
         XCTAssertEqual(screen(setup).title, "运行环境下载已暂停")
@@ -263,6 +265,7 @@ final class Issue6BaseSetupTests: XCTestCase {
         let root = try preparedRoot()
         let o = try origin(.stall)
         let setup = launch(root, from: o)
+        let before = partialDownloads()
         setup.startDownload(resume: true)
         waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
@@ -274,6 +277,157 @@ final class Issue6BaseSetupTests: XCTestCase {
         setup.cancel()
         waitUntil("the current transfer's own point is kept") { setup.resumable != nil }
         XCTAssertEqual(o.requests.map(\.range), [nil, nil])
+        let kept = try XCTUnwrap(setup.resumable)
+        XCTAssertEqual(partialDownloads().subtracting(before), Set(partialFiles(in: kept.resumeData)),
+                       "only the current transfer's partial file is left")
+    }
+
+    /// URLSession's partial download files (`CFNetworkDownload_*.tmp` in this process's temporary directory).
+    private func partialDownloads() -> Set<URL> {
+        let tmp = FileManager.default.temporaryDirectory
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? []
+        return Set(names.filter { $0.hasPrefix("CFNetworkDownload_") && $0.hasSuffix(".tmp") }
+            .map { tmp.appendingPathComponent($0).standardizedFileURL })
+    }
+
+    /// The partial file a resume point names, found independently of BaseResume (any nesting, name or path).
+    private func partialFiles(in resumeData: Data) -> [URL] {
+        func names(_ v: Any) -> [String] {
+            if let s = v as? String { return s.contains("CFNetworkDownload_") && s.hasSuffix(".tmp") ? [s] : [] }
+            if let a = v as? [Any] { return a.flatMap(names) }
+            if let d = v as? [String: Any] { return d.values.flatMap(names) }
+            return []
+        }
+        let plist = (try? PropertyListSerialization.propertyList(from: resumeData, format: nil)) ?? [:]
+        let tmp = FileManager.default.temporaryDirectory
+        return Array(Set(names(plist).map {
+            ($0.hasPrefix("/") ? URL(fileURLWithPath: $0) : tmp.appendingPathComponent($0)).standardizedFileURL
+        }))
+    }
+
+    /// 「重新下载」 after the resume point arrived drops the downloaded bytes on disk, not just the record (L1).
+    func testIssue24DiscardDeletesThePartialDownload() throws {
+        let root = try preparedRoot()
+        let o = try origin(.stall)
+        let setup = launch(root, from: o)
+        let before = partialDownloads()
+        setup.startDownload(resume: true)
+        waitUntil("bytes arrive") { setup.phase == .downloading }
+        setup.cancel()
+        waitUntil("URLSession hands back resume data") { setup.resumable != nil }
+        let files = partialFiles(in: try XCTUnwrap(setup.resumable).resumeData)
+        XCTAssertEqual(files.count, 1, "the resume point names its partial file")
+        XCTAssertEqual(Set(files), partialDownloads().subtracting(before))
+        let size = (try? files.first?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        XCTAssertGreaterThan(size, 0)
+        setup.discardResume()
+        XCTAssertEqual(partialDownloads().subtracting(before), [], "downloaded bytes removed from disk")
+        XCTAssertNil(BaseResume.load(runDir: runDir(root)))
+        XCTAssertTrue(setup.downloadPaused, "discarding keeps the pause")
+        XCTAssertEqual(o.requests.count, 1)
+    }
+
+    /// The base download follows only https redirects: an http hop is refused before any request is sent to it.
+    func testIssue24DownloadRefusesAnHTTPRedirect() throws {
+        let root = try preparedRoot()
+        let target = try origin(.stall)
+        var bytes = [UInt8](repeating: 0, count: 4 << 20)
+        for i in bytes.indices { bytes[i] = UInt8(truncatingIfNeeded: i &* 2_654_435_761 >> 7) }
+        let o = try RangeOrigin(body: Data(bytes), head: 1 << 20, afterHead: .stall, redirect: target.url)
+        addTeardownBlock { o.stop() }
+        let setup = launch(root, from: o)
+        setup.startDownload(resume: true)
+        waitUntil("download stops") { !setup.isWorking }
+        XCTAssertEqual(o.requests.map(\.path), [RangeOrigin.path])
+        XCTAssertEqual(target.requests, [], "the http hop is never followed")
+        guard case .failed(let message, _) = setup.state else { return XCTFail("\(setup.state)") }
+        XCTAssertTrue(message.contains("HTTPS"), message)
+        XCTAssertFalse(setup.downloadPaused)
+    }
+
+    /// Quitting right after 「取消」 waits (briefly) for the cancelled transfer's resume point to reach disk, so the
+    /// next launch can 「继续下载」; the quit itself still finishes.
+    func testIssue24QuitWaitsForTheCancelledTransfersResumePoint() throws {
+        let root = try preparedRoot()
+        let o = try origin(.stall)
+        let app = try AppModel(paths: CCHPaths(root: root))
+        defer { app.shutdownControl() }
+        let setup = try XCTUnwrap(app.baseSetup)
+        setup.allowsLoopbackHTTPForTesting = true
+        setup.url = o.url
+        setup.sha256 = Self.hex(o.body)
+        setup.startDownload(resume: true)
+        waitUntil("bytes arrive") { setup.phase == .downloading }
+        setup.cancel()
+        var savedAtExit: Bool?
+        app.stopAll { savedAtExit = BaseResume.load(runDir: self.runDir(root)) != nil } // the process ends here
+        waitUntil("quit finishes", timeout: 5) { savedAtExit != nil }
+        XCTAssertEqual(savedAtExit, true, "the resume point is on disk when the quit completes")
+        let relaunched = launch(root, from: o)
+        XCTAssertTrue(relaunched.downloadPaused)
+        XCTAssertEqual(button(relaunched), "继续下载")
+    }
+
+    /// The pause marker is a write into the data root: it goes through the same layout guard as every other write.
+    /// Refused → nothing is written, the refusal is reported, and the screen matches what is on disk.
+    func testIssue24PauseMarkerRespectsTheLayoutGuard() throws {
+        let root = try preparedRoot()
+        let store = AccountStore(paths: CCHPaths(root: root))
+        var refusals = 0
+        store.onLayoutRefusal = { _ in refusals += 1 }
+        let setup = BaseSetup(store: store, onInstalled: { _ in })
+        setup.url = pauseURL
+        setup.startDownload(resume: true)
+        try Data("999\n".utf8).write(to: DataLayout.marker(in: root), options: .atomic) // root replaced underneath
+        XCTAssertNotNil(DataLayout.check(root))
+        setup.cancel()
+        XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)), "no write into a refused root")
+        XCTAssertEqual(refusals, 1, "the refusal is reported, not swallowed")
+        XCTAssertFalse(setup.downloadPaused, "the screen does not claim a pause that was not saved")
+        XCTAssertEqual(screen(setup).title, "正在准备 cchouse")
+        XCTAssertEqual(setup.state, .idle)
+    }
+
+    /// The redirect rule itself: https hops (GitHub → its object storage) pass, anything else is refused.
+    func testIssue24RedirectPolicyKeepsHTTPSOnly() {
+        XCTAssertTrue(BaseDownload.allowsRedirect(to: URL(string: "https://objects.githubusercontent.com/github-production-release-asset/1/2?sig=x")))
+        for bad in ["http://objects.githubusercontent.com/x", "http://127.0.0.1/x", "ftp://example.com/x", "file:///etc/passwd", "https:///x"] {
+            XCTAssertFalse(BaseDownload.allowsRedirect(to: URL(string: bad)), bad)
+        }
+        XCTAssertFalse(BaseDownload.allowsRedirect(to: nil))
+    }
+
+    /// Only URLSession's own partial file in this process's temporary directory is ever treated as ours.
+    func testIssue24PartialFileIsLimitedToTheSessionTempFile() throws {
+        let tmp = FileManager.default.temporaryDirectory
+        func data(_ v: Any) throws -> Data { try PropertyListSerialization.data(fromPropertyList: v, format: .binary, options: 0) }
+        XCTAssertEqual(BaseResume.partialFile(in: try data(["NSURLSessionResumeInfoTempFileName": "CFNetworkDownload_Ab12.tmp"])),
+                       tmp.appendingPathComponent("CFNetworkDownload_Ab12.tmp").standardizedFileURL)
+        XCTAssertEqual(BaseResume.partialFile(in: try data(["p": tmp.appendingPathComponent("CFNetworkDownload_Zz9.tmp").path])),
+                       tmp.appendingPathComponent("CFNetworkDownload_Zz9.tmp").standardizedFileURL)
+        for foreign in ["/Users/x/CFNetworkDownload_Ab12.tmp", "../CFNetworkDownload_Ab12.tmp", "CFNetworkDownload_.tmp",
+                        "CFNetworkDownload_a/b.tmp", "notes.tmp", tmp.appendingPathComponent("sub/CFNetworkDownload_Ab12.tmp").path] {
+            XCTAssertNil(BaseResume.partialFile(in: try data(["k": foreign])), foreign)
+        }
+        XCTAssertNil(BaseResume.partialFile(in: Data("not a plist".utf8)))
+    }
+
+    /// The quit wait is bounded: with a cancel still pending and no time allowed, the quit goes on at once.
+    func testIssue24QuitWaitIsBounded() throws {
+        let root = try preparedRoot()
+        let o = try origin(.stall)
+        let setup = launch(root, from: o)
+        setup.startDownload(resume: true)
+        waitUntil("bytes arrive") { setup.phase == .downloading }
+        setup.cancel()
+        let started = Date()
+        var done = false
+        setup.whenCancelledTransfersSettle(timeout: 0) { done = true }
+        waitUntil("bounded quit", timeout: 2) { done }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+        var immediate = false
+        launch(makeRoot()).whenCancelledTransfersSettle(timeout: 1) { immediate = true }
+        XCTAssertTrue(immediate, "nothing pending: no wait at all")
     }
 
     /// A refused connection (no bytes, no resume point) is not a cancel either.
@@ -375,7 +529,7 @@ final class Issue6BaseSetupTests: XCTestCase {
 
     /// The page and the 运行环境 sheet show the same pause; only the page ever starts by itself.
     func testIssue52PausedOnBothSurfaces() throws {
-        let setup = launch(makeRoot())
+        let setup = launch(try preparedRoot())
         setup.startDownload(resume: false)
         setup.cancel()
         for surface in Surface.allCases {

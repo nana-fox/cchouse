@@ -8,6 +8,7 @@ final class RangeOrigin: @unchecked Sendable {
     enum AfterHead { case stall, drop }
 
     struct Request: Equatable {
+        let path: String
         let range: String?
         /// Body bytes this response handed to the socket.
         var sent: Int
@@ -16,6 +17,9 @@ final class RangeOrigin: @unchecked Sendable {
     let body: Data
     let head: Int
     let afterHead: AfterHead
+    /// When set, a GET of `path` answers `302 Found` to this location instead of serving the file.
+    let redirect: String?
+    static let path = "/cchouse-base.tar.zst"
     private(set) var port: UInt16 = 0
     private let listener: NWListener
     private let queue = DispatchQueue(label: "cch.range-origin")
@@ -25,10 +29,11 @@ final class RangeOrigin: @unchecked Sendable {
 
     var requests: [Request] { lock.lock(); defer { lock.unlock() }; return _requests }
 
-    init(body: Data, head: Int, afterHead: AfterHead) throws {
+    init(body: Data, head: Int, afterHead: AfterHead, redirect: String? = nil) throws {
         self.body = body
         self.head = head
         self.afterHead = afterHead
+        self.redirect = redirect
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: params)
@@ -43,7 +48,7 @@ final class RangeOrigin: @unchecked Sendable {
         port = listener.port?.rawValue ?? 0
     }
 
-    var url: String { "http://127.0.0.1:\(port)/cchouse-base.tar.zst" }
+    var url: String { "http://127.0.0.1:\(port)\(Self.path)" }
 
     func stop() {
         listener.cancel()
@@ -71,6 +76,13 @@ final class RangeOrigin: @unchecked Sendable {
     }
 
     private func respond(_ c: NWConnection, header: String) {
+        let path = header.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+        if let redirect, path == Self.path {
+            lock.lock(); _requests.append(Request(path: path, range: nil, sent: 0)); lock.unlock()
+            let head = "HTTP/1.1 302 Found\r\nLocation: \(redirect)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            c.send(content: Data(head.utf8), contentContext: .finalMessage, isComplete: true, completion: .idempotent)
+            return
+        }
         let range = header.split(separator: "\r\n").dropFirst().compactMap { line -> String? in
             let parts = line.split(separator: ":", maxSplits: 1)
             guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "range" else { return nil }
@@ -90,7 +102,7 @@ final class RangeOrigin: @unchecked Sendable {
         // Only a full GET is cut short; a ranged one is the resumed transfer and runs to the end.
         let partial = range == nil
         let chunk = partial ? body.prefix(self.head) : body[from...]
-        lock.lock(); _requests.append(Request(range: range, sent: chunk.count)); lock.unlock()
+        lock.lock(); _requests.append(Request(path: path, range: range, sent: chunk.count)); lock.unlock()
         c.send(content: Data(head.utf8) + chunk, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
             if !partial { c.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent) }

@@ -24,7 +24,11 @@
     - spec 带出 `downloadPaused`。
   - `primaryTitle` 的按钮文字：有断点时为「继续下载」（原来是「继续」）；失败时为「重试」；暂停且无断点时为「重新下载」；其余情况不变。
 - **`UI/BaseSetupView.swift`**：`Facts` 增加 `downloadPaused`，`liveFacts` 从 `setup` 读取。View 本身不加任何分支判断。「其他来源」里的「重新下载」只调 `discardResume()`：丢弃断点、保持暂停，由用户再点主按钮开始（R1 P2）。
-- **测试钩子**：`BaseSetup.allowsLoopbackHTTPForTesting`（实例级，App 从不设置）只放行 `http://127.0.0.1`，让测试用本地 Range 源跑真实 URLSession 续传；其他 http 地址照旧拒绝。
+- **测试钩子**：`BaseSetup.allowsLoopbackHTTPForTesting`（实例级，`#if DEBUG`，Release 产物里没有）只放行 `http://127.0.0.1`，让测试用本地 Range 源跑真实 URLSession 续传；其他 http 地址照旧拒绝。`app/scripts/build-app.sh` 每次打包都跑 `scripts/check-release-test-hooks.sh`，Release 二进制里出现 cchouse 自己的 `*ForTesting` 符号就失败。
+- **重定向（R2）**：`BaseDownload` 实现 `willPerformHTTPRedirection`，每一跳只放行 https（官方资产 GitHub → https 对象存储照常）；非 https 跳转不跟随，取消传输，提示「下载地址跳转到了不安全的地址（非 HTTPS）」，不留断点、不置暂停。
+- **部分下载文件（R2）**：断点里记着 URLSession 的临时文件 `CFNetworkDownload_*.tmp`。`BaseResume.partialFile` 只认本进程临时目录下直接这一层、名字符合该格式的文件。丢弃断点、被新代拒收的迟到断点、同一次传输被新断点替换时删除对应文件；保存中的断点或正在续传的传输仍在用的文件不删。
+- **退出等待（R2）**：`cancel()` 记下尚未回调完成的传输；`AppModel.finishQuit` 通过 `whenCancelledTransfersSettle(timeout: 1)` 最多等 1 秒让断点落盘，超时照常退出；没有待定传输时同步完成，与原行为一致。
+- **布局守卫（R2）**：`setDownloadPaused` 写入或删除标记前调用 `AccountStore.ensureLayout()`；被拒时上报 `onLayoutRefusal`（弹「本次操作未保存」），不落盘，`downloadPaused` 保持与磁盘一致。
 - **docs/ux**
   - 矩阵加第 11 位 `downloadPaused`，每个 surface 2048 行，由测试生成；
   - 新增快照 `setup-page-paused`、`setup-sheet-paused`；
@@ -63,7 +67,8 @@
 ## 6. 代价
 - 用时：约 40 分钟墙钟（编码加本地测试）。
 - 兼容性：只新增一个 run/ 文件，旧版本会忽略它。「继续」改为「继续下载」是可见文案的变化，和失败提示里的说法保持一致。
-- 已知遗留：用「其他来源」下载后暂停并重启，会恢复官方 URL，镜像断点不参与按钮判断（R1 P2，另开 issue，本 PR 不修）。`BaseResume.receivedBytes` 读不出真实断点数据里的已下载字节（基线 `8f361ff` 起即如此，只影响续传首帧进度文字），同样另议。
+- R2 证据：重定向、丢弃删文件、退出等待、布局守卫各有先红后绿的 XCTest（真实 URLSession + 本地 Range 源，替身层面，非真机）；Release 符号检查先红（字段偏移在产物中）后绿。
+- 已知遗留：用「其他来源」下载后暂停并重启（#63），会恢复官方 URL，镜像断点不参与按钮判断（R1 P2，另开 issue，本 PR 不修）。`BaseResume.receivedBytes` 读不出真实断点数据里的已下载字节（基线 `8f361ff` 起即如此，只影响续传首帧进度文字），同样另议。
 - 已拍板（主控确认，写入 L1 冻结表与 `testFrozenDefaults`）：
   1. 丢弃断点时是否保持暂停（当前设计：保持，按钮「重新下载」）；
   2. 弹窗里同样显示「运行环境下载已暂停」，这是新增的冻结项。
