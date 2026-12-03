@@ -103,6 +103,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Arming gate for the gateway: closed the instant we enter `.stopping` (see NetGate).
     private let netGate: NetGate
     private var netGeneration: Int { netGate.current }
+    /// Proof for resuming the same fixed node after a failed first intent write, scoped to this revocation.
+    private var bindingRetry: (generation: Int, config: AccountConfig, secret: ProxySecret)?
     private var claudeRetry = 0
     private var healthTimer: Timer?
     private var statusTimer: Timer?
@@ -113,14 +115,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var holdForUser = false
     /// Which gateway callbacks belong to the current upstream (see GatewayArming).
     private var arming = GatewayArming()
-    let guest = GuestChannel()
+    let guest: GuestChannel
     lazy var terminal = TerminalSession(runtime: self)
 
     /// Called with OAuth URLs and guest clipboard changes; wired by AppModel.
     var onGuestEvent: ((AccountRuntime, GuestProtocol.Event) -> Void)?
 
-    init(config: AccountConfig, store: AccountStore, legacyClipboardDisabled: Bool = false, netGate: NetGate = .init()) {
+    init(config: AccountConfig, store: AccountStore, legacyClipboardDisabled: Bool = false, netGate: NetGate = .init(),
+         guest: GuestChannel? = nil) {
         self.netGate = netGate
+        self.guest = guest ?? GuestChannel()
         self.config = config
         self.id = config.id
         self.store = store
@@ -357,6 +361,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func closeAdmission() {
         admissionClosed = true
+        guest.setInteractionsAllowed(false)
         terminal.close()
         vmView?.setGuestMachine(nil)
     }
@@ -369,12 +374,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func beginOperation(_ kind: OperationKind) -> OperationPermit? {
         guard (kind == .upgrade ? upgradeAdmissionRefusal : lifecycleRefusal) == nil else { return nil }
         let permit = OperationPermit(kind: kind)
+        if kind == .upgrade { guest.setInteractionsAllowed(false) }
         operation = permit
         return permit
     }
 
     func finishOperation(_ permit: OperationPermit) {
-        if operation == permit { operation = nil }
+        guard operation == permit else { return }
+        if permit.kind == .upgrade, !admissionClosed { guest.setInteractionsAllowed(true) }
+        operation = nil
     }
 
     func requireStopped(_ permit: OperationPermit) throws {
@@ -454,6 +462,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guest.close()
         terminal.close()
         netGate.close()
+        bindingRetry = nil
         vm = nil
         folderPins = []
         vmView?.setGuestMachine(nil)
@@ -651,12 +660,31 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// 重试 button / retry loop: same node, fresh Xray, fresh credentials.
     func reconnectNow(userInitiated: Bool = true) {
-        guard netGate.acceptsTraffic, vmState == .running || vmState == .starting, mode == .fixedNode, bootedMode == .fixedNode else { return }
-        guard !store.bindingPending(id) else { pauseNetwork(); return }
-        if userInitiated { retryCount += 1; holdForUser = false }
-        guard let secret = try? store.secrets.load(id) else { lastError = "没有找到该账号的节点信息（\(store.secrets.kind.label)）"; return }
+        guard vmState == .running || vmState == .starting, mode == .fixedNode, bootedMode == .fixedNode else { return }
+        guard let secret = networkRetrySecret(userInitiated: userInitiated) else { return }
         pauseNetwork()
         connectNetwork(secret: secret, userInitiated: userInitiated)
+    }
+
+    func networkRetrySecret(userInitiated: Bool) -> ProxySecret? {
+        guard !store.bindingPending(id) else { pauseNetwork(); return nil }
+        let secret: ProxySecret
+        if netGate.acceptsTraffic {
+            guard let active = try? store.secrets.load(id) else {
+                lastError = "没有找到该账号的节点信息（\(store.secrets.kind.label)）"
+                return nil
+            }
+            secret = active
+        } else {
+            guard userInitiated, let proof = bindingRetry, proof.generation == netGeneration,
+                  lifecycleRefusal == nil, config == proof.config, (try? store.ensureLayout()) != nil,
+                  (try? store.load(id)) == proof.config, (try? store.secrets.load(id)) == proof.secret else { return nil }
+            secret = proof.secret
+            bindingRetry = nil
+            netGate.open()
+        }
+        if userInitiated { retryCount += 1; holdForUser = false }
+        return secret
     }
 
     /// One-shot waiters for the guest's next `clipboard_changed` (control `guest_clipboard_wait`).
@@ -746,10 +774,19 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
         // Revoke under NetGate's arm lock before pausing and before the first transaction write.
         // On error the old generation stays revoked even if a probe that was already queued returns.
+        let priorGeneration = netGeneration
+        let captureOriginal = mode == .fixedNode && netGate.acceptsTraffic
         netGate.close()
         pauseNetwork()
         upstream = nil
         reconnecting = false
+        if captureOriginal {
+            bindingRetry = (try? store.secrets.load(id)).map { (netGeneration, config, $0) }
+        } else if bindingRetry?.generation == priorGeneration {
+            bindingRetry?.generation = netGeneration
+        } else {
+            bindingRetry = nil
+        }
         try persistNodeBinding(secret: secret, node: node, probe: probe)
         guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
@@ -765,7 +802,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         updated.network = .fixedNode
         updated.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
         updated.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
-        try store.bindFixedNode(updated, secret: secret)
+        try store.bindFixedNode(updated, secret: secret) {
+            if $0 == .intentWritten { bindingRetry = nil }
+        }
         config = updated
     }
 
@@ -957,6 +996,17 @@ extension AccountRuntime: UpgradeHost {
 
     func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) {
         guard let permit = operation, permit.kind == .upgrade else { return done(RuntimeError("升级已取消")) }
+        // GuestExec opens a separate socket. Wait on the control writer before migration can access
+        // the guest, so a partially written interaction can finish its full frame first.
+        guest.afterPendingWrites { [weak self] in
+            guard let self, self.upgradeIsActive, self.operation == permit else {
+                return done(RuntimeError("升级已取消"))
+            }
+            self.ensureRunningForUpgrade(permit, done)
+        }
+    }
+
+    private func ensureRunningForUpgrade(_ permit: OperationPermit, _ done: @escaping (Error?) -> Void) {
         if vmState == .running && guest.isConnected { return done(nil) }
         if vmState == .stopping {
             stop(owner: permit) { [weak self] in self?.upgradeEnsureRunning(done) }
