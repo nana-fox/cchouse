@@ -175,8 +175,9 @@ final class AttachCwdTests: XCTestCase {
 final class BaseFreshnessTests: XCTestCase {
     let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64)
 
-    func testRecordedArchiveHashDecides() {
-        XCTAssertTrue(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: nil, installedArchiveSHA256: b, installedVersion: nil))
+    func testRecordedArchiveHashDecidesSameness() {
+        // A different archive without versions is a different source, never 「有新版」 (#47).
+        XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: nil, installedArchiveSHA256: b, installedVersion: nil))
         XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "9", installedArchiveSHA256: a.uppercased(), installedVersion: "1"))
     }
 
@@ -187,6 +188,40 @@ final class BaseFreshnessTests: XCTestCase {
         // Unknown either way: no banner (never nag on a guess).
         XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "", installedArchiveSHA256: nil, installedVersion: "0.1.1"))
         XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "0.2", installedArchiveSHA256: nil, installedVersion: nil))
+    }
+
+    /// #47: the version decides whether and which way to update; the digest only says same or different.
+    func testDifferentArchiveIsNotAnUpdateUnlessOfficialVersionIsGreater() {
+        func update(_ want: String?, _ have: String?, _ installed: String?) -> Bool {
+            BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: want,
+                                                  installedArchiveSHA256: installed, installedVersion: have)
+        }
+        XCTAssertTrue(update("13.20261201.1200", "13.20261101.1200", b), "older installed")
+        XCTAssertFalse(update("13.20261201.1200", "13.20261201.1200", a), "same version, same digest")
+        XCTAssertFalse(update("13.20261201.1200", "13.20261201.1200", b), "same version, different digest")
+        XCTAssertFalse(update("13.20261201.1200", "13.20261215.1200", b), "newer installed")
+        XCTAssertFalse(update(nil, "13.20261201.1200", b), "official version unknown")
+        XCTAssertFalse(update("13.20261201.1200", nil, b), "installed version unknown")
+    }
+
+    func testStatusSeparatesDirectionFromSource() {
+        func status(_ want: String?, _ have: String?, _ installed: String?) -> BaseFreshness.Status {
+            BaseFreshness.status(officialSHA256: a, officialVersion: want, installedArchiveSHA256: installed, installedVersion: have)
+        }
+        let v = "13.20261201.1200"
+        XCTAssertEqual(status(v, "13.20261101.1200", b), .updateAvailable)
+        XCTAssertEqual(status(v, "13.20261101.1200", nil), .updateAvailable)
+        XCTAssertEqual(status(v, v, a.uppercased()), .current)
+        XCTAssertEqual(status(v, "13.20261101.1200", a), .current, "same digest wins over a stale version label")
+        XCTAssertEqual(status(v, v, b), .differentSource)
+        XCTAssertEqual(status(v, v, nil), .current)
+        XCTAssertEqual(status(v, "13.20261215.1200", b), .installedNewer)
+        XCTAssertEqual(status(v, "13.20261215.1200", nil), .installedNewer)
+        for (want, have) in [(nil, v), ("", v), (v, nil), (v, ""), (nil, nil)] as [(String?, String?)] {
+            XCTAssertEqual(status(want, have, b), .differentSource)
+            XCTAssertEqual(status(want, have, nil), .current, "no digest, no version: never nag on a guess")
+        }
+        XCTAssertEqual(BaseFreshness.status(officialSHA256: "xyz", officialVersion: v, installedArchiveSHA256: b, installedVersion: "1"), .current)
     }
 
     func testNoValidOfficialHashMeansNoUpdate() {

@@ -85,16 +85,42 @@ public enum BaseUpgradePolicy {
 /// 「有新版运行环境」: does the runtime environment built into this app (Info.plist `CCHBaseURL` /
 /// `CCHBaseSHA256` / optional `CCHBaseVersion`) differ from the installed one?
 public enum BaseFreshness {
+    /// The installed base against the official one. The version decides whether and which way to update;
+    /// the archive digest only says whether the two are the same.
+    public enum Status: Equatable, Sendable {
+        /// Same archive, same version, or nothing certain to report.
+        case current
+        /// The official version is greater than the installed one: 「有新版运行环境」.
+        case updateAvailable
+        /// The installed version is greater than the official one.
+        case installedNewer
+        /// Archives differ, but the versions are equal or one is unknown: a different source, not an update.
+        case differentSource
+    }
+
     /// - installedArchiveSHA: recorded at install time (`base/.archive-sha256`); nil for folder imports
     ///   and bases installed before v0.1.2.
-    /// - Returns true only when the difference is certain: a recorded archive hash that differs from the
-    ///   official one, or (without a record) an official manifest version greater than the installed one.
+    public static func status(officialSHA256: String?, officialVersion: String?,
+                              installedArchiveSHA256: String?, installedVersion: String?) -> Status {
+        guard let official = officialSHA256.flatMap(BaseManifest.normalizeSHA256) else { return .current }
+        let installed = installedArchiveSHA256.flatMap(BaseManifest.normalizeSHA256)
+        if installed == official { return .current }
+        let differs = installed != nil
+        guard let want = officialVersion, !want.isEmpty, let have = installedVersion, !have.isEmpty else {
+            return differs ? .differentSource : .current
+        }
+        switch want.compare(have, options: .numeric) {
+        case .orderedDescending: return .updateAvailable
+        case .orderedAscending: return .installedNewer
+        case .orderedSame: return differs ? .differentSource : .current
+        }
+    }
+
+    /// True only for `.updateAvailable`: a certain, greater official version.
     public static func officialUpdateAvailable(officialSHA256: String?, officialVersion: String?,
                                                installedArchiveSHA256: String?, installedVersion: String?) -> Bool {
-        guard let official = officialSHA256.flatMap(BaseManifest.normalizeSHA256) else { return false }
-        if let installed = installedArchiveSHA256.flatMap(BaseManifest.normalizeSHA256) { return installed != official }
-        guard let want = officialVersion, !want.isEmpty, let have = installedVersion, !have.isEmpty else { return false }
-        return want.compare(have, options: .numeric) == .orderedDescending
+        status(officialSHA256: officialSHA256, officialVersion: officialVersion,
+               installedArchiveSHA256: installedArchiveSHA256, installedVersion: installedVersion) == .updateAvailable
     }
 }
 
