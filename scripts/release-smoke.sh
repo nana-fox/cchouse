@@ -30,7 +30,7 @@ trap 'exit 143' TERM HUP
 
 sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
 base_pin() {
-  python3 -I - "$1" <<'PY'
+  python3 -I - "$1" "$dmg" <<'PY'
 import plistlib
 import re
 import sys
@@ -44,8 +44,11 @@ if not isinstance(url, str) or not re.fullmatch(re.escape(root) + rf"({tag})/cch
     sys.exit("release-smoke: invalid official CCHBaseURL")
 if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
     sys.exit("release-smoke: invalid official CCHBaseSHA256")
-if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
-    sys.exit("release-smoke: invalid official CCHBaseVersion")
+if sys.argv[2]:
+    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
+        sys.exit("release-smoke: invalid official CCHBaseVersion")
+else:
+    version = ""
 print(url, digest.lower(), version, sep="\t")
 PY
 }
@@ -65,7 +68,7 @@ fi
 info="$app/Contents/Info.plist"
 pins="$(base_pin "$info")"
 IFS=$'\t' read -r url pin version <<<"$pins"
-archive="$work/current.tar.zst"
+archive="$work/${url##*/}"
 download "$url" "$archive" "$pin"
 
 if [ -n "$dmg" ]; then
@@ -74,7 +77,8 @@ if [ -n "$dmg" ]; then
   previous_archive="$archive"
   disposition=retained
   if [ "$previous_pin" != "$pin" ]; then
-    previous_archive="$work/previous.tar.zst"
+    mkdir "$work/previous"
+    previous_archive="$work/previous/${previous_url##*/}"
     download "$previous_url" "$previous_archive" "$previous_pin"
     disposition=updated
   fi
