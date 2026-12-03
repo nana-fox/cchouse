@@ -222,6 +222,23 @@ final class NodeWizard: ObservableObject {
 
     func retryDial() { resolveGen += 1; dial = .notNeeded; refreshDial() }
 
+    nonisolated static func probe(for proxy: ProxyProbe.Endpoint) -> ProxyProbe {
+        ProxyProbe(proxy: proxy, timeout: 15)
+    }
+
+    nonisolated static func checkConnectivity(probe: ProxyProbe, helper: URL?,
+                                              xrayDiagnostics: () -> [String] = { [] }) throws -> ProxyProbe.Result {
+        do {
+            return try probe.exitIP(helper: helper)
+        } catch let error as ProxyProbe.ProbeError {
+            guard case .nethelper(let failure) = error, failure.code == "upstream_connect_failed" else { throw error }
+            // Xray may have identified a TLS failure hidden behind a closed SOCKS stream.
+            let classified = NodeCheckReport.refine(error, xrayFailures: xrayDiagnostics())
+            guard classified as? ProxyProbe.ProbeError == error else { throw classified }
+            return try probe.exitIP(helper: helper)
+        }
+    }
+
     /// Runs the 3 checks through the node itself (temporary Xray child, every protocol). Never direct.
     /// 1. 连通: `cch-nethelper probe-exit` — a complete, certificate-verified TLS session through
     ///    the whole chain (Xray CONNECT success alone proves nothing).
@@ -241,11 +258,15 @@ final class NodeWizard: ObservableObject {
             let xray = XraySupervisor(logURL: logURL, pidfile: XraySupervisor.pidfile(runDir: runDir, owner: "wizard"))
             defer { xray.stop(); try? FileManager.default.removeItem(at: logURL) }
             func set(_ i: NodeCheckStep, _ s: StepState) { DispatchQueue.main.async { self?.steps[i.rawValue] = s } }
-            func fail(_ error: Error, during current: NodeCheckStep) {
+            func diagnostics() -> [String] {
                 usleep(150_000) // let Xray's last lines reach the classifier
-                let error = NodeCheckReport.refine(error, xrayFailures: xray.diagnostics)
+                return xray.diagnostics
+            }
+            func fail(_ error: Error, during current: NodeCheckStep) {
+                let hints = diagnostics()
+                let error = NodeCheckReport.refine(error, xrayFailures: hints)
                 let step = NodeCheckReport.step(for: error, during: current)
-                let note = NodeCheckReport.message(for: error, at: step, xrayDiagnostics: xray.diagnostics)
+                let note = NodeCheckReport.message(for: error, at: step, xrayDiagnostics: hints)
                 let label = NodeCheckReport.label(for: error)
                 DispatchQueue.main.async {
                     guard let self else { return }
@@ -259,12 +280,16 @@ final class NodeWizard: ObservableObject {
             } catch {
                 return fail(error, during: .connectivity)
             }
-            let probe = ProxyProbe(proxy: ep.probeEndpoint)
+            let probe = Self.probe(for: ep.probeEndpoint)
             let helper = Helpers.nethelper
             // Step 1 — a complete, certificate-verified TLS session through the chain (probe-exit).
             var ips: [String] = []
             var last: ProxyProbe.Result
-            do { last = try probe.exitIP(helper: helper) } catch { return fail(error, during: .connectivity) }
+            do {
+                last = try Self.checkConnectivity(probe: probe, helper: helper, xrayDiagnostics: diagnostics)
+            } catch {
+                return fail(error, during: .connectivity)
+            }
             ips.append(last.ip)
             set(.connectivity, .ok("\(last.latencyMs)ms"))
             // Step 2 — two more independent probe-exit runs: one stable, public exit.

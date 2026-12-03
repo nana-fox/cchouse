@@ -361,6 +361,28 @@ final class AccountStore {
         try finishBinding(intent, id: id)
     }
 
+    /// Only call after a stopped NAT guest's binding commits, or during startup recovery.
+    func cleanupStaleNATMarker(_ id: AccountID) {
+        guard DataLayout.check(paths.root) == nil else {
+            NSLog("cchouse: account \(id.rawValue) nat-marker cleanup refused by data layout")
+            return
+        }
+        let directory = open(paths.accountDir(id).path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let code: Int32
+        if directory >= 0 {
+            defer { close(directory) }
+            // The marker is empty by design. Leave unexpected contents and symlinks alone.
+            if unlinkat(directory, VMFactory.natMarkerDirectoryName, AT_REMOVEDIR) == 0 {
+                diskCheckpoint("natMarker.removed")
+                return
+            }
+            code = errno
+        } else {
+            code = errno
+        }
+        if code != ENOENT { NSLog("cchouse: account \(id.rawValue) nat-marker cleanup failed (errno \(code))") }
+    }
+
     func loadState() -> GlobalState {
         (try? JSONDecoder().decode(GlobalState.self, from: Data(contentsOf: paths.stateFile))) ?? GlobalState()
     }
@@ -958,16 +980,21 @@ final class AccountStore {
                     continue
                 }
             }
-            guard let state = upgradeState(id) else {
+            if let state = upgradeState(id) {
+                do {
+                    try rollbackUpgrade(id)
+                    if state == .committing { out.completed.append(id) } else { out.rolledBack.append(id) }
+                } catch {
+                    NSLog("cchouse: account \(id.rawValue) upgrade recovery failed: \(error)")
+                    out.failed.append((id, error))
+                    continue
+                }
+            } else {
                 cleanupUpgradeStaging(id)
-                continue
             }
-            do {
-                try rollbackUpgrade(id)
-                if state == .committing { out.completed.append(id) } else { out.rolledBack.append(id) }
-            } catch {
-                NSLog("cchouse: account \(id.rawValue) upgrade recovery failed: \(error)")
-                out.failed.append((id, error))
+            if let data = try? Data(contentsOf: paths.configFile(id)),
+               let config = try? AccountConfig.decode(data), config.id == id, config.network != .hostDirect {
+                cleanupStaleNATMarker(id)
             }
         }
         return out

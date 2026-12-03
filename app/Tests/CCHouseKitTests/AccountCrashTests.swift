@@ -209,6 +209,10 @@ final class AccountCrashTests: XCTestCase {
             try FileManager.default.removeItem(at: store.paths.efi(id))
         }
         let fm = FileManager.default
+        if operation == .bind || operation == .bindOffline {
+            let marker = store.paths.accountDir(id).appendingPathComponent("nat-marker")
+            try fm.createDirectory(at: marker, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
+        }
         if operation == .upgrade {
             try store.prepareUpgradeStaging(id) // exercise discarding an earlier backup workspace
         }
@@ -332,6 +336,8 @@ final class AccountCrashTests: XCTestCase {
         XCTAssertEqual(store.isFixedNodeLocked(id), expected.network == .fixedNode, "I3 persistent lock before load")
         let config = try AccountConfig.decode(Data(contentsOf: store.paths.configFile(id)))
         XCTAssertEqual(config.network, expected.network, "I3 recovered network mode")
+        XCTAssertEqual(fm.fileExists(atPath: account.appendingPathComponent("nat-marker").path),
+                       expected.network == .hostDirect, "NAT marker follows the recovered mode")
         if let original = expected.config { XCTAssertEqual(config, original, "I2 expected phase configuration") }
         XCTAssertEqual(config.baseVersion, expected.version, "I2 expected disk generation")
         XCTAssertEqual(config.baseDiskSHA256, digest(Data(("disk-" + expected.version).utf8)))

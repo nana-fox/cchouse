@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import Darwin
 import XCTest
@@ -14,7 +15,7 @@ final class GuestChannelAdmissionTests: XCTestCase {
     }
 
     private func checkTakeover(upgrade: Bool) throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-guest-admission-\(UUID())")
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-guest-admission-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
         try store.prepareDirectories()
@@ -35,9 +36,19 @@ final class GuestChannelAdmissionTests: XCTestCase {
         guest.send(started)
         var ready = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
         guard poll(&ready, 1, 2000) == 1 else { return XCTFail("First frame did not start") }
-        guest.send(.pasteText("queued ordinary input"))
+        var clipboardRetry: (model: AppModel, context: ClipboardPolicy.Context, dropped: XCTestExpectation)?
+        defer { clipboardRetry?.model.shutdownControl() }
         var drained: XCTestExpectation?
         if upgrade {
+            _ = NSApplication.shared
+            let model = try AppModel(paths: store.paths)
+            let context = ClipboardPolicy.Context(syncEnabled: true, appActive: true, windowKey: true,
+                                                  isSelectedAccount: true, browserVisible: true)
+            let dropped = expectation(description: "Dropped clipboard push completed")
+            model.sendHostClipboard(to: rt, context: context, changeCount: 1, text: { "queued clipboard" }) {
+                dropped.fulfill()
+            }
+            clipboardRetry = (model, context, dropped)
             let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
             let finished = expectation(description: "Upgrade continues after the started frame")
             drained = finished
@@ -55,6 +66,7 @@ final class GuestChannelAdmissionTests: XCTestCase {
             wait(for: [mainTurn], timeout: 2)
             rt.finishOperation(permit) // Reopening admission must not revive the queued frame.
         } else {
+            guest.send(.pasteText("queued ordinary input"))
             rt.closeAdmission()
             guest.send(.pasteText("new ordinary input")) { result in
                 if case .success = result { XCTFail("Quit admitted a new interaction") }
@@ -74,5 +86,19 @@ final class GuestChannelAdmissionTests: XCTestCase {
         }
         XCTAssertTrue(received == first + last, "The started frame and system traffic are complete, with queued input dropped")
         if let drained { wait(for: [drained], timeout: 2) }
+        if let retry = clipboardRetry {
+            wait(for: [retry.dropped], timeout: 2)
+            retry.model.sendHostClipboard(to: rt, context: retry.context, changeCount: 1,
+                                          text: { "queued clipboard" }, completion: nil)
+            let expected = try GuestProtocol.Request.clipboardSet("queued clipboard").line(id: "4")
+            var resend = Data()
+            while resend.count < expected.count {
+                guard poll(&ready, 1, 2000) == 1 else { return XCTFail("Unchanged clipboard was not resent after upgrade") }
+                let count = read(fds[1], &buffer, buffer.count)
+                guard count > 0 else { return XCTFail("Guest channel closed before clipboard retry") }
+                resend.append(buffer, count: count)
+            }
+            XCTAssertEqual(resend, expected)
+        }
     }
 }

@@ -1,0 +1,91 @@
+import CCHCore
+import XCTest
+@testable import CCHouseKit
+
+final class NodeWizardProbeTests: XCTestCase {
+    private let endpoint = ProxyProbe.Endpoint(ipv4: "127.0.0.1", port: 1)
+
+    func testWizardBudgetDoesNotChangeRuntimeProbe() throws {
+        try withHelper(replies: ["ok", "ok", "ok", "upstream_connect_failed", "ok"]) { helper, calls in
+            let wizard = NodeWizard.probe(for: endpoint)
+            _ = try NodeWizard.checkConnectivity(probe: wizard, helper: helper)
+            _ = try wizard.exitIP(helper: helper)
+            try wizard.dnsCheck(helper: helper)
+            XCTAssertThrowsError(try ProxyProbe(proxy: endpoint).run(helper: helper))
+            let actual = try readCalls(calls)
+            XCTAssertEqual(actual.map(\.command), ["probe-exit", "probe-exit", "probe-dns", "probe"])
+            XCTAssertEqual(actual.map(\.timeout), [15_000, 15_000, 15_000, 10_000])
+        }
+    }
+
+    func testWizardRetriesOnlyExactUpstreamConnectFailureAndOnlyOnce() throws {
+        let upstream = "upstream_connect_failed"
+        let cases: [(replies: [String], diagnostics: [String], finalCode: String?, attempts: Int)] = [
+            ([upstream, "ok"], [], nil, 2),
+            ([upstream, upstream], [], upstream, 2),
+            ([upstream, "proxy_auth_failed"], [], "proxy_auth_failed", 2),
+            (["proxy_auth_failed"], [], "proxy_auth_failed", 1),
+            (["tls_handshake_failed"], [], "tls_handshake_failed", 1),
+            (["dns_hijack_fake_ip"], [], "dns_hijack_fake_ip", 1),
+            (["upstream_unreachable"], [], "upstream_unreachable", 1),
+            ([upstream], ["TLS handshake failed"], "tls_handshake_failed", 1),
+        ]
+        for scenario in cases {
+            try withHelper(replies: scenario.replies) { helper, calls in
+                let result = Result {
+                    try NodeWizard.checkConnectivity(probe: NodeWizard.probe(for: endpoint), helper: helper,
+                                                     xrayDiagnostics: { scenario.diagnostics })
+                }
+                switch result {
+                case .success(let probe):
+                    XCTAssertNil(scenario.finalCode)
+                    XCTAssertEqual(probe.ip, "203.0.113.42")
+                case .failure(let error):
+                    guard case .nethelper(let failure)? = error as? ProxyProbe.ProbeError else {
+                        return XCTFail("Unexpected probe error: \(error)")
+                    }
+                    XCTAssertEqual(failure.code, scenario.finalCode, "\(scenario.replies)")
+                }
+                let actual = try readCalls(calls)
+                XCTAssertEqual(actual.map(\.command), Array(repeating: "probe-exit", count: scenario.attempts))
+                XCTAssertEqual(actual.map(\.timeout), Array(repeating: 15_000, count: scenario.attempts))
+            }
+        }
+    }
+
+    // The test executable records the nethelper wire request and returns controlled results.
+    private func withHelper(replies: [String], run: (URL, URL) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-wizard-probe-\(UUID())")
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let helper = root.appendingPathComponent("nethelper")
+        let calls = root.appendingPathComponent("calls")
+        let responses = replies.enumerated().map { index, reply in
+            reply == "ok"
+                ? "\(index + 1)) printf '%s' '{\"ip\":\"203.0.113.42\"}'; exit 0 ;;"
+                : "\(index + 1)) printf '%s' '{\"error_code\":\"\(reply)\"}' >&2; exit 1 ;;"
+        }.joined(separator: "\n")
+        let script = """
+        #!/bin/sh
+        request=$(cat)
+        printf '%s %s\\n' "$1" "$request" >> '\(calls.path)'
+        case $(wc -l < '\(calls.path)' | tr -d ' ') in
+        \(responses)
+        esac
+        exit 2
+        """
+        try script.write(to: helper, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        try run(helper, calls)
+    }
+
+    private func readCalls(_ url: URL) throws -> [(command: String, timeout: Int)] {
+        try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map { line in
+            let parts = line.split(separator: " ", maxSplits: 1)
+            let payload = try XCTUnwrap(parts.last)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+            return (String(parts[0]), try XCTUnwrap(request["timeout_ms"] as? Int))
+        }
+    }
+}

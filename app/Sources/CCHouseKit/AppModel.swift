@@ -776,14 +776,24 @@ final class AppModel: ObservableObject {
     func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
         guard rt.lifecycleRefusal == nil else { completion?(); return }
         let pb = NSPasteboard.general
-        switch clipboard.hostPush(for: rt.id, context: context(for: rt), guestConnected: rt.guest.isConnected,
-                                  changeCount: pb.changeCount, text: { pb.string(forType: .string) }) {
+        sendHostClipboard(to: rt, context: context(for: rt), changeCount: pb.changeCount,
+                          text: { pb.string(forType: .string) }, completion: completion)
+    }
+
+    func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, changeCount: Int,
+                           text: () -> String?, completion: (() -> Void)?) {
+        switch clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
+                                  changeCount: changeCount, text: text) {
         case .none:
             completion?()
         case .tooLarge:
             showToast("剪贴板内容编码后超过 1 MiB，未同步到账号环境"); completion?()
         case .send(let req):
-            rt.guest.send(req, timeout: 2) { _ in completion?() }
+            let id = rt.id
+            rt.guest.send(req, timeout: 2) { [weak self] result in
+                if case .failure = result { self?.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
+                completion?()
+            }
         }
     }
 

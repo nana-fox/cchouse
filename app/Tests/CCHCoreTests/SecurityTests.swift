@@ -609,7 +609,9 @@ final class ClipboardBridgeTests: XCTestCase {
 
     func testGuestWriteIsNotEchoed() {
         var b = ClipboardBridge()
+        XCTAssertEqual(push(&b, id, change: 8), .send(.clipboardSet("host secret")))
         b.guestWrote(id, changeCount: 9)
+        b.hostPushFailed(for: id, changeCount: 8)
         XCTAssertEqual(push(&b, id, change: 9), .none)
     }
 

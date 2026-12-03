@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import CryptoKit
 import Darwin
@@ -91,8 +92,11 @@ final class AccountSafetyTests: XCTestCase {
     }
 
     private func caseSensitiveFixture() throws -> AccountStore {
-        guard let mount = ProcessInfo.processInfo.environment["CCH_CASE_SENSITIVE_ROOT"] else {
-            throw XCTSkip("Set CCH_CASE_SENSITIVE_ROOT to an isolated case-sensitive APFS mount")
+        let env = ProcessInfo.processInfo.environment
+        let requirement = "Set CCH_CASE_SENSITIVE_ROOT to an isolated case-sensitive APFS mount"
+        guard let mount = env["CCH_CASE_SENSITIVE_ROOT"], !mount.isEmpty else {
+            if env["CI"] == "1" || env["CI"] == "true" { throw RuntimeError(requirement) }
+            throw XCTSkip(requirement)
         }
         return try fixture(parent: mount)
     }
@@ -305,6 +309,71 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
+    func testStoppedNATBindingRemovesMarkerAfterCommit() throws {
+        let store = try fixture()
+        try store.save(config(.hostDirect))
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        let marker = store.paths.accountDir(id).appendingPathComponent("nat-marker")
+        let fm = FileManager.default
+        try fm.createDirectory(at: marker, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
+        var bindingCommitted = false
+        store.diskCheckpoint = { point in
+            if point == "node.cleanup" {
+                bindingCommitted = true
+                XCTAssertTrue(fm.fileExists(atPath: marker.path), "Keep the marker through binding commit")
+            }
+        }
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try rt.applyNewNode(secret: secret, node: try NodeURI.parse(secret.exit).get(), probe: nil)
+
+        XCTAssertTrue(bindingCommitted)
+        XCTAssertEqual(try store.load(id).network, .fixedNode)
+        XCTAssertFalse(fm.fileExists(atPath: marker.path))
+    }
+
+    func testStartupRemovesStaleNATMarkersOnlyForNonNATAccounts() throws {
+        for network in [NetworkMode.fixedNode, .offline, .hostDirect] {
+            let store = try fixture()
+            try store.save(config(network))
+            let marker = store.paths.accountDir(id).appendingPathComponent("nat-marker")
+            let fm = FileManager.default
+            try fm.createDirectory(at: marker, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
+
+            let model = try AppModel(paths: store.paths)
+            defer { model.shutdownControl() }
+            XCTAssertEqual(model.selected?.config.network, network)
+            XCTAssertEqual(fm.fileExists(atPath: marker.path), network == .hostDirect, network.rawValue)
+        }
+    }
+
+    func testNATMarkerCleanupFailureLeavesCommittedBindingUsableAndRetriesAtStartup() throws {
+        let store = try fixture()
+        try store.save(config(.hostDirect))
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        let fm = FileManager.default
+        let marker = store.paths.accountDir(id).appendingPathComponent("nat-marker")
+        try fm.createDirectory(at: marker, withIntermediateDirectories: false)
+        let unexpectedFile = marker.appendingPathComponent("keep")
+        let bytes = Data("unexpected contents".utf8)
+        try bytes.write(to: unexpectedFile)
+
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try rt.applyNewNode(secret: secret, node: try NodeURI.parse(secret.exit).get(), probe: nil)
+        XCTAssertEqual(rt.config.network, .fixedNode)
+        XCTAssertFalse(store.bindingPending(id))
+        XCTAssertEqual(try store.secrets.load(id), secret)
+        XCTAssertEqual(try Data(contentsOf: unexpectedFile), bytes)
+
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: unexpectedFile), bytes)
+        try fm.removeItem(at: unexpectedFile)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        XCTAssertEqual(model.selected?.config.network, .fixedNode)
+        XCTAssertNil(model.dialog)
+        XCTAssertFalse(fm.fileExists(atPath: marker.path))
+    }
+
     func testBindingRecoversAtEachDurableCheckpoint() throws {
         enum ForcedExit: Error { case synthetic }
         for previous in [NetworkMode.hostDirect, .offline] {
@@ -403,8 +472,11 @@ final class AccountSafetyTests: XCTestCase {
     }
 
     func testControlSocketRefusesPTYSSHAndAnApprovedShareDuringUpgrade() async throws {
+        _ = NSApplication.shared
         let store = try fixture()
-        try store.save(config(.offline))
+        try store.save(config(.offline, version: "13.20260101.1200"))
+        try Data("old disk".utf8).write(to: store.paths.disk(id))
+        try installBase(store, disk: "new disk", efi: "new EFI", version: "13.20260102.1200")
         let model = try AppModel(paths: store.paths)
         defer { model.shutdownControl() }
         let rt = try XCTUnwrap(model.selected)
@@ -422,14 +494,31 @@ final class AccountSafetyTests: XCTestCase {
         let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
         let attach = ControlRequest.attach(id, cols: 80, rows: 24, cwd: nil, exec: [], share: .skip)
         let share = ControlRequest.attach(id, cols: 80, rows: 24, cwd: project.path, exec: [], share: .allow(folder.identity))
-        for request in [ControlRequest.start(id), .sshProxy(id), attach, share] {
-            let response = try await Self.control(request, socket: socket)
-            XCTAssertFalse(response.ok)
-            XCTAssertEqual(response.code, "busy", request.cmd)
+        let requests = [ControlRequest.start(id), .sshProxy(id), attach, share]
+        for phase in ["before swap", "swapped"] {
+            if phase == "swapped" {
+                rt.upgradeAdopt(try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id)))
+                XCTAssertEqual(store.upgradeState(id), .swapped)
+            }
+            let configAtPhase = try Data(contentsOf: store.paths.configFile(id))
+            for request in requests {
+                let response = try await Self.control(request, socket: socket)
+                XCTAssertFalse(response.ok)
+                XCTAssertEqual(response.code, "busy", "\(phase): \(request.cmd)")
+                XCTAssertEqual(response.error, "正在升级环境，请等待完成后再操作", "\(phase): \(request.cmd)")
+            }
+            XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configAtPhase)
+            XCTAssertEqual(rt.vmState, .stopped)
         }
-        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configBefore)
-        XCTAssertEqual(rt.vmState, .stopped)
+        rt.upgradeBlock("模拟升级回滚失败")
         rt.finishOperation(permit)
+        for request in requests {
+            let response = try await Self.control(request, socket: socket)
+            XCTAssertEqual(response.code, "busy", request.cmd)
+            XCTAssertEqual(response.error, "该账号升级回滚失败，已停用：请重启 cchouse 让它再次尝试回滚", request.cmd)
+        }
+        try store.rollbackUpgrade(id)
+        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configBefore)
     }
 
     private nonisolated static func control(_ request: ControlRequest, socket path: String) async throws -> ControlResponse.Parsed {

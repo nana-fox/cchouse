@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory(prefix='cch-ci-native-') as name:
     tools = work / 'bin'
     tools.mkdir()
     log = work / 'calls'
+    mounts = work / 'mounts'
     stub = tools / 'dispatch'
     stub.write_text('''#!/usr/bin/env python3
 import json, os, sys
@@ -45,25 +46,39 @@ elif tool == 'cargo' or tool == 'swift':
         assert os.environ.get('RUSTFLAGS') == '-D warnings'
         assert os.environ.get('CARGO_PROFILE_RELEASE_STRIP') == 'none'
         assert 'CARGO_ENCODED_RUSTFLAGS' not in os.environ
-    elif os.environ.get('TEST_SWIFT_FAIL') == '1':
-        sys.exit(9)
-    elif '--filter' in sys.argv and os.environ.get('TEST_SKIP_APP_BASE') != '1':
-        assert Path(os.environ['CCH_OFFICIAL_BASE_ARCHIVE']).is_file()
-        assert len(os.environ['CCH_OFFICIAL_BASE_SHA256']) == 64
-        print("Test Case '-[CCHouseKitTests.BaseInstallerTests testOfficialArchiveInstallsSparse]' passed (1.0 seconds).")
+    else:
+        if sys.argv[1] == 'test' and sys.argv[sys.argv.index('--package-path') + 1] == 'app' and '--filter' not in sys.argv:
+            path = Path(os.environ['CCH_CASE_SENSITIVE_ROOT'])
+            (path / 'alias').write_text('lower')
+            (path / 'Alias').write_text('upper')
+            assert (path / 'alias').read_text() == 'lower'
+            with open(os.environ['TEST_MOUNTS'], 'a') as stream:
+                stream.write(str(path) + '\\n')
+        if os.environ.get('TEST_SWIFT_FAIL') == '1':
+            sys.exit(9)
+        if '--filter' in sys.argv and os.environ.get('TEST_SKIP_APP_BASE') != '1':
+            assert Path(os.environ['CCH_OFFICIAL_BASE_ARCHIVE']).is_file()
+            assert len(os.environ['CCH_OFFICIAL_BASE_SHA256']) == 64
+            print("Test Case '-[CCHouseKitTests.BaseInstallerTests testOfficialArchiveInstallsSparse]' passed (1.0 seconds).")
 ''')
     stub.chmod(0o755)
     for tool in ('uname', 'cargo', 'swift'):
         (tools / tool).symlink_to(stub.name)
-    env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log),
+    env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log), TEST_MOUNTS=str(mounts),
                CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='')
     env.pop('CCH_GATEWAY_LIB_DIR', None)
     env.pop('CCH_NETHELPER', None)
+    env.pop('CCH_CASE_SENSITIVE_ROOT', None)
 
     def run(mode, expected=0, **extra):
         log.write_text('')
+        mounts.write_text('')
         result = subprocess.run(['bash', native, mode], env=dict(env, **extra), capture_output=True, text=True)
         assert result.returncode == expected, result.stderr
+        volume_paths = mounts.read_text().splitlines()
+        if mode == 'test' and expected in (0, 9):
+            assert len(volume_paths) == 1, 'App tests need one isolated APFS volume'
+        assert all(not Path(volume).parent.exists() for volume in volume_paths), 'Temporary APFS mount was not cleaned'
         return [json.loads(line) for line in log.read_text().splitlines()]
 
     def assert_swift(call, package):
