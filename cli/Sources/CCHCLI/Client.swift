@@ -20,7 +20,7 @@ public enum ClientError: Error, CustomStringConvertible {
 public final class ControlConnection {
     public let fd: Int32
 
-    public init(path: String) throws {
+    public init(path: String, expectedPeerPID: pid_t? = nil) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ClientError.io("socket: \(String(cString: strerror(errno)))") }
         var addr = sockaddr_un()
@@ -38,16 +38,24 @@ public final class ControlConnection {
             if e == ENOENT || e == ECONNREFUSED { throw ClientError.notRunning }
             throw ClientError.io("连接 \(path) 失败：\(String(cString: strerror(e)))")
         }
+        if let expectedPeerPID {
+            var peer = pid_t()
+            var size = socklen_t(MemoryLayout<pid_t>.size)
+            guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) == 0, peer == expectedPeerPID else {
+                close(fd)
+                throw ClientError.io("control.sock does not belong to the candidate App")
+            }
+        }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         self.fd = fd
     }
 
     /// Tries each candidate path; `ClientError.notRunning` when none listens.
-    public static func open(candidates: [String]) throws -> ControlConnection {
+    public static func open(candidates: [String], expectedPeerPID: pid_t? = nil) throws -> ControlConnection {
         var last: Error = ClientError.notRunning
         for p in candidates {
-            do { return try ControlConnection(path: p) } catch { last = error }
+            do { return try ControlConnection(path: p, expectedPeerPID: expectedPeerPID) } catch { last = error }
         }
         throw last
     }

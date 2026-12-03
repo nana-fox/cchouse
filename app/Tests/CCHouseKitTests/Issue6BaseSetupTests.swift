@@ -119,7 +119,7 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertTrue(src.contains(".keyboardShortcut(.cancelAction)"))
         XCTAssertEqual(src.components(separatedBy: ".keyboardShortcut(.cancelAction)").count - 1, 1, "only the close button takes Esc")
         XCTAssertTrue(src.contains("SetupScreenSpec.cancelTitle"))
-        // No footnotes at all: nothing on the page can say 「关闭此窗口」 (AGENTS.md UI §3).
+        // No footnotes at all: nothing on the page can say 「关闭此窗口」 (docs/ux/README.md §1).
         for gone in ["关闭此窗口", "断点继续", "不会改动现有数据", "SetupSteps", "intro"] {
             XCTAssertFalse(src.contains(gone), gone)
         }

@@ -1,0 +1,8 @@
+# Exact existing regular paths only. Changes to this list require heavy review.
+# README files and screenshots below are documentation and are not staged in the DMG.
+README.md
+README.en.md
+docs/design-demo.html
+docs/screenshots/overview.png
+docs/screenshots/terminal.png
+docs/releases/耗时.md

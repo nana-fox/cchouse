@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-python3 -I - "$ROOT" <<'PY'
+python3 -u -I - "$ROOT" <<'PY'
 import hashlib
 import json
 import os
@@ -11,16 +11,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 source = Path(sys.argv[1])
 commit = "1" * 40
 tag = "v0.1.7"
 name = f"cchouse-{tag}-arm64.dmg"
 digest = hashlib.sha256(b"dmg stapled").hexdigest()
-assets = [name, "SHA256SUMS", "release-smoke.log", "release-acceptance.json", "m1-gate.md"]
+assets = [name, "SHA256SUMS"]
 
 fixture = r'''#!/usr/bin/env python3
-import json, os, shutil, sys
+import hashlib, json, os, shutil, signal, sys
 from pathlib import Path
 
 tool, *args = [Path(sys.argv[0]).name, *sys.argv[1:]]
@@ -30,6 +32,7 @@ state = json.loads(state_path.read_text())
 commit, oid = "1" * 40, "2" * 40
 tag = os.environ["TEST_TAG"]
 ref = f"refs/tags/{tag}"
+promotion_ref = "refs/notes/cchouse-latest-lock"
 with open(os.environ["EVENTS"], "a") as out:
     print(json.dumps([tool, *args]), file=out)
 
@@ -52,6 +55,8 @@ if tool == "git":
     elif args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
         moved = case == "not-main" or (case == "main-moved-before-tag" and state["fetches"] == 2)
         print("3" * 40 if moved else commit)
+    elif args == [f"show", f"{'4' * 40}:app/Resources/Info.plist"]:
+        print(Path("app/Resources/Info.plist").read_text())
     elif args == ["rev-parse", "--verify", ref]:
         if state["local"]:
             print(oid)
@@ -61,6 +66,18 @@ if tool == "git":
         print("https://github.com/" + ("fixture/elsewhere" if case == "wrong-origin" else "nana-fox/cchouse.git"))
     elif args == ["show-ref", "--verify", "--quiet", ref]:
         sys.exit(0 if state["local"] else 1)
+    elif args == ["ls-remote", "--exit-code", "--refs", "origin", promotion_ref]:
+        if state.get("promotion_lock"):
+            print(f"{state['promotion_lock']}\t{promotion_ref}")
+        else:
+            sys.exit(2)
+    elif args == ["push", "--no-follow-tags", f"--force-with-lease={promotion_ref}:", "origin", f"{oid}:{promotion_ref}"]:
+        if state.get("promotion_lock"):
+            sys.exit(1)
+        save(promotion_lock=oid)
+    elif args == ["push", "--no-follow-tags", f"--force-with-lease={promotion_ref}:{oid}", "origin", f":{promotion_ref}"]:
+        assert state["promotion_lock"] == oid
+        save(promotion_lock=None)
     elif args == ["ls-remote", "--exit-code", "--tags", "--refs", "origin", ref]:
         if state["remote"]:
             wrong = case == "wrong-tag-after-push" and not state.get("read_pushed_tag")
@@ -113,16 +130,29 @@ elif tool == "gh":
                 print(f'42\t{str(state["draft"]).lower()}\ttrue')
         elif args[3] == "repos/nana-fox/cchouse/releases/latest":
             promoted_tag = case == "newer-latest" or (case == "latest-moved-before-promotion" and state["draft"])
-            print("v0.1.10" if promoted_tag else "v0.1.6")
+            print(tag if case == "equal-latest" else
+                  "v0.1.10" if promoted_tag or state.get("latest_during_notes") else "v0.1.6")
         elif args[3:] == ["repos/nana-fox/cchouse/releases/42", "--jq", ".body"]:
             body = state["notes"]
+            if case == "latest-during-notes":
+                save(latest_during_notes=True)
             print(body.replace("Release fixture", "Altered fixture") if case == "notes-readback" else body)
         elif args[3:6] == ["--method", "DELETE", "repos/nana-fox/cchouse/releases/42"]:
             assert state["draft"] and not state["public"]
+            if case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume"):
+                sys.exit(1)
+            shutil.rmtree(state_path.parent / "uploaded")
             save(draft=False)
+        elif args[3:5] == ["repos/nana-fox/cchouse/releases/42/assets", "--jq"]:
+            for path in (state_path.parent / "uploaded").iterdir():
+                if args[-1] == ".[].name":
+                    print(path.name)
+                else:
+                    print(f"{path.name}\tsha256:{hashlib.sha256(path.read_bytes()).hexdigest()}\tuploaded")
         elif args[3:6] == ["--method", "PATCH", "repos/nana-fox/cchouse/releases/42"]:
             latest = "false" if "-" in tag else "true"
             assert args[6:10] == ["-F", "draft=false", "-f", f"make_latest={latest}"] and state["draft"]
+            assert latest != "true" or state["promotion_lock"] == oid
             if case == "promotion-fails":
                 sys.exit(1)
             save(draft=False, public=True)
@@ -136,9 +166,8 @@ elif tool == "gh":
         if args[1] == "create":
             assert args[3:5] == ["--verify-tag", "--draft"]
             assert ("--prerelease" in args) == ("-" in tag)
-            paths = [Path(p) for p in args[-7:-2]]
-            assert [p.name for p in paths] == [f"cchouse-{tag}-arm64.dmg", "SHA256SUMS", "release-smoke.log",
-                                               "release-acceptance.json", "m1-gate.md"]
+            paths = [Path(p) for p in args[-4:-2]]
+            assert [p.name for p in paths] == [f"cchouse-{tag}-arm64.dmg", "SHA256SUMS"]
             upload_dir = state_path.parent / "uploaded"
             upload_dir.mkdir()
             for path in paths:
@@ -146,7 +175,10 @@ elif tool == "gh":
             body = Path(args[args.index("--notes-file") + 1]).read_text()
             assert body.startswith("## Release fixture\n") and body.strip().endswith("-->")
             save(draft=True, notes=body)
-            if case == "upload-fails":
+            if case == "recovery-kill" and not state.get("resume"):
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit(1)
+            if case == "upload-fails" or (case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume")):
                 sys.exit(1)
         elif args[1] == "download":
             assert state["draft"] and not state["public"]
@@ -190,7 +222,11 @@ elif tool == "codesign":
                 sys.exit(1)
 elif tool == "xcrun":
     if args[:2] == ["notarytool", "submit"]:
-        assert args[3:] == ["--keychain-profile", "fixture-notary", "--wait"]
+        assert args[3:] == ["--keychain-profile", "fixture-notary", "--output-format", "json"]
+        assert Path(args[2]).read_bytes() == b"dmg"
+        print(json.dumps({"id": "12345678-1234-1234-1234-123456789abc"}))
+    elif args[:2] == ["notarytool", "info"]:
+        print(json.dumps({"id": args[2], "status": "Accepted"}))
     elif args[:2] == ["stapler", "staple"]:
         with open(args[2], "ab") as image:
             image.write(b" stapled")
@@ -214,9 +250,9 @@ else:
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
-    for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust"):
+    for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust", "docs/releases"):
         (root / directory).mkdir(parents=True)
-    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh"):
+    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh", "release-network.py"):
         shutil.copy2(source / "scripts" / name_, root / "scripts")
     for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         (root / notice).touch()
@@ -239,6 +275,15 @@ with tempfile.TemporaryDirectory() as temp:
     runner.chmod(0o755)
     for tool in ("git", "gh", "codesign", "hdiutil", "xcrun", "spctl", "lipo", "ditto", "rustc"):
         (runner.parent / tool).symlink_to(runner)
+    script("scripts/release-tier.sh", r'''
+tier=heavy
+case "$CASE" in light-*) tier=light ;; esac
+if [ "$#" = 4 ]; then
+  [ "$3" = --tier ] && [ "$4" = heavy ]
+  tier=heavy
+fi
+printf '{"tier":"%s","reason":"fixture","previous_tag":"v0.1.6","previous_commit":"4444444444444444444444444444444444444444"}\n' "$tier"
+''')
     script("scripts/with-case-sensitive-apfs.sh", '''
 [[ "$1 $2 $3 $4" == 'swift test --package-path app' ]]
 exec "$@"
@@ -246,7 +291,11 @@ exec "$@"
     script("tools/swift", '''
 [ "$CCH_NETHELPER" = "$CCH_GATEWAY_LIB_DIR/cch-nethelper" ] && [ -x "$CCH_NETHELPER" ]
 [[ "$CCHOUSE_HOME" == /tmp/cch-release-build.*/test-home ]]
-echo reached-tests
+if [ "$1" = package ]; then
+  echo cleaned-swift-products
+else
+  echo reached-tests
+fi
 ''')
     script("tools/cargo", '''
 [[ "$*" == *"build --manifest-path "* && "$*" == *"--locked --release --target aarch64-apple-darwin"* ]]
@@ -274,6 +323,9 @@ test -x "$CCH_GATEWAY_LIB_DIR/cch-nethelper"
 app=app/build/cchouse.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources/bin"
 cp app/Resources/Info.plist "$app/"
+if [ -n "$CCH_RELEASE_VERSION" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CCH_RELEASE_VERSION" "$app/Info.plist"
+fi
 touch "$app/MacOS/cchouse" "$app/Resources/bin/"{cch,cch-nethelper,xray}
 if [ "$CASE" = stale-commit ]; then
   /usr/libexec/PlistBuddy -c 'Set :CCHGitCommit 1111111' "$app/Info.plist"
@@ -283,9 +335,19 @@ if [ "$CASE" = wrong-bundle ]; then
 fi
 ''')
     script("scripts/release-smoke.sh", '''
+if [ "$1" = --dmg ]; then
+  [[ "$CASE" == light-* ]] || exit 99
+  [ -f "$2" ] && [ -f "$4" ]
+  if [ "$CASE" = light-duplicate ]; then
+    printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_LIGHT_RECEIPT:1}" >"$6"
+  else
+    printf '%s\n' "$MOCK_LIGHT_RECEIPT" >"$6"
+  fi
+  echo "PASS previous official base: retained"
+  exit 0
+fi
 test -f "$1/Contents/Info.plist"
 [ "$#" -eq 1 ]
-[ ! -e "$FINAL_OUT" ]
 echo "PASS fresh"
 [ "$CASE" != smoke-fails ]
 echo "PASS outdated fixture"
@@ -294,13 +356,14 @@ echo "PASS retain"
 echo "PASS testOfficialArchiveInstallsSparse"
 ''')
 
-    def run(case, publish=False, evidence=True, wait_for_m1=True, version_tag=tag, **overrides):
+    def run(case, publish=False, evidence=True, wait_for_m1=True, version_tag=tag, recovery_mode=None, **overrides):
         shutil.rmtree(root / "app/build", ignore_errors=True)
         shutil.rmtree(root / "staged.app", ignore_errors=True)
         area = root / case
         area.mkdir()
         state = area / "state.json"
-        state.write_text(json.dumps(dict(local=case == "local", remote=case == "remote", draft=False, public=False)))
+        state.write_text(json.dumps(dict(local=case == "local", remote=case == "remote", draft=False, public=False,
+                                         promotion_lock="9" * 40 if case == "promotion-lock-held" else None)))
         events = area / "events.jsonl"
         events.touch()
         output = area / "output"
@@ -312,8 +375,14 @@ echo "PASS testOfficialArchiveInstallsSparse"
             notes.write_text("private hostname under /Users/" + "fixture-notes-user/ secret checkout\n")
         else:
             notes.write_text("## Release fixture\n\n- Tested candidate\n")
+        base = dict(archive_sha256=info["CCHBaseSHA256"], version=info["CCHBaseVersion"])
+        smoke = dict(dmg_sha256=digest, app_commit=commit, base=base, previous_base=dict(base),
+                     kind="official-base-installer-model-smoke",
+                     scenarios=dict(fresh_base_install="pass", previous_official_base="retained"))
         if evidence:
             proof.mkdir(mode=0o700)
+        report = data = None
+        if evidence and not case.startswith("light-"):
             evidence_commit = "3" * 40 if case == "wrong-evidence-commit" else commit
             evidence_digest = "c" * 64 if case == "wrong-digest" else digest
             verdict = {"blocked-result": "BLOCKED", "failed-result": "FAIL"}.get(case, "PASS")
@@ -331,22 +400,25 @@ echo "PASS testOfficialArchiveInstallsSparse"
                         base_archive_sha256=evidence_base, base_version=base_version, base_disk_sha256=disk_sha)
             if case == "incomplete-evidence":
                 del data["verdict"]
-            if case != "missing-report":
-                (proof / "m1-result.md").write_text(report if case != "altered-report" else report + "changed")
-            (proof / "m1-result.json").write_text(json.dumps(data))
-            (proof / "m1-result.json").chmod(0o600)
-            for scenario in ("fresh-install", "previous-base-upgrade"):
-                if scenario == "previous-base-upgrade" and case == "missing-screenshots":
-                    continue
-                shots = proof / scenario
-                shots.mkdir()
-                (shots / "01 screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        if case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg"):
+            if case == "light-wrong-pin":
+                smoke["previous_base"]["archive_sha256"] = "e" * 64
+            elif case == "light-wrong-dmg":
+                smoke["dmg_sha256"] = "e" * 64
+            else:
+                del smoke["scenarios"]["previous_official_base"]
+        if case == "light-success" and evidence:
+            # Even a stale external file with the old valid schema must be ignored.
+            external = (proof / "release-smoke.json")
+            external.write_text('{"caller_supplied":true}')
+            external.chmod(0o600)
+        source_version = "0.1.6" if case.startswith("light-") else version_tag[1:]
         (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(
-            dict(info, CFBundleShortVersionString=version_tag[1:])))
+            dict(info, CFBundleShortVersionString=source_version)))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
-                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"))
+                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_LIGHT_RECEIPT=json.dumps(smoke))
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
         flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case == "explicit" else [])
@@ -354,16 +426,83 @@ echo "PASS testOfficialArchiveInstallsSparse"
             flags += ["--notes-file", notes]
         command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags]
         if publish and wait_for_m1:
-            master, terminal = os.openpty()
-            try:
-                os.write(master, b"\n")
-                result = subprocess.run([*command, "--wait-for-m1"], stdin=terminal, env=env,
-                                        text=True, capture_output=True, timeout=30)
-            finally:
-                os.close(master)
-                os.close(terminal)
-        else:
-            result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30)
+            command += ["--wait-for-m1", "--evidence-timeout", "8" if case == "late-evidence" else "1"]
+        stop = threading.Event()
+
+        def attest(round_dir, round_info, scenario):
+            shots = round_dir / scenario
+            shots.mkdir()
+            image = shots / "01 screenshot.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\nfixture-" + scenario.encode())
+            if case == "stale-screenshots":
+                os.utime(image, (1, 1))
+            proof_json = {
+                "round": round_info["round"], "dmg_sha256": round_info["dmg_sha256"],
+                "app_commit": round_info["app_commit"], "scenario": scenario, "base": round_info["base"],
+                "previous_base": round_info["previous_base"] if scenario == "previous-base-upgrade" else None,
+                "verdict": "PASS",
+                "screenshots": [{"name": image.name, "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}],
+            }
+            path = round_dir / f"{scenario}.json"
+            path.write_text(json.dumps(proof_json))
+            path.chmod(0o600)
+            if case == "altered-screenshot":
+                image.write_bytes(image.read_bytes() + b" altered")
+
+        def write_evidence():
+            while not stop.is_set():
+                rounds = list(proof.glob("cch-proof.*/round.json"))
+                if not rounds:
+                    stop.wait(0.02)
+                    continue
+                try:
+                    round_info = json.loads(rounds[0].read_text())
+                except ValueError:
+                    stop.wait(0.02)
+                    continue
+                round_dir = rounds[0].parent
+                if case != "missing-report":
+                    path = round_dir / "m1-result.md"
+                    path.write_text(report if case != "altered-report" else report + "changed")
+                result_data = dict(data, round=round_info["round"])
+                if case == "foreign-round":
+                    result_data["round"] = "0" * 32
+                path = round_dir / "m1-result.json"
+                path.write_text(json.dumps(result_data))
+                path.chmod(0o600)
+                attest(round_dir, round_info, "fresh-install")
+                if case not in ("missing-screenshots", "late-evidence", "resume-evidence"):
+                    attest(round_dir, round_info, "previous-base-upgrade")
+                if case == "late-evidence" and not stop.wait(0.5):
+                    attest(round_dir, round_info, "previous-base-upgrade")
+                return
+
+        writer = None
+        if publish and report is not None:
+            writer = threading.Thread(target=write_evidence, daemon=True)
+            writer.start()
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env,
+                                text=True, capture_output=True, timeout=30)
+        stop.set()
+        if writer:
+            writer.join()
+        if recovery_mode:
+            assert result.returncode != 0 and (output / name).read_bytes() == b"dmg stapled", result
+            prior_events = events.read_text().splitlines()
+            before = json.loads(state.read_text())
+            if case == "resume-evidence":
+                round_file, = proof.glob("cch-proof.*/round.json")
+                attest(round_file.parent, json.loads(round_file.read_text()), "previous-base-upgrade")
+            if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
+                assert before["draft"] and before["local"] and before["remote"], before
+            state.write_text(json.dumps(dict(before, resume=True)))
+            result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, recovery_mode, "--out", output,
+                                     "--evidence-timeout", "5"], stdin=subprocess.DEVNULL, env=env,
+                                    text=True, capture_output=True, timeout=30)
+            recovery_events = [json.loads(line) for line in events.read_text().splitlines()[len(prior_events):]]
+            assert not any(e[:3] == ["xcrun", "notarytool", "submit"] for e in recovery_events), recovery_events
+            assert not any(e[:2] == ["hdiutil", "create"] for e in recovery_events), recovery_events
+            assert result.returncode == 0, (case, result)
         activity = [json.loads(line) for line in events.read_text().splitlines()]
         return result, output, activity, json.loads(state.read_text())
 
@@ -408,6 +547,46 @@ echo "PASS testOfficialArchiveInstallsSparse"
         assert_ci_field(specific_ci_field)
         sys.exit(0)
 
+    review = os.environ.get("TEST_RELEASE_REVIEW")
+    if review == "recovery-kill":
+        _, output, _, state = run("recovery-kill", publish=True, recovery_mode="--resume")
+        assert state["public"] and (output / name).read_bytes() == b"dmg stapled"
+        print("PASS SIGKILL after draft creation leaves the same image resumable")
+        sys.exit(0)
+    if review == "latest":
+        result, _, events, state = run("latest-during-notes", publish=True)
+        assert result.returncode != 0 and not state["public"], result
+        assert not any("PATCH" in event for event in events), events
+        print("PASS later Latest published during draft readback is never replaced")
+        sys.exit(0)
+    if review == "private":
+        result, output, events, state = run("success", publish=True)
+        assert result.returncode == 0 and state["public"], result
+        assert set(p.name for p in (output.parent / "uploaded").iterdir()) == {name, "SHA256SUMS"}
+        print("PASS uploaded draft contains only DMG and checksum")
+        sys.exit(0)
+    if review == "stale":
+        result, _, events, state = run("stale-screenshots", publish=True)
+        assert result.returncode != 0 and not state["public"], result
+        assert not git_mutations(events), events
+        print("PASS old or unbound screenshots cannot approve a candidate")
+        sys.exit(0)
+    if review == "retained":
+        result, output, events, state = run("missing-screenshots", publish=True)
+        assert result.returncode != 0 and not state["public"], result
+        assert (output / name).read_bytes() == b"dmg stapled"
+        assert not git_mutations(events), events
+        print("PASS acceptance timeout preserves the signed and stapled image")
+        sys.exit(0)
+    if review == "light-scope":
+        result, output, _, state = run("light-success", publish=True, version_tag="v0.1.8")
+        assert result.returncode == 0 and state["public"], result
+        record = json.loads((output / "release-acceptance.json").read_text())
+        assert record["real_mac"]["fresh_install"] != "pass" and record["real_mac"]["previous_base_upgrade"] != "pass"
+        assert record["release_smoke"]["kind"] == "official-base-installer-model-smoke"
+        print("PASS light receipt states installer and model scope")
+        sys.exit(0)
+
     for case in ("default", "explicit"):
         result, output, events, state = run(case)
         assert result.returncode == 0, result
@@ -433,7 +612,8 @@ echo "PASS testOfficialArchiveInstallsSparse"
         ("not-main", "candidate must equal origin/main", {}),
         ("ci-failure", "CI conclusion is not success", {}),
         ("ci-pending", "CI run has not completed", {}),
-        ("newer-latest", "older than current Latest", {}),
+        ("newer-latest", "must be strictly newer than current Latest", {}),
+        ("equal-latest", "must be strictly newer than current Latest", {}),
         ("missing-notes", "requires --notes-file", {}),
         ("empty-notes", "must be a non-empty text file", {}),
         ("private-notes", "release notes privacy audit failed", {}),
@@ -444,7 +624,7 @@ echo "PASS testOfficialArchiveInstallsSparse"
     result, output, events, _ = run("no-wait", publish=True, wait_for_m1=False)
     assert result.returncode != 0 and "requires --wait-for-m1" in result.stderr, result
     assert not output.exists() and not git_mutations(events)
-    print("PASS publish preflight refuses wrong main, CI, versions, noninteractive review and signing configuration")
+    print("PASS publish preflight refuses wrong main, CI, versions, missing proof options and signing configuration")
 
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
@@ -454,6 +634,9 @@ echo "PASS testOfficialArchiveInstallsSparse"
         "wrong-evidence-commit": "M1 result does not match",
         "wrong-evidence-base": "M1 base archive digest or version does not match",
         "missing-screenshots": "missing screenshots directory",
+        "foreign-round": "belongs to another evidence round",
+        "altered-screenshot": "scene receipt does not match",
+        "stale-screenshots": "predates this release round",
     }
     for case in ci_field_cases:
         assert_ci_field(case)
@@ -472,7 +655,7 @@ echo "PASS testOfficialArchiveInstallsSparse"
     for case in guards:
         assert_guard(case)
 
-    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion", "notes-readback", *(f"bad-download-{a}" for a in assets)):
+    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion", "notes-readback", "latest-during-notes", *(f"bad-download-{a}" for a in assets)):
         result, output, events, state = run(case, publish=True)
         assert result.returncode != 0 and output.exists() and git_mutations(events), (case, result)
         assert not any(state[k] for k in ("local", "remote", "draft", "public")), (case, state, result)
@@ -481,9 +664,17 @@ echo "PASS testOfficialArchiveInstallsSparse"
             assert any("DELETE" in e for e in events), events
     print("PASS failed push, upload, readback of each asset, and promotion roll back")
 
+    result, _, events, state = run("promotion-lock-held", publish=True)
+    assert result.returncode != 0 and state["promotion_lock"] == "9" * 40 and not state["public"], result
+    assert not any("PATCH" in event for event in events), events
     result, output, events, state = run("success", publish=True)
     assert result.returncode == 0 and state["local"] and state["remote"] and state["public"] and not state["draft"], (result, state)
-    assert sorted(p.name for p in output.iterdir()) == sorted(assets)
+    assert {p.name for p in output.iterdir()} >= {*assets, "release.log", "m1-gate.md", "release-acceptance.json"}
+    assert {p.name for p in (output.parent / "uploaded").iterdir()} == set(assets)
+    log = (output / "release.log").read_text()
+    assert "Release tier" in log and "START draft-readback" in log and "END promotion" in log and "TOTAL " in log
+    journal = (root / "docs/releases/耗时.md").read_text().splitlines()
+    assert sum(line.startswith(f"| {tag} | heavy |") for line in journal) == 1
     steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"], ["gh", "release", "download"],
              ["gh", "api", "--hostname", "github.com", "--method", "PATCH"]]
     positions = [next(i for i, event in enumerate(events) if event[:len(step)] == step) for step in steps]
@@ -496,19 +687,41 @@ echo "PASS testOfficialArchiveInstallsSparse"
     assert record["m1_gate"]["base_archive_sha256"] == info["CCHBaseSHA256"]
     for scenario in ("fresh_install", "previous_base_upgrade"):
         assert record["screenshots"][scenario] == [{"name": "01 screenshot.png",
-                                                     "sha256": hashlib.sha256(b"\x89PNG\r\n\x1a\nfixture").hexdigest()}]
+                                                     "sha256": hashlib.sha256(b"\x89PNG\r\n\x1a\nfixture-" + scenario.replace("_", "-").encode()).hexdigest()}]
     assert record["signing_team"] == "LTLULSL8A2" and record["bundle_identifier"] == info["CFBundleIdentifier"]
     assert record["pins"]["cargo_lock_sha256"] == hashlib.sha256(lock.read_bytes()).hexdigest()
     assert record["pins"]["xray_sha256"] == info["CCHXraySHA256"] and record["pins"]["base_sha256"] == info["CCHBaseSHA256"]
     assert (output / "SHA256SUMS").read_text() == f"{digest}  {name}\n"
     assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS testOfficialArchiveInstallsSparse"
     reviewed, _, _, remote = run("review", publish=True, wait_for_m1=True)
-    assert reviewed.returncode == 0 and remote["public"] and "press Return" in reviewed.stderr, (reviewed, remote)
+    assert reviewed.returncode == 0 and remote["public"] and "Waiting for heavy evidence" in reviewed.stderr, (reviewed, remote)
+    late, _, _, remote = run("late-evidence", publish=True)
+    assert late.returncode == 0 and remote["public"], late
+    for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg", "light-duplicate"):
+        result, _, events, state = run(case, publish=True)
+        assert not state["public"] and not git_mutations(events)
+        assert result.returncode != 0 and "evidence wait timed out" in result.stderr, result
+    light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
+    assert light.returncode == 0 and remote["public"] and "reached-tests" not in light.stdout, light
+    record = json.loads((output / "release-acceptance.json").read_text())
+    assert record["tier"] == "light" and set(record["real_mac"].values()) == {"not-covered"}
+    assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
+    assert not (output / "m1-gate.md").exists()
+    print("PASS headless automatic evidence polling, timeout, distinct light proof, phase log and timing journal")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
     preview, _, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
     assert preview.returncode == 0 and remote["public"], (preview, remote)
-    print("PASS annotated tag, CI provenance, five assets, receipt, and stable/prerelease promotion")
+    assert not remote.get("promotion_lock")
+    for case in ("recovery-interrupt", "recovery-kill"):
+        assert run(case, publish=True, recovery_mode="--resume")[3]["public"]
+    # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.
+    result, output, _, state = run("resume-evidence", publish=True, recovery_mode="--resume")
+    assert state["public"] and (output / name).read_bytes() == b"dmg stapled", result
+    _, output, _, state = run("abort-interrupt", publish=True, recovery_mode="--abort")
+    assert not any(state[k] for k in ("local", "remote", "draft", "public")) and (output / "release-aborted").exists()
+    print("PASS interrupted uploads and timed-out evidence reconcile or resume without rebuilding")
+    print("PASS annotated tag, CI provenance, private receipts, and stable/prerelease promotion")
 
     # Run the real build-app.sh preflight in a different fixture, without fetching or compiling.
     stale_app = root / "stale-app"

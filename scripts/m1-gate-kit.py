@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Secret-handling half of scripts/m1-gate.sh (run with `python3 -I`).
+"""Private workspace and secret handling for scripts/m1-gate.sh (run with `python3 -I`).
 
 Node links never appear in argv, in a file this kit writes in plain text (except the product's own
 0600 secrets/<id>.json in the throw-away CCHOUSE_HOME), or in any raw Xray log:
@@ -21,13 +21,20 @@ Subcommands (all arguments are non-secret):
   leak-scan PATH... [--exclude NAME] [--fd3] → exit 1 if any known secret appears under PATH,
                                         exit 2 if a PATH is missing / unreadable (scan failed)
 """
+import ctypes
+import fcntl
 import hashlib
 import ipaddress
 import json
 import os
+from pathlib import Path
+import plistlib
+import re
 import secrets
+import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -353,6 +360,10 @@ def cmd_control(args):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(90)
     s.connect(args[0])
+    expected_pid = os.environ.get("CCH_EXPECT_APP_PID")
+    # Darwin sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 2.
+    if expected_pid is not None and s.getsockopt(0, 2) != int(expected_pid):
+        sys.exit("control.sock does not belong to the candidate App")
     s.sendall(req)
     buf = b""
     while not buf.endswith(b"\n"):
@@ -363,6 +374,15 @@ def cmd_control(args):
     s.close()
     sys.stdout.write(buf.decode("utf-8", "replace").splitlines()[0] if buf else "{}")
     sys.stdout.write("\n")
+
+
+def cmd_check_app(args):
+    pid, path = args
+    executable = ctypes.create_string_buffer(4096)
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(int(pid), executable, len(executable)) <= 0:
+        sys.exit(1)
+    if os.path.realpath(os.fsdecode(executable.value)) != os.path.realpath(path):
+        sys.exit(1)
 
 
 def cmd_public_ipv4(args):
@@ -438,6 +458,16 @@ def cmd_write_result(args):
         "passes": int(passes), "fails": int(fails), "blocked": int(blocked), "report_sha256": report_hash,
         "base_archive_sha256": base_archive, "base_version": base_version, "base_disk_sha256": base_disk,
     }
+    round_path = Path(directory) / "round.json"
+    if round_path.exists() or round_path.is_symlink():
+        if round_path.is_symlink():
+            sys.exit("m1-gate: invalid evidence round")
+        round_info = json.loads(round_path.read_bytes())
+        identifier = round_info["round"]
+        if (not re.fullmatch(r"[a-f0-9]{32}", identifier) or round_info["dmg_sha256"] != digest
+                or round_info["app_commit"] != commit):
+            sys.exit("m1-gate: round does not match the candidate DMG and App commit")
+        result["round"] = identifier
     # Publish a complete 0600 receipt without replacing another run's evidence.
     fd, temporary = tempfile.mkstemp(prefix=".m1-result.", dir=directory)
     try:
@@ -449,11 +479,121 @@ def cmd_write_result(args):
         os.unlink(temporary)
 
 
+WORK_NAME = re.compile(r"cch-m1-gate\.[A-Za-z0-9]{6}")
+
+
+def open_work(path):
+    if not WORK_NAME.fullmatch(path.name):
+        raise ValueError("invalid gate directory name")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        os.close(fd)
+        raise ValueError("gate directory is not private")
+    return fd
+
+
+def paths_under(root, names):
+    return {name for name in names if name == str(root) or name.startswith(f"{root}/")}
+
+
+def mounts_under(path):
+    mounts = subprocess.check_output(["mount"], text=True, timeout=15)
+    matches = re.findall(r"^.*? on (.*) \([^\n]*\)$", mounts, re.M)
+    return paths_under(path, map(os.path.realpath, matches))
+
+
+def detach_work_mounts(path):
+    mounts = mounts_under(path)
+    if not mounts:
+        return
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"], timeout=15))
+    for image in info["images"]:
+        locations = {os.path.realpath(entity["mount-point"]) for entity in image["system-entities"]
+                     if "mount-point" in entity}
+        # Detaching an image must never unmount its other volumes outside this work directory.
+        if locations and locations <= mounts:
+            subprocess.run(["hdiutil", "detach", max(locations, key=len), "-quiet"], check=True, timeout=30)
+    if mounts_under(path):
+        raise RuntimeError(f"could not detach all mounts under {path.name}")
+
+
+def reap_workspaces(root, active):
+    candidates = [path for path in root.glob("cch-m1-gate.*") if path != active]
+    if not candidates:
+        return
+    # Covers children of older gates that predate the inherited lease, and orphaned apps
+    # holding a control lock or an open VM disk. Do not write the process listing to logs.
+    listing = subprocess.check_output(["lsof", "-wnP", "-Fn", "-u", str(os.getuid())],
+                                      text=True, errors="replace", timeout=15)
+    prefixes = (f"n{root}/cch-m1-gate.", "n/tmp/cch-m1-gate.")
+    open_paths = {os.path.realpath(line[1:]) for line in listing.splitlines() if line.startswith(prefixes)}
+    for path in candidates:
+        if paths_under(path, open_paths):
+            continue
+        try:
+            fd = open_work(path)
+        except (OSError, ValueError):
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            detach_work_mounts(path)
+            if not os.path.samestat(path.lstat(), os.fstat(fd)):
+                raise RuntimeError("gate directory changed during cleanup")
+            shutil.rmtree(path)
+        finally:
+            os.close(fd)
+
+
+def cmd_start_work(args):
+    script, *levels = args
+    root = Path("/tmp").resolve()
+    work = None
+    try:
+        # Serialize just directory creation + lease acquisition so a peer never sweeps a
+        # directory in the interval between mktemp and flock. Each live run retains its own lease.
+        parent_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(parent_fd, fcntl.LOCK_EX)
+            output = subprocess.check_output(["mktemp", "-d", "/tmp/cch-m1-gate.XXXXXX"],
+                                             text=True, stderr=subprocess.DEVNULL, timeout=15).strip()
+            path = Path(output)
+            if path.parent not in (Path("/tmp"), root):
+                raise ValueError("mktemp did not use /tmp")
+            path = root / path.name
+            fd = open_work(path)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            work = path
+        finally:
+            os.close(parent_fd)
+        reap_workspaces(root, work)
+        os.set_inheritable(fd, True)
+        env = dict(os.environ, CCH_M1_INTERNAL_WORK=str(work), CCH_M1_INTERNAL_LEASE=str(fd))
+        os.execve("/bin/bash", ["bash", script, *levels], env)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if work is None:
+            sys.exit("m1-gate: could not create a private /tmp/cch-m1-gate.* directory; aborting (nothing was deleted)")
+        work.rmdir()
+        sys.exit(f"m1-gate: could not clean orphaned work directories: {error}")
+
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
-    if cmd == "nodes-summary":
+    if cmd == "start-work":
+        cmd_start_work(args)
+    elif cmd == "check-work-lease":
+        try:
+            if not os.path.samestat(os.lstat(args[0]), os.fstat(int(args[1]))):
+                sys.exit(1)
+        except (OSError, ValueError):
+            sys.exit(1)
+    elif cmd == "nodes-summary":
         n = read_nodes()
         print("none" if not n else ("exit+front" if n.get("front") else "exit"))
     elif cmd == "nodes-expect-ip":
@@ -466,6 +606,8 @@ def main():
         cmd_seed(args)
     elif cmd == "control":
         cmd_control(args)
+    elif cmd == "check-app":
+        cmd_check_app(args)
     elif cmd == "public-ipv4":
         cmd_public_ipv4(args)
     elif cmd == "scrub":

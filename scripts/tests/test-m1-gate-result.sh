@@ -46,6 +46,11 @@ with tempfile.TemporaryDirectory(prefix="cch-l2-result-") as directory:
     vm_stub = """run_l2_vm() {
   test "$1" = "$WORK/pinned-base" || { fail "VM received the wrong base"; return; }
   printf 'boot fixture\\n' >"$TEST_VM_RUN"
+  if [ "$TEST_CASE" = app-exits ]; then
+    /usr/bin/true &
+    APP_PID=$!
+    wait "$APP_PID"
+  fi
   if [ "$TEST_CASE" = changed-image ]; then printf 'changed\\n' >>"$CCH_GATE_DMG"; fi
   pass 'fixture VM completed'
 }
@@ -85,6 +90,10 @@ case "$1" in
   detach) [ "$TEST_CASE" != detach-failed ] ;;
   *) exit 99 ;;
 esac
+''')
+    stub("screencapture", r'''
+[ "$1" = -x ] && [ "$2" = -i ]
+printf '\211PNG\r\n\032\n%s' "$(basename "$(dirname "$3")")" >"$3"
 ''')
     stub("stat", '''
 if [ "$TEST_CASE" = directory-owner ] && [ "$*" = "-f %Lp:%u $CCH_GATE_REPORT_DIR" ]; then
@@ -158,6 +167,11 @@ cp "$TEST_PARSER" "$2"
                    CCH_GATE_BASE_ARCHIVE="" if case == "missing-archive" else str(supplied),
                    CCH_GATE_NODES=str(nodes),
                    CCH_GATE_LABEL="fixture_gate_password" if case == "leaked" else "candidate bench")
+        acceptance = source / "scripts/release-acceptance.py"
+        round_path = proof / "round.json"
+        if case == "accepted":
+            subprocess.run(["python3", "-I", acceptance, "new-round", round_path, commit, dmg_sha, info, info],
+                           check=True)
         try:
             result = subprocess.run(["bash", gate, "L2"], env=env, text=True, capture_output=True, timeout=30)
         finally:
@@ -174,6 +188,7 @@ cp "$TEST_PARSER" "$2"
             "directory-owner": (2, "private CCH_GATE_REPORT_DIR"),
             "existing-result": (2, "candidate result already exists"),
             "changed-image": (1, "候选 DMG 在 L2 期间发生变化"),
+            "app-exits": (1, "候选 App 提前退出"),
             "detach-failed": (1, "could not detach candidate"),
             "wrong-pin": (1, "归档或 raw/EFI 摘要校验失败"),
             "wrong-raw": (1, "归档或 raw/EFI 摘要校验失败"),
@@ -205,7 +220,7 @@ cp "$TEST_PARSER" "$2"
         assert receipt["fails"] == int(verdict == "FAIL") and receipt["blocked"] == int(verdict == "BLOCKED")
         assert receipt["report_sha256"] == digest(report) and receipt["dmg_sha256"] == dmg_sha
         assert receipt["app_commit"] == app_commit
-        if case not in ("accepted", "changed-image"):
+        if case not in ("accepted", "changed-image", "app-exits"):
             assert not vm_trace.exists(), case
             assert receipt["base_archive_sha256"] == ""
             return
@@ -214,16 +229,18 @@ cp "$TEST_PARSER" "$2"
         assert receipt["base_disk_sha256"] == disk_sha
         if case != "accepted":
             return
+        assert receipt["round"] == json.loads(round_path.read_bytes())["round"]
 
         for scenario in ("fresh-install", "previous-base-upgrade"):
-            images = proof / scenario
-            images.mkdir()
-            (images / "01 screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            scene = ["python3", "-I", acceptance, "scene", proof, scenario, candidate]
+            subprocess.run(scene, env=env, check=True)
+            result = subprocess.run(scene, env=env, capture_output=True)
+            assert result.returncode != 0, "pre-existing screenshot directory reused"
         copied_report = proof / "upload.md"
         command = ["python3", "-I", source / "scripts/release-acceptance.py", "--commit", commit,
                    "--plist", info, "--digest", dmg_sha, "--dmg", candidate.name, "--rust", "fixture",
                    "--cargo-lock", "a" * 64, "--team", "LTLULSL8A2", "--ci-run", "1",
-                   "--evidence", proof, "--report-out", copied_report]
+                   "--evidence", proof, "--report-out", copied_report, "--previous-plist", info, "--round-file", round_path]
         accepted = subprocess.run(command, text=True, capture_output=True, timeout=10)
         assert accepted.returncode == 0 and copied_report.read_bytes() == report, accepted
         assert json.loads(accepted.stdout)["m1_gate"]["base_disk_sha256"] == disk_sha
@@ -234,7 +251,7 @@ cp "$TEST_PARSER" "$2"
             assert rejected.returncode != 0 and "M1 base archive digest or version" in rejected.stderr, rejected
 
     case = os.environ.get("TEST_M1_RESULT_GUARD")
-    for case in (case,) if case else (*guards, "missing-archive", "wrong-pin", "wrong-version", "wrong-raw",
+    for case in (case,) if case else (*guards, "app-exits", "missing-archive", "wrong-pin", "wrong-version", "wrong-raw",
                                       "wrong-efi", "wrong-commit", "leaked", "accepted"):
         run(case)
         print(f"PASS candidate evidence {case}")
