@@ -2,6 +2,7 @@ import AppKit
 import CCHCore
 import Darwin
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -126,25 +127,24 @@ final class TerminalSessionTests: XCTestCase {
     }
 
     /// 「在终端中登录」: `claude` typed before the session is up is sent right after the open frame,
-    /// once; while live it goes straight out; closing drops anything still queued.
+    /// once; a live session will not accept another automatic command.
     func testRunQueuesUntilOpenThenSendsOnce() {
         start()
-        session.run("claude")
+        XCTAssertTrue(session.queueCommandForNewSession("claude"))
         XCTAssertNotNil(session.pendingInput)
         adopt()
         let frames = waitFrames(2)
         XCTAssertEqual(frames.map(\.kind), [.open, .data])
         XCTAssertEqual(frames.last?.payload, Data("\u{15}claude\r".utf8))
         XCTAssertNil(session.pendingInput)
-        session.run("claude -c")
-        XCTAssertEqual(waitFrames(1).first?.payload, Data("\u{15}claude -c\r".utf8))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertFalse(session.queueCommandForNewSession("claude -c"))
+        flushWrites(session)
         XCTAssertTrue(drainPeer().isEmpty, "queued command must not be sent twice")
     }
 
     func testCloseDropsQueuedCommand() {
         start()
-        session.run("claude")
+        XCTAssertTrue(session.queueCommandForNewSession("claude"))
         session.close()
         XCTAssertNil(session.pendingInput)
     }
@@ -252,4 +252,206 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(Int((c.blueComponent * 255).rounded()), 0x1D)
         XCTAssertEqual(session.view.nativeBackgroundColor, TerminalSession.background)
     }
+    // MARK: #17 「登录」 while the main terminal is in use
+
+    /// A fake guest PTY server on one end of a socketpair; the session adopts the other end.
+    @MainActor private final class FakePTY {
+        private var ours: Int32
+        private let peer: Int32
+        private var decoder = PTYFrameDecoder()
+        private(set) var frames: [PTYFrame] = []
+
+        init() {
+            var sv: [Int32] = [0, 0]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+            ours = sv[0]; peer = sv[1]
+            _ = fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) | O_NONBLOCK)
+            var one: Int32 = 1
+            _ = setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(ours, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
+
+        /// The session owns `ours` from here on (this object may be released before it).
+        func attach(_ session: TerminalSession) {
+            let fd = ours
+            ours = -1
+            session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: nil)
+        }
+
+        func drain() {
+            var buf = [UInt8](repeating: 0, count: 64 * 1024)
+            while true {
+                let n = read(peer, &buf, buf.count)
+                if n > 0 { frames += (try? decoder.feed(Data(buf[0..<n]))) ?? []; continue }
+                break
+            }
+        }
+
+        func serve(_ frame: PTYFrame) {
+            let d = frame.encoded()
+            let count = d.withUnsafeBytes { write(peer, $0.baseAddress!, d.count) }
+            XCTAssertEqual(count, d.count)
+        }
+
+        var typed: [String] { frames.filter { $0.kind == .data }.map { String(decoding: $0.payload, as: UTF8.self) } }
+
+        deinit {
+            if ours >= 0 { Darwin.close(ours) }
+            Darwin.close(peer)
+        }
+    }
+
+    private func makeModel() throws -> (AppModel, AccountRuntime, URL) {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch17-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let id = AccountID("cc01")!
+        try FileManager.default.createDirectory(at: paths.accountDir(id), withIntermediateDirectories: true)
+        try store.save(AccountConfig(id: id, displayName: "测试号", macAddress: "02:11:22:33:44:55",
+                                     cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                     createdAt: Date(), machineIdB64: "AAAA"))
+        let model = try AppModel(paths: paths)
+        model.tab = .overview
+        return (model, try XCTUnwrap(model.runtime(id)), root)
+    }
+
+    private func dispose(_ model: AppModel, _ rt: AccountRuntime, _ root: URL) {
+        rt.terminal.close()
+        model.shutdownControl()
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func flushWrites(_ terminal: TerminalSession) {
+        guard let link = terminal.link else { XCTFail("No open PTY"); return }
+        let flushed = XCTestExpectation(description: "PTY writer flushed")
+        link.writer.afterPendingWrites { flushed.fulfill() }
+        XCTAssertEqual(XCTWaiter.wait(for: [flushed], timeout: 3), .completed)
+    }
+
+    /// Capture the existing terminal tab with the real toast overlay, after the action set it.
+    private func verifyLoginShot(_ name: String, model: AppModel, runtime: AccountRuntime) throws {
+        let host = NSHostingView(rootView: TerminalTabView(rt: runtime)
+            .overlay(alignment: .top) { ToastView() }
+            .environmentObject(model))
+        let bounds = CGRect(x: 0, y: 0, width: 720, height: 280)
+        let window = NSWindow(contentRect: bounds.offsetBy(dx: -10_000, dy: -10_000),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        host.frame = bounds
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: bounds))
+        host.cacheDisplay(in: bounds, to: rep)
+        let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../docs/ux/shots/\(name).png").standardizedFileURL
+        if ProcessInfo.processInfo.environment["CCH_UPDATE_SHOTS"] == "1" {
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try png.write(to: path, options: .atomic)
+        } else {
+            let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: path)))
+            XCTAssertGreaterThanOrEqual(saved.pixelsWide, Int(bounds.width))
+        }
+    }
+
+    func testLoginInTerminalDoesNotInjectIntoLiveSession() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        let main = FakePTY()
+        main.attach(rt.terminal)
+        let waiting = "Foreground task waiting for input"
+        main.serve(.data(Data(waiting.utf8)))
+        XCTAssertTrue(spin { rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains(waiting) } })
+
+        model.loginInTerminal(rt)
+        model.loginInTerminal(rt)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind), [.open])
+        XCTAssertTrue(main.typed.isEmpty, "loginInTerminal injected input into live terminal: \(main.typed)")
+        XCTAssertTrue(rt.terminal.isLive, "the open terminal is kept as it is")
+        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertEqual(model.selectedID, rt.id)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertEqual(model.toast?.message, "如有任务在运行，请先结束，再输入 claude 登录")
+        try verifyLoginShot("terminal-login-active", model: model, runtime: rt)
+    }
+
+    func testLoginInTerminalDoesNotQueueIntoConnectingSession() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        rt.terminal.markConnectingForTests()
+
+        model.loginInTerminal(rt)
+        XCTAssertTrue(rt.terminal.connecting)
+        XCTAssertNil(rt.terminal.pendingInput)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertEqual(model.toast?.message, "如有任务在运行，请先结束，再输入 claude 登录")
+        let main = FakePTY()
+        main.attach(rt.terminal)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind), [.open])
+    }
+
+    func testLoginInTerminalWithoutSessionQueuesFirstLoginBeforeBoot() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        // The socket fixture has no guest disk. Observe the queue before the tab switch
+        // attempts to boot and clears it. testRunQueuesUntilOpenThenSendsOnce covers adoption.
+        var queued: Data?
+        let tabChange = model.$tab.sink { if $0 == .terminal { queued = rt.terminal.pendingInput } }
+        defer { tabChange.cancel() }
+
+        model.loginInTerminal(rt)
+        XCTAssertEqual(queued, Data("\u{15}claude\r".utf8))
+        XCTAssertEqual(model.selectedID, rt.id)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertNil(model.toast)
+        XCTAssertNotNil(rt.lastError, "the terminal tab attempted to boot")
+    }
+
+    func testLoginAfterCancelledAuthorizationLeavesTheOldCommandToTheUser() throws {
+        let (model, rt, root) = try makeModel()
+        defer { dispose(model, rt, root) }
+        let main = FakePTY()
+        main.attach(rt.terminal)
+        main.serve(.data(Data("Enter authorization code: ".utf8)))
+        XCTAssertTrue(spin {
+            rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("Enter authorization code:") }
+        })
+        model.tab = .browser
+        model.oauthPending = rt.id
+        model.cancelOAuth()
+        XCTAssertNil(model.oauthPending)
+        XCTAssertEqual(model.tab, .terminal)
+        XCTAssertEqual(model.toast?.message, "已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试")
+        try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
+
+        model.setTab(.overview)
+        model.loginInTerminal(rt)
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
+        XCTAssertEqual(model.toast?.message, "如有任务在运行，请先结束，再输入 claude 登录")
+
+        // The fake peer plays the old process and the shell. These DATA frames come from the user.
+        rt.terminal.send(source: rt.terminal.view, data: [3])
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.typed, ["\u{3}"])
+        main.serve(.data(Data("\r\n^C\r\ncc01:~$ ".utf8)))
+        XCTAssertTrue(spin {
+            rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains("cc01:~$") }
+        })
+        rt.terminal.send(source: rt.terminal.view, data: ArraySlice("claude\r".utf8))
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.typed, ["\u{3}", "claude\r"])
+    }
+
 }
