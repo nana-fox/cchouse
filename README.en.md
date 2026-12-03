@@ -43,7 +43,7 @@ Give your account a name (supports English or Chinese) and choose how it connect
 - **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, or `ss://` link and let cchouse verify it automatically.
 
 ### Step 3 — Sign in to Claude Code in Terminal & start coding
-1. Open the **Terminal** tab (or click **Sign in via Terminal** on Overview) and run `claude` — Claude Code starts from the host’s read-only cache and opens the isolated browser for sign-in. If the guest says the host cache is missing, open **Preferences (`⌘,`) → Runtime Environment**, download Claude Code, then retry in the terminal.
+1. Open the **Terminal** tab and run `claude`. Claude Code starts from the host’s read-only cache and opens the isolated browser for sign-in. If the guest says the host cache is missing, open **Preferences (偏好设置, `⌘,`)** and click **Download (下载)** in the **Claude Code** row. If the download fails, click **Retry (重试)**. Once the download finishes, run `claude` again in Terminal.
 2. Add a project folder on the **Overview** tab (`~/projects` → `~/share/projects`) to code directly inside your isolated environment.
 
 <p align="center">
