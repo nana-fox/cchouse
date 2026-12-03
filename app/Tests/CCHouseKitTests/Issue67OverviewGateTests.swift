@@ -12,7 +12,7 @@ final class Issue67OverviewGateTests: XCTestCase {
     private var model: AppModel!
     private var window: NSWindow?
 
-    override func setUpWithError() throws {
+    private func prepareModel(mode: NetworkMode) throws {
         _ = NSApplication.shared
         // Short root under /tmp: control.sock must fit a unix socket path.
         root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch67-\(UUID().uuidString.prefix(8))")
@@ -21,8 +21,10 @@ final class Issue67OverviewGateTests: XCTestCase {
         try store.prepareDirectories()
         let project = root.appendingPathComponent("project")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        let proxy: AccountConfig.Proxy? = mode == .fixedNode
+            ? .init(mode: "single", proto: "socks5", endpointLabel: "example.invalid:1080", keychainRef: "fixture") : nil
         var config = AccountConfig(id: AccountID("audit")!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
-                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+                                   cpus: 2, memoryMiB: 2048, network: mode, proxy: proxy, machineIdB64: "AAAA")
         config.sharedFolders = [.init(id: "project", hostPath: project.path, guestMount: "/home/claude/share/project")]
         try store.save(config)
         model = try AppModel(paths: paths)
@@ -37,6 +39,7 @@ final class Issue67OverviewGateTests: XCTestCase {
     }
 
     func testUpgradePermitDisablesOverviewWritesAndKeepsReadsUntilItFinishes() throws {
+        try prepareModel(mode: .offline)
         let rt = try XCTUnwrap(model.selected)
         let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
         rt.upgrading = .backingUp
@@ -71,8 +74,8 @@ final class Issue67OverviewGateTests: XCTestCase {
     }
 
     func testUpgradePermitDisablesFixedNodeProbeControl() throws {
+        try prepareModel(mode: .fixedNode)
         let rt = try XCTUnwrap(model.selected)
-        rt.config.network = .fixedNode
         let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
         rt.upgrading = .backingUp
         let refusal = try XCTUnwrap(rt.lifecycleRefusal)
