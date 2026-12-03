@@ -315,8 +315,17 @@ final class FolderPolicyTests: XCTestCase {
             XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace", folders: folders), "/home/claude/share/workspace")
             XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace/backend", folders: folders), "/home/claude/share/api")
             XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace/backend/src/v1", folders: folders), "/home/claude/share/api/src/v1")
+            XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace/backend/\u{0301}sub", folders: folders), "/home/claude/share/api/\u{0301}sub")
             XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace/backend-v2", folders: folders), "/home/claude/share/workspace/backend-v2")
             XCTAssertNil(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace-other", folders: folders))
+        }
+
+        // Same hostPath tie-break must be consistent at root and subdirectories (using guestMount, not full path).
+        let a = AccountConfig.SharedFolder(id: "a", hostPath: "/tmp/cchx/workspace/backend", guestMount: "/home/claude/share/backend")
+        let b = AccountConfig.SharedFolder(id: "b", hostPath: "/tmp/cchx/workspace/backend", guestMount: "/home/claude/share/backend-2")
+        for folders in [[a, b], [b, a]] {
+            XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace/backend", folders: folders), "/home/claude/share/backend")
+            XCTAssertEqual(FolderPolicy.guestPath(forHost: "/tmp/cchx/workspace/backend/src", folders: folders), "/home/claude/share/backend/src")
         }
     }
 

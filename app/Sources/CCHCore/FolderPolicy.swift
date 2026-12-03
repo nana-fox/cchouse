@@ -333,38 +333,44 @@ public enum FolderPolicy {
                                           identity: snap.identity, sensitiveAck: sensitiveAck)
     }
 
-    private static func pathComponents(_ normalized: String) -> [Substring] {
-        normalized.split(separator: "/", omittingEmptySubsequences: true)
+    private static func pathComponents(_ normalized: String) -> [ArraySlice<UInt8>] {
+        Array(normalized.utf8).split(separator: 0x2F, omittingEmptySubsequences: true)
+    }
+
+    /// Pure component-based selection on already-resolved canonical paths.
+    static func guestPath(forResolvedHost realPath: String, folders: [(hostPath: String, guestMount: String)]) -> String? {
+        let pComponents = pathComponents(realPath)
+        var best: (components: Int, mount: String, guest: String)?
+        for f in folders {
+            let matchedGuest: String
+            let matchedComponents: Int
+            if f.hostPath == "/" {
+                guard realPath == "/" else { continue }
+                matchedGuest = f.guestMount
+                matchedComponents = 0
+            } else {
+                let hComponents = pathComponents(f.hostPath)
+                guard !hComponents.isEmpty,
+                      pComponents.count >= hComponents.count,
+                      pComponents.starts(with: hComponents) else { continue }
+                let tail = pComponents.dropFirst(hComponents.count)
+                let suffix = tail.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "/")
+                matchedGuest = suffix.isEmpty ? f.guestMount : f.guestMount + "/" + suffix
+                matchedComponents = hComponents.count
+            }
+            if best == nil || matchedComponents > best!.components
+                || (matchedComponents == best!.components && f.guestMount < best!.mount) {
+                best = (matchedComponents, f.guestMount, matchedGuest)
+            }
+        }
+        return best?.guest
     }
 
     /// Maps a host path (e.g. the CLI's cwd) to its guest path if it lies in a shared folder.
     /// When nested shared folders cover the same path, selects the most specific match by real path components.
     public static func guestPath(forHost path: String, folders: [AccountConfig.SharedFolder]) -> String? {
-        let p = normalize(path)
-        let pComponents = pathComponents(p)
-        var best: (components: Int, guest: String)?
-        for f in folders {
-            let h = normalize(f.hostPath)
-            let matchedGuest: String
-            let matchedComponents: Int
-            if h == "/" {
-                guard p == "/" else { continue }
-                matchedGuest = f.guestMount
-                matchedComponents = 0
-            } else {
-                let hComponents = pathComponents(h)
-                guard pComponents.count >= hComponents.count,
-                      pComponents.starts(with: hComponents) else { continue }
-                let tail = pComponents.dropFirst(hComponents.count)
-                matchedGuest = tail.isEmpty ? f.guestMount : f.guestMount + "/" + tail.joined(separator: "/")
-                matchedComponents = hComponents.count
-            }
-            if best == nil || matchedComponents > best!.components
-                || (matchedComponents == best!.components && matchedGuest < best!.guest) {
-                best = (matchedComponents, matchedGuest)
-            }
-        }
-        return best?.guest
+        guestPath(forResolvedHost: normalize(path),
+                  folders: folders.map { (normalize($0.hostPath), $0.guestMount) })
     }
 
     /// `~/projects/x` display form.
