@@ -7,11 +7,12 @@ import Virtualization
 /// Runs the production installer and setup routing from the packaged app, always in a scratch root.
 @MainActor
 enum ReleaseBaseSmoke {
-    private enum Scenario: String { case fresh, outdated, retain }
+    private enum Scenario: String { case fresh, outdated, retain, previous }
 
     static func run(arguments: [String]) throws {
-        guard arguments.count == 2, let scenario = Scenario(rawValue: arguments[1]), let pin = BaseSetup.officialSHA256 else {
-            throw BaseInstaller.Failure("release-base-smoke requires the bundled archive pin, archive path and fresh|outdated|retain")
+        guard arguments.count >= 2, let scenario = Scenario(rawValue: arguments[1]),
+              arguments.count == (scenario == .previous ? 5 : 2), let pin = BaseSetup.officialSHA256 else {
+            throw BaseInstaller.Failure("release-base-smoke requires the bundled archive pin, archive path and fresh|outdated|retain|previous")
         }
         var template = Array("/tmp/cch-base-smoke.XXXXXX".utf8CString)
         let root = try template.withUnsafeMutableBufferPointer { buffer in
@@ -36,7 +37,7 @@ enum ReleaseBaseSmoke {
         case .outdated:
             try seedOutdatedBase(store)
             try requireOutdatedSource(store)
-            try verifyRoute(paths, expected: .none, title: "需要更新运行环境")
+            try verifyRoute(paths, expected: .none, outdated: true)
             let oldHash = store.baseInfo.diskSHA256
             let release = try install(archive, pin: pin, store: store)
             guard oldHash != release.diskSHA256 else {
@@ -55,6 +56,13 @@ enum ReleaseBaseSmoke {
                 throw BaseInstaller.Failure("startup modified the already-installed official base")
             }
             print("PASS existing official base remains in place: \(release.version)")
+        case .previous:
+            let previous = URL(fileURLWithPath: arguments[2])
+            guard let previousPin = BaseManifest.normalizeSHA256(arguments[3]) else {
+                throw BaseInstaller.Failure("missing previous official archive SHA-256")
+            }
+            try verifyPreviousBase(paths, store: store, previous: previous, previousPin: previousPin,
+                                   previousVersion: arguments[4], current: archive, currentPin: pin)
         }
     }
 
@@ -88,34 +96,72 @@ enum ReleaseBaseSmoke {
         try JSONSerialization.data(withJSONObject: manifest).write(to: paths.baseManifest)
     }
 
-    private static func verifyRetainedAccount(_ paths: CCHPaths, store: AccountStore) throws {
+    private static func verifyPreviousBase(_ paths: CCHPaths, store: AccountStore, previous: URL,
+                                           previousPin: String, previousVersion: String,
+                                           current: URL, currentPin: String) throws {
+        let old = try BaseInstaller(store: store).installArchive(previous, expectedSHA256: previousPin) { _ in }
+        guard old.version == previousVersion, store.baseArchiveSHA256 == previousPin else {
+            throw BaseInstaller.Failure("previous archive did not match the previous release pin")
+        }
+        let baseBefore = try FolderPolicy.inspect(paths.baseDir.path)
+        let manifestBefore = try Data(contentsOf: paths.baseManifest)
+        let needsUpdate = previousPin != currentPin
+        try verifyRetainedAccount(paths, store: store, expectsUpdate: needsUpdate) {
+            if needsUpdate {
+                _ = try install(current, pin: currentPin, store: store)
+            }
+        }
+        if !needsUpdate {
+            guard try FolderPolicy.inspect(paths.baseDir.path) == baseBefore,
+                  try Data(contentsOf: paths.baseManifest) == manifestBefore,
+                  store.baseArchiveSHA256 == previousPin else {
+                throw BaseInstaller.Failure("startup replaced the previous official base despite a matching pin")
+            }
+        }
+        print("PASS previous official base: \(needsUpdate ? "updated" : "retained")")
+    }
+
+    private static func verifyRetainedAccount(_ paths: CCHPaths, store: AccountStore,
+                                              expectsUpdate: Bool = false, update: () throws -> Void = {}) throws {
         let id = AccountID("release-smoke")!
         _ = try store.create(id: id, displayName: "Release smoke", tier: .light, network: .offline,
                              node: nil, secret: nil, probe: nil)
-        let disk = paths.disk(id)
-        let config = paths.configFile(id)
         let installer = BaseInstaller(store: store)
-        let beforeDisk = try installer.sha256(disk)
-        let beforeConfig = try Data(contentsOf: config)
-        let beforeIdentity = try FileManager.default.attributesOfItem(atPath: disk.path)[.systemFileNumber] as? NSNumber
+        let files = [paths.configFile(id), paths.disk(id), paths.efi(id)]
+        func fileNumber(_ url: URL) throws -> NSNumber {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let number = attributes[.systemFileNumber] as? NSNumber else {
+                throw BaseInstaller.Failure("account fixture is missing a regular file")
+            }
+            return number
+        }
+        let before = try files.map { (try fileNumber($0), try installer.sha256($0)) }
         let model = try AppModel(paths: paths)
         defer { model.shutdownControl() }
-        guard let account = model.selected, account.id == id, !model.baseNeedsSetup, !model.baseUpdateAvailable,
-              !model.upgradeAvailable(account), model.tab == .overview,
-              let beforeIdentity, try FileManager.default.attributesOfItem(atPath: disk.path)[.systemFileNumber] as? NSNumber == beforeIdentity,
-              try installer.sha256(disk) == beforeDisk, try Data(contentsOf: config) == beforeConfig else {
-            throw BaseInstaller.Failure("startup modified or prompted to upgrade an existing official-base account")
+        guard let account = model.selected, account.id == id, !model.baseNeedsSetup,
+              model.baseUpdateAvailable == expectsUpdate, !model.upgradeAvailable(account), model.tab == .overview else {
+            throw BaseInstaller.Failure("unexpected startup state for an account on the previous official base")
+        }
+        try update()
+        model.refreshBase()
+        guard !model.baseNeedsSetup, !model.baseUpdateAvailable, model.selected?.id == id else {
+            throw BaseInstaller.Failure("unexpected state after checking the previous official base")
+        }
+        for (file, (identity, digest)) in zip(files, before) {
+            guard try fileNumber(file) == identity, try installer.sha256(file) == digest else {
+                throw BaseInstaller.Failure("base check modified existing account data")
+            }
         }
     }
 
     private static func verifyRoute(_ paths: CCHPaths, expected action: SetupScreenSpec.AutoAction,
-                                    title: String = "正在准备 cchouse", expectsOfficialUpdate: Bool = false) throws {
+                                    outdated: Bool = false) throws {
         let model = try AppModel(paths: paths)
         defer { model.shutdownControl() }
         let spec = SetupScreenSpec.derive(BaseSetupView.liveFacts(model).snapshot(.page))
-        guard model.showsSetupPage, spec.title == title, spec.autoAction == action,
-              model.baseUpdateAvailable == expectsOfficialUpdate || title == "需要更新运行环境" else {
-            throw BaseInstaller.Failure("unexpected startup route: \(spec.title), \(spec.autoAction)")
+        guard model.showsSetupPage, model.baseOutdated == outdated, spec.autoAction == action else {
+            throw BaseInstaller.Failure("unexpected startup route: \(spec.autoAction)")
         }
         guard spec.claudeStep == (action == .downloadClaude) else {
             throw BaseInstaller.Failure("unexpected Claude step for startup route")
