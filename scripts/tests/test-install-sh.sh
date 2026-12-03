@@ -3,6 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -209,11 +210,11 @@ with tempfile.TemporaryDirectory() as directory:
         elif profile is not None:
             (home / '.zprofile').write_bytes(profile)
             (home / '.zprofile').chmod(profile_mode)
-        if case == 'foreign cch':
+        if case in ('foreign cch', 'foreign cch in pipeline'):
             bin_path = home / '.local/bin'
             bin_path.mkdir(parents=True)
             (bin_path / 'cch').write_text('preserve this command\n')
-        if case in ('managed cch', 'foreign cch symlink', 'racing cch'):
+        if case in ('current cch', 'managed cch', 'foreign cch symlink', 'racing cch'):
             bin_path = home / '.local/bin'
             bin_path.mkdir(parents=True)
             suffix = 'elsewhere' if case == 'foreign cch symlink' else 'cchouse.app/Contents/Resources/bin/cch'
@@ -237,12 +238,22 @@ with tempfile.TemporaryDirectory() as directory:
             shutil.copytree(bundle, previous)
             (previous / 'old-version').write_text('previous bundle\n')
         environment.update(overrides)
-        if reply is not None:
-            result = run_pipeline(script, environment, reply)
-        else:
-            result = subprocess.run(['/bin/sh', script], env=environment, capture_output=True,
-                                    stdin=subprocess.DEVNULL, start_new_session=True,
-                                    encoding='utf-8', timeout=15)
+        lock = None
+        try:
+            if case == 'locked bin':
+                bin_path = home / '.local/bin'
+                bin_path.mkdir(parents=True)
+                lock = os.open(bin_path, os.O_RDONLY | os.O_DIRECTORY)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if reply is not None:
+                result = run_pipeline(script, environment, reply)
+            else:
+                result = subprocess.run(['/bin/sh', script], env=environment, capture_output=True,
+                                        stdin=subprocess.DEVNULL, start_new_session=True,
+                                        encoding='utf-8', timeout=15)
+        finally:
+            if lock is not None:
+                os.close(lock)
         events = log.read_text().splitlines()
         if overrides.get('TEST_NO_CLT') == '1' or overrides.get('CCH_ALLOW_ADHOC') == '1':
             assert not (path / 'events.xcrun').exists(), (case, "unexpected xcrun")
@@ -378,8 +389,29 @@ with tempfile.TemporaryDirectory() as directory:
     assert not list(system.iterdir()) and events[-2:] == ['detach', 'open']
     assert (home / '.local/bin/cch').resolve() == (home / 'Applications/cchouse.app/Contents/Resources/bin/cch').resolve()
 
-    res, home, _, _ = run('foreign cch')
-    assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+    res, home, system, events = run('locked bin', reply='y', profile=b'# keep me')
+    assert res.returncode == 0 and '未能安装' in res.stderr and events[-1] == 'open', res.stderr
+    assert (system / 'cchouse.app/Contents/Resources/bin/cch').is_file()
+    assert not (home / '.local/bin/cch').exists()
+    assert prompt not in res.stderr and export not in res.stderr, res.stderr
+    assert (home / '.zprofile').read_bytes() == b'# keep me'
+
+    res, home, system, events = run('current cch', reply='n')
+    assert res.returncode == 0 and events[-1] == 'open', res.stderr
+    assert prompt in res.stderr and res.stderr.splitlines()[-1].endswith(export)
+    assert (home / '.local/bin/cch').readlink() == system / 'cchouse.app/Contents/Resources/bin/cch'
+    assert (home / '.local/bin/cch').is_file() and not (home / '.zprofile').exists()
+
+    res, home, system, events = run('foreign cch')
+    assert res.returncode == 0 and '已保留现有' in res.stderr and events[-1] == 'open', res.stderr
+    assert (system / 'cchouse.app/Contents/Resources/bin/cch').is_file()
+    assert export not in res.stderr, res.stderr
+    assert not (home / '.zprofile').exists()
+    assert (home / '.local/bin/cch').read_text() == 'preserve this command\n'
+    res, home, _, events = run('foreign cch in pipeline', reply='', profile=b'# keep me')
+    assert res.returncode == 0 and events[-1] == 'open', res.stderr
+    assert prompt not in res.stderr and export not in res.stderr, res.stderr
+    assert (home / '.zprofile').read_bytes() == b'# keep me'
     assert (home / '.local/bin/cch').read_text() == 'preserve this command\n'
     res, home, system, _ = run('foreign cch symlink')
     assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
@@ -392,8 +424,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert (home / '.local/bin/cch').read_text() == 'concurrent command\n'
     assert not list((home / '.local/bin').glob('.cch-link.*'))
     for case in ('symlink local', 'symlink bin', 'symlink home'):
-        res, home, _, _ = run(case)
-        assert res.returncode == 0 and '父目录链' in res.stderr, (case, res.stderr)
+        res, home, system, events = run(case)
+        assert res.returncode == 0 and '父目录链' in res.stderr and events[-1] == 'open', (case, res.stderr)
+        assert (system / 'cchouse.app/Contents/Resources/bin/cch').is_file()
+        assert export not in res.stderr and not (home / '.zprofile').exists(), (case, res.stderr)
         assert not list((home.parent / 'outside').iterdir())
         assert not (home / '.local/bin/cch').exists()
     res, _, system, events = run('foreign app')
