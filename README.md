@@ -18,7 +18,7 @@
 
 ### 方式一：下载 `.dmg` 双击安装（最简单，推荐）
 1. 点这里打开下载页：**[前往 Releases 下载最新 `.dmg` →](https://github.com/nana-fox/cchouse/releases/latest)**
-2. 下载 `cchouse-v0.1.4-arm64.dmg` 并双击打开。
+2. 下载最新 Release 的 Apple Silicon `.dmg` 并双击打开。
 3. 把 **cchouse** 图标拖进旁边的 **应用程序（Applications）** 文件夹，双击即可打开。
 
 > 已通过 Apple Developer ID 签名与官方公证，不会触发“无法验证开发者”拦截（首次打开时按 macOS 常规提示点一下「打开」即可）。
@@ -35,8 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 装完怎么用？（3 步上手）
 
 ### 第 1 步：准备运行环境（仅第一次）
-第一次打开 **cchouse**，点一下 **开始下载**（约 577 MB，断网可自动续传）。
-只需下载这一次，之后不管新建多少个账号，几秒钟就能建好。
+第一次打开 **cchouse**，主页面显示 **正在准备 cchouse**，自动下载并校验运行环境（约 577 MB），然后通过 Mac 的网络准备 Claude Code。所有账号共用已准备的底包和宿主 Claude Code 只读缓存。准备期间等进度完成即可。如果下载中断，可在同一页面重试。
 
 ### 第 2 步：新建账号
 给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
@@ -44,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 - **有独立代理节点？** 选 **绑定固定节点（更安全）**，把你的节点链接（`vless://`、`trojan://`、`ss://`、`socks5://`）粘进去即可。软件会自动检测网络是否通畅、会不会漏本机 IP。
 
 ### 第 3 步：在终端登录 Claude Code，开始写代码
-1. 点 **打开终端**（或概览页里的 **在终端中登录**），输入 `claude` 回车——首次运行会自动从 Anthropic 官方安装 Claude Code，并自动拉起内置隔离浏览器完成授权，授权完自动切回终端。
+1. 点 **打开终端**（或概览页里的 **在终端中登录**），输入 `claude` 回车。Claude Code 从宿主只读缓存启动，并在内置隔离浏览器中打开授权页面。如果客机提示宿主尚未准备好 Claude Code，请回到 **偏好设置（`⌘,`）→ 运行环境** 下载 Claude Code，再回到终端重试。
 2. 在 **概览** 页点 **项目文件夹 → 添加**，选你要写代码的本机项目文件夹，即可在终端里直接读写。
 
 <p align="center">
@@ -104,7 +103,8 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 - **本地 `0600` 密钥存储**：代理链接与凭据仅以 `0600` 权限原子写入 `$CCHOUSE_HOME/secrets/<账号ID>.json`，绝不写入 `config.json`、日志、`argv`、诊断包或客机磁盘。
 - **固定节点 vs. 本机网络（`VZNAT`）**：
   - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS），断网 ≤1 秒撤流。
-  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。
+  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
+- **读写共享目录**允许客机改动宿主文件。客机写入的 `.git/hooks`、`.envrc` 或 `.vscode/tasks.json` 等文件，可能在宿主运行 Git、加载目录环境或运行 IDE 任务时被执行。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
 - **SSH 登录**：公开底包不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
 - **老数据目录守卫**：`~/Library/Application Support/cchouse/` 带 `layout-version` 标记；遇到无标记非空目录或老 `cchouse-cli` 布局会直接拒绝启动，绝不覆盖数据。
@@ -126,6 +126,22 @@ cd app && swift test && cd ..
 # 4. （可选）本地构建并导出 .tar.zst 系统底包
 ./guest-image/build.sh && ./guest-image/export-release.sh
 ```
+
+### 发布验收
+
+正式 App 由 `scripts/release.sh` 发布。默认的 `--dry-run` 清理重编、执行官方归档用例并验证本机开发镜像。正式发布时，从干净的候选提交运行以下命令，并配置团队 `LTLULSL8A2` 的 `CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`。将 `VERSION` 设为候选版本号。
+
+```bash
+scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence /tmp/cchouse-m1-evidence.json
+```
+
+脚本打印公证后的候选 DMG 路径和 SHA-256 后暂停。真机演练在同一提交上以 `CCH_GATE_DMG` 指向该镜像，`CCH_GATE_BASE` 指向解包后的官方底包目录，`CCH_GATE_NODES` 指向私有节点文件，再运行 `scripts/m1-gate.sh L2`。用临时数据目录另外验证 README 首装及上一版真实底包和旧账号升级。三项都通过后，演练人员按下列格式写入证据文件，再在发布终端按回车。旧版升级需确认已有账号可启动且 Claude Code 登录态仍在。
+
+```json
+{"dmg_sha256":"候选 DMG 的完整 SHA-256","m1_l2":"pass","fresh_install":"pass","previous_base_upgrade":"pass"}
+```
+
+脚本上传草稿并回读附件，再公开 Release。失败时先删除本次草稿，然后按对象 ID 删除本次远端和本地标签，保留本地已验收文件。若网络或权限阻断清理，按错误中给出的发布标记与标签对象 ID 检查远端。确认仍是本次草稿后删除草稿，再删除对象 ID 匹配的标签。若丢失响应时 Release 已公开，保留已完整验证的发布。
 
 ### 开源协议与第三方声明
 

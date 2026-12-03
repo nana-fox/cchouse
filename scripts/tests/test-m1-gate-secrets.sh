@@ -28,7 +28,7 @@ for needle in EXIT_LINK FRONT_LINK 'SECRETS+=' 'xray-$' 'cfg.raw' 'secret_parts'
 done
 grep -q '"run", "-c", "stdin:"' "$K" && ok || bad "kit must start xray with -c stdin:"
 grep -q 'os.fdopen(3' "$K" && ok || bad "extra sensitive values arrive on fd 3"
-grep -q 'kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode"$' "$G" && ok || bad "seed takes no secret argument"
+grep -Fqx '  kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode" <"$WORK/base-metadata.json"' "$G" && ok || bad "seed takes no secret argument"
 
 # Scan failures are never "clean" (Codex gate A re-review): missing / unreadable → exit 2, secret → 1.
 printf 'exit=socks5://scanuser:scanpw1234@192.0.2.9:1080\n' >"$T/scan-nodes"

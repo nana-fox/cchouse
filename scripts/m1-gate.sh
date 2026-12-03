@@ -17,7 +17,9 @@
 #       M2a: base-manifest capabilities copied into the clone, the fixed_node lock file, shared folders at
 #       ~/share/<name> (share_bind) with cwd mapping, `cch use` / `cch claude` (default account, unshared-cwd
 #       hint), an offline account (「离线」, no egress, no DNS, no secrets file) and a host_direct account
-#       (needs netmode_dhcp: DHCP address instead of the gateway's 10.98.0.2, egress via the Mac).
+#       (DHCP address instead of the gateway's 10.98.0.2, egress via the Mac).
+#       A separate first-launch window prepares the official Claude cache over the host network.
+#       Close any unrelated test app session before running and use a logged-in macOS desktop.
 #
 # Usage: scripts/m1-gate.sh [L0] [L1] [L2]        (default: all three)
 #   CCH_GATE_NODES  file with `exit=<link>`, optional `front=<link>` and optional `expect_ip=<IPv4>` (the
@@ -25,6 +27,7 @@
 #                   L1 positive / L2 egress (missing → BLOCKED, non-zero exit).
 #   CCH_GATE_BASE   golden image dir (debian13-arm64.raw/.efi/manifest.json); default: the newest
 #                   guest-image build output. Cloned with APFS clonefile, never modified.
+#   CCH_GATE_DMG    final candidate DMG to mount read-only (L2 only, no local App build).
 #   CCH_GATE_LABEL  free text put in the report (e.g. "clash-tun-on").
 #   CCH_GATE_REPORT_DIR  default ${TMPDIR:-/tmp}/cch-gate-reports.
 #
@@ -84,6 +87,8 @@ ACCT_OFF="gate02"    # offline
 ACCT_NAT="gate03"    # host_direct (only seeded when the base has netmode_dhcp)
 TLS_PID=""
 APP_PID=""
+DMG_MOUNT=""
+DMG_SHA=""
 FAILS=0 BLOCKED=0 PASSES=0
 SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
 GATE_EXIT_IP=""
@@ -97,16 +102,25 @@ stop_tls() {
   fi
 }
 
+stop_gate_app() {
+  local _
+  [ -n "$APP_PID" ] || return 0
+  # The app handles TERM by stopping its VMs. The private process group also covers its helpers.
+  kill -TERM "$APP_PID" 2>/dev/null
+  for _ in $(seq 1 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
+  kill -KILL -- "-$APP_PID" 2>/dev/null || kill -KILL "$APP_PID" 2>/dev/null
+  wait "$APP_PID" 2>/dev/null
+  APP_PID=""
+}
+
 cleanup() {
-  local rc=$? _
+  local rc=$?
   trap '' HUP INT TERM
   stop_tls
-  if [ -n "$APP_PID" ]; then
-    # The app handles TERM by stopping its VMs. The private process group also covers its helpers.
-    kill -TERM "$APP_PID" 2>/dev/null
-    for _ in $(seq 1 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
-    kill -KILL -- "-$APP_PID" 2>/dev/null || kill -KILL "$APP_PID" 2>/dev/null
-    wait "$APP_PID" 2>/dev/null
+  stop_gate_app
+  if [ -n "$DMG_MOUNT" ] && ! hdiutil detach "$DMG_MOUNT" -quiet; then
+    echo "m1-gate: could not detach candidate; private directory has been retained" >&2
+    exit 1
   fi
   safe_rm_work || { [ "$rc" -ne 0 ] || rc=1; }
   exit "$rc"
@@ -335,22 +349,89 @@ control() { # control JSON → response line (request on stdin, never argv)
 }
 
 seed_base() {
-  local base="$1"
-  mkdir -p "$CCHOUSE_HOME"/{base,run,secrets,accounts}
-  chmod 700 "$CCHOUSE_HOME" "$CCHOUSE_HOME/secrets"
-  printf '1\n' >"$CCHOUSE_HOME/layout-version"
+  local base="$1" home="$2" f
+  mkdir -p "$home"/{base,run,secrets,accounts} || return 1
+  chmod 700 "$home" "$home/secrets" || return 1
+  printf '1\n' >"$home/layout-version" || return 1
   for f in debian13-arm64.raw debian13-arm64.efi manifest.json; do
-    cp -c "$base/$f" "$CCHOUSE_HOME/base/$f" || return 1
+    cp -c "$base/$f" "$home/base/$f" || return 1
   done
 }
 seed_account() { # seed_account ACCT MODE (clone of the temporary base; capabilities from its manifest)
   local acct="$1" mode="$2" dir="$CCHOUSE_HOME/accounts/$1"
-  mkdir -p "$dir/logs"
+  mkdir -p "$dir/logs" || return 1
   cp -c "$CCHOUSE_HOME/base/debian13-arm64.raw" "$dir/disk.raw" || return 1
   cp -c "$CCHOUSE_HOME/base/debian13-arm64.efi" "$dir/efi.nvram" || return 1
-  chmod 600 "$dir/disk.raw" "$dir/efi.nvram"
-  # fixed_node: node links go nodes file → 0600 secrets/<id>.json inside the kit; other modes get no secrets file.
-  kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode"
+  chmod 600 "$dir/disk.raw" "$dir/efi.nvram" || return 1
+  # The kit reads node links from the private nodes file and writes them only to 0600 secrets.
+  kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode" <"$WORK/base-metadata.json"
+}
+
+prepare_host_claude() {
+  local base="$1" prep_home="$WORK/cache-prep-home" version started="$SECONDS"
+  seed_base "$base" "$prep_home" || return 1
+  # With a usable base and zero accounts, the App's normal setup page downloads the host
+  # Claude cache. Use an independent root so the L2 VM can still test the missing-cache path.
+  env -u CCH_LAUNCHED_BY_CLI CCHOUSE_HOME="$prep_home" \
+    python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
+    "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
+  APP_PID=$!
+  while [ ! -s "$prep_home/claude-bin/current" ]; do
+    if ! kill -0 "$APP_PID" 2>/dev/null || (( SECONDS - started >= 1800 )); then
+      stop_gate_app
+      return 1
+    fi
+    sleep 2
+  done
+  stop_gate_app
+  version="$(cat "$prep_home/claude-bin/current")" || return 1
+  [[ "$version" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[A-Za-z0-9._-]+)?$ ]] || return 1
+  [ -x "$prep_home/claude-bin/versions/$version/claude" ] || return 1
+  [ -s "$prep_home/claude-bin/versions/$version/manifest.json" ] || return 1
+  printf '%s\n' "$version"
+}
+
+run_l2_claude() {
+  local version="$1" out rc=0 directory
+  local prompt='宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境'
+  local hint='当前目录未共享，将在客机家目录运行'
+  out="$(cch_claude "$SHARE" --version | tr -d '\r')" || rc=$?
+  # The wrapper writes stderr in the guest. The PTY merges it into cch stdout.
+  if [ "$rc" = 69 ] && grep -Fq "$prompt" <<<"$out" && ! grep -Fq "$hint" "$WORK/claude.err"; then
+    pass '缺宿主缓存时，cch claude 返回 69 并提示在偏好设置下载'
+  else
+    fail '缺宿主缓存时，cch claude 的退出码或提示不符'
+  fi
+
+  # Publish the already verified host cache into the existing VirtioFS directory. The App
+  # watches the marker on use, so write it after the version directory and receipt are in place.
+  local cache="$CCHOUSE_HOME/claude-bin" prepared="$WORK/cache-prep-home/claude-bin"
+  if ! { mkdir "$cache/versions" && ditto "$prepared/versions/$version" "$cache/versions/$version" &&
+         cp "$prepared/current" "$cache/current.tmp" && mv "$cache/current.tmp" "$cache/current"; }; then
+    fail '无法把 App 准备的 Claude 缓存放入临时 VM 共享'
+    return
+  fi
+
+  if guest findmnt -rn -t virtiofs -o OPTIONS --mountpoint /mnt/cchclaude | tr -d '\r' | grep -Eq '(^|,)ro(,|$)' &&
+     guest test -x "/mnt/cchclaude/versions/$version/claude"; then
+    pass '宿主 Claude 缓存经只读 VirtioFS 挂载'
+  else
+    fail '客机未读到只读 VirtioFS Claude 缓存'
+  fi
+  for directory in "$SHARE" "$CCHOUSE_HOME"; do
+    rc=0
+    out="$(cch_claude "$directory" --version | tr -d '\r')" || rc=$?
+    if [ "$rc" = 0 ] && awk -v version="$version" '$1 == version && /Claude Code/ { found = 1 } END { exit !found }' <<<"$out" &&
+       { if [ "$directory" = "$SHARE" ]; then ! grep -Fq "$hint" "$WORK/claude.err"; else grep -Fq "$hint" "$WORK/claude.err"; fi; }; then
+      if [ "$directory" = "$SHARE" ]; then
+        pass '共享目录下 cch claude --version 与宿主缓存版本一致'
+      else
+        pass '未共享目录下 cch claude --version 成功并提示使用客机家目录'
+      fi
+    else
+      fail 'cch claude --version 的缓存版本、退出码或目录提示不符'
+    fi
+  done
 }
 
 host_exit_ip() {
@@ -366,6 +447,26 @@ host_exit_ip() {
 
 run_l2() {
   section "L2 · 真 gateway + VM + guestd + cch + VirtioFS + 剪贴板（无头）"
+  if [ -n "${CCH_GATE_DMG:-}" ]; then
+    [ "$LEVELS" = L2 ] && [ -f "$CCH_GATE_DMG" ] || { fail "CCH_GATE_DMG 只用于 L2 且必须是镜像文件"; return; }
+    DMG_SHA="$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" || { fail "无法计算候选镜像 SHA-256"; return; }
+    local mountpoint="$WORK/volume"
+    mkdir "$mountpoint" && hdiutil attach "$CCH_GATE_DMG" -readonly -nobrowse -noautoopen \
+      -mountpoint "$mountpoint" -quiet || { fail "无法挂载候选镜像"; return; }
+    DMG_MOUNT="$mountpoint"
+    APP="$DMG_MOUNT/cchouse.app"
+    BIN="$APP/Contents/Resources/bin"
+    local app_commit source_commit
+    app_commit="$(/usr/libexec/PlistBuddy -c 'Print :CCHGitCommit' "$APP/Contents/Info.plist")"
+    source_commit="$(git -C "$ROOT" rev-parse --verify HEAD)"
+    if ! [[ "$app_commit" =~ ^[0-9a-f]{40}$ ]] || [ "$app_commit" != "$source_commit" ] ||
+       [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
+      fail "候选 App 的完整提交与当前干净的 L2 门禁 checkout 不一致"
+      return
+    fi
+    log "- 候选 App 提交：$app_commit"
+    log "- 候选 DMG SHA-256：$DMG_SHA"
+  fi
   [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 ${APP}（先跑 L0）"; return; }
   local base="${CCH_GATE_BASE:-}"
   if [ -z "$base" ]; then
@@ -379,31 +480,37 @@ run_l2() {
   export CCHOUSE_HOME
   log "- 底包：$(jget version <"$base/manifest.json")"
 
-  # M2a guest capabilities of this base (copied into every clone, like the app's create).
-  local caps share_root="/mnt/share" has_dhcp=""
-  caps="$(jget capabilities <"$base/manifest.json")"
-  case "$caps" in *'"share_bind"'*) share_root="/home/claude/share" ;; esac
-  case "$caps" in *'"netmode_dhcp"'*) has_dhcp=1 ;; esac
-  if [ "$share_root" = /home/claude/share ] && [ -n "$has_dhcp" ]; then
-    pass "底包 M2a 能力：share_bind + netmode_dhcp"
-  else
-    blocked "底包缺 M2a 能力（capabilities=${caps:-无}）：~/share / host_direct 无法验证，请重建底包"
+  local claude_version
+  if ! swiftc -warnings-as-errors "$ROOT/app/Sources/CCHCore/BaseManifest.swift" "$ROOT/scripts/m1-gate-manifest.swift" \
+       -o "$WORK/gate-manifest" >"$WORK/manifest-build.out" 2>&1; then
+    fail "无法编译正式底包解析器"
+    return
   fi
-
+  if ! "$WORK/gate-manifest" "$base/manifest.json" >"$WORK/base-metadata.json" 2>"$WORK/manifest.out"; then
+    blocked "底包未满足 App 的正式能力或 manifest 校验，请使用当前运行环境"
+    return
+  fi
+  pass "底包通过正式 manifest 解析并包含全部必需能力"
   # Without a real node the VM still boots (gateway fails closed); egress is then BLOCKED.
-  # All accounts are seeded before the app starts (it loads accounts once, at launch).
   SHARE="$WORK/share-gate"; mkdir -p "$SHARE"
-  { seed_base "$base" && seed_account "$ACCT" fixed_node && seed_account "$ACCT_OFF" offline; } ||
+  { seed_base "$base" "$CCHOUSE_HOME" && seed_account "$ACCT" fixed_node &&
+    seed_account "$ACCT_OFF" offline && seed_account "$ACCT_NAT" host_direct; } ||
     { fail "无法在临时 CCHOUSE_HOME 建立测试账号"; return; }
-  if [ -n "$has_dhcp" ]; then seed_account "$ACCT_NAT" host_direct || { fail "无法建立 host_direct 测试账号"; return; }; fi
   pass "临时 CCHOUSE_HOME 已建立（layout-version=1，账号由底包 clone，节点经 kit 写入 0600 secrets）"
-  if [ "$(jget guest_capabilities <"$CCHOUSE_HOME/accounts/$ACCT/config.json")" = "$(jget capabilities <"$base/manifest.json" |
-        python3 -I -c 'import json,sys; c=sorted(x for x in json.loads(sys.stdin.read() or "[]") if x in ("share_bind","netmode_dhcp")); print(json.dumps(c) if c else "")')" ]; then
-    pass "账号 guest_capabilities 取自底包 manifest"
+  local share_root="/home/claude/share"
+  if [ "$(jget guest_capabilities <"$CCHOUSE_HOME/accounts/$ACCT/config.json")" = "$(jget guest_capabilities <"$WORK/base-metadata.json")" ]; then
+    pass "账号 guest_capabilities 取自底包 manifest 的生产解析结果"
   else fail "账号 guest_capabilities 与底包 manifest 不一致"; fi
   if [ ! -e "$CCHOUSE_HOME/secrets/$ACCT_OFF.json" ] && [ -z "$(jget proxy <"$CCHOUSE_HOME/accounts/$ACCT_OFF/config.json")" ]; then
     pass "offline 账号无节点、无 secrets 文件"
   else fail "offline 账号带有节点或 secrets 文件"; fi
+
+  if ! prepare_host_claude "$base" >"$WORK/claude-version"; then
+    fail "App 未通过宿主首启流程准备 Claude Code"
+    return
+  fi
+  claude_version="$(cat "$WORK/claude-version")"
+  pass "App 通过宿主首启流程准备 Claude Code"
 
   python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
@@ -490,33 +597,10 @@ run_l2() {
   else fail "cch use $ACCT 失败：$(tail -1 <<<"$out" | scrub)"; fi
   if timeout_run 15 "$BIN/cch" use 2>&1 | grep -q "默认账号：$ACCT"; then pass "cch use 显示默认账号"
   else fail "cch use 未显示默认账号 $ACCT"; fi
-  local claude_rc=0 offline_install=0
-  if [ "$NODES" = none ] && [ "$(jget release_policy.claude_code_baked <"$base/manifest.json")" = False ]; then
-    offline_install=1
-  fi
-  out="$(cch_claude "$SHARE" --version | tr -d '\r')" || claude_rc=$?
-  if [ "$offline_install" = 1 ]; then
-    if [ "$claude_rc" = 69 ] && grep -q '请先为客机联网' <<<"$out" && ! grep -q '未共享' "$WORK/claude.err"; then
-      pass 'cch claude 进入默认账号和共享目录，首次离线安装返回退出码 69 和联网提示'
-    else fail 'cch claude 首次离线安装行为不符'; fi
-    blocked '未提供真实节点，无法验证 Claude Code 首次下载及执行'
-  elif [ "$claude_rc" = 0 ] && grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' <<<"$out" && ! grep -q '未共享' "$WORK/claude.err"; then
-    pass 'cch claude --version 在默认账号、共享目录内运行'
-  else fail "cch claude --version 失败：$(tail -1 "$WORK/claude.err" | scrub)"; fi
-  # The isolated data root is a "never share" location: no approval prompt, the guest home instead + a hint.
-  claude_rc=0
-  out="$(cch_claude "$CCHOUSE_HOME" --version | tr -d '\r')" || claude_rc=$?
-  if grep -q '当前目录未共享，将在客机家目录运行' "$WORK/claude.err" && {
-    { [ "$offline_install" = 1 ] && [ "$claude_rc" = 69 ] && grep -q '请先为客机联网' <<<"$out"; } ||
-    { [ "$claude_rc" = 0 ] && grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' <<<"$out"; }
-  }; then
-    pass '未共享目录下 cch claude 在客机家目录运行并提示'
-  else fail "未共享目录下 cch claude 未提示或未运行：$(tail -1 "$WORK/claude.err" | scrub)"; fi
+  run_l2_claude "$claude_version"
 
   # Egress through gateway → xray → node: guest exit must equal the node's exit and differ from the host's.
-  if [ "$NODES" != none ] || [ -n "$has_dhcp" ]; then
-    hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
-  fi
+  hostip="$(host_exit_ip)" && SENSITIVE+=("$hostip")
   if [ "$NODES" = none ]; then
     blocked "未提供真实节点：客机出口无法验证（当前为不可达占位节点，网关应 fail-closed）"
     if guest sh -c 'curl -s -m 8 -o /dev/null https://www.gstatic.com/generate_204' >/dev/null 2>&1; then
@@ -549,8 +633,7 @@ run_l2() {
   if timeout_run 60 "$BIN/cch" stop "$ACCT" >/dev/null 2>&1; then pass "cch stop 关机"; else fail "cch stop 失败"; fi
 
   run_l2_offline
-  if [ -n "$has_dhcp" ]; then run_l2_host_direct "$hostip"
-  else blocked "底包无 netmode_dhcp：host_direct（本机网络）账号无法验证"; fi
+  run_l2_host_direct "$hostip"
 
   # Everything this run wrote (app data root minus the product secrets store, app/cch output) is scanned
   # for node credentials (config.json legitimately stores last_probe.ip, so exit IPs are only scrubbed
@@ -630,6 +713,9 @@ for lv in $LEVELS; do
   esac
 done
 
+if [ -n "$DMG_SHA" ] && [ "$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" != "$DMG_SHA" ]; then
+  fail "候选 DMG 在 L2 期间发生变化"
+fi
 section "结论"
 log "- 通过 $PASSES · 失败 $FAILS · 阻塞 $BLOCKED"
 

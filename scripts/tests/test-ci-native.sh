@@ -57,6 +57,8 @@ elif tool == 'cargo' or tool == 'swift':
         (tools / tool).symlink_to(stub.name)
     env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log),
                CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='')
+    env.pop('CCH_GATEWAY_LIB_DIR', None)
+    env.pop('CCH_NETHELPER', None)
 
     def run(mode, expected=0, **extra):
         log.write_text('')
@@ -88,6 +90,17 @@ elif tool == 'cargo' or tool == 'swift':
     assert_swift(base[1], 'app')
     assert 'testOfficialArchiveInstallsSparse' in base[1]
     assert run('app-base', expected=1, TEST_SKIP_APP_BASE='1', **base_env)
+    rust = work / 'prebuilt'
+    rust.mkdir()
+    (rust / 'libcch_gateway.a').touch()
+    helper = rust / 'cch-nethelper'
+    helper.touch()
+    helper.chmod(0o755)
+    reused = run('app-base', CCH_GATEWAY_LIB_DIR=str(rust), **base_env)
+    assert [call[:2] for call in reused] == [['swift', 'test']]
+    assert_swift(reused[0], 'app')
+    helper.chmod(0o600)
+    assert run('app-base', expected=1, CCH_GATEWAY_LIB_DIR=str(rust), **base_env) == []
     assert run('test', expected=1, TEST_ARCH='x86_64') == []
     assert len(run('test', expected=9, TEST_SWIFT_FAIL='1')) == 3
 print('ci-native: lockfiles, strict warnings, exact cache hit, release builds, failures and numeric Xcode selection passed')

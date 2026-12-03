@@ -2,7 +2,6 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,16 +34,10 @@ elif tool == 'hdiutil' and args[0] == 'create':
     for file in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
         assert (payload / file).read_bytes() == (Path(os.environ['TEST_ROOT']) / file).read_bytes()
     Path(args[-1]).write_bytes(b'test disk image')
-elif tool == 'xcrun' and args[:2] == ['stapler', 'staple']:
-    with open(args[-1], 'ab') as image:
-        image.write(b' stapled')
 elif tool == 'codesign' and len(args) > 1 and args[1].startswith('-R='):
     assert 'anchor apple generic' in args[1] and '1.2.840.113635.100.6.1.13' in args[1]
+    assert 'identifier "com.cchouse.app"' in args[1] and 'subject.OU] = "LTLULSL8A2"' in args[1]
     if os.environ.get('TEST_DENY_CERT') == '1':
-        sys.exit(1)
-elif tool == 'spctl':
-    assert args[:5] == ['--assess', '--type', 'open', '--context', 'context:primary-signature']
-    if os.environ.get('TEST_DENY_ASSESS') == '1':
         sys.exit(1)
 '''
 
@@ -52,7 +45,7 @@ with tempfile.TemporaryDirectory() as directory:
     temp = Path(directory)
     root = temp / 'repo'
     (root / 'scripts').mkdir(parents=True)
-    for name in ('scripts/build-dmg.sh', 'scripts/privacy-audit.sh', 'scripts/privacy-audit.py',
+    for name in ('scripts/build-dmg.sh', 'scripts/dmg-package.sh', 'scripts/privacy-audit.sh', 'scripts/privacy-audit.py',
                  'LICENSE', 'THIRD_PARTY_NOTICES.md'):
         shutil.copy2(source / name, root / name)
     subprocess.run(['git', 'init', '-q', root], check=True)
@@ -75,7 +68,8 @@ with tempfile.TemporaryDirectory() as directory:
     def run(case, **overrides):
         out = temp / case
         out.mkdir()
-        (out / 'SHA256SUMS').write_text(base_line)
+        if not overrides.get('TEST_NO_SUMS'):
+            (out / 'SHA256SUMS').write_text(base_line)
         events = temp / f'{case}.events'
         events.touch()
         environment = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_EVENTS=str(events),
@@ -86,9 +80,8 @@ with tempfile.TemporaryDirectory() as directory:
         return result, out, [json.loads(line) for line in events.read_text().splitlines()]
 
     def check_sum(out):
-        dmg = out / 'cchouse-v0.1.1-arm64.dmg'
-        digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
-        assert (out / 'SHA256SUMS').read_text() == base_line + f'{digest}  {dmg.name}\n'
+        assert (out / 'cchouse-v0.1.1-arm64-dev.dmg').is_file(), "standalone package must use -dev"
+        assert (out / 'SHA256SUMS').read_text() == base_line, "standalone package changed release checksums"
 
     violation = root / 'README.md'
     violation.write_text('fixture' + '@' + 'outlook.com\n')
@@ -137,7 +130,6 @@ with tempfile.TemporaryDirectory() as directory:
     identity = 'Developer ID Application: Fixture'
     for case, config in [
         ('default rejected', {}),
-        ('identity only', {'CODESIGN_IDENTITY': identity}),
         ('profile only', {'NOTARY_PROFILE': 'fixture-notary'}),
         ('ad-hoc with profile', {'CODESIGN_IDENTITY': '-', 'NOTARY_PROFILE': 'fixture-notary', 'CCH_ALLOW_ADHOC': '1'}),
         ('wrong identity', {'CODESIGN_IDENTITY': 'Apple Development: Fixture', 'NOTARY_PROFILE': 'fixture-notary'}),
@@ -160,29 +152,28 @@ with tempfile.TemporaryDirectory() as directory:
     assert sum('--timestamp=none' in event for event in events) == 5
     check_sum(output)
 
-    signing = {'CODESIGN_IDENTITY': identity, 'NOTARY_PROFILE': 'fixture-notary'}
-    result, output, events = run('notarized', **signing)
+    signing = {'CODESIGN_IDENTITY': identity}
+    result, output, events = run('developer-id', **signing)
     assert result.returncode == 0, result.stderr
     bundle_signs = [event for event in events if event[0] == 'codesign' and '--options' in event]
     assert len(bundle_signs) == 4
-    assert all('--timestamp' in event and event[event.index('--options') + 1] == 'runtime' for event in bundle_signs)
+    assert all('--timestamp=none' in event and event[event.index('--options') + 1] == 'runtime' for event in bundle_signs)
     assert {Path(event[-1]).name for event in bundle_signs} == {'cchouse.app', 'cch', 'cch-nethelper', 'xray'}
     main = next(event for event in bundle_signs if event[-1].endswith('cchouse.app'))
     assert main[main.index('--entitlements') + 1].endswith('/app/Resources/cchouse.entitlements')
-    assert [event[:3] for event in events if event[0] in ('xcrun', 'spctl')] == [
-        ['xcrun', 'notarytool', 'submit'], ['xcrun', 'stapler', 'staple'],
-        ['xcrun', 'stapler', 'validate'], ['spctl', '--assess', '--type'],
-    ]
-    assert '--wait' in next(event for event in events if event[:3] == ['xcrun', 'notarytool', 'submit'])
+    assert all(event[0] not in ('xcrun', 'spctl') for event in events)
     assert any(event[0] == 'codesign' and len(event) > 2 and event[2].startswith('-R=') for event in events)
-    assert (output / 'cchouse-v0.1.1-arm64.dmg').read_bytes().endswith(b' stapled')
     check_sum(output)
 
-    result, output, _ = run('denied', TEST_DENY_ASSESS='1', **signing)
+    result, output, events = run('notarization refused', NOTARY_PROFILE='fixture-notary', **signing)
     assert result.returncode != 0 and not list(output.glob('*.dmg'))
+    assert not events
     assert (output / 'SHA256SUMS').read_text() == base_line
     result, output, events = run('wrong certificate', TEST_DENY_CERT='1', **signing)
     assert result.returncode != 0 and not list(output.glob('*.dmg'))
     assert all(event[0] not in ('hdiutil', 'xcrun') for event in events)
-print('build-dmg: repository and staged bundle privacy gates, signing, notarization, and Gatekeeper refusal passed')
+
+    result, output, events = run('fresh-output', CCH_ALLOW_ADHOC='1', TEST_NO_SUMS='1')
+    assert result.returncode == 0 and not (output / 'SHA256SUMS').exists(), result
+print('PASS standalone DMG suffix, checksum isolation, privacy and signing gates')
 PY
