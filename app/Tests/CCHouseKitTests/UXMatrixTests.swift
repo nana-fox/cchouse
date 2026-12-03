@@ -27,13 +27,13 @@ private enum UXMatrix {
     static var setup: [SetupRow] {
         Surface.allCases.flatMap { surface in
             // Visit every combination, including overlapping work and transient model updates.
-            (0..<1024).map { flags in
+            (0..<2048).map { flags in
                 func has(_ bit: Int) -> Bool { flags & (1 << bit) != 0 }
                 return SetupRow(id: "\(surface.rawValue)-\(flags)", snapshot: .init(
                     baseAvailable: has(0), baseOutdated: has(1), baseUpdateAvailable: has(2),
                     claudeInstalled: has(3), claudeDeferred: has(4), setupWorking: has(5),
                     claudeWorking: has(6), hasDownloadProblem: has(7),
-                    runtimeRequested: has(8), baseFailed: has(9), surface: surface
+                    runtimeRequested: has(8), baseFailed: has(9), downloadPaused: has(10), surface: surface
                 ))
             }
         }
@@ -76,15 +76,16 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
 
-        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 标题 | 显示 Claude 下载 | 默认下载按钮 | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 下载已暂停 | 标题 | 显示 Claude 下载 | 默认下载按钮 | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let s = row.snapshot
             let spec = row.spec
             let input = [s.baseAvailable, s.baseOutdated, s.baseUpdateAvailable, s.claudeInstalled, s.claudeDeferred,
-                         s.setupWorking, s.claudeWorking, s.hasDownloadProblem, s.runtimeRequested, s.baseFailed].map(bit)
+                         s.setupWorking, s.claudeWorking, s.hasDownloadProblem, s.runtimeRequested, s.baseFailed,
+                         s.downloadPaused].map(bit)
             let output = [spec.title, bit(spec.claudeStep), spec.downloadTitle,
                           spec.autoAction.rawValue, bit(spec.newAccountEnabled)]
             markdown += "| " + ([row.id] + input + output).joined(separator: " | ") + " |\n"
@@ -264,15 +265,25 @@ final class UXInvariantTests: XCTestCase {
                 XCTAssertEqual(spec.title, "需要更新运行环境", row.id)
                 XCTAssertEqual(spec.downloadTitle, "更新", row.id)
             } else if !snapshot.baseAvailable || spec.claudeStep {
-                XCTAssertEqual(spec.title, "正在准备 cchouse", row.id)
+                // Issue #24/#52: only a download the user stopped reads as paused, on the page and in the sheet.
+                let paused = !snapshot.baseAvailable && snapshot.downloadPaused && !snapshot.setupWorking && !snapshot.baseFailed
+                XCTAssertEqual(spec.title, paused ? "运行环境下载已暂停" : "正在准备 cchouse", row.id)
+                XCTAssertEqual(spec.downloadPaused, paused, row.id)
                 XCTAssertEqual(spec.downloadTitle, "下载", row.id)
             } else if snapshot.baseUpdateAvailable || (snapshot.surface == .sheet && (snapshot.runtimeRequested || snapshot.baseFailed)) {
                 XCTAssertEqual(spec.title, "更新运行环境", row.id)
                 XCTAssertEqual(spec.downloadTitle, "更新", row.id)
             }
+            if spec.downloadPaused {
+                XCTAssertFalse(spec.newAccountEnabled, row.id)
+                XCTAssertEqual(spec.primaryTitle(resumable: true, failed: false), "继续下载", row.id)
+                XCTAssertEqual(spec.primaryTitle(resumable: false, failed: false), "重新下载", row.id)
+            } else if spec.title != "运行环境下载已暂停" {
+                XCTAssertNotEqual(spec.primaryTitle(resumable: false, failed: false), "重新下载", row.id)
+            }
 
             let autoDownloadBase = snapshot.surface == .page && !snapshot.baseAvailable
-                && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed
+                && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed && !snapshot.downloadPaused
             XCTAssertEqual(spec.autoAction == .downloadBase, autoDownloadBase, row.id)
             let autoDownloadClaude = snapshot.surface == .page && !baseNeedsSetup
                 && !snapshot.claudeInstalled && !snapshot.claudeDeferred
@@ -292,9 +303,23 @@ final class UXInvariantTests: XCTestCase {
         let claude = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1" }).spec
         let update = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-3" }).spec
         XCTAssertEqual(fresh.primaryTitle(resumable: false, failed: false), "下载")
-        XCTAssertEqual(fresh.primaryTitle(resumable: true, failed: false), "继续")
+        XCTAssertEqual(fresh.primaryTitle(resumable: true, failed: false), "继续下载")
+        for surface in ["page", "sheet"] {
+            let paused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "\(surface)-1024" }).spec
+            XCTAssertEqual(paused.title, "运行环境下载已暂停", surface)
+            XCTAssertEqual(paused.autoAction, .none, surface)
+            XCTAssertFalse(paused.newAccountEnabled, surface)
+            XCTAssertEqual(paused.primaryTitle(resumable: false, failed: false), "重新下载", surface)
+            XCTAssertEqual(paused.primaryTitle(resumable: true, failed: false), "继续下载", surface)
+        }
+        // A paused download never renames the update button or the Claude Code step.
+        let outdatedPaused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1027" }).spec
+        XCTAssertEqual(outdatedPaused.title, "需要更新运行环境")
+        XCTAssertEqual(outdatedPaused.primaryTitle(resumable: false, failed: false), "更新")
+        let claudePaused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1025" }).spec
+        XCTAssertEqual(claudePaused.primaryTitle(resumable: false, failed: false), "下载")
         XCTAssertEqual(update.primaryTitle(resumable: false, failed: false), "更新")
-        XCTAssertEqual(update.primaryTitle(resumable: true, failed: true), "继续")
+        XCTAssertEqual(update.primaryTitle(resumable: true, failed: true), "继续下载")
         XCTAssertEqual(update.primaryTitle(resumable: false, failed: true), "重试")
         XCTAssertEqual(claude.primaryTitle(resumable: false, failed: true), "重试")
         XCTAssertEqual(SetupScreenSpec.cancelTitle, "取消")

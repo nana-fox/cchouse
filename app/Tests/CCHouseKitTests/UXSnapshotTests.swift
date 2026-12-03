@@ -96,6 +96,8 @@ final class UXSnapshotTests: XCTestCase {
     private let claudeDownloading = BaseSetupView.Facts(
         baseAvailable: true, baseOutdated: false,
         claude: .working(title: "正在下载 Claude Code", detail: DownloadProgress.detail(received: 58_600_000, total: 140_000_000, bytesPerSecond: 4_200_000), fraction: 0.42))
+    /// Issue #24/#52: the first download stopped with 「取消」 (no resume point in the fixture).
+    private let freshPaused = BaseSetupView.Facts(baseAvailable: false, baseOutdated: false, downloadPaused: true)
 
     private func spec(_ facts: BaseSetupView.Facts, _ surface: Surface = .page) -> SetupScreenSpec {
         SetupScreenSpec.derive(facts.snapshot(surface))
@@ -115,6 +117,12 @@ final class UXSnapshotTests: XCTestCase {
         }
         // One title for the whole first setup: the runtime environment, then Claude Code.
         XCTAssertEqual(spec(freshDownloading).title, "正在准备 cchouse")
+        // Issue #24/#52: the paused first screen names the pause, does not restart, keeps 新建账号 closed.
+        XCTAssertEqual(spec(freshPaused).title, "运行环境下载已暂停")
+        XCTAssertFalse(spec(freshPaused).newAccountEnabled)
+        XCTAssertEqual(spec(freshPaused).autoAction, .none)
+        XCTAssertEqual(spec(freshPaused).primaryTitle(resumable: false, failed: false), "重新下载")
+        XCTAssertEqual(spec(freshPaused).primaryTitle(resumable: true, failed: false), "继续下载")
         XCTAssertEqual(spec(claudeDownloading).title, "正在准备 cchouse")
         var installing = claudeDownloading
         installing.base = .working(title: "正在安装…", detail: nil, fraction: 1)
@@ -417,7 +425,7 @@ final class UXSnapshotTests: XCTestCase {
     func testSetupPageFitsTheMainArea() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
-        for (name, facts) in [("fresh", freshDownloading), ("outdated", outdated), ("claude", claudeDownloading)] {
+        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("outdated", outdated), ("claude", claudeDownloading)] {
             let size = fitting(setupView(model, facts), model: model)
             XCTAssertGreaterThan(size.height, 160, "\(name): icon, title and progress / form")
             XCTAssertLessThanOrEqual(size.height, Self.pageCanvas.height, "\(name): \(size.height)pt")
@@ -436,6 +444,8 @@ final class UXSnapshotTests: XCTestCase {
         if updatingShots { try FileManager.default.createDirectory(at: Self.shotsDir, withIntermediateDirectories: true) }
 
         try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
+        try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
+        try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
         try shot("setup-page-outdated", setupView(model, outdated), model: model, canvas: Self.pageCanvas)
         try shot("setup-page-claude", setupView(model, claudeDownloading), model: model, canvas: Self.pageCanvas)
         try shot("setup-sheet-claude", setupView(model, claudeDownloading, inSheet: true), model: model)

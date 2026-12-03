@@ -90,7 +90,27 @@ final class BaseSetup: ObservableObject {
     init(store: AccountStore, onInstalled: @escaping (BaseManifest.Release) -> Void) {
         self.store = store
         self.onInstalled = onInstalled
+        downloadPaused = BaseDownloadPause.isMarked(runDir: store.paths.runDir)
     }
+
+    /// Issue #24/#52: the user stopped the download with 「取消」 and has not started it again (kept per data
+    /// root across relaunches). The setup screen then says it is paused and waits for 「继续下载」 /「重新下载」
+    /// instead of starting by itself. A network error, a crash or a cancelled install is not a pause.
+    @Published private(set) var downloadPaused: Bool
+
+    private func setDownloadPaused(_ on: Bool) {
+        let runDir = store.paths.runDir
+        if on {
+            do { try BaseDownloadPause.mark(runDir: runDir) } catch { NSLog("cchouse: base download pause not saved: \(error)") }
+        } else {
+            BaseDownloadPause.clear(runDir: runDir)
+        }
+        if downloadPaused != on { downloadPaused = on }
+    }
+
+    /// Bumped for every download started and every discarded resume point: resume data URLSession hands
+    /// back late for an older generation (a restarted or discarded transfer) is dropped, never written back.
+    private(set) var downloadGeneration = 0
 
     var isWorking: Bool { if case .working = state { return true }; return false }
 
@@ -137,8 +157,18 @@ final class BaseSetup: ObservableObject {
     /// Bumped whenever the resume file changes (SwiftUI re-reads `resumable`).
     @Published private var resumeVersion = 0
 
+    /// Drops the resume point; a pause stays (the button becomes 「重新下载」).
     func discardResume() {
+        downloadGeneration += 1
         BaseResume.clear(runDir: store.paths.runDir)
+        resumeVersion += 1
+    }
+
+    /// Saves resume data a transfer produced (on cancel or a network error). It may arrive after cancel()
+    /// returned and is still kept then, unless a newer download started or the point was discarded meanwhile.
+    func resumeDataArrived(_ point: BaseResume, generation: Int) {
+        guard generation == downloadGeneration else { return }
+        do { try point.save(runDir: store.paths.runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
         resumeVersion += 1
     }
 
@@ -151,6 +181,9 @@ final class BaseSetup: ObservableObject {
         let runDir = store.paths.runDir
         let saved = resume ? resumable : nil
         if saved == nil { discardResume() }
+        setDownloadPaused(false)
+        downloadGeneration += 1
+        let generation = downloadGeneration
         let dest = runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
         let estimatedTotal = urlString == Self.defaultURL
             ? Self.officialSizeMB.flatMap { Int64(exactly: Double($0) * Double(1 << 20)) }.flatMap { $0 > 0 ? $0 : nil }
@@ -163,8 +196,11 @@ final class BaseSetup: ObservableObject {
             let point = BaseResume(url: urlString, expectedSHA256: expected, resumeData: data,
                                    receivedBytes: BaseResume.receivedBytes(in: data))
             DispatchQueue.main.async {
-                do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
-                self?.resumeVersion += 1
+                guard let self else {
+                    do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
+                    return
+                }
+                self.resumeDataArrived(point, generation: generation)
             }
         }
         dl.start(resumeData: saved?.resumeData, progress: { [weak self] received, total, speed in
@@ -222,8 +258,10 @@ final class BaseSetup: ObservableObject {
         }
     }
 
-    /// A download stops with a resume point (「继续下载」); an install is rolled back completely.
+    /// A download stops with a resume point (「继续下载」) and stays paused; an install is rolled back completely.
     func cancel() {
+        // Recorded right away: while connecting there may never be a resume point.
+        if download != nil { setDownloadPaused(true) }
         download?.cancel() // its completion is then ignored (download === nil); the resume point arrives via onResumeData
         download = nil
         if let installer {
@@ -253,6 +291,7 @@ final class BaseSetup: ObservableObject {
                 self.installer = nil
                 switch result {
                 case .success(let release):
+                    self.setDownloadPaused(false)
                     self.set(.idle, .idle)
                     self.onInstalled(release)
                 case .failure(let e):
@@ -282,6 +321,8 @@ final class BaseSetup: ObservableObject {
         }
     }
 
+    private static let alternateSourceHint = "在「其他来源」里更换镜像地址，或使用「从文件导入…」导入已下载的文件。"
+
     /// A download / install error as the user should read it: what happened and what to do next.
     /// The original text (hashes, errno, URL error) stays available as `detail`.
     static func failure(_ error: Error, resumable: Bool) -> State {
@@ -291,7 +332,7 @@ final class BaseSetup: ObservableObject {
         case .download(let ns)?:
             return .failed(friendly(ns, resume: resume), detail: raw)
         case .http(let code)?:
-            let msg = code == 404 || code == 410 ? "下载地址已失效（HTTP \(code)）。请更新 cchouse，或在「高级选项」里换一个下载地址。"
+            let msg = code == 404 || code == 410 ? "下载地址已失效（HTTP \(code)）。请更新 cchouse；也可\(alternateSourceHint)"
                 : "下载服务器暂时不可用（HTTP \(code)）。\(resume)"
             return .failed(msg, detail: nil)
         case nil:
@@ -314,7 +355,7 @@ final class BaseSetup: ObservableObject {
         case NSURLErrorTimedOut: return "连接下载服务器超时。\(resume)"
         case NSURLErrorNetworkConnectionLost: return "网络中断。\(resume)"
         case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
-            return "连不上下载服务器（GitHub），你所在的网络可能无法直接访问。可稍后重试，或在「高级选项」里换镜像地址、导入已下载的文件。"
+            return "连不上下载服务器（GitHub），你所在的网络可能无法直接访问。可稍后重试；也可\(alternateSourceHint)"
         case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
              NSURLErrorServerCertificateNotYetValid, NSURLErrorServerCertificateHasUnknownRoot:
             return "与下载服务器的安全连接失败（网络可能被代理或劫持）。换个网络后\(resume)"
@@ -362,6 +403,25 @@ struct BaseResume: Codable, Equatable {
         guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
         return (plist["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
     }
+}
+
+/// Issue #24: the user paused the base download (`run/base-paused.plist`, 0600, atomic write). Per data root,
+/// never in app preferences; only its presence matters. Not named `base-download-*` / `base-staging-*`, which
+/// BaseInstaller.cleanLeftovers sweeps at launch.
+struct BaseDownloadPause: Codable, Equatable {
+    var pausedAt: Date
+
+    static let fileName = "base-paused.plist"
+    static func file(runDir: URL) -> URL { runDir.appendingPathComponent(fileName) }
+
+    static func isMarked(runDir: URL) -> Bool { FileManager.default.fileExists(atPath: file(runDir: runDir).path) }
+
+    static func mark(runDir: URL, at date: Date = Date()) throws {
+        let e = PropertyListEncoder(); e.outputFormat = .binary
+        try FileOps.writeAtomically(try e.encode(BaseDownloadPause(pausedAt: date)), to: file(runDir: runDir), mode: 0o600)
+    }
+
+    static func clear(runDir: URL) { try? FileManager.default.removeItem(at: file(runDir: runDir)) }
 }
 
 /// One https download into the data root's run/ (same volume as base/), with progress, cancel and resume.

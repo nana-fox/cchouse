@@ -32,6 +32,8 @@ struct BaseSetupView: View {
         var base: BaseSetup.State = .idle
         var phase: BaseSetup.Phase = .idle
         var claude: ClaudeCache.State = .idle
+        /// Issue #24/#52: the user stopped the runtime download (BaseSetup.downloadPaused).
+        var downloadPaused = false
 
         var baseWorking: Bool { if case .working = base { return true }; return false }
         var claudeWorking: Bool { if case .working = claude { return true }; return false }
@@ -42,7 +44,8 @@ struct BaseSetupView: View {
             SetupSnapshot(baseAvailable: baseAvailable, baseOutdated: baseOutdated, baseUpdateAvailable: baseUpdateAvailable,
                           claudeInstalled: claudeInstalled, claudeDeferred: claudeDeferred, setupWorking: baseWorking,
                           claudeWorking: claudeWorking, hasDownloadProblem: hasDownloadProblem,
-                          runtimeRequested: runtimeRequested, baseFailed: baseFailed, surface: surface)
+                          runtimeRequested: runtimeRequested, baseFailed: baseFailed, downloadPaused: downloadPaused,
+                          surface: surface)
         }
     }
 
@@ -55,7 +58,7 @@ struct BaseSetupView: View {
                      baseUpdateAvailable: model.baseUpdateAvailable, baseVersion: model.baseVersion,
                      claudeInstalled: claudeCache.isInstalled, claudeDeferred: model.claudeSetupDeferred,
                      hasDownloadProblem: setup.downloadProblem != nil,
-                     base: setup.state, phase: setup.phase, claude: claudeCache.state)
+                     base: setup.state, phase: setup.phase, claude: claudeCache.state, downloadPaused: setup.downloadPaused)
     }
 
     /// Title, step, button titles and auto action: the same derivation docs/ux/matrix/setup.* is generated from.
@@ -197,7 +200,7 @@ struct BaseSetupView: View {
 
     private var baseFailed: Bool { if case .failed = facts.base { return true }; return false }
 
-    /// 下载 / 更新 / 继续 / 重试: the size is in the progress line, not on the button.
+    /// 下载 / 更新 / 继续下载 / 重新下载 / 重试: the size is in the progress line, not on the button.
     private var primaryLabel: String { spec.primaryTitle(resumable: setup.resumable != nil, failed: baseFailed) }
 
     @ViewBuilder private var form: some View {
