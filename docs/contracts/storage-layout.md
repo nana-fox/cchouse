@@ -6,7 +6,7 @@
 
 ```text
 <CCHOUSE_HOME>/
-├── layout-version               # 当前为 1
+├── layout-version               # 当前为 2。启动持有实例锁后将合法布局 1 升为 2
 ├── state.json                   # 选中账号、默认账号、窗口和全局偏好
 ├── base/
 │   ├── debian13-arm64.raw        # 黄金盘，APFS clonefile 源
@@ -19,8 +19,12 @@
 │   ├── .install.lock            # 缓存安装互斥
 │   └── .install-<uuid>/         # 下载、解压和发布前校验的临时工作区
 ├── accounts/
-│   ├── .creating-<uuid>/        # 尚未发布的新账号
-│   ├── .deleting-<uuid>/        # 已从列表移出、等待清理的账号
+│   ├── .txn/                   # 私有账号事务目录（0700）
+│   │   ├── <account-id>/
+│   │   │   ├── op.json         # 统一日志（0600）
+│   │   │   └── ...             # 暂存账号、系统盘或 EFI 等工件
+│   │   ├── .deleting-<uuid>/    # 删除记录及已移出的账号，按操作 UUID 独立收尾
+│   │   └── .retired-<uuid>/     # 已结算、等待清理
 │   └── <account-id>/
 │       ├── config.json          # 账号元数据（见 §2）
 │       ├── disk.raw             # 独立 12 GiB 稀疏客机盘
@@ -28,12 +32,8 @@
 │       ├── logs/                # gateway.log、xray.log、console.log
 │       ├── nat-marker/          # 本机网络模式的只读挂载标记
 │       ├── .fixed-node-locked   # 固定节点的永久单向锁
-│       ├── .fixed-node-binding.json
-│       ├── .reset-new/          # 当前重置日志
-│       ├── .reset-old/          # 只读兼容的旧重置日志
-│       ├── .upgrade/            # 短期迁移共享区，可包含登录态
-│       ├── .upgrade-old/        # 升级日志与原介质
-│       └── .{reset-new,reset-old,upgrade-old}.retired/
+│       ├── recovery/<uuid>/    # 私有原盘及 EFI 备份，可在访达中定位
+│       └── .upgrade/            # 短期迁移共享区，可包含登录态
 ├── secrets/
 │   ├── <account-id>.json        # 活动代理凭据
 │   └── .<account-id>.replacement # 换节点待提交凭据
@@ -51,15 +51,9 @@
 
 ### 账号提交点与恢复
 
-| 操作 | 工件与提交点 | 下次启动 |
-| --- | --- | --- |
-| 新建 | 在 `.creating-<uuid>/` 写日志目录、克隆磁盘与 EFI，并写账号配置和必要的节点锁。固定节点凭据先落到 `secrets/<account-id>.json`。排他改名为正式账号目录即提交。 | 清扫未发布目录与确证无主的凭据。检查规范路径及同一小写 ID 的目录项，用配置 ID 核验别名归属。归属已确认或未能确认的别名占用 ID 并保留活动凭据，启动提示恢复规范名称。 |
-| 删除 | 排他改名为 `.deleting-<uuid>/` 即提交。随后先删凭据，再删目录。 | 中断后重试清理。若原 ID 已归其他正式账号，其凭据保留。删除后的清理错误会报告，账号仍从列表移出。 |
-| 绑定固定节点或更换节点 | `.fixed-node-binding.json` 保存原配置、目标配置和 `ready`，都不含凭据。首次绑定先写活动凭据。更换节点先写 `.replacement`，持久写入 `ready` 后原子改名为活动凭据。随机事务 UUID 同时记录在意图与凭据中，重试须核对一致。然后写锁和目标配置，清理意图。 | `ready` 之前撤销，已固定的账号保留原凭据。`ready` 之后重复提交。意图暂时不可访问时保留暂存凭据，任何挂起意图都阻止普通加载和启动。|
-| 重置 | `.reset-new/` 保存原 `config.json`、`old-disk.raw`、`old-efi.nvram`（如有）、暂存 `disk.raw` 和 `efi.nvram`。先写 `state=prepared`，更新配置后写 `installing`，再分别通过 `replacement.tmp` 原子换入磁盘和 EFI。旧版 `.reset-old/` 可含待恢复的原介质。 | `prepared` 恢复原配置，`installing` 完成换盘。没有阶段的重置暂存尚未改动活动文件。 |
-| 升级 | `.upgrade/claude-home.tgz.part` 原子改名为 `claude-home.tgz`。先完整暂存升级日志（相同 `.upgrade-old.retired` 名称），再发布为 `.upgrade-old/`。记录原 `config.json`、`state`、原 `disk.raw`、`efi.nvram` 或 `no-efi`、`retains-backups`。状态依次为 `swapping`、`swapped`、`committing`。新盘须启动并连上 guestd，再按需恢复并验证凭据。 | `swapping` 与 `swapped` 回滚，原介质留存到恢复配置落盘。使用 `replacement.tmp` 回放。 `committing` 清理旧盘。旧版仅当阶段确认缺失、有空的 `retains-backups`、无备份介质、原配置与活动配置一致且原盘与 EFI 布局完整时，退役准备目录。阶段读取错误、未知或证据不足时保留原件并提供「在访达中显示」。|
+布局 2 的发布、回放和隔离规则见账号事务契约。新建暂存在事务目录的 `new-account`，删除把正式目录移到独立删除记录的 `removed-account`。重置和升级在 `recovery/<uuid>/` 保留原介质，通过 `replacement.tmp` 原子替换活动文件。升级登录态经 `.upgrade/claude-home.tgz.part` 原子发布为 `claude-home.tgz`。 [账号事务契约](account-txn.md)
 
-只有完成提交或恢复后才把日志目录改名为 `.retired` 再清理。升级准备阶段复用该名称，活动日志出现时已经包含合法阶段。原子写生成的同目录临时文件通常即时清除。启动清扫凭据目录中的中断写入临时文件。待提交凭据同时核对规范路径与别名下的换绑意图。意图存在、意图无法读取或候选目录归属未明时保留待提交凭据。凭据及暂存凭据只存在于宿主的 `secrets/`，不进入诊断包或共享。
+启动能读取并结算布局 1 遗留的 `.creating-*`、`.deleting-*`、`.fixed-node-binding.json`、`.reset-new`、`.reset-old`、`.upgrade-old` 及相应退役目录。证据不足时保留原件。待提交凭据在事务记录或归属无法确认时保留。凭据与暂存凭据均在宿主的 `secrets/`，禁止进入诊断包或共享。
 
 本机网络账号的旧 VM 确认停止且固定节点绑定提交后，删除空的 `nat-marker/`。启动恢复完成后也清理固定节点和离线账号的空标记目录。清理失败只写日志，已提交的配置仍然有效。
 
@@ -67,6 +61,7 @@
 ```json
 {
   "id": "work",
+  "generation": 3,
   "display_name": "工作主力",
   "mac_address": "52:54:00:xx:xx:xx",
   "cpus": 4,

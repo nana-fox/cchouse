@@ -140,6 +140,8 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public var baseVersion: String?
     /// Hash of the immutable source image recorded when this disk was cloned.
     public var baseDiskSHA256: String?
+    /// Assigned by the account store. Old configs start at generation zero.
+    public var generation: UInt64 = 0
 
     /// Where shared folders appear in this account's guest: `~/share` with `share_bind`, else `/mnt/share`.
     public var shareRoot: String {
@@ -164,7 +166,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         case id, displayName = "display_name", macAddress = "mac_address", cpus, memoryMiB = "memory_mib"
         case network, proxy, lastProbe = "last_probe", sharedFolders = "shared_folders", clipboardSync = "clipboard_sync"
         case createdAt = "created_at", machineIdB64 = "machine_id_b64", guestCapabilities = "guest_capabilities"
-        case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256"
+        case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", generation
     }
 
     public init(from decoder: Decoder) throws {
@@ -190,6 +192,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         guestCapabilities = Set((try c.decodeIfPresent([String].self, forKey: .guestCapabilities) ?? []).compactMap(GuestCapability.init))
         baseVersion = try? c.decodeIfPresent(String.self, forKey: .baseVersion)
         baseDiskSHA256 = try? c.decodeIfPresent(String.self, forKey: .baseDiskSHA256)
+        generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
         let root = shareRoot
         sharedFolders = sharedFolders.map { $0.rooted(at: root) }
     }
@@ -213,6 +216,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         if !guestCapabilities.isEmpty { try c.encode(guestCapabilities.map(\.rawValue).sorted(), forKey: .guestCapabilities) }
         try c.encodeIfPresent(baseVersion, forKey: .baseVersion)
         try c.encodeIfPresent(baseDiskSHA256, forKey: .baseDiskSHA256)
+        if generation != 0 { try c.encode(generation, forKey: .generation) }
     }
 
     public static func keychainRef(for id: AccountID) -> String { "cchouse.proxy.\(id.rawValue)" }

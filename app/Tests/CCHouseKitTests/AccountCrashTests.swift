@@ -8,20 +8,24 @@ import XCTest
 final class AccountCrashTests: XCTestCase {
     private enum Operation: String, CaseIterable {
         case create, createOffline, delete, deleteOffline, replace, reset
-        case upgrade, rollback, bind, bindOffline, upgradeWithoutEFI, rollbackWithoutEFI
+        case upgrade, rollback, bind, bindOffline, upgradeWithoutEFI, rollbackWithoutEFI, legacyReset
     }
 
     private func expectedBoundaries(_ operation: Operation) -> Set<String> {
         switch operation {
-        case .create, .createOffline: return ["create.directory", "create.config", "create.publish"]
-        case .delete, .deleteOffline: return ["delete.hide", "delete.secret", "delete.directory"]
-        case .replace: return ["node.intent", "node.secret", "node.ready", "node.promoted", "node.config", "node.cleanup"]
-        case .bind, .bindOffline: return ["node.intent", "node.secret", "node.ready", "node.lock", "node.config", "node.cleanup"]
-        case .reset: return ["reset.backupDisk", "reset.prepared", "reset.config", "reset.installing", "reset.installDisk", "reset.installEFI"]
+        case .create, .createOffline: return ["create.intent", "create.directory", "create.config", "create.prepared", "create.publish"]
+        case .delete, .deleteOffline: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.directory"]
+        case .replace, .bind, .bindOffline:
+            return ["node.intent", "node.secret", "node.prepared", "node.ready", "node.promoted", "node.lock", "node.config", "node.cleanup"]
+        case .reset:
+            return ["reset.backupDisk", "reset.prepared", "reset.config", "reset.installing", "reset.installDisk", "reset.installEFI",
+                    "media.cleanupReady", "media.backupHidden", "media.backupRemoved"]
         case .upgrade, .upgradeWithoutEFI:
-            return ["upgrade.publish", "upgrade.moveDisk", "upgrade.config", "upgrade.swapped", "upgrade.committing"]
+            return ["upgrade.publish", "upgrade.prepared", "upgrade.installDisk", "upgrade.installEFI", "upgrade.config", "upgrade.swapped", "upgrade.committing"]
         case .rollback, .rollbackWithoutEFI:
-            return ["upgrade.rollbackDisk", "upgrade.rollbackConfig", "journal.retired", "journal.cleaned"]
+            return ["media.rollbackGeneration", "upgrade.rollbackDisk", "upgrade.rollbackConfig", "media.cleanupReady", "media.backupRemoved",
+                    "journal.retired", "journal.cleaned"]
+        case .legacyReset: return ["legacy.layout", "legacy.resetMoved"]
         }
     }
 
@@ -84,7 +88,15 @@ final class AccountCrashTests: XCTestCase {
     private func withCopy<T>(of original: URL, _ body: (URL) throws -> T) throws -> T {
         let copy = original.deletingLastPathComponent().appendingPathComponent("cchouse-replay-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: copy) }
-        try FileManager.default.copyItem(at: original, to: copy)
+        let fm = FileManager.default
+        try fm.copyItem(at: original, to: copy)
+        // A replay of this crash must see the same media identity. All recovery writes replace
+        // these paths atomically, so hard links keep each replay isolated without changing inodes.
+        let source = CCHPaths(root: original), target = CCHPaths(root: copy)
+        for (old, new) in [(source.disk(id), target.disk(id)), (source.efi(id), target.efi(id))] where fm.fileExists(atPath: old.path) {
+            try fm.removeItem(at: new)
+            try fm.linkItem(at: old, to: new)
+        }
         return try body(copy)
     }
 
@@ -130,9 +142,14 @@ final class AccountCrashTests: XCTestCase {
         if mode == "recover" {
             let point = try XCTUnwrap(env["CCH_CRASH_POINT"])
             let expected = try expectedState(store, operation: operation, point: point)
-            try recover(store, expected: expected)
-            let firstReplay = steps
-            try recover(makeStore(root), expected: expected)
+            var firstReplay: [String] = []
+            try withExtendedLifetime(InstanceLock.acquire(store.paths.runDir.appendingPathComponent("app.lock"))) {
+                try DataLayout.migrateAfterLock(root)
+                if operation == .legacyReset { store.diskCheckpoint("legacy.layoutValidated") }
+                try recover(store, expected: expected)
+                firstReplay = steps
+                try recover(makeStore(root), expected: expected)
+            }
             try firstReplay.joined(separator: "\n").write(
                 to: root.appendingPathComponent("recovery-checkpoints"), atomically: true, encoding: .utf8)
             return
@@ -154,6 +171,13 @@ final class AccountCrashTests: XCTestCase {
             try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
             try store.commitUpgrade(id)
         case .rollback, .rollbackWithoutEFI: try store.rollbackUpgrade(id)
+        case .legacyReset:
+            try FileOps.writeAtomically(Data("1\n".utf8), to: DataLayout.marker(in: root), mode: 0o600)
+            store.diskCheckpoint("legacy.layout")
+            let old = store.paths.accountDir(id).appendingPathComponent(".reset-old")
+            try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
+            try FileManager.default.moveItem(at: store.paths.disk(id), to: old.appendingPathComponent("disk.raw"))
+            store.diskCheckpoint("legacy.resetMoved")
         }
         try steps.joined(separator: "\n").write(to: root.appendingPathComponent("checkpoints"), atomically: true, encoding: .utf8)
     }
@@ -225,7 +249,7 @@ final class AccountCrashTests: XCTestCase {
         if operation == .rollback || operation == .rollbackWithoutEFI {
             try store.prepareUpgradeStaging(id)
             try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
-            try Data().write(to: store.upgradeOld(id).appendingPathComponent("replacement.tmp"))
+            try Data().write(to: store.paths.accountsDir.appendingPathComponent(".txn/\(id.rawValue)/replacement.tmp"))
         }
     }
 
@@ -273,35 +297,45 @@ final class AccountCrashTests: XCTestCase {
         switch operation {
         case .create, .createOffline, .delete, .deleteOffline:
             let offline = operation == .createOffline || operation == .deleteOffline
-            return ExpectedState(present: point == "create.publish", config: nil, version: oldVersion,
+            let creating = operation == .create || operation == .createOffline
+            let present = creating ? ["create.publish", "journal.retired", "journal.cleaned"].contains(point)
+                : ["delete.credentialIdentity", "delete.intent"].contains(point)
+            return ExpectedState(present: present, config: nil, version: oldVersion,
                                  network: offline ? .offline : .fixedNode,
                                  secret: offline ? nil : credential(), hasEFI: true,
-                                 mustAlreadyBeLocked: operation == .create && point == "create.publish")
+                                 mustAlreadyBeLocked: present && !offline)
         default: break
         }
 
         // All established accounts come from a snapshot captured before performing the operation.
         var before = try AccountConfig.decode(Data(contentsOf: store.paths.root.appendingPathComponent("fixture-original.json")))
         let resetCommitted = operation == .reset && [
-            "reset.installing", "journal.cloneReplacement.disk.raw", "journal.replacementMode", "reset.installDisk",
-            "journal.cloneReplacement.efi.nvram", "reset.installEFI", "journal.clearRetired", "journal.retired", "journal.cleaned"
+            "reset.installing", "reset.config", "journal.cloneReplacement.disk.raw", "journal.replacementMode", "reset.installDisk",
+            "journal.cloneReplacement.efi.nvram", "reset.installEFI", "journal.clearRetired", "journal.retired", "journal.cleaned",
+            "media.cleanupReady", "media.backupHidden", "media.backupRemoved"
         ].contains(point)
         let upgrading = operation == .upgrade || operation == .upgradeWithoutEFI
         // Only a durable committing marker (or later retirement) authorizes keeping the new disk.
-        let upgradeCommitted = upgrading && ["upgrade.committing", "journal.retired", "journal.cleaned", "upgrade.committedCleanup"].contains(point)
+        let upgradeCommitted = upgrading && ["upgrade.committing", "journal.retired", "journal.cleaned", "upgrade.committedCleanup",
+                                            "media.cleanupReady", "media.backupHidden", "media.backupRemoved"].contains(point)
         if resetCommitted || upgradeCommitted {
             before.baseVersion = newVersion
             before.baseDiskSHA256 = digest(Data(("disk-" + newVersion).utf8))
+            before.generation += 1
+        }
+        if operation == .rollback || operation == .rollbackWithoutEFI || (upgrading && ["upgrade.config", "upgrade.swapped"].contains(point)) {
+            before.generation += 2
         }
 
         let alreadyFixed = before.network == .fixedNode
         let firstBind = operation == .bind || operation == .bindOffline
         let nodeChange = firstBind || operation == .replace
-        let nodeCommitted = nodeChange && !["node.intent", "node.secret"].contains(point)
+        let nodeCommitted = nodeChange && !["node.intent", "node.secret", "node.prepared"].contains(point)
         if nodeCommitted {
             let secret = credential(replacement: true)
             before.network = .fixedNode
             before.proxy = AccountStore.proxyBlock(id: id, node: try NodeURI.parse(secret.exit).get(), secret: secret)
+            before.generation += 1
         }
         let noOriginalEFI = operation == .upgradeWithoutEFI || operation == .rollbackWithoutEFI
         return ExpectedState(present: true, config: before, version: try XCTUnwrap(before.baseVersion),

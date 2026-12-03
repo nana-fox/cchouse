@@ -52,7 +52,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return action
     }
 
-    @Published var config: AccountConfig
+    @Published private(set) var config: AccountConfig
     @Published private(set) var vmState: VMState = .stopped
     @Published private(set) var netConnected = false
     @Published private(set) var retryCount = 0
@@ -94,7 +94,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     let paths: CCHPaths
     private let store: AccountStore
     let legacyClipboardDisabled: Bool
-    var clipboardSyncEnabled: Bool { config.clipboardSync && !legacyClipboardDisabled }
+    @Published private var clipboardDisabledInSession = false
+    var clipboardSyncEnabled: Bool { config.clipboardSync && !legacyClipboardDisabled && !clipboardDisabledInSession }
     private(set) var vm: VZVirtualMachine?
     private var gateway: Gateway?
     private var xray: XraySupervisor
@@ -103,8 +104,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Arming gate for the gateway: closed the instant we enter `.stopping` (see NetGate).
     private let netGate: NetGate
     private var netGeneration: Int { netGate.current }
-    /// Proof for resuming the same fixed node after a failed first intent write, scoped to this revocation.
-    private var bindingRetry: (generation: Int, config: AccountConfig, secret: ProxySecret)?
+    /// Proof for a manual retry on the same live VM after a failed node transaction.
+    private var bindingRetry: (generation: Int, vm: UUID, config: AccountConfig, secret: ProxySecret)?
     private var claudeRetry = 0
     private var healthTimer: Timer?
     private var statusTimer: Timer?
@@ -189,8 +190,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         lastError = nil
-        let mode = config.network
         do {
+            config = try store.load(id, allowPendingUpgrade: owner?.kind == .upgrade)
+            let mode = config.network
             var secret: ProxySecret?
             if mode == .fixedNode {
                 guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的节点信息（\(store.secrets.kind.label)），请重新「更换」节点") }
@@ -199,8 +201,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             try FileManager.default.createDirectory(at: paths.logsDir(id), withIntermediateDirectories: true)
             // A stable per-account machine identity; configs written without one get it on first boot.
             if Data(base64Encoded: config.machineIdB64).flatMap(VZGenericMachineIdentifier.init(dataRepresentation:)) == nil {
-                config.machineIdB64 = VZGenericMachineIdentifier().dataRepresentation.base64EncodedString()
-                try store.save(config)
+                var updated = config
+                updated.machineIdB64 = VZGenericMachineIdentifier().dataRepresentation.base64EncodedString()
+                config = try store.save(updated, owner: owner)
             }
             // fixed_node and offline: the paused gateway is the only NIC (offline simply never arms it).
             let gw: Gateway? = mode == .hostDirect ? nil : try Gateway { [weak self] state, epoch in
@@ -273,7 +276,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
               completion: (() -> Void)? = nil) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         if force {
-            operation = nil
+            if let operation { finishOperation(operation) }
             isBindingFixedNode = false
         } else if owner != operation {
             return false
@@ -337,30 +340,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Callers of `stop` waiting for the teardown of the current VM.
     private var stopWaiters: [() -> Void] = []
 
-    enum OperationKind: Equatable {
-        case restart, reset, upgrade, bind, delete
-
-        var status: String {
-            switch self {
-            case .restart: return "正在重启账号环境"
-            case .reset: return "正在重置账号环境"
-            case .upgrade: return "正在升级环境，请等待完成后再操作"
-            case .bind: return "正在切换到固定节点…"
-            case .delete: return "正在删除账号"
-            }
-        }
-    }
-
-    struct OperationPermit: Equatable {
-        let kind: OperationKind
-        fileprivate let nonce = UUID()
-    }
+    typealias OperationKind = AccountTxn.Kind
+    typealias OperationPermit = AccountTxn.Permit
 
     @Published private(set) var operation: OperationPermit?
     private var admissionClosed = false
 
     func closeAdmission() {
         admissionClosed = true
+        if let operation { finishOperation(operation) }
+        netGate.close()
+        pauseNetwork()
         guest.setInteractionsAllowed(false)
         terminal.close()
         vmView?.setGuestMachine(nil)
@@ -373,7 +363,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func beginOperation(_ kind: OperationKind) -> OperationPermit? {
         guard (kind == .upgrade ? upgradeAdmissionRefusal : lifecycleRefusal) == nil else { return nil }
-        let permit = OperationPermit(kind: kind)
+        guard let permit = store.reserve(kind, for: id) else { return nil }
         if kind == .upgrade { guest.setInteractionsAllowed(false) }
         operation = permit
         return permit
@@ -381,6 +371,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func finishOperation(_ permit: OperationPermit) {
         guard operation == permit else { return }
+        store.release(permit)
         if permit.kind == .upgrade, !admissionClosed { guest.setInteractionsAllowed(true) }
         operation = nil
     }
@@ -404,6 +395,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             awaitingStop = false
             do {
                 try self.requireStopped(permit)
+                if kind == .restart { self.finishOperation(permit) }
                 try perform(permit)
             } catch {
                 self.finishOperation(permit)
@@ -420,15 +412,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if admissionClosed { return "cchouse 正在退出" }
         if let lifecycleBlock { return lifecycleBlock }
-        // The active migration owns its journal until commit or rollback finishes.
-        if let operation, operation.kind == .upgrade, owner != operation { return operation.kind.status }
-        if store.bindingPending(id) { return "节点绑定尚未恢复，请重启 cchouse" }
-        if store.upgradeState(id) != nil && (owner?.kind != .upgrade || owner != operation) {
-            return "账号有未完成的升级，请重启 cchouse 恢复"
+        switch store.state(of: id, owner: owner) {
+        case .absent: return "账号不存在"
+        case .idle: return owner == nil ? nil : "账号操作已取消"
+        case .operating(let permit): return owner == permit ? nil : permit.kind.status
+        case .recovering: return "正在恢复账号环境"
+        case .blocked(.upgrade): return "账号有未完成的升级，请重启 cchouse 恢复"
+        case .blocked(.bind): return "节点绑定尚未恢复，请重启 cchouse"
+        case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
+        case .blocked: return "账号有未完成的事务，暂不可用"
         }
-        if store.resetPending(id) { return "正在恢复账号环境，请重启 cchouse" }
-        if owner != operation { return operation?.kind.status ?? "账号操作已取消" }
-        return nil
     }
 
     /// Set when an upgrade rollback failed (the disk under the account is not trustworthy).
@@ -679,6 +672,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             secret = active
         } else {
             guard userInitiated, let proof = bindingRetry, proof.generation == netGeneration,
+                  Self.canResumeBindingVM(expected: proof.vm, current: readyVM, running: vmState == .running,
+                                          fixedNodeLocked: store.isFixedNodeLocked(id)),
                   lifecycleRefusal == nil, config == proof.config, (try? store.ensureLayout()) != nil,
                   (try? store.load(id)) == proof.config, (try? store.secrets.load(id)) == proof.secret else { return nil }
             secret = proof.secret
@@ -708,10 +703,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     static let fixedNodeBindingStatus = "正在切换到固定节点…"
 
+    nonisolated static func canResumeBindingVM(expected: UUID, current: UUID?, running: Bool, fixedNodeLocked: Bool) -> Bool {
+        expected == current && running && fixedNodeLocked
+    }
+
     var willRestartWhenApplyingNode: Bool { vmState == .running && bootedMode == .hostDirect }
 
     var canApplyNodeBinding: Bool {
-        mode != .hostDirect || vmState == .stopped || willRestartWhenApplyingNode
+        vmState == .stopped || vmState == .running
     }
 
     /// The fixed-node commit only runs from the stop acknowledgement. A failed detach still requests
@@ -754,7 +753,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     self.isBindingFixedNode = false
                     do {
                         try self.requireStopped(permit)
-                        try self.persistNodeBinding(secret: secret, node: node, probe: probe)
+                        try self.persistNodeBinding(secret: secret, node: node, probe: probe, owner: permit)
                         self.start(bootText: Self.fixedNodeBindingStatus, owner: permit) { [weak self] result in
                             guard let self, self.operation == permit else { return }
                             self.finishOperation(permit)
@@ -782,14 +781,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pauseNetwork()
         upstream = nil
         reconnecting = false
-        if captureOriginal {
-            bindingRetry = (try? store.secrets.load(id)).map { (netGeneration, config, $0) }
+        if captureOriginal, let vmID = readyVM, vmState == .running, store.isFixedNodeLocked(id) {
+            bindingRetry = (try? store.secrets.load(id)).map { (netGeneration, vmID, config, $0) }
         } else if bindingRetry?.generation == priorGeneration {
             bindingRetry?.generation = netGeneration
         } else {
             bindingRetry = nil
         }
-        try persistNodeBinding(secret: secret, node: node, probe: probe)
+        try persistNodeBinding(secret: secret, node: node, probe: probe, owner: permit)
         guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
         netGate.open()
@@ -798,24 +797,34 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         connectNetwork(secret: secret, userInitiated: true)
     }
 
-    private func persistNodeBinding(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?) throws {
+    private func persistNodeBinding(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?, owner: OperationPermit) throws {
         try store.ensureLayout()
         var updated = config
         updated.network = .fixedNode
         updated.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
         updated.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
-        try store.bindFixedNode(updated, secret: secret) {
-            if $0 == .intentWritten { bindingRetry = nil }
+        let committed: AccountConfig
+        do {
+            committed = try store.bindFixedNode(updated, secret: secret, owner: owner)
+        } catch {
+            if let recovered = try store.recoverAccount(id, owner: owner), recovered.generation > config.generation {
+                committed = recovered
+            } else {
+                throw error
+            }
         }
         if mode == .hostDirect, vm == nil, vmState == .stopped {
             store.cleanupStaleNATMarker(id)
         }
-        config = updated
+        bindingRetry = nil
+        config = committed
     }
 
     private func recordProbe(_ p: ProxyProbe.Result) {
-        config.lastProbe = .init(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
-        try? store.save(config)
+        guard !admissionClosed, operation?.kind != .upgrade else { return }
+        var updated = config
+        updated.lastProbe = .init(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
+        if let saved = try? store.save(updated, owner: operation) { config = saved }
     }
 
     /// 检测 button and periodic health check: probe through the live upstream; failure pauses.
@@ -905,8 +914,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         for f in folders where !known.contains(f.id) { _ = try FolderPolicy.verify(f, dataRoot: paths.root.path) }
         var c = config
         c.sharedFolders = folders
-        try store.save(c)
-        config = c
+        config = try store.save(c)
         folderIssues = folderIssues.filter { id, _ in folders.contains { $0.id == id } }
         remount(folders)
     }
@@ -963,10 +971,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard !legacyClipboardDisabled, lifecycleRefusal == nil else { return }
         var updated = config
         updated.clipboardSync = on
-        if !on { config = updated }
+        if !on { clipboardDisabledInSession = true }
         do {
-            try store.save(updated)
-            if on { config = updated }
+            config = try store.save(updated)
+            clipboardDisabledInSession = false
         } catch { lastError = "无法保存剪贴板设置：\(error)" }
     }
 
@@ -1012,7 +1020,7 @@ extension AccountRuntime: UpgradeHost {
     }
 
     private func ensureRunningForUpgrade(_ permit: OperationPermit, _ done: @escaping (Error?) -> Void) {
-        if vmState == .running && guest.isConnected { return done(nil) }
+        if vmState == .running && guest.isConnected { return confirmUpgradeGuest(permit, done) }
         if vmState == .stopping {
             stop(owner: permit) { [weak self] in self?.upgradeEnsureRunning(done) }
             return
@@ -1020,8 +1028,21 @@ extension AccountRuntime: UpgradeHost {
         start(bootText: "正在启动 \(config.displayName)…", owner: permit) { r in
             switch r {
             case .failure(let error): done(error)
-            case .success: done(self.guest.isConnected ? nil : RuntimeError("账号环境服务尚未就绪"))
+            case .success: self.confirmUpgradeGuest(permit, done)
             }
+        }
+    }
+
+    private func confirmUpgradeGuest(_ permit: OperationPermit, _ done: @escaping (Error?) -> Void) {
+        guard let instance = readyVM, acceptsReadyVM(instance), upgradeIsActive, operation == permit else {
+            return done(RuntimeError("账号环境服务尚未就绪"))
+        }
+        guest.send(.ping) { [weak self] result in
+            guard let self, self.acceptsReadyVM(instance), self.upgradeIsActive, self.operation == permit else {
+                return done(RuntimeError("升级已取消"))
+            }
+            if case .failure(let error) = result { done(error) }
+            else { done(nil) }
         }
     }
 
@@ -1043,8 +1064,21 @@ extension AccountRuntime: UpgradeHost {
 
     func upgradeAdopt(_ c: AccountConfig) { config = c }
 
+    func resetDisks(owner: OperationPermit) throws {
+        try requireStopped(owner)
+        do { config = try store.reset(id, owner: owner) }
+        catch {
+            let generation = config.generation
+            if let recovered = try store.recoverAccount(id, owner: owner) {
+                config = recovered
+                if recovered.generation > generation { return }
+            }
+            throw error
+        }
+    }
+
     func upgradeBlock(_ reason: String) {
-        lifecycleBlock = "该账号升级回滚失败，已停用：请重启 cchouse 让它再次尝试回滚"
+        lifecycleBlock = "该账号升级回滚失败，已停用"
         lastError = reason
     }
 }
