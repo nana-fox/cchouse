@@ -119,12 +119,12 @@ impl Resolve for NoLocalDns {
     }
 }
 
-fn probe_timeout(request: &ProbeRequest) -> Result<Duration> {
-    let timeout = request.timeout_ms.unwrap_or(10_000);
+fn probe_timeout(request: &ProbeRequest, default_ms: u64, max_ms: u64) -> Result<Duration> {
+    let timeout = request.timeout_ms.unwrap_or(default_ms);
     if request.proxy.port() == 0
         || request.proxy.ip().is_unspecified()
         || request.proxy.ip().is_multicast()
-        || !(1..=15_000).contains(&timeout)
+        || !(1..=max_ms).contains(&timeout)
     {
         return Err(Error::Config("invalid SOCKS5 address or probe timeout"));
     }
@@ -153,22 +153,33 @@ fn client(request: &ProbeRequest) -> Result<Client> {
 }
 
 pub fn probe(request: &ProbeRequest) -> Result<ProbeResult> {
-    let timeout = probe_timeout(request)?;
-    let start = Instant::now();
-    let deadline = start + timeout;
-    // First establish the actual HTTPS path. Only then identify failures on TCP 53 as DNS failures.
-    // Reserve part of the total budget for DNS even when the primary lookup stalls.
-    let result = lookup(request, deadline - timeout / 4)?;
-    dns_probe::check(request, deadline)?;
-    Ok(result)
+    let deadline = Instant::now() + probe_timeout(request, 20_000, 30_000)?;
+    std::thread::scope(|scope| {
+        let resolver = std::thread::Builder::new()
+            .spawn_scoped(scope, || dns_probe::check(request, deadline))
+            .map_err(|_| Error::Io)?;
+        let https = lookup(request, deadline);
+        let dns = resolver.join().map_err(|_| Error::Io)?;
+        match (https, dns) {
+            (Ok(result), dns) => dns.map(|()| result),
+            (Err(Error::UpstreamConnect), Err(Error::ProxyAuth)) => Err(Error::ProxyAuth),
+            (Err(error), _) => Err(error),
+        }
+    })
 }
 
 pub fn probe_exit(request: &ProbeRequest) -> Result<ProbeResult> {
-    lookup(request, Instant::now() + probe_timeout(request)?)
+    lookup(
+        request,
+        Instant::now() + probe_timeout(request, 10_000, 15_000)?,
+    )
 }
 
 pub fn probe_dns(request: &ProbeRequest) -> Result<()> {
-    dns_probe::check(request, Instant::now() + probe_timeout(request)?)
+    dns_probe::check(
+        request,
+        Instant::now() + probe_timeout(request, 10_000, 15_000)?,
+    )
 }
 
 /// Queries all lookup sources concurrently under a single unified deadline, returning the first
@@ -367,7 +378,7 @@ mod tests {
                 vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
             );
         });
-        let result = probe(&ProbeRequest {
+        let result = probe_exit(&ProbeRequest {
             proxy: endpoint,
             auth: None,
             timeout_ms: Some(2000),
@@ -396,7 +407,7 @@ mod tests {
                 vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
             );
         });
-        let result = probe(&ProbeRequest {
+        let result = probe_exit(&ProbeRequest {
             proxy: endpoint,
             auth: None,
             timeout_ms: Some(2000),
@@ -406,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_proxy_auth_rejection_without_attempting_another_source() {
+    fn full_probe_preserves_proxy_auth_when_other_checks_cannot_connect() {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = proxy.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -540,6 +551,24 @@ mod tests {
                 Err(error) => panic!("accept failed: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn full_probe_starts_dns_while_both_https_handshakes_are_stalled() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let request = ProbeRequest {
+            proxy: proxy.local_addr().unwrap(),
+            auth: None,
+            timeout_ms: Some(1200),
+        };
+        let worker = thread::spawn(move || probe(&request));
+        let sockets: Vec<_> = (0..3)
+            .filter_map(|_| accept_within(&proxy, Duration::from_millis(300)))
+            .collect();
+        let before_deadline = sockets.len();
+        drop(sockets);
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(before_deadline, 3, "DNS was serialized behind HTTPS");
     }
 
     #[test]

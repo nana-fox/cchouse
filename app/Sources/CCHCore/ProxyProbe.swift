@@ -59,9 +59,20 @@ public struct ProxyProbe: Sendable {
     }
 
     public var proxy: Endpoint
-    public var timeout: TimeInterval
+    private var timeoutOverride: TimeInterval?
+    public var timeout: TimeInterval {
+        get { timeoutOverride ?? 10 }
+        set { timeoutOverride = newValue }
+    }
 
-    public init(proxy: Endpoint, timeout: TimeInterval = 10) { self.proxy = proxy; self.timeout = timeout }
+    public init(proxy: Endpoint) {
+        self.proxy = proxy
+    }
+
+    public init(proxy: Endpoint, timeout: TimeInterval) {
+        self.proxy = proxy
+        self.timeoutOverride = timeout
+    }
 
     /// Runtime health check: DNS path + exit IP (`probe`).
     public func run(helper: URL?) throws -> Result { try parse(call(.full, helper: helper)) }
@@ -73,9 +84,8 @@ public struct ProxyProbe: Sendable {
     public func dnsCheck(helper: URL?) throws { _ = try call(.dns, helper: helper) }
 
     /// JSON request for nethelper (stdin only — credentials never reach argv).
-    func request() throws -> Data {
-        let timeoutMs = Int(min(max(timeout, 1), 15) * 1000)
-        var req: [String: Any] = ["proxy": "\(proxy.ipv4):\(proxy.port)", "timeout_ms": timeoutMs]
+    private func request(timeout: TimeInterval) throws -> Data {
+        var req: [String: Any] = ["proxy": "\(proxy.ipv4):\(proxy.port)", "timeout_ms": Int(timeout * 1000)]
         if let u = proxy.user { req["auth"] = ["username": u, "password": proxy.pass ?? ""] }
         return try JSONSerialization.data(withJSONObject: req)
     }
@@ -83,8 +93,12 @@ public struct ProxyProbe: Sendable {
     private func call(_ command: Command, helper: URL?) throws -> Data {
         guard IPv4.isLiteral(proxy.ipv4) else { throw ProbeError.notIPv4 }
         guard let helper else { throw ProbeError.helperMissing }
-        let wall = min(max(timeout, 1), 15) + 5
-        let (status, out, err) = try Self.runHelper(helper, args: [command.rawValue], stdin: request(), timeout: wall)
+        let defaultTime: TimeInterval = command == .full ? 20 : 10
+        let maximum: TimeInterval = command == .full ? 30 : 15
+        let budget = min(max(timeoutOverride ?? defaultTime, 1), maximum)
+        let (status, out, err) = try Self.runHelper(
+            helper, args: [command.rawValue], stdin: request(timeout: budget), timeout: budget + 5
+        )
         // nethelper prints fixed messages only (never request fields); classified, capped.
         guard status == 0 else { throw ProbeError.nethelper(NetHelperFailure(stderr: err, status: status)) }
         return out
