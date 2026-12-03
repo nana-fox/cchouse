@@ -683,4 +683,316 @@ mod tests {
         );
         server.join().unwrap();
     }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct TestPki {
+        ca_der: Vec<u8>,
+        leaf_der: Vec<u8>,
+        leaf_key_der: Vec<u8>,
+    }
+
+    fn run_openssl(args: &[&str]) {
+        let output = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("failed to execute openssl");
+        assert!(
+            output.status.success(),
+            "openssl {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn generate_test_pki() -> TestPki {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cch-nethelper-test-pki-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let ext = dir.join("ext.cnf");
+        let ca_key = dir.join("ca.key");
+        let ca_pem = dir.join("ca.pem");
+        let ca_der = dir.join("ca.der");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_key_der = dir.join("leaf.key.der");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_pem = dir.join("leaf.pem");
+        let leaf_der = dir.join("leaf.der");
+
+        std::fs::write(
+            &ext,
+            "[req]\ndistinguished_name = dn\n[dn]\n\
+             [v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\n\
+             [v3_leaf]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n\
+             extendedKeyUsage = serverAuth\nsubjectAltName = DNS:ipinfo.io, DNS:ipwho.is\n",
+        )
+        .unwrap();
+
+        let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &p(&ca_key),
+        ]);
+        run_openssl(&[
+            "req",
+            "-new",
+            "-x509",
+            "-sha256",
+            "-key",
+            &p(&ca_key),
+            "-subj",
+            "/CN=cch-test-ca",
+            "-days",
+            "1",
+            "-extensions",
+            "v3_ca",
+            "-config",
+            &p(&ext),
+            "-out",
+            &p(&ca_pem),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-in",
+            &p(&ca_pem),
+            "-outform",
+            "DER",
+            "-out",
+            &p(&ca_der),
+        ]);
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &p(&leaf_key),
+        ]);
+        run_openssl(&[
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            &p(&leaf_key),
+            "-outform",
+            "DER",
+            "-out",
+            &p(&leaf_key_der),
+        ]);
+        run_openssl(&[
+            "req",
+            "-new",
+            "-key",
+            &p(&leaf_key),
+            "-subj",
+            "/CN=ipinfo.io",
+            "-config",
+            &p(&ext),
+            "-out",
+            &p(&leaf_csr),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-sha256",
+            "-in",
+            &p(&leaf_csr),
+            "-CA",
+            &p(&ca_pem),
+            "-CAkey",
+            &p(&ca_key),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            &p(&ext),
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            &p(&leaf_pem),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-in",
+            &p(&leaf_pem),
+            "-outform",
+            "DER",
+            "-out",
+            &p(&leaf_der),
+        ]);
+
+        TestPki {
+            ca_der: std::fs::read(&ca_der).unwrap(),
+            leaf_der: std::fs::read(&leaf_der).unwrap(),
+            leaf_key_der: std::fs::read(&leaf_key_der).unwrap(),
+        }
+    }
+
+    fn assert_tcp_closed_within(stream: &mut TcpStream, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let mut buf = [0u8; 1024];
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .expect("expected loser TCP socket to close before deadline");
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            match stream.read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return;
+                }
+                Err(error) => {
+                    panic!("expected loser TCP socket to be closed promptly, got {error:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_reqwest_https_backup_success_closes_stalled_primary_socket() {
+        let pki = generate_test_pki();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    rustls::pki_types::CertificateDer::from(pki.leaf_der),
+                    rustls::pki_types::CertificateDer::from(pki.ca_der.clone()),
+                ],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(pki.leaf_key_der),
+                ),
+            )
+            .unwrap(),
+        );
+
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            let first_target = read_socks5_target(&mut first);
+            let mut second = accept_within(&proxy, Duration::from_millis(1000))
+                .expect("second lookup source did not connect concurrently");
+            let second_target = read_socks5_target(&mut second);
+
+            let (mut primary, mut backup) =
+                match (first_target.as_slice(), second_target.as_slice()) {
+                    (b"ipwho.is\x01\xbb", b"ipinfo.io\x01\xbb") => (first, second),
+                    (b"ipinfo.io\x01\xbb", b"ipwho.is\x01\xbb") => (second, first),
+                    other => panic!("unexpected SOCKS5 targets: {other:?}"),
+                };
+
+            // Complete SOCKS5 CONNECT for both; stall primary during TLS while backup serves HTTPS.
+            primary
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .unwrap();
+            backup.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            backup
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            backup
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            let conn = rustls::ServerConnection::new(server_config).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, backup);
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF while reading HTTPS request");
+                req_buf.extend_from_slice(&chunk[..n]);
+            }
+            assert!(
+                req_buf.starts_with(b"GET /json HTTP/1.1\r\n"),
+                "unexpected request: {}",
+                String::from_utf8_lossy(&req_buf)
+            );
+
+            let body =
+                br#"{"ip":"1.1.1.1","city":"Portland","country":"US","org":"AS1 Synthetic Backup"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.write_all(body).unwrap();
+            tls.flush().unwrap();
+            drop(tls);
+
+            // Once backup returns a valid HTTPS result, reqwest must close the stalled primary socket.
+            assert_tcp_closed_within(&mut primary, Duration::from_millis(1500));
+        });
+
+        let proxy_cfg = Proxy::all(format!("socks5h://{endpoint}")).unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .proxy(proxy_cfg)
+            .dns_resolver(Arc::new(NoLocalDns))
+            .https_only(true)
+            .http1_only()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
+            .add_root_certificate(reqwest::Certificate::from_der(&pki.ca_der).unwrap())
+            .build()
+            .unwrap();
+
+        let start = Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime
+            .block_on(probe_race::race_lookups(
+                LOOKUPS,
+                Instant::now() + Duration::from_secs(4),
+                |source, budget| {
+                    let client = client.clone();
+                    async move { fetch(&client, source, budget).await }
+                },
+            ))
+            .unwrap();
+        drop(client);
+        drop(runtime);
+
+        assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+        assert_eq!(result.location, "Portland, US");
+        assert_eq!(result.isp, "AS1 Synthetic Backup");
+        assert!(
+            start.elapsed() < Duration::from_millis(2000),
+            "expected prompt HTTPS backup win, took {:?}",
+            start.elapsed()
+        );
+        server.join().unwrap();
+    }
 }

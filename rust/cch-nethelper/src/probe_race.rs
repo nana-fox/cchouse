@@ -65,10 +65,12 @@ mod tests {
     use crate::probe::{LOOKUPS, Lookup};
     use std::{
         net::IpAddr,
+        pin::Pin,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
+        task::{Context, Poll, Waker},
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -81,6 +83,72 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
+
+    struct GateState {
+        open: bool,
+        waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct Gate(Arc<Mutex<GateState>>);
+
+    impl Gate {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(GateState {
+                open: false,
+                waker: None,
+            })))
+        }
+
+        fn open(&self) {
+            let waker = {
+                let mut state = self.0.lock().unwrap();
+                state.open = true;
+                state.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        fn wait(&self) -> impl Future<Output = ()> + '_ {
+            std::future::poll_fn(|cx| {
+                let mut state = self.0.lock().unwrap();
+                if state.open {
+                    Poll::Ready(())
+                } else {
+                    state.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+        }
+    }
+
+    struct OpenOnDrop(Gate);
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        future.poll(&mut cx)
+    }
+
+    async fn wait_for_ready_submission(gate: &Gate, done: &Gate) {
+        gate.open();
+        done.wait().await;
+        tokio::task::yield_now().await;
+    }
+
+    const PRIMARY_PUBLIC_JSON: &[u8] = br#"{"success":true,"ip":"8.8.4.4","city":"Tokyo","country":"Japan","country_code":"JP","connection":{"isp":"Conflicting Primary ISP"}}"#;
+    const BACKUP_PUBLIC_JSON: &[u8] =
+        br#"{"ip":"1.1.1.1","city":"Portland","country":"US","org":"Winner Backup ISP"}"#;
+    const PRIMARY_FAKE_IP_JSON: &[u8] = br#"{"success":true,"ip":"198.18.0.1","city":"Portland","country":"United States","country_code":"US","connection":{"isp":"Synthetic ISP"}}"#;
+    const BACKUP_FAKE_IP_JSON: &[u8] =
+        br#"{"ip":"198.18.0.1","city":"Portland","country":"US","org":"Synthetic ISP"}"#;
 
     async fn read_json_over_tcp(
         addr: std::net::SocketAddr,
@@ -219,107 +287,229 @@ mod tests {
         });
     }
 
-    #[test]
-    fn conflicting_results_takes_first_valid_and_reclaims_loser() {
-        run_async(async {
-            let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let primary_addr = primary_listener.local_addr().unwrap();
-            let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let backup_addr = backup_listener.local_addr().unwrap();
+    enum ReleaseOrder {
+        Simultaneous,
+        PrimaryThenBackup,
+        BackupThenPrimary,
+        PrimaryOnly,
+        BackupOnly,
+    }
 
-            let primary_server = tokio::spawn(async move {
-                let (mut stream, _) = primary_listener.accept().await.unwrap();
-                // Slower conflicting source would return a different IP/location/ISP.
-                let mut buf = [0u8; 1];
-                let closed =
-                    tokio::time::timeout(Duration::from_millis(600), stream.read(&mut buf)).await;
-                match closed {
-                    Ok(Ok(0)) | Ok(Err(_)) => {}
-                    _ => {
-                        let body = br#"{"success":true,"ip":"8.8.4.4","city":"Tokyo","country":"Japan","country_code":"JP","connection":{"isp":"Conflicting Primary ISP"}}"#;
-                        let _ = stream.write_all(body).await;
-                        panic!(
-                            "slower conflicting source should have been reclaimed before responding"
-                        );
-                    }
+    async fn run_scripted_race(
+        primary_payload: &'static [u8],
+        backup_payload: &'static [u8],
+        order: ReleaseOrder,
+    ) -> (Result<ProbeResult>, usize, usize) {
+        let primary_gate = Gate::new();
+        let backup_gate = Gate::new();
+        let primary_done = Gate::new();
+        let backup_done = Gate::new();
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let mut race = std::pin::pin!(race_lookups(
+            LOOKUPS,
+            Instant::now() + Duration::from_secs(4),
+            |source, _| {
+                let (gate, done, payload) = match source {
+                    Lookup::IpWho => (primary_gate.clone(), primary_done.clone(), primary_payload),
+                    Lookup::IpInfo => (backup_gate.clone(), backup_done.clone(), backup_payload),
+                };
+                let submitted = Arc::clone(&submitted);
+                let dropped = Arc::clone(&dropped);
+                async move {
+                    let _drop_guard = DropCounter(dropped);
+                    let _done_guard = OpenOnDrop(done);
+                    gate.wait().await;
+                    submitted.fetch_add(1, Ordering::SeqCst);
+                    source.parse(payload, 10)
                 }
-            });
-            let backup_server = tokio::spawn(async move {
-                let (mut stream, _) = backup_listener.accept().await.unwrap();
-                let body = br#"{"ip":"1.1.1.1","city":"Portland","country":"US","org":"Winner Backup ISP"}"#;
-                stream.write_all(body).await.unwrap();
-                stream.shutdown().await.unwrap();
-            });
+            },
+        ));
 
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let result = race_lookups(
-                LOOKUPS,
-                Instant::now() + Duration::from_secs(4),
-                |source, _| {
-                    let addr = match source {
-                        Lookup::IpWho => primary_addr,
-                        Lookup::IpInfo => backup_addr,
-                    };
-                    let dropped = Arc::clone(&dropped);
-                    async move { read_json_over_tcp(addr, source, dropped).await }
-                },
+        assert!(
+            poll_once(race.as_mut()).is_pending(),
+            "race should park while both scripted sources wait on gates"
+        );
+
+        match order {
+            ReleaseOrder::Simultaneous => {
+                primary_gate.open();
+                backup_gate.open();
+                primary_done.wait().await;
+                backup_done.wait().await;
+                tokio::task::yield_now().await;
+            }
+            ReleaseOrder::PrimaryThenBackup => {
+                wait_for_ready_submission(&primary_gate, &primary_done).await;
+                wait_for_ready_submission(&backup_gate, &backup_done).await;
+            }
+            ReleaseOrder::BackupThenPrimary => {
+                wait_for_ready_submission(&backup_gate, &backup_done).await;
+                wait_for_ready_submission(&primary_gate, &primary_done).await;
+            }
+            ReleaseOrder::PrimaryOnly => {
+                wait_for_ready_submission(&primary_gate, &primary_done).await;
+            }
+            ReleaseOrder::BackupOnly => {
+                wait_for_ready_submission(&backup_gate, &backup_done).await;
+            }
+        }
+
+        let outcome = race.await;
+        (
+            outcome,
+            submitted.load(Ordering::SeqCst),
+            dropped.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn conflicting_public_ips_both_ready_picks_first_and_drains_loser() {
+        run_async(async {
+            // (a1) Both conflicting public IPs are released simultaneously and both submit.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_PUBLIC_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::Simultaneous,
             )
-            .await
-            .unwrap();
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 2, "both sources must submit their results");
+            assert_eq!(dropped, 2, "both tasks must be drained and dropped");
+            let is_primary = result.ip == "8.8.4.4".parse::<IpAddr>().unwrap()
+                && result.location == "Tokyo, JP"
+                && result.isp == "Conflicting Primary ISP";
+            let is_backup = result.ip == "1.1.1.1".parse::<IpAddr>().unwrap()
+                && result.location == "Portland, US"
+                && result.isp == "Winner Backup ISP";
+            assert!(
+                is_primary ^ is_backup,
+                "winner must match one complete source without mixing fields: {result:?}"
+            );
 
+            // (a2) Backup submits first, primary submits second; both ready before arbitration.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_PUBLIC_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::BackupThenPrimary,
+            )
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
             assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
             assert_eq!(result.location, "Portland, US");
             assert_eq!(result.isp, "Winner Backup ISP");
-            assert_eq!(dropped.load(Ordering::SeqCst), 2);
-            primary_server.await.unwrap();
-            backup_server.await.unwrap();
+
+            // (a3) Primary submits first, backup submits second; both ready before arbitration.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_PUBLIC_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::PrimaryThenBackup,
+            )
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
+            assert_eq!(result.ip, "8.8.4.4".parse::<IpAddr>().unwrap());
+            assert_eq!(result.location, "Tokyo, JP");
+            assert_eq!(result.isp, "Conflicting Primary ISP");
         });
     }
 
     #[test]
-    fn conflicting_fake_ip_fails_closed_and_reclaims_loser() {
+    fn conflicting_valid_ip_first_reserved_ip_second_keeps_valid_and_drains_loser() {
         run_async(async {
-            let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let primary_addr = primary_listener.local_addr().unwrap();
-            let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let backup_addr = backup_listener.local_addr().unwrap();
-
-            let primary_server = tokio::spawn(async move {
-                let (mut stream, _) = primary_listener.accept().await.unwrap();
-                let body = br#"{"success":true,"ip":"198.18.0.1","city":"Portland","country":"United States","country_code":"US","connection":{"isp":"Synthetic ISP"}}"#;
-                stream.write_all(body).await.unwrap();
-                stream.shutdown().await.unwrap();
-            });
-            let backup_server = tokio::spawn(async move {
-                let (stream, _) = backup_listener.accept().await.unwrap();
-                assert_peer_closed(stream).await;
-            });
-
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let start = Instant::now();
-            let error = race_lookups(
-                LOOKUPS,
-                Instant::now() + Duration::from_secs(4),
-                |source, _| {
-                    let addr = match source {
-                        Lookup::IpWho => primary_addr,
-                        Lookup::IpInfo => backup_addr,
-                    };
-                    let dropped = Arc::clone(&dropped);
-                    async move { read_json_over_tcp(addr, source, dropped).await }
-                },
+            // (b1) Backup valid IP submits first, primary reserved IP submits second.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_FAKE_IP_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::BackupThenPrimary,
             )
-            .await
-            .unwrap_err();
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
+            assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+            assert_eq!(result.location, "Portland, US");
+            assert_eq!(result.isp, "Winner Backup ISP");
 
+            // (b2) Primary valid IP submits first, backup reserved IP submits second.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_PUBLIC_JSON,
+                BACKUP_FAKE_IP_JSON,
+                ReleaseOrder::PrimaryThenBackup,
+            )
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
+            assert_eq!(result.ip, "8.8.4.4".parse::<IpAddr>().unwrap());
+            assert_eq!(result.location, "Tokyo, JP");
+            assert_eq!(result.isp, "Conflicting Primary ISP");
+
+            // (b3) Valid IP submits while reserved-IP peer is still in flight; peer is aborted.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_FAKE_IP_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::BackupOnly,
+            )
+            .await;
+            let result = outcome.unwrap();
+            assert_eq!(submitted, 1);
+            assert_eq!(dropped, 2);
+            assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+        });
+    }
+
+    #[test]
+    fn conflicting_reserved_ip_first_valid_ip_second_fails_closed_and_drains_loser() {
+        run_async(async {
+            // (c1) Primary reserved IP submits first, backup valid IP submits second.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_FAKE_IP_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::PrimaryThenBackup,
+            )
+            .await;
+            let error = outcome.unwrap_err();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
             assert!(
                 matches!(error, Error::DnsHijackFakeIp(ip) if ip == "198.18.0.1".parse::<IpAddr>().unwrap()),
                 "{error:?}"
             );
-            assert!(start.elapsed() < Duration::from_millis(500));
-            assert_eq!(dropped.load(Ordering::SeqCst), 2);
-            primary_server.await.unwrap();
-            backup_server.await.unwrap();
+
+            // (c2) Backup reserved IP submits first, primary valid IP submits second.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_PUBLIC_JSON,
+                BACKUP_FAKE_IP_JSON,
+                ReleaseOrder::BackupThenPrimary,
+            )
+            .await;
+            let error = outcome.unwrap_err();
+            assert_eq!(submitted, 2);
+            assert_eq!(dropped, 2);
+            assert!(
+                matches!(error, Error::DnsHijackFakeIp(ip) if ip == "198.18.0.1".parse::<IpAddr>().unwrap()),
+                "{error:?}"
+            );
+
+            // (c3) Reserved IP submits while valid-IP peer is still in flight; peer is aborted.
+            let (outcome, submitted, dropped) = run_scripted_race(
+                PRIMARY_FAKE_IP_JSON,
+                BACKUP_PUBLIC_JSON,
+                ReleaseOrder::PrimaryOnly,
+            )
+            .await;
+            let error = outcome.unwrap_err();
+            assert_eq!(submitted, 1);
+            assert_eq!(dropped, 2);
+            assert!(
+                matches!(error, Error::DnsHijackFakeIp(ip) if ip == "198.18.0.1".parse::<IpAddr>().unwrap()),
+                "{error:?}"
+            );
         });
     }
 
