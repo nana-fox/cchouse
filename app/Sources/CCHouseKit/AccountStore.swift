@@ -18,12 +18,6 @@ final class AccountStore {
     /// Test observer for durable steps. Called after the corresponding file operation returns.
     var diskCheckpoint: (String) -> Void = { _ in }
 
-    enum MediaCleanupIssue {
-        case identityChanged
-        case backupPermissionDenied(committed: Bool)
-        case unverified
-    }
-
     enum StoreError: Error, CustomStringConvertible {
         case baseMissing, exists(AccountID), notFound(AccountID)
         case illegalTransition(from: NetworkMode, to: NetworkMode), missingNode
@@ -33,7 +27,7 @@ final class AccountStore {
         case accountDirectoryConflict(String, AccountID)
         case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID), ambiguousUpgrade(AccountID)
         case deleteCleanup(AccountID, String)
-        case mediaCleanup(AccountID, MediaCleanupIssue)
+        case mediaBackupPermissionDenied(AccountID, committed: Bool)
         case transactionPending(AccountID), staleConfig(AccountID), quitting
         case rollbackFailed(AccountID, cause: String, rollback: String, oldDisk: OldDisk)
         case idMismatch(dir: AccountID, config: AccountID)
@@ -68,16 +62,9 @@ final class AccountStore {
                 return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。\(oldDisk.message)账号已停用，请在访达中查看原件。"
             case .deleteCleanup(let id, let reason):
                 return "账号 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
-            case .mediaCleanup(let id, let issue):
-                switch issue {
-                case .identityChanged:
-                    return "账号 \(id) 的活动磁盘或 EFI 身份与清理记录不同。请保全原件，在原位置仍可核验活动介质时启动 cchouse 完成回放。只剩副本时，请保留目录并联系支持。"
-                case .backupPermissionDenied(let committed):
-                    let settlement = committed ? "新环境已提交" : "已恢复到事务前的环境"
-                    return "账号 \(id) 的当前环境已核实，\(settlement)。清理已确认的旧备份时权限不足。请在访达中查看备份目录，解除阻碍后重启 cchouse 重试。账号暂不可用。"
-                case .unverified:
-                    return "无法核实账号 \(id) 的清理状态。请先保全原件，核实配置、活动介质和备份归属后再启动 cchouse 重试。"
-                }
+            case .mediaBackupPermissionDenied(let id, let committed):
+                let settlement = committed ? "新环境已提交" : "已恢复到事务前的环境"
+                return "账号 \(id) 的当前环境已核实，\(settlement)。清理已确认的旧备份时权限不足。请在访达中查看备份目录，解除阻碍后重启 cchouse 重试。账号暂不可用。"
             case .notFound(let id): return "账号 \(id) 不存在"
             }
         }
@@ -996,22 +983,14 @@ final class AccountStore {
     private func settleMediaCleanup(_ record: AccountTxn.Journal) throws -> AccountConfig {
         try requireWritesOpen()
         let id = record.account
-        let unverified = StoreError.mediaCleanup(id, .unverified)
-        guard let settled = record.settlement, let current = try? readConfig(id),
-              var expected = try? snapshot(settled.committed ? record.target : record.before, id: id),
-              current.generation == settled.generation else { throw unverified }
-        expected.generation = settled.generation
-        guard current == expected else { throw unverified }
-        let disk: AccountTxn.MediaIdentity?
-        let efi: AccountTxn.MediaIdentity?
-        do {
-            disk = try mediaIdentity(paths.disk(id))
-            efi = try mediaIdentity(paths.efi(id))
-        } catch { throw unverified }
-        guard let disk, (efi == nil) == (settled.efi == nil) else { throw unverified }
-        guard disk == settled.disk, efi == settled.efi else {
-            throw StoreError.mediaCleanup(id, .identityChanged)
+        let current = try readConfig(id)
+        guard let settled = record.settlement, current.generation == settled.generation,
+              try mediaIdentity(paths.disk(id)) == settled.disk, try mediaIdentity(paths.efi(id)) == settled.efi else {
+            throw StoreError.transactionPending(id)
         }
+        var expected = try snapshot(settled.committed ? record.target : record.before, id: id)
+        expected.generation = settled.generation
+        guard current == expected else { throw StoreError.staleConfig(id) }
         do {
             try removeMediaBackup(record)
         } catch {
@@ -1019,14 +998,12 @@ final class AccountStore {
             let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
             if cause.domain == NSPOSIXErrorDomain, [Int(EPERM), Int(EACCES)].contains(cause.code),
                verifiedCleanupLocation(record) != nil {
-                throw StoreError.mediaCleanup(id, .backupPermissionDenied(committed: settled.committed))
+                throw StoreError.mediaBackupPermissionDenied(id, committed: settled.committed)
             }
-            throw unverified
+            throw error
         }
-        do {
-            if record.kind == .upgrade { try scrubUpgradeStaging(paths.accountDir(id)) }
-            try retireTxn(record)
-        } catch { throw unverified }
+        if record.kind == .upgrade { try scrubUpgradeStaging(paths.accountDir(id)) }
+        try retireTxn(record)
         return current
     }
 
@@ -1059,7 +1036,7 @@ final class AccountStore {
                 let expected = record.kind == .reset ? ["old-disk.raw", "old-efi.nvram"] : ["disk.raw", "efi.nvram"]
                 let payload = names.filter { $0 != "owner.json" }
                 guard payload.allSatisfy({ expected.contains($0) && privateRegularFile(removing.appendingPathComponent($0)) }) else {
-                    throw StoreError.mediaCleanup(record.account, .unverified)
+                    throw StoreError.transactionPending(record.account)
                 }
                 // Preserve ownership through a partial deletion, then retire only an empty directory.
                 for name in payload + ["owner.json"] {
@@ -1700,7 +1677,7 @@ final class AccountStore {
                     default: break
                     }
                 } catch {
-                    if case StoreError.mediaCleanup = error {
+                    if case StoreError.mediaBackupPermissionDenied = error {
                         report.cleanupFailures.append(error)
                         continue
                     }
