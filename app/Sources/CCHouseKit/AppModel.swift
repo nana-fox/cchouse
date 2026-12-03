@@ -98,6 +98,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var claudeSetupDeferred = false
     private let netWatcher = HostNetworkWatcher()
     private var upgrades: [AccountID: UpgradeMigration] = [:]
+    private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
 
@@ -129,6 +130,7 @@ final class AppModel: ObservableObject {
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
         // instance's Xray children (it throws InstanceLock.Busy and AppDelegate quits).
         instanceLock = try InstanceLock.acquire(paths.runDir.appendingPathComponent("app.lock"))
+        try DataLayout.migrateAfterLock(paths.root)
         // Before any account starts: kill Xray children orphaned by a crashed previous instance.
         XraySupervisor.reapOrphans(runDir: paths.runDir)
         // Same lock: half-finished base installs / downloads of a killed instance are dropped, never adopted.
@@ -175,7 +177,7 @@ final class AppModel: ObservableObject {
                              + recovery.resetFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
         }
         if !recovery.rolledBack.isEmpty {
-            recovered.append("上次「升级环境」没有完成，已自动恢复到升级前（Claude Code 登录态保留）："
+            recovered.append("上次「升级环境」没有完成，已自动恢复到升级前："
                              + recovery.rolledBack.map(\.rawValue).joined(separator: "、"))
         }
         if !recovery.completed.isEmpty {
@@ -198,6 +200,7 @@ final class AppModel: ObservableObject {
         }
         if let error = loaded.enumerationError { blocking.append("账号列表无法读取：\(error)") }
         if clipboardMigrationError != nil { blocking.append("剪贴板设置暂未迁移，同步仍关闭。请重启 cchouse 重试。") }
+        recoveryAccountIDs = Set((recovery.failed + recovery.bindingFailed + recovery.resetFailed + loaded.failures).map(\.0))
         if !blocking.isEmpty {
             let message = blocking.joined(separator: "\n\n")
             dialog = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty || !loaded.failures.isEmpty || !recovery.cleanupFailures.isEmpty
@@ -306,8 +309,6 @@ final class AppModel: ObservableObject {
     /// 「有新版运行环境」 → 下载更新: the runtime sheet, download started right away (official URL).
     func updateBase() {
         sheet = .baseSetup
-        baseSetup.url = BaseSetup.defaultURL
-        baseSetup.sha256 = ""
         baseSetup.startDownload(resume: true)
     }
 
@@ -458,14 +459,13 @@ final class AppModel: ObservableObject {
         let label = "正在重启 \(rt.config.displayName)…"
         rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
             self?.dialog = .error("重启失败：\(error)")
-        }) { [weak self, weak rt] owner in
-            guard let rt else { return }
-            rt.start(bootText: label, owner: owner) { [weak self, weak rt] result in
-                guard let rt, rt.operation == owner else { return }
-                rt.finishOperation(owner)
+        }) { [weak self, weak rt] _ in
+            guard let self, let rt, !self.isQuitting else { return }
+            rt.start(bootText: label) { [weak self, weak rt] result in
+                guard let self, let rt, !self.isQuitting else { return }
                 switch result {
-                case .success: self?.showToast("\(rt.config.displayName) 已重启")
-                case .failure(let error): self?.dialog = .error("重启失败：\(error)")
+                case .success: self.showToast("\(rt.config.displayName) 已重启")
+                case .failure(let error): self.dialog = .error("重启失败：\(error)")
                 }
             }
         }
@@ -544,7 +544,7 @@ final class AppModel: ObservableObject {
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
             var cleanupError: AccountStore.StoreError?
-            do { try self.store.delete(rt.id) }
+            do { try self.store.delete(rt.id, owner: owner) }
             catch let error as AccountStore.StoreError {
                 guard case .deleteCleanup = error else { throw error }
                 cleanupError = error
@@ -573,10 +573,10 @@ final class AppModel: ObservableObject {
     func reset(_ rt: AccountRuntime) {
         guard lifecycleAllowed(rt), requireCurrentCloneBase() else { return }
         rt.runStoppedOperation(.reset, onFailure: { [weak self] error in
-            self?.dialog = .error("重置失败：\(error)")
+            self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
-            rt.config = try self.store.reset(rt.id)
+            try rt.resetDisks(owner: owner)
             self.tab = .overview
             rt.start(owner: owner) { [weak self, weak rt] result in
                 guard let rt, rt.operation == owner else { return }
@@ -615,8 +615,8 @@ final class AppModel: ObservableObject {
             return
         }
         guard let owner = rt.beginOperation(.upgrade) else { return }
-        let migration = UpgradeMigration(store: store, host: rt, id: rt.id, confirmedTarget: confirmedTarget,
-                                         stillOwnsAccount: { [weak rt] in rt?.operation == owner }) { [weak rt] phase in
+        let migration = UpgradeMigration(store: store, host: rt, id: rt.id, confirmedTarget: confirmedTarget, owner: owner,
+                                         stillOwnsAccount: { [weak self, weak rt] in self?.isQuitting == false && rt?.operation == owner }) { [weak rt] phase in
             rt?.upgrading = phase
         }
         upgrades[rt.id] = migration
@@ -635,13 +635,22 @@ final class AppModel: ObservableObject {
                                                        : "\(rt.config.displayName) 已升级环境")
                 rt.refreshClaudeStatus()
             case .failure(let error):
-                self.dialog = .error("升级环境失败：\(error)")
+                self.showAccountRecoveryError(rt.id, message: "升级环境失败：\(error)")
             }
         }
     }
 
     func revealRecoveryAccounts() {
-        NSWorkspace.shared.activateFileViewerSelecting([store.paths.accountsDir])
+        let locations = Set(recoveryAccountIDs.map { store.recoveryLocation(for: $0) })
+        if locations.isEmpty { NSWorkspace.shared.open(store.paths.accountsDir) }
+        else { locations.forEach { NSWorkspace.shared.open($0) } }
+    }
+
+    private func showAccountRecoveryError(_ id: AccountID, message: String) {
+        if store.transactionPending(id) {
+            recoveryAccountIDs = [id]
+            dialog = .recoveryError(message)
+        } else { dialog = .error(message) }
     }
 
     private func requireCurrentCloneBase() -> Bool {
@@ -859,13 +868,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 「在终端中登录」: the terminal runs `claude`; its OAuth link opens in this account's browser
-    /// (`oauth_url` above) and `watchOAuth` returns to the terminal once the login lands.
+    /// 「在终端中登录」 starts `claude` in a new terminal. An existing or connecting terminal
+    /// may have a foreground task, so bring it back and let the user start login by hand (#17).
     func loginInTerminal(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt) else { return }
+        guard !isQuitting, lifecycleAllowed(rt) else { return }
         selectedID = rt.id
-        rt.terminal.run("claude")
-        setTab(.terminal)
+        if rt.terminal.queueCommandForNewSession("claude") {
+            setTab(.terminal)
+            return
+        }
+        tab = .terminal
+        imeVisible = false
+        noteUserGesture(rt)
+        showToast("如有任务在运行，请先结束，再输入 claude 登录", duration: 6)
     }
 
     /// Login banner 「取消」 (Issue #12): stop waiting, go back to that account's terminal if it is the one
@@ -879,7 +894,11 @@ final class AppModel: ObservableObject {
         if selectedID == id, tab != .terminal {
             if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
         }
-        showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
+        if selectedID == id, selected?.terminal.isLive == true {
+            showToast("已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试", duration: 6)
+        } else {
+            showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
+        }
     }
 
     /// Links clicked in the built-in terminal open in the guest browser.
@@ -916,6 +935,7 @@ final class AppModel: ObservableObject {
         if quitFinished { completion(); return }
         quitWaiters.append(completion)
         guard !isQuitting else { return }
+        store.closeAccountWrites()
         isQuitting = true
         tab = .overview
         runtimes.forEach { $0.closeAdmission() }
@@ -939,6 +959,13 @@ final class AppModel: ObservableObject {
     }
 
     private func finishQuit() {
+        // Issue #24: a 「取消」 right before quitting still gets its resume point onto disk (at most 1 s).
+        guard let baseSetup else { return completeQuit() }
+        baseSetup.whenCancelledTransfersSettle(timeout: 1) { [self] in completeQuit() }
+    }
+
+    private func completeQuit() {
+        guard !quitFinished else { return }
         shutdownControl()
         quitFinished = true
         let waiters = quitWaiters

@@ -14,6 +14,8 @@ struct SetupSnapshot: Encodable {
     let hasDownloadProblem: Bool
     var runtimeRequested = false
     var baseFailed = false
+    /// The user stopped the runtime download with 「取消」 (kept across relaunches, Issue #24/#52).
+    var downloadPaused = false
     let surface: Surface
 }
 
@@ -33,10 +35,14 @@ struct SetupScreenSpec: Equatable, Encodable {
     let downloadTitle: String
     let autoAction: AutoAction
     let newAccountEnabled: Bool
+    /// 「运行环境下载已暂停」: the runtime is missing and the user stopped its download.
+    var downloadPaused = false
 
     func primaryTitle(resumable: Bool, failed: Bool) -> String {
-        if resumable && !claudeStep { return "继续" }
+        if resumable && !claudeStep { return "继续下载" }
         if failed { return "重试" }
+        // Paused with no resume point left: the button starts the download over.
+        if downloadPaused { return "重新下载" }
         return downloadTitle
     }
 
@@ -48,19 +54,23 @@ struct SetupScreenSpec: Equatable, Encodable {
         let claudeStep = !baseNeedsSetup && !runtimeSheet && !snapshot.setupWorking && !snapshot.claudeInstalled
             && (snapshot.surface == .sheet || !snapshot.claudeDeferred || snapshot.claudeWorking)
         let optionalUpdate = snapshot.baseAvailable && (snapshot.baseUpdateAvailable || runtimeSheet) && !claudeStep
+        // Only a download the user stopped is paused: not a failure, a running download or an install rollback.
+        let downloadPaused = snapshot.downloadPaused && !snapshot.baseAvailable && !snapshot.setupWorking && !snapshot.baseFailed
 
         let title: String
         if snapshot.baseOutdated {
             title = "需要更新运行环境"
         } else if optionalUpdate {
             title = "更新运行环境"
+        } else if downloadPaused {
+            title = "运行环境下载已暂停"
         } else {
             title = "正在准备 cchouse"
         }
 
         let autoAction: AutoAction
         if snapshot.surface == .page && !snapshot.baseAvailable
-            && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed {
+            && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed && !snapshot.downloadPaused {
             autoAction = .downloadBase
         } else if snapshot.surface == .page && claudeStep && !working {
             autoAction = .downloadClaude
@@ -72,7 +82,8 @@ struct SetupScreenSpec: Equatable, Encodable {
             surface: snapshot.surface, title: title, claudeStep: claudeStep,
             downloadTitle: snapshot.baseOutdated || optionalUpdate ? "更新" : "下载",
             autoAction: autoAction,
-            newAccountEnabled: !baseNeedsSetup && !working
+            newAccountEnabled: !baseNeedsSetup && !working,
+            downloadPaused: downloadPaused
         )
     }
 }

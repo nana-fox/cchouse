@@ -82,19 +82,19 @@ public enum BaseUpgradePolicy {
     }
 }
 
-/// 「有新版运行环境」: does the runtime environment built into this app (Info.plist `CCHBaseURL` /
-/// `CCHBaseSHA256` / optional `CCHBaseVersion`) differ from the installed one?
+/// Decides whether the app should offer to download a newer official runtime environment.
 public enum BaseFreshness {
-    /// - installedArchiveSHA: recorded at install time (`base/.archive-sha256`); nil for folder imports
-    ///   and bases installed before v0.1.2.
-    /// - Returns true only when the difference is certain: a recorded archive hash that differs from the
-    ///   official one, or (without a record) an official manifest version greater than the installed one.
+    /// A matching archive digest establishes identity. Otherwise, compare the numeric manifest versions.
+    /// Folder imports and older installations can lack `base/.archive-sha256`.
     public static func officialUpdateAvailable(officialSHA256: String?, officialVersion: String?,
                                                installedArchiveSHA256: String?, installedVersion: String?) -> Bool {
-        guard let official = officialSHA256.flatMap(BaseManifest.normalizeSHA256) else { return false }
-        if let installed = installedArchiveSHA256.flatMap(BaseManifest.normalizeSHA256) { return installed != official }
-        guard let want = officialVersion, !want.isEmpty, let have = installedVersion, !have.isEmpty else { return false }
-        return want.compare(have, options: .numeric) == .orderedDescending
+        guard let official = officialSHA256.flatMap(BaseManifest.normalizeSHA256),
+              official != installedArchiveSHA256.flatMap(BaseManifest.normalizeSHA256) else { return false }
+        let versionPattern = #/[0-9]+(?:\.[0-9]+)*/#
+        guard let officialVersion, let installedVersion,
+              officialVersion.wholeMatch(of: versionPattern) != nil,
+              installedVersion.wholeMatch(of: versionPattern) != nil else { return false }
+        return officialVersion.compare(installedVersion, options: .numeric) == .orderedDescending
     }
 }
 

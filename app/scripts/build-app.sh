@@ -63,6 +63,8 @@ git_commit="$(git -C "$ROOT" rev-parse --verify HEAD)"
 cd "$APP_DIR"
 "${swift_build[@]}"
 BIN="$("${swift_build[@]}" --show-bin-path)"
+# Test-only switches (#if DEBUG) must not reach the shipped binary.
+bash "$ROOT/scripts/check-release-test-hooks.sh" "$BIN/cchouse"
 
 OUT="$APP_DIR/build/cchouse.app"
 rm -rf "$OUT"

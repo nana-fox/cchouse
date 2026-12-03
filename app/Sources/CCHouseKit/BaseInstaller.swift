@@ -8,7 +8,7 @@ import libzstd
 /// release archive (`.tar.zst`, or an uncompressed `.tar`) or from an existing base directory.
 ///
 /// An expected archive SHA-256 is checked over the whole file before a single byte is unpacked, and the
-/// unpacked stream and what sparse members expand to are capped (`maxExtractedBytes`) so a hostile archive
+/// archive, unpacked stream and what sparse members expand to are capped (`maxExtractedBytes`) so a hostile archive
 /// cannot fill the disk. Zero blocks are written as holes (BaseTarReader), so the 12 GiB raw takes ~2 GiB.
 /// Everything happens in `run/base-staging-<uuid>/`. `base/` is replaced by one atomic swap, and only
 /// after the manifest (hashes, required capabilities) and the SHA-256 of the staged files check out.
@@ -60,7 +60,7 @@ final class BaseInstaller: @unchecked Sendable {
     /// Ceiling on the decompressed tar stream (a 12 GiB raw + EFI + headers fits with room to spare).
     static let defaultMaxExtractedBytes: Int64 = 16 << 30
 
-    /// Decompressed-bytes limit for `installArchive` (tests lower it).
+    /// Byte ceiling applied separately to the archive and to its extracted contents (tests lower it).
     var maxExtractedBytes = BaseInstaller.defaultMaxExtractedBytes
 
     let store: AccountStore
@@ -98,15 +98,18 @@ final class BaseInstaller: @unchecked Sendable {
         try checkFreeSpace()
         let extract = staging.appendingPathComponent("extract", isDirectory: true)
         try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: false)
+        // The caller's file can change at any time: hash and unpack a private snapshot of it instead.
+        let snapshot = try snapshotArchive(archive, into: staging, progress: progress)
         // Trust first: a wrong or tampered archive is refused before zstd or the tar reader ever sees it. Case and a
         // `sha256:` prefix don't matter; anything that is not a hash simply never matches.
         let expectedSHA256 = expectedSHA256.map { BaseManifest.normalizeSHA256($0) ?? $0 }
         if let want = expectedSHA256 {
             progress(.hashing(0))
-            let got = try sha256(archive) { f in progress(.hashing(f)) }
+            let got = try sha256(snapshot) { f in progress(.hashing(f)) }
             guard got == want else { throw Failure("运行环境 SHA-256 不匹配：期望 \(want)，实际 \(got)") }
         }
-        try self.extract(archive, into: extract, expectedSHA256: expectedSHA256, progress: progress)
+        try self.extract(snapshot, into: extract, progress: progress)
+        try? FileManager.default.removeItem(at: snapshot)
         let staged = staging.appendingPathComponent("base", isDirectory: true)
         try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: false)
         let found = try Self.locate(in: extract)
@@ -159,6 +162,94 @@ final class BaseInstaller: @unchecked Sendable {
         return url
     }
 
+    /// `archive` cloned (APFS, same volume) or copied into `staging` (0700), 0600 and a regular file.
+    private func snapshotArchive(_ archive: URL, into staging: URL, progress: @escaping (Step) -> Void) throws -> URL {
+        try checkCancel()
+        let safeOpen = O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let source = open(archive.path, O_RDONLY | safeOpen)
+        guard source >= 0 else { throw Failure("无法读取运行环境文件：\(String(cString: strerror(errno)))") }
+        defer { close(source) }
+        var sourceInfo = stat()
+        guard fstat(source, &sourceInfo) == 0, (sourceInfo.st_mode & S_IFMT) == S_IFREG else {
+            throw Failure("这不是运行环境：请选择 .tar.zst 压缩包文件")
+        }
+        let size = sourceInfo.st_size
+        let limit = maxExtractedBytes
+        let tooLarge = Failure("运行环境归档文件超过 \(limit) 字节上限")
+        guard size >= 0, size <= limit else { throw tooLarge }
+        let sizeChanged = Failure("运行环境归档文件大小在复制期间发生变化，请重新选择")
+
+        progress(.copying)
+        try checkCancel()
+        let snapshot = staging.appendingPathComponent("archive")
+        // A clone inherits file flags. Copy just the data when those flags could prevent chmod or unlink.
+        let userLocks = UInt32(UF_IMMUTABLE | UF_APPEND)
+        let cloneLocks = userLocks | UInt32(SF_IMMUTABLE | SF_APPEND | SF_NOUNLINK | SF_RESTRICTED)
+        let cloned = (sourceInfo.st_flags & cloneLocks) == 0
+            && fclonefileat(source, AT_FDCWD, snapshot.path, UInt32(CLONE_NOOWNERCOPY)) == 0
+        let access = cloned ? O_RDONLY : O_WRONLY | O_CREAT | O_EXCL
+        let output = open(snapshot.path, access | safeOpen, 0o600)
+        guard output >= 0 else {
+            if errno == ENOSPC || errno == EDQUOT { throw Self.snapshotSpaceFailure }
+            throw Failure("复制运行环境文件失败：\(String(cString: strerror(errno)))")
+        }
+        defer { close(output) }
+        var snapshotInfo = stat()
+        guard fstat(output, &snapshotInfo) == 0, (snapshotInfo.st_mode & S_IFMT) == S_IFREG,
+              snapshotInfo.st_nlink == 1,
+              snapshotInfo.st_dev != sourceInfo.st_dev || snapshotInfo.st_ino != sourceInfo.st_ino else {
+            throw Failure("复制运行环境文件失败：快照不是普通文件")
+        }
+        // A user could have locked the source between fstat and clone. Clear those flags on the clone only.
+        if (snapshotInfo.st_flags & userLocks) != 0, fchflags(output, snapshotInfo.st_flags & ~userLocks) != 0 {
+            throw Failure("无法解除运行环境快照的文件锁定")
+        }
+        guard fchmod(output, 0o600) == 0 else {
+            throw Failure("无法限制运行环境快照权限：\(String(cString: strerror(errno)))")
+        }
+        if cloned {
+            guard snapshotInfo.st_size <= limit else { throw tooLarge }
+            guard snapshotInfo.st_size == size else { throw sizeChanged }
+        } else {
+            try checkSnapshotSpace(output, bytes: size)
+            let inputHandle = FileHandle(fileDescriptor: source)
+            let outputHandle = FileHandle(fileDescriptor: output)
+            var copied: Int64 = 0
+            while true {
+                try checkCancel()
+                let count = Int(min(1 << 20, size - copied + 1))
+                let chunk = try autoreleasepool { try inputHandle.read(upToCount: count) } ?? Data()
+                if chunk.isEmpty { break }
+                let bytes = Int64(chunk.count)
+                guard bytes <= limit - copied else { throw tooLarge }
+                guard bytes <= size - copied else { throw sizeChanged }
+                try checkSnapshotSpace(output, bytes: bytes)
+                try checkCancel()
+                do {
+                    try outputHandle.write(contentsOf: chunk)
+                } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+                    throw Self.snapshotSpaceFailure
+                }
+                copied += bytes
+            }
+            guard copied == size else { throw sizeChanged }
+        }
+        try checkCancel()
+        return snapshot
+    }
+
+    private static let snapshotSpaceFailure = Failure("磁盘空间不足：复制归档后需保留 3 GB 可用空间以安装运行环境")
+
+    private func checkSnapshotSpace(_ output: Int32, bytes: Int64) throws {
+        var volume = statfs()
+        guard fstatfs(output, &volume) == 0 else {
+            throw Failure("无法检查运行环境快照所在磁盘的可用空间：\(String(cString: strerror(errno)))")
+        }
+        // Use blocks available to this process on the destination volume, excluding purgeable space.
+        let available = Int64(volume.f_bavail) * Int64(volume.f_bsize)
+        guard bytes <= available - Self.requiredFreeBytes else { throw Self.snapshotSpaceFailure }
+    }
+
     private func checkFreeSpace() throws {
         let v = try? paths.runDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         if let free = v?.volumeAvailableCapacityForImportantUsage, free > 0, free < Self.requiredFreeBytes {
@@ -166,10 +257,9 @@ final class BaseInstaller: @unchecked Sendable {
         }
     }
 
-    /// archive → (zstd) → BaseTarReader (only the three base files, holes stay holes) into `dir`. The bytes are
-    /// hashed again on the way so a file swapped after the up-front check is still caught; a decompressed
-    /// stream or logical (sparse) size beyond `maxExtractedBytes` aborts.
-    private func extract(_ archive: URL, into dir: URL, expectedSHA256: String?, progress: @escaping (Step) -> Void) throws {
+    /// archive (the private snapshot) → (zstd) → BaseTarReader (only the three base files, holes stay holes) into
+    /// `dir`; a decompressed stream or logical (sparse) size beyond `maxExtractedBytes` aborts.
+    private func extract(_ archive: URL, into dir: URL, progress: @escaping (Step) -> Void) throws {
         let input: FileHandle
         do { input = try FileHandle(forReadingFrom: archive) } catch { throw Failure("无法读取运行环境文件：\(error.localizedDescription)") }
         defer { try? input.close() }
@@ -177,7 +267,6 @@ final class BaseInstaller: @unchecked Sendable {
 
         let limit = maxExtractedBytes
         let reader = BaseTarReader(into: dir, names: [Self.diskName, Self.efiName, Self.manifestName], maxLogicalBytes: limit)
-        var hasher = SHA256()
         var decoder: ZstdStream?
         var sniffed = false
         var read: Int64 = 0
@@ -198,7 +287,6 @@ final class BaseInstaller: @unchecked Sendable {
             let chunk: Data
             do { chunk = try input.read(upToCount: 1 << 20) ?? Data() } catch { throw Failure("读取运行环境文件失败：\(error.localizedDescription)") }
             if chunk.isEmpty { break }
-            hasher.update(data: chunk)
             read += Int64(chunk.count)
             if !sniffed {
                 sniffed = true
@@ -222,10 +310,6 @@ final class BaseInstaller: @unchecked Sendable {
             if f - lastReported >= 0.005 { lastReported = f; progress(.extracting(min(f, 1))) }
         }
         try checkCancel()
-        if let want = expectedSHA256 {
-            let got = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-            guard got == want else { throw Failure("运行环境文件在校验后被改动（SHA-256 不再匹配），请重新获取") }
-        }
         if let decoder, !decoder.atFrameEnd { throw Failure("运行环境压缩包不完整（下载是否中断？），请重新获取") }
         try reader.finish()
     }
@@ -367,9 +451,15 @@ final class BaseInstaller: @unchecked Sendable {
     }
 
     /// One atomic swap of `staged` with `base/` (the old base ends up in staging and is deleted with it).
+    /// The cancel flag is checked and the swap done under `lock`, which `cancel()` takes too: a cancel that wins
+    /// the lock keeps the old base, one that comes after the swap finds it done (the install then succeeds).
+    /// Lock order: baseLock, then lock; `cancel()` takes only lock.
     private func commit(_ staged: URL) throws {
         try store.baseLock.withLock {
-            try store.ensureLayout()
+            try store.ensureLayout() // may call onLayoutRefusal: not under lock
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelledFlag { throw Failure.cancelled }
             let fm = FileManager.default
             for name in [Self.diskName, Self.efiName, Self.manifestName] {
                 try? fm.setAttributes([.posixPermissions: name == Self.manifestName ? 0o644 : 0o600],

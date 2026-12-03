@@ -88,7 +88,7 @@ struct SidebarRow: View {
         // A real button (Issue #10): VoiceOver / accessibility clients see one switch control per account.
         Button { model.selectedID = rt.id } label: { label(active: active) }
             .buttonStyle(.plain)
-            .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.sidebarSubtitle))
+            .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.workspaceSidebarStatus))
             .accessibilityAddTraits(Self.accessibilityTraits(active: active))
             .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
             .onHover { hover = $0 }
@@ -106,7 +106,7 @@ struct SidebarRow: View {
 
     private func label(active: Bool) -> some View {
         HStack(spacing: 10) {
-            StatusDot(color: rt.dotColor, size: 7.5, halo: rt.dotHalo)
+            StatusDot(color: rt.workspaceStatusDot, size: 7.5, halo: rt.workspaceStatusHalo)
                 .frame(width: 12, height: 12)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -117,7 +117,7 @@ struct SidebarRow: View {
                         .lineLimit(1)
                     if model.showsDefaultControls, model.isDefault(rt) { DefaultPill() }
                 }
-                Text(rt.sidebarSubtitle)
+                Text(rt.workspaceSidebarStatus)
                     .font(.system(size: 11.5))
                     .foregroundStyle(Palette.ink2)
                     .lineLimit(1)
@@ -138,13 +138,37 @@ struct SidebarRow: View {
     }
 }
 
+extension AccountRuntime {
+    var startupStatusLabel: String? {
+        if awaitingGuestStartup { return "正在启动…" }
+        return guestStartupError == nil ? nil : "启动未确认"
+    }
+
+    var workspaceSidebarStatus: String {
+        if let startupStatusLabel { return startupStatusLabel }
+        // After guestd answers, the browser may still need the desktop overlay on this running VM.
+        return vmState == .running && bootText != nil ? statusLabel : sidebarSubtitle
+    }
+    var workspaceToolbarStatus: String { startupStatusLabel ?? statusLabel }
+    var workspaceStatusDot: Color { startupStatusLabel == nil ? dotColor : Palette.grayDot }
+    var workspaceStatusHalo: Bool { startupStatusLabel == nil && dotHalo }
+
+    func workspaceBootOverlay(for tab: AppModel.Tab) -> String? {
+        if tab != .overview, let bootText { return bootText }
+        return isResetting ? "正在重置…" : nil
+    }
+}
+
 /// The one banner a workspace shows, most urgent first.
 enum WorkspaceBanner: Equatable {
     case disconnect
+    case startupError(String)
     case error(String)
     case oauth
 
-    static func pick(disconnected: Bool, error: String?, oauthPending: Bool) -> WorkspaceBanner? {
+    static func pick(disconnected: Bool, error: String?, oauthPending: Bool,
+                     startupError: String? = nil) -> WorkspaceBanner? {
+        if let startupError { return .startupError(startupError) }
         if disconnected { return .disconnect }
         if let error { return .error(error) }
         return oauthPending ? .oauth : nil
@@ -159,21 +183,19 @@ struct WorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             ToolbarView(rt: rt)
-            // At most one banner: 断开 > 错误 > 登录中.
+            // At most one banner: 启动未确认 > 断开 > 错误 > 登录中.
             switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
                                         error: rt.vmState == .stopped ? rt.lastError : nil,
-                                        oauthPending: model.oauthPending == rt.id) {
+                                        oauthPending: model.oauthPending == rt.id,
+                                        startupError: rt.guestStartupError) {
             case .disconnect?:
                 DisconnectBanner(rt: rt)
+            case .startupError(let err)?:
+                errorBanner(err) { EmptyView() }
             case .error(let err)?:
-                HStack {
-                    Text(err).font(.system(size: 12.5)).foregroundStyle(Color(hex: 0x991B1B))
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
+                errorBanner(err) {
                     Button("好") { rt.lastError = nil }.buttonStyle(.ccGhost)
                 }
-                .padding(.horizontal, 22).padding(.vertical, 8)
-                .background(Color(hex: 0xFEF2F2))
             case .oauth?:
                 // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
                 OAuthBanner(rt: rt)
@@ -186,14 +208,23 @@ struct WorkspaceView: View {
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
                 }
-                if model.tab != .overview, let text = rt.bootText ?? (rt.isResetting ? "正在重置…" : nil) {
+                if let text = rt.workspaceBootOverlay(for: model.tab) {
                     BootOverlay(text: text)
-                } else if rt.isResetting {
-                    BootOverlay(text: "正在重置…")
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
+        HStack {
+            Text(error).font(.system(size: 12.5)).foregroundStyle(Color(hex: 0x991B1B))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            action()
+        }
+        .padding(.horizontal, 22).padding(.vertical, 8)
+        .background(Color(hex: 0xFEF2F2))
     }
 }
 
@@ -206,8 +237,8 @@ struct ToolbarView: View {
             HStack(spacing: 10) {
                 Text(rt.config.displayName).font(.system(size: 15, weight: .semibold)).tracking(-0.2).lineLimit(1)
                 HStack(spacing: 6) {
-                    StatusDot(color: rt.dotColor)
-                    Text(rt.statusLabel).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    StatusDot(color: rt.workspaceStatusDot)
+                    Text(rt.workspaceToolbarStatus).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 }
                 .foregroundStyle(rt.showsDisconnect ? Palette.red : Palette.ink2)
             }

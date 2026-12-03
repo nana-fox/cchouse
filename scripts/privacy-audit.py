@@ -102,6 +102,8 @@ APPROVED_FIXTURES = {
     },
     b"rust/cch-nethelper/src/probe.rs": {
         481: ("non-example-ipv4", "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949"),
+        491: ("non-example-ipv4", "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949"),
+        492: ("non-example-ipv4", "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949"),
     },
 }
 

@@ -23,6 +23,7 @@ public protocol SecretStore: AnyObject, Sendable {
     var kind: SecretStoreKind { get }
     func save(_ secret: ProxySecret, for id: AccountID) throws
     func load(_ id: AccountID) throws -> ProxySecret?
+    func credentialID(_ id: AccountID, assigningIfMissing: Bool) throws -> UUID?
     func delete(_ id: AccountID) throws
     func stageReplacement(_ secret: ProxySecret, for id: AccountID, transaction: UUID) throws
     func promoteReplacement(_ id: AccountID, transaction: UUID) throws
@@ -85,10 +86,11 @@ public final class MemorySecretStore: SecretStore, @unchecked Sendable {
     public func save(_ secret: ProxySecret, for id: AccountID) throws {
         lock.withLock {
             items[id] = secret
-            promoted[id] = nil
+            promoted[id] = UUID()
         }
     }
     public func load(_ id: AccountID) throws -> ProxySecret? { lock.withLock { items[id] } }
+    public func credentialID(_ id: AccountID, assigningIfMissing: Bool) -> UUID? { lock.withLock { promoted[id] } }
     public func delete(_ id: AccountID) {
         lock.withLock {
             items[id] = nil
@@ -129,10 +131,21 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
 
     public func save(_ secret: ProxySecret, for id: AccountID) throws {
         try prepareDirectory()
-        try FileOps.writeAtomically(JSONEncoder().encode(secret), to: file(id), mode: 0o600)
+        let record = StoredNodeSecret(secret, replacementID: UUID())
+        try FileOps.writeAtomically(JSONEncoder().encode(record), to: file(id), mode: 0o600)
     }
 
     public func load(_ id: AccountID) throws -> ProxySecret? { try read(file(id))?.secret }
+
+    public func credentialID(_ id: AccountID, assigningIfMissing: Bool) throws -> UUID? {
+        let url = file(id)
+        guard let record = try read(url) else { return nil }
+        if let identity = record.replacementID { return identity }
+        guard assigningIfMissing else { return nil }
+        let identity = UUID()
+        try FileOps.writeAtomically(JSONEncoder().encode(StoredNodeSecret(record.secret, replacementID: identity)), to: url, mode: 0o600)
+        return identity
+    }
 
     private func read(_ url: URL) throws -> StoredNodeSecret? {
         var st = stat()

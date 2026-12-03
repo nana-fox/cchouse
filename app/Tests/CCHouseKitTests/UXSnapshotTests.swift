@@ -81,10 +81,12 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func setupView(_ model: AppModel, _ facts: BaseSetupView.Facts, inSheet: Bool = false,
-                           runtimeRequested: Bool = false) -> BaseSetupView {
-        // A typed https link: the form shows its primary button, as with a release build's built-in URL.
-        model.baseSetup.url = "https://github.com/nana-fox/cchouse/releases/download/v0.1.6/cchouse-base-arm64.tar.zst"
-        return BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: inSheet, runtimeRequested: runtimeRequested, preview: facts)
+                           runtimeRequested: Bool = false, otherSourcesOpen: Bool = false) -> BaseSetupView {
+        // The shipped official pin, as in a release build (the test bundle has none).
+        model.baseSetup.configureOfficialSourceForTesting(url: OfficialBaseFixture.url, sha256: OfficialBaseFixture.sha256,
+                                                          sizeMB: OfficialBaseFixture.sizeMB)
+        return BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: inSheet, runtimeRequested: runtimeRequested,
+                             preview: facts, otherSourcesOpen: otherSourcesOpen)
     }
 
     // The states docs/ux/README.md §2 starts from (progress details in the 已下载 / 总量 MB · 速度 MB/s form).
@@ -96,6 +98,8 @@ final class UXSnapshotTests: XCTestCase {
     private let claudeDownloading = BaseSetupView.Facts(
         baseAvailable: true, baseOutdated: false,
         claude: .working(title: "正在下载 Claude Code", detail: DownloadProgress.detail(received: 58_600_000, total: 140_000_000, bytesPerSecond: 4_200_000), fraction: 0.42))
+    /// Issue #24/#52: the first download stopped with 「取消」 (no resume point in the fixture).
+    private let freshPaused = BaseSetupView.Facts(baseAvailable: false, baseOutdated: false, downloadPaused: true)
 
     private func spec(_ facts: BaseSetupView.Facts, _ surface: Surface = .page) -> SetupScreenSpec {
         SetupScreenSpec.derive(facts.snapshot(surface))
@@ -115,6 +119,12 @@ final class UXSnapshotTests: XCTestCase {
         }
         // One title for the whole first setup: the runtime environment, then Claude Code.
         XCTAssertEqual(spec(freshDownloading).title, "正在准备 cchouse")
+        // Issue #24/#52: the paused first screen names the pause, does not restart, keeps 新建账号 closed.
+        XCTAssertEqual(spec(freshPaused).title, "运行环境下载已暂停")
+        XCTAssertFalse(spec(freshPaused).newAccountEnabled)
+        XCTAssertEqual(spec(freshPaused).autoAction, .none)
+        XCTAssertEqual(spec(freshPaused).primaryTitle(resumable: false, failed: false), "重新下载")
+        XCTAssertEqual(spec(freshPaused).primaryTitle(resumable: true, failed: false), "继续下载")
         XCTAssertEqual(spec(claudeDownloading).title, "正在准备 cchouse")
         var installing = claudeDownloading
         installing.base = .working(title: "正在安装…", detail: nil, fraction: 1)
@@ -139,6 +149,7 @@ final class UXSnapshotTests: XCTestCase {
         var config = fixtureAccount()
         config.baseVersion = officialVersion
         config.guestCapabilities = shipped
+        try store.save(config)
         XCTAssertFalse(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
         config.baseDiskSHA256 = (manifest["disk"] as? [String: String])?["sha256"]
         XCTAssertFalse(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
@@ -332,10 +343,11 @@ final class UXSnapshotTests: XCTestCase {
     func testSourceLintSetupScreenSaysNoMoreThanTitleProgressAndButtons() throws {
         let src = try source("UI/BaseSetupView.swift")
         for gone in ["关闭此窗口", "断点继续", "不会改动现有数据", "SetupSteps", "NoteBox", "spec.intro", "footnote",
-                     "高级选项", "恢复官方地址", "导入本地运行环境", "开始下载", "稍后在偏好设置中下载"] {
+                     "高级选项", "恢复官方地址", "导入本地运行环境", "开始下载", "稍后在偏好设置中下载",
+                     "SHA-256（可选）", "恢复默认", "NodeField("] {
             XCTAssertFalse(src.contains(gone), gone)
         }
-        for kept in ["其他来源", "SHA-256（可选）", "恢复默认", "重新下载", "从文件导入…"] {
+        for kept in ["其他来源", "重新下载", "从文件导入…"] {
             XCTAssertTrue(src.contains(kept), kept)
         }
     }
@@ -382,8 +394,10 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// The workspace shows at most one banner: 断开 > 错误 > 登录中.
+    /// The workspace shows at most one banner: 启动未确认 > 断开 > 错误 > 登录中.
     func testOneBannerAtATime() {
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true,
+                                           startupError: "启动未确认"), .startupError("启动未确认"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true), .disconnect)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true), .error("x"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true), .oauth)
@@ -417,7 +431,7 @@ final class UXSnapshotTests: XCTestCase {
     func testSetupPageFitsTheMainArea() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
-        for (name, facts) in [("fresh", freshDownloading), ("outdated", outdated), ("claude", claudeDownloading)] {
+        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("outdated", outdated), ("claude", claudeDownloading)] {
             let size = fitting(setupView(model, facts), model: model)
             XCTAssertGreaterThan(size.height, 160, "\(name): icon, title and progress / form")
             XCTAssertLessThanOrEqual(size.height, Self.pageCanvas.height, "\(name): \(size.height)pt")
@@ -430,12 +444,38 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
+    func testRenderWorkspaceStartupUnconfirmed() throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        let instance = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        var deadline: (@MainActor () -> Void)?
+        runtime.didStartMachine(for: instance, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        try XCTUnwrap(deadline)()
+        XCTAssertEqual(runtime.workspaceSidebarStatus, "启动未确认")
+        XCTAssertEqual(runtime.workspaceToolbarStatus, "启动未确认")
+        XCTAssertEqual(runtime.workspaceStatusDot, Palette.grayDot)
+        XCTAssertFalse(runtime.workspaceStatusHalo)
+        XCTAssertNil(runtime.workspaceBootOverlay(for: .browser))
+        try shot("workspace-startup-unconfirmed", RootView(), model: model, canvas: CGSize(width: 940, height: 600))
+    }
+
     func testRenderShots() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
         if updatingShots { try FileManager.default.createDirectory(at: Self.shotsDir, withIntermediateDirectories: true) }
 
         try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
+        try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
+        try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
+        // 「其他来源」 with a resume point of the official archive: 重新下载 and the official file import, no link field.
+        let runDir = model.store.paths.runDir
+        try BaseResume(url: OfficialBaseFixture.url, expectedSHA256: OfficialBaseFixture.sha256, resumeData: Data("resume".utf8),
+                       receivedBytes: 200 << 20).save(runDir: runDir)
+        XCTAssertNotNil(model.baseSetup.resumable)
+        try shot("setup-sheet-other-sources", setupView(model, freshPaused, inSheet: true, otherSourcesOpen: true), model: model)
+        BaseResume.clear(runDir: runDir)
         try shot("setup-page-outdated", setupView(model, outdated), model: model, canvas: Self.pageCanvas)
         try shot("setup-page-claude", setupView(model, claudeDownloading), model: model, canvas: Self.pageCanvas)
         try shot("setup-sheet-claude", setupView(model, claudeDownloading, inSheet: true), model: model)
@@ -470,7 +510,7 @@ final class UXSnapshotTests: XCTestCase {
                  model: workspace)
         XCTAssertFalse(workspace.canCreateAccount)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
-        let busy = AccountRuntime(config: fixtureAccount(), store: AccountStore(paths: CCHPaths(root: readyRoot)))
+        let busy = account
         let busyPermit = try XCTUnwrap(busy.beginOperation(.restart))
         try shot("account-menu-restarting", MoreMenu(rt: busy, previewOpen: true), model: ready)
         busy.finishOperation(busyPermit)

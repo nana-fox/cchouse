@@ -29,6 +29,13 @@ SHOTS = [
                                   "claudeInstalled": False, "claudeDeferred": False, "setupWorking": True,
                                   "claudeWorking": False, "hasDownloadProblem": False},
      "check": ["进度带量纲：已下载 / 总量 MB · 速度 MB/s", "主页面不出现「关闭此窗口」", "先下载运行环境，再接续 Claude Code"]},
+    {"shot": "setup-page-paused", "label": "准备运行环境 · 取消后已暂停", "group": "主页面",
+     "matrix": "setup", "match": {"surface": "page", "baseAvailable": False, "baseOutdated": False, "baseUpdateAvailable": False,
+                                  "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
+                                  "claudeWorking": False, "hasDownloadProblem": False, "baseFailed": False,
+                                  "downloadPaused": True},
+     "check": ["标题为「运行环境下载已暂停」", "无断点时主按钮为「重新下载」，有断点为「继续下载」",
+               "重启 App 也不自动续传；侧栏「+ 新建账号」与 ⌘N 禁用"]},
     {"shot": "setup-page-outdated", "label": "更新运行环境 · 旧底包", "group": "主页面",
      "matrix": "setup", "match": {"surface": "page", "baseAvailable": True, "baseOutdated": True, "baseUpdateAvailable": False,
                                   "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
@@ -44,6 +51,18 @@ SHOTS = [
                                   "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
                                   "claudeWorking": True, "hasDownloadProblem": False},
      "check": ["弹窗显示下载进度与速率", "关闭弹窗后下载继续"]},
+    {"shot": "setup-sheet-paused", "label": "运行环境 · 下载已暂停", "group": "弹窗",
+     "matrix": "setup", "match": {"surface": "sheet", "baseAvailable": False, "baseOutdated": False, "baseUpdateAvailable": False,
+                                  "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
+                                  "claudeWorking": False, "hasDownloadProblem": False, "runtimeRequested": False,
+                                  "baseFailed": False, "downloadPaused": True},
+     "check": ["弹窗与主页面同为「运行环境下载已暂停」", "按断点显示「继续下载」或「重新下载」"]},
+    {"shot": "setup-sheet-other-sources", "label": "运行环境 · 其他来源", "group": "弹窗",
+     "matrix": "setup", "match": {"surface": "sheet", "baseAvailable": False, "baseOutdated": False, "baseUpdateAvailable": False,
+                                  "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
+                                  "claudeWorking": False, "hasDownloadProblem": False, "runtimeRequested": False,
+                                  "baseFailed": False, "downloadPaused": True},
+     "check": ["只有「重新下载」与「从文件导入…」，没有下载链接或 SHA-256 输入", "有断点时主按钮为「继续下载」"]},
     {"shot": "setup-sheet-base-failed", "label": "运行环境 · 更新失败", "group": "弹窗",
      "matrix": "setup", "match": {"surface": "sheet", "baseAvailable": True, "baseOutdated": False,
                                   "baseUpdateAvailable": True, "claudeInstalled": False, "claudeDeferred": False,
@@ -80,6 +99,9 @@ SHOTS = [
      "check": ["旧环境停机确认前显示切换中"]},
     {"shot": "account-menu-restarting", "label": "账号菜单 · 重启中", "group": "已有账号",
      "check": ["显示重启状态，当前账号不可发起重置或升级"]},
+    {"shot": "workspace-startup-unconfirmed", "label": "工作区 · 启动未确认", "group": "已有账号",
+     "matrix": "workspace-startup", "match": {"id": "timeout"},
+     "check": ["侧栏和工具栏显示灰点与「启动未确认」", "超时横幅显示且桌面遮罩结束"]},
     {"shot": "account-menu-outdated", "label": "账号菜单 · 旧底包", "group": "已有账号",
      "check": ["旧底包状态显示「更新运行环境」"]},
     {"shot": "preferences-outdated", "label": "偏好设置 · 旧底包", "group": "已有账号",
@@ -136,7 +158,7 @@ def main():
     missing = []
     for s in SHOTS:
         matrix = s.get("matrix")
-        rows = setup_rows if matrix == "setup" else node_rows
+        rows = node_rows if matrix == "node-sheet" else matrices.get(matrix, [])
         row = find_row(rows, s["match"], "snapshot" if matrix == "setup" else None) if matrix else None
         if s["shot"] not in images:
             missing.append(s["shot"])
@@ -223,9 +245,10 @@ const SETUP_IN = [
   ['surface','容器'], ['baseAvailable','有底包'], ['baseOutdated','过旧'], ['baseUpdateAvailable','有可选更新'],
   ['claudeInstalled','Claude 已安装'], ['claudeDeferred','Claude 已暂缓'], ['setupWorking','底包工作中'],
   ['claudeWorking','Claude 工作中'], ['hasDownloadProblem','下载设置有误'],
-  ['runtimeRequested','运行环境入口'], ['baseFailed','底包失败']];
+  ['runtimeRequested','运行环境入口'], ['baseFailed','底包失败'], ['downloadPaused','下载已暂停']];
 const SETUP_OUT = [
-  ['title','标题'], ['intro','正文'], ['progressFootnote','进度提示'], ['autoAction','自动动作'],
+  ['title','标题'], ['intro','正文'], ['progressFootnote','进度提示'],
+  ['primaryTitle','主按钮（无断点）'], ['primaryTitleResumable','主按钮（有断点）'], ['autoAction','自动动作'],
   ['claudeStep','Claude 步骤'], ['firstSetup','首次准备（两步条）'], ['newAccountEnabled','新建账号（欢迎页 / 侧栏 / ⌘N）']];
 const AUTO = { none:'无', downloadBase:'自动下载底包', downloadClaude:'自动下载 Claude Code' };
 const FLAGS = SETUP_IN.filter(([k]) => k !== 'surface');
@@ -253,7 +276,7 @@ function setupLabel(r) {
 function setupDetail(r, img, extra) {
   return `<div class="card"><h3>${esc(r.spec.title)} <span class="pill ${esc(r.snapshot.surface)}">${esc(r.id)}</span></h3>
     <div class="state">${shotBox(img)}<div>
-      <h3 style="font-size:12px;color:var(--ink3)">界面输出（SetupScreenSpec）</h3>${table(SETUP_OUT, r.spec)}
+      <h3 style="font-size:12px;color:var(--ink3)">界面输出（SetupScreenSpec）</h3>${table(SETUP_OUT, {...r.spec, ...r.buttons})}
       ${extra || ''}
       <h3 style="font-size:12px;color:var(--ink3);margin-top:16px">前置状态（SetupSnapshot）</h3>${table(SETUP_IN, r.snapshot)}
     </div></div></div>`;
@@ -308,7 +331,9 @@ function renderFlow() {
 D.keyStates.forEach((k, i) => {
   views['key-' + i] = () => !k.row
     ? `<div class="card"><h3>${esc(k.label)}</h3>${shotBox(k.image)}${k.matrix ? '<p class="warn">矩阵中找不到对应状态</p>' : ''}${checks(k)}</div>`
-    : (k.matrix === 'setup' ? setupDetail(k.row, k.image, checks(k)) : nodeDetail(k.row, k.image, checks(k)));
+    : k.matrix === 'setup' ? setupDetail(k.row, k.image, checks(k))
+    : k.matrix === 'node-sheet' ? nodeDetail(k.row, k.image, checks(k))
+    : `<div class="card"><h3>${esc(k.label)}</h3>${shotBox(k.image)}${checks(k)}<pre>${esc(JSON.stringify(k.row, null, 2))}</pre></div>`;
 });
 D.extraShots.forEach(s => { views['shot-' + s.shot] = () => `<div class="card"><h3>${esc(s.shot)}.png</h3>${shotBox(s.image)}<p style="color:var(--ink3)">未登记到关键状态（scripts/gen-ux-preview.py · SHOTS）</p></div>`; });
 
