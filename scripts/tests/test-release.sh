@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-python3 -I - "$ROOT" <<'PY'
+python3 -u -I - "$ROOT" <<'PY'
 import hashlib
 import json
 import os
@@ -339,7 +339,7 @@ if [ "$1" = --dmg ]; then
   [[ "$CASE" == light-* ]] || exit 99
   [ -f "$2" ] && [ -f "$4" ]
   if [ "$CASE" = light-duplicate ]; then
-    printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_LIGHT_RECEIPT#\{}" >"$6"
+    printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_LIGHT_RECEIPT:1}" >"$6"
   else
     printf '%s\n' "$MOCK_LIGHT_RECEIPT" >"$6"
   fi
