@@ -110,6 +110,7 @@ final class UpgradeMigration {
     private let host: UpgradeHost
     private let id: AccountID
     private let confirmedTarget: AccountStore.UpgradeTarget
+    private let owner: AccountTxn.Permit?
     private let stillOwnsAccount: () -> Bool
     private let progress: (Phase) -> Void
     private var completion: ((Result<AccountConfig, Error>) -> Void)?
@@ -117,9 +118,10 @@ final class UpgradeMigration {
     private var swapped = false
     private(set) var hadLoginState = false
 
-    init(store: AccountStore, host: UpgradeHost, id: AccountID, confirmedTarget: AccountStore.UpgradeTarget,
+    init(store: AccountStore, host: UpgradeHost, id: AccountID, confirmedTarget: AccountStore.UpgradeTarget, owner: AccountTxn.Permit? = nil,
          stillOwnsAccount: @escaping () -> Bool = { true }, progress: @escaping (Phase) -> Void = { _ in }) {
         self.store = store; self.host = host; self.id = id; self.confirmedTarget = confirmedTarget
+        self.owner = owner
         self.stillOwnsAccount = stillOwnsAccount; self.progress = progress
     }
 
@@ -132,7 +134,7 @@ final class UpgradeMigration {
     func run(_ completion: @escaping (Result<AccountConfig, Error>) -> Void) {
         self.completion = completion
         guard active else { return cancelled() }
-        do { staging = try store.prepareUpgradeStaging(id) } catch { return finish(.failure(error)) }
+        do { staging = try store.prepareUpgradeStaging(id, owner: owner) } catch { return finish(.failure(error)) }
         progress(.backingUp)
         host.upgradeEnsureRunning { [weak self] err in
             guard let self else { return }
@@ -167,10 +169,10 @@ final class UpgradeMigration {
         guard host.upgradeCanChangeDisks else { return fail("账号环境尚未停止，磁盘未更改") }
         let config: AccountConfig
         do {
-            config = try store.beginUpgrade(id, confirmedTarget: confirmedTarget)
+            config = try store.beginUpgrade(id, confirmedTarget: confirmedTarget, owner: owner)
         } catch {
             if store.upgradeState(id) != nil {
-                let reason = "换用新版运行环境失败：\(error)。重启 cchouse 将继续恢复账号。"
+                let reason = "换用新版运行环境失败：\(error)。账号暂不可用。"
                 host.upgradeBlock(reason)
                 return finish(.failure(Failure(reason)))
             }
@@ -208,7 +210,7 @@ final class UpgradeMigration {
     /// Only reached after the guest verified the restored credentials (or there were none to restore).
     private func succeed(_ config: AccountConfig) {
         guard active else { return cancelled() }
-        do { try store.commitUpgrade(id) } catch {
+        do { try store.commitUpgrade(id, owner: owner) } catch {
             NSLog("cchouse: account \(id.rawValue) upgrade commit failed: \(error)")
             if store.upgradeState(id) == .committing {
                 // The new disk is verified and kept; only the old copy's delete failed (finished at next launch).
@@ -234,11 +236,11 @@ final class UpgradeMigration {
                 return self.finish(.failure(Failure(message + "。重启 cchouse 将继续恢复账号。")))
             }
             do {
-                if let restored = try self.store.rollbackUpgrade(self.id) { self.host.upgradeAdopt(restored) }
-                self.finish(.failure(Failure(message + "。已回滚到升级前的环境，登录态不受影响。")))
+                if let restored = try self.store.rollbackUpgrade(self.id, owner: self.owner) { self.host.upgradeAdopt(restored) }
+                self.finish(.failure(Failure(message + "。已回滚到升级前的环境。")))
             } catch {
                 NSLog("cchouse: account \(self.id.rawValue) upgrade rollback failed: \(error)")
-                let reason = message + "。回滚失败：\(error)（旧磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚）"
+                let reason = message + "。回滚失败：\(error)。\(self.store.upgradeDiskFact(self.id).message)账号已停用。"
                 self.host.upgradeBlock(reason)
                 self.finish(.failure(Failure(reason)))
             }

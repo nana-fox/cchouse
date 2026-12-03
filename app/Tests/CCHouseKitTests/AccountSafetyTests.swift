@@ -41,6 +41,136 @@ final class AccountSafetyTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
     }
 
+    func testStaleConfigCannotOverwriteANewerSave() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        var stale = try store.load(id)
+        var current = stale
+        current.displayName = "更新的名称"
+        try store.save(current)
+        stale.clipboardSync.toggle()
+        XCTAssertThrowsError(try store.save(stale))
+        XCTAssertEqual(try store.load(id).displayName, current.displayName)
+    }
+
+    func testStoreReturnsTheExactPersistedConfigUsedByBindingRetry() throws {
+        let store = try fixture()
+        var proposed = config(.fixedNode)
+        proposed.createdAt = Date(timeIntervalSince1970: 0.123)
+        let committed = try store.save(proposed)
+        XCTAssertEqual(committed, try store.load(id))
+    }
+
+    func testLegacyDeletePreservesVersionedCredentialWithUnprovenOwner() throws {
+        let store = try fixture()
+        try store.save(config(.fixedNode))
+        let original = store.paths.accountDir(id)
+        let hidden = store.paths.accountsDir.appendingPathComponent(".deleting-\(UUID().uuidString)")
+        try FileManager.default.moveItem(at: original, to: hidden)
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try store.secrets.save(secret, for: id)
+        XCTAssertFalse(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(try store.secrets.load(id), secret)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hidden.path))
+    }
+
+    func testInvalidAccountWithoutJournalReservesIDAsBlocked() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        try Data("damaged".utf8).write(to: store.paths.configFile(id))
+        XCTAssertEqual(store.state(of: id), .blocked(nil))
+        XCTAssertTrue(store.takenAccountIDs.contains(id.rawValue))
+        XCTAssertNil(store.reserve(.restart, for: id))
+    }
+
+    func testQuitLeavesDurableUpgradeForNextInstance() throws {
+        let store = try fixture()
+        try store.save(config(.offline, version: "13.20260101.1200"))
+        try Data("original".utf8).write(to: store.paths.disk(id))
+        try installBase(store, disk: "replacement", efi: "EFI", version: "13.20260102.1200")
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let owner = try XCTUnwrap(rt.beginOperation(.upgrade))
+        try model.store.beginUpgrade(id, confirmedTarget: try model.store.upgradeTarget(for: id), owner: owner)
+        let before = try Data(contentsOf: store.paths.accountsDir.appendingPathComponent(".txn/safety/op.json"))
+        model.stopAll {}
+        XCTAssertThrowsError(try model.store.rollbackUpgrade(id))
+        XCTAssertThrowsError(try model.store.commitUpgrade(id))
+        XCTAssertEqual(try Data(contentsOf: store.paths.accountsDir.appendingPathComponent(".txn/safety/op.json")), before)
+        XCTAssertEqual(try String(contentsOf: store.paths.disk(id), encoding: .utf8), "replacement")
+    }
+
+    func testDeletedIDCanBeRecreatedBeforeOldCredentialCleanup() throws {
+        let store = try fixture()
+        let files = FileSecretStore(root: store.paths.root)
+        try installBase(store, disk: "base", efi: "EFI", version: "13.20260102.1200")
+        try store.save(config(.fixedNode))
+        let prior = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try files.save(prior, for: id)
+        let file = files.file(id)
+        store.diskCheckpoint = { point in
+            if point == "delete.hide" { XCTAssertEqual(chflags(file.path, UInt32(UF_IMMUTABLE)), 0) }
+        }
+        defer { _ = chflags(file.path, 0) }
+        XCTAssertThrowsError(try store.delete(id)) { error in
+            guard case AccountStore.StoreError.deleteCleanup = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(store.takenAccountIDs.contains(id.rawValue))
+        XCTAssertEqual(chflags(file.path, 0), 0)
+        store.diskCheckpoint = { _ in }
+        let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        let node = try NodeURI.parse(replacement.exit).get()
+        _ = try store.create(id: id, displayName: "重建", tier: .light, node: node, secret: replacement, probe: nil)
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(try files.load(id), replacement)
+        XCTAssertEqual(try store.load(id).displayName, "重建")
+    }
+
+    func testAppMigratesLayoutOnlyWithInstanceLockAndThenLeavesMarkerUntouched() throws {
+        let store = try fixture()
+        let marker = DataLayout.marker(in: store.paths.root)
+        try Data("1\n".utf8).write(to: marker)
+        let lockURL = store.paths.runDir.appendingPathComponent("app.lock")
+        try withExtendedLifetime(InstanceLock.acquire(lockURL)) {
+            XCTAssertThrowsError(try AppModel(paths: store.paths)) { XCTAssertTrue($0 is InstanceLock.Busy) }
+            XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "1\n")
+        }
+        func launch() throws {
+            let model = try AppModel(paths: store.paths)
+            model.shutdownControl()
+        }
+        try launch()
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "2\n")
+        var first = stat(), second = stat()
+        XCTAssertEqual(lstat(marker.path, &first), 0)
+        try launch()
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "2\n")
+        XCTAssertEqual(lstat(marker.path, &second), 0)
+        XCTAssertEqual(first.st_ino, second.st_ino)
+        XCTAssertEqual(second.st_mode & 0o777, 0o600)
+    }
+
+    func testBindingPublishesTheUnifiedJournalBeforeStagingCredentials() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let journal = store.paths.accountsDir.appendingPathComponent(".txn/safety/op.json")
+        XCTAssertThrowsError(try store.bindFixedNode(config(.fixedNode), secret: secret) {
+            if $0 == .intentWritten {
+                let bytes = try Data(contentsOf: journal)
+                let record = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                XCTAssertEqual(record["version"] as? Int, 1)
+                XCTAssertEqual(record["account_id"] as? String, self.id.rawValue)
+                XCTAssertEqual(record["kind"] as? String, "bind")
+                XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains(secret.exit))
+                throw RuntimeError("simulated cut")
+            }
+        }) { XCTAssertEqual(String(describing: $0), "simulated cut") }
+        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        XCTAssertEqual(try store.load(id).network, .offline)
+    }
+
     func testUnreadableReadyBindingKeepsItsStagedSecretForRetry() throws {
         let store = try fixture()
         try store.save(config(.fixedNode))
@@ -62,6 +192,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(try store.secrets.load(id), old)
         XCTAssertEqual(chmod(directory.path, 0o700), 0)
         XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        target.generation = 1
         XCTAssertEqual(try store.load(id), target)
         XCTAssertEqual(try store.secrets.load(id), incoming)
     }
@@ -135,6 +266,7 @@ final class AccountSafetyTests: XCTestCase {
         try fm.moveItem(at: interim, to: canonical)
         let relaunched = try AppModel(paths: store.paths, secrets: FileSecretStore(root: store.paths.root))
         defer { relaunched.shutdownControl() }
+        target.generation = 1
         XCTAssertEqual(relaunched.runtimes.map(\.config), [target])
         XCTAssertTrue(try store.secrets.load(id) == replacement, "Second launch must finish the same transaction")
         XCTAssertFalse(fm.fileExists(atPath: staged.path))
@@ -207,7 +339,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertThrowsError(try store.load(id))
     }
 
-    func testRetryAfterFailedIntentWriteRequiresUnchangedOriginalNode() throws {
+    func testFailedIntentOnStoppedVMNeverReopensTheGate() throws {
         let store = try fixture()
         let original = config(.fixedNode)
         let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
@@ -218,34 +350,37 @@ final class AccountSafetyTests: XCTestCase {
         let previous = gate.open()
         let rt = AccountRuntime(config: try store.load(id), store: store, netGate: gate)
         let directory = store.paths.accountDir(id)
-        XCTAssertEqual(chmod(directory.path, 0o500), 0)
-        defer { chmod(directory.path, 0o700) }
-        XCTAssertThrowsError(try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)) {
-            XCTAssertEqual(($0 as? FileOps.POSIXError)?.op, "open")
+        let txn = store.paths.accountsDir.appendingPathComponent(".txn")
+        try FileManager.default.createDirectory(at: txn, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
+        defer { chmod(directory.path, 0o700); chmod(txn.path, 0o700) }
+        func failBeforeJournal() throws {
+            XCTAssertThrowsError(try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil))
+            XCTAssertFalse(store.bindingPending(id))
+            XCTAssertFalse(gate.acceptsTraffic)
         }
-        XCTAssertFalse(store.bindingPending(id))
-        XCTAssertFalse(gate.acceptsTraffic)
-        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        try failBeforeJournal()
         XCTAssertNil(rt.networkRetrySecret(userInitiated: false))
 
         XCTAssertEqual(chmod(directory.path, 0o600), 0)
         XCTAssertTrue(store.bindingPending(id), "An inaccessible intent is ambiguous")
         XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
         XCTAssertEqual(chmod(directory.path, 0o700), 0)
-        var changed = original
-        changed.displayName = "changed"
-        try store.save(changed)
-        XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
-        try store.save(original)
         try store.secrets.save(replacement, for: id)
         XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
         XCTAssertFalse(gate.acceptsTraffic)
         try store.secrets.save(secret, for: id)
 
-        XCTAssertTrue(rt.networkRetrySecret(userInitiated: true) == secret)
-        XCTAssertTrue(gate.acceptsTraffic)
+        XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
+        XCTAssertFalse(gate.acceptsTraffic)
         XCTAssertThrowsError(try gate.arm(previous) { XCTFail("Revoked probe must not arm") })
-        XCTAssertNoThrow(try gate.arm(gate.current) {})
+    }
+
+    func testOnlyTheStillRunningLockedVMCanReuseBindingRetryProof() {
+        let vm = UUID()
+        XCTAssertTrue(AccountRuntime.canResumeBindingVM(expected: vm, current: vm, running: true, fixedNodeLocked: true))
+        XCTAssertFalse(AccountRuntime.canResumeBindingVM(expected: vm, current: nil, running: false, fixedNodeLocked: true))
+        XCTAssertFalse(AccountRuntime.canResumeBindingVM(expected: vm, current: UUID(), running: true, fixedNodeLocked: true))
+        XCTAssertFalse(AccountRuntime.canResumeBindingVM(expected: vm, current: vm, running: true, fixedNodeLocked: false))
     }
 
     func testHeldOldProbeCannotArmAfterReadyNodeSaveFailure() throws {
@@ -275,6 +410,28 @@ final class AccountSafetyTests: XCTestCase {
         store.diskCheckpoint = { _ in }
         XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
         XCTAssertEqual(try store.secrets.load(id), replacement, "already-promoted UUID authenticates replay")
+    }
+
+    func testNodePromotionReplaysTransientConfigFailureInTheSameSession() throws {
+        let store = try fixture()
+        try store.save(config(.fixedNode))
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: id)
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        let configPath = store.paths.configFile(id).path
+        var promotions = 0
+        store.diskCheckpoint = { point in
+            guard point == "node.promoted" else { return }
+            promotions += 1
+            XCTAssertEqual(chflags(configPath, promotions == 1 ? UInt32(UF_IMMUTABLE) : 0), 0)
+        }
+        defer { _ = chflags(configPath, 0) }
+        let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)
+        XCTAssertEqual(promotions, 2)
+        XCTAssertEqual(try store.secrets.load(id), replacement)
+        XCTAssertEqual(try store.load(id), rt.config)
+        XCTAssertEqual(rt.config.generation, 1)
+        XCTAssertNil(rt.lifecycleRefusal)
     }
 
     func testDelayedIMEInputDoesNotSendDuringUpgrade() throws {
@@ -419,7 +576,7 @@ final class AccountSafetyTests: XCTestCase {
         oldStop()
         oldStop() // even a repeated acknowledgement can run the restart action only once
         XCTAssertEqual(steps, ["old VM stopping", "restart VM starting"])
-        XCTAssertNil(rt.beginOperation(.reset), "restart still owns the account until its VM reports readiness")
+        XCTAssertNil(rt.operation, "restarting hands off to ordinary start after stop acknowledgement")
         let oldVM = UUID(), newVM = UUID()
         XCTAssertFalse(AccountRuntime.acceptsReadyVM(oldVM, current: newVM, state: .running))
         XCTAssertFalse(AccountRuntime.acceptsReadyVM(newVM, current: newVM, state: .starting))
@@ -538,6 +695,7 @@ final class AccountSafetyTests: XCTestCase {
         defer { model.shutdownControl() }
         let runtime = try XCTUnwrap(model.selected)
         defer { runtime.teardown(error: nil) }
+        let startingGeneration = runtime.config.generation
         let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
         let node = try NodeURI.parse(secret.exit).get()
         let permit = try XCTUnwrap(runtime.beginOperation(.bind))
@@ -548,7 +706,10 @@ final class AccountSafetyTests: XCTestCase {
             runtime.didStartMachine(for: instance, timeout: .boundFixedNode,
                                     scheduleDeadline: { deadline = $0 }, connectGuest: {})
         }
-        XCTAssertEqual(try model.store.load(id).network, .fixedNode)
+        let committed = try model.store.load(id)
+        XCTAssertEqual(committed.network, .fixedNode)
+        XCTAssertGreaterThan(committed.generation, startingGeneration)
+        XCTAssertEqual(runtime.config, committed)
         XCTAssertTrue(model.store.isFixedNodeLocked(id))
         XCTAssertFalse(model.store.bindingPending(id))
         XCTAssertNil(model.toast)
@@ -561,6 +722,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(runtime.phase, .pausedDisconnected)
         XCTAssertNil(runtime.operation)
         XCTAssertNil(runtime.lifecycleRefusal, "The existing account restart action is available")
+        XCTAssertEqual(try model.store.load(id), committed, "Guest startup timeout must not rewrite a committed binding")
         XCTAssertThrowsError(try model.store.save(config(.hostDirect)), "The one-way lock survives startup failure")
     }
 
@@ -734,7 +896,7 @@ final class AccountSafetyTests: XCTestCase {
         let requests = [ControlRequest.start(id), .sshProxy(id), attach, share]
         for phase in ["before swap", "swapped"] {
             if phase == "swapped" {
-                rt.upgradeAdopt(try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id)))
+                rt.upgradeAdopt(try model.store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id), owner: permit))
                 XCTAssertEqual(store.upgradeState(id), .swapped)
             }
             let configAtPhase = try Data(contentsOf: store.paths.configFile(id))
@@ -752,10 +914,12 @@ final class AccountSafetyTests: XCTestCase {
         for request in requests {
             let response = try await Self.control(request, socket: socket)
             XCTAssertEqual(response.code, "busy", request.cmd)
-            XCTAssertEqual(response.error, "该账号升级回滚失败，已停用：请重启 cchouse 让它再次尝试回滚", request.cmd)
+            XCTAssertEqual(response.error, "该账号升级回滚失败，已停用", request.cmd)
         }
         try store.rollbackUpgrade(id)
-        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configBefore)
+        var restored = try AccountConfig.decode(configBefore)
+        restored.generation += 2
+        XCTAssertEqual(try store.load(id), restored)
     }
 
     private nonisolated static func control(_ request: ControlRequest, socket path: String) async throws -> ControlResponse.Parsed {
@@ -780,6 +944,22 @@ final class AccountSafetyTests: XCTestCase {
             while read(fd, &byte, 1) == 1, byte != 10 { reply.append(byte) }
             return try XCTUnwrap(ControlResponse.parse(reply))
         }.value
+    }
+
+    func testDeletionRejectedBeforeRenameKeepsConfigAndCredentials() throws {
+        let store = try fixture()
+        let before = try store.save(config(.fixedNode))
+        let credential = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try store.secrets.save(credential, for: id)
+        let dir = store.paths.accountDir(id)
+        XCTAssertEqual(chflags(dir.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(dir.path, 0) }
+        XCTAssertThrowsError(try store.delete(id)) { error in
+            if case AccountStore.StoreError.deleteCleanup = error { XCTFail("The account was not removed") }
+        }
+        XCTAssertEqual(try store.load(id), before)
+        XCTAssertEqual(try store.secrets.load(id), credential)
+        XCTAssertFalse(store.transactionPending(id))
     }
 
     func testSecretUnlinkFailureLeavesAHiddenDeletionForStartupToRetry() throws {

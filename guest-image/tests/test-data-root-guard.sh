@@ -17,7 +17,9 @@ mkdir -p "$T/cli/cc01"; echo secret > "$T/cli/cc01/instance.env"
 refused "$T/cli" && [ ! -e "$T/cli/layout-version" ] && ok || bad "instance.env refused untouched"
 mkdir -p "$T/front"; echo x > "$T/front/front.env"; refused "$T/front" && ok || bad "front.env refused"
 mkdir -p "$T/unmarked/run"; refused "$T/unmarked" && [ ! -e "$T/unmarked/layout-version" ] && ok || bad "unmarked refused"
-mkdir -p "$T/v2"; echo 2 > "$T/v2/layout-version"; refused "$T/v2" && ok || bad "unknown version refused"
+mkdir -p "$T/v2"; echo 2 > "$T/v2/layout-version"
+( guard_data_root "$T/v2" ) && [ "$(cat "$T/v2/layout-version")" = 2 ] && ok || bad "layout 2 accepted untouched"
+mkdir -p "$T/v3"; echo 3 > "$T/v3/layout-version"; refused "$T/v3" && ok || bad "unknown version refused"
 
 # build.sh --out must not bypass the guard (Codex P1-4).
 oref() { ( guard_out_dir "$1" ) >/dev/null 2>&1 && return 1 || return 0; }
@@ -27,7 +29,8 @@ oref "$T/cli/base" && [ ! -e "$T/cli/base" ] && ok || bad "--out under cchouse-c
 oref "$T/front/base" && ok || bad "--out under front.env root refused"
 mkdir -p "$T/x/cchouse-cli/y"; oref "$T/x/cchouse-cli/y/base" && ok || bad "cchouse-cli path component refused"
 mkdir -p "$T/x/cchouse-cli-backup-1"; oref "$T/x/cchouse-cli-backup-1" && ok || bad "cchouse-cli backup dir refused"
-oref "$T/v2/base" && ok || bad "--out under unknown-version root refused"
+oref "$T/v3/base" && ok || bad "--out under unknown-version root refused"
+( guard_out_dir "$T/v2/base" ) && ok || bad "--out under layout 2 accepted"
 mkdir -p "$T/busy"; echo keep > "$T/busy/notes.txt"; oref "$T/busy" && [ "$(cat "$T/busy/notes.txt")" = keep ] && ok || bad "non-empty foreign --out refused"
 (cd "$T" && oref "cli/base") && ok || bad "relative --out refused"
 ln -s "$T/cli" "$T/link"; oref "$T/link/base" && ok || bad "--out via symlink into cchouse-cli refused"

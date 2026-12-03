@@ -232,6 +232,7 @@ final class UXMatrixTests: XCTestCase {
         try store.prepareDirectories()
         let config = AccountConfig(id: AccountID("startup")!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        try store.save(config)
         let runtime = AccountRuntime(config: config, store: store)
         defer { runtime.teardown(error: nil) }
         var rows: [Row] = []

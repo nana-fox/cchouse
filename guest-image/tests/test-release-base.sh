@@ -80,6 +80,13 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run(default_unpack, env=install_env, check=True, capture_output=True)
     assert (data_home / 'layout-version').read_text() == '1\n'
     assert digest(data_home / 'base' / raw.name) == digest(raw)
+    migrated_home = temp / 'migrated-home'
+    migrated_home.mkdir()
+    marker = migrated_home / 'layout-version'
+    marker.write_text('2\n')
+    subprocess.run(default_unpack, env=dict(install_env, CCHOUSE_HOME=str(migrated_home)), check=True, capture_output=True)
+    assert marker.read_text() == '2\n'
+    assert digest(migrated_home / 'base' / raw.name) == digest(raw)
 
     # A writer changing the input in place after verification cannot affect zstd's input.
     changing = temp / 'changing-input'

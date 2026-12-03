@@ -259,7 +259,7 @@ def unpack(args):
                 try:
                     fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:
-                    if marker.is_symlink() or marker.read_text(encoding="ascii").strip() != "1":
+                    if marker.is_symlink() or marker.read_text(encoding="ascii").strip() not in ("1", "2"):
                         raise ValueError("unsupported or invalid data-root marker") from None
                 else:
                     with os.fdopen(fd, "w", encoding="ascii") as stream:
