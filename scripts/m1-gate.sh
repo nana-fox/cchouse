@@ -420,7 +420,8 @@ prepare_host_claude() {
 run_l2_claude() {
   local version="$1" out rc=0 directory
   local prompt='宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境'
-  local hint='当前目录未共享，将在客机家目录运行'
+  # Shared tail of every cch home-directory notice (AttachCwd.swift), incl. the data-root overlap case.
+  local hint='已在账号环境的家目录（~）运行'
   out="$(cch_claude "$SHARE" --version | tr -d '\r')" || rc=$?
   # The wrapper writes stderr in the guest. The PTY merges it into cch stdout.
   if [ "$rc" = 69 ] && grep -Fq "$prompt" <<<"$out" && ! grep -Fq "$hint" "$WORK/claude.err"; then

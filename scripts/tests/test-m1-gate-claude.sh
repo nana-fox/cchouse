@@ -70,6 +70,9 @@ missing_prompt="$(awk '/CCH_ALLOW_VM_CLAUDE_INSTALL.*!= 1/ { found = 1 }
   found && /^  echo / { sub(/^  echo \047/, ""); sub(/\047 >&2$/, ""); print; exit }' \
   "$ROOT/guest-image/files/claude")"
 [ -n "$missing_prompt" ]
+# cch's real home-directory notice tail, so a stale gate hint turns this test red.
+home_tail="$(sed -n 's/^ *let tail = "\(.*\)"$/\1/p' "$ROOT/app/Sources/CCHCore/AttachCwd.swift")"
+[ -n "$home_tail" ]
 # The guest PTY merges stderr into stdout; cch's own cwd hint has a separate stderr.
 cch_claude() {
   : > "$WORK/claude.err"
@@ -79,7 +82,7 @@ cch_claude() {
     return "${TEST_NO_CACHE_CODE:-69}"
   fi
   if [ "$1" = "$CCHOUSE_HOME" ]; then
-    printf '%s\n' '当前目录未共享，将在客机家目录运行' > "$WORK/claude.err"
+    printf '「%s」与 cchouse 数据目录（内有节点密钥）重叠，任何情况下都不能共享；%s\n' "$1" "$home_tail" > "$WORK/claude.err"
   fi
   if [ "${TEST_WRONG_VERSION:-0}" = 1 ]; then
     echo '1.0.0 (Claude Code)'
