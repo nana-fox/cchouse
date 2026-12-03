@@ -23,7 +23,7 @@ final class AccountStore {
         case accountDirectoryConflict(String, AccountID)
         case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID), ambiguousUpgrade(AccountID)
         case deleteCleanup(AccountID, String)
-        case rollbackFailed(AccountID, cause: String, rollback: String)
+        case rollbackFailed(AccountID, cause: String, rollback: String, oldDiskPreserved: Bool)
         case idMismatch(dir: AccountID, config: AccountID)
         var description: String {
             switch self {
@@ -49,8 +49,11 @@ final class AccountStore {
             case .baseMissing: return "未找到运行环境，请先在 cchouse 中获取运行环境（首页或偏好设置 → 运行环境）"
             case .exists(let id): return "账号 \(id) 已存在"
             case .upgradePending(let id): return "账号 \(id) 有一次未完成的环境升级（账号目录 .upgrade-old），请重启 cchouse 让它自动回滚"
-            case .rollbackFailed(let id, let cause, let rb):
-                return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。升级前的磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚"
+            case .rollbackFailed(let id, let cause, let rb, let oldDiskPreserved):
+                // Only claim the old disk is kept when .upgrade-old/disk.raw was actually seen (Issue #33).
+                return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。" + (oldDiskPreserved
+                    ? "升级前的磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚"
+                    : "账号目录 .upgrade-old 中没有升级前的磁盘，当前无法回滚；保留的 .upgrade-old 可能只有部分文件。账号保持停用，请先复制整个账号目录保留原件，再从升级前的备份恢复或联系支持")
             case .deleteCleanup(let id, let reason):
                 return "账号 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
             case .notFound(let id): return "账号 \(id) 不存在"
@@ -787,7 +790,8 @@ final class AccountStore {
             } catch {
                 do { try rollbackUpgrade(id) } catch let rb {
                     NSLog("cchouse: account \(id.rawValue) upgrade rollback failed: \(rb)")
-                    throw StoreError.rollbackFailed(id, cause: "\(error)", rollback: "\(rb)")
+                    let kept = fm.fileExists(atPath: old.appendingPathComponent("disk.raw").path)
+                    throw StoreError.rollbackFailed(id, cause: "\(error)", rollback: "\(rb)", oldDiskPreserved: kept)
                 }
                 throw error
             }
@@ -844,9 +848,10 @@ final class AccountStore {
             return current
         }
         if !hasOldDisk && !fm.fileExists(atPath: paths.disk(id).path) {
-            throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的磁盘")
+            throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的磁盘", oldDiskPreserved: false)
         }
-        guard let beforeData else { throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的配置") }
+        guard let beforeData else { throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的配置",
+                                                                      oldDiskPreserved: hasOldDisk) }
         let before = try AccountConfig.decode(beforeData)
         var config = try load(id, allowPendingUpgrade: true)
         // Restoring via clones leaves the original backups in place across failure or force quit.

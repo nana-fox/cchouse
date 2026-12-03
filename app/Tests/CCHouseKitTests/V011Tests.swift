@@ -520,6 +520,53 @@ final class UpgradeStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.upgradeOld(id).path))
     }
 
+    // Issue #33: only claim the old disk is kept in .upgrade-old when .upgrade-old/disk.raw really exists.
+    func testRollbackFailureWithoutAnyDiskDoesNotClaimOldDiskIsKept() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
+        let old = store.upgradeOld(id)
+        try Data("swapping\n".utf8).write(to: old.appendingPathComponent("state"))
+        try FileManager.default.removeItem(at: old.appendingPathComponent("disk.raw"))
+        try FileManager.default.removeItem(at: store.paths.disk(id))
+        XCTAssertThrowsError(try store.rollbackUpgrade(id)) {
+            guard case AccountStore.StoreError.rollbackFailed = $0 else { return XCTFail("\($0)") }
+            XCTAssertTrue("\($0)".contains("找不到升级前的磁盘"), "\($0)")
+            let text = "\($0)"
+            XCTAssertTrue(text.contains("无法回滚"), text)
+            XCTAssertTrue(text.contains("部分文件"), text)
+            XCTAssertFalse(text.contains("升级前的磁盘保留在"), text)
+            XCTAssertFalse(text.contains("旧磁盘保留在"), text)
+        }
+        XCTAssertEqual(store.recoverInterruptedUpgrades().failed.map(\.0), [id])
+        XCTAssertThrowsError(try store.load(id)) // still disabled
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+    }
+
+    func testRollbackFailureWithOldDiskClaimsItIsKept() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
+        let old = store.upgradeOld(id)
+        try FileManager.default.removeItem(at: old.appendingPathComponent("config.json"))
+        XCTAssertThrowsError(try store.rollbackUpgrade(id)) {
+            guard case AccountStore.StoreError.rollbackFailed = $0 else { return XCTFail("\($0)") }
+            XCTAssertTrue("\($0)".contains("找不到升级前的配置"), "\($0)")
+            XCTAssertTrue("\($0)".contains("升级前的磁盘保留在账号目录 .upgrade-old 中"), "\($0)")
+        }
+        XCTAssertEqual(readString(old.appendingPathComponent("disk.raw")), "old-disk+login")
+        XCTAssertThrowsError(try store.load(id)) // still disabled
+    }
+
+    func testMigrationRollbackFailureReasonFollowsOldDiskPresence() {
+        let kept = UpgradeMigration.rollbackFailureReason("恢复登录态失败", error: "x", oldDiskPreserved: true)
+        XCTAssertTrue(kept.contains("旧磁盘保留在"), kept)
+        let lost = UpgradeMigration.rollbackFailureReason("恢复登录态失败", error: "x", oldDiskPreserved: false)
+        XCTAssertFalse(lost.contains("旧磁盘保留在"), lost)
+        XCTAssertFalse(lost.contains("升级前的磁盘保留在"), lost)
+        XCTAssertTrue(lost.contains("无法回滚") && lost.contains("部分文件") && lost.contains("账号已停用"), lost)
+    }
+
     func testStagingIsPrivate() throws {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }

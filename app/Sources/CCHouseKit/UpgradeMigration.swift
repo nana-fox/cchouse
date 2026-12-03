@@ -238,11 +238,19 @@ final class UpgradeMigration {
                 self.finish(.failure(Failure(message + "。已回滚到升级前的环境，登录态不受影响。")))
             } catch {
                 NSLog("cchouse: account \(self.id.rawValue) upgrade rollback failed: \(error)")
-                let reason = message + "。回滚失败：\(error)（旧磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚）"
+                let reason = Self.rollbackFailureReason(message, error: "\(error)", oldDiskPreserved: FileManager.default.fileExists(
+                    atPath: self.store.upgradeOld(self.id).appendingPathComponent("disk.raw").path))
                 self.host.upgradeBlock(reason)
                 self.finish(.failure(Failure(reason)))
             }
         }
+    }
+
+    /// Only says the old disk is kept when `.upgrade-old/disk.raw` was actually there (Issue #33).
+    nonisolated static func rollbackFailureReason(_ message: String, error: String, oldDiskPreserved: Bool) -> String {
+        message + "。回滚失败：\(error)" + (oldDiskPreserved
+            ? "（旧磁盘保留在账号目录 .upgrade-old 中，账号已停用，重启 cchouse 会再次尝试回滚）"
+            : "（账号目录 .upgrade-old 中没有升级前的磁盘，当前无法回滚；保留的 .upgrade-old 可能只有部分文件，账号已停用）")
     }
 
     private func finish(_ r: Result<AccountConfig, Error>) {
