@@ -96,8 +96,18 @@ rc=0
 "$wrapper" --version > "$T/missing-out" 2> "$T/missing-err" || rc=$?
 [ "$rc" = 69 ]
 [ ! -s "$T/missing-out" ]
-grep -Fq '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境，点击「下载 Claude Code」（走本机网络，不消耗节点流量）。' "$T/missing-err"
+if ! grep -Fxq '宿主机尚未准备好 Claude Code。请在 cchouse 的「偏好设置」中找到「Claude Code」一行并点击「下载」，完成后再运行 claude。' "$T/missing-err"; then
+  echo 'Missing host cache must point to the Claude Code row in Preferences.' >&2
+  cat "$T/missing-err" >&2
+  exit 1
+fi
 [ ! -e "$TEST_DOWNLOADS" ]
+
+# Once the host publishes its cache, another invocation uses it without guest installation.
+printf '%s\n' 2.1.334-preview.1 > "$T/cache/current"
+[ "$("$wrapper" --version)" = 'cache <--version>' ]
+[ ! -e "$TEST_DOWNLOADS" ]
+rm "$T/cache/current"
 
 export CCH_ALLOW_VM_CLAUDE_INSTALL=1
 rc=0
