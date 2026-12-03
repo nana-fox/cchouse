@@ -502,6 +502,7 @@ final class AppModel: ObservableObject {
                 guard let self, let rt, !self.isQuitting else { return }
                 switch result {
                 case .success: self.showToast("\(rt.config.displayName) 已重启")
+                case .failure(is AccountRuntime.GuestStartupTimeout): break
                 case .failure(let error): self.dialog = .error("重启失败：\(error)")
                 }
             }
@@ -619,7 +620,8 @@ final class AppModel: ObservableObject {
                 guard let rt, rt.operation == owner else { return }
                 rt.finishOperation(owner)
                 switch result {
-                case .success: self?.showToast("\(rt.config.displayName) 已重置")
+                case .success, .failure(is AccountRuntime.GuestStartupTimeout):
+                    self?.showToast("\(rt.config.displayName) 已重置")
                 case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
                 }
             }
