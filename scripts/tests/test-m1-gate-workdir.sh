@@ -4,8 +4,12 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 T="$(mktemp -d)" || exit 1
-planted=""
+planted="" live_pid="" live="" stale="" mounted=""
 cleanup() {
+  if [ -n "$live_pid" ]; then kill "$live_pid" 2>/dev/null; wait "$live_pid" 2>/dev/null; fi
+  if [ -n "$live" ]; then rmdir "$live/keep" "$live" 2>/dev/null; fi
+  if [ -n "$mounted" ]; then hdiutil detach "$mounted" -quiet; fi
+  if [ -n "$stale" ]; then rmdir "$stale/volume" "$stale" 2>/dev/null; fi
   if [ -n "$planted" ]; then rm -f -- "$planted"; fi
   rm -rf -- "$T"
 }
@@ -53,6 +57,35 @@ before="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
 rc="$(run_gate /usr/bin)"
 after="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
 if [ "$rc" = 2 ] && intact && [ "$before" = "$after" ]; then ok; else bad "real mktemp: rc=$rc, leftover dirs"; fi
+
+# A later run cleans orphaned work but preserves a workspace used by a running process.
+stale="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
+live="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
+mkdir "$live/keep" "$stale/volume" "$T/payload"
+printf 'scratch image
+' >"$T/payload/keep"
+hdiutil create -quiet -volname 'M1 stale fixture' -srcfolder "$T/payload" -format UDZO "$T/stale.dmg" || exit 1
+mounted="$(cd "$stale/volume" && pwd -P)"
+hdiutil attach "$T/stale.dmg" -readonly -nobrowse -noautoopen -mountpoint "$mounted" -quiet || exit 1
+(cd "$live" && exec sleep 30) &
+live_pid=$!
+while ! lsof -a -p "$live_pid" -d cwd -Fn 2>/dev/null | grep -Fq "$(cd "$live" && pwd -P)"; do
+  kill -0 "$live_pid" 2>/dev/null || exit 1
+done
+rc="$(run_gate /usr/bin)"
+if [ "$rc" = 2 ] && [ ! -e "$stale" ] && [ -d "$live/keep" ] &&
+   ! mount | grep -Fq " on $mounted ("; then
+  stale="" mounted=""
+  ok
+else
+  bad "detach and reap only workspace without live process (rc=$rc)"
+  cat "$T/out" >&2
+fi
+kill "$live_pid"
+wait "$live_pid" 2>/dev/null || true
+live_pid=""
+rmdir "$live/keep" "$live"
+live=""
 
 # A failed clone and a HUP after a clone must both remove every file staged inside WORK.
 BASE="$T/input-base"
@@ -102,7 +135,7 @@ done
 # Static guards: no bare rm -rf of WORK, trap registered only after validation.
 G="$HERE/scripts/m1-gate.sh"
 [ "$(grep -c 'rm -rf' "$G")" = 1 ] && grep -q 'if valid_work "$WORK" && rm -rf -- "$WORK"' "$G" && ok || bad "single guarded rm -rf"
-v="$(grep -n 'could not create a private' "$G" | head -1 | cut -d: -f1)"; t="$(grep -n '^trap cleanup EXIT' "$G" | cut -d: -f1)"
+v="$(grep -n 'invalid private work directory' "$G" | head -1 | cut -d: -f1)"; t="$(grep -n '^trap cleanup EXIT' "$G" | cut -d: -f1)"
 [ -n "$v" ] && [ -n "$t" ] && [ "$v" -lt "$t" ] && ok || bad "trap registered after validation"
 
 echo "m1-gate-workdir: $pass passed, $failn failed"

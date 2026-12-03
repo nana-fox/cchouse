@@ -20,6 +20,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Print release tier for the PR candidate
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          tier="$(scripts/release-tier.sh --head "$PR_HEAD")"
+          printf '%s\n' "$tier" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Audit the worktree and run shell tests
         env:
           CCH_HOSTILE: '1'

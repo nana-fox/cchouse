@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 source = Path(sys.argv[1])
 commit = "1" * 40
@@ -52,6 +54,8 @@ if tool == "git":
     elif args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
         moved = case == "not-main" or (case == "main-moved-before-tag" and state["fetches"] == 2)
         print("3" * 40 if moved else commit)
+    elif args == [f"show", f"{'4' * 40}:app/Resources/Info.plist"]:
+        print(Path("app/Resources/Info.plist").read_text())
     elif args == ["rev-parse", "--verify", ref]:
         if state["local"]:
             print(oid)
@@ -137,8 +141,9 @@ elif tool == "gh":
             assert args[3:5] == ["--verify-tag", "--draft"]
             assert ("--prerelease" in args) == ("-" in tag)
             paths = [Path(p) for p in args[-7:-2]]
+            report = "release-smoke.json" if case.startswith("light-") else "m1-gate.md"
             assert [p.name for p in paths] == [f"cchouse-{tag}-arm64.dmg", "SHA256SUMS", "release-smoke.log",
-                                               "release-acceptance.json", "m1-gate.md"]
+                                               "release-acceptance.json", report]
             upload_dir = state_path.parent / "uploaded"
             upload_dir.mkdir()
             for path in paths:
@@ -190,7 +195,11 @@ elif tool == "codesign":
                 sys.exit(1)
 elif tool == "xcrun":
     if args[:2] == ["notarytool", "submit"]:
-        assert args[3:] == ["--keychain-profile", "fixture-notary", "--wait"]
+        assert args[3:] == ["--keychain-profile", "fixture-notary", "--output-format", "json"]
+        assert Path(args[2]).read_bytes() == b"dmg"
+        print(json.dumps({"id": "12345678-1234-1234-1234-123456789abc"}))
+    elif args[:2] == ["notarytool", "info"]:
+        print(json.dumps({"id": args[2], "status": "Accepted"}))
     elif args[:2] == ["stapler", "staple"]:
         with open(args[2], "ab") as image:
             image.write(b" stapled")
@@ -214,9 +223,9 @@ else:
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
-    for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust"):
+    for directory in ("tools", "scripts/tests", "app/Resources", "app/scripts", "guest-image/tests", "rust", "docs/releases"):
         (root / directory).mkdir(parents=True)
-    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh"):
+    for name_ in ("release.sh", "release-acceptance.py", "release-test-stage.sh", "dmg-package.sh", "release-network.py"):
         shutil.copy2(source / "scripts" / name_, root / "scripts")
     for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         (root / notice).touch()
@@ -239,6 +248,15 @@ with tempfile.TemporaryDirectory() as temp:
     runner.chmod(0o755)
     for tool in ("git", "gh", "codesign", "hdiutil", "xcrun", "spctl", "lipo", "ditto", "rustc"):
         (runner.parent / tool).symlink_to(runner)
+    script("scripts/release-tier.sh", r'''
+tier=heavy
+case "$CASE" in light-*) tier=light ;; esac
+if [ "$#" = 4 ]; then
+  [ "$3" = --tier ] && [ "$4" = heavy ]
+  tier=heavy
+fi
+printf '{"tier":"%s","reason":"fixture","previous_tag":"v0.1.6","previous_commit":"4444444444444444444444444444444444444444"}\n' "$tier"
+''')
     script("scripts/with-case-sensitive-apfs.sh", '''
 [[ "$1 $2 $3 $4" == 'swift test --package-path app' ]]
 exec "$@"
@@ -246,7 +264,11 @@ exec "$@"
     script("tools/swift", '''
 [ "$CCH_NETHELPER" = "$CCH_GATEWAY_LIB_DIR/cch-nethelper" ] && [ -x "$CCH_NETHELPER" ]
 [[ "$CCHOUSE_HOME" == /tmp/cch-release-build.*/test-home ]]
-echo reached-tests
+if [ "$1" = package ]; then
+  echo cleaned-swift-products
+else
+  echo reached-tests
+fi
 ''')
     script("tools/cargo", '''
 [[ "$*" == *"build --manifest-path "* && "$*" == *"--locked --release --target aarch64-apple-darwin"* ]]
@@ -274,6 +296,9 @@ test -x "$CCH_GATEWAY_LIB_DIR/cch-nethelper"
 app=app/build/cchouse.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources/bin"
 cp app/Resources/Info.plist "$app/"
+if [ -n "$CCH_RELEASE_VERSION" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CCH_RELEASE_VERSION" "$app/Info.plist"
+fi
 touch "$app/MacOS/cchouse" "$app/Resources/bin/"{cch,cch-nethelper,xray}
 if [ "$CASE" = stale-commit ]; then
   /usr/libexec/PlistBuddy -c 'Set :CCHGitCommit 1111111' "$app/Info.plist"
@@ -283,6 +308,13 @@ if [ "$CASE" = wrong-bundle ]; then
 fi
 ''')
     script("scripts/release-smoke.sh", '''
+if [ "$1" = --dmg ]; then
+  [ "$CASE" = light-success ] || exit 99
+  [ -f "$2" ] && [ -f "$4" ]
+  printf '%s\n' "$MOCK_LIGHT_RECEIPT" >"$6"
+  echo "PASS previous official base: retained"
+  exit 0
+fi
 test -f "$1/Contents/Info.plist"
 [ "$#" -eq 1 ]
 [ ! -e "$FINAL_OUT" ]
@@ -312,8 +344,12 @@ echo "PASS testOfficialArchiveInstallsSparse"
             notes.write_text("private hostname under /Users/" + "fixture-notes-user/ secret checkout\n")
         else:
             notes.write_text("## Release fixture\n\n- Tested candidate\n")
+        base = dict(archive_sha256=info["CCHBaseSHA256"], version=info["CCHBaseVersion"])
+        smoke = dict(dmg_sha256=digest, app_commit=commit, base=base, previous_base=dict(base),
+                     scenarios=dict(fresh_install="pass", previous_base_upgrade="retained"))
         if evidence:
             proof.mkdir(mode=0o700)
+        if evidence and not case.startswith("light-"):
             evidence_commit = "3" * 40 if case == "wrong-evidence-commit" else commit
             evidence_digest = "c" * 64 if case == "wrong-digest" else digest
             verdict = {"blocked-result": "BLOCKED", "failed-result": "FAIL"}.get(case, "PASS")
@@ -336,17 +372,27 @@ echo "PASS testOfficialArchiveInstallsSparse"
             (proof / "m1-result.json").write_text(json.dumps(data))
             (proof / "m1-result.json").chmod(0o600)
             for scenario in ("fresh-install", "previous-base-upgrade"):
-                if scenario == "previous-base-upgrade" and case == "missing-screenshots":
+                if scenario == "previous-base-upgrade" and case in ("missing-screenshots", "late-evidence"):
                     continue
                 shots = proof / scenario
                 shots.mkdir()
                 (shots / "01 screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        if case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg"):
+            if case == "light-wrong-pin":
+                smoke["previous_base"]["archive_sha256"] = "e" * 64
+            elif case == "light-wrong-dmg":
+                smoke["dmg_sha256"] = "e" * 64
+            else:
+                del smoke["scenarios"]["previous_base_upgrade"]
+            (proof / "release-smoke.json").write_text(json.dumps(smoke))
+            (proof / "release-smoke.json").chmod(0o600)
+        source_version = "0.1.6" if case.startswith("light-") else version_tag[1:]
         (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(
-            dict(info, CFBundleShortVersionString=version_tag[1:])))
+            dict(info, CFBundleShortVersionString=source_version)))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
-                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"))
+                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_LIGHT_RECEIPT=json.dumps(smoke))
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
         flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case == "explicit" else [])
@@ -354,16 +400,25 @@ echo "PASS testOfficialArchiveInstallsSparse"
             flags += ["--notes-file", notes]
         command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags]
         if publish and wait_for_m1:
-            master, terminal = os.openpty()
-            try:
-                os.write(master, b"\n")
-                result = subprocess.run([*command, "--wait-for-m1"], stdin=terminal, env=env,
-                                        text=True, capture_output=True, timeout=30)
-            finally:
-                os.close(master)
-                os.close(terminal)
-        else:
-            result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30)
+            command += ["--wait-for-m1", "--evidence-timeout", "8" if case == "late-evidence" else "1"]
+        if case == "late-evidence":
+            def write_late_screenshot():
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    logs = list(area.glob("output.release.*"))
+                    if logs and "START acceptance" in logs[0].read_text():
+                        time.sleep(0.5)
+                        directory = proof / "previous-base-upgrade"
+                        directory.mkdir()
+                        (directory / "01 screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+                        return
+                    time.sleep(0.05)
+            writer = threading.Thread(target=write_late_screenshot, daemon=True)
+            writer.start()
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env,
+                                text=True, capture_output=True, timeout=30)
+        if case == "late-evidence":
+            writer.join()
         activity = [json.loads(line) for line in events.read_text().splitlines()]
         return result, output, activity, json.loads(state.read_text())
 
@@ -444,7 +499,7 @@ echo "PASS testOfficialArchiveInstallsSparse"
     result, output, events, _ = run("no-wait", publish=True, wait_for_m1=False)
     assert result.returncode != 0 and "requires --wait-for-m1" in result.stderr, result
     assert not output.exists() and not git_mutations(events)
-    print("PASS publish preflight refuses wrong main, CI, versions, noninteractive review and signing configuration")
+    print("PASS publish preflight refuses wrong main, CI, versions, missing proof options and signing configuration")
 
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
@@ -483,7 +538,11 @@ echo "PASS testOfficialArchiveInstallsSparse"
 
     result, output, events, state = run("success", publish=True)
     assert result.returncode == 0 and state["local"] and state["remote"] and state["public"] and not state["draft"], (result, state)
-    assert sorted(p.name for p in output.iterdir()) == sorted(assets)
+    assert sorted(p.name for p in output.iterdir()) == sorted([*assets, "release.log"])
+    log = (output / "release.log").read_text()
+    assert "Release tier" in log and "START draft-readback" in log and "END promotion" in log and "TOTAL " in log
+    journal = (root / "docs/releases/耗时.md").read_text().splitlines()
+    assert sum(line.startswith(f"| {tag} | heavy |") for line in journal) == 1
     steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"], ["gh", "release", "download"],
              ["gh", "api", "--hostname", "github.com", "--method", "PATCH"]]
     positions = [next(i for i, event in enumerate(events) if event[:len(step)] == step) for step in steps]
@@ -503,7 +562,20 @@ echo "PASS testOfficialArchiveInstallsSparse"
     assert (output / "SHA256SUMS").read_text() == f"{digest}  {name}\n"
     assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS testOfficialArchiveInstallsSparse"
     reviewed, _, _, remote = run("review", publish=True, wait_for_m1=True)
-    assert reviewed.returncode == 0 and remote["public"] and "press Return" in reviewed.stderr, (reviewed, remote)
+    assert reviewed.returncode == 0 and remote["public"] and "Waiting for heavy evidence" in reviewed.stderr, (reviewed, remote)
+    late, _, _, remote = run("late-evidence", publish=True)
+    assert late.returncode == 0 and remote["public"], late
+    for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg"):
+        result, _, events, state = run(case, publish=True)
+        assert not state["public"] and not git_mutations(events)
+        assert result.returncode != 0 and "evidence wait timed out" in result.stderr, result
+    light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
+    assert light.returncode == 0 and remote["public"] and "reached-tests" not in light.stdout, light
+    record = json.loads((output / "release-acceptance.json").read_text())
+    assert record["tier"] == "light" and record["real_mac"]["m1_l2"] == "not-required"
+    assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
+    assert not (output / "m1-gate.md").exists()
+    print("PASS headless automatic evidence polling, timeout, distinct light proof, phase log and timing journal")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
     preview, _, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")

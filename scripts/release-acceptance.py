@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import re
+import time
 from pathlib import Path
 
 
@@ -34,12 +35,53 @@ def screenshots(directory):
     return images
 
 
-def verify_mac_evidence(directory, commit, digest, base_pin, base_version):
+def verify_private_directory(directory):
     if directory.is_symlink() or not directory.is_dir():
-        raise ValueError("private M1 evidence directory is missing")
+        raise ValueError("private evidence directory is missing")
     stat = directory.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o777 != 0o700:
-        raise ValueError("M1 evidence directory must be private")
+        raise ValueError("evidence directory must be private")
+
+
+def verify_smoke_evidence(directory, commit, digest, candidate, previous):
+    path = regular_file(directory / "release-smoke.json")
+    if path.stat().st_mode & 0o777 != 0o600:
+        raise ValueError("release smoke result must have mode 0600")
+
+    def base(info):
+        pin, version = info["CCHBaseSHA256"], info["CCHBaseVersion"]
+        if not isinstance(pin, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", pin) or not version:
+            raise ValueError("missing or invalid official base pin")
+        return {"archive_sha256": pin.lower(), "version": version}
+
+    current_base, previous_base = base(candidate), base(previous)
+    same_pin = current_base["archive_sha256"] == previous_base["archive_sha256"]
+    expected = {
+        "dmg_sha256": digest,
+        "app_commit": commit,
+        "base": current_base,
+        "previous_base": previous_base,
+        "scenarios": {"fresh_install": "pass", "previous_base_upgrade": "retained" if same_pin else "updated"},
+    }
+    receipt = path.read_bytes()
+    if json.loads(receipt) != expected:
+        raise ValueError("release smoke result does not match the candidate DMG, App commit, both base pins and scenarios")
+    return expected, receipt
+
+
+def wait_for_evidence(timeout, verify):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return verify()
+        except (OSError, ValueError) as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(f"evidence wait timed out: {error}") from error
+            time.sleep(min(2, remaining))
+
+
+def verify_mac_evidence(directory, commit, digest, base_pin, base_version):
     result_path = regular_file(directory / "m1-result.json")
     if result_path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("M1 result must have mode 0600")
@@ -94,6 +136,9 @@ def main():
     parser.add_argument("--rust", required=True)
     parser.add_argument("--cargo-lock", required=True)
     parser.add_argument("--team")
+    parser.add_argument("--tier", choices=("heavy", "light"), default="heavy")
+    parser.add_argument("--wait-timeout", type=int, default=0)
+    parser.add_argument("--previous-plist", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--ci-run", type=int)
     parser.add_argument("--report-out", type=Path)
@@ -103,18 +148,35 @@ def main():
 
     tests = ("m1_l2", "fresh_install", "previous_base_upgrade")
     result = {test: "pending" for test in tests}
-    m1 = shots = None
-    if args.team:
-        if not args.evidence or not args.ci_run or args.ci_run < 1 or not args.report_out:
-            parser.error("publish requires final-DMG M1 evidence and a successful CI run")
+    m1 = shots = smoke = None
+    if args.team or args.tier == "light":
+        if not args.evidence or not args.report_out or (args.team and (not args.ci_run or args.ci_run < 1)):
+            parser.error("release requires final-DMG evidence and publication requires a successful CI run")
+        if args.tier == "light":
+            if not args.previous_plist:
+                parser.error("light evidence requires the previous public release's base pin")
+            with args.previous_plist.open("rb") as stream:
+                previous = plistlib.load(stream)
+
+        def verify():
+            verify_private_directory(args.evidence)
+            if args.tier == "light":
+                return verify_smoke_evidence(args.evidence, args.commit, args.digest, info, previous)
+            return verify_mac_evidence(args.evidence, args.commit, args.digest,
+                                       info["CCHBaseSHA256"], info["CCHBaseVersion"])
+
         try:
-            m1, report, shots = verify_mac_evidence(
-                args.evidence, args.commit, args.digest, info["CCHBaseSHA256"], info["CCHBaseVersion"])
+            checked = wait_for_evidence(args.wait_timeout, verify)
+            if args.tier == "light":
+                smoke, report = checked
+                result = {"m1_l2": "not-required", "fresh_install": "pass", "previous_base_upgrade": "pass"}
+            else:
+                m1, report, shots = checked
+                result = {test: "pass" for test in tests}
             with args.report_out.open("xb") as stream:
                 stream.write(report)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        result = {test: "pass" for test in tests}
 
     def sha256(value):
         if not isinstance(value, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", value):
@@ -129,8 +191,11 @@ def main():
         "signing_team": args.team,
         "bundle_identifier": info["CFBundleIdentifier"],
         "ci_run_id": args.ci_run,
-        "official_archive_test": "pass",
-        "automated_base_smoke": ["fresh", "outdated-fixture", "retain"],
+        "tier": args.tier,
+        "official_archive_test": "pass" if args.tier == "heavy" else "not-required",
+        "automated_base_smoke": (["fresh", "outdated-fixture", "retain"] if args.tier == "heavy"
+                                  else ["fresh", "previous-official-base"]),
+        "release_smoke": smoke,
         "real_mac": result,
         "m1_gate": m1,
         "screenshots": shots,
