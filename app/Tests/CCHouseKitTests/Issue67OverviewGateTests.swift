@@ -70,6 +70,31 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertTrue(target === rt)
     }
 
+    func testUpgradePermitDisablesFixedNodeProbeControl() throws {
+        let rt = try XCTUnwrap(model.selected)
+        rt.config.network = .fixedNode
+        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
+        rt.upgrading = .backingUp
+        let refusal = try XCTUnwrap(rt.lifecycleRefusal)
+        // Mount the control used by the online fixed-node card without starting a VM or probing a node.
+        let host = show(NodeProbeButton(rt: rt))
+        let probe = try button("检测", in: host)
+        XCTAssertFalse(probe.isEnabled)
+        XCTAssertEqual(probe.help, refusal)
+        _ = probe.press()
+        XCTAssertNil(model.toast, "a disabled probe reached the runtime action")
+        XCTAssertFalse(rt.checking)
+
+        rt.upgrading = nil
+        rt.finishOperation(permit)
+        settle(host)
+        let availableProbe = try button("检测", in: host)
+        XCTAssertTrue(availableProbe.isEnabled)
+        XCTAssertNotEqual(availableProbe.help, refusal)
+        XCTAssertTrue(availableProbe.press())
+        XCTAssertEqual(model.toast?.message, "未联网")
+    }
+
     // MARK: rendering and accessibility
 
     private func show<V: View>(_ view: V) -> NSView {

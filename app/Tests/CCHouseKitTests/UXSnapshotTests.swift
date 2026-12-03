@@ -516,21 +516,24 @@ final class UXSnapshotTests: XCTestCase {
         busy.finishOperation(busyPermit)
         try shot("account-menu-outdated", MoreMenu(rt: account, previewOpen: true), model: workspace)
         try shot("welcome-disabled", WelcomeView(), model: workspace, canvas: Self.pageCanvas)
+    }
 
-        let (upgradeModel, upgradeRoot) = try makeModel(readyBase: true, account: config)
+    func testRenderWorkspaceUpgradeLocked() throws {
+        let (upgradeModel, upgradeRoot) = try makeModel(readyBase: true, account: fixtureAccount())
         defer { dispose(upgradeModel, upgradeRoot) }
         let upgrading = try XCTUnwrap(upgradeModel.selected)
         let permit = try XCTUnwrap(upgrading.beginOperation(.upgrade))
         upgrading.upgrading = .backingUp
+        defer { upgrading.upgrading = nil; upgrading.finishOperation(permit) }
         upgradeModel.setTab(.browser)
         XCTAssertEqual(upgradeModel.tab, .overview)
-        try shot("workspace-upgrade-locked", WorkspaceView(rt: upgrading), model: upgradeModel, canvas: Self.pageCanvas)
-        upgrading.upgrading = nil
-        upgrading.finishOperation(permit)
+        try shot("workspace-upgrade-locked", WorkspaceView(rt: upgrading), model: upgradeModel,
+                 canvas: Self.pageCanvas, comparePixels: true)
     }
 
     /// Renders at the display's backing scale in the light (aqua) appearance.
-    private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil) throws {
+    private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
+                               comparePixels: Bool = false) throws {
         let host = host(view, model: model)
         let size = canvas ?? host.fittingSize
         // Use an offscreen window so the system draws layers and text fields at its native backing scale.
@@ -553,13 +556,83 @@ final class UXSnapshotTests: XCTestCase {
         }
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         let path = Self.shotsDir.appendingPathComponent("\(name).png")
+        let rendererPath = path.deletingPathExtension().appendingPathExtension("renderer.txt")
+        let renderer = comparePixels ? try rendererID(scale: window.backingScaleFactor) : nil
         if updatingShots {
             try png.write(to: path, options: .atomic)
+            if let renderer {
+                try (renderer + "\n").write(to: rendererPath, atomically: true, encoding: .utf8)
+            }
         } else {
             let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: path)), name)
-            // Backing scale and font rasterization vary between local Mac and CI displays.
             XCTAssertGreaterThan(saved.pixelsWide, 0, name)
             XCTAssertGreaterThan(saved.pixelsHigh, 0, name)
+            guard let renderer else { return }
+            let baseline = try String(contentsOf: rendererPath, encoding: .utf8).trimmingCharacters(in: .newlines)
+            guard baseline == renderer else {
+                throw XCTSkip("\(name) pixels not compared (baseline: \(baseline). Current: \(renderer).)")
+            }
+            try compareShot(name, baseline: saved, renderedPNG: png)
         }
+    }
+
+    private func rendererID(scale: CGFloat) throws -> String {
+        var size = 0
+        try XCTSkipIf(sysctlbyname("kern.osversion", nil, &size, nil, 0) != 0, "macOS build could not be read")
+        var version = [UInt8](repeating: 0, count: size)
+        try XCTSkipIf(sysctlbyname("kern.osversion", &version, &size, nil, 0) != 0, "macOS build could not be read")
+        let build = String(decoding: version.prefix(while: { $0 != 0 }), as: UTF8.self)
+        return "macOS build \(build), \(scale)x"
+    }
+
+    private func compareShot(_ name: String, baseline: NSBitmapImageRep, renderedPNG: Data) throws {
+        let actual = try XCTUnwrap(NSBitmapImageRep(data: renderedPNG), name)
+        let width = actual.pixelsWide, height = actual.pixelsHigh
+        let sameSize = baseline.pixelsWide == width && baseline.pixelsHigh == height
+        var differences = 0
+        var diff: NSBitmapImageRep?
+        if sameSize {
+            let expected = try rgba(baseline), rendered = try rgba(actual)
+            if expected == rendered {
+                print("\(name): 0 of \(width * height) pixels differ")
+                return
+            }
+            let mask = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                                      isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: width * 4,
+                                                      bitsPerPixel: 32))
+            let bytes = try XCTUnwrap(mask.bitmapData)
+            for pixel in stride(from: 0, to: expected.count, by: 4) {
+                let changed = expected[pixel..<pixel + 4] != rendered[pixel..<pixel + 4]
+                bytes[pixel] = changed ? 255 : 0
+                bytes[pixel + 1] = 0
+                bytes[pixel + 2] = 0
+                bytes[pixel + 3] = 255
+                if changed { differences += 1 }
+            }
+            diff = mask
+        }
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("cchux-shot-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        try renderedPNG.write(to: output.appendingPathComponent("actual.png"), options: .atomic)
+        if let diff {
+            let png = try XCTUnwrap(diff.representation(using: .png, properties: [:]))
+            try png.write(to: output.appendingPathComponent("diff.png"), options: .atomic)
+        }
+        let reason = sameSize ? "\(differences) of \(width * height) pixels differ"
+            : "expected \(baseline.pixelsWide)×\(baseline.pixelsHigh), rendered \(width)×\(height)"
+        XCTFail("\(name): \(reason). Rendered evidence: \(output.path)")
+    }
+
+    private func rgba(_ bitmap: NSBitmapImageRep) throws -> Data {
+        let image = try XCTUnwrap(bitmap.cgImage)
+        let bytesPerRow = image.width * 4
+        let color = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(CGContext(data: nil, width: image.width, height: image.height,
+                                              bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: color,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Data(bytes: try XCTUnwrap(context.data), count: bytesPerRow * image.height)
     }
 }

@@ -40,7 +40,7 @@ struct OverviewView: View {
 
 extension AccountRuntime {
     /// 概览's control gate, from the same refusal the backend answers with.
-    var overview: OverviewSpec { .derive(lifecycleRefusal: lifecycleRefusal) }
+    var overview: OverviewSpec { .derive(lifecycleRefusal: lifecycleRefusal, checking: checking) }
 }
 
 private extension View {
@@ -276,13 +276,7 @@ struct NodeCard: View {
         return Card(label: "网络") {
             HStack(spacing: 8) {
                 Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测").font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                if rt.phase == .online {
-                    Button(rt.checking ? "检测中…" : "检测") {
-                        rt.recheck { err in model.showToast(err ?? "检测正常") }
-                    }
-                    .buttonStyle(.ccGhost).disabled(rt.checking)
-                    .gated(.network, by: rt.overview)
-                }
+                if rt.phase == .online { NodeProbeButton(rt: rt) }
                 Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
                     .gated(.network, by: rt.overview)
             }
@@ -299,6 +293,20 @@ struct NodeCard: View {
             }
             .help(detailTooltip)
         }
+    }
+}
+
+/// Fixed-node health checks can update diagnostics or pause the connection.
+struct NodeProbeButton: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    var body: some View {
+        Button(rt.checking ? "检测中…" : "检测") {
+            rt.recheck { err in model.showToast(err ?? "检测正常") }
+        }
+        .buttonStyle(.ccGhost)
+        .gated(.probe, by: rt.overview)
     }
 }
 
@@ -374,7 +382,7 @@ struct FolderRow: View {
                     NSPasteboard.general.setString(guestPath, forType: .string)
                     model.showToast("已复制 \(guestPath)")
                 }
-                .help("复制路径")
+                .gated(.copyPath, by: rt.overview, help: "复制路径")
                 actionButton("xmark", hovered: $delHover, hoverColor: Palette.red, hoverFill: 0, redFill: true) {
                     model.removeFolder(folder, from: rt)
                 }
