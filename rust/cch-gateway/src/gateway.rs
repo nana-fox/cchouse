@@ -1,17 +1,11 @@
-use std::{
-    future::{Future, pending},
-    io,
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use smoltcp::wire::Icmpv4DstUnreachable;
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use crate::{
@@ -27,8 +21,10 @@ use crate::{
     stream::SmolTcpStream,
 };
 
-const PROBE_INTERVAL: Duration = Duration::from_secs(15);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const HEALTH_PROBE_INTERVAL: Duration = Duration::from_millis(150);
+// Leave time for cancellation and guest reset flushing within the one-second budget.
+const HEALTH_WINDOW: Duration = Duration::from_millis(790);
 const RESET_FLUSH_TIMEOUT: Duration = Duration::from_millis(175);
 const MAX_TCP: usize = 128;
 const MAX_DNS: usize = 64;
@@ -52,11 +48,10 @@ pub(crate) struct Command {
     pub(crate) done: oneshot::Sender<bool>,
 }
 
-type Probe = Pin<Box<dyn Future<Output = bool> + Send>>;
-
 pub(crate) struct ProbeTiming {
     pub(crate) interval: Duration,
-    pub(crate) timeout: Duration,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) health_window: Duration,
 }
 
 struct Upstream {
@@ -75,7 +70,8 @@ struct Gateway {
     upstream: Option<Arc<Upstream>>,
     probe_timing: ProbeTiming,
     next_probe: Instant,
-    probe: Option<Probe>,
+    last_proof: Instant,
+    probes: JoinSet<(Instant, bool)>,
     udp_dns_slots: Arc<Semaphore>,
 }
 
@@ -89,8 +85,9 @@ pub(crate) async fn run(
         commands,
         state_changed,
         ProbeTiming {
-            interval: PROBE_INTERVAL,
-            timeout: PROBE_TIMEOUT,
+            interval: HEALTH_PROBE_INTERVAL,
+            connect_timeout: CONNECT_PROBE_TIMEOUT,
+            health_window: HEALTH_WINDOW,
         },
     )
     .await
@@ -124,7 +121,8 @@ pub(crate) async fn run_with_probe_timing(
         upstream: None,
         probe_timing,
         next_probe: Instant::now(),
-        probe: None,
+        last_proof: Instant::now(),
+        probes: JoinSet::new(),
         udp_dns_slots: Arc::new(Semaphore::new(MAX_DNS)),
     };
     let mut writer = tokio::spawn(output::write(link.sink, outgoing, read_generation));
@@ -182,28 +180,48 @@ impl Gateway {
                     }
                 }
                 terminated = &mut *writer => return terminated.map_err(io::Error::other)?,
-                worked = run_probe(&mut self.probe), if self.probe.is_some() => {
-                    self.probe = None;
-                    self.next_probe = Instant::now() + self.probe_timing.interval;
-                    if worked {
-                        if self.state != State::Connected {
-                            self.state = State::Connected;
-                            state_changed(self.state);
+                () = sleep_until(self.last_proof + self.probe_timing.health_window),
+                    if self.state == State::Connected => {
+                    // Closing a generation requires explicit reconfiguration to resume.
+                    self.revoke(None).await;
+                    state_changed(self.state);
+                }
+                Some(result) = self.probes.join_next() => {
+                    let (started, worked) = result.map_err(io::Error::other)?;
+                    if self.state == State::Connected {
+                        // Overlapping probes allow slow replies and isolated misses.
+                        // Credit the probe's start, so a late pre-fault reply cannot
+                        // extend the window by its transit time.
+                        if worked {
+                            self.last_proof = self.last_proof.max(started);
                         }
+                    } else if worked {
+                        self.last_proof = Instant::now();
+                        self.next_probe = self.last_proof;
+                        self.state = State::Connected;
+                        state_changed(self.state);
                     } else {
-                        // Explicit reconfiguration is required to resume after any failed probe.
+                        // Report a failed SetProxy attempt even if it never opened the gate.
                         self.revoke(None).await;
-                        // The first probe also completes a SetProxy attempt, even though
-                        // guest traffic was already paused while the probe was pending.
                         state_changed(self.state);
                     }
                 }
-                () = sleep_until(self.next_probe), if self.upstream.is_some() && self.probe.is_none() => {
+                () = sleep_until(self.next_probe), if self.upstream.is_some()
+                    && (self.state == State::Connected || self.probes.is_empty()) => {
                     let upstream = Arc::clone(self.upstream.as_ref().expect("configured upstream"));
-                    let probe_timeout = self.probe_timing.timeout;
-                    self.probe = Some(Box::pin(async move {
-                        timeout(probe_timeout, dns::probe(&upstream.proxy)).await.unwrap_or(false)
-                    }));
+                    let started = Instant::now();
+                    self.next_probe = started + self.probe_timing.interval;
+                    let budget = if self.state == State::Connected {
+                        self.probe_timing.health_window
+                    } else {
+                        self.probe_timing.connect_timeout
+                    };
+                    self.probes.spawn(async move {
+                        let worked = timeout_at(started + budget, dns::probe(&upstream.proxy))
+                            .await
+                            .unwrap_or(false);
+                        (started, worked)
+                    });
                 }
                 Some(joined) = self.tasks.join_next() => {
                     match joined {
@@ -223,7 +241,6 @@ impl Gateway {
 
     async fn revoke(&mut self, proxy: Option<ProxyConfig>) -> bool {
         self.state = State::PausedDisconnected;
-        self.probe = None; // Drop the outstanding probe and its host TCP stream.
         // Drop the pool owner, then join cancellation of every remaining pool
         // borrower. Both idle and in-flight DNS sockets are gone before ACK/RST.
         self.upstream = None;
@@ -231,7 +248,7 @@ impl Gateway {
         self.generation.send_replace(generation);
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
-        self.tasks.shutdown().await;
+        tokio::join!(self.probes.shutdown(), self.tasks.shutdown());
         let delivered = timeout(RESET_FLUSH_TIMEOUT, async {
             loop {
                 let (blocked, _) = self.core.lock().egress();
@@ -394,12 +411,5 @@ impl Gateway {
             src: self.addressing.gw_mac,
             dst,
         }
-    }
-}
-
-async fn run_probe(probe: &mut Option<Probe>) -> bool {
-    match probe {
-        Some(probe) => probe.await,
-        None => pending().await,
     }
 }

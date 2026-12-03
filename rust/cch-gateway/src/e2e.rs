@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -49,6 +49,7 @@ enum ProxyEvent {
     Echo(Vec<u8>),
     Dns(Vec<u8>),
     GuestDnsOpened,
+    BlackholedProbeClosed(Instant),
     // EOF or RST as seen by a live proxy peer, independent of the guest reset.
     Closed(SocketAddrV4),
 }
@@ -56,8 +57,16 @@ enum ProxyEvent {
 struct Proxy {
     endpoint: SocketAddrV4,
     events: mpsc::UnboundedReceiver<ProxyEvent>,
-    drop_probes: Arc<AtomicBool>,
+    health: Arc<Health>,
     task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Health {
+    blackhole: AtomicBool,
+    skip_next: AtomicBool,
+    delay_ms: AtomicU64,
+    replies: AtomicUsize,
 }
 
 impl Proxy {
@@ -67,8 +76,8 @@ impl Proxy {
             unreachable!()
         };
         let (send, events) = mpsc::unbounded_channel();
-        let drop_probes = Arc::new(AtomicBool::new(false));
-        let blackhole = Arc::clone(&drop_probes);
+        let health = Arc::new(Health::default());
+        let fixture_health = Arc::clone(&health);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -76,9 +85,9 @@ impl Proxy {
                     accepted = listener.accept() => {
                         let (socket, _) = accepted.unwrap();
                         let events = send.clone();
-                        let blackhole = Arc::clone(&blackhole);
+                        let health = Arc::clone(&fixture_health);
                         connections.spawn(async move {
-                            let _ = serve(socket, events, blackhole).await;
+                            let _ = serve(socket, events, health).await;
                         });
                     }
                     Some(_) = connections.join_next() => {}
@@ -88,7 +97,7 @@ impl Proxy {
         Self {
             endpoint,
             events,
-            drop_probes,
+            health,
             task,
         }
     }
@@ -109,7 +118,12 @@ impl Proxy {
     fn assert_only_probes(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             assert!(
-                matches!(event, ProxyEvent::Connected(DNS) | ProxyEvent::Closed(DNS)),
+                matches!(
+                    event,
+                    ProxyEvent::Connected(DNS)
+                        | ProxyEvent::Closed(DNS)
+                        | ProxyEvent::BlackholedProbeClosed(_)
+                ),
                 "unexpected proxy event {event:?}"
             );
         }
@@ -125,7 +139,7 @@ impl Drop for Proxy {
 async fn serve(
     mut socket: TcpStream,
     events: mpsc::UnboundedSender<ProxyEvent>,
-    blackhole: Arc<AtomicBool>,
+    health: Arc<Health>,
 ) -> io::Result<()> {
     let mut greeting = [0; 3];
     socket.read_exact(&mut greeting).await?;
@@ -152,7 +166,7 @@ async fn serve(
     socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     let result = if dst == DNS {
         let mut guest_dns = false;
-        let result = respond_dns(&mut socket, &events, &blackhole, &mut guest_dns).await;
+        let result = respond_dns(&mut socket, &events, &health, &mut guest_dns).await;
         if guest_dns {
             let _ = events.send(ProxyEvent::Closed(DNS));
         }
@@ -169,7 +183,7 @@ async fn serve(
 async fn respond_dns(
     socket: &mut TcpStream,
     events: &mpsc::UnboundedSender<ProxyEvent>,
-    blackhole: &AtomicBool,
+    health: &Health,
     guest_dns: &mut bool,
 ) -> io::Result<()> {
     loop {
@@ -184,10 +198,22 @@ async fn respond_dns(
             }
             let _ = events.send(ProxyEvent::Dns(query.clone()));
         }
-        if query.starts_with(&HELD_ID) || (probe && blackhole.load(Ordering::SeqCst)) {
+        let blackholed_probe = probe
+            && (health.blackhole.load(Ordering::SeqCst)
+                || health.skip_next.swap(false, Ordering::SeqCst));
+        if query.starts_with(&HELD_ID) || blackholed_probe {
             let closure = socket.read_u8().await;
             assert!(closure.is_err(), "held DNS handle still carried bytes");
+            if blackholed_probe {
+                let _ = events.send(ProxyEvent::BlackholedProbeClosed(Instant::now()));
+            }
             return Ok(());
+        }
+        if probe {
+            sleep(Duration::from_millis(
+                health.delay_ms.load(Ordering::SeqCst),
+            ))
+            .await;
         }
         let mut answer = Message::from_vec(&query).unwrap().into_response();
         let name = answer.queries[0].name();
@@ -201,6 +227,9 @@ async fn respond_dns(
         let bytes = answer.to_vec().unwrap();
         socket.write_u16(bytes.len().try_into().unwrap()).await?;
         socket.write_all(&bytes).await?;
+        if probe {
+            health.replies.fetch_add(1, Ordering::SeqCst);
+        }
         if probe || query.starts_with(&CLOSE_AFTER_REPLY_ID) {
             socket.shutdown().await?;
             return Ok(());
@@ -232,23 +261,31 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_timing(Some(ProbeTiming {
+            interval: Duration::from_millis(200),
+            connect_timeout: Duration::from_millis(500),
+            health_window: Duration::from_millis(700),
+        }))
+        .await
+    }
+
+    async fn with_timing(timing: Option<ProbeTiming>) -> Self {
         let (gateway, guest) = socket_pair().unwrap();
         let link = FrameLink::unix_datagram(OwnedFd::from(gateway), LinkSpec::MTU).unwrap();
         guest.set_nonblocking(true).unwrap();
         let nic = UnixDatagram::from_std(guest).unwrap();
         let (commands, rx) = mpsc::unbounded_channel();
         let (states, state_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(gateway::run_with_probe_timing(
-            link,
-            rx,
-            move |state| {
+        let task = tokio::spawn(async move {
+            let report_state = move |state| {
                 let _ = states.send(state);
-            },
-            ProbeTiming {
-                interval: Duration::from_millis(200),
-                timeout: Duration::from_millis(500),
-            },
-        ));
+            };
+            if let Some(timing) = timing {
+                gateway::run_with_probe_timing(link, rx, report_state, timing).await
+            } else {
+                gateway::run(link, rx, report_state).await
+            }
+        });
         let mut h = Self {
             nic,
             commands,
@@ -293,17 +330,19 @@ impl Harness {
     }
 
     async fn until<T>(&self, parse: impl Fn(&[u8]) -> Option<T>) -> T {
-        timeout(SECOND, async {
-            let mut buf = [0; 1600];
-            loop {
-                let size = self.nic.recv(&mut buf).await.unwrap();
-                if let Some(result) = parse(&buf[..size]) {
-                    return result;
-                }
+        timeout(SECOND, self.frames_until(parse))
+            .await
+            .expect("Ethernet response within 1 second")
+    }
+
+    async fn frames_until<T>(&self, parse: impl Fn(&[u8]) -> Option<T>) -> T {
+        let mut buf = [0; 1600];
+        loop {
+            let size = self.nic.recv(&mut buf).await.unwrap();
+            if let Some(result) = parse(&buf[..size]) {
+                return result;
             }
-        })
-        .await
-        .expect("Ethernet response within 1 second")
+        }
     }
 
     async fn tcp(&self, local_port: u16, remote: SocketAddrV4) -> Session {
@@ -389,10 +428,16 @@ impl Session {
 }
 
 async fn resets(h: &Harness, flows: &[&Session], pending_port: Option<u16>) {
+    timeout(SECOND, wait_for_resets(h, flows, pending_port))
+        .await
+        .expect("Ethernet resets within 1 second");
+}
+
+async fn wait_for_resets(h: &Harness, flows: &[&Session], pending_port: Option<u16>) {
     let acknowledgments =
         std::cell::RefCell::new(flows.iter().map(|flow| flow.ack).collect::<Vec<_>>());
     let seen = std::cell::Cell::new(0);
-    h.until(|frame| {
+    h.frames_until(|frame| {
         for (index, flow) in flows.iter().enumerate() {
             let Some(tcp) = get_tcp(frame, flow.local_port) else {
                 continue;
@@ -564,7 +609,7 @@ async fn gateway_only_proxy_and_filters() {
     assert_eq!(observed, "no direct canary traffic");
     proxy.assert_only_probes();
     let outage = Instant::now();
-    proxy.drop_probes.store(true, Ordering::SeqCst);
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
     resets(&h, &[&business, &tcp_dns], None).await;
     h.state(State::PausedDisconnected).await;
     h.refuses(41404).await;
@@ -576,7 +621,9 @@ async fn gateway_only_proxy_and_filters() {
         assert!(
             matches!(
                 event,
-                ProxyEvent::Connected(DNS) | ProxyEvent::Closed(BUSINESS | DNS)
+                ProxyEvent::Connected(DNS)
+                    | ProxyEvent::Closed(BUSINESS | DNS)
+                    | ProxyEvent::BlackholedProbeClosed(_)
             ),
             "unexpected traffic during the outage: {event:?}"
         );
@@ -807,7 +854,7 @@ async fn gateway_revokes_live_tcp_and_both_dns_transports() {
             }))),
             "shutdown" => Some(h.submit(Change::Stop)),
             _ => {
-                proxy.drop_probes.store(true, Ordering::SeqCst);
+                proxy.health.blackhole.store(true, Ordering::SeqCst);
                 // Old data path remains open when only the health path blackholes.
                 business.write(&h, ECHO).await;
                 assert_eq!(business.receive(&h, ECHO.len()).await, ECHO);
@@ -866,9 +913,111 @@ async fn gateway_revokes_live_tcp_and_both_dns_transports() {
 }
 
 #[tokio::test]
+async fn production_gateway_revokes_after_silent_loss_within_one_second() {
+    let mut proxy = Proxy::start().await;
+    let mut h = Harness::with_timing(None).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut business = active(&h, 42201).await;
+    let dns = held_queries(&h, &mut proxy, 42202).await;
+    // The health socket remains open without a reply, FIN or RST. Leave the old
+    // sockets usable so their eventual closure requires an active revocation.
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    let fault = Instant::now();
+    business.write(&h, ECHO).await;
+    assert_eq!(business.receive(&h, ECHO.len()).await, ECHO);
+
+    let wait = Duration::from_secs(26); // Enough to measure the old 15 s + 8 s production path.
+    let (detected, reset, host_closed) = timeout(wait, async {
+        let flows = [&business, &dns];
+        let (reset, host) = tokio::join!(
+            async {
+                wait_for_resets(&h, &flows, None).await;
+                Instant::now()
+            },
+            async {
+                let mut detected = None;
+                let mut tcp_closed = false;
+                let mut dns_closed = 0;
+                loop {
+                    match proxy.events.recv().await.unwrap() {
+                        ProxyEvent::BlackholedProbeClosed(at) => {
+                            detected.get_or_insert(at);
+                        }
+                        ProxyEvent::Closed(BUSINESS) => tcp_closed = true,
+                        ProxyEvent::Closed(DNS) => dns_closed += 1,
+                        _ => {}
+                    }
+                    if let Some(at) = detected.filter(|_| tcp_closed && dns_closed == 2) {
+                        break (at, Instant::now());
+                    }
+                }
+            }
+        );
+        (host.0, reset, host.1)
+    })
+    .await
+    .expect("production watchdog never closed the guest and upstream sockets");
+    h.state(State::PausedDisconnected).await;
+    let revoked = reset.max(host_closed);
+    let elapsed = revoked - fault;
+    println!(
+        "production: fault to health socket close {:?}; observed health close to full revocation {:?}; fault to guest resets and host TCP/DNS closed {elapsed:?}",
+        detected - fault,
+        revoked - detected,
+    );
+    assert!(elapsed <= SECOND, "production revocation took {elapsed:?}");
+    h.refuses(42204).await;
+
+    proxy.health.blackhole.store(false, Ordering::SeqCst);
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let _ = active(&h, 42205).await;
+    udp_dns_round_trip(&h, 42206, QUERY).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn production_gateway_keeps_slow_healthy_network_open_after_one_miss() {
+    let proxy = Proxy::start().await;
+    proxy.health.delay_ms.store(425, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut business = active(&h, 42211).await;
+    proxy.health.skip_next.store(true, Ordering::SeqCst);
+
+    let after_startup = proxy.health.replies.load(Ordering::SeqCst);
+    assert!(
+        timeout(Duration::from_secs(3), h.states.recv())
+            .await
+            .is_err(),
+        "healthy slow path was cut off"
+    );
+    assert!(!proxy.health.skip_next.load(Ordering::SeqCst));
+    let replies = proxy.health.replies.load(Ordering::SeqCst) - after_startup;
+    assert!(replies >= 12, "only {replies} slow probes completed");
+    business.write(&h, ECHO).await;
+    assert_eq!(business.receive(&h, ECHO.len()).await, ECHO);
+    udp_dns_round_trip(&h, 42212, QUERY).await;
+
+    // Healthy replies already in flight can arrive after the node goes silent.
+    // They must age from probe start, not buy another full watchdog window.
+    let fault = Instant::now();
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    resets(&h, &[&business], None).await;
+    h.state(State::PausedDisconnected).await;
+    assert!(fault.elapsed() <= SECOND);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+    println!("{replies} replies at 425 ms, one silent miss, zero false revocations");
+}
+
+#[tokio::test]
 async fn gateway_reports_first_probe_timeout_and_accepts_reconfiguration() {
     let mut proxy = Proxy::start().await;
-    proxy.drop_probes.store(true, Ordering::SeqCst);
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
     let mut h = Harness::new().await;
     h.configure(proxy.endpoint).await;
     proxy
@@ -879,7 +1028,7 @@ async fn gateway_reports_first_probe_timeout_and_accepts_reconfiguration() {
     // Harness::new has already consumed the initial paused state.
     h.state(State::PausedDisconnected).await;
     h.refuses(42104).await;
-    proxy.drop_probes.store(false, Ordering::SeqCst);
+    proxy.health.blackhole.store(false, Ordering::SeqCst);
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
     h.command(Change::Stop).await;
