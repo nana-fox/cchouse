@@ -83,6 +83,8 @@ GitHub Actions 的渲染环境标识变化时，记录标识并继续精确比�
 
 工作区一次显示一条横幅，优先顺序是启动未确认、节点断开、关机错误、登录中。若已提交固定节点绑定，启动超时显示「已绑定固定节点，账号环境未响应」，保留单向锁定。提交前失败仍提示绑定失败。
 
+重启或换盘重置遇到启动未确认时，工作区继续提示，且无失败弹窗。换盘重置提交后只提示「已重置」。[两条真机入口的矩阵与快照](matrix/workspace-startup-operations.md)
+
 [启动状态矩阵](matrix/workspace-startup.md) · [启动未确认快照](shots/workspace-startup-unconfirmed.png)
 
 ### 终端登录
