@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use crate::{
-    activity::Activity,
+    activity::{Activity, Pending},
     config::{DNS, ProxyConfig},
     dns, socks5,
 };
@@ -147,6 +147,7 @@ pub(crate) struct Check {
 
 pub(crate) struct Health {
     paths: [Option<Path>; 2],
+    warm_period: Option<u64>,
     next_round: Instant,
     last_verified: Instant,
     timing: Timing,
@@ -172,6 +173,7 @@ impl Health {
         paths[0].as_ref()?;
         Some(Self {
             paths,
+            warm_period: None,
             next_round: Instant::now(),
             last_verified: Instant::now(),
             timing,
@@ -179,17 +181,23 @@ impl Health {
     }
 
     pub(crate) fn due(&mut self, activity: &Activity) -> Option<Check> {
-        let waiting = activity.next_check(Duration::ZERO)?;
+        let Pending { since, period } = activity.pending()?;
         for path in self.paths.iter_mut().flatten() {
             path.discard_closed();
         }
-        let warm = self
+        if self
             .paths
             .iter()
             .flatten()
-            .any(|path| path.connection.is_some());
+            .any(|path| path.connection.is_some())
+        {
+            self.warm_period = Some(period);
+        }
+        // A request already observed on a warm path keeps the warm budget
+        // if its health sockets close while business is pending.
+        let warm = self.warm_period == Some(period);
         if warm {
-            let due = (waiting + self.timing.stall).max(self.next_round);
+            let due = (since + self.timing.stall).max(self.next_round);
             Some(Check {
                 due,
                 deadline: due + self.timing.warm_query,
@@ -199,8 +207,8 @@ impl Health {
             // Reserve the entire cold window at the first unanswered request.
             // Rate-limiter queueing does not extend the deadline.
             Some(Check {
-                due: waiting.max(self.next_round),
-                deadline: waiting.max(self.last_verified) + self.timing.cold_limit,
+                due: since.max(self.next_round),
+                deadline: since.max(self.last_verified) + self.timing.cold_limit,
                 warm,
             })
         }
@@ -218,7 +226,13 @@ impl Health {
                 Path::warm_query(first, check.deadline),
                 Path::warm_query(second, check.deadline),
             );
-            first || second
+            let reachable = first || second;
+            if !reachable {
+                // A slow business reply can still prove the path within this
+                // window even if both health sockets have already closed.
+                sleep_until(check.deadline).await;
+            }
+            reachable
         } else {
             self.wake(proxy, limiter, check.deadline).await
         };

@@ -1507,6 +1507,40 @@ async fn production_cold_wake_confirms_within_twenty_seconds_of_first_request() 
 }
 
 #[tokio::test]
+async fn production_warm_request_does_not_inherit_the_cold_wake_budget() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut flow = active(&h, 42515).await;
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+    // Both health sockets were warm when the business request started.
+    sleep(Duration::from_millis(100)).await;
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    proxy.health.expire_health.send_modify(|n| *n += 1);
+
+    let paused = tokio::time::timeout_at(began + Duration::from_secs(10), h.states.recv()).await;
+    assert_eq!(paused.ok().flatten(), Some(State::PausedDisconnected));
+    println!(
+        "warm request paused in {:?} after both sockets closed",
+        began.elapsed()
+    );
+    while let Ok(event) = proxy.events.try_recv() {
+        assert!(!matches!(event, ProxyEvent::ColdDial(..)));
+    }
+    resets(&h, &[&flow], None).await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn warm_rtt_jump_keeps_a_healthy_connection_without_cold_dialing() {
     let mut proxy = Proxy::start().await;
     proxy.health.allowed.store(3, Ordering::SeqCst);

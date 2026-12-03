@@ -4,7 +4,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -18,8 +17,14 @@ use tokio::{
 #[derive(Default)]
 struct Progress {
     next_id: u64,
+    period: u64,
     waiting: BTreeMap<u64, Instant>,
     incoming: Option<Instant>,
+}
+
+pub(crate) struct Pending {
+    pub(crate) period: u64,
+    pub(crate) since: Instant,
 }
 
 /// Business evidence belongs to a single upstream generation.
@@ -43,10 +48,13 @@ impl Activity {
         }
     }
 
-    pub(crate) fn next_check(&self, stall: Duration) -> Option<Instant> {
+    pub(crate) fn pending(&self) -> Option<Pending> {
         let progress = self.progress.lock();
         let oldest = *progress.waiting.first_key_value()?.1;
-        Some(progress.incoming.unwrap_or(oldest).max(oldest) + stall)
+        Some(Pending {
+            period: progress.period,
+            since: progress.incoming.unwrap_or(oldest).max(oldest),
+        })
     }
 
     pub(crate) fn received_since(&self, start: Instant) -> bool {
@@ -65,6 +73,9 @@ impl Tracked<'_> {
             let mut progress = self.activity.progress.lock();
             let id = progress.next_id;
             progress.next_id += 1;
+            if progress.waiting.is_empty() {
+                progress.period = id;
+            }
             progress.waiting.insert(id, Instant::now());
             self.id = Some(id);
             self.activity.changed.notify_one();
