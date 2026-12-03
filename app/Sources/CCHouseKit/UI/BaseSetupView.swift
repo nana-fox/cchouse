@@ -263,7 +263,8 @@ struct BaseSetupView: View {
             HStack(spacing: 8) {
                 restoreButton
                 if setup.resumable != nil {
-                    Button("重新下载") { setup.startDownload(resume: false) }.buttonStyle(.cc).disabled(setup.downloadProblem != nil)
+                    // Only drops the resume point: a paused download stays paused until the user starts it again.
+                    Button("重新下载") { setup.discardResume() }.buttonStyle(.cc)
                 }
                 Spacer(minLength: 0)
                 Button("从文件导入…") { setup.chooseImport() }.buttonStyle(.cc)

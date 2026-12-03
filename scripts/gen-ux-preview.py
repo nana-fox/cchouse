@@ -236,9 +236,10 @@ const SETUP_IN = [
   ['surface','容器'], ['baseAvailable','有底包'], ['baseOutdated','过旧'], ['baseUpdateAvailable','有可选更新'],
   ['claudeInstalled','Claude 已安装'], ['claudeDeferred','Claude 已暂缓'], ['setupWorking','底包工作中'],
   ['claudeWorking','Claude 工作中'], ['hasDownloadProblem','下载设置有误'],
-  ['runtimeRequested','运行环境入口'], ['baseFailed','底包失败']];
+  ['runtimeRequested','运行环境入口'], ['baseFailed','底包失败'], ['downloadPaused','下载已暂停']];
 const SETUP_OUT = [
-  ['title','标题'], ['intro','正文'], ['progressFootnote','进度提示'], ['autoAction','自动动作'],
+  ['title','标题'], ['intro','正文'], ['progressFootnote','进度提示'],
+  ['primaryTitle','主按钮（无断点）'], ['primaryTitleResumable','主按钮（有断点）'], ['autoAction','自动动作'],
   ['claudeStep','Claude 步骤'], ['firstSetup','首次准备（两步条）'], ['newAccountEnabled','新建账号（欢迎页 / 侧栏 / ⌘N）']];
 const AUTO = { none:'无', downloadBase:'自动下载底包', downloadClaude:'自动下载 Claude Code' };
 const FLAGS = SETUP_IN.filter(([k]) => k !== 'surface');
@@ -266,7 +267,7 @@ function setupLabel(r) {
 function setupDetail(r, img, extra) {
   return `<div class="card"><h3>${esc(r.spec.title)} <span class="pill ${esc(r.snapshot.surface)}">${esc(r.id)}</span></h3>
     <div class="state">${shotBox(img)}<div>
-      <h3 style="font-size:12px;color:var(--ink3)">界面输出（SetupScreenSpec）</h3>${table(SETUP_OUT, r.spec)}
+      <h3 style="font-size:12px;color:var(--ink3)">界面输出（SetupScreenSpec）</h3>${table(SETUP_OUT, {...r.spec, ...r.buttons})}
       ${extra || ''}
       <h3 style="font-size:12px;color:var(--ink3);margin-top:16px">前置状态（SetupSnapshot）</h3>${table(SETUP_IN, r.snapshot)}
     </div></div></div>`;

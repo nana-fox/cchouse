@@ -134,11 +134,17 @@ final class BaseSetup: ObservableObject {
 
     private static func isWorking(_ s: State) -> Bool { if case .working = s { return true }; return false }
 
+    /// Tests only (never set by the app): lets one instance download from a plain-http origin on 127.0.0.1, so the
+    /// real URLSession resume path can be exercised against a local Range server. Any other http URL stays refused.
+    var allowsLoopbackHTTPForTesting = false
+
     /// nil when the URL / SHA-256 fields can start a download, else what is wrong with them.
     var downloadProblem: String? {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if u.isEmpty { return "这个版本没有内置下载地址：请导入本地运行环境，或填写下载链接" }
-        guard let parsed = URL(string: u), parsed.scheme?.lowercased() == "https", parsed.host?.isEmpty == false else {
+        guard let parsed = URL(string: u), parsed.host?.isEmpty == false,
+              parsed.scheme?.lowercased() == "https"
+                || (allowsLoopbackHTTPForTesting && parsed.scheme?.lowercased() == "http" && parsed.host == "127.0.0.1") else {
             return "仅支持 https:// 下载链接"
         }
         if !sha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, BaseManifest.normalizeSHA256(sha256) == nil {

@@ -74,12 +74,6 @@ final class Issue6BaseSetupTests: XCTestCase {
 
     private func runDir(_ root: URL) -> URL { CCHPaths(root: root).runDir }
 
-    private func resumePoint(bytes: Int64 = 42 << 20) throws -> BaseResume {
-        let data = try PropertyListSerialization.data(fromPropertyList: ["NSURLSessionResumeBytesReceived": bytes],
-                                                      format: .binary, options: 0)
-        return BaseResume(url: pauseURL, expectedSHA256: nil, resumeData: data, receivedBytes: bytes)
-    }
-
     /// The setup screen as BaseSetupView derives it from a live BaseSetup (no runtime yet).
     private func screen(_ setup: BaseSetup, _ surface: Surface = .page) -> SetupScreenSpec {
         var facts = BaseSetupView.Facts(baseAvailable: false, baseOutdated: false)
@@ -139,68 +133,151 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertFalse(launch(makeRoot()).downloadPaused, "per data root, never global")
     }
 
-    /// Cancelled with a resume point (it arrives after cancel() returned): 「继续下载」, before and after a relaunch;
-    /// the user's 「继续下载」 clears the pause and a second cancel pauses again.
-    func testIssue24CancelWithResumePointOffersContinue() throws {
+    // A real URLSession against a local Range origin: the resume points below are the ones the system hands back
+    // (cancel or a dropped connection), and a resume must reach the origin as `Range: bytes=N-` with N > 0.
+
+    private func origin(_ afterHead: RangeOrigin.AfterHead) throws -> RangeOrigin {
+        var bytes = [UInt8](repeating: 0, count: 4 << 20)
+        for i in bytes.indices { bytes[i] = UInt8(truncatingIfNeeded: i &* 2_654_435_761 >> 7) }
+        let o = try RangeOrigin(body: Data(bytes), head: 1 << 20, afterHead: afterHead)
+        XCTAssertNotEqual(o.port, 0)
+        addTeardownBlock { o.stop() }
+        return o
+    }
+
+    /// A BaseSetup on a prepared data root that downloads from `origin` (relaunching = another instance on `root`).
+    private func launch(_ root: URL, from origin: RangeOrigin) -> BaseSetup {
+        let setup = launch(root)
+        setup.allowsLoopbackHTTPForTesting = true
+        setup.url = origin.url
+        setup.sha256 = Self.hex(origin.body)
+        XCTAssertNil(setup.downloadProblem)
+        return setup
+    }
+
+    private static func hex(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
+
+    private func preparedRoot() throws -> URL {
         let root = makeRoot()
-        let first = launch(root)
+        try DataLayout.prepare(root)
+        return root
+    }
+
+    /// The resumed transfer asked for the rest of the file (a non-zero Range within what the first request sent),
+    /// ran to the end and was hashed as the full archive (it then fails only because it is not a real base).
+    private func assertResumedToTheEnd(_ setup: BaseSetup, _ origin: RangeOrigin,
+                                       file: StaticString = #filePath, line: UInt = #line) {
+        waitUntil("resumed download finishes") { !setup.isWorking }
+        XCTAssertEqual(origin.requests.count, 2, "\(origin.requests)", file: file, line: line)
+        XCTAssertNil(origin.requests.first?.range, file: file, line: line)
+        let range = origin.requests.last?.range ?? ""
+        let offset = range.hasPrefix("bytes=") && range.hasSuffix("-") ? Int(range.dropFirst(6).dropLast()) ?? 0 : 0
+        XCTAssertGreaterThan(offset, 0, "resumed, not downloaded again from zero: \(range)", file: file, line: line)
+        XCTAssertLessThanOrEqual(offset, origin.head, file: file, line: line)
+        XCTAssertEqual(origin.requests.last?.sent, origin.body.count - offset, file: file, line: line)
+        guard case .failed(let message, _) = setup.state else {
+            return XCTFail("expected the stand-in archive to be refused after hashing: \(setup.state)", file: file, line: line)
+        }
+        XCTAssertFalse(message.contains("没有通过校验"), "resumed bytes + saved bytes hash to the origin's file: \(message)",
+                       file: file, line: line)
+    }
+
+    /// 「取消」 mid-transfer: the system's resume point arrives after cancel() and is kept; a relaunch stays paused
+    /// with 「继续下载」, which continues the same file with a non-zero Range.
+    func testIssue24CancelKeepsTheRealResumePointAndContinuesWithRange() throws {
+        let root = try preparedRoot()
+        let o = try origin(.stall)
+        let first = launch(root, from: o)
         first.startDownload(resume: true)
-        let generation = first.downloadGeneration
+        waitUntil("bytes arrive") { first.phase == .downloading }
         first.cancel()
-        first.resumeDataArrived(try resumePoint(), generation: generation)
-        XCTAssertEqual(first.resumable?.receivedBytes, 42 << 20)
         XCTAssertTrue(first.downloadPaused)
+        waitUntil("URLSession hands back resume data") { first.resumable != nil }
+        let point = try XCTUnwrap(BaseResume.load(runDir: runDir(root)))
+        XCTAssertFalse(point.resumeData.isEmpty, "URLSession's own resume data, not a stand-in")
         XCTAssertEqual(button(first), "继续下载")
 
-        let relaunched = launch(root)
+        BaseInstaller.cleanLeftovers(runDir: runDir(root)) // what AppModel does at launch
+        let relaunched = launch(root, from: o)
+        XCTAssertTrue(relaunched.downloadPaused)
         XCTAssertEqual(screen(relaunched).title, "运行环境下载已暂停")
         XCTAssertEqual(screen(relaunched).autoAction, .none)
         XCTAssertEqual(button(relaunched), "继续下载")
         XCTAssertEqual(button(relaunched, .sheet), "继续下载")
-
         relaunched.startDownload(resume: true) // 「继续下载」
         XCTAssertFalse(relaunched.downloadPaused)
         XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)))
         XCTAssertEqual(workingTitle(relaunched), "正在继续下载…")
-        relaunched.cancel()
-        XCTAssertTrue(BaseDownloadPause.isMarked(runDir: runDir(root)), "cancelling again pauses again")
+        assertResumedToTheEnd(relaunched, o)
     }
 
-    /// Discarding the resume point keeps the pause (nothing starts by itself) and the button becomes 「重新下载」;
-    /// resume data the stopped transfer hands over afterwards must not write the point back.
-    func testIssue24DiscardedResumePointIsNotWrittenBackByALateCallback() throws {
-        let root = makeRoot()
-        let setup = launch(root)
+    /// A dropped connection is not a pause: the failure callback's real resume point survives a relaunch, which
+    /// continues by itself (the page's auto action) with a non-zero Range.
+    func testIssue24LostTransferIsNotPausedAndAutoResumesWithRange() throws {
+        let root = try preparedRoot()
+        let o = try origin(.drop)
+        let first = launch(root, from: o)
+        first.startDownload(resume: true)
+        waitUntil("the transfer is cut off") { if case .failed = first.state { return true }; return false }
+        XCTAssertFalse(first.downloadPaused)
+        XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)))
+        XCTAssertNotNil(BaseResume.load(runDir: runDir(root)), "the failure carries URLSession's resume data")
+
+        BaseInstaller.cleanLeftovers(runDir: runDir(root))
+        let relaunched = launch(root, from: o)
+        XCTAssertFalse(relaunched.downloadPaused)
+        XCTAssertEqual(screen(relaunched).autoAction, .downloadBase)
+        relaunched.startDownload(resume: true) // what the page's auto action runs
+        XCTAssertEqual(workingTitle(relaunched), "正在继续下载…")
+        assertResumedToTheEnd(relaunched, o)
+    }
+
+    /// Lets the stopped transfer's own (real) resume callback reach the main queue.
+    private func letLateCallbacksLand() {
+        let settled = expectation(description: "late callbacks delivered")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { settled.fulfill() }
+        wait(for: [settled], timeout: 10)
+    }
+
+    /// 「重新下载」 right after 「取消」 only drops the resume point: still paused, nothing starts, and the stopped
+    /// transfer's resume data, which URLSession hands back afterwards, does not write the point back.
+    func testIssue24DiscardedResumePointIsNotWrittenBackByTheRealLateCallback() throws {
+        let root = try preparedRoot()
+        let o = try origin(.stall)
+        let setup = launch(root, from: o)
         setup.startDownload(resume: true)
-        let generation = setup.downloadGeneration
+        waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
-        setup.resumeDataArrived(try resumePoint(), generation: generation)
-        XCTAssertNotNil(setup.resumable)
-        setup.discardResume()
-        setup.resumeDataArrived(try resumePoint(bytes: 7 << 20), generation: generation)
+        setup.discardResume() // before URLSession's resume data can reach the main queue
+        letLateCallbacksLand()
         XCTAssertNil(BaseResume.load(runDir: runDir(root)), "late callback of a discarded transfer")
         XCTAssertTrue(setup.downloadPaused)
+        XCTAssertFalse(setup.isWorking)
         XCTAssertEqual(screen(setup).title, "运行环境下载已暂停")
         XCTAssertEqual(button(setup), "重新下载")
+        XCTAssertEqual(o.requests.count, 1, "discarding never starts a transfer")
     }
 
-    /// A stopped transfer's late resume data never replaces the running download's point.
+    /// A stopped transfer's late resume data never lands on top of the transfer started after it.
     func testIssue24LateResumeDataOfAnEarlierTransferIsIgnored() throws {
-        let root = makeRoot()
-        let setup = launch(root)
-        setup.startDownload(resume: false)
-        let stale = setup.downloadGeneration
+        let root = try preparedRoot()
+        let o = try origin(.stall)
+        let setup = launch(root, from: o)
+        setup.startDownload(resume: true)
+        waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
-        setup.startDownload(resume: false) // 「重新下载」
-        XCTAssertNotEqual(setup.downloadGeneration, stale)
-        setup.resumeDataArrived(try resumePoint(), generation: stale)
-        XCTAssertNil(BaseResume.load(runDir: runDir(root)))
+        setup.startDownload(resume: false) // started again before the old resume data arrives
+        waitUntil("second transfer receives bytes") { setup.phase == .downloading && o.requests.count == 2 }
+        letLateCallbacksLand()
+        XCTAssertNil(BaseResume.load(runDir: runDir(root)), "the earlier transfer's point is not written back")
         XCTAssertFalse(setup.downloadPaused)
         setup.cancel()
+        waitUntil("the current transfer's own point is kept") { setup.resumable != nil }
+        XCTAssertEqual(o.requests.map(\.range), [nil, nil])
     }
 
-    /// A network error is not a cancel: no pause, and the next launch prepares by itself again.
-    func testIssue24NetworkFailureStillAutoResumes() throws {
+    /// A refused connection (no bytes, no resume point) is not a cancel either.
+    func testIssue24NetworkFailureIsNotPaused() throws {
         let root = makeRoot()
         let first = launch(root)
         first.startDownload(resume: true)
@@ -208,30 +285,59 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertFalse(first.downloadPaused)
         XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)))
         XCTAssertEqual(screen(first).title, "正在准备 cchouse")
-
-        // A resume point left by a lost connection (or a crash) still continues by itself on the next launch.
-        try resumePoint().save(runDir: runDir(root))
-        let relaunched = launch(root)
-        XCTAssertFalse(relaunched.downloadPaused)
-        XCTAssertEqual(screen(relaunched).autoAction, .downloadBase)
-        relaunched.startDownload(resume: true) // what the page's auto action runs
-        XCTAssertEqual(workingTitle(relaunched), "正在继续下载…")
-        relaunched.cancel()
+        XCTAssertEqual(screen(launch(root)).autoAction, .downloadBase)
     }
 
-    /// Cancelling an install rolls it back: that is not a paused download.
-    func testIssue52CancelledInstallIsNotPaused() throws {
-        let root = makeRoot()
-        let src = makeRoot()
+    /// A stand-in base on a real data root, big enough (sparse 1 GiB disk) that its verify can be caught mid-way.
+    private func makeBaseSource(diskBytes: Int) throws -> URL {
+        let src = makeRoot().appendingPathComponent("base", isDirectory: true)
         try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
-        let setup = launch(root)
+        let diskURL = src.appendingPathComponent(BaseInstaller.diskName)
+        FileManager.default.createFile(atPath: diskURL.path, contents: nil)
+        let h = try FileHandle(forWritingTo: diskURL)
+        try h.truncate(atOffset: UInt64(diskBytes))
+        try h.close()
+        var hasher = SHA256()
+        let zeros = Data(count: 8 << 20)
+        for _ in 0..<(diskBytes / zeros.count) { hasher.update(data: zeros) }
+        let efi = Data("efi".utf8)
+        try efi.write(to: src.appendingPathComponent(BaseInstaller.efiName))
+        let manifest: [String: Any] = [
+            "name": "debian13-arm64", "version": "issue52", "capabilities": BaseManifest.required.map(\.rawValue).sorted(),
+            "disk": ["sha256": hasher.finalize().map { String(format: "%02x", $0) }.joined(), "size_bytes": diskBytes],
+            "efi": ["sha256": Self.hex(efi)],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: src.appendingPathComponent(BaseInstaller.manifestName))
+        return src
+    }
+
+    /// Cancelling an install rolls it back: .cancelling → .idle, no base, no staging left, and that is not a pause.
+    func testIssue52CancelledInstallIsNotPaused() throws {
+        let root = try preparedRoot()
+        let src = try makeBaseSource(diskBytes: 1 << 30)
+        var installed = false
+        let setup = launch(root) { _ in installed = true }
         setup.importItem(src)
-        XCTAssertTrue(setup.isWorking)
+        var phases: [BaseSetup.Phase] = []
+        waitUntil("verifying the copied base", timeout: 60) {
+            if phases.last != setup.phase { phases.append(setup.phase) }
+            return setup.phase == .verifying || !setup.isWorking
+        }
+        XCTAssertEqual(setup.phase, .verifying, "the import must still be running to test its cancel: \(phases)")
         setup.cancel()
+        XCTAssertEqual(setup.phase, .cancelling)
         XCTAssertFalse(setup.downloadPaused)
         waitUntil("install returns") { !setup.isWorking }
+        XCTAssertEqual(setup.state, .idle, "a cancel is not a failure")
+        XCTAssertEqual(setup.phase, .idle)
+        XCTAssertFalse(installed)
+        let paths = CCHPaths(root: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.baseDir.appendingPathComponent(BaseInstaller.manifestName).path),
+                       "nothing committed")
+        let left = try FileManager.default.contentsOfDirectory(atPath: paths.runDir.path)
+        XCTAssertEqual(left.filter { $0.hasPrefix(BaseInstaller.stagingPrefix) }, [], "staging rolled back")
         XCTAssertFalse(setup.downloadPaused)
-        XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)))
+        XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)), "no pause marker created")
         XCTAssertNotEqual(screen(setup).title, "运行环境下载已暂停")
     }
 
@@ -287,6 +393,13 @@ final class Issue6BaseSetupTests: XCTestCase {
         let updateSheet = SetupScreenSpec.derive(update.snapshot(.sheet, runtimeRequested: true))
         XCTAssertEqual(updateSheet.title, "更新运行环境")
         XCTAssertEqual(updateSheet.primaryTitle(resumable: false, failed: false), "更新")
+    }
+
+    /// 「重新下载」 under 其他来源 only drops the resume point; it never starts a transfer (the pause stays).
+    func testSourceLintRedownloadOnlyDiscardsTheResumePoint() throws {
+        let src = try source("UI/BaseSetupView.swift")
+        XCTAssertTrue(src.contains("Button(\"重新下载\") { setup.discardResume() }"))
+        XCTAssertFalse(src.contains("startDownload(resume: false)"))
     }
 
     func testIssue24PauseIsNotKeptInUserDefaults() throws {

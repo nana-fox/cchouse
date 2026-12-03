@@ -7,11 +7,20 @@ private struct SetupRow: Encodable {
     let id: String
     let snapshot: SetupSnapshot
     let spec: SetupScreenSpec
+    /// The primary button the page actually shows (SetupScreenSpec.primaryTitle), without / with a resume point.
+    let buttons: Buttons
+
+    struct Buttons: Encodable {
+        let primaryTitle: String
+        let primaryTitleResumable: String
+    }
 
     init(id: String, snapshot: SetupSnapshot) {
         self.id = id
         self.snapshot = snapshot
         self.spec = .derive(snapshot)
+        self.buttons = Buttons(primaryTitle: spec.primaryTitle(resumable: false, failed: snapshot.baseFailed),
+                               primaryTitleResumable: spec.primaryTitle(resumable: true, failed: snapshot.baseFailed))
     }
 }
 
@@ -76,8 +85,8 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
 
-        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 下载已暂停 | 标题 | 显示 Claude 下载 | 默认下载按钮 | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 下载已暂停 | 标题 | 显示 Claude 下载 | 主按钮（无断点） | 主按钮（有断点） | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
@@ -86,7 +95,7 @@ final class UXMatrixTests: XCTestCase {
             let input = [s.baseAvailable, s.baseOutdated, s.baseUpdateAvailable, s.claudeInstalled, s.claudeDeferred,
                          s.setupWorking, s.claudeWorking, s.hasDownloadProblem, s.runtimeRequested, s.baseFailed,
                          s.downloadPaused].map(bit)
-            let output = [spec.title, bit(spec.claudeStep), spec.downloadTitle,
+            let output = [spec.title, bit(spec.claudeStep), row.buttons.primaryTitle, row.buttons.primaryTitleResumable,
                           spec.autoAction.rawValue, bit(spec.newAccountEnabled)]
             markdown += "| " + ([row.id] + input + output).joined(separator: " | ") + " |\n"
         }
@@ -382,6 +391,23 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(claude.title, fresh.title)
         XCTAssertEqual(fresh.autoAction, .downloadBase)
         XCTAssertEqual(claude.autoAction, .downloadClaude)
+        // Issue #24/#52 (pending the author's confirmation): a cancelled runtime download reads the same on the page
+        // and in the runtime sheet, never resumes by itself, and offers 「继续下载」 / 「重新下载」 by resume point.
+        for surface in Surface.allCases {
+            let paused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "\(surface.rawValue)-1024" })
+            XCTAssertEqual(paused.spec.title, "运行环境下载已暂停", surface.rawValue)
+            XCTAssertEqual(paused.spec.autoAction, .none, surface.rawValue)
+            XCTAssertEqual(paused.buttons.primaryTitle, "重新下载", surface.rawValue)
+            XCTAssertEqual(paused.buttons.primaryTitleResumable, "继续下载", surface.rawValue)
+        }
+        // Dropping the resume point keeps the pause: it only clears the bytes, the user starts the download again.
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), onInstalled: { _ in })
+        setup.url = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        setup.startDownload(resume: false)
+        setup.cancel()
+        setup.discardResume()
+        XCTAssertTrue(setup.downloadPaused)
+        XCTAssertFalse(setup.isWorking)
         XCTAssertEqual(BaseManifest.required, [.shareBind, .netmodeDHCP, .displayScale, .claudeCache])
     }
 }
