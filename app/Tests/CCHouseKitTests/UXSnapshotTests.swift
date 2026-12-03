@@ -81,10 +81,12 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private func setupView(_ model: AppModel, _ facts: BaseSetupView.Facts, inSheet: Bool = false,
-                           runtimeRequested: Bool = false) -> BaseSetupView {
-        // A typed https link: the form shows its primary button, as with a release build's built-in URL.
-        model.baseSetup.url = "https://github.com/nana-fox/cchouse/releases/download/v0.1.6/cchouse-base-arm64.tar.zst"
-        return BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: inSheet, runtimeRequested: runtimeRequested, preview: facts)
+                           runtimeRequested: Bool = false, otherSourcesOpen: Bool = false) -> BaseSetupView {
+        // The shipped official pin, as in a release build (the test bundle has none).
+        model.baseSetup.configureOfficialSourceForTesting(url: OfficialBaseFixture.url, sha256: OfficialBaseFixture.sha256,
+                                                          sizeMB: OfficialBaseFixture.sizeMB)
+        return BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: inSheet, runtimeRequested: runtimeRequested,
+                             preview: facts, otherSourcesOpen: otherSourcesOpen)
     }
 
     // The states docs/ux/README.md §2 starts from (progress details in the 已下载 / 总量 MB · 速度 MB/s form).
@@ -340,10 +342,11 @@ final class UXSnapshotTests: XCTestCase {
     func testSourceLintSetupScreenSaysNoMoreThanTitleProgressAndButtons() throws {
         let src = try source("UI/BaseSetupView.swift")
         for gone in ["关闭此窗口", "断点继续", "不会改动现有数据", "SetupSteps", "NoteBox", "spec.intro", "footnote",
-                     "高级选项", "恢复官方地址", "导入本地运行环境", "开始下载", "稍后在偏好设置中下载"] {
+                     "高级选项", "恢复官方地址", "导入本地运行环境", "开始下载", "稍后在偏好设置中下载",
+                     "SHA-256（可选）", "恢复默认", "NodeField("] {
             XCTAssertFalse(src.contains(gone), gone)
         }
-        for kept in ["其他来源", "SHA-256（可选）", "恢复默认", "重新下载", "从文件导入…"] {
+        for kept in ["其他来源", "重新下载", "从文件导入…"] {
             XCTAssertTrue(src.contains(kept), kept)
         }
     }
@@ -446,6 +449,13 @@ final class UXSnapshotTests: XCTestCase {
         try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
         try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
+        // 「其他来源」 with a resume point of the official archive: 重新下载 and the official file import, no link field.
+        let runDir = model.store.paths.runDir
+        try BaseResume(url: OfficialBaseFixture.url, expectedSHA256: OfficialBaseFixture.sha256, resumeData: Data("resume".utf8),
+                       receivedBytes: 200 << 20).save(runDir: runDir)
+        XCTAssertNotNil(model.baseSetup.resumable)
+        try shot("setup-sheet-other-sources", setupView(model, freshPaused, inSheet: true, otherSourcesOpen: true), model: model)
+        BaseResume.clear(runDir: runDir)
         try shot("setup-page-outdated", setupView(model, outdated), model: model, canvas: Self.pageCanvas)
         try shot("setup-page-claude", setupView(model, claudeDownloading), model: model, canvas: Self.pageCanvas)
         try shot("setup-sheet-claude", setupView(model, claudeDownloading, inSheet: true), model: model)

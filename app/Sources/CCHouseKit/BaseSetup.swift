@@ -39,8 +39,6 @@ final class BaseSetup: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var phase: Phase = .idle
-    @Published var url: String = BaseSetup.defaultURL
-    @Published var sha256: String = BaseSetup.officialSHA256 ?? ""
 
     /// Release asset URL baked into Info.plist (`CCHBaseURL`); empty until a release exists.
     nonisolated static var defaultURL: String {
@@ -53,16 +51,7 @@ final class BaseSetup: ObservableObject {
         return (Bundle.main.object(forInfoDictionaryKey: "CCHBaseSHA256") as? String).flatMap(BaseManifest.normalizeSHA256)
     }
 
-    /// The archive SHA-256 a download must match. The official URL always uses the pinned official hash,
-    /// whatever the field says; any other URL uses the field (optional).
-    nonisolated static func expectedSHA256(url: String, typed: String, officialURL: String = defaultURL,
-                               officialSHA: String? = officialSHA256) -> String? {
-        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let officialSHA, !officialURL.isEmpty, u == officialURL { return officialSHA }
-        return BaseManifest.normalizeSHA256(typed)
-    }
-
-    /// Approximate download size of the official archive (`CCHBaseSizeMB`), for 「开始下载（约 N MB）」.
+    /// Approximate download size of the official archive (`CCHBaseSizeMB`), for progress display.
     nonisolated static var officialSizeMB: Int? {
         (Bundle.main.object(forInfoDictionaryKey: "CCHBaseSizeMB") as? String).flatMap { Int($0) }
             ?? Bundle.main.object(forInfoDictionaryKey: "CCHBaseSizeMB") as? Int
@@ -74,22 +63,29 @@ final class BaseSetup: ObservableObject {
         return (Bundle.main.object(forInfoDictionaryKey: "CCHBaseVersion") as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// The current URL is the official one with a pinned hash (the SHA field is then ignored).
-    var usesOfficialSHA256: Bool {
-        Self.officialSHA256 != nil && url.trimmingCharacters(in: .whitespacesAndNewlines) == Self.defaultURL
-    }
+    /// Shown as the first line when resuming a transfer whose already-downloaded offset is unknown (#62).
+    static let confirmingResumeProgressText = "正在确认已下载进度…"
 
-    /// No official URL configured and nothing typed: the user has to choose a source.
-    var needsSource: Bool { url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var officialURL: String
+    private var officialSHA256Value: String?
+    private var officialSizeMBValue: Int?
 
     private let store: AccountStore
     private let onInstalled: (BaseManifest.Release) -> Void
     private var installer: BaseInstaller?
     private var download: BaseDownload?
 
-    init(store: AccountStore, onInstalled: @escaping (BaseManifest.Release) -> Void) {
+    init(store: AccountStore,
+         officialURL: String = BaseSetup.defaultURL,
+         officialSHA256: String? = BaseSetup.officialSHA256,
+         officialSizeMB: Int? = BaseSetup.officialSizeMB,
+         onInstalled: @escaping (BaseManifest.Release) -> Void) {
         self.store = store
         self.onInstalled = onInstalled
+        let trimmedURL = officialURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.officialURL = trimmedURL
+        self.officialSHA256Value = officialSHA256.flatMap(BaseManifest.normalizeSHA256)
+        self.officialSizeMBValue = officialSizeMB
         downloadPaused = BaseDownloadPause.isMarked(runDir: store.paths.runDir)
     }
 
@@ -142,6 +138,15 @@ final class BaseSetup: ObservableObject {
     /// Tests only, compiled out of release builds: lets one instance download from a plain-http origin on 127.0.0.1,
     /// so the real URLSession resume path runs against a local Range server. Any other http URL stays refused.
     var allowsLoopbackHTTPForTesting = false
+
+    /// Tests only, compiled out of release builds: pins an instance's official source when Bundle.main has none.
+    func configureOfficialSourceForTesting(url: String, sha256: String?, sizeMB: Int? = nil, allowLoopbackHTTP: Bool = false) {
+        officialURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        officialSHA256Value = sha256.flatMap(BaseManifest.normalizeSHA256)
+        officialSizeMBValue = sizeMB
+        allowsLoopbackHTTPForTesting = allowLoopbackHTTP
+        resumeVersion += 1
+    }
     #endif
 
     private func allowsPlainHTTP(_ url: URL) -> Bool {
@@ -152,25 +157,33 @@ final class BaseSetup: ObservableObject {
         #endif
     }
 
-    /// nil when the URL / SHA-256 fields can start a download, else what is wrong with them.
-    var downloadProblem: String? {
-        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if u.isEmpty { return "这个版本没有内置下载地址：请导入本地运行环境，或填写下载链接" }
-        guard let parsed = URL(string: u), parsed.host?.isEmpty == false,
+    private var pinnedOfficialTarget: (url: URL, urlString: String, sha256: String)? {
+        guard !officialURL.isEmpty, let pin = officialSHA256Value,
+              let parsed = URL(string: officialURL), parsed.host?.isEmpty == false,
               parsed.scheme?.lowercased() == "https" || allowsPlainHTTP(parsed) else {
-            return "仅支持 https:// 下载链接"
+            return nil
         }
-        if !sha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, BaseManifest.normalizeSHA256(sha256) == nil {
-            return "SHA-256 应为 64 位十六进制"
+        return (parsed, officialURL, pin)
+    }
+
+    /// nil when the built-in official HTTPS source and its pinned SHA-256 are ready, else why download is refused.
+    var downloadProblem: String? {
+        if officialURL.isEmpty || officialSHA256Value == nil {
+            return "这个版本没有内置官方下载地址或校验信息，请更新 cchouse"
+        }
+        guard let parsed = URL(string: officialURL), parsed.host?.isEmpty == false,
+              parsed.scheme?.lowercased() == "https" || allowsPlainHTTP(parsed) else {
+            return "仅支持 https:// 官方下载链接"
         }
         return nil
     }
 
-    /// A saved resume point for the URL / hash currently in the form (「继续下载」), else nil.
+    /// A saved resume point for the pinned official archive (「继续下载」), else nil.
     var resumable: BaseResume? {
         _ = resumeVersion
-        guard let r = BaseResume.load(runDir: store.paths.runDir),
-              r.matches(url: url, expectedSHA256: Self.expectedSHA256(url: url, typed: sha256)) else { return nil }
+        guard downloadProblem == nil, let target = pinnedOfficialTarget,
+              let r = BaseResume.load(runDir: store.paths.runDir),
+              r.matches(url: target.urlString, expectedSHA256: target.sha256) else { return nil }
         return r
     }
     /// Bumped whenever the resume file changes (SwiftUI re-reads `resumable`).
@@ -194,12 +207,12 @@ final class BaseSetup: ObservableObject {
         resumeVersion += 1
     }
 
-    /// Download from the start, or (`resume`) continue from the saved point when it still matches.
+    /// Download the pinned official archive from the start, or (`resume`) continue from the saved point.
     func startDownload(resume: Bool = true) {
-        guard !isWorking, downloadProblem == nil else { return }
-        let urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let remote = URL(string: urlString) else { return }
-        let expected = Self.expectedSHA256(url: url, typed: sha256)
+        guard !isWorking, downloadProblem == nil, let target = pinnedOfficialTarget else { return }
+        let urlString = target.urlString
+        let remote = target.url
+        let expected = target.sha256
         let runDir = store.paths.runDir
         let saved = resume ? resumable : nil
         if saved == nil { discardResume() }
@@ -207,16 +220,28 @@ final class BaseSetup: ObservableObject {
         downloadGeneration += 1
         let generation = downloadGeneration
         let dest = runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
-        let estimatedTotal = urlString == Self.defaultURL
-            ? Self.officialSizeMB.flatMap { Int64(exactly: Double($0) * Double(1 << 20)) }.flatMap { $0 > 0 ? $0 : nil }
-            : nil
-        let initialDetail = DownloadProgress.detail(received: saved?.receivedBytes ?? 0, total: estimatedTotal, bytesPerSecond: 0)
-        set(.working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: initialDetail, fraction: nil), .connecting)
+        let estimatedTotal = officialSizeMBValue
+            .flatMap { Int64(exactly: Double($0) * Double(1 << 20)) }
+            .flatMap { $0 > 0 ? $0 : nil }
+        let initialTitle: String
+        let initialDetail: String
+        if let saved {
+            initialTitle = "正在继续下载…"
+            if let resumedBytes = saved.receivedBytes, resumedBytes > 0 {
+                initialDetail = DownloadProgress.detail(received: resumedBytes, total: estimatedTotal, bytesPerSecond: 0)
+            } else {
+                initialDetail = Self.confirmingResumeProgressText
+            }
+        } else {
+            initialTitle = "正在连接…"
+            initialDetail = DownloadProgress.detail(received: 0, total: estimatedTotal, bytesPerSecond: 0)
+        }
+        set(.working(title: initialTitle, detail: initialDetail, fraction: nil), .connecting)
         let dl = BaseDownload(url: remote, destination: dest)
         download = dl
-        let onResume: (Data) -> Void = { [weak self] data in
+        let onResume: (Data, Int64?) -> Void = { [weak self] data, receivedBytes in
             let point = BaseResume(url: urlString, expectedSHA256: expected, resumeData: data,
-                                   receivedBytes: BaseResume.receivedBytes(in: data))
+                                   receivedBytes: receivedBytes)
             DispatchQueue.main.async {
                 guard let self else {
                     do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
@@ -250,15 +275,15 @@ final class BaseSetup: ObservableObject {
         })
     }
 
-    /// NSOpenPanel: a `.tar.zst` (or other tar) archive, or an existing base directory.
+    /// NSOpenPanel: an official `.tar.zst` (or `.tar`) archive file matching the app's pinned SHA-256.
     func chooseImport() {
         guard !isWorking else { return }
         let panel = NSOpenPanel()
-        panel.title = "导入运行环境"
-        panel.message = "选择已下载的运行环境压缩包（.tar.zst），或解压后的文件夹"
+        panel.title = "导入官方运行环境"
+        panel.message = "选择已下载的官方运行环境压缩包（.tar.zst）"
         panel.prompt = "导入"
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.treatsFilePackagesAsDirectories = false
         guard panel.runModal() == .OK, let picked = panel.url else { return }
@@ -267,18 +292,19 @@ final class BaseSetup: ObservableObject {
 
     func importItem(_ picked: URL) {
         guard !isWorking else { return }
+        guard let pin = officialSHA256Value else {
+            set(.failed("当前版本未配置官方运行环境校验信息，无法导入离线文件。请更新 cchouse。", detail: nil), .idle); return
+        }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: picked.path, isDirectory: &isDir) else {
             set(.failed("找不到所选文件，请重新选择。", detail: nil), .idle); return
         }
-        set(.working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil), .preparing)
         if isDir.boolValue {
-            install(cleanup: nil) { inst, progress in try inst.installDirectory(picked, progress: progress) }
-        } else {
-            // A local archive may be self-built: the download SHA field does not apply; the manifest's
-            // disk / EFI hashes and capabilities are still enforced by BaseInstaller.verify.
-            install(cleanup: nil) { inst, progress in try inst.installArchive(picked, expectedSHA256: nil, progress: progress) }
+            set(.failed("不再支持导入文件夹：请选择已下载的官方运行环境压缩包（.tar.zst）。", detail: nil), .idle); return
         }
+        set(.working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil), .preparing)
+        // BaseInstaller snapshots the file into its staging and checks the pin before zstd / tar see it.
+        install(cleanup: nil) { inst, progress in try inst.installArchive(picked, expectedSHA256: pin, progress: progress) }
     }
 
     /// A download stops with a resume point (「继续下载」) and stays paused; an install is rolled back completely.
@@ -374,7 +400,7 @@ final class BaseSetup: ObservableObject {
         }
     }
 
-    private static let alternateSourceHint = "在「其他来源」里更换镜像地址，或使用「从文件导入…」导入已下载的文件。"
+    private static let alternateSourceHint = "在「其他来源」里使用「从文件导入…」导入已下载的官方运行环境文件。"
 
     /// A download / install error as the user should read it: what happened and what to do next.
     /// The original text (hashes, errno, URL error) stays available as `detail`.
@@ -389,7 +415,7 @@ final class BaseSetup: ObservableObject {
                 : "下载服务器暂时不可用（HTTP \(code)）。\(resume)"
             return .failed(msg, detail: nil)
         case .insecureRedirect?:
-            return .failed("下载地址跳转到了不安全的地址（非 HTTPS），已停止下载，没有做任何改动。可\(alternateSourceHint)", detail: raw)
+            return .failed("下载地址跳转到了不安全的地址（非 HTTPS），已停止下载，没有做任何改动。可稍后重试；也可\(alternateSourceHint)", detail: raw)
         case nil:
             break
         }
@@ -452,12 +478,6 @@ struct BaseResume: Codable, Equatable {
     func matches(url: String, expectedSHA256: String?) -> Bool {
         self.url == url.trimmingCharacters(in: .whitespacesAndNewlines) && self.expectedSHA256 == expectedSHA256
     }
-
-    /// `NSURLSessionResumeBytesReceived` inside URLSession's resume data, when present.
-    static func receivedBytes(in data: Data) -> Int64? {
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
-        return (plist["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
-    }
 }
 
 /// Issue #24: the user paused the base download (`run/base-paused.plist`, 0600, atomic write). Per data root,
@@ -501,14 +521,29 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     private var received: Int64 = 0
     private var total: Int64?
     private var completion: ((Result<URL, Error>) -> Void)?
-    /// Resume data URLSession produced when the transfer stopped (cancel or network error).
-    private var onResumeData: ((Data) -> Void)?
+    /// Resume data URLSession produced when the transfer stopped (cancel or network error), plus the last
+    /// byte offset observed from URLSession's public progress callbacks (`didWriteData` / `didResumeAtOffset`).
+    private var onResumeData: ((Data, Int64?) -> Void)?
     private var moved: Result<URL, Error>?
     private var cancelled = false
     private var resumedFrom: Data?
     private var gotBytes = false
     private var refusedRedirect: URL?
+    private var observedReceivedBytes: Int64 = 0
     private let lock = NSLock()
+
+    private func recordObservedReceived(_ bytes: Int64) {
+        lock.lock()
+        observedReceivedBytes = bytes
+        lock.unlock()
+    }
+
+    private func knownReceivedBytes() -> Int64? {
+        lock.lock()
+        let bytes = observedReceivedBytes
+        lock.unlock()
+        return bytes > 0 ? bytes : nil
+    }
 
     /// Every redirect hop stays on https (the official asset hops from GitHub to its https object storage).
     static func allowsRedirect(to url: URL?) -> Bool {
@@ -530,7 +565,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     init(url: URL, destination: URL) { self.url = url; self.destination = destination }
 
     func start(resumeData: Data? = nil, progress: @escaping (Int64, Int64?, Double) -> Void,
-               onResumeData: @escaping (Data) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
+               onResumeData: @escaping (Data, Int64?) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
         self.progress = progress
         self.completion = completion
         self.onResumeData = onResumeData
@@ -564,7 +599,8 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
             guard !downloads.isEmpty else { return session.invalidateAndCancel() }
             for t in downloads {
                 t.cancel { [weak self] data in
-                    if let data { self?.onResumeData?(data) }
+                    guard let self, let data else { return }
+                    self.onResumeData?(data, self.knownReceivedBytes())
                 }
             }
         }
@@ -576,6 +612,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         let previousReceived = received
         let previousTotal = total
         received = totalBytesWritten
+        recordObservedReceived(totalBytesWritten)
         total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
         if let speed = progressSample.sample(received: received, complete: received == total) {
             progress?(received, total, speed)
@@ -587,6 +624,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didResumeAtOffset fileOffset: Int64,
                     expectedTotalBytes: Int64) {
         received = fileOffset
+        recordObservedReceived(fileOffset)
         total = expectedTotalBytes > 0 ? expectedTotalBytes : nil
         progressSample = DownloadProgress(received: received)
         progress?(received, total, 0)
@@ -619,12 +657,13 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         lock.lock(); let wasCancelled = cancelled; lock.unlock()
         let ns = error as NSError?
         let resumeData = ns?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-        if let resumeData, refusedRedirect == nil { onResumeData?(resumeData) }
+        if let resumeData, refusedRedirect == nil { onResumeData?(resumeData, knownReceivedBytes()) }
         // A stale resume point (partial file gone, server file changed): start over once, from zero.
         if !wasCancelled, refusedRedirect == nil, resumedFrom != nil, !gotBytes, resumeData == nil, ns?.domain == NSURLErrorDomain {
             resumedFrom = nil
             moved = nil
             received = 0
+            recordObservedReceived(0)
             total = nil
             progressSample = DownloadProgress()
             progress?(received, total, 0)

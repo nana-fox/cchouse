@@ -402,13 +402,26 @@ final class UXInvariantTests: XCTestCase {
         }
         // Dropping the resume point keeps the pause: it only drops the record (the next download starts from zero) and
         // never deletes files in the shared temporary directory; the user starts the download again.
-        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), onInstalled: { _ in })
-        setup.url = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        let officialURL = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        let officialSHA = String(repeating: "a", count: 64)
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                              officialURL: officialURL, officialSHA256: officialSHA, onInstalled: { _ in })
         setup.startDownload(resume: false)
         setup.cancel()
         setup.discardResume()
         XCTAssertTrue(setup.downloadPaused)
         XCTAssertFalse(setup.isWorking)
+
+        // Official-only source (#48): the shipped pin can download, a build without one cannot (the view shows why);
+        // an unknown resume offset says so instead of 0 MB (#62).
+        let shipped = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), officialURL: OfficialBaseFixture.url,
+                                officialSHA256: OfficialBaseFixture.sha256, onInstalled: { _ in })
+        XCTAssertNil(shipped.downloadProblem)
+        let unpinned = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                                 officialURL: "", officialSHA256: nil, onInstalled: { _ in })
+        XCTAssertNotNil(unpinned.downloadProblem)
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在继续下载…", detail: BaseSetup.confirmingResumeProgressText),
+                       BaseSetup.confirmingResumeProgressText)
         XCTAssertEqual(BaseManifest.required, [.shareBind, .netmodeDHCP, .displayScale, .claudeCache])
     }
 }

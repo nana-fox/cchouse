@@ -8,8 +8,8 @@ enum ClaudeCodeText {
 
 /// 「正在准备 cchouse」: the main window's first screen while base/ or Claude Code is missing, and the
 /// 偏好设置 → 运行环境 sheet. One progress for the whole setup: the official runtime archive (its SHA-256 is
-/// pinned in the app and checked before anything is extracted), then Claude Code; a mirror URL and local
-/// import sit under 其他来源.
+/// pinned in the app and checked before anything is extracted), then Claude Code; offline official archive
+/// import and resume reset sit under 其他来源.
 struct BaseSetupView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var setup: BaseSetup
@@ -113,7 +113,8 @@ struct BaseSetupView: View {
         }
     }
 
-    @State private var advanced = false
+    /// 「其他来源」 unfolded (snapshots start it open).
+    @State var otherSourcesOpen = false
     @State private var autoStarted = false
 
     private func autoStartIfNeeded() {
@@ -172,7 +173,7 @@ struct BaseSetupView: View {
     /// The line under the bar: the download's `已下载 / 总量 MB · 速度 MB/s`, else one short word for
     /// what runs now (verifying, unpacking and installing are all 「正在安装…」 to the user).
     static func progressStatus(title: String, detail: String?) -> String {
-        if let detail, detail.contains("MB") { return detail }
+        if let detail, detail.contains("MB") || detail.contains("正在确认") { return detail }
         if title.contains("取消") { return "正在取消…" }
         if title.contains("校验") || title.contains("解压") || title.contains("安装") || title.contains("复制") {
             return "正在安装…"
@@ -212,17 +213,13 @@ struct BaseSetupView: View {
             .buttonStyle(CCButtonStyle(kind: .primary, large: true))
             .keyboardShortcut(.defaultAction)
             .disabled(setup.downloadProblem != nil)
-            // Issue #8: with 其他来源 folded, the reason the button is disabled (and the way back) stays in view.
-            if let p = Self.foldedProblem(setup.downloadProblem, advancedVisible: advancedVisible) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(p).font(.system(size: 12)).foregroundStyle(Palette.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    restoreButton
-                }
+            // Issue #8: whenever the primary download button is disabled, the reason stays visible beside it.
+            if let p = setup.downloadProblem {
+                Text(p).font(.system(size: 12)).foregroundStyle(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            DisclosureGroup(isExpanded: Binding(get: { advancedVisible }, set: { advanced = $0 })) {
+            DisclosureGroup(isExpanded: $otherSourcesOpen) {
                 advancedOptions.padding(.top, 10)
             } label: {
                 Text("其他来源").font(.system(size: 12)).foregroundStyle(Palette.ink3)
@@ -231,44 +228,14 @@ struct BaseSetupView: View {
         }
     }
 
-    private var advancedVisible: Bool { advanced || setup.needsSource }
-
-    /// The download problem to show beside the primary button: only while 其他来源 (which shows it under the link) is folded.
-    static func foldedProblem(_ problem: String?, advancedVisible: Bool) -> String? {
-        advancedVisible ? nil : problem
-    }
-
-    /// 「恢复默认」 is offered whenever the link is not the built-in one (and there is one).
-    static func offersRestore(url: String, official: String = BaseSetup.defaultURL) -> Bool {
-        !official.isEmpty && url.trimmingCharacters(in: .whitespacesAndNewlines) != official
-    }
-
-    @ViewBuilder private var restoreButton: some View {
-        if Self.offersRestore(url: setup.url) {
-            Button("恢复默认") { setup.url = BaseSetup.defaultURL; setup.sha256 = "" }.buttonStyle(.cc)
-        }
-    }
-
     @ViewBuilder private var advancedOptions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            NodeField(text: $setup.url, placeholder: "https://…/cchouse-base-arm64.tar.zst")
-            // The official URL's hash is pinned in the app: no field to show or edit.
-            if !setup.usesOfficialSHA256 {
-                NodeField(text: $setup.sha256, placeholder: "SHA-256（可选）")
+        HStack(spacing: 8) {
+            if setup.resumable != nil {
+                // Only drops the resume point: a paused download stays paused until the user starts it again.
+                Button("重新下载") { setup.discardResume() }.buttonStyle(.cc)
             }
-            if let p = setup.downloadProblem {
-                Text(p).font(.system(size: 12)).foregroundStyle(setup.needsSource ? Palette.amber : Palette.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 8) {
-                restoreButton
-                if setup.resumable != nil {
-                    // Only drops the resume point: a paused download stays paused until the user starts it again.
-                    Button("重新下载") { setup.discardResume() }.buttonStyle(.cc)
-                }
-                Spacer(minLength: 0)
-                Button("从文件导入…") { setup.chooseImport() }.buttonStyle(.cc)
-            }
+            Spacer(minLength: 0)
+            Button("从文件导入…") { setup.chooseImport() }.buttonStyle(.cc)
         }
     }
 }

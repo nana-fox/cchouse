@@ -77,11 +77,9 @@ final class BaseResumeTests: XCTestCase {
         let sha = String(repeating: "ab", count: 32)
         let resumeData = try PropertyListSerialization.data(fromPropertyList: ["NSURLSessionResumeBytesReceived": 123_456_789],
                                                             format: .binary, options: 0)
-        XCTAssertEqual(BaseResume.receivedBytes(in: resumeData), 123_456_789)
-        XCTAssertNil(BaseResume.receivedBytes(in: Data("junk".utf8)))
-
+        // The offset comes from URLSession's progress callbacks (#62), never parsed out of resumeData.
         let point = BaseResume(url: "https://example.com/base.tar.zst", expectedSHA256: sha, resumeData: resumeData,
-                               receivedBytes: BaseResume.receivedBytes(in: resumeData))
+                               receivedBytes: 123_456_789)
         try point.save(runDir: runDir)
         var st = stat()
         XCTAssertEqual(stat(BaseResume.file(runDir: runDir).path, &st), 0)
@@ -89,6 +87,8 @@ final class BaseResumeTests: XCTestCase {
 
         let loaded = try XCTUnwrap(BaseResume.load(runDir: runDir))
         XCTAssertEqual(loaded, point)
+        XCTAssertEqual(loaded.receivedBytes, 123_456_789)
+
         XCTAssertTrue(loaded.matches(url: " https://example.com/base.tar.zst\n", expectedSHA256: sha))
         XCTAssertFalse(loaded.matches(url: "https://example.com/other.tar.zst", expectedSHA256: sha))
         XCTAssertFalse(loaded.matches(url: "https://example.com/base.tar.zst", expectedSHA256: nil)) // hash changed → start over
