@@ -1,19 +1,21 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{future::pending, io, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use smoltcp::wire::Icmpv4DstUnreachable;
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use crate::{
+    activity::{Activity, Stream},
     addressing::Addressing,
     classify::{self, Echo, TcpSegment, Udp, UdpService, Verdict},
     config::{LinkSpec, ProxyConfig},
     core::{FlowId, LinkCore},
     dns,
+    health::{self, DialLimiter, Health, Timing},
     link::{Frame, FrameLink, FrameSource},
     output::{self, OutputQueue},
     packet::{self, L2},
@@ -21,10 +23,6 @@ use crate::{
     stream::SmolTcpStream,
 };
 
-const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-const HEALTH_PROBE_INTERVAL: Duration = Duration::from_millis(150);
-// Leave time for cancellation and guest reset flushing within the one-second budget.
-const HEALTH_WINDOW: Duration = Duration::from_millis(790);
 const RESET_FLUSH_TIMEOUT: Duration = Duration::from_millis(175);
 const MAX_TCP: usize = 128;
 const MAX_DNS: usize = 64;
@@ -48,15 +46,19 @@ pub(crate) struct Command {
     pub(crate) done: oneshot::Sender<bool>,
 }
 
-pub(crate) struct ProbeTiming {
-    pub(crate) interval: Duration,
-    pub(crate) connect_timeout: Duration,
-    pub(crate) health_window: Duration,
+enum ProbeResult {
+    Admission(Option<Health>),
+    Confirmation {
+        health: Health,
+        began: Instant,
+        reachable: bool,
+    },
 }
 
 struct Upstream {
     proxy: ProxyConfig,
     dns: dns::Pool,
+    activity: Activity,
 }
 
 struct Gateway {
@@ -68,10 +70,11 @@ struct Gateway {
     tasks: JoinSet<Option<FlowId>>,
     state: State,
     upstream: Option<Arc<Upstream>>,
-    probe_timing: ProbeTiming,
-    next_probe: Instant,
-    last_proof: Instant,
-    probes: JoinSet<(Instant, bool)>,
+    timing: Timing,
+    health: Option<Health>,
+    probes: JoinSet<ProbeResult>,
+    limiter: &'static DialLimiter,
+    reset_failed: bool,
     udp_dns_slots: Arc<Semaphore>,
 }
 
@@ -80,24 +83,33 @@ pub(crate) async fn run(
     commands: mpsc::UnboundedReceiver<Command>,
     state_changed: impl Fn(State),
 ) -> io::Result<()> {
-    run_with_probe_timing(
+    run_inner(
         link,
         commands,
         state_changed,
-        ProbeTiming {
-            interval: HEALTH_PROBE_INTERVAL,
-            connect_timeout: CONNECT_PROBE_TIMEOUT,
-            health_window: HEALTH_WINDOW,
-        },
+        health::PRODUCTION,
+        &health::STEADY_DIALS,
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_with_probe_timing(
+    link: FrameLink,
+    commands: mpsc::UnboundedReceiver<Command>,
+    state_changed: impl Fn(State),
+    timing: Timing,
+    limiter: &'static DialLimiter,
+) -> io::Result<()> {
+    run_inner(link, commands, state_changed, timing, limiter).await
+}
+
+async fn run_inner(
     link: FrameLink,
     mut commands: mpsc::UnboundedReceiver<Command>,
     state_changed: impl Fn(State),
-    probe_timing: ProbeTiming,
+    timing: Timing,
+    limiter: &'static DialLimiter,
 ) -> io::Result<()> {
     let (queue, outgoing) = mpsc::channel(FRAME_QUEUE);
     let (generation, read_generation) = watch::channel(0);
@@ -119,10 +131,11 @@ pub(crate) async fn run_with_probe_timing(
         tasks: JoinSet::new(),
         state: State::PausedDisconnected,
         upstream: None,
-        probe_timing,
-        next_probe: Instant::now(),
-        last_proof: Instant::now(),
+        timing,
+        health: None,
         probes: JoinSet::new(),
+        limiter,
+        reset_failed: false,
         udp_dns_slots: Arc::new(Semaphore::new(MAX_DNS)),
     };
     let mut writer = tokio::spawn(output::write(link.sink, outgoing, read_generation));
@@ -131,7 +144,7 @@ pub(crate) async fn run_with_probe_timing(
     let result = gateway
         .run(link.source, &mut commands, state_changed, &mut writer)
         .await;
-    if gateway.state != State::PausedDisconnected {
+    if gateway.upstream.is_some() {
         // Link failure must also close all upstream TCP and DNS, even if sending RST is impossible.
         gateway.revoke(None).await;
         state_changed(gateway.state);
@@ -156,6 +169,11 @@ impl Gateway {
                 result
             };
             let notify = Arc::clone(&self.notify);
+            let due = self.health.as_ref().and_then(|health| {
+                self.upstream
+                    .as_ref()
+                    .and_then(|upstream| health.due(&upstream.activity))
+            });
             tokio::select! {
                 biased;
                 command = commands.recv() => {
@@ -180,48 +198,43 @@ impl Gateway {
                     }
                 }
                 terminated = &mut *writer => return terminated.map_err(io::Error::other)?,
-                () = sleep_until(self.last_proof + self.probe_timing.health_window),
-                    if self.state == State::Connected => {
-                    // Closing a generation requires explicit reconfiguration to resume.
-                    self.revoke(None).await;
-                    state_changed(self.state);
-                }
                 Some(result) = self.probes.join_next() => {
-                    let (started, worked) = result.map_err(io::Error::other)?;
-                    if self.state == State::Connected {
-                        // Overlapping probes allow slow replies and isolated misses.
-                        // Credit the probe's start, so a late pre-fault reply cannot
-                        // extend the window by its transit time.
-                        if worked {
-                            self.last_proof = self.last_proof.max(started);
+                    let result = result.map_err(io::Error::other)?;
+                    let upstream = self.upstream.as_ref().expect("probe has an upstream");
+                    match result {
+                        ProbeResult::Admission(Some(health)) => {
+                            self.health = Some(health);
+                            self.state = State::Connected;
+                            state_changed(self.state);
                         }
-                    } else if worked {
-                        self.last_proof = Instant::now();
-                        self.next_probe = self.last_proof;
-                        self.state = State::Connected;
-                        state_changed(self.state);
-                    } else {
-                        // Report a failed SetProxy attempt even if it never opened the gate.
-                        self.revoke(None).await;
-                        state_changed(self.state);
+                        ProbeResult::Confirmation { health, began, reachable }
+                            if reachable || upstream.activity.received_since(began) => {
+                            self.health = Some(health);
+                        }
+                        _ => {
+                            // Wait for explicit reconfiguration after a failed admission or confirmation.
+                            self.revoke(None).await;
+                            state_changed(self.state);
+                        }
                     }
                 }
-                () = sleep_until(self.next_probe), if self.upstream.is_some()
-                    && (self.state == State::Connected || self.probes.is_empty()) => {
-                    let upstream = Arc::clone(self.upstream.as_ref().expect("configured upstream"));
-                    let started = Instant::now();
-                    self.next_probe = started + self.probe_timing.interval;
-                    let budget = if self.state == State::Connected {
-                        self.probe_timing.health_window
-                    } else {
-                        self.probe_timing.connect_timeout
-                    };
-                    self.probes.spawn(async move {
-                        let worked = timeout_at(started + budget, dns::probe(&upstream.proxy))
-                            .await
-                            .unwrap_or(false);
-                        (started, worked)
-                    });
+                () = wait_for_check(due) => {
+                    let upstream = Arc::clone(self.upstream.as_ref().expect("health has an upstream"));
+                    if let Some(mut health) = self.health.take() {
+                        // The timer and an activity notification may be ready at the same time.
+                        let began = Instant::now();
+                        if health.due(&upstream.activity).is_some_and(|at| at <= began) {
+                            let limiter = self.limiter;
+                            self.probes.spawn(async move {
+                                let reachable = health
+                                    .confirm(&upstream.proxy, &upstream.activity, limiter, began)
+                                    .await;
+                                ProbeResult::Confirmation { health, began, reachable }
+                            });
+                        } else {
+                            self.health = Some(health);
+                        }
+                    }
                 }
                 Some(joined) = self.tasks.join_next() => {
                     match joined {
@@ -244,11 +257,15 @@ impl Gateway {
         // Drop the pool owner, then join cancellation of every remaining pool
         // borrower. Both idle and in-flight DNS sockets are gone before ACK/RST.
         self.upstream = None;
+        self.health = None;
         let generation = *self.generation.borrow() + 1;
         self.generation.send_replace(generation);
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
         tokio::join!(self.probes.shutdown(), self.tasks.shutdown());
+        if self.reset_failed {
+            return false;
+        }
         let delivered = timeout(RESET_FLUSH_TIMEOUT, async {
             loop {
                 let (blocked, _) = self.core.lock().egress();
@@ -264,15 +281,19 @@ impl Gateway {
         .await
         .unwrap_or(false);
         self.core.lock().reap();
-        // Keep the new node closed if the old guest link could not be flushed.
-        if delivered {
-            self.upstream = proxy.map(|proxy| {
-                Arc::new(Upstream {
-                    proxy,
-                    dns: dns::Pool::default(),
-                })
+        // A failed reset leaves this guest link unusable for all future armings.
+        self.reset_failed = !delivered;
+        if delivered && let Some(proxy) = proxy {
+            let upstream = Arc::new(Upstream {
+                proxy,
+                dns: dns::Pool::default(),
+                activity: Activity::new(Arc::clone(&self.notify)),
             });
-            self.next_probe = Instant::now();
+            self.upstream = Some(Arc::clone(&upstream));
+            let timing = self.timing;
+            self.probes.spawn(async move {
+                ProbeResult::Admission(Health::admit(&upstream.proxy, timing).await)
+            });
         }
         delivered
     }
@@ -362,17 +383,25 @@ impl Gateway {
         let task = self.tasks.spawn(async move {
             let mut guest = SmolTcpStream::new(Arc::clone(&link), flow, Arc::clone(&notify));
             if dns {
-                let _ = upstream.dns.tcp(&upstream.proxy, &mut guest).await;
+                let _ = upstream
+                    .dns
+                    .tcp(&upstream.proxy, &mut guest, &upstream.activity)
+                    .await;
                 guest.abort();
             } else {
-                let Ok(mut upstream) = socks5::connect(&upstream.proxy, dst).await else {
+                let mut dialing = upstream.activity.track();
+                dialing.waiting();
+                let result = socks5::connect(&upstream.proxy, dst).await;
+                drop(dialing);
+                let Ok(socket) = result else {
                     return Some(flow);
                 };
+                let mut socket = Stream::new(socket, &upstream.activity);
                 if !link.lock().activate(flow) {
                     return Some(flow);
                 }
                 notify.notify_one();
-                if tokio::io::copy_bidirectional(&mut guest, &mut upstream)
+                if tokio::io::copy_bidirectional(&mut guest, &mut socket)
                     .await
                     .is_err()
                 {
@@ -399,7 +428,11 @@ impl Gateway {
         let generation = *self.generation.borrow();
         self.tasks.spawn(async move {
             let _slot = slot;
-            if let Some(reply) = upstream.dns.udp(&upstream.proxy, &query, limit).await {
+            if let Some(reply) = upstream
+                .dns
+                .udp(&upstream.proxy, &query, limit, &upstream.activity)
+                .await
+            {
                 output::enqueue(&queue, generation, packet::udp(l2, from, to, &reply));
             }
             None
@@ -411,5 +444,13 @@ impl Gateway {
             src: self.addressing.gw_mac,
             dst,
         }
+    }
+}
+
+async fn wait_for_check(due: Option<Instant>) {
+    if let Some(due) = due {
+        sleep_until(due).await;
+    } else {
+        pending().await
     }
 }

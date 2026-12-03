@@ -14,13 +14,16 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Instant, timeout};
 
-use crate::config::{DNS, ProxyConfig};
 use crate::socks5;
+use crate::{
+    activity::Activity,
+    config::{DNS, ProxyConfig},
+};
 
 const HEADER_LEN: usize = 12;
 const DNS_TIMEOUT: Duration = Duration::from_secs(8);
 const DNS_IDLE: Duration = Duration::from_secs(10);
-const PROBE: &[u8] = &[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+const PROBE: &[u8; 17] = &[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 const CACHE_ENTRIES: usize = 512;
 const CACHE_MAX_TTL: u32 = 300;
 const CACHE_MAX_REPLY: usize = 4096;
@@ -165,8 +168,11 @@ impl Pool {
         proxy: &ProxyConfig,
         wire: &[u8],
         query: &Message,
+        activity: &Activity,
     ) -> io::Result<(Vec<u8>, Message)> {
         let mut lane = self.acquire().await;
+        let mut tracked = activity.track();
+        tracked.waiting();
         // The socket lives in this future until we receive and validate the
         // entire reply. Cancellation or timeout therefore cannot leave partial
         // DNS frames in an idle socket.
@@ -175,6 +181,7 @@ impl Pool {
                 Ok(answer) => {
                     let reply = validate_reply(&answer, query)?;
                     *lane = Some(stream);
+                    tracked.received();
                     return Ok((answer, reply));
                 }
                 Err(error)
@@ -195,6 +202,7 @@ impl Pool {
         let answer = query_resolver(&mut stream, wire).await?;
         let reply = validate_reply(&answer, query)?;
         *lane = Some(stream);
+        tracked.received();
         Ok((answer, reply))
     }
 
@@ -203,9 +211,10 @@ impl Pool {
         proxy: &ProxyConfig,
         wire: &[u8],
         mtu: usize,
+        activity: &Activity,
     ) -> Option<Vec<u8>> {
         let query = parse_query(wire)?;
-        let answer = self.answer(proxy, wire, &query).await?;
+        let answer = self.answer(proxy, wire, &query, activity).await?;
         let udp_limit = query
             .edns
             .as_ref()
@@ -220,19 +229,26 @@ impl Pool {
         &self,
         proxy: &ProxyConfig,
         mut guest: impl AsyncReadExt + AsyncWriteExt + Unpin,
+        activity: &Activity,
     ) -> io::Result<()> {
         while let Ok(Ok(wire)) = timeout(DNS_IDLE, read_message(&mut guest)).await {
             let Some(query) = parse_query(&wire) else {
                 continue;
             };
-            if let Some(answer) = self.answer(proxy, &wire, &query).await {
+            if let Some(answer) = self.answer(proxy, &wire, &query, activity).await {
                 write_message(&mut guest, &answer).await?;
             }
         }
         Ok(())
     }
 
-    async fn answer(&self, proxy: &ProxyConfig, wire: &[u8], query: &Message) -> Option<Vec<u8>> {
+    async fn answer(
+        &self,
+        proxy: &ProxyConfig,
+        wire: &[u8],
+        query: &Message,
+        activity: &Activity,
+    ) -> Option<Vec<u8>> {
         // Preserve the question spelling, flags and EDNS negotiation as part of
         // the key. Only the transaction ID is local to the individual request.
         let q = &query.queries[0];
@@ -249,7 +265,7 @@ impl Pool {
         {
             return Some(answer);
         }
-        match timeout(DNS_TIMEOUT, self.exchange(proxy, wire, query)).await {
+        match timeout(DNS_TIMEOUT, self.exchange(proxy, wire, query, activity)).await {
             Ok(Ok((answer, reply))) => {
                 if let Some(key) = key {
                     self.cache
@@ -263,11 +279,12 @@ impl Pool {
     }
 }
 
-pub(crate) async fn probe(proxy: &ProxyConfig) -> bool {
+pub(crate) async fn probe(stream: &mut TcpStream, id: u16) -> bool {
     async {
-        let query = parse_query(PROBE).ok_or_else(|| io::Error::other("invalid health query"))?;
-        let mut stream = connect(proxy).await?;
-        let answer = query_resolver(&mut stream, PROBE).await?;
+        let mut wire = *PROBE;
+        wire[..2].copy_from_slice(&id.to_be_bytes());
+        let query = parse_query(&wire).ok_or_else(|| io::Error::other("invalid health query"))?;
+        let answer = query_resolver(stream, &wire).await?;
         validate_probe_reply(&answer, &query)
     }
     .await

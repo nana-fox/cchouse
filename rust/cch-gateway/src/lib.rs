@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod activity;
 mod addressing;
 mod classify;
 mod config;
@@ -8,6 +9,7 @@ mod device;
 mod dns;
 mod ffi;
 mod gateway;
+mod health;
 mod link;
 mod output;
 mod packet;
