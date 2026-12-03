@@ -132,16 +132,21 @@ cd app && swift test && cd ..
 正式 App 由 `scripts/release.sh` 发布。默认的 `--dry-run` 清理重编、执行官方归档用例并验证本机开发镜像。正式发布时，从干净的候选提交运行以下命令，并配置团队 `LTLULSL8A2` 的 `CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`。将 `VERSION` 设为候选版本号。
 
 ```bash
-scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence /tmp/cchouse-m1-evidence.json
+evidence="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-release-evidence.XXXXXX")"
+mkdir -m 700 "$evidence/fresh-install" "$evidence/previous-base-upgrade"
+scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence"
 ```
 
-脚本打印公证后的候选 DMG 路径和 SHA-256 后暂停。真机演练在同一提交上以 `CCH_GATE_DMG` 指向该镜像，`CCH_GATE_BASE` 指向解包后的官方底包目录，`CCH_GATE_NODES` 指向私有节点文件，再运行 `scripts/m1-gate.sh L2`。用临时数据目录另外验证 README 首装及上一版真实底包和旧账号升级。三项都通过后，演练人员按下列格式写入证据文件，再在发布终端按回车。旧版升级需确认已有账号可启动且 Claude Code 登录态仍在。
+正式发布要求候选等于最新的 `origin/main`，且同一提交的 `ci.yml` push 运行已通过。脚本会打印公证后 DMG 的路径和 SHA-256，然后暂停。真机演练在同一提交的干净 checkout 上运行以下命令，把 `evidence` 设为发布终端创建的同一个私有目录。
 
-```json
-{"dmg_sha256":"候选 DMG 的完整 SHA-256","m1_l2":"pass","fresh_install":"pass","previous_base_upgrade":"pass"}
+```bash
+CCH_GATE_DMG="$DMG" CCH_GATE_BASE="$BASE" CCH_GATE_NODES="$NODES" \
+  CCH_GATE_REPORT_DIR="$evidence" scripts/m1-gate.sh L2
 ```
 
-脚本上传草稿并回读附件，再公开 Release。失败时先删除本次草稿，然后按对象 ID 删除本次远端和本地标签，保留本地已验收文件。若网络或权限阻断清理，按错误中给出的发布标记与标签对象 ID 检查远端。确认仍是本次草稿后删除草稿，再删除对象 ID 匹配的标签。若丢失响应时 Release 已公开，保留已完整验证的发布。
+`BASE` 指向解包后的官方底包目录，`NODES` 指向私有节点文件。L2 生成 `m1-result.json` 和扫描过的 `m1-result.md`。用隔离数据目录验证 README 首装及上一版真实底包和旧账号升级，确认旧账号能启动并保留 Claude Code 登录态。将两项通过的关键截图分别保存到 `fresh-install/` 和 `previous-base-upgrade/`，再在发布终端按回车。验收记录会写入 CI run ID、L2 报告摘要及截图文件名和 SHA-256，L2 报告作为发布附件。
+
+脚本上传草稿并回读附件，再公开 Release。带后缀的版本发布为预发布版。正式版只有在版本号达到当前 Latest 时才会接替 Latest。失败时先删除本次草稿，然后按对象 ID 删除本次远端和本地标签，保留本地已验收文件。若网络或权限阻断清理，按错误中给出的发布标记与标签对象 ID 检查远端。确认仍是本次草稿后删除草稿，再删除对象 ID 匹配的标签。若丢失响应时 Release 已公开，保留已完整验证的发布。
 
 ### 开源协议与第三方声明
 

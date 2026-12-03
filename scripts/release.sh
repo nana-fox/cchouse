@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
-  echo '       --publish requires --m1-evidence FILE [--wait-for-m1]'
+  echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
 }
 
 [ "$#" -gt 0 ] || { usage >&2; exit 2; }
@@ -42,6 +42,32 @@ sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
 plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
 commit="$(git rev-parse --verify HEAD)"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die 'expected a full Git commit SHA'
+verify_ci() {
+  local main run run_id sha branch event status conclusion extra
+  git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main || die 'unable to fetch origin/main'
+  main="$(git rev-parse --verify refs/remotes/origin/main)" || die 'unable to resolve origin/main'
+  [ "$commit" = "$main" ] || die 'candidate must equal origin/main'
+  run="$(gh run list --repo "github.com/$repo" --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 \
+    --json databaseId,headSha,headBranch,event,status,conclusion \
+    --jq '.[] | [.databaseId, .headSha, .headBranch, .event, .status, (.conclusion // "")] | join(" ")')" ||
+    die 'unable to query CI push run'
+  [[ "$run" != *$'\n'* ]] || die 'ambiguous CI push run'
+  read -r run_id sha branch event status conclusion extra <<<"$run"
+  [[ "$run_id" =~ ^[1-9][0-9]*$ ]] && [ "$sha" = "$commit" ] && [ "$branch" = main ] &&
+    [ "$event" = push ] && [ -z "$extra" ] || die 'no matching ci.yml push run on main'
+  [ "$status" = completed ] || die 'CI run has not completed'
+  [ "$conclusion" = success ] || die 'CI conclusion is not success'
+  printf '%s\n' "$run_id"
+}
+verify_latest_version() {
+  [ "$make_latest" = true ] || return 0
+  local latest
+  latest="$(gh api --hostname github.com "repos/$repo/releases/latest" --jq .tag_name)" ||
+    die 'unable to determine current Latest release'
+  [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid current Latest release tag'
+  python3 -I -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("."))) < tuple(map(int, sys.argv[2].split("."))))' \
+    "$version" "${latest#v}" || die 'candidate version is older than current Latest'
+}
 verify_release_checkout() {
   local status head
   status="$(git status --porcelain)" || die 'unable to check worktree status'
@@ -54,14 +80,15 @@ source_plist="$ROOT/app/Resources/Info.plist"
 [ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
 [ "$(plist "$source_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die "Info.plist bundle identifier must be $release_bundle_id"
 
-identity=- profile="" suffix=-dev
+identity=- profile="" suffix=-dev ci_run="" make_latest=true
+prerelease=()
+if [[ "$version" = *-* ]]; then prerelease=(--prerelease); make_latest=false; fi
 if [ "$mode" = --publish ]; then
-  [ -n "$evidence" ] || die '--publish requires --m1-evidence FILE'
-  if [ "$wait_for_m1" = yes ]; then
-    [ -t 0 ] || die '--wait-for-m1 requires an interactive terminal'
-  else
-    [ -s "$evidence" ] || die 'M1 evidence is missing or empty'
-  fi
+  [ "$wait_for_m1" = yes ] || die '--publish requires --wait-for-m1'
+  [ -t 0 ] || die '--wait-for-m1 requires an interactive terminal'
+  [ -n "$evidence" ] && [ -d "$evidence" ] && [ ! -L "$evidence" ] &&
+    [ "$(stat -f '%Lp:%u' "$evidence")" = "700:$(id -u)" ] ||
+    die '--publish requires a private M1 evidence directory (mktemp -d)'
   [ -z "${CCH_ALLOW_ADHOC+x}" ] || die 'CCH_ALLOW_ADHOC is forbidden for releases'
   identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}" suffix=""
   check_signing_identity "$identity"
@@ -84,6 +111,8 @@ if [ "$mode" = --publish ]; then
   else
     [ "$?" -eq 2 ] || die "unable to check remote tags for $tag"
   fi
+  ci_run="$(verify_ci)"
+  verify_latest_version
 else
   [ -z "$evidence" ] && [ "$wait_for_m1" = no ] || die 'M1 evidence options require --publish'
 fi
@@ -225,12 +254,9 @@ mnt=""
 printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 acceptance=()
 if [ "$mode" = --publish ]; then
-  if [ "$wait_for_m1" = yes ]; then
-    printf 'Run final-DMG acceptance and write %s, then press Return.\n' "$evidence" >&2
-    read -r || die 'M1 evidence review cancelled'
-  fi
-  [ -s "$evidence" ] || die 'M1 evidence is missing or empty'
-  acceptance=(--team "$release_team_id" --evidence "$evidence")
+  printf 'Write the M1 result, report and screenshots under %s, then press Return.\n' "$evidence" >&2
+  read -r || die 'M1 evidence review cancelled'
+  acceptance=(--team "$release_team_id" --evidence "$evidence" --ci-run "$ci_run" --report-out "$artifacts/m1-gate.md")
 fi
 [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
 python3 -I "$ROOT/scripts/release-acceptance.py" --plist "$work/bundle.plist" --commit "$commit" \
@@ -242,7 +268,7 @@ verify_release_checkout
 mv "$artifacts" "$out"
 
 if [ "$mode" = --publish ]; then
-  assets=("$name" SHA256SUMS release-smoke.log release-acceptance.json)
+  assets=("$name" SHA256SUMS release-smoke.log release-acceptance.json m1-gate.md)
   # Capture the digest of each verified attachment before passing paths to gh.
   expected=() paths=() patterns=()
   for asset in "${assets[@]}"; do
@@ -253,6 +279,9 @@ if [ "$mode" = --publish ]; then
   [ "${expected[0]}" = "$digest" ] || die 'candidate DMG changed before upload'
   row="$(release_rows)" || die 'unable to check existing releases'
   [ -z "$row" ] || die "release already exists: $tag"
+  checked_ci="$(verify_ci)"
+  [ "$checked_ci" = "$ci_run" ] || die 'CI run changed during acceptance'
+  verify_latest_version
   verify_release_checkout
   tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
   tag_attempted=yes
@@ -261,7 +290,7 @@ if [ "$mode" = --publish ]; then
   git push --no-follow-tags --force-with-lease="$ref:" origin "$ref:$ref"
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote annotated tag does not match'
   release_attempted=yes
-  gh_release create "$tag" --verify-tag --draft --title "cchouse $tag" --notes "<!-- $marker -->" "${paths[@]}"
+  gh_release create "$tag" --verify-tag --draft "${prerelease[@]+"${prerelease[@]}"}" --title "cchouse $tag" --notes "<!-- $marker -->" "${paths[@]}"
   row="$(release_rows)" || die 'unable to locate release draft'
   IFS=$'\t' read -r id draft owned <<<"$row"
   [[ "$row" != *$'\n'* && "$id" =~ ^[0-9]+$ && "$draft" = true && "$owned" = true ]] || die 'unable to identify owned release draft'
@@ -272,7 +301,8 @@ if [ "$mode" = --publish ]; then
     [ "$(sha256 "$work/downloads/$asset")" = "${expected[$i]}" ] || die "downloaded $asset SHA-256 mismatch"
   done
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
-  if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false --silent; then
+  verify_latest_version
+  if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent; then
     [ "$(release_rows)" = "$id"$'\tfalse\ttrue' ] || die 'unable to publish verified draft'
   fi
   promoted=yes

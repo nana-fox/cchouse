@@ -21,6 +21,7 @@ Subcommands (all arguments are non-secret):
   leak-scan PATH... [--exclude NAME] [--fd3] → exit 1 if any known secret appears under PATH,
                                         exit 2 if a PATH is missing / unreadable (scan failed)
 """
+import hashlib
 import ipaddress
 import json
 import os
@@ -29,6 +30,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse as up
@@ -426,6 +428,26 @@ def cmd_leak_scan(args):
     sys.exit(1 if hits else 0)
 
 
+def cmd_write_result(args):
+    report, digest, commit, levels, verdict, passes, fails, blocked = args
+    directory = os.path.dirname(report)
+    with open(report, "rb") as stream:
+        report_hash = hashlib.sha256(stream.read()).hexdigest()
+    result = {
+        "dmg_sha256": digest, "app_commit": commit, "levels": levels, "verdict": verdict,
+        "passes": int(passes), "fails": int(fails), "blocked": int(blocked), "report_sha256": report_hash,
+    }
+    # Publish a complete 0600 receipt without replacing another run's evidence.
+    fd, temporary = tempfile.mkstemp(prefix=".m1-result.", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(result, stream, indent=2)
+            stream.write("\n")
+        os.link(temporary, os.path.join(directory, "m1-result.json"))
+    finally:
+        os.unlink(temporary)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -449,6 +471,8 @@ def main():
         cmd_scrub(args)
     elif cmd == "leak-scan":
         cmd_leak_scan(args)
+    elif cmd == "write-result":
+        cmd_write_result(args)
     else:
         sys.exit("unknown subcommand")
 

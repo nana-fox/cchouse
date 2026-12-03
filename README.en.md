@@ -126,16 +126,21 @@ cd app && swift test && cd ..
 Use `scripts/release.sh` to publish the App. Its default `--dry-run` builds from scratch, runs the official archive test, and verifies a local development image. For publication, start from the clean candidate commit and configure `CODESIGN_IDENTITY` and `NOTARY_PROFILE` for team `LTLULSL8A2`. Set `VERSION` to the candidate version.
 
 ```bash
-scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence /tmp/cchouse-m1-evidence.json
+evidence="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-release-evidence.XXXXXX")"
+mkdir -m 700 "$evidence/fresh-install" "$evidence/previous-base-upgrade"
+scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence"
 ```
 
-The script pauses after printing the notarized candidate DMG path and SHA-256. From the same commit, point `CCH_GATE_DMG` at that image, `CCH_GATE_BASE` at the extracted official runtime, and `CCH_GATE_NODES` at a private node file. Run `scripts/m1-gate.sh L2` on a Mac. In temporary data directories, also verify a fresh install from this README and upgrade an existing account from the previous published runtime. Check that the upgraded account boots and preserves Claude Code sign-in. Once all three pass, write the evidence file in this format and press Return in the release terminal.
+Publication requires the exact current `origin/main` commit and a successful `ci.yml` push run for that commit. The script prints the notarized DMG path and SHA-256, then pauses. In a clean checkout of the same commit, run L2 on a Mac with `evidence` set to the private directory created in the release terminal.
 
-```json
-{"dmg_sha256":"full candidate DMG SHA-256","m1_l2":"pass","fresh_install":"pass","previous_base_upgrade":"pass"}
+```bash
+CCH_GATE_DMG="$DMG" CCH_GATE_BASE="$BASE" CCH_GATE_NODES="$NODES" \
+  CCH_GATE_REPORT_DIR="$evidence" scripts/m1-gate.sh L2
 ```
 
-The script uploads to a draft, downloads and verifies every attachment, then publishes. On failure it deletes its draft first, then removes its remote and local tags by object ID. Locally accepted files remain available. If connectivity or permissions interrupt cleanup, check the release marker and tag object ID printed by the script. Delete the matching draft before removing tags with the matching object ID. If a response was lost after the release went public, keep the fully verified release.
+Set `BASE` to the extracted official runtime and `NODES` to a private node file. L2 writes `m1-result.json` and the scanned `m1-result.md`. In isolated data directories, verify a fresh install from this README and upgrade an existing account from the previous published runtime. Check that the upgraded account boots and preserves Claude Code sign-in. Save screenshots of the passing scenarios in `fresh-install/` and `previous-base-upgrade/`, then press Return in the release terminal. The acceptance record includes the CI run ID, the L2 report digest, and the screenshot filenames and SHA-256 values. The L2 report is included as a release attachment.
+
+The script uploads to a draft, downloads and verifies every attachment, then publishes. Versions with a suffix become prereleases. A stable version must be at least as high as the current Latest to replace it. On failure it deletes its draft first, then removes its remote and local tags by object ID. Locally accepted files remain available. If connectivity or permissions interrupt cleanup, check the release marker and tag object ID printed by the script. Delete the matching draft before removing tags with the matching object ID. If a response was lost after the release went public, keep the fully verified release.
 
 ### License & Third-Party Notices
 

@@ -94,6 +94,14 @@ elif name == 'hdiutil':
         assert '-readonly' in args and '-noautoopen' in args
         volume = Path(args[args.index('-mountpoint') + 1])
         shutil.copytree(os.environ['TEST_BUNDLE'], volume / 'cchouse.app')
+elif name == 'xcrun':
+    if args == ['--find', 'stapler']:
+        sys.exit(1 if os.environ.get('TEST_NO_STAPLER') == '1' else 0)
+    assert args[:2] == ['stapler', 'validate'] and Path(args[-1]).read_bytes() == b'isolated dmg fixture'
+    sys.exit(1 if os.environ.get('TEST_NOTARY_FAIL') == '1' else 0)
+elif name == 'spctl':
+    assert args[:6] == ['--assess', '--type', 'open', '--context', 'context:primary-signature', '--verbose=4']
+    print('source=' + os.environ.get('TEST_GATEKEEPER_SOURCE', 'Notarized Developer ID'), file=sys.stderr)
 elif name == 'codesign':
     with open(os.environ['TEST_SIGN_CHECKS'], 'a') as log:
         log.write(json.dumps(args) + '\n')
@@ -134,7 +142,7 @@ with tempfile.TemporaryDirectory() as directory:
     dispatcher = binary_dir / 'dispatch'
     dispatcher.write_text(tools)
     dispatcher.chmod(0o755)
-    for tool in ('uname', 'sw_vers', 'curl', 'plutil', 'hdiutil', 'codesign', 'ditto', 'mktemp', 'open'):
+    for tool in ('uname', 'sw_vers', 'curl', 'plutil', 'hdiutil', 'xcrun', 'spctl', 'codesign', 'ditto', 'mktemp', 'open'):
         (binary_dir / tool).symlink_to(dispatcher)
     bundle = temp / 'fixture.app'
     cli = bundle / 'Contents/Resources/bin/cch'
@@ -224,6 +232,13 @@ with tempfile.TemporaryDirectory() as directory:
     res, home, system, events = run('bad hash', TEST_BAD_HASH='1')
     assert res.returncode and 'SHA-256 不匹配' in res.stderr and 'attach' not in events
     assert not list(system.iterdir()) and not (home / 'Applications').exists()
+    res, _, system, events = run('missing stapled ticket', TEST_NOTARY_FAIL='1')
+    assert res.returncode and '公证' in res.stderr and 'attach' not in events, res
+    assert not list(system.iterdir())
+    res, _, _, events = run('stock macOS Gatekeeper', TEST_NO_STAPLER='1')
+    assert res.returncode == 0 and 'attach' in events, res
+    res, _, system, events = run('Gatekeeper without notarization', TEST_NO_STAPLER='1', TEST_GATEKEEPER_SOURCE='Developer ID')
+    assert res.returncode and '公证' in res.stderr and 'attach' not in events, res
     res, _, system, events = run('failed mount', TEST_FAIL_MOUNT='1')
     assert res.returncode and '无法挂载安装镜像' in res.stderr and events[-2:] == ['attach', 'detach']
     assert not list(system.iterdir())

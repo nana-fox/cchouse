@@ -23,11 +23,8 @@ done
 . "$ROOT/scripts/dmg-package.sh"
 identity="${CODESIGN_IDENTITY:--}"
 [ -z "${NOTARY_PROFILE:-}" ] || die 'notarization is available through release.sh --publish'
-if [ "$identity" = - ]; then
-  [ "${CCH_ALLOW_ADHOC:-}" = 1 ] || die 'set CCH_ALLOW_ADHOC=1 for local ad-hoc builds'
-else
-  check_signing_identity "$identity"
-fi
+[ "$identity" = - ] || die 'only ad-hoc signing is allowed here; use release.sh --publish'
+[ "${CCH_ALLOW_ADHOC:-}" = 1 ] || die 'set CCH_ALLOW_ADHOC=1 for local ad-hoc builds'
 app_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
 [ "$app_ver" = "$version" ] || die "stale app bundle: has '$app_ver', expected '$version' (run app/scripts/build-app.sh first)"
 mkdir -p "$out"
