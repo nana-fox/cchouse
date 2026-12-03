@@ -402,13 +402,31 @@ final class UXInvariantTests: XCTestCase {
         }
         // Dropping the resume point keeps the pause: it only drops the record (the next download starts from zero) and
         // never deletes files in the shared temporary directory; the user starts the download again.
-        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), onInstalled: { _ in })
-        setup.url = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        let officialURL = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        let officialSHA = String(repeating: "a", count: 64)
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                              officialURL: officialURL, officialSHA256: officialSHA, onInstalled: { _ in })
         setup.startDownload(resume: false)
         setup.cancel()
         setup.discardResume()
         XCTAssertTrue(setup.downloadPaused)
         XCTAssertFalse(setup.isWorking)
+
+        // Official-only base trust (#48/#63/#37/#62): missing official pin is refused, unknown resume offset
+        // explicitly states confirming, and BaseSetupView has no mirror URL / custom SHA-256 fields.
+        let unpinned = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                                 officialURL: "", officialSHA256: nil, onInstalled: { _ in })
+        XCTAssertNotNil(unpinned.downloadProblem)
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在继续下载…", detail: BaseSetup.confirmingResumeProgressText),
+                       BaseSetup.confirmingResumeProgressText)
+        let setupViewSource = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CCHouseKit/UI/BaseSetupView.swift").standardizedFileURL, encoding: .utf8)
+        for removed in ["SHA-256（可选）", "恢复默认", "NodeField(text: $setup.url", "NodeField(text: $setup.sha256"] {
+            XCTAssertFalse(setupViewSource.contains(removed), "mirror UI must be removed: \(removed)")
+        }
+        for kept in ["其他来源", "重新下载", "从文件导入…"] {
+            XCTAssertTrue(setupViewSource.contains(kept), "official setup UI must keep: \(kept)")
+        }
         XCTAssertEqual(BaseManifest.required, [.shareBind, .netmodeDHCP, .displayScale, .claudeCache])
     }
 }

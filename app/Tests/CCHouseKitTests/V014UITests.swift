@@ -39,41 +39,21 @@ final class V014UITests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    // MARK: #8 download disabled while 其他来源 is folded
+    // MARK: #8 / #48 disabled download reason stays visible; no custom mirror fields
 
-    func testDisabledReasonShowsNextToTheButtonWhenAdvancedIsFolded() {
-        let bad = "仅支持 https:// 下载链接"
-        // Folded: the reason has to be on the first screen, next to the disabled button.
-        XCTAssertEqual(BaseSetupView.foldedProblem(bad, advancedVisible: false), bad)
-        // Unfolded: it already sits under the link field; not twice.
-        XCTAssertNil(BaseSetupView.foldedProblem(bad, advancedVisible: true))
-        XCTAssertNil(BaseSetupView.foldedProblem(nil, advancedVisible: false))
-    }
-
-    func testRestoreOfficialOfferedForAnyOtherLink() {
-        let official = "https://github.com/nana-fox/cchouse/releases/download/v0.1.4/cchouse-base-arm64.tar.zst"
-        XCTAssertTrue(BaseSetupView.offersRestore(url: "http://mirror.example/base.tar.zst", official: official))
-        XCTAssertTrue(BaseSetupView.offersRestore(url: "", official: official))
-        XCTAssertFalse(BaseSetupView.offersRestore(url: " \(official) ", official: official))
-        XCTAssertFalse(BaseSetupView.offersRestore(url: "http://mirror.example/base.tar.zst", official: ""), "no official link to restore")
-    }
-
-    /// The real setup: an http mirror disables the button; the folded form gets the reason and the restore button.
-    func testSourceLintInvalidMirrorKeepsReasonAndRestoreOnFirstScreen() throws {
+    func testDisabledDownloadReasonStaysOnFirstScreenAndMirrorInputsAreGone() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-v014-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in }
-        setup.url = "http://mirror.example/cchouse-base.tar.zst"
         XCTAssertNotNil(setup.downloadProblem)
-        XCTAssertFalse(setup.needsSource, "其他来源 stays folded for a typed link")
-        XCTAssertEqual(BaseSetupView.foldedProblem(setup.downloadProblem, advancedVisible: false), setup.downloadProblem)
 
         let src = try source("UI/BaseSetupView.swift")
         let form = try XCTUnwrap(src.components(separatedBy: "@ViewBuilder private var form").last?
             .components(separatedBy: "DisclosureGroup(").first)
-        XCTAssertTrue(form.contains("Self.foldedProblem("), "reason rendered next to the primary button")
-        XCTAssertTrue(form.contains("restoreButton"), "「恢复默认」 next to the primary button")
-        XCTAssertTrue(src.contains("Button(\"恢复默认\")"))
+        XCTAssertTrue(form.contains("if let p = setup.downloadProblem"), "reason rendered next to the disabled primary button")
+        for gone in ["NodeField(text: $setup.url", "NodeField(text: $setup.sha256", "SHA-256（可选）", "恢复默认"] {
+            XCTAssertFalse(src.contains(gone), "mirror UI removed: \(gone)")
+        }
     }
 
     // MARK: #9 GitHub rate limit
