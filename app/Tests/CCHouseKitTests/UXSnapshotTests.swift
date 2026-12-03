@@ -470,7 +470,7 @@ final class UXSnapshotTests: XCTestCase {
                  model: workspace)
         XCTAssertFalse(workspace.canCreateAccount)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
-        let busy = AccountRuntime(config: fixtureAccount(), store: AccountStore(paths: CCHPaths(root: readyRoot)))
+        let busy = account
         let busyPermit = try XCTUnwrap(busy.beginOperation(.restart))
         try shot("account-menu-restarting", MoreMenu(rt: busy, previewOpen: true), model: ready)
         busy.finishOperation(busyPermit)
