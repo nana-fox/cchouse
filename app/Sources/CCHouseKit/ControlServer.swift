@@ -270,12 +270,12 @@ final class ControlServer {
         AccountSummary(id: rt.id.rawValue, displayName: rt.config.displayName, state: rt.phase)
     }
 
-    private struct Refusal: Error { let data: Data }
+    struct Refusal: Error { let data: Data }
 
     /// Maps the CLI's host cwd onto a shared folder. An unshared directory is never shared silently and
     /// never through an app window: `cch` asks 「共享当前目录？[Y/n]」 in the user's terminal (AttachCwd).
-    private func resolveCwd(_ cwd: String?, share: AttachShare, rt: AccountRuntime,
-                            model: AppModel) -> Result<(String?, String?), Refusal> {
+    func resolveCwd(_ cwd: String?, share: AttachShare, rt: AccountRuntime,
+                    model: AppModel) -> Result<(String?, String?), Refusal> {
         let usable = rt.config.sharedFolders.filter { rt.folderIssues[$0.id] == nil }
         switch AttachCwd.resolve(cwd, share: share, folders: usable, shareRoot: rt.config.shareRoot,
                                  dataRoot: model.store.paths.root.path) {
@@ -293,7 +293,7 @@ final class ControlServer {
                 // Same checks as the app's 添加 path (revalidate + pin inside AccountRuntime.addFolder).
                 let f = try rt.addFolder(snap)
                 model.showToast("已共享 \(FolderPolicy.display(snap.realPath)) → \(FolderPolicy.guestDisplay(f.guestMount))（来自终端）")
-                return .success((FolderPolicy.guestPath(forHost: snap.realPath, folders: rt.config.sharedFolders) ?? f.guestMount, nil))
+                return .success((f.guestMount, nil))
             } catch {
                 return .failure(Refusal(data: ControlResponse.error("共享失败：\(error)", code: "share_failed")))
             }

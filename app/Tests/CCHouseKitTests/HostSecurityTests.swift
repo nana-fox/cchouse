@@ -155,6 +155,50 @@ final class VMShareTests: XCTestCase {
         XCTAssertEqual(share.rejected.map(\.folder.id), [approved.id])
         XCTAssertTrue(share.rejected.first?.reason.contains("系统根目录") == true)
     }
+
+    @MainActor
+    func testShareAfterStaleSamePathEntryReturnsNewlyMountedGuestMount() throws {
+        let dataRoot = base.appendingPathComponent("cchouse-data", isDirectory: true)
+        let paths = CCHPaths(root: dataRoot)
+        let store = AccountStore(paths: paths, secrets: FileSecretStore(root: dataRoot))
+        try store.prepareDirectories()
+        let project = base.appendingPathComponent("proj", isDirectory: true)
+        let originalSnap = try FolderPolicy.inspect(project.path)
+        let stale = FolderPolicy.makeFolder(originalSnap, existing: [], alias: "proj")
+
+        // Replace directory on disk so the existing share entry's identity becomes stale.
+        try FileManager.default.removeItem(at: project)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        let freshSnap = try FolderPolicy.inspect(project.path)
+        XCTAssertNotEqual(freshSnap.identity, originalSnap.identity)
+
+        let id = try XCTUnwrap(AccountID("stale-share-test"))
+        let config = AccountConfig(
+            id: id, displayName: "StaleShare", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+            network: .offline, proxy: nil, lastProbe: nil, sharedFolders: [stale], clipboardSync: true,
+            createdAt: Date(timeIntervalSince1970: 0), machineIdB64: "AAAA",
+            guestCapabilities: BaseManifest.required
+        )
+        try store.save(config)
+
+        let model = try AppModel(paths: paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.runtimes.first(where: { $0.id == id }))
+        let server = ControlServer(path: paths.controlSocket, model: model)
+
+        // CLI first asks: stale entry is rejected by verify, so user is prompted to share.
+        guard case .failure = server.resolveCwd(project.path, share: .ask, rt: rt, model: model) else {
+            return XCTFail("stale share must not match without re-confirmation")
+        }
+
+        // User confirms sharing in CLI (.allow): addFolder creates proj-2; VMFactory mounts only proj-2.
+        let resolved = try server.resolveCwd(project.path, share: .allow(freshSnap.identity), rt: rt, model: model).get()
+        let vmShare = VMFactory.share(for: rt.config.sharedFolders, dataRoot: paths.root.path)
+        XCTAssertEqual(Array(vmShare.share.directories.keys), ["proj-2"])
+        XCTAssertEqual(vmShare.rejected.map(\.folder.id), [stale.id])
+        XCTAssertEqual(resolved.0, "/home/claude/share/proj-2")
+        XCTAssertNil(resolved.1)
+    }
 }
 
 /// Release builds only trust helpers sealed in the .app bundle (m1-retake-plan.md §2.2 item 4).

@@ -119,6 +119,81 @@ final class AttachCwdTests: XCTestCase {
         XCTAssertEqual(resolve(link + "/sub", folders: [f]), .guest(f.guestMount + "/sub"))
     }
 
+    func testNestedSharesPreferMostSpecificRegardlessOfOrder() throws {
+        let fm = FileManager.default
+        let workspace = home + "/workspace"
+        let backend = workspace + "/backend"
+        let deep = backend + "/src/v1"
+        let combiningSub = backend + "/\u{0301}sub"
+        let sibling = workspace + "/backend-v2"
+        let outside = home + "/workspace-other"
+        for d in [deep, combiningSub, sibling, outside] {
+            try fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+        }
+        let parent = FolderPolicy.makeFolder(try FolderPolicy.inspect(workspace), existing: [], alias: "workspace")
+        let child = FolderPolicy.makeFolder(try FolderPolicy.inspect(backend), existing: [parent], alias: "api")
+        let linkToDeep = root.appendingPathComponent("link-deep").path
+        try fm.createSymbolicLink(atPath: linkToDeep, withDestinationPath: deep)
+        let outsideSnap = try FolderPolicy.inspect(outside)
+
+        for folders in [[parent, child], [child, parent]] {
+            XCTAssertEqual(resolve(workspace, folders: folders), .guest("/home/claude/share/workspace"))
+            XCTAssertEqual(resolve(backend, folders: folders), .guest("/home/claude/share/api"))
+            XCTAssertEqual(resolve(deep, folders: folders), .guest("/home/claude/share/api/src/v1"))
+            XCTAssertEqual(resolve(combiningSub, folders: folders), .guest("/home/claude/share/api/\u{0301}sub"))
+            XCTAssertEqual(resolve(linkToDeep, folders: folders), .guest("/home/claude/share/api/src/v1"))
+            XCTAssertEqual(resolve(sibling, folders: folders), .guest("/home/claude/share/workspace/backend-v2"))
+            XCTAssertEqual(resolve(outside, folders: folders), .ask(outsideSnap))
+        }
+    }
+
+    func testNestedSharesExcludeUnauthorizedEntriesInBothOrders() throws {
+        let fm = FileManager.default
+        let workspace = home + "/workspace-auth"
+        let backend = workspace + "/backend"
+        let deep = backend + "/src"
+        let sibling = workspace + "/backend-v2"
+        for d in [deep, sibling] {
+            try fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+        }
+        let parent = FolderPolicy.makeFolder(try FolderPolicy.inspect(workspace), existing: [], alias: "workspace")
+        let child = FolderPolicy.makeFolder(try FolderPolicy.inspect(backend), existing: [parent], alias: "api")
+
+        // Unauthorized child (missing identity / stale identity / symlink hostPath) must not be selected over verified parent.
+        let noIdentityChild = AccountConfig.SharedFolder(id: "child-no-id", hostPath: child.hostPath, guestMount: child.guestMount, identity: nil)
+        let staleIdentityChild = AccountConfig.SharedFolder(id: "child-stale-id", hostPath: child.hostPath, guestMount: child.guestMount, identity: FolderIdentity(dev: 0, ino: 0))
+        let childLink = root.appendingPathComponent("link-backend").path
+        try fm.createSymbolicLink(atPath: childLink, withDestinationPath: backend)
+        let symlinkChild = AccountConfig.SharedFolder(id: "child-symlink", hostPath: childLink, guestMount: child.guestMount, identity: child.identity)
+        for badChild in [noIdentityChild, staleIdentityChild, symlinkChild] {
+            for folders in [[parent, badChild], [badChild, parent]] {
+                XCTAssertEqual(resolve(backend, folders: folders), .guest("/home/claude/share/workspace/backend"))
+                XCTAssertEqual(resolve(deep, folders: folders), .guest("/home/claude/share/workspace/backend/src"))
+            }
+        }
+
+        // Unauthorized parent must not match sibling or parent itself, while verified child still matches.
+        let noIdentityParent = AccountConfig.SharedFolder(id: "parent-no-id", hostPath: parent.hostPath, guestMount: parent.guestMount, identity: nil)
+        let siblingSnap = try FolderPolicy.inspect(sibling)
+        let workspaceSnap = try FolderPolicy.inspect(workspace)
+        for folders in [[noIdentityParent, child], [child, noIdentityParent]] {
+            XCTAssertEqual(resolve(backend, folders: folders), .guest("/home/claude/share/api"))
+            XCTAssertEqual(resolve(deep, folders: folders), .guest("/home/claude/share/api/src"))
+            XCTAssertEqual(resolve(sibling, folders: folders), .ask(siblingSnap))
+            XCTAssertEqual(resolve(workspace, folders: folders), .ask(workspaceSnap))
+        }
+
+        // Unacknowledged sensitive folder must never be authorized or selected in either order.
+        let sshKeys = home + "/.ssh/keys"
+        let unackedSsh = FolderPolicy.makeFolder(try FolderPolicy.inspect(home + "/.ssh"), existing: [parent], sensitiveAck: false, alias: "ssh")
+        for folders in [[parent, unackedSsh], [unackedSsh, parent]] {
+            guard case .home(let notice?) = resolve(sshKeys, folders: folders) else {
+                return XCTFail("unacknowledged sensitive folder must stay home")
+            }
+            XCTAssertTrue(notice.contains("~/.ssh"), notice)
+        }
+    }
+
     func testUnsharedProjectAsksThenSharesOnlyTheConfirmedDirectory() throws {
         let snap = try FolderPolicy.inspect(project)
         XCTAssertEqual(resolve(project), .ask(snap))

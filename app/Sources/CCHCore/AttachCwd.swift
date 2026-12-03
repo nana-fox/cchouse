@@ -36,11 +36,14 @@ public enum AttachCwd {
         }
         var warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot)
         if warning?.isBlocking != true {
-            let verified = folders.filter {
-                FolderPolicy.guestPath(forHost: snap.realPath, folders: [$0]) != nil
-                    && (try? FolderPolicy.verify($0, home: home, dataRoot: dataRoot)) != nil
+            let verified: [(hostPath: String, guestMount: String)] = folders.compactMap { f in
+                guard FolderPolicy.guestPath(forResolvedHost: snap.realPath, folders: [(f.hostPath, f.guestMount)]) != nil,
+                      let canonical = try? FolderPolicy.verify(f, home: home, dataRoot: dataRoot) else {
+                    return nil
+                }
+                return (canonical, f.guestMount)
             }
-            if let g = FolderPolicy.guestPath(forHost: snap.realPath, folders: verified) { return .guest(g) }
+            if let g = FolderPolicy.guestPath(forResolvedHost: snap.realPath, folders: verified) { return .guest(g) }
         }
         if warning == .dataDirectory, FolderPolicy.isHomeOrAncestor(snap, home: home) {
             // `~` (or above it) also contains the data directory; the home wording is the useful one
