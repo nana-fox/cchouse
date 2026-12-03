@@ -29,6 +29,13 @@ SHOTS = [
                                   "claudeInstalled": False, "claudeDeferred": False, "setupWorking": True,
                                   "claudeWorking": False, "hasDownloadProblem": False},
      "check": ["进度带量纲：已下载 / 总量 MB · 速度 MB/s", "主页面不出现「关闭此窗口」", "先下载运行环境，再接续 Claude Code"]},
+    {"shot": "setup-page-paused", "label": "准备运行环境 · 取消后已暂停", "group": "主页面",
+     "matrix": "setup", "match": {"surface": "page", "baseAvailable": False, "baseOutdated": False, "baseUpdateAvailable": False,
+                                  "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
+                                  "claudeWorking": False, "hasDownloadProblem": False, "baseFailed": False,
+                                  "downloadPaused": True},
+     "check": ["标题为「运行环境下载已暂停」", "无断点时主按钮为「重新下载」，有断点为「继续下载」",
+               "重启 App 也不自动续传；侧栏「+ 新建账号」与 ⌘N 禁用"]},
     {"shot": "setup-page-outdated", "label": "更新运行环境 · 旧底包", "group": "主页面",
      "matrix": "setup", "match": {"surface": "page", "baseAvailable": True, "baseOutdated": True, "baseUpdateAvailable": False,
                                   "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
@@ -44,6 +51,12 @@ SHOTS = [
                                   "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
                                   "claudeWorking": True, "hasDownloadProblem": False},
      "check": ["弹窗显示下载进度与速率", "关闭弹窗后下载继续"]},
+    {"shot": "setup-sheet-paused", "label": "运行环境 · 下载已暂停", "group": "弹窗",
+     "matrix": "setup", "match": {"surface": "sheet", "baseAvailable": False, "baseOutdated": False, "baseUpdateAvailable": False,
+                                  "claudeInstalled": False, "claudeDeferred": False, "setupWorking": False,
+                                  "claudeWorking": False, "hasDownloadProblem": False, "runtimeRequested": False,
+                                  "baseFailed": False, "downloadPaused": True},
+     "check": ["弹窗与主页面同为「运行环境下载已暂停」", "按断点显示「继续下载」或「重新下载」"]},
     {"shot": "setup-sheet-base-failed", "label": "运行环境 · 更新失败", "group": "弹窗",
      "matrix": "setup", "match": {"surface": "sheet", "baseAvailable": True, "baseOutdated": False,
                                   "baseUpdateAvailable": True, "claudeInstalled": False, "claudeDeferred": False,
@@ -223,9 +236,10 @@ const SETUP_IN = [
   ['surface','容器'], ['baseAvailable','有底包'], ['baseOutdated','过旧'], ['baseUpdateAvailable','有可选更新'],
   ['claudeInstalled','Claude 已安装'], ['claudeDeferred','Claude 已暂缓'], ['setupWorking','底包工作中'],
   ['claudeWorking','Claude 工作中'], ['hasDownloadProblem','下载设置有误'],
-  ['runtimeRequested','运行环境入口'], ['baseFailed','底包失败']];
+  ['runtimeRequested','运行环境入口'], ['baseFailed','底包失败'], ['downloadPaused','下载已暂停']];
 const SETUP_OUT = [
-  ['title','标题'], ['intro','正文'], ['progressFootnote','进度提示'], ['autoAction','自动动作'],
+  ['title','标题'], ['intro','正文'], ['progressFootnote','进度提示'],
+  ['primaryTitle','主按钮（无断点）'], ['primaryTitleResumable','主按钮（有断点）'], ['autoAction','自动动作'],
   ['claudeStep','Claude 步骤'], ['firstSetup','首次准备（两步条）'], ['newAccountEnabled','新建账号（欢迎页 / 侧栏 / ⌘N）']];
 const AUTO = { none:'无', downloadBase:'自动下载底包', downloadClaude:'自动下载 Claude Code' };
 const FLAGS = SETUP_IN.filter(([k]) => k !== 'surface');
@@ -253,7 +267,7 @@ function setupLabel(r) {
 function setupDetail(r, img, extra) {
   return `<div class="card"><h3>${esc(r.spec.title)} <span class="pill ${esc(r.snapshot.surface)}">${esc(r.id)}</span></h3>
     <div class="state">${shotBox(img)}<div>
-      <h3 style="font-size:12px;color:var(--ink3)">界面输出（SetupScreenSpec）</h3>${table(SETUP_OUT, r.spec)}
+      <h3 style="font-size:12px;color:var(--ink3)">界面输出（SetupScreenSpec）</h3>${table(SETUP_OUT, {...r.spec, ...r.buttons})}
       ${extra || ''}
       <h3 style="font-size:12px;color:var(--ink3);margin-top:16px">前置状态（SetupSnapshot）</h3>${table(SETUP_IN, r.snapshot)}
     </div></div></div>`;
