@@ -41,7 +41,7 @@ record_shim() {
 # own_work_removed: exactly one gate work dir was created by this run, and it no longer exists.
 own_work_removed() {
   local w; w="$(grep -E '^(/private)?/tmp/cch-m1-gate\.[A-Za-z0-9]{6}$' "$T/work-paths")" || return 1
-  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ]
+  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ] && [ ! -L "$w" ]
 }
 run_gate() { # run_gate PATHDIR → exit code; cwd is the repo copy (cd "" would land here)
   (cd "$REPO" && PATH="$1:$PATH" CCH_GATE_REPORT_DIR="$T/reports" /bin/bash "$REPO/scripts/m1-gate.sh" Lx >"$T/out" 2>&1); echo $?
@@ -62,7 +62,14 @@ ln -s "$T/victim" "$L" || exit 1
 planted="$L"
 rc="$(run_gate "$(shim planted "echo $L")")"
 if [ "$rc" = 1 ] && intact && [ -L "$L" ]; then ok; else bad "planted symlink: rc=$rc"; fi
-rm -f -- "$planted"
+rm -f -- "$planted" || exit 1
+
+# A dangling symlink at the recorded workspace path is still a leftover.
+ln -s "$T/missing-work-target" "$planted" || exit 1
+[ -L "$planted" ] && [ ! -e "$planted" ] || exit 1
+printf '%s\n' "$planted" >"$T/work-paths" || exit 1
+! own_work_removed && ok || bad "recorded work path still has a dangling symlink"
+rm -f -- "$planted" || exit 1
 planted=""
 
 # Real mktemp: the gate runs (unknown level → exit 2) and removes exactly its own directory.

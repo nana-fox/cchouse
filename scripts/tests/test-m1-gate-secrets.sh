@@ -6,12 +6,13 @@ HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 G="$HERE/scripts/m1-gate.sh"; K="$HERE/scripts/m1-gate-kit.py"
 BIN="$HERE/app/build/cchouse.app/Contents/Resources/bin"
 T="$(mktemp -d)" || exit 1
-SAMPLER=""
+SAMPLER="" planted=""
 cleanup() {
   if [ -n "$SAMPLER" ]; then
     kill "$SAMPLER" 2>/dev/null
     wait "$SAMPLER" 2>/dev/null
   fi
+  if [ -n "$planted" ]; then rm -f -- "$planted"; fi
   rm -rf -- "$T"
 }
 trap cleanup EXIT
@@ -31,8 +32,21 @@ record_shim() {
 }
 own_work_removed() {
   local w; w="$(grep -E '^(/private)?/tmp/cch-m1-gate\.[A-Za-z0-9]{6}$' "$T/work-paths")" || return 1
-  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ]
+  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ] && [ ! -L "$w" ]
 }
+
+# Exercise the cleanup assertion even without the built bundle.
+planted="$(python3 -I -c '
+import os, secrets, sys
+work = "/tmp/cch-m1-gate." + secrets.token_hex(3)
+os.symlink(sys.argv[1], work)
+print(work)
+' "$T/missing-work-target")" || exit 1
+[ -L "$planted" ] && [ ! -e "$planted" ] || exit 1
+printf '%s\n' "$planted" >"$T/work-paths" || exit 1
+! own_work_removed && ok || bad "recorded work path still has a dangling symlink"
+rm -f -- "$planted" || exit 1
+planted=""
 
 # Static: the shell holds no link; xray reads its config from stdin; no raw xray log file.
 for needle in EXIT_LINK FRONT_LINK 'SECRETS+=' 'xray-$' 'cfg.raw' 'secret_parts' 'run -c "$'; do
