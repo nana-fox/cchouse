@@ -16,7 +16,7 @@ TRANSIENT = re.compile(
     r"connection.{0,30}(?:lost|reset|closed|refused|timed out)|timed out|timeout|"
     r"(?:could not|couldn.t) connect|not connected to the internet|temporarily unavailable|"
     r"NSURLErrorDomain.{0,20}-(?:1001|1003|1004|1005|1006|1009)\b|"
-    r"status(?: code)?[: =]+(?:408|429|500|502|503|504)\b",
+    r"(?:HTTP(?: status(?: code)?)?|status(?: code)?)[: =]+(?:408|429|500|502|503|504)\b",
     re.I,
 )
 TIMESTAMP_UNAVAILABLE = re.compile(r"timestamp service (?:is )?(?:not available|unavailable)|"

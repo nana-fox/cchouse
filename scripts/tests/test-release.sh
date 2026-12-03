@@ -22,7 +22,7 @@ digest = hashlib.sha256(b"dmg stapled").hexdigest()
 assets = [name, "SHA256SUMS"]
 
 fixture = r'''#!/usr/bin/env python3
-import hashlib, json, os, shutil, sys
+import hashlib, json, os, shutil, signal, sys
 from pathlib import Path
 
 tool, *args = [Path(sys.argv[0]).name, *sys.argv[1:]]
@@ -175,6 +175,9 @@ elif tool == "gh":
             body = Path(args[args.index("--notes-file") + 1]).read_text()
             assert body.startswith("## Release fixture\n") and body.strip().endswith("-->")
             save(draft=True, notes=body)
+            if case == "recovery-kill" and not state.get("resume"):
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit(1)
             if case == "upload-fails" or (case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume")):
                 sys.exit(1)
         elif args[1] == "download":
@@ -490,7 +493,7 @@ echo "PASS testOfficialArchiveInstallsSparse"
             if case == "resume-evidence":
                 round_file, = proof.glob("cch-proof.*/round.json")
                 attest(round_file.parent, json.loads(round_file.read_text()), "previous-base-upgrade")
-            if case == "recovery-interrupt":
+            if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
             result = subprocess.run(["bash", root / "scripts/release.sh", version_tag, recovery_mode, "--out", output,
@@ -545,6 +548,11 @@ echo "PASS testOfficialArchiveInstallsSparse"
         sys.exit(0)
 
     review = os.environ.get("TEST_RELEASE_REVIEW")
+    if review == "recovery-kill":
+        _, output, _, state = run("recovery-kill", publish=True, recovery_mode="--resume")
+        assert state["public"] and (output / name).read_bytes() == b"dmg stapled"
+        print("PASS SIGKILL after draft creation leaves the same image resumable")
+        sys.exit(0)
     if review == "latest":
         result, _, events, state = run("latest-during-notes", publish=True)
         assert result.returncode != 0 and not state["public"], result
@@ -705,7 +713,8 @@ echo "PASS testOfficialArchiveInstallsSparse"
     preview, _, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
     assert preview.returncode == 0 and remote["public"], (preview, remote)
     assert not remote.get("promotion_lock")
-    assert run("recovery-interrupt", publish=True, recovery_mode="--resume")[3]["public"]
+    for case in ("recovery-interrupt", "recovery-kill"):
+        assert run(case, publish=True, recovery_mode="--resume")[3]["public"]
     # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.
     result, output, _, state = run("resume-evidence", publish=True, recovery_mode="--resume")
     assert state["public"] and (output / name).read_bytes() == b"dmg stapled", result

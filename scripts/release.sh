@@ -350,7 +350,6 @@ case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
 tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
 if [ "$recovery" = yes ]; then
-  draft_notes="$out/release-notes.md"
   if [ -f "$out/tag-oid" ]; then tag_oid="$(cat "$out/tag-oid")"; fi
   if git show-ref --verify --quiet "$ref"; then
     local_oid="$(git rev-parse --verify "$ref")"
@@ -378,6 +377,8 @@ if [ "$recovery" = yes ]; then
     echo "Cleaned remote state for $tag. Private candidate kept in $out."
     exit 0
   fi
+  draft_notes="$work/release-notes.md"
+  cp "$out/release-notes.md" "$draft_notes"
 fi
 if [ "$tier" = heavy ]; then
   [ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
@@ -407,7 +408,6 @@ if [ "$recovery" = no ]; then
     lock_candidate
     artifacts="$out"
     cp "$draft_notes" "$out/release-notes.md"
-    draft_notes="$out/release-notes.md"
   else
     mkdir "$artifacts"
   fi
