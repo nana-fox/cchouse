@@ -12,6 +12,17 @@ check_signing_identity() {
   fi
 }
 
+sign_release_artifact() {
+  local arg
+  for arg in "$@"; do
+    if [ "$arg" = --timestamp ]; then
+      python3 -I "$ROOT/scripts/release-network.py" sign "$@"
+      return
+    fi
+  done
+  codesign "$@"
+}
+
 package_dmg() {
   local app="$1" dmg="$2" payload="$3" identity="$4" profile="$5" before_sign="$6"
   local notice helper binary stage_app="$payload/cchouse.app"
@@ -35,23 +46,23 @@ package_dmg() {
   for helper in cch cch-nethelper xray; do
     binary="$stage_app/Contents/Resources/bin/$helper"
     [ -f "$binary" ] && [ ! -L "$binary" ] && [ "$(lipo -archs "$binary")" = arm64 ] || die "missing arm64 $helper"
-    codesign --force --sign "$identity" --options runtime "${timestamp[@]}" "$binary"
+    sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" "$binary"
   done
-  codesign --force --sign "$identity" --options runtime "${timestamp[@]}" \
+  sign_release_artifact --force --sign "$identity" --options runtime "${timestamp[@]}" \
     --entitlements "$ROOT/app/Resources/cchouse.entitlements" "$stage_app"
   codesign --verify --deep --strict "$stage_app"
   if [ "$identity" != - ]; then codesign --verify -R="$release_requirement" "$stage_app"; fi
 
   hdiutil create -quiet -volname cchouse -srcfolder "$payload" -format UDZO "$dmg"
   "$before_sign"
-  codesign --force --sign "$identity" --identifier "$release_bundle_id" "${timestamp[@]}" "$dmg"
+  sign_release_artifact --force --sign "$identity" --identifier "$release_bundle_id" "${timestamp[@]}" "$dmg"
   if [ "$identity" = - ]; then
     codesign --verify "$dmg"
   else
     codesign --verify -R="$release_requirement" "$dmg"
   fi
   if [ -n "$profile" ]; then
-    xcrun notarytool submit "$dmg" --keychain-profile "$profile" --wait
+    python3 -I "$ROOT/scripts/release-network.py" notarize "$dmg" "$profile"
     xcrun stapler staple "$dmg"
   fi
   hdiutil verify "$dmg" >/dev/null

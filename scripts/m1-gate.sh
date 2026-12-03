@@ -58,21 +58,16 @@ valid_work() { # valid_work path → 0 iff it is our private temp dir
   local d="${1:-}"
   [ -n "$d" ] && [[ "$d" =~ $WORK_RE ]] && [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]
 }
-make_work() {
-  local t c
-  t="$(mktemp -d /tmp/cch-m1-gate.XXXXXX 2>/dev/null)" || return 1
-  [ -n "$t" ] || return 1
-  valid_work "$t" || return 1
-  # Canonical path (/tmp → /private/tmp): shared-folder host_path must equal the cwd cch reports.
-  c="$(cd "$t" 2>/dev/null && pwd -P)" || return 1
-  valid_work "$c" || return 1
-  [ "$c" != "$ROOT" ] || return 1
-  printf '%s' "$c"
-}
-if ! WORK="$(make_work)" || ! valid_work "$WORK"; then
-  echo "m1-gate: could not create a private /tmp/cch-m1-gate.* directory; aborting (nothing was deleted)" >&2
+if [ -z "${CCH_M1_INTERNAL_WORK:-}" ]; then
+  exec python3 -I "$KIT" start-work "$ROOT/scripts/m1-gate.sh" "$@"
+fi
+WORK="$CCH_M1_INTERNAL_WORK"
+if ! valid_work "$WORK" ||
+   ! python3 -I "$KIT" check-work-lease "$WORK" "${CCH_M1_INTERNAL_LEASE:-}" ; then
+  echo "m1-gate: invalid private work directory" >&2
   exit 1
 fi
+unset CCH_M1_INTERNAL_WORK CCH_M1_INTERNAL_LEASE
 readonly WORK
 safe_rm_work() { # deletes WORK only if it still is exactly our temp dir
   if valid_work "$WORK" && rm -rf -- "$WORK"; then return 0; fi
@@ -155,6 +150,10 @@ if [ -n "${CCH_GATE_DMG:-}" ]; then
     exit 2
   fi
   REPORT="$REPORT_DIR/m1-result.md"
+  if [ -e "$REPORT" ] || [ -L "$REPORT" ]; then
+    echo 'm1-gate: candidate report already exists; use a fresh evidence directory' >&2
+    exit 2
+  fi
 else
   REPORT="$REPORT_DIR/m1-gate-$STAMP.md"
   mkdir -p "$REPORT_DIR" 2>/dev/null
@@ -361,10 +360,20 @@ guest_on() { # guest_on ACCT cmd… (run in the shared folder so cwd maps withou
   (cd "$SHARE" && timeout_run 45 "$BIN/cch" "$a" -- "$@" </dev/null 2>>"$WORK/cch.err")
 }
 guest() { guest_on "$ACCT" "$@"; }
-# list_state ACCT → that account's `cch list` line (id, state label, name)
-list_state() { timeout_run 15 "$BIN/cch" list 2>/dev/null | awk -v a="$1" '$1 == a'; }
+# Check the control protocol enum, independently of localized CLI rendering.
+list_state() {
+  control '{"cmd":"list"}' | python3 -I -c '
+import json, sys
+response = json.load(sys.stdin)
+assert response["ok"] is True
+print(next(account["state"] for account in response["accounts"] if account["id"] == sys.argv[1]))
+' "$1"
+}
 # cch_claude DIR args… → `cch claude` (default account) run from DIR; stderr to $WORK/claude.err
 cch_claude() { local d="$1"; shift; (cd "$d" && timeout_run 360 "$BIN/cch" claude "$@" </dev/null 2>"$WORK/claude.err"); }
+unshared_cwd_is_guest_home() {
+  (cd "$CCHOUSE_HOME" && timeout_run 45 "$BIN/cch" "$ACCT" -- sh -c 'test "$PWD" = "$HOME"' </dev/null 2>>"$WORK/cch.err")
+}
 # As the desktop user on :0 (same display / Xauthority as cch-guestd.service).
 guest_x() { # guest_x 'shell snippet'
   local xc="export DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority; $1"
@@ -419,15 +428,12 @@ prepare_host_claude() {
 
 run_l2_claude() {
   local version="$1" out rc=0 directory
-  local prompt='宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境'
-  # Shared tail of every cch home-directory notice (AttachCwd.swift), incl. the data-root overlap case.
-  local hint='已在账号环境的家目录（~）运行'
-  out="$(cch_claude "$SHARE" --version | tr -d '\r')" || rc=$?
-  # The wrapper writes stderr in the guest. The PTY merges it into cch stdout.
-  if [ "$rc" = 69 ] && grep -Fq "$prompt" <<<"$out" && ! grep -Fq "$hint" "$WORK/claude.err"; then
-    pass '缺宿主缓存时，cch claude 返回 69 并提示在偏好设置下载'
+  # EX_UNAVAILABLE is the guest wrapper's fail-closed missing-cache contract.
+  cch_claude "$SHARE" --version >/dev/null || rc=$?
+  if [ "$rc" = 69 ]; then
+    pass '缺宿主缓存时，cch claude 返回 69'
   else
-    fail '缺宿主缓存时，cch claude 的退出码或提示不符'
+    fail '缺宿主缓存时，cch claude 的退出码不符'
   fi
 
   # Publish the already verified host cache into the existing VirtioFS directory. The App
@@ -448,17 +454,18 @@ run_l2_claude() {
   for directory in "$SHARE" "$CCHOUSE_HOME"; do
     rc=0
     out="$(cch_claude "$directory" --version | tr -d '\r')" || rc=$?
-    if [ "$rc" = 0 ] && awk -v version="$version" '$1 == version && /Claude Code/ { found = 1 } END { exit !found }' <<<"$out" &&
-       { if [ "$directory" = "$SHARE" ]; then ! grep -Fq "$hint" "$WORK/claude.err"; else grep -Fq "$hint" "$WORK/claude.err"; fi; }; then
+    if [ "$rc" = 0 ] && awk -v version="$version" '$1 == version { found = 1 } END { exit !found }' <<<"$out"; then
       if [ "$directory" = "$SHARE" ]; then
         pass '共享目录下 cch claude --version 与宿主缓存版本一致'
       else
-        pass '未共享目录下 cch claude --version 成功并提示使用客机家目录'
+        pass '未共享目录下 cch claude --version 与宿主缓存版本一致'
       fi
     else
-      fail 'cch claude --version 的缓存版本、退出码或目录提示不符'
+      fail 'cch claude --version 的缓存版本或退出码不符'
     fi
   done
+  if unshared_cwd_is_guest_home; then pass '未共享目录映射到客机家目录'
+  else fail '未共享目录没有映射到客机家目录'; fi
 }
 
 host_exit_ip() {
@@ -577,13 +584,22 @@ run_l2_vm() {
   python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
   APP_PID=$!
+  if [ -n "$DMG_SHA" ]; then export CCH_EXPECT_APP_PID="$APP_PID"; fi
   local i
-  for ((i = 0; i < 150; i++)); do [ -S "$CCHOUSE_HOME/run/control.sock" ] && break; sleep 0.2; done
+  for ((i = 0; i < 150; i++)); do
+    if ! kill -0 "$APP_PID" 2>/dev/null; then fail "候选 App 提前退出"; return; fi
+    [ -S "$CCHOUSE_HOME/run/control.sock" ] && break
+    sleep 0.2
+  done
   if [ ! -S "$CCHOUSE_HOME/run/control.sock" ]; then fail "app 未创建 control.sock"; return; fi
+  if [ -n "$DMG_SHA" ] && ! candidate_app_alive; then
+    fail "候选 App 提前退出或 control.sock 不属于挂载的候选 App"
+    return
+  fi
   pass "app 启动并监听 control.sock"
   # cch finds the socket through CCHOUSE_HOME (exported above); `list` never launches anything.
   local hostip=""
-  if timeout_run 15 "$BIN/cch" list 2>&1 | grep -q "$ACCT"; then pass "cch list 列出 $ACCT"; else fail "cch list 未列出 $ACCT"; fi
+  if timeout_run 15 "$BIN/cch" list 2>&1 | awk -v account="$ACCT" '$1 == account {found = 1} END {exit !found}'; then pass "cch list 列出 $ACCT"; else fail "cch list 未列出 $ACCT"; fi
   # The app heals a missing lock of a fixed_node config at load: the one-way lock is now on disk.
   if [ -f "$CCHOUSE_HOME/accounts/$ACCT/.fixed-node-locked" ] && [ ! -e "$CCHOUSE_HOME/accounts/$ACCT_OFF/.fixed-node-locked" ]; then
     pass "fixed_node 单向锁文件已建立（offline 账号无锁）"
@@ -654,11 +670,14 @@ run_l2_vm() {
   # cch use / cch claude: the default account, persisted in state.json, is what `cch claude` runs in.
   local out
   out="$(timeout_run 15 "$BIN/cch" use "$ACCT" 2>&1)"
-  if [ $? -eq 0 ] && grep -q "已将 $ACCT" <<<"$out" && [ "$(jget default_account <"$CCHOUSE_HOME/state.json")" = "$ACCT" ]; then
+  if [ $? -eq 0 ] && [ "$(jget default_account <"$CCHOUSE_HOME/state.json")" = "$ACCT" ]; then
     pass "cch use $ACCT 设为默认账号（写入 state.json）"
   else fail "cch use $ACCT 失败：$(tail -1 <<<"$out" | scrub)"; fi
-  if timeout_run 15 "$BIN/cch" use 2>&1 | grep -q "默认账号：$ACCT"; then pass "cch use 显示默认账号"
-  else fail "cch use 未显示默认账号 $ACCT"; fi
+  local default_response
+  default_response="$(control '{"cmd":"get_default"}')"
+  if [ "$(jget ok <<<"$default_response")" = True ] && [ "$(jget account <<<"$default_response")" = "$ACCT" ]; then
+    pass "控制协议返回默认账号 $ACCT"
+  else fail "控制协议未返回默认账号 $ACCT"; fi
   run_l2_claude "$claude_version"
 
   # Egress through gateway → xray → node: guest exit must equal the node's exit and differ from the host's.
@@ -713,8 +732,8 @@ run_l2_offline() {
     fail "cch start $ACCT_OFF 失败：$(tail -1 "$WORK/start-off.out" | scrub)"; return
   fi
   pass "offline 账号开机、guestd 上线"
-  if list_state "$ACCT_OFF" | grep -q "离线"; then pass "cch list 显示 $ACCT_OFF 「离线」"
-  else fail "cch list 未显示 $ACCT_OFF 为「离线」（$(list_state "$ACCT_OFF" | awk '{print $2}')）"; fi
+  if [ "$(list_state "$ACCT_OFF")" = offline ]; then pass "$ACCT_OFF 状态为 offline"
+  else fail "$ACCT_OFF 状态不为 offline"; fi
   local ok="" i
   for ((i = 0; i < 6; i++)); do guest_on "$ACCT_OFF" true >/dev/null && { ok=1; break; }; sleep 3; done
   if [ -z "$ok" ]; then fail "cch $ACCT_OFF -- true 不通"
@@ -737,8 +756,8 @@ run_l2_host_direct() { # run_l2_host_direct HOST_EXIT_IP_OR_EMPTY
     fail "cch start $ACCT_NAT 失败：$(tail -1 "$WORK/start-nat.out" | scrub)"; return
   fi
   pass "host_direct 账号开机、guestd 上线"
-  if list_state "$ACCT_NAT" | grep -q "在线"; then pass "cch list 显示 $ACCT_NAT 「在线」"
-  else fail "cch list 未显示 $ACCT_NAT 为「在线」"; fi
+  if [ "$(list_state "$ACCT_NAT")" = online ]; then pass "$ACCT_NAT 状态为 online"
+  else fail "$ACCT_NAT 状态不为 online"; fi
   local addr="" i
   for ((i = 0; i < 10; i++)); do
     addr="$(guest_on "$ACCT_NAT" sh -c "ip -4 -o addr show scope global | awk '{print \$4}' | cut -d/ -f1 | head -1" 2>/dev/null | tr -d '\r\n ')"
@@ -765,6 +784,13 @@ run_l2_host_direct() { # run_l2_host_direct HOST_EXIT_IP_OR_EMPTY
   if timeout_run 60 "$BIN/cch" stop "$ACCT_NAT" >/dev/null 2>&1; then pass "cch stop $ACCT_NAT"; else fail "cch stop $ACCT_NAT 失败"; fi
 }
 
+candidate_app_alive() {
+  local response
+  kill -0 "$APP_PID" 2>/dev/null && kit check-app "$APP_PID" "$APP/Contents/MacOS/cchouse" || return 1
+  response="$(control '{"cmd":"list"}')" || return 1
+  [ "$(jget ok <<<"$response")" = True ]
+}
+
 # ---------------------------------------------------------------- run
 for lv in $LEVELS; do
   case "$lv" in
@@ -775,6 +801,9 @@ for lv in $LEVELS; do
   esac
 done
 
+if [ -n "$DMG_SHA" ] && [ -n "$APP_PID" ] && ! candidate_app_alive; then
+  fail "候选 App 提前退出或 control.sock 已更换"
+fi
 if [ -n "$DMG_SHA" ] && [ "$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" != "$DMG_SHA" ]; then
   fail "候选 DMG 在 L2 期间发生变化"
 fi

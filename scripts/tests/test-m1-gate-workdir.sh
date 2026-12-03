@@ -4,9 +4,14 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 T="$(mktemp -d)" || exit 1
-planted=""
+planted="" live_pid="" live="" stale="" mounted="" noise=""
 cleanup() {
+  if [ -n "$live_pid" ]; then kill "$live_pid" 2>/dev/null; wait "$live_pid" 2>/dev/null; fi
+  if [ -n "$live" ]; then rmdir "$live/keep" "$live" 2>/dev/null; fi
+  if [ -n "$mounted" ]; then hdiutil detach "$mounted" -quiet; fi
+  if [ -n "$stale" ]; then rmdir "$stale/volume" "$stale" 2>/dev/null; fi
   if [ -n "$planted" ]; then rm -f -- "$planted"; fi
+  if [ -n "$noise" ]; then rmdir "$noise" 2>/dev/null; fi
   rm -rf -- "$T"
 }
 trap cleanup EXIT
@@ -26,6 +31,18 @@ ln -s "$T/victim" "$T/victim-link"
 
 # shim NAME 'body' → PATH dir whose mktemp runs body
 shim() { mkdir -p "$T/shim-$1"; printf '#!/bin/bash\n%s\n' "$2" >"$T/shim-$1/mktemp"; chmod +x "$T/shim-$1/mktemp"; echo "$T/shim-$1"; }
+# record_shim → PATH dir whose mktemp is the real one, logging each created path to $T/work-paths.
+record_shim() {
+  mkdir -p "$T/shim-record"; : >"$T/work-paths"
+  printf '#!/bin/bash\np="$(/usr/bin/mktemp "$@")" || exit\nprintf "%%s\\n" "$p" >>%q\nprintf "%%s\\n" "$p"\n' \
+    "$T/work-paths" >"$T/shim-record/mktemp"
+  chmod +x "$T/shim-record/mktemp"; echo "$T/shim-record"
+}
+# own_work_removed: exactly one gate work dir was created by this run, and it no longer exists.
+own_work_removed() {
+  local w; w="$(grep -E '^(/private)?/tmp/cch-m1-gate\.[A-Za-z0-9]{6}$' "$T/work-paths")" || return 1
+  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ] && [ ! -L "$w" ]
+}
 run_gate() { # run_gate PATHDIR → exit code; cwd is the repo copy (cd "" would land here)
   (cd "$REPO" && PATH="$1:$PATH" CCH_GATE_REPORT_DIR="$T/reports" /bin/bash "$REPO/scripts/m1-gate.sh" Lx >"$T/out" 2>&1); echo $?
 }
@@ -45,14 +62,50 @@ ln -s "$T/victim" "$L" || exit 1
 planted="$L"
 rc="$(run_gate "$(shim planted "echo $L")")"
 if [ "$rc" = 1 ] && intact && [ -L "$L" ]; then ok; else bad "planted symlink: rc=$rc"; fi
-rm -f -- "$planted"
+rm -f -- "$planted" || exit 1
+
+# A dangling symlink at the recorded workspace path is still a leftover.
+ln -s "$T/missing-work-target" "$planted" || exit 1
+[ -L "$planted" ] && [ ! -e "$planted" ] || exit 1
+printf '%s\n' "$planted" >"$T/work-paths" || exit 1
+! own_work_removed && ok || bad "recorded work path still has a dangling symlink"
+rm -f -- "$planted" || exit 1
 planted=""
 
 # Real mktemp: the gate runs (unknown level → exit 2) and removes exactly its own directory.
-before="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
+# An unrelated leftover from another run (here an orphan the gate may reap) must not decide the result.
+noise="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
+rc="$(run_gate "$(record_shim)")"
+if [ "$rc" = 2 ] && intact && own_work_removed; then ok; else bad "real mktemp: rc=$rc, own work dir left behind"; fi
+
+# A later run cleans orphaned work but preserves a workspace used by a running process.
+stale="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
+live="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
+mkdir "$live/keep" "$stale/volume" "$T/payload"
+printf 'scratch image
+' >"$T/payload/keep"
+hdiutil create -quiet -volname 'M1 stale fixture' -srcfolder "$T/payload" -format UDZO "$T/stale.dmg" || exit 1
+mounted="$(cd "$stale/volume" && pwd -P)"
+hdiutil attach "$T/stale.dmg" -readonly -nobrowse -noautoopen -mountpoint "$mounted" -quiet || exit 1
+(cd "$live" && exec sleep 30) &
+live_pid=$!
+while ! lsof -a -p "$live_pid" -d cwd -Fn 2>/dev/null | grep -Fq "$(cd "$live" && pwd -P)"; do
+  kill -0 "$live_pid" 2>/dev/null || exit 1
+done
 rc="$(run_gate /usr/bin)"
-after="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
-if [ "$rc" = 2 ] && intact && [ "$before" = "$after" ]; then ok; else bad "real mktemp: rc=$rc, leftover dirs"; fi
+if [ "$rc" = 2 ] && [ ! -e "$stale" ] && [ -d "$live/keep" ] &&
+   ! mount | grep -Fq " on $mounted ("; then
+  stale="" mounted=""
+  ok
+else
+  bad "detach and reap only workspace without live process (rc=$rc)"
+  cat "$T/out" >&2
+fi
+kill "$live_pid"
+wait "$live_pid" 2>/dev/null || true
+live_pid=""
+rmdir "$live/keep" "$live"
+live=""
 
 # A failed clone and a HUP after a clone must both remove every file staged inside WORK.
 BASE="$T/input-base"
@@ -102,7 +155,7 @@ done
 # Static guards: no bare rm -rf of WORK, trap registered only after validation.
 G="$HERE/scripts/m1-gate.sh"
 [ "$(grep -c 'rm -rf' "$G")" = 1 ] && grep -q 'if valid_work "$WORK" && rm -rf -- "$WORK"' "$G" && ok || bad "single guarded rm -rf"
-v="$(grep -n 'could not create a private' "$G" | head -1 | cut -d: -f1)"; t="$(grep -n '^trap cleanup EXIT' "$G" | cut -d: -f1)"
+v="$(grep -n 'invalid private work directory' "$G" | head -1 | cut -d: -f1)"; t="$(grep -n '^trap cleanup EXIT' "$G" | cut -d: -f1)"
 [ -n "$v" ] && [ -n "$t" ] && [ "$v" -lt "$t" ] && ok || bad "trap registered after validation"
 
 echo "m1-gate-workdir: $pass passed, $failn failed"

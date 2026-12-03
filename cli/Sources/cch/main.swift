@@ -20,9 +20,15 @@ if command == .help { print(Command.usage); exit(0) }
 
 /// Connects, launching cchouse.app once (up to ~15 s) when it is not running. `list` never launches it.
 func connect() -> ControlConnection {
-    let paths = SocketLocator.candidates()
-    do { return try ControlConnection.open(candidates: paths) } catch ClientError.notRunning {
-        if command == .list { fail("cchouse 未运行。") }
+    let environment = ProcessInfo.processInfo.environment
+    let paths = SocketLocator.candidates(environment: environment)
+    let candidatePID = environment["CCH_EXPECT_APP_PID"]
+    let expectedPeer = candidatePID.flatMap(pid_t.init)
+    if candidatePID != nil && (expectedPeer ?? 0) <= 0 { fail("invalid candidate App PID") }
+    do {
+        return try ControlConnection.open(candidates: paths, expectedPeerPID: expectedPeer)
+    } catch ClientError.notRunning {
+        if command == .list || expectedPeer != nil { fail("cchouse 未运行。") }
         FileHandle.standardError.write(Data("cch: 正在启动 cchouse…\n".utf8))
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -128,7 +134,7 @@ case .list:
 
 case .start(let id):
     if isatty(STDERR_FILENO) == 1 { FileHandle.standardError.write(Data("正在开机 \(id.rawValue)…\n".utf8)) }
-    do { _ = try conn.readResponse(); print("\(id.rawValue) 在线") } catch { fail("\(error)") }
+    do { let r = try conn.readResponse(); print(StartFormat.render(id: id, state: r.state)) } catch { fail("\(error)") }
 
 case .stop(let id):
     do { _ = try conn.readResponse(); print("\(id.rawValue) 已关机") } catch { fail("\(error)") }
@@ -148,7 +154,7 @@ case .use(let id):
     do {
         let r = try conn.readResponse()
         guard let def = r.account else {
-            if id == nil { print("尚未设置默认账号。用 cch use <账号> 设置。"); exit(0) }
+            if id == nil { print(DefaultAccountHint.forUse(accountCount: r.accountCount)); exit(0) }
             fail("设置失败")
         }
         let name = (r.displayName ?? def) == def ? "" : "（\(r.displayName ?? "")）"
@@ -160,7 +166,7 @@ case .claude(let args):
     do {
         let r = try conn.readResponse()
         guard let raw = r.account, let id = AccountID(raw) else {
-            fail("尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+            fail(DefaultAccountHint.forClaude(accountCount: r.accountCount))
         }
         account = id
     } catch { fail("\(error)") }

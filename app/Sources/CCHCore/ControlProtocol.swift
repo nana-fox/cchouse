@@ -185,9 +185,11 @@ public enum ControlResponse {
         return encode(obj)
     }
 
-    /// `get_default` / `set_default` reply: `{"ok":true,"account":id|null,"display_name":...}`.
-    public static func defaultAccount(_ summary: AccountSummary?) -> Data {
-        ok(["account": summary?.id ?? NSNull(), "display_name": summary?.displayName ?? NSNull()])
+    /// `get_default` / `set_default` reply: `{"ok":true,"account":id|null,"display_name":...,"account_count":N}`.
+    public static func defaultAccount(_ summary: AccountSummary?, accountCount: Int? = nil) -> Data {
+        var extra: [String: Any] = ["account": summary?.id ?? NSNull(), "display_name": summary?.displayName ?? NSNull()]
+        if let accountCount { extra["account_count"] = accountCount }
+        return ok(extra)
     }
 
     public static func list(_ accounts: [AccountSummary]) -> Data {
@@ -205,10 +207,13 @@ public enum ControlResponse {
         public var ok: Bool
         public var error: String?
         public var code: String?
+        /// `start` / `stop` result state (`online`, `offline`, `paused_disconnected`, `stopped`).
+        public var state: AccountPhase?
         public var accounts: [AccountSummary]
         /// `get_default` / `set_default` result.
         public var account: String?
         public var displayName: String?
+        public var accountCount: Int?
         /// `attach` result: the guest working directory, nil when the host cwd is not shared.
         public var cwd: String?
         /// `attach` result: why the session starts in the account home instead (printed by `cch`).
@@ -227,7 +232,9 @@ public enum ControlResponse {
             }
         }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
+                      state: (obj["state"] as? String).flatMap(AccountPhase.init(rawValue:)),
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
+                      accountCount: obj["account_count"] as? Int,
                       cwd: obj["cwd"] as? String, notice: obj["notice"] as? String,
                       folderPath: obj["folder_path"] as? String, shareToken: obj["share_token"] as? String)
     }

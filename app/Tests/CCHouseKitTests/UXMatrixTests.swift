@@ -1,5 +1,6 @@
 import CCHCore
 import Darwin
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -7,11 +8,20 @@ private struct SetupRow: Encodable {
     let id: String
     let snapshot: SetupSnapshot
     let spec: SetupScreenSpec
+    /// The primary button the page actually shows (SetupScreenSpec.primaryTitle), without / with a resume point.
+    let buttons: Buttons
+
+    struct Buttons: Encodable {
+        let primaryTitle: String
+        let primaryTitleResumable: String
+    }
 
     init(id: String, snapshot: SetupSnapshot) {
         self.id = id
         self.snapshot = snapshot
         self.spec = .derive(snapshot)
+        self.buttons = Buttons(primaryTitle: spec.primaryTitle(resumable: false, failed: snapshot.baseFailed),
+                               primaryTitleResumable: spec.primaryTitle(resumable: true, failed: snapshot.baseFailed))
     }
 }
 
@@ -27,13 +37,13 @@ private enum UXMatrix {
     static var setup: [SetupRow] {
         Surface.allCases.flatMap { surface in
             // Visit every combination, including overlapping work and transient model updates.
-            (0..<1024).map { flags in
+            (0..<2048).map { flags in
                 func has(_ bit: Int) -> Bool { flags & (1 << bit) != 0 }
                 return SetupRow(id: "\(surface.rawValue)-\(flags)", snapshot: .init(
                     baseAvailable: has(0), baseOutdated: has(1), baseUpdateAvailable: has(2),
                     claudeInstalled: has(3), claudeDeferred: has(4), setupWorking: has(5),
                     claudeWorking: has(6), hasDownloadProblem: has(7),
-                    runtimeRequested: has(8), baseFailed: has(9), surface: surface
+                    runtimeRequested: has(8), baseFailed: has(9), downloadPaused: has(10), surface: surface
                 ))
             }
         }
@@ -76,16 +86,17 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
 
-        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 标题 | 显示 Claude 下载 | 默认下载按钮 | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 下载已暂停 | 标题 | 显示 Claude 下载 | 主按钮（无断点） | 主按钮（有断点） | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let s = row.snapshot
             let spec = row.spec
             let input = [s.baseAvailable, s.baseOutdated, s.baseUpdateAvailable, s.claudeInstalled, s.claudeDeferred,
-                         s.setupWorking, s.claudeWorking, s.hasDownloadProblem, s.runtimeRequested, s.baseFailed].map(bit)
-            let output = [spec.title, bit(spec.claudeStep), spec.downloadTitle,
+                         s.setupWorking, s.claudeWorking, s.hasDownloadProblem, s.runtimeRequested, s.baseFailed,
+                         s.downloadPaused].map(bit)
+            let output = [spec.title, bit(spec.claudeStep), row.buttons.primaryTitle, row.buttons.primaryTitleResumable,
                           spec.autoAction.rawValue, bit(spec.newAccountEnabled)]
             markdown += "| " + ([row.id] + input + output).joined(separator: " | ") + " |\n"
         }
@@ -202,6 +213,92 @@ final class UXMatrixTests: XCTestCase {
         }.joined())
     }
 
+    @MainActor func testWorkspaceStartupMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let state: String
+            let sidebar: String
+            let toolbar: String
+            let dot: String
+            let halo: Bool
+            let banner: String
+            let desktopOverlay: Bool
+            let start: String
+        }
+
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-start-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        try store.prepareDirectories()
+        let config = AccountConfig(id: AccountID("startup")!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        try store.save(config)
+        let runtime = AccountRuntime(config: config, store: store)
+        defer { runtime.teardown(error: nil) }
+        var rows: [Row] = []
+        func record(_ id: String, _ state: String) {
+            var start = "等待"
+            runtime.start { result in
+                switch result {
+                case .success: start = "成功"
+                case .failure: start = "start_failed"
+                }
+            }
+            let banner: String
+            switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect, error: runtime.lastError,
+                                        oauthPending: false, startupError: runtime.guestStartupError) {
+            case .startupError(let error), .error(let error): banner = error
+            case .disconnect: banner = "节点已断开"
+            case .oauth: banner = "登录中"
+            case nil: banner = "—"
+            }
+            let color = runtime.workspaceStatusDot
+            let dot = color == Palette.grayDot ? "灰" : (color == Palette.red ? "红" : "绿")
+            rows.append(.init(id: id, state: state, sidebar: runtime.workspaceSidebarStatus,
+                              toolbar: runtime.workspaceToolbarStatus, dot: dot, halo: runtime.workspaceStatusHalo,
+                              banner: banner, desktopOverlay: runtime.workspaceBootOverlay(for: .browser) != nil,
+                              start: start))
+            XCTAssertEqual(runtime.workspaceBootOverlay(for: .terminal), runtime.workspaceBootOverlay(for: .browser))
+            XCTAssertNil(runtime.workspaceBootOverlay(for: .overview))
+        }
+
+        var deadline: (@MainActor () -> Void)?
+        let normal = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        record("starting", "虚拟机正在开机")
+        runtime.didStartMachine(for: normal, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        record("waiting", "已开机，等待服务应答")
+        runtime.confirmGuestStartup(for: normal, desktopReady: false)
+        record("desktop-loading", "服务已应答，桌面加载中")
+        runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
+        record("desktop-ready", "桌面已就绪")
+        try XCTUnwrap(deadline)()
+        runtime.teardown(error: nil)
+
+        let slow = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        runtime.didStartMachine(for: slow, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        try XCTUnwrap(deadline)()
+        record("timeout", "服务应答超时")
+        runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
+        record("late-recovery", "同一实例迟到恢复")
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try assertGolden("workspace-startup.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
+        let header = """
+            # 账号启动状态
+
+            由 UXMatrixTests 生成。示例为离线账号。横幅优先级由 UXSnapshotTests 校验。
+
+            | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
+            | --- | --- | --- | --- | --- | --- | --- |
+
+            """
+        let lines = rows.map {
+            "| \($0.state) | \($0.sidebar) | \($0.toolbar) | \($0.dot) | \($0.banner) | \($0.desktopOverlay ? "显示" : "—") | \($0.start) |"
+        }
+        try assertGolden("workspace-startup.md", header + lines.joined(separator: "\n") + "\n")
+    }
+
     @MainActor func testConfirmationCopyMatrix() throws {
         struct Row: Encodable {
             let surface: String
@@ -264,15 +361,25 @@ final class UXInvariantTests: XCTestCase {
                 XCTAssertEqual(spec.title, "需要更新运行环境", row.id)
                 XCTAssertEqual(spec.downloadTitle, "更新", row.id)
             } else if !snapshot.baseAvailable || spec.claudeStep {
-                XCTAssertEqual(spec.title, "正在准备 cchouse", row.id)
+                // Issue #24/#52: only a download the user stopped reads as paused, on the page and in the sheet.
+                let paused = !snapshot.baseAvailable && snapshot.downloadPaused && !snapshot.setupWorking && !snapshot.baseFailed
+                XCTAssertEqual(spec.title, paused ? "运行环境下载已暂停" : "正在准备 cchouse", row.id)
+                XCTAssertEqual(spec.downloadPaused, paused, row.id)
                 XCTAssertEqual(spec.downloadTitle, "下载", row.id)
             } else if snapshot.baseUpdateAvailable || (snapshot.surface == .sheet && (snapshot.runtimeRequested || snapshot.baseFailed)) {
                 XCTAssertEqual(spec.title, "更新运行环境", row.id)
                 XCTAssertEqual(spec.downloadTitle, "更新", row.id)
             }
+            if spec.downloadPaused {
+                XCTAssertFalse(spec.newAccountEnabled, row.id)
+                XCTAssertEqual(spec.primaryTitle(resumable: true, failed: false), "继续下载", row.id)
+                XCTAssertEqual(spec.primaryTitle(resumable: false, failed: false), "重新下载", row.id)
+            } else if spec.title != "运行环境下载已暂停" {
+                XCTAssertNotEqual(spec.primaryTitle(resumable: false, failed: false), "重新下载", row.id)
+            }
 
             let autoDownloadBase = snapshot.surface == .page && !snapshot.baseAvailable
-                && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed
+                && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed && !snapshot.downloadPaused
             XCTAssertEqual(spec.autoAction == .downloadBase, autoDownloadBase, row.id)
             let autoDownloadClaude = snapshot.surface == .page && !baseNeedsSetup
                 && !snapshot.claudeInstalled && !snapshot.claudeDeferred
@@ -292,9 +399,23 @@ final class UXInvariantTests: XCTestCase {
         let claude = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1" }).spec
         let update = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-3" }).spec
         XCTAssertEqual(fresh.primaryTitle(resumable: false, failed: false), "下载")
-        XCTAssertEqual(fresh.primaryTitle(resumable: true, failed: false), "继续")
+        XCTAssertEqual(fresh.primaryTitle(resumable: true, failed: false), "继续下载")
+        for surface in ["page", "sheet"] {
+            let paused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "\(surface)-1024" }).spec
+            XCTAssertEqual(paused.title, "运行环境下载已暂停", surface)
+            XCTAssertEqual(paused.autoAction, .none, surface)
+            XCTAssertFalse(paused.newAccountEnabled, surface)
+            XCTAssertEqual(paused.primaryTitle(resumable: false, failed: false), "重新下载", surface)
+            XCTAssertEqual(paused.primaryTitle(resumable: true, failed: false), "继续下载", surface)
+        }
+        // A paused download never renames the update button or the Claude Code step.
+        let outdatedPaused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1027" }).spec
+        XCTAssertEqual(outdatedPaused.title, "需要更新运行环境")
+        XCTAssertEqual(outdatedPaused.primaryTitle(resumable: false, failed: false), "更新")
+        let claudePaused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1025" }).spec
+        XCTAssertEqual(claudePaused.primaryTitle(resumable: false, failed: false), "下载")
         XCTAssertEqual(update.primaryTitle(resumable: false, failed: false), "更新")
-        XCTAssertEqual(update.primaryTitle(resumable: true, failed: true), "继续")
+        XCTAssertEqual(update.primaryTitle(resumable: true, failed: true), "继续下载")
         XCTAssertEqual(update.primaryTitle(resumable: false, failed: true), "重试")
         XCTAssertEqual(claude.primaryTitle(resumable: false, failed: true), "重试")
         XCTAssertEqual(SetupScreenSpec.cancelTitle, "取消")
@@ -357,6 +478,37 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(claude.title, fresh.title)
         XCTAssertEqual(fresh.autoAction, .downloadBase)
         XCTAssertEqual(claude.autoAction, .downloadClaude)
+        // Issue #24/#52 (decided by the author): a cancelled runtime download reads the same on the page
+        // and in the runtime sheet, never resumes by itself, and offers 「继续下载」 / 「重新下载」 by resume point.
+        for surface in Surface.allCases {
+            let paused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "\(surface.rawValue)-1024" })
+            XCTAssertEqual(paused.spec.title, "运行环境下载已暂停", surface.rawValue)
+            XCTAssertEqual(paused.spec.autoAction, .none, surface.rawValue)
+            XCTAssertEqual(paused.buttons.primaryTitle, "重新下载", surface.rawValue)
+            XCTAssertEqual(paused.buttons.primaryTitleResumable, "继续下载", surface.rawValue)
+        }
+        // Dropping the resume point keeps the pause: it only drops the record (the next download starts from zero) and
+        // never deletes files in the shared temporary directory; the user starts the download again.
+        let officialURL = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        let officialSHA = String(repeating: "a", count: 64)
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                              officialURL: officialURL, officialSHA256: officialSHA, onInstalled: { _ in })
+        setup.startDownload(resume: false)
+        setup.cancel()
+        setup.discardResume()
+        XCTAssertTrue(setup.downloadPaused)
+        XCTAssertFalse(setup.isWorking)
+
+        // Official-only source (#48): the shipped pin can download, a build without one cannot (the view shows why);
+        // an unknown resume offset says so instead of 0 MB (#62).
+        let shipped = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), officialURL: OfficialBaseFixture.url,
+                                officialSHA256: OfficialBaseFixture.sha256, onInstalled: { _ in })
+        XCTAssertNil(shipped.downloadProblem)
+        let unpinned = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                                 officialURL: "", officialSHA256: nil, onInstalled: { _ in })
+        XCTAssertNotNil(unpinned.downloadProblem)
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在继续下载…", detail: BaseSetup.confirmingResumeProgressText),
+                       BaseSetup.confirmingResumeProgressText)
         XCTAssertEqual(BaseManifest.required, [.shareBind, .netmodeDHCP, .displayScale, .claudeCache])
     }
 }

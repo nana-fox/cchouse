@@ -50,7 +50,7 @@ pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; }
 blocked() { printf 'BLOCKED %s\n' "$*"; }
 timeout_run() { :; }
-list_state() { printf '在线\n'; }
+list_state() { printf '%s\n' "${FAKE_PHASE:-online}"; }
 guest_on() {
   case "$*" in
     *"ip -4"*) printf '10.98.1.10\n' ;;
@@ -73,6 +73,8 @@ if ! grep -q '^PASS .*经本机网络出网' <<<"$result" || grep -q '^\(FAIL\|B
   echo 'Issue #5: equivalent VZNAT/host egress did not pass' >&2
   exit 1
 fi
+result="$(FAKE_PHASE=offline run_l2_host_direct "$(host_exit_ip)")"
+grep -q '^FAIL .*状态不为 online' <<<"$result"
 result="$(FAKE_GUEST_EXIT=8.8.8.8 run_l2_host_direct "$(host_exit_ip)")"
 grep -q '^FAIL .*出口不一致' <<<"$result"
 export FAKE_NO_DIRECT=1

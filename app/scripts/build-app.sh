@@ -24,6 +24,10 @@ CRATE_HDR="$ROOT/rust/cch-gateway/include/cch_gateway.h"
 swift_build=(swift build -c release --arch arm64)
 if [ "${1:-}" = --release ]; then
   swift_build+=(--force-resolved-versions -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
+  if [ -n "${CCH_RELEASE_VERSION:-}" ]; then
+    [[ "$CCH_RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] ||
+      die 'invalid release version override'
+  fi
   [ "$#" -eq 1 ] || die 'usage: build-app.sh [--release]'
   [ -n "${CCH_GATEWAY_LIB_DIR:-}" ] || die 'release build requires an explicit Rust artifact directory'
   marker="${CCH_RELEASE_BUILD_MARKER:-}"
@@ -59,12 +63,17 @@ git_commit="$(git -C "$ROOT" rev-parse --verify HEAD)"
 cd "$APP_DIR"
 "${swift_build[@]}"
 BIN="$("${swift_build[@]}" --show-bin-path)"
+# Test-only switches (#if DEBUG) must not reach the shipped binary.
+bash "$ROOT/scripts/check-release-test-hooks.sh" "$BIN/cchouse"
 
 OUT="$APP_DIR/build/cchouse.app"
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin"
 cp "$BIN/cchouse" "$OUT/Contents/MacOS/cchouse"
 cp "$APP_DIR/Resources/Info.plist" "$OUT/Contents/Info.plist"
+if [ "${1:-}" = --release ] && [ -n "${CCH_RELEASE_VERSION:-}" ]; then
+  /usr/bin/plutil -replace CFBundleShortVersionString -string "$CCH_RELEASE_VERSION" "$OUT/Contents/Info.plist"
+fi
 /usr/bin/plutil -replace CCHGitCommit -string "$git_commit" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXrayVersion -string "$XRAY_VERSION" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXraySHA256 -string "$XRAY_SHA256" "$OUT/Contents/Info.plist"

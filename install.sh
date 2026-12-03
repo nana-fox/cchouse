@@ -167,6 +167,7 @@ bin="$HOME/.local/bin"
 link="$bin/cch"
 cli_path=cchouse.app/Contents/Resources/bin/cch
 bundled="$applications/$cli_path"
+cli_installed=no
 # Use macOS's system Perl to walk directory descriptors without following symlinks.
 if /usr/bin/perl - "$HOME" "$bundled" "$system_applications/$cli_path" "$HOME/Applications/$cli_path" <<'PERL'
 use strict;
@@ -231,7 +232,7 @@ if ($restored) {
 exit 2;
 PERL
 then
-  :
+  cli_installed=yes
 else
   case "$?" in
     2) note "已保留现有 ${link}。若要使用这一版的 cch，请先检查现有入口再重试。" ;;
@@ -300,27 +301,29 @@ hdiutil detach "$mountpoint" >/dev/null 2>&1 || die '无法卸载安装镜像。
 mounted=no
 printf 'cchouse %s 已安装到 %s\n' "$version" "$target"
 path_hint=no
-case ":${PATH:-}:" in
-  *":$bin:"*) ;;
-  *)
-    path_hint=yes
-    if answer=$(
-      {
-        printf '%s ' '是否将 ~/.local/bin 加入 ~/.zprofile，以便直接运行 cch？[Y/n]' >&3 &&
-          IFS= read -r reply <&3 && printf '%s' "$reply"
-      } 2>/dev/null 3<>/dev/tty
-    ); then
-      case "$answer" in
-        ''|y|Y)
-          if add_login_path 2>/dev/null; then
-            path_hint=no
-            note '已确认 ~/.zprofile 中的 PATH 设置。请打开新的终端窗口运行 cch。'
-          else
-            note '无法安全更新 ~/.zprofile。'
-          fi ;;
-      esac
-    fi ;;
-esac
+if [ "$cli_installed" = yes ]; then
+  case ":${PATH:-}:" in
+    *":$bin:"*) ;;
+    *)
+      path_hint=yes
+      if answer=$(
+        {
+          printf '%s ' '是否将 ~/.local/bin 加入 ~/.zprofile，以便直接运行 cch？[Y/n]' >&3 &&
+            IFS= read -r reply <&3 && printf '%s' "$reply"
+        } 2>/dev/null 3<>/dev/tty
+      ); then
+        case "$answer" in
+          ''|y|Y)
+            if add_login_path 2>/dev/null; then
+              path_hint=no
+              note '已确认 ~/.zprofile 中的 PATH 设置。请打开新的终端窗口运行 cch。'
+            else
+              note '无法安全更新 ~/.zprofile。'
+            fi ;;
+        esac
+      fi ;;
+  esac
+fi
 open_status=0
 if ! app_is_running; then
   open "$target" || { open_status=1; note '已安装，但无法自动打开 App。'; }

@@ -126,6 +126,49 @@ final class CommandTests: XCTestCase {
         XCTAssertTrue(s.contains("离线"), s)
     }
 
+    func testNoDefaultAccountDistinguishesEmptyList() throws {
+        // Fresh environment (0 accounts): guide user to open cchouse, set up runtime, and create the first account.
+        let emptyResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 0)))
+        XCTAssertNil(emptyResp.account)
+        XCTAssertEqual(emptyResp.accountCount, 0)
+        let emptyClaude = DefaultAccountHint.forClaude(accountCount: emptyResp.accountCount)
+        XCTAssertTrue(emptyClaude.contains("还没有账号"), emptyClaude)
+        XCTAssertTrue(emptyClaude.contains("cchouse"), emptyClaude)
+        XCTAssertTrue(emptyClaude.contains("运行环境"), emptyClaude)
+        XCTAssertFalse(emptyClaude.contains("cch use"), emptyClaude)
+        let emptyUse = DefaultAccountHint.forUse(accountCount: emptyResp.accountCount)
+        XCTAssertTrue(emptyUse.contains("还没有账号"), emptyUse)
+        XCTAssertFalse(emptyUse.contains("cch use"), emptyUse)
+
+        // Existing accounts without default (or older app without account_count): keep existing guidance.
+        let existingResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 2)))
+        XCTAssertEqual(existingResp.accountCount, 2)
+        XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: existingResp.accountCount),
+                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+        XCTAssertEqual(DefaultAccountHint.forUse(accountCount: existingResp.accountCount),
+                       "尚未设置默认账号。用 cch use <账号> 设置。")
+        XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: nil),
+                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+    }
+
+    func testStartFormatReflectsOfflineState() throws {
+        // ControlServer already replies with {"ok":true,"state":"offline"} for offline accounts.
+        let offlineLine = ControlResponse.ok(["state": AccountPhase.offline.rawValue])
+        let parsedOffline = try XCTUnwrap(ControlResponse.parse(offlineLine))
+        XCTAssertEqual(parsedOffline.state, .offline)
+        let offlineOut = StartFormat.render(id: id("qa-offline"), state: parsedOffline.state)
+        XCTAssertEqual(offlineOut, "qa-offline 已启动 · 未联网")
+        XCTAssertFalse(offlineOut.contains("在线"), offlineOut)
+
+        let onlineLine = ControlResponse.ok(["state": AccountPhase.online.rawValue])
+        let parsedOnline = try XCTUnwrap(ControlResponse.parse(onlineLine))
+        XCTAssertEqual(parsedOnline.state, .online)
+        XCTAssertEqual(StartFormat.render(id: id("cc01"), state: parsedOnline.state), "cc01 在线")
+
+        XCTAssertEqual(StartFormat.render(id: id("work"), state: .pausedDisconnected), "work 已暂停联网")
+        XCTAssertEqual(StartFormat.render(id: id("legacy"), state: nil), "legacy 已开机")
+    }
+
     func testUnsharedCwdNotice() {
         XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在账号环境的家目录（~）运行")
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
@@ -171,6 +214,28 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(try ControlRequest.parse(retry.line()).get(),
                        .attach(id("cc01"), cols: 80, rows: 24, cwd: nil, exec: ["claude", "-c"], share: .skip))
         XCTAssertEqual(SharePrompt.reply("y", identity: identity), .allow(identity))
+    }
+
+    func testCandidateSocketRequiresExpectedPeerPID() throws {
+        let path = "/tmp/cch-peer-\(UUID().uuidString)"
+        defer { unlink(path) }
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { close(listener) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(path.utf8) + [0]
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listener, 2), 0)
+        XCTAssertNoThrow(try ControlConnection.open(candidates: [path], expectedPeerPID: getpid()))
+        XCTAssertThrowsError(try ControlConnection.open(candidates: [path], expectedPeerPID: getpid() + 1))
     }
 
     /// `folder_unshared` becomes a typed error carrying what `cch` needs to ask and retry.

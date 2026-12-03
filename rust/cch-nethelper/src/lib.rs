@@ -5,6 +5,7 @@ mod dial_ip;
 mod dns_probe;
 mod host_route;
 mod probe;
+mod probe_race;
 mod strict_json;
 mod uri;
 mod xray_diagnostic;

@@ -44,7 +44,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private var attempt = 0
     private var decoder = PTYFrameDecoder()
     private var size = (cols: 120, rows: 36)
-    /// Typed into the next session once it opens (`run` before the PTY is up). Internal for tests.
+    /// Typed into the next session once it opens. Internal for tests.
     private(set) var pendingInput: Data?
 
     lazy var view: TerminalView = {
@@ -112,12 +112,15 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         }
     }
 
-    /// Types `command` + Enter into the shell (「在终端中登录」 runs `claude`): now if the session is
-    /// live, else as soon as it opens. Ctrl-U first clears anything half-typed on the prompt.
-    func run(_ command: String) {
-        guard runtime?.lifecycleRefusal == nil else { return }
-        let bytes = Data(("\u{15}" + command + "\r").utf8)
-        if isLive { write(.data(bytes)) } else { pendingInput = bytes }
+    /// Tests simulate a vsock connection that has yet to complete.
+    func markConnectingForTests() { connecting = true }
+
+    /// Queue the first login command only before a PTY connection exists or begins (#17).
+    /// Ctrl-U clears the fresh shell prompt before the command is entered.
+    func queueCommandForNewSession(_ command: String) -> Bool {
+        guard !isLive, !connecting, runtime?.lifecycleRefusal == nil else { return false }
+        pendingInput = Data(("\u{15}" + command + "\r").utf8)
+        return true
     }
 
     private func handle(_ f: PTYFrame) {

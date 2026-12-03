@@ -5,7 +5,7 @@ import XCTest
 final class NodeWizardProbeTests: XCTestCase {
     private let endpoint = ProxyProbe.Endpoint(ipv4: "127.0.0.1", port: 1)
 
-    func testWizardBudgetDoesNotChangeRuntimeProbe() throws {
+    func testWizardUsesFifteenSecondsAndRuntimeSharesTwentySeconds() throws {
         try withHelper(replies: ["ok", "ok", "ok", "upstream_connect_failed", "ok"]) { helper, calls in
             let wizard = NodeWizard.probe(for: endpoint)
             _ = try NodeWizard.checkConnectivity(probe: wizard, helper: helper)
@@ -14,7 +14,7 @@ final class NodeWizardProbeTests: XCTestCase {
             XCTAssertThrowsError(try ProxyProbe(proxy: endpoint).run(helper: helper))
             let actual = try readCalls(calls)
             XCTAssertEqual(actual.map(\.command), ["probe-exit", "probe-exit", "probe-dns", "probe"])
-            XCTAssertEqual(actual.map(\.timeout), [15_000, 15_000, 15_000, 10_000])
+            XCTAssertEqual(actual.map(\.timeout), [15_000, 15_000, 15_000, 20_000])
         }
     }
 

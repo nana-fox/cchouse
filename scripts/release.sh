@@ -2,10 +2,14 @@
 # The only cchouse App release entry point.
 set -euo pipefail
 umask 077
+started=$SECONDS
+started_at="$(date -u +%FT%TZ)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
+  echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
+  echo '       [--tier heavy] [--evidence-timeout SECONDS (default 3600)]'
   echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR --notes-file FILE'
 }
 
@@ -14,10 +18,10 @@ case "$1" in -h|--help) usage; exit 0 ;; esac
 version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
-mode="" out="" evidence="" notes="" wait_for_m1=no
+mode="" out="" evidence="" notes="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --dry-run|--publish)
+    --dry-run|--publish|--resume|--abort)
       [ -z "$mode" ] || die 'select one release mode'
       mode="$1"; shift ;;
     --out|--m1-evidence|--notes-file)
@@ -25,10 +29,21 @@ while [ "$#" -gt 0 ]; do
       case "$1" in --out) out="$2" ;; --m1-evidence) evidence="$2" ;; --notes-file) notes="$2" ;; esac
       shift 2 ;;
     --wait-for-m1) wait_for_m1=yes; shift ;;
+    --evidence-timeout)
+      [ "$#" -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]] || die '--evidence-timeout requires positive seconds'
+      evidence_timeout="$2"; shift 2 ;;
+    --tier)
+      [ "$#" -ge 2 ] && [ "$2" = heavy ] || die '--tier only accepts heavy'
+      requested_tier=heavy; shift 2 ;;
     *) die "unknown option: $1" ;;
   esac
 done
 mode="${mode:---dry-run}"
+recovery=no publish=yes
+case "$mode" in
+  --dry-run) publish=no ;;
+  --resume|--abort) recovery=yes ;;
+esac
 case "$out" in ''|/*) ;; *) out="$PWD/$out" ;; esac
 case "$evidence" in ''|/*) ;; *) evidence="$PWD/$evidence" ;; esac
 case "$notes" in ''|/*) ;; *) notes="$PWD/$notes" ;; esac
@@ -37,6 +52,7 @@ cd "$ROOT"
 . "$ROOT/scripts/dmg-package.sh"
 repo=nana-fox/cchouse
 ref="refs/tags/$tag"
+promotion_ref=refs/notes/cchouse-latest-lock
 gh_release() { gh release "$@" --repo "github.com/$repo"; }
 remote_tag() { git ls-remote --exit-code --tags --refs origin "$ref"; }
 sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
@@ -66,8 +82,8 @@ verify_latest_version() {
   latest="$(gh api --hostname github.com "repos/$repo/releases/latest" --jq .tag_name)" ||
     die 'unable to determine current Latest release'
   [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid current Latest release tag'
-  python3 -I -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("."))) < tuple(map(int, sys.argv[2].split("."))))' \
-    "$version" "${latest#v}" || die 'candidate version is older than current Latest'
+  python3 -I -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("."))) <= tuple(map(int, sys.argv[2].split("."))))' \
+    "$version" "${latest#v}" || die 'candidate version must be strictly newer than current Latest'
 }
 verify_release_checkout() {
   local status head
@@ -78,23 +94,30 @@ verify_release_checkout() {
 }
 verify_release_checkout
 source_plist="$ROOT/app/Resources/Info.plist"
-[ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
 [ "$(plist "$source_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die "Info.plist bundle identifier must be $release_bundle_id"
 
 identity=- profile="" suffix=-dev ci_run="" make_latest=true
 prerelease=()
 if [[ "$version" = *-* ]]; then prerelease=(--prerelease); make_latest=false; fi
+private_dir() {
+  [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%Lp:%u' "$1")" = "700:$(id -u)" ]
+}
 if [ "$mode" = --publish ]; then
   [ "$wait_for_m1" = yes ] || die '--publish requires --wait-for-m1'
-  [ -t 0 ] || die '--wait-for-m1 requires an interactive terminal'
   [ -n "$notes" ] || die '--publish requires --notes-file'
-  [ -n "$evidence" ] && [ -d "$evidence" ] && [ ! -L "$evidence" ] &&
-    [ "$(stat -f '%Lp:%u' "$evidence")" = "700:$(id -u)" ] ||
+  private_dir "$evidence" ||
     die '--publish requires a private M1 evidence directory (mktemp -d)'
   [ -z "${CCH_ALLOW_ADHOC+x}" ] || die 'CCH_ALLOW_ADHOC is forbidden for releases'
-  identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}" suffix=""
+  identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}"
   check_signing_identity "$identity"
   [ -n "$profile" ] || die 'NOTARY_PROFILE is required'
+else
+  [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
+    { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
+    die 'resume and abort use the saved evidence, notes and tier'
+fi
+if [ "$publish" = yes ]; then
+  suffix=""
   command -v gh >/dev/null || die 'gh is required for publishing'
   host=github.com
   for remote in "$(git remote get-url --all origin)" "$(git remote get-url --push --all origin)"; do
@@ -103,6 +126,8 @@ if [ "$mode" = --publish ]; then
       *) die "origin must point to github.com/$repo" ;;
     esac
   done
+fi
+if [ "$mode" = --publish ]; then
   if git show-ref --verify --quiet "$ref"; then
     die "local tag already exists: $tag"
   else
@@ -113,64 +138,128 @@ if [ "$mode" = --publish ]; then
   else
     [ "$?" -eq 2 ] || die "unable to check remote tags for $tag"
   fi
-  ci_run="$(verify_ci)"
-  verify_latest_version
-else
-  [ -z "$evidence" ] && [ "$wait_for_m1" = no ] || die 'M1 evidence options require --publish'
 fi
 
 if [ -n "$notes" ] && { [ ! -f "$notes" ] || ! LC_ALL=C grep -q '[^[:space:]]' "$notes"; }; then
   die '--notes-file must be a non-empty text file'
 fi
-bash "$ROOT/scripts/privacy-audit.sh" || die 'worktree privacy audit failed'
 out="${out:-$ROOT/app/build/releases/$tag$suffix}"
 out="${out%/}"
 mkdir -p "$(dirname "$out")"
 out="$(cd "$(dirname "$out")" && pwd -P)/$(basename "$out")"
-[ ! -e "$out" ] && [ ! -L "$out" ] || die "output directory already exists: $out"
-lock="$out.lock"
-mkdir "$lock" || die 'another release is using the output directory'
-work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no
+lock=""
+if [ "$recovery" = yes ]; then
+  private_dir "$out" || die 'resume and abort require the original private output directory'
+else
+  [ ! -e "$out" ] && [ ! -L "$out" ] || die "output directory already exists: $out"
+fi
+if [ "$publish" = no ]; then
+  lock="$out.lock"
+  mkdir "$lock" || die 'another release is using the output directory'
+fi
+work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
+locked_promotion=no published_now=no checkpoint_ready=no
+release_log="" phase=preflight phase_start=$started phase_times=""
+lock_candidate() {
+  # Bash keeps the directory descriptor open after the Python child takes the lease.
+  exec 9<"$out"
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' ||
+    die 'another release is using the output directory'
+  placed=yes
+}
+finish_phase() {
+  local elapsed=$((SECONDS - phase_start))
+  printf '%s END %s %ss\n' "$(date -u +%FT%TZ)" "$phase" "$elapsed" >>"$release_log" || return 1
+  phase_times="${phase_times:+$phase_times, }$phase ${elapsed}s"
+}
+begin_phase() {
+  finish_phase
+  phase="$1" phase_start=$SECONDS
+  printf '%s START %s\n' "$(date -u +%FT%TZ)" "$phase" >>"$release_log"
+}
+classify_release() {
+  local args=(--head "$commit")
+  if [ -n "$requested_tier" ]; then args+=(--tier heavy); fi
+  bash "$ROOT/scripts/release-tier.sh" "${args[@]}"
+}
+verify_tier_baseline() {
+  [ "$(classify_release)" = "$classification" ] || die 'public release baseline changed during acceptance'
+}
 # Filter the GitHub response by tag with gh's jq. The marker lets rollback identify the draft it owns
 # even if the create request succeeded remotely and its response never arrived.
 release_rows() {
   gh api --hostname github.com --paginate "repos/$repo/releases?per_page=100" \
     --jq ".[] | select(.tag_name == \"$tag\") | [.id, .draft, ((.body // \"\") | contains(\"$marker\"))] | @tsv"
 }
-rollback() {
-  local row id draft owned remote rc
-  if [ "$release_attempted" = yes ]; then
-    row="$(release_rows)" || return 1
-    if [ -n "$row" ]; then
-      [[ "$row" != *$'\n'* ]] || return 1
-      IFS=$'\t' read -r id draft owned <<<"$row"
-      if [ "$owned" = true ]; then
-        [[ "$id" =~ ^[0-9]+$ ]] || return 1
-        # A lost response from promotion can leave a fully verified public release.
-        # Keep its attachments and tag intact.
-        if [ "$draft" = false ]; then
-          echo "release: verified $tag is already public" >&2
-          return 0
-        fi
-        [ "$draft" = true ] || return 1
-        gh api --hostname github.com --method DELETE "repos/$repo/releases/$id" || return 1
-      fi
-    fi
-  fi
-  if remote="$(remote_tag)"; then
-    if [ "$remote" = "$tag_oid"$'\t'"$ref" ]; then
-      git push --no-follow-tags --force-with-lease="$ref:$tag_oid" origin ":$ref" || return 1
+release_asset_names() {
+  gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[].name'
+}
+verify_asset_set() {
+  local listed
+  listed="$(release_asset_names "$1")" || return 1
+  [ "$(LC_ALL=C sort <<<"$listed")" = "$(printf '%s\n' "$name" SHA256SUMS | LC_ALL=C sort)" ]
+}
+verify_published_assets() {
+  local listed expected
+  listed="$(gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[] | [.name, .digest, .state] | @tsv')" ||
+    return 1
+  expected="$(printf '%s\tsha256:%s\tuploaded\n' "$name" "$digest" SHA256SUMS "$(sha256 "$out/SHA256SUMS")" |
+    LC_ALL=C sort)" || return 1
+  [ "$(LC_ALL=C sort <<<"$listed")" = "$expected" ]
+}
+remote_promotion_lock() { git ls-remote --exit-code --refs origin "$promotion_ref"; }
+unlock_promotion() {
+  local remote rc
+  if remote="$(remote_promotion_lock)"; then
+    if [ "$remote" = "$tag_oid"$'\t'"$promotion_ref" ]; then
+      git push --no-follow-tags --force-with-lease="$promotion_ref:$tag_oid" origin ":$promotion_ref" || return 1
     fi
   else
     rc=$?
     [ "$rc" -eq 2 ] || return 1
   fi
-  if [ "$(git rev-parse --verify "$ref" 2>/dev/null)" = "$tag_oid" ]; then
+}
+rollback() {
+  local row id draft owned remote rc local_oid asset item
+  if remote="$(remote_tag)"; then
+    [ -n "$tag_oid" ] && [ "$remote" = "$tag_oid"$'\t'"$ref" ] || return 1
+  else
+    rc=$?
+    [ "$rc" -eq 2 ] || return 1
+    remote=""
+  fi
+  if [ "$release_attempted" = yes ]; then
+    row="$(release_rows)" || return 1
+    if [ -n "$row" ]; then
+      [[ "$row" != *$'\n'* ]] || return 1
+      IFS=$'\t' read -r id draft owned <<<"$row"
+      [[ "$id" =~ ^[0-9]+$ && "$owned" = true && -n "$remote" ]] || return 1
+      asset="$(release_asset_names "$id")" || return 1
+      while IFS= read -r item; do
+        case "$item" in ''|"$name"|SHA256SUMS) ;; *) return 1 ;; esac
+      done <<<"$asset"
+      if [ "$draft" = false ]; then
+        verify_published_assets "$id" || return 1
+        echo "release: verified $tag is already public" >&2
+        promoted=yes
+        return 0
+      fi
+      [ "$draft" = true ] || return 1
+      gh api --hostname github.com --method DELETE "repos/$repo/releases/$id" || return 1
+    fi
+  fi
+  if [ -n "$remote" ]; then
+    git push --no-follow-tags --force-with-lease="$ref:$tag_oid" origin ":$ref" || return 1
+  fi
+  local_oid="$(git rev-parse --verify "$ref" 2>/dev/null)" || local_oid=""
+  if [ -n "$local_oid" ]; then
+    [ "$local_oid" = "$tag_oid" ] || return 1
     git update-ref -d "$ref" "$tag_oid" || return 1
   fi
 }
+
 cleanup() {
-  local status=$?
+  local status=$? mounts
   trap '' HUP INT TERM
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
@@ -184,103 +273,277 @@ cleanup() {
       status=1
     fi
   fi
+  if [ "$locked_promotion" = yes ] && ! unlock_promotion; then
+    echo "release: Latest lock retained for $tag; run --resume or --abort" >&2
+    status=1
+  fi
   if [ -n "$mnt" ]; then
-    if hdiutil detach "$mnt" -quiet; then mnt=""; else
+    if hdiutil detach "$mnt" -quiet; then
+      mnt=""
+    elif mounts="$(mount)" && [[ "$mounts" != *" on $mnt ("* && "$mounts" != *" on /private$mnt ("* ]]; then
+      mnt=""
+    else
       echo "release: could not detach $mnt" >&2
       status=1
     fi
   fi
   if [ -z "$mnt" ] && [ -n "$work" ]; then rm -rf -- "$work" || status=1; fi
   if [ -z "$mnt" ] && [ -n "$build_work" ]; then rm -rf -- "$build_work" || status=1; fi
-  rmdir "$lock" || status=1
+  if [ -n "$release_log" ]; then
+    finish_phase || status=1
+    local elapsed=$((SECONDS - started))
+    printf '%s TOTAL %ss (%s) status=%s\n' "$(date -u +%FT%TZ)" "$elapsed" "$phase_times" "$status" >>"$release_log" || status=1
+    if [ "$placed" = yes ]; then
+      if [ -e "$out/release.log" ]; then
+        if cat "$release_log" >>"$out/release.log"; then rm -f -- "$release_log"; release_log="$out/release.log"; else status=1; fi
+      elif mv "$release_log" "$out/release.log"; then release_log="$out/release.log"
+      else status=1; fi
+    fi
+    echo "Release log: $release_log"
+    if [ "$published_now" = yes ]; then
+      printf '| %s | %s | %ss | %s |\n' "$tag" "$tier" "$elapsed" "$phase_times" >>"$ROOT/docs/releases/耗时.md" ||
+        { echo 'release: published successfully, but failed to record release timing' >&2; status=1; }
+    fi
+  fi
+  if [ "$status" -ne 0 ] && [ "$checkpoint_ready" = yes ] && [ "$promoted" = no ]; then
+    printf 'Candidate retained. Resume with: %q %q --resume --out %q\n' "$ROOT/scripts/release.sh" "$tag" "$out" >&2
+  fi
+  if [ -n "$lock" ]; then rmdir "$lock" || status=1; fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
-work="$(mktemp -d "$(dirname "$out")/cch-release.XXXXXX")"
-marker="cchouse-release-$(basename "$work")-$commit"
-draft_notes="$work/release-notes.md"
-if [ -n "$notes" ]; then
-  cp "$notes" "$draft_notes"
-  LC_ALL=C grep -q '[^[:space:]]' "$draft_notes" || die '--notes-file must be a non-empty text file'
-  bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
-  printf '\n\n<!-- %s -->\n' "$marker" >>"$draft_notes"
-fi
-artifacts="$work/candidate"
-mkdir "$artifacts"
+release_log="$(mktemp "$out.release.XXXXXX")"
+printf '%s START %s (%s %s)\n' "$started_at" "$phase" "$tag" "$mode" >"$release_log"
 name="cchouse-$tag-arm64$suffix.dmg"
+work="$(mktemp -d "$(dirname "$out")/cch-release.XXXXXX")"
+if [ "$recovery" = yes ]; then
+  artifacts="$out"
+  lock_candidate
+  state="$out/release-state"
+  [ -f "$state" ] && [ ! -L "$state" ] || die 'output has no verified candidate to resume'
+  {
+    IFS= read -r saved_tag
+    IFS= read -r saved_commit
+    IFS= read -r digest
+    IFS= read -r marker
+    IFS= read -r classification
+    IFS= read -r requested_tier
+    IFS= read -r rust_version
+    IFS= read -r cargo_pin
+    IFS= read -r evidence
+  } <"$state"
+  [ "$saved_tag" = "$tag" ] && [ "$saved_commit" = "$commit" ] || die 'checkpoint requires its original version and commit'
+  [[ "$digest" =~ ^[a-f0-9]{64}$ && "$marker" =~ ^cchouse-release-cch-release\.[a-zA-Z0-9]{6}-$commit$ ]] ||
+    die 'invalid release checkpoint'
+  [ ! -e "$out/release-aborted" ] || die 'this release has already been aborted'
+  checkpoint_ready=yes
+else
+  classification="$(classify_release)"
+  marker="cchouse-release-$(basename "$work")-$commit"
+  artifacts="$work/candidate"
+fi
+tier="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tier"])' <<<"$classification")"
+case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
+printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
+tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
+if [ "$recovery" = yes ]; then
+  if [ -f "$out/tag-oid" ]; then tag_oid="$(cat "$out/tag-oid")"; fi
+  if git show-ref --verify --quiet "$ref"; then
+    local_oid="$(git rev-parse --verify "$ref")"
+    [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ] &&
+      { [ -z "$tag_oid" ] || [ "$tag_oid" = "$local_oid" ]; } || die 'local tag does not belong to this candidate'
+    tag_oid="$local_oid"
+  else
+    [ "$?" -eq 1 ] || die 'unable to check local tag'
+  fi
+  if [ -n "$tag_oid" ]; then [[ "$tag_oid" =~ ^[a-f0-9]{40}$ ]] || die 'invalid saved tag object ID'; fi
+  release_attempted=yes
+  if ! rollback; then
+    # Leave all remaining state for a later explicit retry.
+    tag_oid=""
+    die 'unable to reconcile the saved tag, draft and uploaded assets'
+  fi
+  if [ -n "$tag_oid" ]; then
+    unlock_promotion || die 'unable to release this candidate’s Latest lock'
+    rm -f -- "$out/tag-oid"
+  fi
+  tag_oid="" release_attempted=no
+  if [ "$promoted" = yes ]; then exit 0; fi
+  if [ "$mode" = --abort ]; then
+    touch "$out/release-aborted"
+    echo "Cleaned remote state for $tag. Private candidate kept in $out."
+    exit 0
+  fi
+  draft_notes="$work/release-notes.md"
+  cp "$out/release-notes.md" "$draft_notes"
+fi
+if [ "$tier" = heavy ]; then
+  [ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
+fi
+if [ "$publish" = yes ]; then
+  ci_run="$(verify_ci)"
+  verify_latest_version
+  if [ "$recovery" = yes ]; then verify_tier_baseline; fi
+fi
+bash "$ROOT/scripts/privacy-audit.sh" || die 'worktree privacy audit failed'
+if [ "$tier" = light ] || [ "$publish" = yes ]; then
+  previous_commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["previous_commit"])' <<<"$classification")"
+  [[ "$previous_commit" =~ ^[a-f0-9]{40}$ ]] || die 'publication requires a verified previous public App release'
+  git show "$previous_commit:app/Resources/Info.plist" >"$work/previous.plist"
+fi
+
+if [ "$recovery" = no ]; then
+  draft_notes="$work/release-notes.md"
+  if [ -n "$notes" ]; then
+    cp "$notes" "$draft_notes"
+    LC_ALL=C grep -q '[^[:space:]]' "$draft_notes" || die '--notes-file must be a non-empty text file'
+    bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
+    printf '\n\n<!-- %s -->\n' "$marker" >>"$draft_notes"
+  fi
+  if [ "$publish" = yes ]; then
+    mkdir "$out" || die 'another release is using the output directory'
+    lock_candidate
+    artifacts="$out"
+    cp "$draft_notes" "$out/release-notes.md"
+  else
+    mkdir "$artifacts"
+  fi
+fi
+if [ "$publish" = yes ]; then
+  bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
+  grep -Fxq "<!-- $marker -->" "$draft_notes" || die 'release notes do not match the saved release'
+fi
 dmg="$artifacts/$name"
-
-echo '== Clean Rust build'
 build_work="$(mktemp -d /tmp/cch-release-build.XXXXXX)"
-rust_target="$build_work/target"
-marker_file="$build_work/rust-build-start"
-touch "$marker_file"
-encoded_flags="$(printf '%s\037%s\037%s\037%s' '-Dwarnings' "--remap-path-prefix=$HOME=/home" "--remap-path-prefix=$ROOT=/src" "--remap-path-prefix=$build_work=/release")"
-export CARGO_PROFILE_RELEASE_STRIP=none
-export RUSTC="$(command -v rustc)"
-rust_version="$("$RUSTC" --version)"
-cargo_pin="$(sha256 "$ROOT/rust/Cargo.lock")"
-CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
-  --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins
-export CCH_GATEWAY_LIB_DIR="$rust_target/aarch64-apple-darwin/release"
-export CCH_RELEASE_BUILD_MARKER="$marker_file"
-export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
-export CCHOUSE_HOME="$build_work/test-home"
 
-echo '== Tests and privacy audit'
-bash "$ROOT/scripts/release-test-stage.sh"
-echo "== Fresh App build ($version)"
-bash "$ROOT/app/scripts/build-app.sh" --release
+if [ "$recovery" = no ]; then
+  begin_phase rust-build
+  echo '== Clean Rust build'
+  rust_target="$build_work/target"
+  marker_file="$build_work/rust-build-start"
+  touch "$marker_file"
+  encoded_flags="$(printf '%s\037%s\037%s\037%s' '-Dwarnings' "--remap-path-prefix=$HOME=/home" "--remap-path-prefix=$ROOT=/src" "--remap-path-prefix=$build_work=/release")"
+  export CARGO_PROFILE_RELEASE_STRIP=none
+  export RUSTC="$(command -v rustc)"
+  rust_version="$("$RUSTC" --version)"
+  cargo_pin="$(sha256 "$ROOT/rust/Cargo.lock")"
+  CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
+    --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins
+  export CCH_GATEWAY_LIB_DIR="$rust_target/aarch64-apple-darwin/release"
+  export CCH_RELEASE_BUILD_MARKER="$marker_file"
+  export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
+  export CCHOUSE_HOME="$build_work/test-home"
 
-echo '== Assemble and verify candidate DMG'
-package_dmg "$ROOT/app/build/cchouse.app" "$dmg" "$work/payload" "$identity" "$profile" verify_release_checkout
+  if [ "$tier" = heavy ] || [ "$mode" = --dry-run ]; then
+    begin_phase tests
+    echo '== Tests and privacy audit'
+    bash "$ROOT/scripts/release-test-stage.sh"
+  else
+    begin_phase clean
+    # The matching main push CI covers tests for light. Still discard all local build products.
+    swift package --package-path app clean
+    swift package --package-path cli clean
+  fi
+  begin_phase app-build
+  echo "== Fresh App build ($version)"
+  build_version=""
+  if [ "$tier" = light ]; then build_version="$version"; fi
+  CCH_RELEASE_VERSION="$build_version" bash "$ROOT/app/scripts/build-app.sh" --release
+
+  begin_phase package
+  echo '== Assemble and verify candidate DMG'
+  package_dmg "$ROOT/app/build/cchouse.app" "$dmg" "$work/payload" "$identity" "$profile" verify_release_checkout |
+    tee -a "$release_log"
+  digest="$(sha256 "$dmg")"
+  chmod a-w "$dmg"
+fi
+begin_phase image-check
 # The review sees the bytes produced after signing and, for publish, stapling.
-digest="$(sha256 "$dmg")"
-chmod a-w "$dmg"
+[ -f "$dmg" ] && [ ! -L "$dmg" ] && [ "$(sha256 "$dmg")" = "$digest" ] ||
+  die 'candidate DMG changed during acceptance'
 # Disk Arbitration can refuse mountpoints on external volumes even when the DMG is readable there.
 mountpoint="$build_work/mount"
 mkdir "$mountpoint"
-hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" -quiet ||
-  die 'could not mount the candidate DMG read-only'
 mnt="$mountpoint"
+hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mnt" -quiet ||
+  die 'could not mount the candidate DMG read-only'
 bundled_app="$mnt/cchouse.app"
 dmg_plist="$bundled_app/Contents/Info.plist"
 [ "$(plist "$dmg_plist" CFBundleShortVersionString)" = "$version" ] || die 'DMG contains a stale App version'
 [ "$(plist "$dmg_plist" CCHGitCommit)" = "$commit" ] || die 'DMG App commit does not match HEAD'
 [ "$(plist "$dmg_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die 'DMG App bundle identifier does not match'
 codesign --verify --deep --strict "$bundled_app"
-if [ "$mode" = --publish ]; then
+if [ "$publish" = yes ]; then
   codesign --verify -R="$release_requirement" "$bundled_app"
   codesign --verify -R="$release_requirement" "$dmg"
   xcrun stapler validate "$dmg"
   spctl --assess --type open --context context:primary-signature "$dmg"
 fi
-bash "$ROOT/scripts/release-smoke.sh" "$bundled_app" 2>&1 | tee "$artifacts/release-smoke.log"
+if [ "$tier" = heavy ] && [ "$recovery" = no ]; then
+  begin_phase base-smoke
+  bash "$ROOT/scripts/release-smoke.sh" "$bundled_app" 2>&1 | tee "$artifacts/release-smoke.log"
+fi
 cp "$dmg_plist" "$work/bundle.plist"
 hdiutil detach "$mnt" -quiet
 mnt=""
 
 printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
-acceptance=()
-if [ "$mode" = --publish ]; then
-  printf 'Write the M1 result, report and screenshots under %s, then press Return.\n' "$evidence" >&2
-  read -r || die 'M1 evidence review cancelled'
-  acceptance=(--team "$release_team_id" --evidence "$evidence" --ci-run "$ci_run" --report-out "$artifacts/m1-gate.md")
+if [ "$publish" = yes ] && [ "$recovery" = no ]; then
+  if [ "$tier" = heavy ]; then
+    evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
+    [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
+    python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
+      "$work/bundle.plist" "$work/previous.plist"
+    cp "$out/round.json" "$evidence/round.json"
+  else
+    evidence=""
+  fi
+  printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
+    "$rust_version" "$cargo_pin" "$evidence" >"$work/release-state"
+  mv "$work/release-state" "$out/release-state"
+  checkpoint_ready=yes
+fi
+acceptance=(--tier "$tier")
+if [ "$publish" = yes ]; then
+  acceptance+=(--team "$release_team_id" --ci-run "$ci_run" --wait-timeout "$evidence_timeout")
+fi
+if [ "$tier" = light ]; then
+  begin_phase base-smoke
+  smoke_dir="$work/smoke"
+  mkdir "$smoke_dir"
+  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" --previous-plist "$work/previous.plist" \
+    --receipt "$smoke_dir/release-smoke.json" 2>&1 | tee "$artifacts/release-smoke.log"
+  acceptance+=(--evidence "$smoke_dir" --previous-plist "$work/previous.plist" --report-out "$work/light-receipt.json")
+elif [ "$publish" = yes ]; then
+  acceptance+=(--evidence "$evidence" --previous-plist "$work/previous.plist" \
+    --round-file "$out/round.json" --report-out "$work/m1-gate.md")
+fi
+begin_phase acceptance
+if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
+  printf 'Waiting for heavy evidence in %s (timeout %ss).\n' "$evidence" "$evidence_timeout" >&2
 fi
 [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
 python3 -I "$ROOT/scripts/release-acceptance.py" --plist "$work/bundle.plist" --commit "$commit" \
   --dmg "$name" --digest "$digest" --rust "$rust_version" --cargo-lock "$cargo_pin" \
-  "${acceptance[@]:+"${acceptance[@]}"}" >"$artifacts/release-acceptance.json"
+  "${acceptance[@]}" >"$work/release-acceptance.json"
+[ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
+if [ -f "$work/light-receipt.json" ]; then mv "$work/light-receipt.json" "$artifacts/release-smoke.json"; fi
+if [ -f "$work/m1-gate.md" ]; then mv "$work/m1-gate.md" "$artifacts/m1-gate.md"; fi
+mv "$work/release-acceptance.json" "$artifacts/release-acceptance.json"
 printf '%s  %s\n' "$digest" "$name" >"$artifacts/SHA256SUMS"
 verify_release_checkout
-[ ! -e "$out" ] && [ ! -L "$out" ] || die 'output directory already exists'
-mv "$artifacts" "$out"
+if [ "$publish" = no ]; then
+  [ ! -e "$out" ] && [ ! -L "$out" ] || die 'output directory already exists'
+  mv "$artifacts" "$out"
+  placed=yes
+fi
 
-if [ "$mode" = --publish ]; then
-  assets=("$name" SHA256SUMS release-smoke.log release-acceptance.json m1-gate.md)
+if [ "$publish" = yes ]; then
+  begin_phase draft-upload
+  assets=("$name" SHA256SUMS)
   # Capture the digest of each verified attachment before passing paths to gh.
   expected=() paths=() patterns=()
   for asset in "${assets[@]}"; do
@@ -295,10 +558,12 @@ if [ "$mode" = --publish ]; then
   [ "$checked_ci" = "$ci_run" ] || die 'CI run changed during acceptance'
   verify_latest_version
   verify_release_checkout
-  tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
+  verify_tier_baseline
   tag_attempted=yes
   git tag -a "$tag" "$commit" --no-sign -m "$tag_message"
   tag_oid="$(git rev-parse --verify "$ref")"
+  printf '%s\n' "$tag_oid" >"$work/tag-oid"
+  mv "$work/tag-oid" "$out/tag-oid"
   git push --no-follow-tags --force-with-lease="$ref:" origin "$ref:$ref"
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote annotated tag does not match'
   release_attempted=yes
@@ -306,6 +571,8 @@ if [ "$mode" = --publish ]; then
   row="$(release_rows)" || die 'unable to locate release draft'
   IFS=$'\t' read -r id draft owned <<<"$row"
   [[ "$row" != *$'\n'* && "$id" =~ ^[0-9]+$ && "$draft" = true && "$owned" = true ]] || die 'unable to identify owned release draft'
+  begin_phase draft-readback
+  verify_asset_set "$id" || die 'draft asset set must contain only the DMG and SHA256SUMS'
   mkdir "$work/downloads"
   gh_release download "$tag" --dir "$work/downloads" "${patterns[@]}"
   for i in "${!assets[@]}"; do
@@ -313,14 +580,23 @@ if [ "$mode" = --publish ]; then
     [ "$(sha256 "$work/downloads/$asset")" = "${expected[$i]}" ] || die "downloaded $asset SHA-256 mismatch"
   done
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
-  verify_latest_version
   remote_notes="$(gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
     die 'unable to read back draft release notes'
   [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
+  verify_asset_set "$id" || die 'draft asset set changed on readback'
+  verify_tier_baseline
+  begin_phase promotion
+  if [ "$make_latest" = true ]; then
+    # Serialize only the final Latest read and update, across hosts, using a compare-and-create ref.
+    locked_promotion=yes
+    git push --no-follow-tags --force-with-lease="$promotion_ref:" origin "$tag_oid:$promotion_ref" ||
+      die 'another release holds the Latest promotion lock or the lock request failed'
+    verify_latest_version
+  fi
   if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent; then
     [ "$(release_rows)" = "$id"$'\tfalse\ttrue' ] || die 'unable to publish verified draft'
   fi
-  promoted=yes
+  promoted=yes published_now=yes
   echo "published verified DMG $out/$name ($commit)"
 else
   echo "dry-run verified DMG $out/$name ($commit)"

@@ -1,10 +1,4 @@
-use std::{
-    future::{Future, pending},
-    io,
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::pending, io, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use smoltcp::wire::Icmpv4DstUnreachable;
@@ -15,11 +9,13 @@ use tokio::{
 };
 
 use crate::{
+    activity::{Activity, Stream},
     addressing::Addressing,
     classify::{self, Echo, TcpSegment, Udp, UdpService, Verdict},
     config::{LinkSpec, ProxyConfig},
     core::{FlowId, LinkCore},
     dns,
+    health::{self, DialLimiter, Health, Timing},
     link::{Frame, FrameLink, FrameSource},
     output::{self, OutputQueue},
     packet::{self, L2},
@@ -27,8 +23,6 @@ use crate::{
     stream::SmolTcpStream,
 };
 
-const PROBE_INTERVAL: Duration = Duration::from_secs(15);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const RESET_FLUSH_TIMEOUT: Duration = Duration::from_millis(175);
 const MAX_TCP: usize = 128;
 const MAX_DNS: usize = 64;
@@ -52,16 +46,19 @@ pub(crate) struct Command {
     pub(crate) done: oneshot::Sender<bool>,
 }
 
-type Probe = Pin<Box<dyn Future<Output = bool> + Send>>;
-
-pub(crate) struct ProbeTiming {
-    pub(crate) interval: Duration,
-    pub(crate) timeout: Duration,
+enum ProbeResult {
+    Admission(Option<Health>),
+    Confirmation {
+        health: Health,
+        began: Instant,
+        reachable: bool,
+    },
 }
 
 struct Upstream {
     proxy: ProxyConfig,
     dns: dns::Pool,
+    activity: Activity,
 }
 
 struct Gateway {
@@ -73,9 +70,11 @@ struct Gateway {
     tasks: JoinSet<Option<FlowId>>,
     state: State,
     upstream: Option<Arc<Upstream>>,
-    probe_timing: ProbeTiming,
-    next_probe: Instant,
-    probe: Option<Probe>,
+    timing: Timing,
+    health: Option<Health>,
+    probes: JoinSet<ProbeResult>,
+    limiter: &'static DialLimiter,
+    reset_failed: bool,
     udp_dns_slots: Arc<Semaphore>,
 }
 
@@ -84,23 +83,33 @@ pub(crate) async fn run(
     commands: mpsc::UnboundedReceiver<Command>,
     state_changed: impl Fn(State),
 ) -> io::Result<()> {
-    run_with_probe_timing(
+    run_inner(
         link,
         commands,
         state_changed,
-        ProbeTiming {
-            interval: PROBE_INTERVAL,
-            timeout: PROBE_TIMEOUT,
-        },
+        health::PRODUCTION,
+        &health::STEADY_DIALS,
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_with_probe_timing(
+    link: FrameLink,
+    commands: mpsc::UnboundedReceiver<Command>,
+    state_changed: impl Fn(State),
+    timing: Timing,
+    limiter: &'static DialLimiter,
+) -> io::Result<()> {
+    run_inner(link, commands, state_changed, timing, limiter).await
+}
+
+async fn run_inner(
     link: FrameLink,
     mut commands: mpsc::UnboundedReceiver<Command>,
     state_changed: impl Fn(State),
-    probe_timing: ProbeTiming,
+    timing: Timing,
+    limiter: &'static DialLimiter,
 ) -> io::Result<()> {
     let (queue, outgoing) = mpsc::channel(FRAME_QUEUE);
     let (generation, read_generation) = watch::channel(0);
@@ -122,9 +131,11 @@ pub(crate) async fn run_with_probe_timing(
         tasks: JoinSet::new(),
         state: State::PausedDisconnected,
         upstream: None,
-        probe_timing,
-        next_probe: Instant::now(),
-        probe: None,
+        timing,
+        health: None,
+        probes: JoinSet::new(),
+        limiter,
+        reset_failed: false,
         udp_dns_slots: Arc::new(Semaphore::new(MAX_DNS)),
     };
     let mut writer = tokio::spawn(output::write(link.sink, outgoing, read_generation));
@@ -133,7 +144,7 @@ pub(crate) async fn run_with_probe_timing(
     let result = gateway
         .run(link.source, &mut commands, state_changed, &mut writer)
         .await;
-    if gateway.state != State::PausedDisconnected {
+    if gateway.upstream.is_some() {
         // Link failure must also close all upstream TCP and DNS, even if sending RST is impossible.
         gateway.revoke(None).await;
         state_changed(gateway.state);
@@ -158,6 +169,11 @@ impl Gateway {
                 result
             };
             let notify = Arc::clone(&self.notify);
+            let due = self.health.as_mut().and_then(|health| {
+                self.upstream
+                    .as_ref()
+                    .and_then(|upstream| health.due(&upstream.activity))
+            });
             tokio::select! {
                 biased;
                 command = commands.recv() => {
@@ -182,28 +198,45 @@ impl Gateway {
                     }
                 }
                 terminated = &mut *writer => return terminated.map_err(io::Error::other)?,
-                worked = run_probe(&mut self.probe), if self.probe.is_some() => {
-                    self.probe = None;
-                    self.next_probe = Instant::now() + self.probe_timing.interval;
-                    if worked {
-                        if self.state != State::Connected {
+                Some(result) = self.probes.join_next() => {
+                    let result = result.map_err(io::Error::other)?;
+                    let upstream = self.upstream.as_ref().expect("probe has an upstream");
+                    match result {
+                        ProbeResult::Admission(Some(health)) => {
+                            self.health = Some(health);
                             self.state = State::Connected;
                             state_changed(self.state);
                         }
-                    } else {
-                        // Explicit reconfiguration is required to resume after any failed probe.
-                        self.revoke(None).await;
-                        // The first probe also completes a SetProxy attempt, even though
-                        // guest traffic was already paused while the probe was pending.
-                        state_changed(self.state);
+                        ProbeResult::Confirmation { health, began, reachable }
+                            if reachable || upstream.activity.received_since(began) => {
+                            self.health = Some(health);
+                        }
+                        _ => {
+                            // Wait for explicit reconfiguration after a failed admission or confirmation.
+                            self.revoke(None).await;
+                            state_changed(self.state);
+                        }
                     }
                 }
-                () = sleep_until(self.next_probe), if self.upstream.is_some() && self.probe.is_none() => {
-                    let upstream = Arc::clone(self.upstream.as_ref().expect("configured upstream"));
-                    let probe_timeout = self.probe_timing.timeout;
-                    self.probe = Some(Box::pin(async move {
-                        timeout(probe_timeout, dns::probe(&upstream.proxy)).await.unwrap_or(false)
-                    }));
+                () = wait_for_check(due.map(|check| check.due)) => {
+                    let upstream = Arc::clone(self.upstream.as_ref().expect("health has an upstream"));
+                    if let Some(mut health) = self.health.take() {
+                        // The timer and an activity notification may be ready at the same time.
+                        let began = Instant::now();
+                        if let Some(check) = health.due(&upstream.activity)
+                            && check.due <= began
+                        {
+                            let limiter = self.limiter;
+                            self.probes.spawn(async move {
+                                let reachable = health
+                                    .confirm(&upstream.proxy, limiter, check)
+                                    .await;
+                                ProbeResult::Confirmation { health, began, reachable }
+                            });
+                        } else {
+                            self.health = Some(health);
+                        }
+                    }
                 }
                 Some(joined) = self.tasks.join_next() => {
                     match joined {
@@ -223,15 +256,18 @@ impl Gateway {
 
     async fn revoke(&mut self, proxy: Option<ProxyConfig>) -> bool {
         self.state = State::PausedDisconnected;
-        self.probe = None; // Drop the outstanding probe and its host TCP stream.
         // Drop the pool owner, then join cancellation of every remaining pool
         // borrower. Both idle and in-flight DNS sockets are gone before ACK/RST.
         self.upstream = None;
+        self.health = None;
         let generation = *self.generation.borrow() + 1;
         self.generation.send_replace(generation);
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
-        self.tasks.shutdown().await;
+        tokio::join!(self.probes.shutdown(), self.tasks.shutdown());
+        if self.reset_failed {
+            return false;
+        }
         let delivered = timeout(RESET_FLUSH_TIMEOUT, async {
             loop {
                 let (blocked, _) = self.core.lock().egress();
@@ -247,15 +283,19 @@ impl Gateway {
         .await
         .unwrap_or(false);
         self.core.lock().reap();
-        // Keep the new node closed if the old guest link could not be flushed.
-        if delivered {
-            self.upstream = proxy.map(|proxy| {
-                Arc::new(Upstream {
-                    proxy,
-                    dns: dns::Pool::default(),
-                })
+        // A failed reset leaves this guest link unusable for all future armings.
+        self.reset_failed = !delivered;
+        if delivered && let Some(proxy) = proxy {
+            let upstream = Arc::new(Upstream {
+                proxy,
+                dns: dns::Pool::default(),
+                activity: Activity::new(Arc::clone(&self.notify)),
             });
-            self.next_probe = Instant::now();
+            self.upstream = Some(Arc::clone(&upstream));
+            let timing = self.timing;
+            self.probes.spawn(async move {
+                ProbeResult::Admission(Health::admit(&upstream.proxy, timing).await)
+            });
         }
         delivered
     }
@@ -345,17 +385,25 @@ impl Gateway {
         let task = self.tasks.spawn(async move {
             let mut guest = SmolTcpStream::new(Arc::clone(&link), flow, Arc::clone(&notify));
             if dns {
-                let _ = upstream.dns.tcp(&upstream.proxy, &mut guest).await;
+                let _ = upstream
+                    .dns
+                    .tcp(&upstream.proxy, &mut guest, &upstream.activity)
+                    .await;
                 guest.abort();
             } else {
-                let Ok(mut upstream) = socks5::connect(&upstream.proxy, dst).await else {
+                let mut dialing = upstream.activity.track();
+                dialing.waiting();
+                let result = socks5::connect(&upstream.proxy, dst).await;
+                drop(dialing);
+                let Ok(socket) = result else {
                     return Some(flow);
                 };
+                let mut socket = Stream::new(socket, &upstream.activity);
                 if !link.lock().activate(flow) {
                     return Some(flow);
                 }
                 notify.notify_one();
-                if tokio::io::copy_bidirectional(&mut guest, &mut upstream)
+                if tokio::io::copy_bidirectional(&mut guest, &mut socket)
                     .await
                     .is_err()
                 {
@@ -382,7 +430,11 @@ impl Gateway {
         let generation = *self.generation.borrow();
         self.tasks.spawn(async move {
             let _slot = slot;
-            if let Some(reply) = upstream.dns.udp(&upstream.proxy, &query, limit).await {
+            if let Some(reply) = upstream
+                .dns
+                .udp(&upstream.proxy, &query, limit, &upstream.activity)
+                .await
+            {
                 output::enqueue(&queue, generation, packet::udp(l2, from, to, &reply));
             }
             None
@@ -397,9 +449,10 @@ impl Gateway {
     }
 }
 
-async fn run_probe(probe: &mut Option<Probe>) -> bool {
-    match probe {
-        Some(probe) => probe.await,
-        None => pending().await,
+async fn wait_for_check(due: Option<Instant>) {
+    if let Some(due) = due {
+        sleep_until(due).await;
+    } else {
+        pending().await
     }
 }

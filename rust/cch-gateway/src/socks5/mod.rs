@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use socket2::SockRef;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 use self::error::{ConnectError, Stage};
 use crate::config::ProxyConfig;
@@ -21,7 +21,15 @@ pub(crate) async fn connect(
     proxy: &ProxyConfig,
     destination: SocketAddrV4,
 ) -> Result<TcpStream, ConnectError> {
-    timeout(CONNECT_TIMEOUT, async {
+    connect_until(proxy, destination, Instant::now() + CONNECT_TIMEOUT).await
+}
+
+pub(crate) async fn connect_until(
+    proxy: &ProxyConfig,
+    destination: SocketAddrV4,
+    deadline: Instant,
+) -> Result<TcpStream, ConnectError> {
+    timeout_at(deadline, async {
         let stream = TcpStream::connect(proxy.endpoint)
             .await
             .map_err(ConnectError::io(Stage::ProxyTcp))?;
