@@ -968,10 +968,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func setClipboardSync(_ on: Bool) {
+        // An opt-out takes effect in the live session even if account writes are blocked.
+        if !on { clipboardDisabledInSession = true }
         guard !legacyClipboardDisabled, lifecycleRefusal == nil else { return }
         var updated = config
         updated.clipboardSync = on
-        if !on { clipboardDisabledInSession = true }
         do {
             config = try store.save(updated)
             clipboardDisabledInSession = false
