@@ -207,6 +207,8 @@ public enum ControlResponse {
         public var ok: Bool
         public var error: String?
         public var code: String?
+        /// `start` / `stop` result state (`online`, `offline`, `paused_disconnected`, `stopped`).
+        public var state: AccountPhase?
         public var accounts: [AccountSummary]
         /// `get_default` / `set_default` result.
         public var account: String?
@@ -230,6 +232,7 @@ public enum ControlResponse {
             }
         }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
+                      state: (obj["state"] as? String).flatMap(AccountPhase.init(rawValue:)),
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
                       accountCount: obj["account_count"] as? Int,
                       cwd: obj["cwd"] as? String, notice: obj["notice"] as? String,

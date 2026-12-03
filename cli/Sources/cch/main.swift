@@ -134,7 +134,7 @@ case .list:
 
 case .start(let id):
     if isatty(STDERR_FILENO) == 1 { FileHandle.standardError.write(Data("正在开机 \(id.rawValue)…\n".utf8)) }
-    do { _ = try conn.readResponse(); print("\(id.rawValue) 在线") } catch { fail("\(error)") }
+    do { let r = try conn.readResponse(); print(StartFormat.render(id: id, state: r.state)) } catch { fail("\(error)") }
 
 case .stop(let id):
     do { _ = try conn.readResponse(); print("\(id.rawValue) 已关机") } catch { fail("\(error)") }

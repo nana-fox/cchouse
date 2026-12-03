@@ -151,6 +151,24 @@ final class CommandTests: XCTestCase {
                        "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
     }
 
+    func testStartFormatReflectsOfflineState() throws {
+        // ControlServer already replies with {"ok":true,"state":"offline"} for offline accounts.
+        let offlineLine = ControlResponse.ok(["state": AccountPhase.offline.rawValue])
+        let parsedOffline = try XCTUnwrap(ControlResponse.parse(offlineLine))
+        XCTAssertEqual(parsedOffline.state, .offline)
+        let offlineOut = StartFormat.render(id: id("qa-offline"), state: parsedOffline.state)
+        XCTAssertEqual(offlineOut, "qa-offline 已启动 · 未联网")
+        XCTAssertFalse(offlineOut.contains("在线"), offlineOut)
+
+        let onlineLine = ControlResponse.ok(["state": AccountPhase.online.rawValue])
+        let parsedOnline = try XCTUnwrap(ControlResponse.parse(onlineLine))
+        XCTAssertEqual(parsedOnline.state, .online)
+        XCTAssertEqual(StartFormat.render(id: id("cc01"), state: parsedOnline.state), "cc01 在线")
+
+        XCTAssertEqual(StartFormat.render(id: id("work"), state: .pausedDisconnected), "work 已暂停联网")
+        XCTAssertEqual(StartFormat.render(id: id("legacy"), state: nil), "legacy 已开机")
+    }
+
     func testUnsharedCwdNotice() {
         XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在账号环境的家目录（~）运行")
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
