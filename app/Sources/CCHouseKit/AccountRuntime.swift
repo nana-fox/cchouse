@@ -129,9 +129,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var xray: XraySupervisor
     private var upstream: UpstreamEndpoint?
     private let netQueue = DispatchQueue(label: "cchouse.net")
+    // Gateway commands cannot wait behind a potentially slow Xray launch or exit probe.
+    private let gatewayQueue = DispatchQueue(label: "cchouse.gateway.commands")
     /// Arming gate for the gateway: closed the instant we enter `.stopping` (see NetGate).
     private let netGate: NetGate
     private var netGeneration: Int { netGate.current }
+    private var pendingHostPath: NetworkChangeFilter.Signature?
+    private var recheckRequest: UUID?
+    private var reconnectBackoff = ReconnectBackoff()
+    private var stabilityCheck: Task<Void, Never>?
     /// Proof for a manual retry on the same live VM after a failed node transaction.
     private var bindingRetry: (generation: Int, vm: UUID, config: AccountConfig, secret: ProxySecret)?
     private var claudeRetry = 0
@@ -210,20 +216,20 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: lifecycle
 
-    func beginStartAttempt(mode: NetworkMode, bootLabel: String?,
+    func beginStartAttempt(instance: UUID = UUID(), mode: NetworkMode, bootLabel: String?,
                            completion: ((Result<Void, Error>) -> Void)?) -> UUID {
-        let instance = UUID()
         readyVM = instance
         if let completion { startWaiters[instance, default: []].append(completion) }
         bootedMode = mode
         guestStartup = .waiting
         vmState = .starting
+        pendingHostPath = nil
         netGate.open()
         guiReady = false
         claude = nil
         claudeStatusError = nil
         bootText = bootLabel ?? "正在启动 \(config.displayName)…"
-        retryCount = 0
+        resetReconnectBackoff()
         return instance
     }
 
@@ -283,8 +289,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 config = try store.save(updated, owner: owner)
             }
             // fixed_node and offline: the paused gateway is the only NIC (offline simply never arms it).
+            let instance = UUID()
             let gw: Gateway? = mode == .hostDirect ? nil : try Gateway { [weak self] state, epoch in
-                MainActor.assumeIsolated { self?.gatewayStateChanged(state, epoch: epoch) }
+                MainActor.assumeIsolated { self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
             }
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
@@ -295,7 +302,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             machine.delegate = self
             gateway = gw
             vm = machine
-            let readyVM = beginStartAttempt(mode: mode, bootLabel: bootLabel, completion: completion)
+            let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel, completion: completion)
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
             machine.start { [weak self] r in
                 // In particular a host_direct VM can finish starting after a fixed_node upgrade
@@ -348,8 +355,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
         if let completion { stopWaiters.append(completion) }
         vmState = next
-        // Close the arming gate *before* pausing: an in-flight probe/set_proxy either already finished
-        // (and this pause revokes it) or is refused. Nothing re-arms during the grace period.
+        // Close admission, then wait for the ordered pause to revoke any command already admitted.
+        // Nothing re-arms during the grace period.
         netGate.close()
         pauseNetwork()
         terminal.close()
@@ -526,12 +533,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let gw = gateway, x = xray
         gateway = nil
         upstream = nil
-        netQueue.async { gw?.stop(); x.stop() }
+        gatewayQueue.async { gw?.stop() }
+        netQueue.async { x.stop() }
         vmState = .stopped
         bootedMode = nil
         netConnected = false
         reconnecting = false
+        clearRecheck()
+        pendingHostPath = nil
         arming.reset()
+        cancelReconnectStability()
         bootText = nil
         guiReady = false
         guestStartup = .waiting
@@ -575,13 +586,36 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: host network changes
 
-    /// The Mac switched network path (Wi-Fi ↔ wired, new interface): a running fixed-node account
-    /// re-renders its Xray config and reconnects through the same node. Never any other route;
-    /// host_direct / offline are untouched. A hold for the user (exit IP changed) is respected.
-    func hostNetworkChanged() {
-        guard vmState == .running, mode == .fixedNode, bootedMode == .fixedNode, !holdForUser else { return }
-        retryCount = 0
-        reconnectNow(userInitiated: false)
+    private var hasLiveFixedNetwork: Bool {
+        (vmState == .starting || vmState == .running) && mode == .fixedNode && bootedMode == .fixedNode
+    }
+
+    /// Revoke the old authorization before waiting for the gateway to discard its flows.
+    func hostNetworkInvalidated(_ signature: NetworkChangeFilter.Signature) {
+        guard hasLiveFixedNetwork else { return }
+        let alreadyRevoked = pendingHostPath != nil
+        pendingHostPath = signature
+        guard !alreadyRevoked, netGate.acceptsTraffic else { return }
+        _ = netGate.advance()
+        acceptIPChange = false
+        upstream = nil
+        pauseNetwork(waitForGateway: false)
+        reconnecting = false
+    }
+
+    /// Manual retry can use the restored path immediately. Automatic recovery stays debounced.
+    func hostNetworkRestored(_ signature: NetworkChangeFilter.Signature) {
+        guard pendingHostPath?.satisfied == false else { return }
+        pendingHostPath = signature
+    }
+
+    /// The watcher has seen a usable path through the debounce interval.
+    func hostNetworkRecovered() {
+        guard pendingHostPath != nil else { return }
+        pendingHostPath = nil
+        guard hasLiveFixedNetwork, netGate.acceptsTraffic,
+              let secret = networkRetrySecret(userInitiated: false) else { return }
+        connectNetwork(secret: secret, userInitiated: false)
     }
 
     private func flushStartWaiters(for instance: UUID, _ r: Result<Void, Error>) {
@@ -591,11 +625,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: network (zero direct)
 
-    private func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64) {
-        guard netGate.acceptsTraffic else { return }
-        let connected = state == .connected
-        if netConnected != connected { netConnected = connected }
+    func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64, instance: UUID) {
+        guard instance == readyVM, netGate.acceptsTraffic, pendingHostPath == nil else { return }
         handle(arming.callback(state, epoch: epoch))
+    }
+
+    func gatewayDidArm(_ epoch: UInt64, generation: Int) {
+        guard netGeneration == generation, netGate.acceptsTraffic, pendingHostPath == nil else { return }
+        if arming.armedEpoch != epoch { cancelReconnectStability() }
+        handle(self.arming.armed(epoch))
     }
 
     /// Acts on what the gateway said about the *current* upstream. A failure is reported whether it is
@@ -605,9 +643,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         switch verdict {
         case .ignore: return
         case .connected:
-            retryCount = 0
+            if !netConnected { netConnected = true }
             reconnecting = false
             lastError = nil
+            startReconnectStabilityCheck()
         case .failed:
             guard vmState == .running || vmState == .starting else { return }
             netConnected = false
@@ -618,32 +657,80 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     static let gatewayProbeFailure = "网关经节点的连通性检查未通过（探针超时或失败，可能是节点延迟过高或不可达），已暂停联网并自动重试。"
 
+    private func startReconnectStabilityCheck() {
+        guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
+        let generation = netGeneration
+        let deadline = reconnectBackoff.connected(epoch: epoch, now: .now)
+        stabilityCheck = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.finishReconnectStabilityCheck(epoch: epoch, generation: generation)
+        }
+    }
+
+    func finishReconnectStabilityCheck(epoch: UInt64, generation: Int, now: ContinuousClock.Instant = .now) {
+        guard generation == netGeneration, arming.armedEpoch == epoch, netConnected,
+              reconnectBackoff.clearIfStable(epoch: epoch, now: now) else { return }
+        cancelReconnectStability()
+        retryCount = reconnectBackoff.attempts
+    }
+
+    private func cancelReconnectStability() {
+        stabilityCheck?.cancel()
+        stabilityCheck = nil
+        reconnectBackoff.cancelStability()
+    }
+
+    private func resetReconnectBackoff() {
+        cancelReconnectStability()
+        reconnectBackoff = ReconnectBackoff()
+        retryCount = 0
+    }
+
+    func requireExitConfirmation(expected: String, observed: String) {
+        lastError = "出口 IP 已变化（\(expected) → \(observed)），已暂停联网。确认无误后点「重试」。"
+        holdForUser = true
+        pauseNetwork()
+        reconnecting = false
+    }
+
     /// Immediately revokes all guest flows. Never routes elsewhere.
-    func pauseNetwork() {
+    private func pauseNetwork(waitForGateway: Bool = true) {
         arming.reset()
-        gateway?.pause()
+        cancelReconnectStability()
         netConnected = false
+        clearRecheck()
+        guard let gateway else { return }
+        if waitForGateway {
+            gatewayQueue.sync { _ = gateway.pause() }
+        } else {
+            gatewayQueue.async { _ = gateway.pause() }
+        }
     }
 
     private func connectNetwork(secret: ProxySecret, userInitiated: Bool) {
-        guard netGate.acceptsTraffic, vmState == .starting || vmState == .running,
-              bootedMode != .hostDirect, let gw = gateway else { return }
+        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway else { return }
         let gen = netGate.advance()
         let gate = netGate
+        let commands = gatewayQueue
         let x = xray
         let helper = Helpers.nethelper
         reconnecting = true
         if userInitiated { acceptIPChange = true; holdForUser = false }
         let expectedIP = config.lastProbe?.ip
         x.onUnexpectedExit = { [weak self] code in
-            gw.pause()
-            DispatchQueue.main.async {
-                guard let self, self.netGeneration == gen else { return }
-                self.netConnected = false
-                self.scheduleReconnect(reason: "xray 退出（\(code)）")
+            commands.async { [weak self] in
+                do { try gate.arm(gen) {} } catch { return }
+                gw.pause()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.netGeneration == gen else { return }
+                    self.netConnected = false
+                    self.scheduleReconnect(reason: "xray 退出（\(code)）")
+                }
             }
         }
         netQueue.async { [weak self] in
+            guard gate.current == gen else { return }
             let outcome = Result { () throws -> (UpstreamEndpoint, ProxyProbe.Result) in
                 let ep = try Upstream.start(secret, with: x)
                 // Probe the exit (HTTPS via nethelper) and the gateway's DNS path through the same
@@ -654,41 +741,38 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 guard let self, self.netGeneration == gen else { return }
                 switch outcome {
                 case .failure(let e):
-                    gw.pause()
                     self.lastError = "\(e)"
                     if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
                         // Retrying the same node cannot fix this (e.g. fake-ip DNS); wait for the user.
                         self.holdForUser = true
                         self.reconnecting = false
+                        self.pauseNetwork()
                         return
                     }
                     self.scheduleReconnect(reason: "\(e)")
                 case .success(let (ep, probe)):
                     if let expectedIP, expectedIP != probe.ip, !self.acceptIPChange {
-                        gw.pause()
-                        self.lastError = "出口 IP 已变化（\(expectedIP) → \(probe.ip)），已暂停联网。确认无误后点「重试」。"
-                        self.holdForUser = true
-                        self.reconnecting = false
+                        self.requireExitConfirmation(expected: expectedIP, observed: probe.ip)
                         return
                     }
                     self.acceptIPChange = false
                     self.recordProbe(probe)
                     self.upstream = ep
-                    // Hard check on the main actor, then the lock-held gate on the net queue.
-                    guard self.vmState == .starting || self.vmState == .running else { gw.pause(); return }
-                    self.netQueue.async {
+                    guard self.hasLiveFixedNetwork else { self.pauseNetwork(); return }
+                    commands.async {
                         do {
-                            let epoch = try gate.arm(gen) {
-                                try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
-                            }
+                            // Validation is ordered with pause/stop. A command already admitted here
+                            // finishes before the corresponding pause. The gate lock never spans FFI.
+                            try gate.arm(gen) {}
+                            let epoch = try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
                             DispatchQueue.main.async {
-                                guard self.netGeneration == gen else { return }
                                 // Waits for the gateway's first probe: `.connected` clears the error, a
                                 // PAUSED for this epoch (even one that already arrived) schedules the retry.
-                                self.handle(self.arming.armed(epoch))
+                                self.gatewayDidArm(epoch, generation: gen)
                             }
                         } catch is NetGate.Revoked {
-                            gw.pause() // superseded or stopping: never leave it armed
+                            // The superseding attempt owns the pause; this arm never entered setProxy.
+                            return
                         } catch {
                             gw.pause()
                             DispatchQueue.main.async {
@@ -704,27 +788,41 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     private func scheduleReconnect(reason: String) {
-        guard netGate.acceptsTraffic, vmState == .running || vmState == .starting, !holdForUser else { return }
+        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
         pauseNetwork()
         reconnecting = true
-        retryCount += 1
-        let delay = min(pow(2, Double(min(retryCount, 5))), 30)
+        let delay = reconnectBackoff.failed()
+        retryCount = reconnectBackoff.attempts
         let gen = netGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.netGeneration == gen, self.vmState == .running || self.vmState == .starting, !self.netConnected else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(Int(delay.components.seconds))) { [weak self] in
+            guard let self, self.netGeneration == gen, !self.netConnected else { return }
             self.reconnectNow(userInitiated: false)
         }
     }
 
     /// 重试 button / retry loop: same node, fresh Xray, fresh credentials.
     func reconnectNow(userInitiated: Bool = true) {
-        guard vmState == .running || vmState == .starting, mode == .fixedNode, bootedMode == .fixedNode else { return }
+        guard hasLiveFixedNetwork else { return }
         guard let secret = networkRetrySecret(userInitiated: userInitiated) else { return }
+        if userInitiated { pendingHostPath = nil }
         pauseNetwork()
         connectNetwork(secret: secret, userInitiated: userInitiated)
     }
 
     func networkRetrySecret(userInitiated: Bool) -> ProxySecret? {
+        if let pendingHostPath {
+            guard userInitiated else { return nil }
+            guard pendingHostPath.satisfied else {
+                let message = "本机网络未恢复，请稍后重试。"
+                if holdForUser, let lastError {
+                    if !lastError.hasSuffix(message) { self.lastError = "\(lastError) \(message)" }
+                } else {
+                    lastError = message
+                }
+                return nil
+            }
+        }
+        guard userInitiated || !holdForUser else { return nil }
         guard !store.bindingPending(id) else { pauseNetwork(); return nil }
         let secret: ProxySecret
         if netGate.acceptsTraffic {
@@ -743,7 +841,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             bindingRetry = nil
             netGate.open()
         }
-        if userInitiated { retryCount += 1; holdForUser = false }
+        if userInitiated {
+            _ = reconnectBackoff.failed()
+            retryCount = reconnectBackoff.attempts
+            holdForUser = false
+        }
         return secret
     }
 
@@ -827,7 +929,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
 
-        // Revoke under NetGate's arm lock before pausing and before the first transaction write.
+        // Revoke authorization and finish the ordered gateway pause before the first transaction write.
         // On error the old generation stays revoked even if a probe that was already queued returns.
         let priorGeneration = netGeneration
         let captureOriginal = mode == .fixedNode && netGate.acceptsTraffic
@@ -846,8 +948,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
         netGate.open()
-        retryCount = 0
+        resetReconnectBackoff()
         holdForUser = false
+        if pendingHostPath?.satisfied == false {
+            acceptIPChange = true  // This binding was confirmed by the user. Apply it when the path returns.
+            lastError = "节点已保存，等待本机网络恢复。"
+            return
+        }
+        pendingHostPath = nil
         connectNetwork(secret: secret, userInitiated: true)
     }
 
@@ -908,21 +1016,22 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard let ep = upstream, vmState == .running else { completion?("未联网"); return }
         let gen = netGeneration, expected = config.lastProbe?.ip
         let helper = Helpers.nethelper
+        let request = UUID()
+        recheckRequest = request
         checking = true
         netQueue.async { [weak self] in
             let r = Result { try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper) }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.checking = false
-                guard self.netGeneration == gen else { completion?(nil); return }
+                guard self.recheckRequest == request else { completion?("检测已取消"); return }
+                self.clearRecheck()
+                guard self.netGeneration == gen else { completion?("检测已取消"); return }
                 switch r {
                 case .success(let p) where expected == nil || expected == p.ip:
                     self.recordProbe(p)
                     completion?(nil)
                 case .success(let p):
-                    self.lastError = "出口 IP 已变化（\(expected ?? "?") → \(p.ip)），已暂停联网。确认无误后点「重试」。"
-                    self.holdForUser = true
-                    self.pauseNetwork()
+                    self.requireExitConfirmation(expected: expected ?? "?", observed: p.ip)
                     completion?(self.lastError)
                 case .failure(let e):
                     self.lastError = "检测失败：\(e)"
@@ -936,6 +1045,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 }
             }
         }
+    }
+
+    private func clearRecheck() {
+        recheckRequest = nil
+        if checking { checking = false }
     }
 
     private func startTimers() {

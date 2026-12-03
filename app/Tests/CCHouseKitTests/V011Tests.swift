@@ -252,15 +252,335 @@ final class DisplayScaleTests: XCTestCase {
 // MARK: - 网络切换
 
 final class NetworkChangeFilterTests: XCTestCase {
-    func testOnlyRealChangesWhileOnlineTrigger() {
+    func testClassifiesPathChangesAfterBaseline() {
         var f = NetworkChangeFilter()
         typealias S = NetworkChangeFilter.Signature
-        XCTAssertFalse(f.shouldReconnect(after: S(satisfied: true, interfaces: ["en0"])))   // baseline
-        XCTAssertFalse(f.shouldReconnect(after: S(satisfied: true, interfaces: ["en0"])))   // no change
-        XCTAssertTrue(f.shouldReconnect(after: S(satisfied: true, interfaces: ["en7"])))    // Wi-Fi → wired
-        XCTAssertFalse(f.shouldReconnect(after: S(satisfied: false, interfaces: [])))      // offline: nothing to do
-        XCTAssertTrue(f.shouldReconnect(after: S(satisfied: true, interfaces: ["en7"])))    // back online
-        XCTAssertTrue(f.shouldReconnect(after: S(satisfied: true, interfaces: ["en7", "en0"])))
+        XCTAssertEqual(f.transition(to: S(satisfied: true, interfaces: ["en0"])), .unchanged)
+        XCTAssertEqual(f.transition(to: S(satisfied: true, interfaces: ["en0"])), .unchanged)
+        XCTAssertEqual(f.transition(to: S(satisfied: true, interfaces: ["en7"])), .switched)
+        XCTAssertEqual(f.transition(to: S(satisfied: false, interfaces: [])), .lost)
+        XCTAssertEqual(f.transition(to: S(satisfied: false, interfaces: [])), .unchanged)
+        XCTAssertEqual(f.transition(to: S(satisfied: true, interfaces: ["en7"])), .restored)
+        XCTAssertEqual(f.transition(to: S(satisfied: true, interfaces: ["en7", "en0"])), .switched)
+    }
+
+    @MainActor
+    func testInvalidatesSynchronouslyOnSwitchAndLoss() async {
+        typealias S = NetworkChangeFilter.Signature
+        let wifi = S(satisfied: true, interfaces: ["en0"])
+        let wired = S(satisfied: true, interfaces: ["en7"])
+        let offline = S(satisfied: false, interfaces: [])
+        var invalidated: [S] = []
+        var recovered: [S] = []
+        let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
+            invalidate: { invalidated.append($0) }, recover: { recovered.append($0) }
+        ))
+        defer { watcher.stop() }
+
+        watcher.observe(wifi)
+        watcher.observe(wifi)
+        XCTAssertTrue(invalidated.isEmpty)
+        watcher.observe(wired)
+        XCTAssertEqual(invalidated, [wired])
+        watcher.observe(wired)
+        watcher.observe(offline)
+        watcher.observe(offline)
+        XCTAssertEqual(invalidated, [wired, offline])
+        XCTAssertTrue(recovered.isEmpty)
+    }
+
+    @MainActor
+    func testReorderedInterfacesDoNotInvalidateOrRecover() async {
+        let recovery = expectation(description: "interface order does not schedule recovery")
+        recovery.isInverted = true
+        var invalidated = false
+        let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
+            invalidate: { _ in invalidated = true }, recover: { _ in recovery.fulfill() }
+        ))
+        defer { watcher.stop() }
+
+        watcher.observe(.init(satisfied: true, interfaces: ["en0", "en7"]))
+        watcher.observe(.init(satisfied: true, interfaces: ["en7", "en0"]))
+        XCTAssertFalse(invalidated)
+        await fulfillment(of: [recovery], timeout: 0.15)
+    }
+
+    @MainActor
+    func testStopIgnoresQueuedObservationsAndRecovery() async {
+        typealias S = NetworkChangeFilter.Signature
+        let wired = S(satisfied: true, interfaces: ["en7"])
+        let wifi = S(satisfied: true, interfaces: ["en0"])
+        let recovery = expectation(description: "stopped watcher does not recover")
+        recovery.isInverted = true
+        let observed = expectation(description: "queued observations reached the watcher")
+        var invalidated: [S] = []
+        let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
+            invalidate: { invalidated.append($0) }, recover: { _ in recovery.fulfill() }
+        ))
+
+        watcher.observe(wifi)
+        watcher.observe(wired)
+        DispatchQueue.main.async {
+            watcher.observe(.init(satisfied: false, interfaces: []))
+            watcher.observe(wifi)
+            observed.fulfill()
+        }
+        watcher.stop()
+
+        await fulfillment(of: [observed, recovery], timeout: 0.15)
+        XCTAssertEqual(invalidated, [wired])
+    }
+
+    @MainActor
+    func testLossCancelsPendingPathRecovery() async {
+        let recovery = expectation(description: "offline path is not recovered")
+        recovery.isInverted = true
+        let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
+            invalidate: { _ in }, recover: { _ in recovery.fulfill() }
+        ))
+        defer { watcher.stop() }
+
+        watcher.observe(.init(satisfied: true, interfaces: ["en0"]))
+        watcher.observe(.init(satisfied: true, interfaces: ["en7"]))
+        watcher.observe(.init(satisfied: false, interfaces: []))
+        await fulfillment(of: [recovery], timeout: 0.15)
+    }
+
+    @MainActor
+    func testRecoveryUsesOnlyTheLastUsableSignature() async {
+        typealias S = NetworkChangeFilter.Signature
+        let wired = S(satisfied: true, interfaces: ["en7"])
+        let wifi = S(satisfied: true, interfaces: ["en0"])
+        var invalidated: [S] = []
+        var recovered: [S] = []
+        let recovery = expectation(description: "last usable path is recovered once")
+        recovery.assertForOverFulfill = true
+        let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
+            invalidate: { invalidated.append($0) }, recover: {
+                recovered.append($0)
+                recovery.fulfill()
+            }
+        ))
+        defer { watcher.stop() }
+        watcher.observe(.init(satisfied: false, interfaces: []))
+        watcher.observe(wired)
+        XCTAssertTrue(invalidated.isEmpty)
+        watcher.observe(wifi)
+        watcher.observe(wifi)
+        XCTAssertEqual(invalidated, [wifi])
+        XCTAssertTrue(recovered.isEmpty)
+        await fulfillment(of: [recovery], timeout: 1)
+        XCTAssertEqual(recovered, [wifi])
+    }
+}
+
+@MainActor
+final class RuntimeNetworkEntryTests: XCTestCase {
+    private let switched = NetworkChangeFilter.Signature(satisfied: true, interfaces: ["en7"])
+    private let lost = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+
+    private func fixture() throws -> (AccountRuntime, NetGate, AccountStore, UUID) {
+        let store = try isolatedStore()
+        let config = AccountConfig(id: AccountID("runtime-net")!, displayName: "Runtime test",
+                                   macAddress: "02:00:00:00:00:01", cpus: 2, memoryMiB: 2048,
+                                   network: .fixedNode, proxy: nil, createdAt: Date(), machineIdB64: "AAAA")
+        let gate = NetGate()
+        let runtime = AccountRuntime(config: config, store: store, netGate: gate)
+        let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        return (runtime, gate, store, instance)
+    }
+
+    private func clean(_ runtime: AccountRuntime, _ store: AccountStore) {
+        runtime.teardown(error: nil)
+        try? FileManager.default.removeItem(at: store.paths.root)
+    }
+
+    func testShortConnectionPreservesBackoff() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        runtime.gatewayDidArm(4, generation: gate.current)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 4, instance: instance)
+        XCTAssertEqual(runtime.retryCount, 1)
+
+        runtime.gatewayDidArm(8, generation: gate.current)
+        runtime.gatewayStateChanged(.connected, epoch: 8, instance: instance)
+        XCTAssertTrue(runtime.netConnected)
+        XCTAssertEqual(runtime.retryCount, 1)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 8, instance: instance)
+        XCTAssertEqual(runtime.retryCount, 2)
+
+        let start = ContinuousClock.now
+        runtime.gatewayDidArm(12, generation: gate.current)
+        runtime.gatewayStateChanged(.connected, epoch: 12, instance: instance)
+        runtime.finishReconnectStabilityCheck(epoch: 8, generation: gate.current, now: start + .seconds(31))
+        runtime.finishReconnectStabilityCheck(epoch: 12, generation: gate.current, now: start + .seconds(29))
+        XCTAssertEqual(runtime.retryCount, 2)
+        runtime.finishReconnectStabilityCheck(epoch: 12, generation: gate.current, now: .now + .seconds(30))
+        XCTAssertEqual(runtime.retryCount, 0)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 12, instance: instance)
+        XCTAssertEqual(runtime.retryCount, 1)
+    }
+
+    func testOldGatewayEpochCannotPublishConnectivity() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        runtime.gatewayStateChanged(.connected, epoch: 8, instance: instance)
+        XCTAssertFalse(runtime.netConnected, "Early callback waits for arming to be acknowledged")
+        runtime.gatewayDidArm(8, generation: gate.current)
+        XCTAssertTrue(runtime.netConnected)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 4, instance: instance)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 8, instance: UUID())
+        XCTAssertTrue(runtime.netConnected)
+        runtime.gatewayDidArm(12, generation: gate.current)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 12, instance: instance)
+        runtime.gatewayStateChanged(.connected, epoch: 8, instance: instance)
+        XCTAssertFalse(runtime.netConnected)
+    }
+
+    func testHostRevocationPrecedesMissingCredentialsAndIsIdempotent() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        let armed = gate.current
+        runtime.gatewayDidArm(4, generation: armed)
+        runtime.gatewayStateChanged(.connected, epoch: 4, instance: instance)
+        XCTAssertTrue(runtime.netConnected)
+
+        runtime.hostNetworkInvalidated(switched)
+        XCTAssertFalse(runtime.netConnected)
+        XCTAssertNil(runtime.lastError, "credential read happened in invalidation")
+        XCTAssertNotEqual(gate.current, armed)
+        XCTAssertThrowsError(try gate.arm(armed) {})
+        let revoked = gate.current
+        runtime.hostNetworkInvalidated(switched)
+        XCTAssertEqual(gate.current, revoked)
+        runtime.hostNetworkRecovered()
+        XCTAssertTrue(runtime.lastError?.contains("没有找到该账号的节点信息") == true)
+        XCTAssertFalse(runtime.netConnected)
+    }
+
+    func testHostRecoveryRespectsExitConfirmationAndShutdown() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        runtime.requireExitConfirmation(expected: "192.0.2.1", observed: "192.0.2.2")
+        let held = try XCTUnwrap(runtime.lastError)
+        runtime.hostNetworkInvalidated(switched)
+        runtime.hostNetworkRecovered()
+        XCTAssertEqual(runtime.lastError, held)
+        XCTAssertFalse(runtime.netConnected)
+
+        runtime.hostNetworkInvalidated(switched)
+        let old = gate.current
+        runtime.closeAdmission()
+        let closed = gate.current
+        runtime.hostNetworkRecovered()
+        runtime.gatewayDidArm(4, generation: old)
+        runtime.gatewayStateChanged(.connected, epoch: 4, instance: instance)
+        XCTAssertEqual(gate.current, closed)
+        XCTAssertFalse(gate.acceptsTraffic)
+        XCTAssertFalse(runtime.netConnected)
+    }
+
+    func testWatcherLossCancelsRuntimeRecovery() async throws {
+        let (runtime, gate, store, _) = try fixture()
+        defer { clean(runtime, store) }
+        let recovery = expectation(description: "offline watcher must not resume the account")
+        recovery.isInverted = true
+        let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
+            invalidate: { runtime.hostNetworkInvalidated($0) }, recover: { _ in
+                runtime.hostNetworkRecovered()
+                recovery.fulfill()
+            }
+        ))
+        defer { watcher.stop() }
+        watcher.observe(.init(satisfied: true, interfaces: ["en0"]))
+        let armed = gate.current
+        watcher.observe(.init(satisfied: true, interfaces: ["en7"]))
+        // A VM still starting may already have scheduled an arm.
+        XCTAssertNotEqual(gate.current, armed)
+        let revoked = gate.current
+        watcher.observe(.init(satisfied: false, interfaces: []))
+        XCTAssertEqual(gate.current, revoked)
+        await fulfillment(of: [recovery], timeout: 0.15)
+        XCTAssertNil(runtime.lastError)
+    }
+
+    func testManualRetryDuringUsableHostDebounceReachesNodeSelection() throws {
+        let (runtime, _, store, _) = try fixture()
+        defer { clean(runtime, store) }
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        runtime.hostNetworkInvalidated(switched)
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 1)
+    }
+
+    func testWatcherRestorationAllowsManualRetryBeforeAutomaticRecovery() throws {
+        let (runtime, _, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        try persistOriginalNode(runtime, store: store)
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        var recovered = false
+        let watcher = HostNetworkWatcher(pathActions: .init(
+            invalidate: { runtime.hostNetworkInvalidated($0) },
+            restored: { runtime.hostNetworkRestored($0) },
+            recover: { _ in
+                recovered = true
+                runtime.hostNetworkRecovered()
+            }
+        ))
+        defer { watcher.stop() }
+        watcher.observe(.init(satisfied: true, interfaces: ["en0"]))
+        watcher.observe(lost)
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 0)
+        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true)
+
+        watcher.observe(switched)
+        XCTAssertFalse(recovered)
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 1)
+    }
+
+    private func persistOriginalNode(_ runtime: AccountRuntime, store: AccountStore) throws {
+        let original = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        var stored = runtime.config
+        stored.proxy = AccountStore.proxyBlock(id: runtime.id, node: try NodeURI.parse(original.exit).get(), secret: original)
+        try store.save(stored)
+        try store.secrets.save(original, for: runtime.id)
+    }
+
+    func testNodeBindingDuringUsableHostDebounceAllowsRearming() throws {
+        let (runtime, _, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        try persistOriginalNode(runtime, store: store)
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        runtime.hostNetworkInvalidated(switched)
+        try runtime.applyNewNode(secret: secret, node: try NodeURI.parse(secret.exit).get(), probe: nil)
+        XCTAssertEqual(try store.secrets.load(runtime.id), secret)
+        XCTAssertEqual(runtime.networkRetrySecret(userInitiated: false), secret)
+    }
+
+    func testLossDuringDebounceBlocksRetryAndDefersCommittedNode() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        try persistOriginalNode(runtime, store: store)
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        runtime.hostNetworkInvalidated(switched)
+        let revoked = gate.current
+        runtime.hostNetworkInvalidated(lost)
+        runtime.reconnectNow()
+        XCTAssertEqual(gate.current, revoked)
+        XCTAssertEqual(runtime.retryCount, 0)
+        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true)
+
+        let replacement = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try runtime.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)
+        XCTAssertEqual(try store.secrets.load(runtime.id), replacement)
+        XCTAssertTrue(runtime.lastError?.contains("节点已保存") == true)
+        XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
+        runtime.hostNetworkRecovered()
+        XCTAssertEqual(runtime.networkRetrySecret(userInitiated: false), replacement)
     }
 }
 
