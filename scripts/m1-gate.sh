@@ -28,6 +28,7 @@
 #   CCH_GATE_BASE   golden image dir (debian13-arm64.raw/.efi/manifest.json); default: the newest
 #                   guest-image build output. Cloned with APFS clonefile, never modified.
 #   CCH_GATE_DMG    final candidate DMG to mount read-only (L2 only, no local App build).
+#                   Writes m1-result.md and a 0600 m1-result.json in a private report directory.
 #   CCH_GATE_LABEL  free text put in the report (e.g. "clash-tun-on").
 #   CCH_GATE_REPORT_DIR  default ${TMPDIR:-/tmp}/cch-gate-reports.
 #
@@ -80,7 +81,6 @@ safe_rm_work() { # deletes WORK only if it still is exactly our temp dir
 
 CALLER_TMP="${TMPDIR:-/tmp}"
 REPORT_DIR="${CCH_GATE_REPORT_DIR:-$CALLER_TMP/cch-gate-reports}"
-REPORT="$REPORT_DIR/m1-gate-$STAMP.md"
 CCHOUSE_HOME="$WORK/home"   # exported only inside L2 (unit tests resolve the default root themselves)
 ACCT="gate01"        # fixed_node
 ACCT_OFF="gate02"    # offline
@@ -89,6 +89,7 @@ TLS_PID=""
 APP_PID=""
 DMG_MOUNT=""
 DMG_SHA=""
+APP_COMMIT=""
 FAILS=0 BLOCKED=0 PASSES=0
 SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
 GATE_EXIT_IP=""
@@ -113,16 +114,19 @@ stop_gate_app() {
   APP_PID=""
 }
 
-cleanup() {
-  local rc=$?
-  trap '' HUP INT TERM
+cleanup_work() {
   stop_tls
   stop_gate_app
   if [ -n "$DMG_MOUNT" ] && ! hdiutil detach "$DMG_MOUNT" -quiet; then
     echo "m1-gate: could not detach candidate; private directory has been retained" >&2
-    exit 1
+    return 1
   fi
-  safe_rm_work || { [ "$rc" -ne 0 ] || rc=1; }
+  safe_rm_work
+}
+cleanup() {
+  local rc=$?
+  trap '' HUP INT TERM
+  cleanup_work || { [ "$rc" -ne 0 ] || rc=1; }
   exit "$rc"
 }
 trap cleanup EXIT
@@ -134,7 +138,25 @@ trap 'exit 143' TERM
 export TMPDIR="$WORK/tmp/"
 mkdir -p "$TMPDIR" || exit 1
 
-mkdir -p "$REPORT_DIR" 2>/dev/null
+if [ -n "${CCH_GATE_DMG:-}" ]; then
+  [ "$LEVELS" = L2 ] || { echo 'm1-gate: candidate mode requires exactly L2' >&2; exit 2; }
+  if [ -z "${CCH_GATE_REPORT_DIR:-}" ]; then
+    REPORT_DIR="$(mktemp -d "$CALLER_TMP/cch-m1-evidence.XXXXXX")" || exit 1
+  fi
+  if [ ! -d "$REPORT_DIR" ] || [ -L "$REPORT_DIR" ] ||
+     [ "$(stat -f '%Lp:%u' "$REPORT_DIR")" != "700:$(id -u)" ]; then
+    echo 'm1-gate: candidate mode requires a private CCH_GATE_REPORT_DIR (mktemp -d)' >&2
+    exit 2
+  fi
+  if [ -e "$REPORT_DIR/m1-result.json" ] || [ -L "$REPORT_DIR/m1-result.json" ]; then
+    echo 'm1-gate: candidate result already exists; use a fresh evidence directory' >&2
+    exit 2
+  fi
+  REPORT="$REPORT_DIR/m1-result.md"
+else
+  REPORT="$REPORT_DIR/m1-gate-$STAMP.md"
+  mkdir -p "$REPORT_DIR" 2>/dev/null
+fi
 
 # ---------------------------------------------------------------- helpers
 log() { printf '%s\n' "$*" | tee -a "$REPORT" >/dev/null; printf '%s\n' "$*" >&2; }
@@ -197,17 +219,18 @@ case "${CCH_GATE_NODES:-}" in
 esac
 NODES="$(kit nodes-summary)"
 
-{
-  echo "# M1 gate report $STAMP"
-  echo ""
-  echo "- levels: $LEVELS"
-  echo "- label: ${CCH_GATE_LABEL:-（未标注，请用 CCH_GATE_LABEL 标注 Clash TUN 开/关）}"
-  echo "- host: $(sw_vers -productVersion 2>/dev/null) $(uname -m)"
-  echo "- git: $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)$(git -C "$ROOT" diff --quiet 2>/dev/null || echo ' (dirty)')"
-  if [ "$NODES" = none ]; then echo "- nodes: 未提供"; else echo "- nodes: 已提供（${NODES}）"; fi
-} >"$REPORT" 2>/dev/null
-# A report that cannot be written can never be scanned or shown: stop before running anything.
-if [ ! -f "$REPORT" ] || [ ! -w "$REPORT" ]; then
+if ! (
+  if [ -n "${CCH_GATE_DMG:-}" ]; then set -C; fi
+  {
+    echo "# M1 gate report $STAMP"
+    echo ""
+    echo "- levels: $LEVELS"
+    echo "- label: ${CCH_GATE_LABEL:-（未标注，请用 CCH_GATE_LABEL 标注 Clash TUN 开/关）}"
+    echo "- host: $(sw_vers -productVersion 2>/dev/null) $(uname -m)"
+    echo "- git: $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)$(git -C "$ROOT" diff --quiet 2>/dev/null || echo ' (dirty)')"
+    if [ "$NODES" = none ]; then echo "- nodes: 未提供"; else echo "- nodes: 已提供（${NODES}）"; fi
+  } >"$REPORT"
+) 2>/dev/null; then
   echo "m1-gate: cannot write report under $REPORT_DIR" >&2; exit 1
 fi
 
@@ -456,15 +479,15 @@ run_l2() {
     DMG_MOUNT="$mountpoint"
     APP="$DMG_MOUNT/cchouse.app"
     BIN="$APP/Contents/Resources/bin"
-    local app_commit source_commit
-    app_commit="$(/usr/libexec/PlistBuddy -c 'Print :CCHGitCommit' "$APP/Contents/Info.plist")"
+    local source_commit
+    APP_COMMIT="$(/usr/libexec/PlistBuddy -c 'Print :CCHGitCommit' "$APP/Contents/Info.plist")"
     source_commit="$(git -C "$ROOT" rev-parse --verify HEAD)"
-    if ! [[ "$app_commit" =~ ^[0-9a-f]{40}$ ]] || [ "$app_commit" != "$source_commit" ] ||
+    if ! [[ "$APP_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$APP_COMMIT" != "$source_commit" ] ||
        [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
       fail "候选 App 的完整提交与当前干净的 L2 门禁 checkout 不一致"
       return
     fi
-    log "- 候选 App 提交：$app_commit"
+    log "- 候选 App 提交：$APP_COMMIT"
     log "- 候选 DMG SHA-256：$DMG_SHA"
   fi
   [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 ${APP}（先跑 L0）"; return; }
@@ -719,21 +742,32 @@ fi
 section "结论"
 log "- 通过 $PASSES · 失败 $FAILS · 阻塞 $BLOCKED"
 
-# Zero plaintext credentials in the report (exit IPs count as sensitive too).
+if [ "$FAILS" -gt 0 ]; then VERDICT="FAIL"; RC=1
+elif [ "$BLOCKED" -gt 0 ]; then VERDICT="BLOCKED"; RC=4
+else VERDICT="PASS"; RC=0; fi
+if ! printf '%s\n' "- 报告明文凭据扫描：0 命中" "- 结果：**$VERDICT**" >>"$REPORT"; then
+  echo "m1-gate: cannot write report" >&2
+  exit 3
+fi
+
+# Check the final report, including its footer, before writing the digest receipt.
 kit leak-scan "$REPORT" --fd3 3< <(sensitive_fd3) >/dev/null; SCAN=$?
 if [ "$SCAN" = 1 ]; then
   rm -f "$REPORT"
   echo "m1-gate: report contained a node secret and was deleted" >&2
   exit 3
 elif [ "$SCAN" != 0 ]; then
+  rm -f -- "$REPORT"
   echo "m1-gate: report scan failed (missing / unreadable report); result not trusted" >&2
   exit 3
 fi
-if ! echo "- 报告明文凭据扫描：0 命中" >>"$REPORT"; then echo "m1-gate: cannot write report" >&2; exit 3; fi
 
-if [ "$FAILS" -gt 0 ]; then VERDICT="FAIL"; RC=1
-elif [ "$BLOCKED" -gt 0 ]; then VERDICT="BLOCKED"; RC=4
-else VERDICT="PASS"; RC=0; fi
-if ! echo "- 结果：**$VERDICT**" >>"$REPORT"; then echo "m1-gate: cannot write report" >&2; exit 3; fi
+if [ -n "${CCH_GATE_DMG:-}" ]; then
+  # A failed detach or cleanup must not produce a PASS receipt.
+  trap '' HUP INT TERM
+  trap - EXIT
+  cleanup_work || exit 1
+  kit write-result "$REPORT" "$DMG_SHA" "$APP_COMMIT" "$LEVELS" "$VERDICT" "$PASSES" "$FAILS" "$BLOCKED" || exit 3
+fi
 echo "m1-gate: $VERDICT — report: $REPORT" >&2
 exit "$RC"

@@ -65,12 +65,17 @@ stop_gate_app() { wait "$APP_PID" 2>/dev/null || true; APP_PID=""; }
 
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; }
+# Take stderr from the wrapper's fail-closed branch, then exercise the gate's matcher.
+missing_prompt="$(awk '/CCH_ALLOW_VM_CLAUDE_INSTALL.*!= 1/ { found = 1 }
+  found && /^  echo / { sub(/^  echo \047/, ""); sub(/\047 >&2$/, ""); print; exit }' \
+  "$ROOT/guest-image/files/claude")"
+[ -n "$missing_prompt" ]
 # The guest PTY merges stderr into stdout; cch's own cwd hint has a separate stderr.
 cch_claude() {
   : > "$WORK/claude.err"
   [ "$2" = --version ] || return 99
   if [ ! -f "$CCHOUSE_HOME/claude-bin/current" ]; then
-    printf '%s\r\n' '宿主机尚未准备好 Claude Code。请打开 cchouse → 偏好设置 → 运行环境，点击「下载 Claude Code」。'
+    printf '%s\r\n' "$missing_prompt"
     return "${TEST_NO_CACHE_CODE:-69}"
   fi
   if [ "$1" = "$CCHOUSE_HOME" ]; then

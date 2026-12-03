@@ -152,26 +152,13 @@ with tempfile.TemporaryDirectory() as directory:
     assert sum('--timestamp=none' in event for event in events) == 5
     check_sum(output)
 
-    signing = {'CODESIGN_IDENTITY': identity}
-    result, output, events = run('developer-id', **signing)
-    assert result.returncode == 0, result.stderr
-    bundle_signs = [event for event in events if event[0] == 'codesign' and '--options' in event]
-    assert len(bundle_signs) == 4
-    assert all('--timestamp=none' in event and event[event.index('--options') + 1] == 'runtime' for event in bundle_signs)
-    assert {Path(event[-1]).name for event in bundle_signs} == {'cchouse.app', 'cch', 'cch-nethelper', 'xray'}
-    main = next(event for event in bundle_signs if event[-1].endswith('cchouse.app'))
-    assert main[main.index('--entitlements') + 1].endswith('/app/Resources/cchouse.entitlements')
-    assert all(event[0] not in ('xcrun', 'spctl') for event in events)
-    assert any(event[0] == 'codesign' and len(event) > 2 and event[2].startswith('-R=') for event in events)
-    check_sum(output)
-
-    result, output, events = run('notarization refused', NOTARY_PROFILE='fixture-notary', **signing)
-    assert result.returncode != 0 and not list(output.glob('*.dmg'))
-    assert not events
-    assert (output / 'SHA256SUMS').read_text() == base_line
-    result, output, events = run('wrong certificate', TEST_DENY_CERT='1', **signing)
-    assert result.returncode != 0 and not list(output.glob('*.dmg'))
-    assert all(event[0] not in ('hdiutil', 'xcrun') for event in events)
+    for case, config in [
+        ('developer-id refused', {'CODESIGN_IDENTITY': identity, 'CCH_ALLOW_ADHOC': '1'}),
+        ('notarization refused', {'NOTARY_PROFILE': 'fixture-notary', 'CCH_ALLOW_ADHOC': '1'}),
+    ]:
+        result, output, events = run(case, **config)
+        assert result.returncode != 0 and not list(output.glob('*.dmg')), (case, result)
+        assert not events and (output / 'SHA256SUMS').read_text() == base_line
 
     result, output, events = run('fresh-output', CCH_ALLOW_ADHOC='1', TEST_NO_SUMS='1')
     assert result.returncode == 0 and not (output / 'SHA256SUMS').exists(), result

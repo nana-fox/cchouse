@@ -2,10 +2,76 @@
 """Bind a release record to the mounted app and the exact installation image."""
 
 import argparse
+import hashlib
 import json
+import os
 import plistlib
 import re
 from pathlib import Path
+
+
+def regular_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing regular evidence file: {path.name}")
+    return path
+
+
+def screenshots(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"missing screenshots directory: {directory.name}")
+    images = []
+    for path in sorted(directory.iterdir()):
+        suffix = path.suffix.lower()
+        if suffix not in (".png", ".jpg", ".jpeg"):
+            continue
+        data = regular_file(path).read_bytes()
+        header = b"\x89PNG\r\n\x1a\n" if suffix == ".png" else b"\xff\xd8\xff"
+        if not data.startswith(header) or len(data) == len(header):
+            raise ValueError(f"invalid screenshot: {path.name}")
+        images.append({"name": path.name, "sha256": hashlib.sha256(data).hexdigest()})
+    if not images:
+        raise ValueError(f"no screenshots in {directory.name}")
+    return images
+
+
+def verify_mac_evidence(directory, commit, digest):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("private M1 evidence directory is missing")
+    stat = directory.stat()
+    if stat.st_uid != os.getuid() or stat.st_mode & 0o777 != 0o700:
+        raise ValueError("M1 evidence directory must be private")
+    result_path = regular_file(directory / "m1-result.json")
+    if result_path.stat().st_mode & 0o777 != 0o600:
+        raise ValueError("M1 result must have mode 0600")
+    result = json.loads(result_path.read_bytes())
+    if not isinstance(result, dict) or result.get("dmg_sha256") != digest or result.get("app_commit") != commit:
+        raise ValueError("M1 result does not match the candidate DMG and App commit")
+
+    counts = [result.get(key) for key in ("passes", "fails", "blocked")]
+    if (result.get("levels") != "L2" or result.get("verdict") != "PASS"
+            or any(type(count) is not int for count in counts)
+            or counts[0] <= 0 or counts[1:] != [0, 0]):
+        raise ValueError("M1 L2 must be PASS with no failures or blocks")
+
+    report = regular_file(directory / "m1-result.md").read_bytes()
+    if hashlib.sha256(report).hexdigest() != result.get("report_sha256"):
+        raise ValueError("M1 report SHA-256 does not match the result")
+    lines = report.decode("utf-8").splitlines()
+    required = {
+        "- levels: L2",
+        f"- 候选 App 提交：{commit}",
+        f"- 候选 DMG SHA-256：{digest}",
+        f"- 通过 {counts[0]} · 失败 0 · 阻塞 0",
+    }
+    if not required.issubset(lines) or lines[-2:] != ["- 报告明文凭据扫描：0 命中", "- 结果：**PASS**"]:
+        raise ValueError("M1 report does not contain the matching scanned PASS verdict")
+
+    shots = {
+        scenario.replace("-", "_"): screenshots(directory / scenario)
+        for scenario in ("fresh-install", "previous-base-upgrade")
+    }
+    metadata = {key: result[key] for key in ("levels", "verdict", "passes", "fails", "blocked", "report_sha256")}
+    return metadata, report, shots
 
 
 def main():
@@ -18,25 +84,25 @@ def main():
     parser.add_argument("--cargo-lock", required=True)
     parser.add_argument("--team")
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--ci-run", type=int)
+    parser.add_argument("--report-out", type=Path)
     args = parser.parse_args()
     with args.plist.open("rb") as stream:
         info = plistlib.load(stream)
 
     tests = ("m1_l2", "fresh_install", "previous_base_upgrade")
     result = {test: "pending" for test in tests}
+    m1 = shots = None
     if args.team:
-        if not args.evidence:
-            parser.error("publish requires final-DMG M1 evidence")
+        if not args.evidence or not args.ci_run or args.ci_run < 1 or not args.report_out:
+            parser.error("publish requires final-DMG M1 evidence and a successful CI run")
         try:
-            with args.evidence.open("rb") as stream:
-                evidence = json.loads(stream.read(65537))
-        except (OSError, ValueError):
-            parser.error("M1 evidence is missing or invalid")
-        if not isinstance(evidence, dict) or evidence.get("dmg_sha256") != args.digest:
-            parser.error("M1 evidence does not match the candidate DMG SHA-256")
-        if any(evidence.get(test) != "pass" for test in tests):
-            parser.error("M1 evidence must pass L2, fresh install and previous-base upgrade")
-        result = {test: evidence[test] for test in tests}
+            m1, report, shots = verify_mac_evidence(args.evidence, args.commit, args.digest)
+            with args.report_out.open("xb") as stream:
+                stream.write(report)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        result = {test: "pass" for test in tests}
 
     def sha256(value):
         if not isinstance(value, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", value):
@@ -50,9 +116,12 @@ def main():
         "dmg_sha256": sha256(args.digest),
         "signing_team": args.team,
         "bundle_identifier": info["CFBundleIdentifier"],
+        "ci_run_id": args.ci_run,
         "official_archive_test": "pass",
         "automated_base_smoke": ["fresh", "outdated-fixture", "retain"],
         "real_mac": result,
+        "m1_gate": m1,
+        "screenshots": shots,
         "pins": {
             "rust_toolchain": args.rust,
             "cargo_lock_sha256": sha256(args.cargo_lock),

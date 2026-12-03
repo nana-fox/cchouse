@@ -82,6 +82,14 @@ expected=$(awk -v wanted="$name" '
 download "$release/$name" "$work/$name" || die '无法下载安装镜像。'
 digest=$(shasum -a 256 "$work/$name") || die '无法读取 DMG SHA-256。'
 [ "${digest%% *}" = "$expected" ] || die 'DMG SHA-256 不匹配，已取消安装。'
+# Stapler requires Apple developer tools. Stock macOS verifies notarization via Gatekeeper.
+if xcrun --find stapler >/dev/null 2>&1; then
+  xcrun stapler validate "$work/$name" >/dev/null 2>&1 || die 'DMG 公证票据校验失败。'
+else
+  assessment=$(LC_ALL=C spctl --assess --type open --context context:primary-signature \
+    --verbose=4 "$work/$name" 2>&1) || die 'DMG 公证校验失败。'
+  printf '%s\n' "$assessment" | grep -Fxq 'source=Notarized Developer ID' || die 'DMG 未通过公证校验。'
+fi
 
 mkdir "$mountpoint"
 mounted=yes
