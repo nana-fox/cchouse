@@ -160,10 +160,11 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeResult> {
             .map_err(|_| Error::Io)?;
         let https = lookup(request, deadline);
         let dns = resolver.join().map_err(|_| Error::Io)?;
-        // A DNS error is actionable only after proving the upstream HTTPS path.
-        let result = https?;
-        dns?;
-        Ok(result)
+        match (https, dns) {
+            (Ok(result), dns) => dns.map(|()| result),
+            (Err(Error::UpstreamConnect), Err(Error::ProxyAuth)) => Err(Error::ProxyAuth),
+            (Err(error), _) => Err(error),
+        }
     })
 }
 
@@ -377,7 +378,7 @@ mod tests {
                 vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
             );
         });
-        let result = probe(&ProbeRequest {
+        let result = probe_exit(&ProbeRequest {
             proxy: endpoint,
             auth: None,
             timeout_ms: Some(2000),
@@ -406,7 +407,7 @@ mod tests {
                 vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
             );
         });
-        let result = probe(&ProbeRequest {
+        let result = probe_exit(&ProbeRequest {
             proxy: endpoint,
             auth: None,
             timeout_ms: Some(2000),
@@ -416,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_proxy_auth_rejection_without_attempting_another_source() {
+    fn full_probe_preserves_proxy_auth_when_other_checks_cannot_connect() {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = proxy.local_addr().unwrap();
         let server = thread::spawn(move || {
