@@ -94,7 +94,7 @@ final class ShareAliasTests: XCTestCase {
     func testValidateAlias() {
         XCTAssertNil(FolderPolicy.validateAlias("my-app_v1.2", existing: ["other"]))
         XCTAssertEqual(FolderPolicy.validateAlias("", existing: []), .empty)
-        for bad in ["a b", "a/b", "项目", "../x", String(repeating: "a", count: 65)] {
+        for bad in ["a b", "a/b", "项目", "../x", "a\\b", "é"] {
             XCTAssertEqual(FolderPolicy.validateAlias(bad, existing: []), .invalidChars, bad)
         }
         XCTAssertEqual(FolderPolicy.validateAlias("..", existing: []), .reserved)
@@ -107,6 +107,48 @@ final class ShareAliasTests: XCTestCase {
             let n = FolderPolicy.shareName(for: p, existing: ["demo"])
             XCTAssertNil(FolderPolicy.validateAlias(n, existing: ["demo"]), "\(p) → \(n)")
         }
+    }
+
+    // Issue #32: default aliases must fit the 64-byte limit, and overlong aliases must say so.
+    func testIssue32LongFolderNameDefaultsToValidAlias() {
+        let long80 = String(repeating: "a", count: 80)
+        let n = FolderPolicy.shareName(for: "/Users/x/" + long80, existing: [])
+        XCTAssertLessThanOrEqual(n.utf8.count, 64, n)
+        XCTAssertNil(FolderPolicy.validateAlias(n, existing: []), n)
+    }
+
+    func testIssue32DedupSuffixStaysWithinLimit() {
+        let long64 = String(repeating: "b", count: 64)
+        let long80 = String(repeating: "b", count: 80)
+        for folder in [long64, long80] {
+            var existing = [long64]
+            let second = FolderPolicy.shareName(for: "/Users/x/" + folder, existing: existing)
+            XCTAssertTrue(second.hasSuffix("-2"), second)
+            XCTAssertLessThanOrEqual(second.utf8.count, 64, second)
+            XCTAssertNil(FolderPolicy.validateAlias(second, existing: existing), second)
+            existing.append(second)
+            // Fill -2 ... -9 so the next name needs a two-digit suffix.
+            while existing.count < 9 {
+                existing.append(FolderPolicy.shareName(for: "/Users/x/" + folder, existing: existing))
+            }
+            let tenth = FolderPolicy.shareName(for: "/Users/x/" + folder, existing: existing)
+            XCTAssertTrue(tenth.hasSuffix("-10"), tenth)
+            XCTAssertLessThanOrEqual(tenth.utf8.count, 64, tenth)
+            XCTAssertNil(FolderPolicy.validateAlias(tenth, existing: existing), tenth)
+            XCTAssertEqual(Set(existing + [tenth]).count, existing.count + 1)
+        }
+    }
+
+    func testIssue32OverlongAliasReportsLengthError() {
+        XCTAssertNil(FolderPolicy.validateAlias(String(repeating: "a", count: 64), existing: []))
+        let err = FolderPolicy.validateAlias(String(repeating: "a", count: 65), existing: [])
+        XCTAssertNotNil(err)
+        XCTAssertNotEqual(err, .invalidChars)
+        XCTAssertEqual(err, .tooLong)
+        XCTAssertTrue(err?.description.contains("64") ?? false, err?.description ?? "nil")
+        // Character rules still win over length for non-ASCII / separators.
+        XCTAssertEqual(FolderPolicy.validateAlias(String(repeating: "项", count: 30), existing: []), .invalidChars)
+        XCTAssertEqual(FolderPolicy.validateAlias(String(repeating: "a/", count: 40), existing: []), .invalidChars)
     }
 }
 

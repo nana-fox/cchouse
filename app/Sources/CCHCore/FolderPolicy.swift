@@ -80,22 +80,27 @@ public enum FolderPolicy {
     }
 
     public enum AliasError: Error, Equatable, CustomStringConvertible {
-        case empty, invalidChars, reserved, taken(String)
+        case empty, invalidChars, tooLong, reserved, taken(String)
         public var description: String {
             switch self {
             case .empty: return "请输入账号环境内目录别名"
             case .invalidChars: return "别名仅支持字母、数字、点、横线或下划线"
+            case .tooLong: return "别名最长 \(FolderPolicy.maxAliasBytes) 字节，请缩短"
             case .reserved: return "非法目录名"
             case .taken(let a): return "别名 \"\(a)\" 已被占用，请换一个名称"
             }
         }
     }
 
-    /// `[A-Za-z0-9._-]+`, not `.`/`..`, at most 64 bytes, unique among `existing` share names.
+    /// Upper bound on a share alias (one path component under ~/share).
+    public static let maxAliasBytes = 64
+
+    /// `[A-Za-z0-9._-]+`, not `.`/`..`, at most `maxAliasBytes` bytes, unique among `existing` share names.
     public static func validateAlias(_ alias: String, existing: [String]) -> AliasError? {
         if alias.isEmpty { return .empty }
         let ok = alias.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || "._-".unicodeScalars.contains($0) }
-        if !ok || alias.utf8.count > 64 { return .invalidChars }
+        if !ok { return .invalidChars }
+        if alias.utf8.count > maxAliasBytes { return .tooLong }
         if alias == "." || alias == ".." { return .reserved }
         if existing.contains(alias) { return .taken(alias) }
         return nil
@@ -297,14 +302,20 @@ public enum FolderPolicy {
         return pinned
     }
 
-    /// Default alias under ~/share: the folder's basename, deduplicated (`app`, `app-2`, ...).
+    /// Default alias under ~/share: the folder's basename, deduplicated (`app`, `app-2`, ...), truncated so
+    /// the result (suffix included) always passes `validateAlias`.
     public static func shareName(for hostPath: String, existing: [String]) -> String {
         var base = (normalize(hostPath) as NSString).lastPathComponent
         base = String(base.map { c in (c.isASCII && (c.isLetter || c.isNumber || "-_.".contains(c))) ? c : "-" })
         if base.isEmpty || base == "." || base == ".." { base = "folder" }
-        var name = base, n = 2
+        // `base` is ASCII here, so characters == bytes.
+        var name = String(base.prefix(maxAliasBytes)), n = 2
         let taken = Set(existing)
-        while taken.contains(name) { name = "\(base)-\(n)"; n += 1 }
+        while taken.contains(name) {
+            let suffix = "-\(n)"
+            name = base.prefix(maxAliasBytes - suffix.count) + suffix
+            n += 1
+        }
         return name
     }
 
