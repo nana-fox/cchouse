@@ -26,7 +26,7 @@
 - **`UI/BaseSetupView.swift`**：`Facts` 增加 `downloadPaused`，`liveFacts` 从 `setup` 读取。View 本身不加任何分支判断。「其他来源」里的「重新下载」只调 `discardResume()`：丢弃断点、保持暂停，由用户再点主按钮开始（R1 P2）。
 - **测试钩子**：`BaseSetup.allowsLoopbackHTTPForTesting`（实例级，`#if DEBUG`，Release 产物里没有）只放行 `http://127.0.0.1`，让测试用本地 Range 源跑真实 URLSession 续传；其他 http 地址照旧拒绝。`app/scripts/build-app.sh` 每次打包都跑 `scripts/check-release-test-hooks.sh`，Release 二进制里出现 cchouse 自己的 `*ForTesting` 符号就失败。
 - **重定向（R2）**：`BaseDownload` 实现 `willPerformHTTPRedirection`，每一跳只放行 https（官方资产 GitHub → https 对象存储照常）；非 https 跳转不跟随，取消传输，提示「下载地址跳转到了不安全的地址（非 HTTPS）」，不留断点、不置暂停。
-- **部分下载文件（R2 复核后）**：不主动删除。URLSession 的临时文件 `CFNetworkDownload_*.tmp` 位于同一用户所有进程共享的临时目录，文件名只出现在系统私有的续传数据里，无法证明归属；R2 一度按文件名删除，复核指出可能删到其他应用的文件，已整段去掉。丢弃断点只清 `run/base-resume.plist`，下次从头下载；已下载部分由系统回收。与此前 L1 表述「只清除已下载数据」的行为差异已在 `docs/ux/README.md` 单列并标明待维护者裁决（未作为已冻结决定）。`testIssue24DiscardNeverDeletesFilesInTheSharedTempDirectory` 锁定：仅出现在无关字段、显式键以及迟到回调里的同目录诱饵文件在丢弃后都还在。
+- **部分下载文件（R2 复核后）**：不主动删除。与 `origin/main` / `v0.1.7` 一致，丢弃断点只清 `run/base-resume.plist`（下次从头下载）、保持暂停并由用户手动重新开始（`#issuecomment-7374396415` 已确认）；URLSession 的临时文件 `CFNetworkDownload_*.tmp` 位于同用户共享临时目录、无法证明归属，交由系统回收（R2 曾一度按文件名删除，复核指出可能误删其他应用文件后已整段去掉）。`testIssue24DiscardNeverDeletesFilesInTheSharedTempDirectory` 锁定：仅出现在无关字段、显式键以及迟到回调里的同目录诱饵文件在丢弃后都还在。
 - **退出等待（R2）**：`cancel()` 记下尚未回调完成的传输；`AppModel.finishQuit` 通过 `whenCancelledTransfersSettle(timeout: 1)` 最多等 1 秒让断点落盘，超时照常退出；没有待定传输时同步完成，与原行为一致。
 - **布局守卫（R2）**：`setDownloadPaused` 写入或删除标记前调用 `AccountStore.ensureLayout()`；被拒时上报 `onLayoutRefusal`（弹「本次操作未保存」），不落盘，`downloadPaused` 保持与磁盘一致。
 - **docs/ux**
