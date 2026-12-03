@@ -14,6 +14,8 @@ struct SetupSnapshot: Encodable {
     let hasDownloadProblem: Bool
     var runtimeRequested = false
     var baseFailed = false
+    /// The user cancelled the runtime download / install in this process (Issue #52: 「已暂停」).
+    var baseCancelled = false
     let surface: Surface
 }
 
@@ -34,9 +36,11 @@ struct SetupScreenSpec: Equatable, Encodable {
     let autoAction: AutoAction
     let newAccountEnabled: Bool
 
-    func primaryTitle(resumable: Bool, failed: Bool) -> String {
-        if resumable && !claudeStep { return "继续" }
+    func primaryTitle(resumable: Bool, failed: Bool, cancelled: Bool = false) -> String {
+        if resumable && !claudeStep { return "继续下载" }
         if failed { return "重试" }
+        // Issue #52: cancelled with no resume point left, the button starts the download over.
+        if cancelled && !claudeStep { return "重新下载" }
         return downloadTitle
     }
 
@@ -54,13 +58,16 @@ struct SetupScreenSpec: Equatable, Encodable {
             title = "需要更新运行环境"
         } else if optionalUpdate {
             title = "更新运行环境"
+        } else if snapshot.baseCancelled && baseNeedsSetup && !snapshot.setupWorking && !snapshot.baseFailed {
+            // Issue #52: right after 「取消」 the screen says the download stopped, not that it is preparing.
+            title = "运行环境下载已暂停"
         } else {
             title = "正在准备 cchouse"
         }
 
         let autoAction: AutoAction
         if snapshot.surface == .page && !snapshot.baseAvailable
-            && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed {
+            && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed && !snapshot.baseCancelled {
             autoAction = .downloadBase
         } else if snapshot.surface == .page && claudeStep && !working {
             autoAction = .downloadClaude

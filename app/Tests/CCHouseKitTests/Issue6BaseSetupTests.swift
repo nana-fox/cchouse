@@ -46,6 +46,70 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertEqual(setup.phase, .idle)
     }
 
+    // MARK: Issue #52: the screen right after 「取消」
+
+    /// The first screen as BaseSetupView derives it from a live BaseSetup (no runtime yet).
+    private func firstScreen(_ setup: BaseSetup) -> SetupScreenSpec {
+        var facts = BaseSetupView.Facts(baseAvailable: false, baseOutdated: false)
+        facts.base = setup.state
+        facts.phase = setup.phase
+        facts.baseCancelled = setup.baseCancelled
+        return SetupScreenSpec.derive(facts.snapshot(.page))
+    }
+
+    /// Cancelling the first automatic download says it is paused and what the button does next;
+    /// starting again clears it and the frozen 「正在准备 cchouse」 is back.
+    func testIssue52CancelledDownloadShowsPausedScreen() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-issue52-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let setup = BaseSetup(store: AccountStore(paths: paths)) { _ in }
+        setup.url = "https://127.0.0.1:9/cchouse-base.tar.zst"
+        setup.sha256 = ""
+        XCTAssertFalse(setup.baseCancelled)
+
+        setup.startDownload(resume: false)
+        XCTAssertEqual(firstScreen(setup).title, "正在准备 cchouse")
+        setup.cancel()
+        XCTAssertTrue(setup.baseCancelled)
+        let paused = firstScreen(setup)
+        XCTAssertEqual(paused.title, "运行环境下载已暂停")
+        XCTAssertFalse(paused.newAccountEnabled)
+        XCTAssertEqual(paused.autoAction, .none, "a paused download is not restarted on its own")
+
+        // No resume point after the cancel: the button starts over.
+        XCTAssertNil(setup.resumable)
+        XCTAssertEqual(paused.primaryTitle(resumable: false, failed: false, cancelled: setup.baseCancelled), "重新下载")
+        // The resume point arrives (URLSession hands it over after the cancel): the button continues.
+        try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: true)
+        try BaseResume(url: setup.url, expectedSHA256: nil, resumeData: Data("resume".utf8), receivedBytes: 1 << 20)
+            .save(runDir: paths.runDir)
+        XCTAssertNotNil(setup.resumable)
+        XCTAssertEqual(paused.primaryTitle(resumable: setup.resumable != nil, failed: false, cancelled: setup.baseCancelled), "继续下载")
+
+        setup.startDownload(resume: false)
+        XCTAssertFalse(setup.baseCancelled)
+        XCTAssertEqual(firstScreen(setup).title, "正在准备 cchouse")
+        setup.cancel()
+    }
+
+    /// The paused title never replaces the update titles, the failure screen or the Claude Code step.
+    func testIssue52PausedTitleLeavesOtherScreensAlone() {
+        var outdated = BaseSetupView.Facts(baseAvailable: true, baseOutdated: true)
+        outdated.baseCancelled = true
+        XCTAssertEqual(SetupScreenSpec.derive(outdated.snapshot(.page)).title, "需要更新运行环境")
+        var update = BaseSetupView.Facts(baseAvailable: true, baseOutdated: false, baseUpdateAvailable: true, claudeInstalled: true)
+        update.baseCancelled = true
+        XCTAssertEqual(SetupScreenSpec.derive(update.snapshot(.page)).title, "更新运行环境")
+        var failed = BaseSetupView.Facts(baseAvailable: false, baseOutdated: false)
+        failed.baseCancelled = true
+        failed.base = .failed("运行环境下载失败", detail: nil)
+        XCTAssertEqual(SetupScreenSpec.derive(failed.snapshot(.page)).title, "正在准备 cchouse")
+        let fresh = SetupScreenSpec.derive(BaseSetupView.Facts(baseAvailable: false, baseOutdated: false).snapshot(.page))
+        XCTAssertEqual(fresh.title, "正在准备 cchouse")
+        XCTAssertEqual(fresh.primaryTitle(resumable: false, failed: false), "下载")
+    }
+
     // MARK: 偏好设置 → 运行环境
 
     func testSettingsRowShowsTheRunningPhase() {

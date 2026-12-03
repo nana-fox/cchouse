@@ -39,6 +39,8 @@ final class BaseSetup: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var phase: Phase = .idle
+    /// Issue #52: the user stopped the download / install with 「取消」 in this process.
+    @Published private(set) var baseCancelled = false
     @Published var url: String = BaseSetup.defaultURL
     @Published var sha256: String = BaseSetup.officialSHA256 ?? ""
 
@@ -149,6 +151,7 @@ final class BaseSetup: ObservableObject {
         guard let remote = URL(string: urlString) else { return }
         let expected = Self.expectedSHA256(url: url, typed: sha256)
         let runDir = store.paths.runDir
+        baseCancelled = false
         let saved = resume ? resumable : nil
         if saved == nil { discardResume() }
         let dest = runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
@@ -212,6 +215,7 @@ final class BaseSetup: ObservableObject {
         guard FileManager.default.fileExists(atPath: picked.path, isDirectory: &isDir) else {
             set(.failed("找不到所选文件，请重新选择。", detail: nil), .idle); return
         }
+        baseCancelled = false
         set(.working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil), .preparing)
         if isDir.boolValue {
             install(cleanup: nil) { inst, progress in try inst.installDirectory(picked, progress: progress) }
@@ -224,6 +228,7 @@ final class BaseSetup: ObservableObject {
 
     /// A download stops with a resume point (「继续下载」); an install is rolled back completely.
     func cancel() {
+        if isWorking { baseCancelled = true }
         download?.cancel() // its completion is then ignored (download === nil); the resume point arrives via onResumeData
         download = nil
         if let installer {
@@ -253,6 +258,7 @@ final class BaseSetup: ObservableObject {
                 self.installer = nil
                 switch result {
                 case .success(let release):
+                    self.baseCancelled = false
                     self.set(.idle, .idle)
                     self.onInstalled(release)
                 case .failure(let e):
