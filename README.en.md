@@ -33,7 +33,7 @@ Requires an **Apple Silicon Mac (M1 / M2 / M3 / M4)** running **macOS 14+**.
 ## Get Started in 3 Steps
 
 ### Step 1 — Prepare the runtime environment (one-time, ~577 MB)
-Open **cchouse** and click **Start Download**. This downloads a clean open-source Linux + Chromium runtime (~577 MB, resumable if interrupted). New accounts clone from it in seconds.
+On first launch, **Preparing cchouse** automatically downloads and verifies the Linux + Chromium runtime (~577 MB), then prepares Claude Code over your Mac’s network. All accounts share the runtime image and the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
 
 ### Step 2 — Create your first account
 Give your account a name (supports English or Chinese) and choose how it connects:
@@ -41,7 +41,7 @@ Give your account a name (supports English or Chinese) and choose how it connect
 - **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, or `ss://` link and let cchouse verify it automatically.
 
 ### Step 3 — Sign in to Claude Code in Terminal & start coding
-1. Open the **Terminal** tab (or click **Sign in via Terminal** on Overview) and run `claude` — Claude Code downloads automatically on first run, opens the isolated browser for OAuth, and returns to the terminal once authorized.
+1. Open the **Terminal** tab (or click **Sign in via Terminal** on Overview) and run `claude` — Claude Code starts from the host’s read-only cache and opens the isolated browser for sign-in. If the guest says the host cache is missing, open **Preferences (`⌘,`) → Runtime Environment**, download Claude Code, then retry in the terminal.
 2. Add a project folder on the **Overview** tab (`~/projects` → `~/share/projects`) to code directly inside your isolated environment.
 
 <p align="center">
@@ -97,7 +97,8 @@ cch claude       # Run Claude Code in the current project folder
 - **Local Secret Storage (`0600`)**: Proxy URIs and credentials are written atomically with `0600` permissions to `$CCHOUSE_HOME/secrets/<account-id>.json`. They are never written to `config.json`, logs, `argv`, diagnostic bundles, or guest disks.
 - **Fixed Node vs. Local Network (`VZNAT`)**:
   - **Fixed Node** enforces zero direct egress via `libcch_gateway.a`, pins domain `dial_ip` at setup (zero host DNS at runtime), and tears down flows within ≤1 second on disconnect.
-  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Fixed Node at any time).
+  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Fixed Node at any time). Accounts using Local Network share the same macOS NAT subnet and can reach each other’s listening services.
+- **Writable Shared Folders** let the guest change files on the Mac. Files written by the guest, such as `.git/hooks`, `.envrc`, and `.vscode/tasks.json`, may run on the host when you use Git, load the directory environment, or run IDE tasks there.
 - **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.
 - **SSH Access**: The public base image ships with no build-host SSH public keys. Add your own public key to `~/.ssh/authorized_keys` inside the guest before using `cch ssh-proxy`.
 - **Data Directory Guard**: `~/Library/Application Support/cchouse/` is guarded by a `layout-version` marker; unmarked non-empty directories or legacy `cchouse-cli` layouts are refused rather than overwritten.
@@ -119,6 +120,22 @@ cd app && swift test && cd ..
 # 4. (Optional) Build and export a local guest base image (.tar.zst)
 ./guest-image/build.sh && ./guest-image/export-release.sh
 ```
+
+### Release Acceptance
+
+Use `scripts/release.sh` to publish the App. Its default `--dry-run` builds from scratch, runs the official archive test, and verifies a local development image. For publication, start from the clean candidate commit and configure `CODESIGN_IDENTITY` and `NOTARY_PROFILE` for team `LTLULSL8A2`. Set `VERSION` to the candidate version.
+
+```bash
+scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence /tmp/cchouse-m1-evidence.json
+```
+
+The script pauses after printing the notarized candidate DMG path and SHA-256. From the same commit, point `CCH_GATE_DMG` at that image, `CCH_GATE_BASE` at the extracted official runtime, and `CCH_GATE_NODES` at a private node file. Run `scripts/m1-gate.sh L2` on a Mac. In temporary data directories, also verify a fresh install from this README and upgrade an existing account from the previous published runtime. Check that the upgraded account boots and preserves Claude Code sign-in. Once all three pass, write the evidence file in this format and press Return in the release terminal.
+
+```json
+{"dmg_sha256":"full candidate DMG SHA-256","m1_l2":"pass","fresh_install":"pass","previous_base_upgrade":"pass"}
+```
+
+The script uploads to a draft, downloads and verifies every attachment, then publishes. On failure it deletes its draft first, then removes its remote and local tags by object ID. Locally accepted files remain available. If connectivity or permissions interrupt cleanup, check the release marker and tag object ID printed by the script. Delete the matching draft before removing tags with the matching object ID. If a response was lost after the release went public, keep the fully verified release.
 
 ### License & Third-Party Notices
 

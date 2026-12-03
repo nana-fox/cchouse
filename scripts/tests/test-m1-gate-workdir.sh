@@ -18,8 +18,9 @@ ok() { pass=$((pass + 1)); }
 bad() { echo "FAIL: $*" >&2; failn=$((failn + 1)); }
 
 # A throw-away copy of the repo layout the gate needs, with sentinels that must survive.
-REPO="$T/repo"; mkdir -p "$REPO/scripts"
-cp "$HERE/scripts/m1-gate.sh" "$HERE/scripts/m1-gate-kit.py" "$REPO/scripts/"
+REPO="$T/repo"; mkdir -p "$REPO/scripts" "$REPO/app/Sources/CCHCore"
+cp "$HERE"/scripts/m1-gate{.sh,-kit.py,-manifest.swift} "$REPO/scripts/"
+cp "$HERE/app/Sources/CCHCore/BaseManifest.swift" "$REPO/app/Sources/CCHCore/"
 echo keep >"$REPO/SENTINEL"; mkdir -p "$T/victim"; echo keep >"$T/victim/SENTINEL"
 ln -s "$T/victim" "$T/victim-link"
 
@@ -58,7 +59,14 @@ BASE="$T/input-base"
 mkdir -p "$BASE" "$REPO/app/build/cchouse.app/Contents/"{MacOS,Resources/bin} "$T/clone-shim"
 printf 'original\n' >"$BASE/debian13-arm64.raw"
 printf 'original EFI\n' >"$BASE/debian13-arm64.efi"
-printf '{"version":"fixture","capabilities":["share_bind","netmode_dhcp"]}\n' >"$BASE/manifest.json"
+cat >"$BASE/manifest.json" <<'JSON'
+{
+  "version": "fixture",
+  "disk": {"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size_bytes":9},
+  "efi": {"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "capabilities": ["share_bind", "netmode_dhcp", "display_scale", "claude_cache"]
+}
+JSON
 for binary in MacOS/cchouse Resources/bin/cch; do
   printf '#!/bin/sh\nexit 99\n' >"$REPO/app/build/cchouse.app/Contents/$binary"
   chmod +x "$REPO/app/build/cchouse.app/Contents/$binary"

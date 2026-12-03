@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run the packaged app against an empty root, an outdated fixture, and the installed official base.
 set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ "$#" -eq 1 ] || { echo 'usage: release-smoke.sh MOUNTED_APP' >&2; exit 2; }
 app="$1"
 work="$(mktemp -d /tmp/cch-release-smoke.XXXXXX)"
@@ -31,3 +32,12 @@ curl -q --fail --silent --show-error --location --retry 2 --connect-timeout 15 -
 for scenario in "fresh" "outdated" "retain"; do
   "$app/Contents/MacOS/cchouse" --release-base-smoke "$archive" "$scenario"
 done
+
+# Exercise the official archive XCTest with exactly the archive mounted-app smoke used.
+pin="$(/usr/libexec/PlistBuddy -c 'Print :CCHBaseSHA256' "$app/Contents/Info.plist")"
+if ! CCH_OFFICIAL_BASE_ARCHIVE="$archive" CCH_OFFICIAL_BASE_SHA256="$pin" \
+     bash "$ROOT/scripts/ci-native.sh" app-base >"$work/official-app-test.log" 2>&1; then
+  cat "$work/official-app-test.log" >&2
+  exit 1
+fi
+printf 'PASS testOfficialArchiveInstallsSparse\n'

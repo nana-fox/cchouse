@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -89,5 +90,39 @@ cp "$TEST_FIXTURE/${url##*/}" "$file"
     make_archive(True)
     result = run()
     assert result.returncode != 0 and 'allocation exceeds' in result.stderr, result.stderr
-print('release-base-verification: pinned SHA, sparse allocation and dense rejection passed')
+    # Run the production smoke wrapper with the same archive passed to the three App
+    # scenarios and the official XCTest. No mock release shell can claim the XCTest ran.
+    make_archive(False)
+    smoke_scripts = work / 'smoke' / 'scripts'
+    smoke_scripts.mkdir(parents=True)
+    shutil.copy2(root / 'scripts/release-smoke.sh', smoke_scripts)
+    mounted = work / 'fixture.app' / 'Contents'
+    (mounted / 'MacOS').mkdir(parents=True)
+    shutil.copy2(info, mounted / 'Info.plist')
+    binary = mounted / 'MacOS/cchouse'
+    binary.write_text("""#!/bin/bash
+set -eu
+[ "$1" = --release-base-smoke ]
+cmp "$2" "$TEST_FIXTURE/${2##*/}"
+printf 'PASS %s\n' "$3"
+""")
+    binary.chmod(0o755)
+    test_driver = smoke_scripts / 'ci-native.sh'
+    test_driver.write_text("""#!/bin/bash
+set -eu
+[ "$1" = app-base ]
+archive="$CCH_OFFICIAL_BASE_ARCHIVE"
+cmp "$archive" "$TEST_FIXTURE/${archive##*/}"
+[ "$CCH_OFFICIAL_BASE_SHA256" = "$(shasum -a 256 <"$archive" | awk '{print $1}')" ]
+echo raw-XCTest-log
+[ "${OFFICIAL_FAIL:-0}" = 0 ]
+""")
+    cmd = ['bash', smoke_scripts / 'release-smoke.sh', mounted.parent]
+    result = subprocess.run(cmd, env=environment, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result
+    assert result.stdout.splitlines() == ['PASS fresh', 'PASS outdated', 'PASS retain', 'PASS testOfficialArchiveInstallsSparse']
+    result = subprocess.run(cmd, env=dict(environment, OFFICIAL_FAIL='1'), capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0 and 'raw-XCTest-log' in result.stderr, result
+    assert 'PASS testOfficialArchiveInstallsSparse' not in result.stdout, result
+print('release-base-verification: pinned SHA, sparse allocation, dense rejection, and official XCTest gate passed')
 PY

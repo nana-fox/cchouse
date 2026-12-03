@@ -21,7 +21,9 @@ die() { echo "build-app: $*" >&2; exit 1; }
 [ -x "$LIB_DIR/cch-nethelper" ] || die "missing $LIB_DIR/cch-nethelper (run cargo build --release in rust/)"
 CRATE_HDR="$ROOT/rust/cch-gateway/include/cch_gateway.h"
 [ -f "$CRATE_HDR" ] || die "missing $CRATE_HDR"
+swift_build=(swift build -c release --arch arm64)
 if [ "${1:-}" = --release ]; then
+  swift_build+=(--force-resolved-versions -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
   [ "$#" -eq 1 ] || die 'usage: build-app.sh [--release]'
   [ -n "${CCH_GATEWAY_LIB_DIR:-}" ] || die 'release build requires an explicit Rust artifact directory'
   marker="${CCH_RELEASE_BUILD_MARKER:-}"
@@ -53,10 +55,10 @@ unzip -q -o "$ZIP" xray -d "$XRAY_DIR" || die "xray binary not found in $ZIP"
 chmod 0755 "$XRAY_DIR/xray"
 
 export CCH_GATEWAY_LIB_DIR="$LIB_DIR"
-git_commit="$(git -C "$ROOT" rev-parse --short HEAD)"
+git_commit="$(git -C "$ROOT" rev-parse --verify HEAD)"
 cd "$APP_DIR"
-swift build -c release --arch arm64
-BIN="$(swift build -c release --arch arm64 --show-bin-path)"
+"${swift_build[@]}"
+BIN="$("${swift_build[@]}" --show-bin-path)"
 
 OUT="$APP_DIR/build/cchouse.app"
 rm -rf "$OUT"
@@ -64,13 +66,15 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin"
 cp "$BIN/cchouse" "$OUT/Contents/MacOS/cchouse"
 cp "$APP_DIR/Resources/Info.plist" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHGitCommit -string "$git_commit" "$OUT/Contents/Info.plist"
+/usr/bin/plutil -replace CCHXrayVersion -string "$XRAY_VERSION" "$OUT/Contents/Info.plist"
+/usr/bin/plutil -replace CCHXraySHA256 -string "$XRAY_SHA256" "$OUT/Contents/Info.plist"
 cp "$APP_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 # SwiftPM resource bundles (SwiftTerm) live next to the binary.
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$OUT/Contents/Resources/"; done
 
 [ -d "$ROOT/cli" ] || die "missing $ROOT/cli"
-(cd "$ROOT/cli" && swift build -c release --arch arm64)
-cp "$(cd "$ROOT/cli" && swift build -c release --arch arm64 --show-bin-path)/cch" "$OUT/Contents/Resources/bin/cch"
+(cd "$ROOT/cli" && "${swift_build[@]}")
+cp "$(cd "$ROOT/cli" && "${swift_build[@]}" --show-bin-path)/cch" "$OUT/Contents/Resources/bin/cch"
 cp "$LIB_DIR/cch-nethelper" "$OUT/Contents/Resources/bin/cch-nethelper"
 cp "$XRAY_DIR/xray" "$OUT/Contents/Resources/bin/xray"
 

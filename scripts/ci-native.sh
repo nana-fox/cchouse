@@ -23,8 +23,16 @@ export RUSTFLAGS='-D warnings' CARGO_TERM_COLOR=never MACOSX_DEPLOYMENT_TARGET=1
 # Match the release builder: stripping host proc-macro dylibs can make dyld reject
 # their LINKEDIT layout on newer macOS, before the actual workspace build runs.
 export CARGO_PROFILE_RELEASE_STRIP=none
-export CCH_NETHELPER="$ROOT/rust/target/release/cch-nethelper"
-cargo build --manifest-path rust/Cargo.toml --workspace --locked --release
+if [ "$mode" = app-base ] && [ -n "${CCH_GATEWAY_LIB_DIR:-}" ]; then
+  export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
+  if [ ! -f "$CCH_GATEWAY_LIB_DIR/libcch_gateway.a" ] || [ ! -x "$CCH_NETHELPER" ]; then
+    echo 'ci-native: app-base needs the freshly built Rust library and nethelper' >&2
+    exit 1
+  fi
+else
+  export CCH_NETHELPER="$ROOT/rust/target/release/cch-nethelper"
+  cargo build --manifest-path rust/Cargo.toml --workspace --locked --release
+fi
 if [ "$mode" = test ]; then
   cargo test --manifest-path rust/Cargo.toml --workspace --locked --release
 fi

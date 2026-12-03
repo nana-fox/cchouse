@@ -314,14 +314,9 @@ def cmd_seed(args):
     mode = args[3] if len(args) > 3 else "fixed_node"
     if mode not in ("fixed_node", "offline", "host_direct"):
         sys.exit("seed: unknown network mode")
-    # Like the app's create: the clone inherits the base's capabilities (unknown names dropped).
-    try:
-        with open(os.path.join(home, "base", "manifest.json")) as f:
-            caps = json.load(f).get("capabilities") or []
-    except (OSError, ValueError, AttributeError):
-        caps = []
-    caps = sorted(c for c in caps if c in ("share_bind", "netmode_dhcp"))
-    root = "/home/claude/share" if "share_bind" in caps else "/mnt/share"
+    # stdin contains metadata emitted by the production Swift parser, never a proxy link.
+    metadata = json.load(sys.stdin)
+    root = "/home/claude/share" if "share_bind" in metadata["guest_capabilities"] else "/mnt/share"
     st = os.stat(share)
     mac = "02:" + ":".join("%02x" % b for b in secrets.token_bytes(5))
     import datetime
@@ -334,8 +329,7 @@ def cmd_seed(args):
         "clipboard_sync": True,
         "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    if caps:
-        cfg["guest_capabilities"] = caps
+    cfg.update(metadata)
     n = read_nodes() if mode == "fixed_node" else {}
     exit_link = n.get("exit") or "socks5://gate:gate@192.0.2.1:1080"  # unreachable placeholder
     front = n.get("front")
