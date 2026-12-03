@@ -1,0 +1,68 @@
+[
+  {
+    "banner" : "—",
+    "desktopOverlay" : true,
+    "dot" : "灰",
+    "halo" : false,
+    "id" : "starting",
+    "sidebar" : "正在启动…",
+    "start" : "等待",
+    "state" : "虚拟机正在开机",
+    "toolbar" : "正在启动…"
+  },
+  {
+    "banner" : "—",
+    "desktopOverlay" : true,
+    "dot" : "灰",
+    "halo" : false,
+    "id" : "waiting",
+    "sidebar" : "正在启动…",
+    "start" : "等待",
+    "state" : "已开机，等待服务应答",
+    "toolbar" : "正在启动…"
+  },
+  {
+    "banner" : "—",
+    "desktopOverlay" : true,
+    "dot" : "灰",
+    "halo" : false,
+    "id" : "desktop-loading",
+    "sidebar" : "已就绪 · 未联网",
+    "start" : "成功",
+    "state" : "服务已应答，桌面加载中",
+    "toolbar" : "已就绪 · 未联网"
+  },
+  {
+    "banner" : "—",
+    "desktopOverlay" : false,
+    "dot" : "灰",
+    "halo" : false,
+    "id" : "desktop-ready",
+    "sidebar" : "已就绪 · 未联网",
+    "start" : "成功",
+    "state" : "桌面已就绪",
+    "toolbar" : "已就绪 · 未联网"
+  },
+  {
+    "banner" : "账号环境服务未响应。可关机后重新启动。",
+    "desktopOverlay" : false,
+    "dot" : "灰",
+    "halo" : false,
+    "id" : "timeout",
+    "sidebar" : "启动未确认",
+    "start" : "start_failed",
+    "state" : "服务应答超时",
+    "toolbar" : "启动未确认"
+  },
+  {
+    "banner" : "—",
+    "desktopOverlay" : false,
+    "dot" : "灰",
+    "halo" : false,
+    "id" : "late-recovery",
+    "sidebar" : "已就绪 · 未联网",
+    "start" : "成功",
+    "state" : "同一实例迟到恢复",
+    "toolbar" : "已就绪 · 未联网"
+  }
+]
