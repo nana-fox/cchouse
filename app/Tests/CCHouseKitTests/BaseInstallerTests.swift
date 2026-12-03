@@ -287,6 +287,177 @@ final class BaseInstallerTests: XCTestCase {
         XCTAssertEqual(runLeftovers(), [])
     }
 
+    // MARK: archive snapshots
+
+    func testSnapshotIsPrivateAndLeavesRegularSourceModeAlone() throws {
+        let archive = try makeArchive()
+        XCTAssertEqual(chmod(archive.path, 0o644), 0)
+        let hash = Self.hex(try Data(contentsOf: archive))
+        var inspected = false
+        _ = try BaseInstaller(store: store).installArchive(archive, expectedSHA256: hash) { [self] step in
+            guard step == .hashing(0) else { return }
+            inspected = true
+            do {
+                let staging = try XCTUnwrap(runLeftovers().first)
+                let snapshot = store.paths.runDir.appendingPathComponent(staging).appendingPathComponent("archive")
+                let source = try fileStat(archive)
+                let copy = try fileStat(snapshot)
+                XCTAssertEqual(source.st_mode & 0o777, 0o644)
+                XCTAssertEqual(copy.st_mode & S_IFMT, S_IFREG)
+                XCTAssertEqual(copy.st_mode & 0o777, 0o600)
+                XCTAssertEqual(copy.st_nlink, 1)
+                XCTAssertNotEqual(copy.st_ino, source.st_ino)
+            } catch { XCTFail("\(error)") }
+        }
+        XCTAssertTrue(inspected)
+        XCTAssertEqual(try fileStat(archive).st_mode & 0o777, 0o644)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testSnapshotRejectsSymlinkAndPreservesTargetMode() throws {
+        let archive = try makeArchive()
+        XCTAssertEqual(chmod(archive.path, 0o644), 0)
+        let link = work.appendingPathComponent("selected.tar.zst")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: archive)
+        let hash = Self.hex(try Data(contentsOf: archive))
+        var steps: [BaseInstaller.Step] = []
+        XCTAssertThrowsError(try BaseInstaller(store: store).installArchive(link, expectedSHA256: hash) {
+            steps.append($0)
+        })
+        XCTAssertEqual(try fileStat(archive).st_mode & 0o777, 0o644)
+        XCTAssertEqual(try fileStat(link).st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(steps, [])
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testCrossVolumeSnapshotCopiesPinnedBytes() throws {
+        let archive = try crossVolumeArchive()
+        let hash = Self.hex(try Data(contentsOf: archive))
+        let release = try install(archive, sha: hash)
+        XCTAssertEqual(release.version, "0.1.0")
+        XCTAssertEqual(store.baseArchiveSHA256, hash)
+        XCTAssertEqual(try fileStat(archive).st_mode & 0o777, 0o644)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testCrossVolumeSnapshotRejectsOversizeInputBeforeCopy() throws {
+        let archive = try crossVolumeArchive()
+        let inst = BaseInstaller(store: store)
+        inst.maxExtractedBytes = try fileStat(archive).st_size - 1
+        let preserved = try preserveInstalledFiles()
+        var steps: [BaseInstaller.Step] = []
+        XCTAssertThrowsError(try inst.installArchive(archive, expectedSHA256: String(repeating: "0", count: 64)) {
+            steps.append($0)
+        }) { XCTAssertTrue("\($0)".contains("归档文件超过"), "\($0)") }
+        XCTAssertEqual(steps, [])
+        try preserved()
+    }
+
+    func testCrossVolumeSnapshotStopsWhenSourceGrows() throws {
+        let archive = try crossVolumeArchive()
+        let inst = BaseInstaller(store: store)
+        inst.maxExtractedBytes = try fileStat(archive).st_size
+        let preserved = try preserveInstalledFiles()
+        var steps: [BaseInstaller.Step] = []
+        XCTAssertThrowsError(try inst.installArchive(archive, expectedSHA256: String(repeating: "0", count: 64)) { step in
+            steps.append(step)
+            if step == .copying {
+                XCTAssertEqual(truncate(archive.path, inst.maxExtractedBytes + 1), 0)
+            }
+        }) { XCTAssertTrue("\($0)".contains("归档文件超过"), "\($0)") }
+        XCTAssertEqual(steps, [.copying])
+        try preserved()
+    }
+
+    func testCrossVolumeSnapshotCancellationStopsBeforeHashing() throws {
+        let archive = try crossVolumeArchive()
+        let inst = BaseInstaller(store: store)
+        let preserved = try preserveInstalledFiles()
+        var steps: [BaseInstaller.Step] = []
+        XCTAssertThrowsError(try inst.installArchive(archive, expectedSHA256: String(repeating: "0", count: 64)) { step in
+            steps.append(step)
+            if step == .copying { inst.cancel() }
+        }) { XCTAssertEqual($0 as? BaseInstaller.Failure, .cancelled) }
+        XCTAssertEqual(steps, [.copying])
+        try preserved()
+    }
+
+    func testCrossVolumeSnapshotPreservesExtractionSpace() throws {
+        let archive = try makeArchive(compress: false)
+        let image = work.appendingPathComponent("space.sparseimage")
+        let mount = work.appendingPathComponent("mount")
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
+        try diskImage(["create", "-quiet", "-type", "SPARSE", "-size", "3312m", "-fs", "APFS", image.path])
+        try diskImage(["attach", "-quiet", "-nobrowse", "-mountpoint", mount.path, image.path])
+        defer { XCTAssertNoThrow(try diskImage(["detach", "-quiet", mount.path])) }
+        XCTAssertNotEqual(try fileStat(mount).st_dev, try fileStat(archive).st_dev)
+        let paths = CCHPaths(root: mount.appendingPathComponent("test-home"))
+        try DataLayout.prepare(paths.root)
+        store = AccountStore(paths: paths)
+        let preserved = try preserveInstalledFiles()
+        var volume = statfs()
+        XCTAssertEqual(statfs(mount.path, &volume), 0)
+        let available = Int64(volume.f_bavail) * Int64(volume.f_bsize)
+        XCTAssertGreaterThan(available, BaseInstaller.requiredFreeBytes)
+        // Make the sparse input just bigger than the measured surplus over the 3 GiB reserve.
+        XCTAssertEqual(truncate(archive.path, available - BaseInstaller.requiredFreeBytes + (4 << 20)), 0)
+        var hashed = false
+        XCTAssertThrowsError(try BaseInstaller(store: store).installArchive(
+            archive, expectedSHA256: String(repeating: "0", count: 64)
+        ) { step in
+            if case .hashing = step { hashed = true }
+        }) { XCTAssertTrue("\($0)".contains("磁盘空间不足"), "\($0)") }
+        XCTAssertFalse(hashed)
+        try preserved()
+    }
+
+    private func crossVolumeArchive() throws -> URL {
+        guard let mount = ProcessInfo.processInfo.environment["CCH_CASE_SENSITIVE_ROOT"] else {
+            throw XCTSkip("Set CCH_CASE_SENSITIVE_ROOT to an isolated APFS mount")
+        }
+        let archive = URL(fileURLWithPath: mount).appendingPathComponent("snapshot-\(UUID().uuidString).tar")
+        try FileManager.default.copyItem(at: makeArchive(compress: false), to: archive)
+        addTeardownBlock { try FileManager.default.removeItem(at: archive) }
+        XCTAssertNotEqual(try fileStat(archive).st_dev, try fileStat(store.paths.runDir).st_dev)
+        XCTAssertEqual(chmod(archive.path, 0o644), 0)
+        return archive
+    }
+
+    private func fileStat(_ url: URL) throws -> stat {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        return info
+    }
+
+    private func diskImage(_ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw POSIXError(.EIO) }
+    }
+
+    private func preserveInstalledFiles() throws -> () throws -> Void {
+        let paths = store.paths
+        try makeBase(in: paths.baseDir, version: "keep", disk: Data("old base".utf8))
+        let account = try XCTUnwrap(AccountID("snapshot-fixture"))
+        try FileManager.default.createDirectory(at: paths.accountDir(account), withIntermediateDirectories: true)
+        let accountFiles = [paths.configFile(account), paths.disk(account), paths.efi(account)]
+        for file in accountFiles { try Data(file.lastPathComponent.utf8).write(to: file) }
+        let saved = try ([paths.baseDisk, paths.baseEFI, paths.baseManifest] + accountFiles).map {
+            ($0, try Data(contentsOf: $0), try fileStat($0))
+        }
+        return {
+            for (file, bytes, info) in saved {
+                XCTAssertEqual(try Data(contentsOf: file), bytes)
+                XCTAssertEqual(try self.fileStat(file).st_ino, info.st_ino)
+                XCTAssertEqual(try self.fileStat(file).st_mode, info.st_mode)
+            }
+            XCTAssertEqual(self.runLeftovers(), [])
+        }
+    }
+
     /// A small zstd file that inflates past the cap is stopped mid-stream, nothing installed.
     func testDecompressionBombStopped() throws {
         let src = work.appendingPathComponent("bomb")
