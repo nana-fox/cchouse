@@ -34,10 +34,9 @@ final class Issue6BaseSetupTests: XCTestCase {
     func testStartDownloadIsConnectingPhase() {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-issue6-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in }
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                              officialURL: pauseURL, officialSHA256: pauseSHA) { _ in }
         XCTAssertEqual(setup.phase, .idle)
-        setup.url = "https://127.0.0.1:9/cchouse-base.tar.zst"
-        setup.sha256 = ""
         setup.startDownload(resume: false)
         XCTAssertTrue(setup.isWorking)
         XCTAssertEqual(setup.phase, .connecting)
@@ -50,6 +49,7 @@ final class Issue6BaseSetupTests: XCTestCase {
     // MARK: Issue #24 / #52: a download the user stopped stays paused
 
     private let pauseURL = "https://127.0.0.1:9/cchouse-base.tar.zst"
+    private let pauseSHA = String(repeating: "a", count: 64)
     private var roots: [URL] = []
 
     override func tearDown() {
@@ -66,10 +66,8 @@ final class Issue6BaseSetupTests: XCTestCase {
 
     /// A BaseSetup on `root` as AppModel builds it at launch (same data root = "after a relaunch").
     private func launch(_ root: URL, onInstalled: @escaping (BaseManifest.Release) -> Void = { _ in }) -> BaseSetup {
-        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), onInstalled: onInstalled)
-        setup.url = pauseURL
-        setup.sha256 = ""
-        return setup
+        BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                  officialURL: pauseURL, officialSHA256: pauseSHA, onInstalled: onInstalled)
     }
 
     private func runDir(_ root: URL) -> URL { CCHPaths(root: root).runDir }
@@ -147,10 +145,9 @@ final class Issue6BaseSetupTests: XCTestCase {
 
     /// A BaseSetup on a prepared data root that downloads from `origin` (relaunching = another instance on `root`).
     private func launch(_ root: URL, from origin: RangeOrigin) -> BaseSetup {
-        let setup = launch(root)
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                              officialURL: origin.url, officialSHA256: Self.hex(origin.body), onInstalled: { _ in })
         setup.allowsLoopbackHTTPForTesting = true
-        setup.url = origin.url
-        setup.sha256 = Self.hex(origin.body)
         XCTAssertNil(setup.downloadProblem)
         return setup
     }
@@ -287,7 +284,7 @@ final class Issue6BaseSetupTests: XCTestCase {
         addTeardownBlock { decoys.forEach { try? FileManager.default.removeItem(at: $0) } }
         func point(_ fields: [String: String]) throws -> BaseResume {
             let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
-            return BaseResume(url: pauseURL, expectedSHA256: nil, resumeData: data, receivedBytes: nil)
+            return BaseResume(url: pauseURL, expectedSHA256: pauseSHA, resumeData: data, receivedBytes: nil)
         }
         try point(["unrelated": decoys[0].lastPathComponent]).save(runDir: runDir(root))
         setup.discardResume()
@@ -326,9 +323,7 @@ final class Issue6BaseSetupTests: XCTestCase {
         let app = try AppModel(paths: CCHPaths(root: root))
         defer { app.shutdownControl() }
         let setup = try XCTUnwrap(app.baseSetup)
-        setup.allowsLoopbackHTTPForTesting = true
-        setup.url = o.url
-        setup.sha256 = Self.hex(o.body)
+        setup.configureOfficialSourceForTesting(url: o.url, sha256: Self.hex(o.body), allowLoopbackHTTP: true)
         setup.startDownload(resume: true)
         waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
@@ -348,8 +343,7 @@ final class Issue6BaseSetupTests: XCTestCase {
         let store = AccountStore(paths: CCHPaths(root: root))
         var refusals = 0
         store.onLayoutRefusal = { _ in refusals += 1 }
-        let setup = BaseSetup(store: store, onInstalled: { _ in })
-        setup.url = pauseURL
+        let setup = BaseSetup(store: store, officialURL: pauseURL, officialSHA256: pauseSHA, onInstalled: { _ in })
         setup.startDownload(resume: true)
         try Data("999\n".utf8).write(to: DataLayout.marker(in: root), options: .atomic) // root replaced underneath
         XCTAssertNotNil(DataLayout.check(root))
@@ -423,15 +417,40 @@ final class Issue6BaseSetupTests: XCTestCase {
         return src
     }
 
+    /// Packs a stand-in base directory into a `.tar.zst` archive and returns (archiveURL, sha256).
+    private func makeBaseArchive(from src: URL) throws -> (URL, String) {
+        let dir = makeRoot()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tarURL = dir.appendingPathComponent("base.tar")
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-cf", tarURL.path, "-C", src.path,
+                         BaseInstaller.manifestName, BaseInstaller.diskName, BaseInstaller.efiName]
+        try tar.run()
+        tar.waitUntilExit()
+        XCTAssertEqual(tar.terminationStatus, 0)
+        let zstURL = dir.appendingPathComponent("base.tar.zst")
+        let zstd = Process()
+        zstd.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        zstd.arguments = ["zstd", "-q", "-f", "-o", zstURL.path, tarURL.path]
+        try zstd.run()
+        zstd.waitUntilExit()
+        XCTAssertEqual(zstd.terminationStatus, 0)
+        let sha = Self.hex(try Data(contentsOf: zstURL))
+        return (zstURL, sha)
+    }
+
     /// Cancelling an install rolls it back: .cancelling → .idle, no base, no staging left, and that is not a pause.
     func testIssue52CancelledInstallIsNotPaused() throws {
         let root = try preparedRoot()
         let src = try makeBaseSource(diskBytes: 1 << 30)
+        let (archive, archiveSHA) = try makeBaseArchive(from: src)
         var installed = false
-        let setup = launch(root) { _ in installed = true }
-        setup.importItem(src)
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                              officialURL: pauseURL, officialSHA256: archiveSHA) { _ in installed = true }
+        setup.importItem(archive)
         var phases: [BaseSetup.Phase] = []
-        waitUntil("verifying the copied base", timeout: 60) {
+        waitUntil("verifying the extracted base", timeout: 60) {
             if phases.last != setup.phase { phases.append(setup.phase) }
             return setup.phase == .verifying || !setup.isWorking
         }
@@ -447,13 +466,13 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.baseDir.appendingPathComponent(BaseInstaller.manifestName).path),
                        "nothing committed")
         let left = try FileManager.default.contentsOfDirectory(atPath: paths.runDir.path)
-        XCTAssertEqual(left.filter { $0.hasPrefix(BaseInstaller.stagingPrefix) }, [], "staging rolled back")
+        XCTAssertEqual(left.filter { $0.hasPrefix(BaseInstaller.stagingPrefix) || $0.hasPrefix(BaseInstaller.downloadPrefix) }, [], "staging rolled back")
         XCTAssertFalse(setup.downloadPaused)
         XCTAssertFalse(BaseDownloadPause.isMarked(runDir: runDir(root)), "no pause marker created")
         XCTAssertNotEqual(screen(setup).title, "运行环境下载已暂停")
     }
 
-    /// A finished install (a real folder import of a tiny stand-in base) ends the pause.
+    /// A finished install (a real pinned offline archive import of a tiny stand-in base) ends the pause.
     func testIssue24InstallClearsThePause() throws {
         let root = makeRoot()
         try DataLayout.prepare(root)
@@ -473,12 +492,14 @@ final class Issue6BaseSetupTests: XCTestCase {
             "disk": ["sha256": hex(disk), "size_bytes": disk.count], "efi": ["sha256": hex(efi)],
         ]
         try JSONSerialization.data(withJSONObject: manifest).write(to: src.appendingPathComponent(BaseInstaller.manifestName))
+        let (archive, archiveSHA) = try makeBaseArchive(from: src)
 
         var installed: String?
         let done = expectation(description: "installed")
-        let importing = launch(root) { installed = $0.version; done.fulfill() }
+        let importing = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)),
+                                  officialURL: pauseURL, officialSHA256: archiveSHA) { installed = $0.version; done.fulfill() }
         XCTAssertTrue(importing.downloadPaused)
-        importing.importItem(src)
+        importing.importItem(archive)
         wait(for: [done], timeout: 60)
         XCTAssertEqual(installed, "issue24")
         XCTAssertFalse(importing.downloadPaused)
