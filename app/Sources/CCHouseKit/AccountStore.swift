@@ -27,6 +27,7 @@ final class AccountStore {
         case accountDirectoryConflict(String, AccountID)
         case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID), ambiguousUpgrade(AccountID)
         case deleteCleanup(AccountID, String)
+        case mediaBackupPermissionDenied(AccountID, committed: Bool)
         case transactionPending(AccountID), staleConfig(AccountID), quitting
         case rollbackFailed(AccountID, cause: String, rollback: String, oldDisk: OldDisk)
         case idMismatch(dir: AccountID, config: AccountID)
@@ -61,6 +62,9 @@ final class AccountStore {
                 return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。\(oldDisk.message)账号已停用，请在访达中查看原件。"
             case .deleteCleanup(let id, let reason):
                 return "账号 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
+            case .mediaBackupPermissionDenied(let id, let committed):
+                let settlement = committed ? "新环境已提交" : "已恢复到事务前的环境"
+                return "账号 \(id) 的当前环境已核实，\(settlement)。清理已确认的旧备份时权限不足。请在访达中查看备份目录，解除阻碍后重启 cchouse 重试。账号暂不可用。"
             case .notFound(let id): return "账号 \(id) 不存在"
             }
         }
@@ -909,11 +913,11 @@ final class AccountStore {
             && metadata.st_uid == getuid() && metadata.st_mode & 0o777 == 0o600
     }
 
-    private func verifiedRecovery(_ record: AccountTxn.Journal) throws -> URL {
+    private func verifiedRecovery(_ record: AccountTxn.Journal, at location: URL? = nil) throws -> URL {
         let id = record.account
         try requirePrivateDirectory(paths.accountDir(id), allowGroupAndOther: true)
         try requirePrivateDirectory(recoveryRoot(id))
-        let directory = recoveryDirectory(record)
+        let directory = location ?? recoveryDirectory(record)
         guard try recoveryOwner(in: directory) == .init(account: id, operation: record.id) else {
             throw StoreError.transactionPending(id)
         }
@@ -987,25 +991,64 @@ final class AccountStore {
         var expected = try snapshot(settled.committed ? record.target : record.before, id: id)
         expected.generation = settled.generation
         guard current == expected else { throw StoreError.staleConfig(id) }
-        let root = recoveryRoot(id)
-        if try !isDefinitelyAbsent(root) {
-            try requirePrivateDirectory(root)
-            let original = recoveryDirectory(record)
-            let removing = root.appendingPathComponent(".cleanup-\(record.id.uuidString)")
-            if try !isDefinitelyAbsent(original) {
-                try renameExclusively(verifiedRecovery(record), to: removing)
-                diskCheckpoint("media.backupHidden")
+        do {
+            try removeMediaBackup(record)
+        } catch {
+            let failure = error as NSError
+            let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
+            if cause.domain == NSPOSIXErrorDomain, [Int(EPERM), Int(EACCES)].contains(cause.code),
+               verifiedCleanupLocation(record) != nil {
+                throw StoreError.mediaBackupPermissionDenied(id, committed: settled.committed)
             }
-            if try !isDefinitelyAbsent(removing) {
-                try requirePrivateDirectory(removing)
-                try FileManager.default.removeItem(at: removing)
-                diskCheckpoint("media.backupRemoved")
-            }
-            _ = rmdir(root.path)
+            throw error
         }
         if record.kind == .upgrade { try scrubUpgradeStaging(paths.accountDir(id)) }
         try retireTxn(record)
         return current
+    }
+
+    private func cleanupDirectory(_ record: AccountTxn.Journal) -> URL {
+        recoveryRoot(record.account).appendingPathComponent(".cleanup-\(record.id.uuidString)")
+    }
+
+    private func verifiedCleanupLocation(_ record: AccountTxn.Journal) -> URL? {
+        let locations = [recoveryDirectory(record), cleanupDirectory(record)].compactMap {
+            try? verifiedRecovery(record, at: $0)
+        }
+        return locations.count == 1 ? locations.first : nil
+    }
+
+    private func removeMediaBackup(_ record: AccountTxn.Journal) throws {
+        let root = recoveryRoot(record.account)
+        guard try !isDefinitelyAbsent(root) else { return }
+        try requirePrivateDirectory(root)
+        let removing = cleanupDirectory(record)
+        if try !isDefinitelyAbsent(recoveryDirectory(record)) {
+            try renameExclusively(verifiedRecovery(record), to: removing)
+            diskCheckpoint("media.backupHidden")
+        }
+        if try !isDefinitelyAbsent(removing) {
+            try requirePrivateDirectory(removing)
+            let fm = FileManager.default
+            let names = try fm.contentsOfDirectory(atPath: removing.path)
+            if !names.isEmpty {
+                _ = try verifiedRecovery(record, at: removing)
+                let expected = record.kind == .reset ? ["old-disk.raw", "old-efi.nvram"] : ["disk.raw", "efi.nvram"]
+                let payload = names.filter { $0 != "owner.json" }
+                guard payload.allSatisfy({ expected.contains($0) && privateRegularFile(removing.appendingPathComponent($0)) }) else {
+                    throw StoreError.transactionPending(record.account)
+                }
+                // Preserve ownership through a partial deletion, then retire only an empty directory.
+                for name in payload + ["owner.json"] {
+                    guard unlink(removing.appendingPathComponent(name).path) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                }
+            }
+            guard rmdir(removing.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            diskCheckpoint("media.backupRemoved")
+        }
+        _ = rmdir(root.path)
     }
 
     private func settleReset(_ record: AccountTxn.Journal,
@@ -1361,10 +1404,13 @@ final class AccountStore {
     }
 
     func recoveryLocation(for id: AccountID) -> URL {
-        if let record = try? journal(id), record.kind == .reset || record.kind == .upgrade,
-           let directory = try? verifiedRecovery(record),
-           privateRegularFile(directory.appendingPathComponent(record.kind == .reset ? "old-disk.raw" : "disk.raw")) {
-            return directory
+        if let record = try? journal(id), record.kind == .reset || record.kind == .upgrade {
+            if record.phase == .cleanup {
+                if let directory = verifiedCleanupLocation(record) { return directory }
+            } else if let directory = try? verifiedRecovery(record),
+                      privateRegularFile(directory.appendingPathComponent(record.kind == .reset ? "old-disk.raw" : "disk.raw")) {
+                return directory
+            }
         }
         for (directory, disk) in [(legacyUpgradeOld(id), "disk.raw"), (legacyResetJournal(id), "old-disk.raw"), (legacyReset(id), "disk.raw")] {
             if (try? requirePrivateDirectory(paths.accountDir(id), allowGroupAndOther: true)) != nil,
@@ -1631,6 +1677,10 @@ final class AccountStore {
                     default: break
                     }
                 } catch {
+                    if case StoreError.mediaBackupPermissionDenied = error {
+                        report.cleanupFailures.append(error)
+                        continue
+                    }
                     switch kind {
                     case .bind: report.bindingFailed.append((id, error))
                     case .reset: report.resetFailed.append((id, error))

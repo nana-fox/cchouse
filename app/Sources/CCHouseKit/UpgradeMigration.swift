@@ -212,9 +212,9 @@ final class UpgradeMigration {
         guard active else { return cancelled() }
         do { try store.commitUpgrade(id, owner: owner) } catch {
             NSLog("cchouse: account \(id.rawValue) upgrade commit failed: \(error)")
+            if case AccountStore.StoreError.mediaBackupPermissionDenied = error { return finish(.failure(error)) }
             if store.upgradeState(id) == .committing {
-                // The new disk is verified and kept; only the old copy's delete failed (finished at next launch).
-                return finish(.failure(Failure("升级已完成，但删除旧磁盘失败：\(error)。重启 cchouse 会自动完成清理")))
+                return finish(.failure(Failure("升级收尾失败：\(error)。请保全原件，重启 cchouse 将重试。")))
             }
             return fail("提交升级失败：\(error)")
         }
@@ -240,7 +240,12 @@ final class UpgradeMigration {
                 self.finish(.failure(Failure(message + "。已回滚到升级前的环境。")))
             } catch {
                 NSLog("cchouse: account \(self.id.rawValue) upgrade rollback failed: \(error)")
-                let reason = message + "。回滚失败：\(error)。\(self.store.upgradeDiskFact(self.id).message)账号已停用。"
+                let reason: String
+                if case AccountStore.StoreError.mediaBackupPermissionDenied = error {
+                    reason = message + "。\(error)"
+                } else {
+                    reason = message + "。回滚失败：\(error)。\(self.store.upgradeDiskFact(self.id).message)账号已停用。"
+                }
                 self.host.upgradeBlock(reason)
                 self.finish(.failure(Failure(reason)))
             }
