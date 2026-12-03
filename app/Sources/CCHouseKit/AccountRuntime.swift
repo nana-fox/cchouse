@@ -16,6 +16,9 @@ import Foundation
 final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualMachineDelegate {
     enum VMState: Equatable { case stopped, starting, running, stopping }
 
+    private enum GuestStartup { case waiting, ready, timedOut }
+    private static let guestStartupTimeoutMessage = "账号环境服务未响应。可关机后重新启动。"
+
     enum StartDisposition: Equatable {
         case run, finishStop, startFailed, stopDetached, discard
     }
@@ -60,6 +63,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published var bootText: String?
     @Published private(set) var isBindingFixedNode = false
     @Published private(set) var guiReady = false
+    @Published private var guestStartup: GuestStartup = .waiting
     @Published private(set) var claude: ClaudeStatus?
     @Published var lastError: String?
     @Published private(set) var externalSessions = 0
@@ -89,6 +93,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
     /// The 已暂停联网 banner: fixed-node VM running, gateway paused, and not still in first boot.
     var showsDisconnect: Bool { vmState == .running && bootedMode == .fixedNode && !netConnected && bootText == nil }
+    var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
+    var guestStartupError: String? {
+        vmState == .running && guestStartup == .timedOut ? Self.guestStartupTimeoutMessage : nil
+    }
     var isTwoHop: Bool { config.proxy?.mode == "two_hop" }
 
     let paths: CCHPaths
@@ -110,6 +118,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var statusTimer: Timer?
     private var readyVM: UUID?
     private var startWaiters: [UUID: [(Result<Void, Error>) -> Void]] = [:]
+    var pendingStartCount: Int { readyVM.flatMap { startWaiters[$0]?.count } ?? 0 }
     private var acceptIPChange = false
     /// Set when the exit IP changed: stay paused until the user explicitly retries.
     private var holdForUser = false
@@ -139,9 +148,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guest.onEvent = { [weak self] e in
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             if case .guiReady = e {
-                self.guiReady = true
-                self.bootText = nil
-                self.flushStartWaiters(for: readyVM, .success(()))
+                self.confirmGuestStartup(for: readyVM, desktopReady: true)
             }
             if case .clipboardChanged(let t) = e { self.flushClipboardWaiters(t) }
             self.onGuestEvent?(self, e)
@@ -154,11 +161,22 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self.sendDisplayScale()
             self.refreshClaudeStatus()
             self.guest.send(.ping) { [weak self] r in
-                guard let self, self.acceptsReadyVM(readyVM), case .success(let body) = r else { return }
-                if body["gui_ready"]?.bool == true { self.guiReady = true; self.bootText = nil }
-                self.flushStartWaiters(for: readyVM, .success(()))
+                guard case .success(let body) = r else { return }
+                self?.confirmGuestStartup(for: readyVM, desktopReady: body["gui_ready"]?.bool == true)
             }
         }
+    }
+
+    /// A guestd reply confirms startup even while the desktop is still loading.
+    func confirmGuestStartup(for instance: UUID, desktopReady: Bool) {
+        guard acceptsReadyVM(instance) else { return }
+        if desktopReady {
+            guiReady = true
+            bootText = nil
+        }
+        guard guestStartup != .ready else { return }
+        guestStartup = .ready
+        flushStartWaiters(for: instance, .success(()))
     }
 
     static func acceptsReadyVM(_ readyVM: UUID, current: UUID?, state: VMState) -> Bool {
@@ -171,7 +189,44 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: lifecycle
 
-    /// Boots the VM (idempotent). `completion` fires when the guest GUI is ready or start failed.
+    func beginStartAttempt(mode: NetworkMode, bootLabel: String?,
+                           completion: ((Result<Void, Error>) -> Void)?) -> UUID {
+        let instance = UUID()
+        readyVM = instance
+        if let completion { startWaiters[instance, default: []].append(completion) }
+        bootedMode = mode
+        guestStartup = .waiting
+        vmState = .starting
+        netGate.open()
+        guiReady = false
+        claude = nil
+        claudeStatusError = nil
+        bootText = bootLabel ?? "正在启动 \(config.displayName)…"
+        retryCount = 0
+        return instance
+    }
+
+    /// The VZ completion publishes power state before the guest channel can answer.
+    func didStartMachine(for instance: UUID,
+                         scheduleDeadline: (@escaping @MainActor () -> Void) -> Void = { fire in
+                             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { fire() }
+                         }, connectGuest: () -> Void) {
+        var state = vmState
+        guard Self.settleStart(&state, isCurrent: readyVM == instance, succeeded: true) == .run else { return }
+        vmState = state
+        wireGuestReady(for: instance)
+        connectGuest()
+        scheduleDeadline { [weak self] in
+            guard let self, self.acceptsReadyVM(instance), !self.guiReady else { return }
+            // End the desktop overlay on its original deadline even after guestd has answered.
+            self.bootText = nil
+            guard self.guestStartup == .waiting else { return }
+            self.guestStartup = .timedOut
+            self.flushStartWaiters(for: instance, .failure(RuntimeError(Self.guestStartupTimeoutMessage)))
+        }
+    }
+
+    /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                owner: OperationPermit? = nil, completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -180,7 +235,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         if vmState == .starting || vmState == .running, let readyVM {
-            if vmState == .running && guiReady { completion?(.success(())) }
+            if vmState == .running && guestStartup == .ready { completion?(.success(())) }
+            else if let error = guestStartupError { completion?(.failure(RuntimeError(error))) }
             else if let completion { startWaiters[readyVM, default: []].append(completion) }
             return
         }
@@ -215,38 +271,22 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             machine.delegate = self
             gateway = gw
             vm = machine
-            let readyVM = UUID()
-            self.readyVM = readyVM
-            if let completion { startWaiters[readyVM, default: []].append(completion) }
-            bootedMode = mode
-            vmState = .starting
-            netGate.open()
-            guiReady = false
-            claude = nil
-            claudeStatusError = nil
-            bootText = bootLabel ?? "正在启动 \(config.displayName)…"
-            retryCount = 0
+            let readyVM = beginStartAttempt(mode: mode, bootLabel: bootLabel, completion: completion)
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
             machine.start { [weak self] r in
                 // In particular a host_direct VM can finish starting after a fixed_node upgrade
                 // closed its lifecycle. Only its original .starting state may publish readiness.
                 let succeeded: Bool
                 if case .success = r { succeeded = true } else { succeeded = false }
-                var state = self?.vmState ?? .stopped
-                let action = Self.settleStart(&state, isCurrent: self?.vm === machine, succeeded: succeeded)
+                let action = Self.startDisposition(isCurrent: self?.vm === machine,
+                                                   state: self?.vmState ?? .stopped, succeeded: succeeded)
                 switch action {
                 case .run:
                     guard let self else { return }
-                    self.vmState = state
-                    self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
-                    self.wireGuestReady(for: readyVM)
-                    self.guest.attach(to: machine)
-                    self.startTimers()
-                    // Readiness normally arrives when guestd answers; don't hang forever if it is absent.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-                        guard let self, self.acceptsReadyVM(readyVM), !self.guiReady else { return }
-                        self.bootText = nil
-                        self.flushStartWaiters(for: readyVM, .success(()))
+                    self.didStartMachine(for: readyVM) {
+                        self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
+                        self.guest.attach(to: machine)
+                        self.startTimers()
                     }
                 case .finishStop:
                     self?.finishStopping(machine)
@@ -457,7 +497,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     /// Releases VM, gateway (after the VM — it owns the guest fd) and Xray.
-    private func teardown(error: String?) {
+    func teardown(error: String?) {
         let stoppedVM = readyVM
         readyVM = nil
         healthTimer?.invalidate(); statusTimer?.invalidate()
@@ -479,6 +519,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         arming.reset()
         bootText = nil
         guiReady = false
+        guestStartup = .waiting
         // Per-boot network decisions never carry over: a new boot reconnects and re-checks the exit IP.
         holdForUser = false
         acceptIPChange = false
