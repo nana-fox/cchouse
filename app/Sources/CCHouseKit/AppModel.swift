@@ -104,6 +104,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var claudeSetupDeferred = false
     private lazy var netWatcher = HostNetworkWatcher(pathActions: .init(
         invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
+        restored: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkRestored(path) } },
         recover: { [weak self] _ in self?.runtimes.forEach { $0.hostNetworkRecovered() } }
     ))
     private var upgrades: [AccountID: UpgradeMigration] = [:]

@@ -603,6 +603,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         reconnecting = false
     }
 
+    /// Manual retry can use the restored path immediately. Automatic recovery stays debounced.
+    func hostNetworkRestored(_ signature: NetworkChangeFilter.Signature) {
+        guard pendingHostPath?.satisfied == false else { return }
+        pendingHostPath = signature
+    }
+
     /// The watcher has seen a usable path through the debounce interval.
     func hostNetworkRecovered() {
         guard pendingHostPath != nil else { return }

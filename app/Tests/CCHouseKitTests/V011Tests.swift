@@ -514,6 +514,33 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         XCTAssertEqual(runtime.retryCount, 1)
     }
 
+    func testWatcherRestorationAllowsManualRetryBeforeAutomaticRecovery() throws {
+        let (runtime, _, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        try persistOriginalNode(runtime, store: store)
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        var recovered = false
+        let watcher = HostNetworkWatcher(pathActions: .init(
+            invalidate: { runtime.hostNetworkInvalidated($0) },
+            restored: { runtime.hostNetworkRestored($0) },
+            recover: { _ in
+                recovered = true
+                runtime.hostNetworkRecovered()
+            }
+        ))
+        defer { watcher.stop() }
+        watcher.observe(.init(satisfied: true, interfaces: ["en0"]))
+        watcher.observe(lost)
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 0)
+        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true)
+
+        watcher.observe(switched)
+        XCTAssertFalse(recovered)
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 1)
+    }
+
     private func persistOriginalNode(_ runtime: AccountRuntime, store: AccountStore) throws {
         let original = ProxySecret(exit: "socks5://198.51.100.2:1080")
         var stored = runtime.config

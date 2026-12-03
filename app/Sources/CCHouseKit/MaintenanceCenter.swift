@@ -189,6 +189,7 @@ enum UpdateChecker {
 final class HostNetworkWatcher {
     struct PathActions {
         let invalidate: (NetworkChangeFilter.Signature) -> Void
+        var restored: (NetworkChangeFilter.Signature) -> Void = { _ in }
         let recover: (NetworkChangeFilter.Signature) -> Void
     }
 
@@ -234,6 +235,7 @@ final class HostNetworkWatcher {
             scheduleRecovery(for: sig)
             pathActions.invalidate(sig)
         case .restored:
+            pathActions.restored(sig)
             scheduleRecovery(for: sig)
         }
     }
