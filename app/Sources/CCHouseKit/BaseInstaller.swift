@@ -35,6 +35,17 @@ final class BaseInstaller: @unchecked Sendable {
         var errorDescription: String? { description }
     }
 
+    /// An account's private staging files and the identity captured with them. The caller owns
+    /// `directory` after capture and removes it when publication completes or the operation fails.
+    struct InstalledClone: Sendable {
+        let directory: URL
+        let base: BaseUpgradePolicy.Base
+        fileprivate let release: BaseManifest.Release
+
+        var disk: URL { directory.appendingPathComponent("disk.raw") }
+        var efi: URL { directory.appendingPathComponent("efi.nvram") }
+    }
+
     static let diskName = "debian13-arm64.raw"
     static let efiName = "debian13-arm64.efi"
     static let manifestName = "manifest.json"
@@ -267,29 +278,56 @@ final class BaseInstaller: @unchecked Sendable {
         return release
     }
 
-    /// Verify the private copies that will become the account's writable media. The caller must
-    /// exclude installer swaps with `baseLock` while taking the clones and matching their manifest.
-    /// Run off the main thread and finish before publishing the clones or changing live account files.
-    func verifyInstalledClone(disk: URL, efi: URL) throws -> BaseManifest.Release {
+    /// Hold `baseLock` only while capturing the installed manifest and taking the APFS clones.
+    /// Call without holding the store's base lock. The installer cannot swap the source mid-capture.
+    func snapshotInstalledClone() throws -> InstalledClone {
+        try store.ensureLayout()
+        let directory = try makeStaging()
         do {
-            let manifest = try Self.readManifest(paths.baseManifest)
-            let fingerprint = paths.baseDir.appendingPathComponent(Self.verifiedManifestSHAName)
-            var info = stat()
-            let result = lstat(fingerprint.path, &info)
-            if result == 0 || errno != ENOENT {
-                guard result == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                      (try? Self.readManifest(fingerprint)) == Self.manifestFingerprint(manifest) else {
-                    throw Failure("运行环境 manifest.json 校验失败（与安装时不符）")
-                }
+            return try store.baseLock.withLock {
+                try store.ensureLayout()
+                let manifest = try installedManifest()
+                let clone = InstalledClone(directory: directory, base: .init(manifest: manifest),
+                                           release: try BaseManifest.release(manifest))
+                try FileOps.clone(paths.baseDisk, to: clone.disk)
+                try FileOps.clone(paths.baseEFI, to: clone.efi)
+                return clone
             }
-            // Older installations have only the manifest; check both media against it without
-            // creating a new record or interpreting the archive pin as a media checksum.
-            let release = try BaseManifest.release(manifest)
-            try verifyMedia(disk: disk, efi: efi, against: release, progress: { _ in })
-            return release
         } catch {
+            try? FileManager.default.removeItem(at: directory)
+            if let refusal = error as? DataLayout.Refusal { throw refusal }
             throw InstalledMediaFailure(detail: String(describing: error))
         }
+    }
+
+    /// Validate on a background queue after capture and before changing live account files.
+    /// Publish only these validated files (or clones of them), using `clone.base` for the target identity.
+    func verifyInstalledClone(_ clone: InstalledClone) async throws -> BaseManifest.Release {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                do {
+                    try verifyMedia(disk: clone.disk, efi: clone.efi, against: clone.release, progress: { _ in })
+                    continuation.resume(returning: clone.release)
+                } catch {
+                    continuation.resume(throwing: InstalledMediaFailure(detail: String(describing: error)))
+                }
+            }
+        }
+    }
+
+    private func installedManifest() throws -> Data {
+        let manifest = try Self.readManifest(paths.baseManifest)
+        let fingerprint = paths.baseDir.appendingPathComponent(Self.verifiedManifestSHAName)
+        var info = stat()
+        let result = lstat(fingerprint.path, &info)
+        // Earlier installations carry their checkable media facts only in the manifest.
+        if result == 0 || errno != ENOENT {
+            guard result == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  (try? Self.readManifest(fingerprint)) == Self.manifestFingerprint(manifest) else {
+                throw Failure("运行环境 manifest.json 校验失败（与安装时不符）")
+            }
+        }
+        return manifest
     }
 
     private static func manifestFingerprint(_ manifest: Data) -> Data {

@@ -105,21 +105,25 @@ final class BaseInstallerTests: XCTestCase {
         store.paths.baseDir.appendingPathComponent(".verified-manifest-sha256")
     }
 
-    private func cloneInstalledMedia() throws -> (disk: URL, efi: URL) {
-        let dir = work.appendingPathComponent("clone-\(UUID())")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-        let disk = dir.appendingPathComponent("disk.raw"), efi = dir.appendingPathComponent("efi.nvram")
-        try FileOps.clone(store.paths.baseDisk, to: disk)
-        try FileOps.clone(store.paths.baseEFI, to: efi)
-        return (disk, efi)
-    }
-
     private func changeFirstByte(of file: URL) throws {
         let handle = try FileHandle(forUpdating: file)
         defer { try? handle.close() }
         let byte = try XCTUnwrap(try handle.read(upToCount: 1)?.first)
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: Data([byte ^ 1]))
+    }
+
+    private func assertCloneRejected(_ clone: BaseInstaller.InstalledClone, by installer: BaseInstaller,
+                                     containing detail: String, file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await installer.verifyInstalledClone(clone)
+            XCTFail("Expected rejection for \(detail)", file: file, line: line)
+        } catch {
+            XCTAssertTrue(error is BaseInstaller.InstalledMediaFailure, file: file, line: line)
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains(detail), message, file: file, line: line)
+            XCTAssertTrue(message.contains("重新下载或导入运行环境"), message, file: file, line: line)
+        }
     }
 
     // MARK: archive
@@ -160,33 +164,28 @@ final class BaseInstallerTests: XCTestCase {
         XCTAssertEqual(store.baseArchiveSHA256, pin)
     }
 
-    func testInstalledCloneVerificationRejectsMediaChangesAndAllowsReinstall() throws {
+    func testInstalledCloneVerificationRejectsMediaChangesAndAllowsReinstall() async throws {
         let archive = try makeArchive()
         let pin = Self.hex(try Data(contentsOf: archive))
         let release = try install(archive, sha: pin)
         let installer = BaseInstaller(store: store)
-        let original = try cloneInstalledMedia()
+        let original = try installer.snapshotInstalledClone()
 
         try changeFirstByte(of: store.paths.baseDisk)
-        let diskMismatch = try cloneInstalledMedia()
+        let diskMismatch = try installer.snapshotInstalledClone()
         XCTAssertEqual(store.baseArchiveSHA256, pin)
-        XCTAssertEqual(try installer.verifyInstalledClone(disk: original.disk, efi: original.efi), release)
-        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: diskMismatch.disk, efi: diskMismatch.efi)) {
-            XCTAssertTrue($0 is BaseInstaller.InstalledMediaFailure)
-            let message = $0.localizedDescription
-            XCTAssertTrue(message.contains("磁盘校验失败"), message)
-            XCTAssertTrue(message.contains("重新下载或导入运行环境"), message)
-        }
+        let verifiedOriginal = try await installer.verifyInstalledClone(original)
+        XCTAssertEqual(verifiedOriginal, release)
+        await assertCloneRejected(diskMismatch, by: installer, containing: "磁盘校验失败")
 
         _ = try install(archive, sha: pin)
         try changeFirstByte(of: store.paths.baseEFI)
-        let efiMismatch = try cloneInstalledMedia()
-        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: efiMismatch.disk, efi: efiMismatch.efi)) {
-            XCTAssertTrue(String(describing: $0).contains("EFI 校验失败"), "\($0)")
-        }
+        let efiMismatch = try installer.snapshotInstalledClone()
+        await assertCloneRejected(efiMismatch, by: installer, containing: "EFI 校验失败")
         _ = try install(archive, sha: pin)
-        let repaired = try cloneInstalledMedia()
-        XCTAssertEqual(try installer.verifyInstalledClone(disk: repaired.disk, efi: repaired.efi), release)
+        let repaired = try installer.snapshotInstalledClone()
+        let verifiedRepaired = try await installer.verifyInstalledClone(repaired)
+        XCTAssertEqual(verifiedRepaired, release)
         XCTAssertEqual(try Data(contentsOf: original.disk), try Data(contentsOf: repaired.disk))
         XCTAssertEqual(try Data(contentsOf: original.efi), try Data(contentsOf: repaired.efi))
     }
@@ -205,24 +204,62 @@ final class BaseInstallerTests: XCTestCase {
         }
         XCTAssertEqual(try installer.verify(store.paths.baseDir) { _ in }.version, "0.1.1")
         XCTAssertEqual(store.baseArchiveSHA256, pin)
-        let clone = try cloneInstalledMedia()
-        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi)) {
+        XCTAssertThrowsError(try installer.snapshotInstalledClone()) {
             XCTAssertTrue(String(describing: $0).contains("manifest.json 校验失败"), "\($0)")
         }
+        XCTAssertTrue(runLeftovers().isEmpty)
     }
 
-    func testInstalledCloneVerificationAcceptsLegacyManifestWithoutFingerprint() throws {
+    func testInstalledCloneVerificationAcceptsLegacyManifestWithoutFingerprint() async throws {
         let release = try install(try makeArchive(version: "0.1.0"))
         try FileManager.default.removeItem(at: installedManifestFingerprint)
         XCTAssertNil(store.baseArchiveSHA256)
-        let clone = try cloneInstalledMedia()
         let installer = BaseInstaller(store: store)
-        XCTAssertEqual(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi), release)
+        let clone = try installer.snapshotInstalledClone()
+        let verified = try await installer.verifyInstalledClone(clone)
+        XCTAssertEqual(verified, release)
         XCTAssertFalse(FileManager.default.fileExists(atPath: installedManifestFingerprint.path))
         try changeFirstByte(of: clone.efi)
-        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi)) {
-            XCTAssertTrue(String(describing: $0).contains("EFI 校验失败"), "\($0)")
+        await assertCloneRejected(clone, by: installer, containing: "EFI 校验失败")
+    }
+
+    func testInstalledCloneVerificationUsesOriginalGenerationAfterBaseSwap() throws {
+        let archiveA = try makeArchive(disk: Data(repeating: 0xa5, count: 4096), sparseSource: false, version: "0.1.0")
+        let releaseA = try install(archiveA, sha: Self.hex(try Data(contentsOf: archiveA)))
+        let installer = BaseInstaller(store: store)
+        let clone = try installer.snapshotInstalledClone()
+        let archiveB = try makeArchive(disk: Data(repeating: 0x5a, count: 4096), sparseSource: false, version: "0.1.1")
+        let pinB = Self.hex(try Data(contentsOf: archiveB))
+        let releaseB = try install(archiveB, sha: pinB)
+        XCTAssertNotEqual(releaseA.diskSHA256, releaseB.diskSHA256)
+        XCTAssertEqual(store.baseArchiveSHA256, pinB)
+        XCTAssertEqual(store.baseInfo.version, releaseB.version)
+        XCTAssertEqual(clone.base.version, releaseA.version)
+
+        let verified = expectation(description: "Verify the clone of A while B is installed")
+        store.baseLock.lock()
+        defer { store.baseLock.unlock() }
+        Task {
+            defer { verified.fulfill() }
+            do {
+                let release = try await installer.verifyInstalledClone(clone)
+                XCTAssertEqual(release, releaseA)
+            } catch {
+                XCTFail("The intact clone of A must verify after the swap: \(error)")
+            }
         }
+        wait(for: [verified], timeout: 5)
+    }
+
+    func testInstalledCloneCaptureRemovesPartialCopiesWhenEFICannotBeCloned() throws {
+        _ = try install(try makeArchive())
+        try FileManager.default.removeItem(at: store.paths.baseEFI)
+        let installer = BaseInstaller(store: store)
+        XCTAssertThrowsError(try installer.snapshotInstalledClone()) {
+            XCTAssertTrue($0 is BaseInstaller.InstalledMediaFailure)
+        }
+        XCTAssertTrue(runLeftovers().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.paths.baseDisk.path))
     }
 
     func testMismatchedHashKeepsPreviousRecord() throws {
@@ -503,7 +540,7 @@ final class BaseInstallerTests: XCTestCase {
         XCTAssertLessThanOrEqual(allocated, 3 << 30)
     }
 
-    func testOfficialInstalledCloneAcceptsLegacyManifestAndRejectsChangedEFI() throws {
+    func testOfficialInstalledCloneAcceptsLegacyManifestAndRejectsChangedEFI() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["CCH_OFFICIAL_BASE_ARCHIVE"], !path.isEmpty,
               let pin = env["CCH_OFFICIAL_BASE_SHA256"].flatMap(BaseManifest.normalizeSHA256) else {
@@ -512,15 +549,14 @@ final class BaseInstallerTests: XCTestCase {
         let release = try install(URL(fileURLWithPath: path), sha: pin)
         try FileManager.default.removeItem(at: installedManifestFingerprint)
         XCTAssertEqual(store.baseArchiveSHA256, pin)
-        let clone = try cloneInstalledMedia()
         let installer = BaseInstaller(store: store)
-        XCTAssertEqual(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi), release)
+        let clone = try installer.snapshotInstalledClone()
+        let verified = try await installer.verifyInstalledClone(clone)
+        XCTAssertEqual(verified, release)
         try changeFirstByte(of: store.paths.baseEFI)
-        let mismatched = try cloneInstalledMedia()
+        let mismatched = try installer.snapshotInstalledClone()
         XCTAssertEqual(store.baseArchiveSHA256, pin)
-        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: mismatched.disk, efi: mismatched.efi)) {
-            XCTAssertTrue(String(describing: $0).contains("EFI 校验失败"), "\($0)")
-        }
+        await assertCloneRejected(mismatched, by: installer, containing: "EFI 校验失败")
     }
 
     /// Zero blocks inside the tar stream (a dense, non-sparse archive) become holes as well.
