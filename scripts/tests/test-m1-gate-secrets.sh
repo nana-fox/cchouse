@@ -21,6 +21,18 @@ trap 'exit 143' TERM
 pass=0; failn=0
 ok() { pass=$((pass + 1)); }
 bad() { echo "FAIL: $*" >&2; failn=$((failn + 1)); }
+# record_shim → PATH dir whose mktemp is the real one, logging each created path to $T/work-paths;
+# own_work_removed: exactly one gate work dir came from this run, and it is gone. Other runs' dirs are ignored.
+record_shim() {
+  mkdir -p "$T/shim-record"; : >"$T/work-paths"
+  printf '#!/bin/bash\np="$(/usr/bin/mktemp "$@")" || exit\nprintf "%%s\\n" "$p" >>%q\nprintf "%%s\\n" "$p"\n' \
+    "$T/work-paths" >"$T/shim-record/mktemp"
+  chmod +x "$T/shim-record/mktemp"; echo "$T/shim-record"
+}
+own_work_removed() {
+  local w; w="$(grep -E '^(/private)?/tmp/cch-m1-gate\.[A-Za-z0-9]{6}$' "$T/work-paths")" || return 1
+  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ]
+}
 
 # Static: the shell holds no link; xray reads its config from stdin; no raw xray log file.
 for needle in EXIT_LINK FRONT_LINK 'SECRETS+=' 'xray-$' 'cfg.raw' 'secret_parts' 'run -c "$'; do
@@ -62,14 +74,14 @@ else
   : >"$T/argv-hits"
   ( while :; do ps -Ao args= 2>/dev/null | grep -F -e "$PW" -e "$USERN" | grep -v grep >>"$T/argv-hits"; sleep 0.05; done ) &
   SAMPLER=$!
-  CCH_GATE_NODES="$T/nodes" CCH_GATE_REPORT_DIR="$T/reports" /bin/bash "$G" L1 >"$T/out" 2>&1; rc=$?
+  PATH="$(record_shim):$PATH" CCH_GATE_NODES="$T/nodes" CCH_GATE_REPORT_DIR="$T/reports" /bin/bash "$G" L1 >"$T/out" 2>&1; rc=$?
   kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null; SAMPLER=""
   [ "$rc" = 1 ] && ok || bad "unreachable node must fail L1 (rc=$rc)"
   [ ! -s "$T/argv-hits" ] && ok || bad "node credential seen in a process argv"
   R="$(ls "$T"/reports/m1-gate-*.md 2>/dev/null | head -1)"
   [ -n "$R" ] && ! grep -qF -e "$PW" -e "$USERN" "$R" "$T/out" && ok || bad "report/stdout must exist and be secret-free"
   grep -q 'P0 xray-config/启动失败\|P1 第 1 次出口查询失败' "$R" && ok || bad "positive path ran against the fake node"
-  ls -d /tmp/cch-m1-gate.* >/dev/null 2>&1 && bad "work dir left behind" || ok
+  own_work_removed && ok || bad "own work dir left behind"
 fi
 echo "m1-gate-secrets: $pass passed, $failn failed"
 [ "$failn" = 0 ]

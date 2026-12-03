@@ -4,13 +4,14 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 T="$(mktemp -d)" || exit 1
-planted="" live_pid="" live="" stale="" mounted=""
+planted="" live_pid="" live="" stale="" mounted="" noise=""
 cleanup() {
   if [ -n "$live_pid" ]; then kill "$live_pid" 2>/dev/null; wait "$live_pid" 2>/dev/null; fi
   if [ -n "$live" ]; then rmdir "$live/keep" "$live" 2>/dev/null; fi
   if [ -n "$mounted" ]; then hdiutil detach "$mounted" -quiet; fi
   if [ -n "$stale" ]; then rmdir "$stale/volume" "$stale" 2>/dev/null; fi
   if [ -n "$planted" ]; then rm -f -- "$planted"; fi
+  if [ -n "$noise" ]; then rmdir "$noise" 2>/dev/null; fi
   rm -rf -- "$T"
 }
 trap cleanup EXIT
@@ -30,6 +31,18 @@ ln -s "$T/victim" "$T/victim-link"
 
 # shim NAME 'body' → PATH dir whose mktemp runs body
 shim() { mkdir -p "$T/shim-$1"; printf '#!/bin/bash\n%s\n' "$2" >"$T/shim-$1/mktemp"; chmod +x "$T/shim-$1/mktemp"; echo "$T/shim-$1"; }
+# record_shim → PATH dir whose mktemp is the real one, logging each created path to $T/work-paths.
+record_shim() {
+  mkdir -p "$T/shim-record"; : >"$T/work-paths"
+  printf '#!/bin/bash\np="$(/usr/bin/mktemp "$@")" || exit\nprintf "%%s\\n" "$p" >>%q\nprintf "%%s\\n" "$p"\n' \
+    "$T/work-paths" >"$T/shim-record/mktemp"
+  chmod +x "$T/shim-record/mktemp"; echo "$T/shim-record"
+}
+# own_work_removed: exactly one gate work dir was created by this run, and it no longer exists.
+own_work_removed() {
+  local w; w="$(grep -E '^(/private)?/tmp/cch-m1-gate\.[A-Za-z0-9]{6}$' "$T/work-paths")" || return 1
+  [ "$(printf '%s\n' "$w" | wc -l | tr -d ' ')" = 1 ] && [ ! -e "$w" ]
+}
 run_gate() { # run_gate PATHDIR → exit code; cwd is the repo copy (cd "" would land here)
   (cd "$REPO" && PATH="$1:$PATH" CCH_GATE_REPORT_DIR="$T/reports" /bin/bash "$REPO/scripts/m1-gate.sh" Lx >"$T/out" 2>&1); echo $?
 }
@@ -53,10 +66,10 @@ rm -f -- "$planted"
 planted=""
 
 # Real mktemp: the gate runs (unknown level → exit 2) and removes exactly its own directory.
-before="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
-rc="$(run_gate /usr/bin)"
-after="$(ls -d /tmp/cch-m1-gate.* 2>/dev/null | sort)"
-if [ "$rc" = 2 ] && intact && [ "$before" = "$after" ]; then ok; else bad "real mktemp: rc=$rc, leftover dirs"; fi
+# An unrelated leftover from another run (here an orphan the gate may reap) must not decide the result.
+noise="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
+rc="$(run_gate "$(record_shim)")"
+if [ "$rc" = 2 ] && intact && own_work_removed; then ok; else bad "real mktemp: rc=$rc, own work dir left behind"; fi
 
 # A later run cleans orphaned work but preserves a workspace used by a running process.
 stale="$(mktemp -d /tmp/cch-m1-gate.XXXXXX)"
