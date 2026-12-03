@@ -24,7 +24,9 @@ case "$1" in
     if [ -e "$PWD/baseline/rows-extra" ]; then
       case "$*" in *".assets"*) ;; *) printf '2025-01-03T00:00:00Z\tv1.2.4\n' ;; esac
     fi
-    printf '2025-01-02T00:00:00Z\tv1.2.3\tsha256:%s\n' "$(printf 'a%.0s' {1..64})" ;;
+    printf '2025-01-02T00:00:00Z\tv1.2.3\tsha256:%s' "$(printf 'a%.0s' {1..64})"
+    case "$*" in *".body"*) printf '\t%s' "$MOCK_PUBLIC_COMMIT" ;; esac
+    printf '\n' ;;
   release)
     printf '%s  cchouse-v1.2.3-arm64.dmg\n' "$(printf '%64s' '' | tr ' ' "${CHECKSUM_CHAR:-a}")" ;;
   *) exit 99 ;;
@@ -33,6 +35,7 @@ MOCK
 chmod +x tools/gh
 export PATH="$work/tools:$PATH"
 public="$(git rev-parse HEAD)"
+export MOCK_PUBLIC_COMMIT="$public"
 
 check() {
   local expected="$1"; shift
@@ -97,3 +100,9 @@ fi
 [ "$(git ls-remote --refs origin "$ref")" = "$newer"$'\t'"$ref" ]
 git push -q --no-follow-tags --force-with-lease="$ref:$newer" origin ":$ref"
 echo 'PASS Git transport rejects a competing Latest promotion lease'
+
+# A moved public tag cannot claim the prior App's unchanged asset and release marker.
+git tag -fa v1.2.3 HEAD^ -m moved >/dev/null
+git push -q --force origin refs/tags/v1.2.3
+bash "$ROOT/scripts/release-tier.sh" | python3 -c   'import json,sys; p=json.load(sys.stdin); assert p["tier"] == "heavy" and "commit" in p["reason"], p'
+echo 'PASS shifted tag cannot masquerade as the published App commit'

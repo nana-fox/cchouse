@@ -24,9 +24,12 @@ def classify():
         "repos/nana-fox/cchouse/releases?per_page=100", "--jq",
         '.[] | select(.draft == false and .published_at != null) | .tag_name as $tag | '
         '[.assets[] | select(.name == ("cchouse-" + $tag + "-arm64.dmg"))] as $images | '
-        'select(($images | length) > 0) | [.published_at, $tag, '
+        'select(($images | length) > 0) | '
+        '[ (.body // "") | scan("(?m)^<!-- cchouse-release-cch-release[.][A-Za-z0-9]{6}-([a-f0-9]{40}) -->$") | .[0] ] as $commits | '
+        '[.published_at, $tag, '
         '(if ($images | length) == 1 and $images[0].state == "uploaded" and $images[0].size > 0 '
-        'then ($images[0].digest // "-") else "-" end)] | @tsv' ,
+        'then ($images[0].digest // "-") else "-" end), '
+        '(if ($commits | length) == 1 then $commits[0] else "-" end)] | @tsv',
     ).decode().splitlines()
     if not published:
         return "no public release baseline"
@@ -34,7 +37,7 @@ def classify():
     rows = {row for row in published if row.startswith(latest + "\t")}
     if len(rows) != 1:
         return "ambiguous most recent public App release"
-    _, tag, digest = rows.pop().split("\t")
+    _, tag, digest, published_commit = rows.pop().split("\t")
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
         return "public App asset has missing or contradictory digest evidence"
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?", tag):
@@ -51,6 +54,8 @@ def classify():
     if command("git", "ls-remote", "--exit-code", "--tags", "--refs", "origin", ref).strip() != local_ref + b"\t" + ref.encode():
         return "local tag disagrees with the public remote"
     base = command("git", "rev-parse", "--verify", f"{ref}^{{commit}}").strip().decode()
+    if base != published_commit:
+        return "public App release marker disagrees with the tag commit"
     head = command("git", "rev-parse", "--verify", "--end-of-options", f"{args.head}^{{commit}}").strip().decode()
     command("git", "merge-base", "--is-ancestor", base, head)
     result.update(previous_tag=tag, previous_commit=base)
