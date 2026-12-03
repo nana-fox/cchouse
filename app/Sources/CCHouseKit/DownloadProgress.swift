@@ -60,8 +60,9 @@ struct DownloadProgress {
 
     static func detail(received: Int64, total: Int64?, bytesPerSecond: Double) -> String {
         let megabyte = 1_000_000.0
+        let roundedReceivedMB = String(format: "%.0f", Double(received) / megabyte)
+        let receivedMB = received > 0 && roundedReceivedMB == "0" ? "<1" : roundedReceivedMB
         let totalMB = total.map { String(format: "%.0f", Double($0) / megabyte) } ?? "—"
-        return String(format: "%.0f / %@ MB · %.1f MB/s",
-                      Double(received) / megabyte, totalMB, bytesPerSecond / megabyte)
+        return String(format: "%@ / %@ MB · %.1f MB/s", receivedMB, totalMB, bytesPerSecond / megabyte)
     }
 }
