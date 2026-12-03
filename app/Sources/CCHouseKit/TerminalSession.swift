@@ -162,6 +162,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     /// Only through the live link's own writer: after close nothing reaches the (possibly reused) fd.
     private func write(_ frame: PTYFrame) {
+        guard runtime?.lifecycleRefusal == nil else { return }
         guard let l = link else { return }
         l.writer.write(frame.encoded()) { [weak self, weak l] in
             DispatchQueue.main.async {
@@ -196,7 +197,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
         // Links from guest output open inside the guest browser (keeps the session on the account's IP).
         let url = request.link
-        guard URLPolicy.isWebURL(url), let runtime else { return }
+        guard URLPolicy.isWebURL(url), let runtime, runtime.lifecycleRefusal == nil else { return }
         runtime.guest.send(.openURL(url))
         AppModel.shared?.showGuestBrowser(for: runtime)
     }

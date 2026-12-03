@@ -613,9 +613,9 @@ final class ClipboardBridgeTests: XCTestCase {
         XCTAssertEqual(push(&b, id, change: 9), .none)
     }
 
-    /// AppModel wiring: oauth_url and terminal links mark a programmatic focus and switch tabs with
+    /// Source lint for AppModel wiring: oauth_url and terminal links mark a programmatic focus and switch tabs with
     /// byUser: false; only GuestDisplayView input and user tab choices call userGesture.
-    func testAppModelWiring() throws {
+    func testSourceLintAppModelClipboardWiring() throws {
         let kit = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit").standardizedFileURL
         let model = try String(contentsOf: kit.appendingPathComponent("AppModel.swift"), encoding: .utf8)
         let oauth = try XCTUnwrap(model.range(of: "case .oauthURL:"))
@@ -627,6 +627,8 @@ final class ClipboardBridgeTests: XCTestCase {
         XCTAssertFalse(branch.contains("pushHostClipboard"))
         XCTAssertFalse(model.contains("lastPushedChange"))
         let view = try String(contentsOf: kit.appendingPathComponent("GuestDisplayView.swift"), encoding: .utf8)
-        XCTAssertTrue(view.contains("override func mouseDown(with event: NSEvent) { noteGesture()"))
+        let mouseDown = try XCTUnwrap(view.range(of: "override func mouseDown(with event: NSEvent)"))
+        let nextMethod = try XCTUnwrap(view.range(of: "override func rightMouseDown", range: mouseDown.upperBound..<view.endIndex))
+        XCTAssertTrue(view[mouseDown.upperBound..<nextMethod.lowerBound].contains("noteGesture()"))
     }
 }

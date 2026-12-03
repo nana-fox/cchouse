@@ -40,6 +40,140 @@ final class AccountSafetyTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
     }
 
+    func testUnreadableReadyBindingKeepsItsStagedSecretForRetry() throws {
+        let store = try fixture()
+        try store.save(config(.fixedNode))
+        let old = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let incoming = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        try store.secrets.save(old, for: id)
+        var target = config(.fixedNode)
+        target.displayName = "新节点"
+        XCTAssertThrowsError(try store.bindFixedNode(target, secret: incoming) {
+            if $0 == .readyWritten { throw RuntimeError("simulated cut") }
+        })
+        let directory = store.paths.accountDir(id)
+        let staged = FileSecretStore(root: store.paths.root).directory.appendingPathComponent(".safety.replacement")
+        XCTAssertEqual(chmod(directory.path, 0o600), 0)
+        defer { chmod(directory.path, 0o700) }
+        let first = store.recoverInterruptedUpgrades()
+        XCTAssertEqual(first.bindingFailed.map { $0.0 }, [id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+        XCTAssertEqual(try store.secrets.load(id), old)
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        XCTAssertEqual(try store.load(id), target)
+        XCTAssertEqual(try store.secrets.load(id), incoming)
+    }
+
+    func testMissingStagedSecretCannotCommitOldCredentialAsReplacement() throws {
+        let store = try fixture()
+        let old = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try store.save(config(.fixedNode))
+        try store.secrets.save(old, for: id)
+        var target = config(.fixedNode)
+        target.displayName = "新节点"
+        XCTAssertThrowsError(try store.bindFixedNode(target, secret: .init(exit: "socks5://198.51.100.2:1080")) {
+            if $0 == .readyWritten { throw RuntimeError("simulated cut") }
+        })
+        try store.secrets.discardReplacement(id)
+        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingFailed.map { $0.0 }, [id])
+        XCTAssertEqual(try store.secrets.load(id), old)
+        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), try config(.fixedNode).encoded())
+        XCTAssertThrowsError(try store.load(id))
+    }
+
+    func testCaseAliasOnDefaultAPFSKeepsAccountCredentialAndSignalsRename() throws {
+        let store = try fixture()
+        try store.save(config(.fixedNode))
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        try store.secrets.save(secret, for: id)
+        let canonical = store.paths.accountDir(id)
+        let interim = canonical.deletingLastPathComponent().appendingPathComponent("interim")
+        let alias = canonical.deletingLastPathComponent().appendingPathComponent("Safety")
+        try FileManager.default.moveItem(at: canonical, to: interim)
+        try FileManager.default.moveItem(at: interim, to: alias)
+        // The default case-insensitive APFS path resolves to the same directory.
+        XCTAssertEqual(try store.load(id).id, id)
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(try store.secrets.load(id), secret)
+        XCTAssertTrue(store.takenAccountIDs.contains(id.rawValue))
+        XCTAssertEqual(store.loadAllReporting().failures.map { $0.0 }, [id])
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        guard case .recoveryError(let message)? = model.dialog else { return XCTFail("Provide the Finder recovery dialog") }
+        XCTAssertTrue(message.contains("改为 safety"))
+    }
+
+    func testBaselinePreparationBeforeStatePublishedRecoversOriginalMedia() throws {
+        let store = try fixture()
+        let before = config(.offline, version: "13.20260101.1200")
+        try store.save(before)
+        let disk = Data("original vm disk".utf8), efi = Data("original vm efi".utf8)
+        try disk.write(to: store.paths.disk(id))
+        try efi.write(to: store.paths.efi(id))
+        let journal = store.upgradeOld(id)
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        try before.encoded().write(to: journal.appendingPathComponent("config.json"))
+        try Data().write(to: journal.appendingPathComponent("retains-backups"))
+        XCTAssertEqual(store.recoverInterruptedUpgrades().rolledBack, [id])
+        XCTAssertEqual(try store.load(id), before)
+        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), disk)
+        XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), efi)
+
+        // The same disk and config identities do not make a recorded but unreadable phase safe.
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        try before.encoded().write(to: journal.appendingPathComponent("config.json"))
+        try Data().write(to: journal.appendingPathComponent("retains-backups"))
+        let state = journal.appendingPathComponent("state")
+        try Data("swapping".utf8).write(to: state)
+        XCTAssertEqual(chmod(state.path, 0), 0)
+        defer { chmod(state.path, 0o600) }
+        XCTAssertEqual(store.recoverInterruptedUpgrades().failed.map { $0.0 }, [id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        XCTAssertThrowsError(try store.load(id))
+    }
+
+    func testHeldOldProbeCannotArmAfterReadyNodeSaveFailure() throws {
+        let store = try fixture()
+        try store.save(config(.fixedNode))
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: id)
+        let gate = NetGate()
+        let old = gate.open()
+        let rt = AccountRuntime(config: try store.load(id), store: store, netGate: gate)
+        let configPath = store.paths.configFile(id).path
+        var attemptedOldProxy = false
+        let completeOldProbe = { try gate.arm(old) { attemptedOldProxy = true } }
+        store.diskCheckpoint = { point in
+            if point == "node.intent" { XCTAssertFalse(gate.acceptsTraffic, "must revoke before writing the intent") }
+            if point == "node.promoted" { XCTAssertEqual(chflags(configPath, UInt32(UF_IMMUTABLE)), 0) }
+        }
+        defer { chflags(configPath, 0) }
+        let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        XCTAssertThrowsError(try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil))
+        XCTAssertTrue(store.bindingPending(id))
+        XCTAssertEqual(try store.secrets.load(id), replacement, "failure injected after ready and promotion")
+        XCTAssertThrowsError(try completeOldProbe())
+        XCTAssertFalse(attemptedOldProxy)
+        XCTAssertEqual(chflags(configPath, 0), 0)
+        store.diskCheckpoint = { _ in }
+        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        XCTAssertEqual(try store.secrets.load(id), replacement, "already-promoted UUID authenticates replay")
+    }
+
+    func testDelayedIMEInputDoesNotSendDuringUpgrade() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        _ = try XCTUnwrap(rt.beginOperation(.upgrade))
+        model.imeVisible = true
+        // Disconnected GuestChannel fails immediately and displays a toast if the input reaches it.
+        model.sendIME("late input")
+        XCTAssertTrue(model.imeVisible)
+        XCTAssertNil(model.toast)
+    }
+
     func testInterruptedFixedNodeBindingRecoversBeforeNormalLoad() throws {
         let store = try fixture()
         try store.save(config(.hostDirect))
@@ -235,7 +369,7 @@ final class AccountSafetyTests: XCTestCase {
         let orphan = AccountID("orphan")!
         let credential = ProxySecret(exit: "socks5://192.0.2.1:1080")
         try files.save(credential, for: orphan)
-        try files.stageReplacement(credential, for: orphan)
+        try files.stageReplacement(credential, for: orphan, transaction: UUID())
         try files.save(credential, for: id)
         try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: false)
         let scratch = [".orphan.json.123.456.tmp", "..orphan.replacement.123.456.tmp"]

@@ -53,11 +53,11 @@
 
 | 操作 | 工件与提交点 | 下次启动 |
 | --- | --- | --- |
-| 新建 | 在 `.creating-<uuid>/` 写日志目录、克隆磁盘与 EFI，并写账号配置和必要的节点锁。固定节点凭据先落到 `secrets/<account-id>.json`。排他改名为正式账号目录即提交。 | 清扫未发布目录与无正式账号所有者的凭据。正式账号的凭据保留，即使该账号因配置或迁移问题无法加载。 |
+| 新建 | 在 `.creating-<uuid>/` 写日志目录、克隆磁盘与 EFI，并写账号配置和必要的节点锁。固定节点凭据先落到 `secrets/<account-id>.json`。排他改名为正式账号目录即提交。 | 清扫未发布目录与无正式账号所有者的凭据。按规范路径逐个核验，只有确证账号目录不存在才删凭据。大小写别名仍保有其凭据和 ID，启动提示改回规范目录名。 |
 | 删除 | 排他改名为 `.deleting-<uuid>/` 即提交。随后先删凭据，再删目录。 | 中断后重试清理。若原 ID 已归其他正式账号，其凭据保留。删除后的清理错误会报告，账号仍从列表移出。 |
-| 绑定固定节点或更换节点 | `.fixed-node-binding.json` 保存原配置、目标配置和 `ready`，都不含凭据。首次绑定先写活动凭据。更换节点先写 `.replacement`，持久写入 `ready` 后原子改名为活动凭据。然后写锁和目标配置，清理意图。 | `ready` 之前撤销，已固定的账号保留原凭据。`ready` 之后重复提交。任何挂起意图都阻止普通加载和启动。|
+| 绑定固定节点或更换节点 | `.fixed-node-binding.json` 保存原配置、目标配置和 `ready`，都不含凭据。首次绑定先写活动凭据。更换节点先写 `.replacement`，持久写入 `ready` 后原子改名为活动凭据。随机事务 UUID 同时记录在意图与凭据中，重试须核对一致。然后写锁和目标配置，清理意图。 | `ready` 之前撤销，已固定的账号保留原凭据。`ready` 之后重复提交。意图暂时不可访问时保留暂存凭据，任何挂起意图都阻止普通加载和启动。|
 | 重置 | `.reset-new/` 保存原 `config.json`、`old-disk.raw`、`old-efi.nvram`（如有）、暂存 `disk.raw` 和 `efi.nvram`。先写 `state=prepared`，更新配置后写 `installing`，再分别通过 `replacement.tmp` 原子换入磁盘和 EFI。旧版 `.reset-old/` 可含待恢复的原介质。 | `prepared` 恢复原配置，`installing` 完成换盘。没有阶段的重置暂存尚未改动活动文件。 |
-| 升级 | `.upgrade/claude-home.tgz.part` 原子改名为 `claude-home.tgz`。先完整暂存升级日志（相同 `.upgrade-old.retired` 名称），再发布为 `.upgrade-old/`。记录原 `config.json`、`state`、原 `disk.raw`、`efi.nvram` 或 `no-efi`、`retains-backups`。状态依次为 `swapping`、`swapped`、`committing`。新盘须启动并连上 guestd，再按需恢复并验证凭据。 | `swapping` 与 `swapped` 回滚，原介质留存到恢复配置落盘。使用 `replacement.tmp` 回放。 `committing` 清理旧盘。旧版无法确定阶段时保留文件、禁用账号，并提供「在访达中显示」。|
+| 升级 | `.upgrade/claude-home.tgz.part` 原子改名为 `claude-home.tgz`。先完整暂存升级日志（相同 `.upgrade-old.retired` 名称），再发布为 `.upgrade-old/`。记录原 `config.json`、`state`、原 `disk.raw`、`efi.nvram` 或 `no-efi`、`retains-backups`。状态依次为 `swapping`、`swapped`、`committing`。新盘须启动并连上 guestd，再按需恢复并验证凭据。 | `swapping` 与 `swapped` 回滚，原介质留存到恢复配置落盘。使用 `replacement.tmp` 回放。 `committing` 清理旧盘。旧版仅当阶段确认缺失、有空的 `retains-backups`、无备份介质、原配置与活动配置一致且原盘与 EFI 布局完整时，退役准备目录。阶段读取错误、未知或证据不足时保留原件并提供「在访达中显示」。|
 
 只有完成提交或恢复后才把日志目录改名为 `.retired` 再清理。升级准备阶段复用该名称，活动日志出现时已经包含合法阶段。原子写生成的同目录临时文件通常即时清除。启动清扫凭据目录中的中断写入临时文件，并保留仍由绑定意图持有的暂存凭据。凭据及暂存凭据只存在于宿主的 `secrets/`，不进入诊断包或共享。
 
@@ -122,3 +122,5 @@
 
 
 升级期间，只有持有当前升级许可的迁移流程可访问客机。已接收或连接中的 CLI PTY/SSH 和内置终端会话会阻止开始升级。升级接管后公开的终端、浏览器、共享修改与启动请求均被拒绝。App 退出时先封闭操作准入，再结束已接收的控制请求和转发会话，最后停 VM。普通开机发现磁盘存在未决升级记录时拒绝启动。
+
+更换节点会先关闭旧网络代次并撤流，凭据及配置提交且运行时采用新配置后再开启网络代次。浏览器解绑时清除排队输入，浏览器、内置终端和 IME 在发送输入前复查账号操作准入。

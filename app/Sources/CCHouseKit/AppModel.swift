@@ -617,7 +617,7 @@ final class AppModel: ObservableObject {
         }
         upgrades[rt.id] = migration
         rt.upgrading = .backingUp
-        rt.vmView?.virtualMachine = nil
+        rt.vmView?.setGuestMachine(nil)
         if selectedID == rt.id { tab = .overview }
         migration.run { [weak self, weak rt] r in
             guard let self, let rt, self.upgrades[rt.id] === migration else { return }
@@ -885,10 +885,11 @@ final class AppModel: ObservableObject {
     }
 
     func sendIME(_ text: String) {
-        guard let rt = selected, !text.isEmpty else { return }
+        guard let rt = selected, rt.lifecycleRefusal == nil, !text.isEmpty else { return }
         imeVisible = false
         rt.guest.send(.pasteText(text)) { [weak self] r in
-            if case .failure(let e) = r { self?.showToast("输入失败：\(e)") }
+            guard let self, self.selected === rt, self.tab == .browser, rt.lifecycleRefusal == nil else { return }
+            if case .failure(let e) = r { self.showToast("输入失败：\(e)") }
             if let v = rt.vmView { v.window?.makeFirstResponder(v) }
         }
     }

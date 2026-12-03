@@ -73,6 +73,13 @@
     "canBeginAnotherOperation" : false,
     "canBeginUpgrade" : false,
     "canEnterGuest" : false,
+    "operation" : "节点绑定意图暂时不可访问",
+    "status" : "节点绑定尚未恢复，请重启 cchouse"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canBeginUpgrade" : false,
+    "canEnterGuest" : false,
     "operation" : "退出",
     "status" : "cchouse 正在退出"
   }

@@ -15,7 +15,7 @@ final class ControlServer {
     private var drained: (() -> Void)?
     private var pendingReplies = 0
 
-    private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
+    nonisolated private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
 
     init(path: URL, model: AppModel) {
         self.path = path.path

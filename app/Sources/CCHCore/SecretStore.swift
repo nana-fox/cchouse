@@ -24,10 +24,25 @@ public protocol SecretStore: AnyObject, Sendable {
     func save(_ secret: ProxySecret, for id: AccountID) throws
     func load(_ id: AccountID) throws -> ProxySecret?
     func delete(_ id: AccountID) throws
-    func stageReplacement(_ secret: ProxySecret, for id: AccountID) throws
-    func promoteReplacement(_ id: AccountID) throws
+    func stageReplacement(_ secret: ProxySecret, for id: AccountID, transaction: UUID) throws
+    func promoteReplacement(_ id: AccountID, transaction: UUID) throws
     func discardReplacement(_ id: AccountID) throws
     func accountIDs() throws -> [AccountID]
+}
+
+/// A replacement's random transaction identity travels with the credential through the rename.
+private struct StoredNodeSecret: Codable {
+    let exit: String
+    let front: String?
+    let replacementID: UUID?
+
+    init(_ secret: ProxySecret, replacementID: UUID) {
+        exit = secret.exit
+        front = secret.front
+        self.replacementID = replacementID
+    }
+
+    var secret: ProxySecret { .init(exit: exit, front: front) }
 }
 
 public enum SecretStorePolicy {
@@ -62,19 +77,37 @@ public final class MemorySecretStore: SecretStore, @unchecked Sendable {
     public let kind = SecretStoreKind.memory
     private let lock = NSLock()
     private var items: [AccountID: ProxySecret] = [:]
-    private var replacements: [AccountID: ProxySecret] = [:]
+    private var replacements: [AccountID: StoredNodeSecret] = [:]
+    private var promoted: [AccountID: UUID] = [:]
 
     public init() {}
 
-    public func save(_ secret: ProxySecret, for id: AccountID) throws { lock.withLock { items[id] = secret } }
-    public func load(_ id: AccountID) throws -> ProxySecret? { lock.withLock { items[id] } }
-    public func delete(_ id: AccountID) { _ = lock.withLock { items.removeValue(forKey: id) } }
-    public func stageReplacement(_ secret: ProxySecret, for id: AccountID) {
-        lock.withLock { replacements[id] = secret }
-    }
-    public func promoteReplacement(_ id: AccountID) {
+    public func save(_ secret: ProxySecret, for id: AccountID) throws {
         lock.withLock {
-            if let replacement = replacements.removeValue(forKey: id) { items[id] = replacement }
+            items[id] = secret
+            promoted[id] = nil
+        }
+    }
+    public func load(_ id: AccountID) throws -> ProxySecret? { lock.withLock { items[id] } }
+    public func delete(_ id: AccountID) {
+        lock.withLock {
+            items[id] = nil
+            promoted[id] = nil
+        }
+    }
+    public func stageReplacement(_ secret: ProxySecret, for id: AccountID, transaction: UUID) {
+        lock.withLock { replacements[id] = StoredNodeSecret(secret, replacementID: transaction) }
+    }
+    public func promoteReplacement(_ id: AccountID, transaction: UUID) throws {
+        try lock.withLock {
+            if let replacement = replacements[id] {
+                guard replacement.replacementID == transaction else { throw FileSecretStore.unverifiedReplacement }
+                items[id] = replacement.secret
+                replacements[id] = nil
+                promoted[id] = transaction
+            } else if promoted[id] != transaction {
+                throw FileSecretStore.unverifiedReplacement
+            }
         }
     }
     public func discardReplacement(_ id: AccountID) { _ = lock.withLock { replacements.removeValue(forKey: id) } }
@@ -95,13 +128,13 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
     public func file(_ id: AccountID) -> URL { directory.appendingPathComponent("\(id.rawValue).json") }
 
     public func save(_ secret: ProxySecret, for id: AccountID) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        chmod(directory.path, 0o700)
+        try prepareDirectory()
         try FileOps.writeAtomically(JSONEncoder().encode(secret), to: file(id), mode: 0o600)
     }
 
-    public func load(_ id: AccountID) throws -> ProxySecret? {
-        let url = file(id)
+    public func load(_ id: AccountID) throws -> ProxySecret? { try read(file(id))?.secret }
+
+    private func read(_ url: URL) throws -> StoredNodeSecret? {
         var st = stat()
         guard lstat(url.path, &st) == 0 else {
             if errno == ENOENT { return nil }
@@ -111,21 +144,36 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
         guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), (st.st_mode & 0o077) == 0 else {
             throw Failure(description: "密钥文件权限异常：\(url.path)（需为本人所有且 0600）")
         }
-        return try JSONDecoder().decode(ProxySecret.self, from: Data(contentsOf: url))
+        return try JSONDecoder().decode(StoredNodeSecret.self, from: Data(contentsOf: url))
+    }
+
+    private func prepareDirectory() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard chmod(directory.path, 0o700) == 0 else { throw FileOps.POSIXError(op: "chmod", code: errno) }
     }
 
     private func replacement(_ id: AccountID) -> URL {
         directory.appendingPathComponent(".\(id.rawValue).replacement")
     }
 
-    public func stageReplacement(_ secret: ProxySecret, for id: AccountID) throws {
-        try FileOps.writeAtomically(JSONEncoder().encode(secret), to: replacement(id), mode: 0o600)
+    public func stageReplacement(_ secret: ProxySecret, for id: AccountID, transaction: UUID) throws {
+        try prepareDirectory()
+        let record = StoredNodeSecret(secret, replacementID: transaction)
+        try FileOps.writeAtomically(JSONEncoder().encode(record), to: replacement(id), mode: 0o600)
     }
 
-    /// The ready binding intent is written before this rename. ENOENT on replay means it already ran.
-    public func promoteReplacement(_ id: AccountID) throws {
-        if rename(replacement(id).path, file(id).path) != 0, errno != ENOENT {
-            throw FileOps.POSIXError(op: "rename", code: errno)
+    fileprivate static var unverifiedReplacement: Failure {
+        Failure(description: "无法确认替换凭据属于本次节点变更，已保留账号原件")
+    }
+
+    public func promoteReplacement(_ id: AccountID, transaction: UUID) throws {
+        let pending = replacement(id), active = file(id)
+        if let staged = try read(pending) {
+            guard staged.replacementID == transaction else { throw Self.unverifiedReplacement }
+            guard rename(pending.path, active.path) == 0 else { throw FileOps.POSIXError(op: "rename", code: errno) }
+        } else {
+            // Absence can also mean data loss. Only the matching active record proves replay.
+            guard try read(active)?.replacementID == transaction else { throw Self.unverifiedReplacement }
         }
     }
 
@@ -145,13 +193,15 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
 
     /// The app is the only writer during launch recovery. A process killed inside an atomic write
     /// can leave its private scratch file. Keep staged credentials when an intent still owns them.
-    public func clearAbandonedWrites(keepingReplacementsFor pending: Set<AccountID>) throws {
+    public func clearAbandonedWrites(keepReplacement: (AccountID) -> Bool, removed: () -> Void = {}) throws {
         for name in try entries() {
             if name.hasPrefix("."), name.hasSuffix(".replacement"),
-               let id = AccountID(String(name.dropFirst().dropLast(".replacement".count))), !pending.contains(id) {
+               let id = AccountID(String(name.dropFirst().dropLast(".replacement".count))), !keepReplacement(id) {
                 try discardReplacement(id)
+                removed()
             } else if Self.isAtomicScratchFile(name) {
                 try remove(directory.appendingPathComponent(name))
+                removed()
             }
         }
     }
