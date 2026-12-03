@@ -71,11 +71,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
     @Published var toast: Toast?
-    @Published var dialog: Dialog?
+    @Published var dialog: Dialog? {
+        didSet { if dialog == nil { resumeClaudeStartupAfterDismissal() } }
+    }
     @Published var sheet: Sheet? {
         didSet {
             // Changing the node restarts / re-arms the VM: not while 升级环境 owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
+            if sheet == nil { resumeClaudeStartupAfterDismissal() }
         }
     }
     @Published var global: GlobalState
@@ -92,6 +95,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var baseInfo: BaseUpgradePolicy.Base
     /// 检查更新 / 诊断包 / 磁盘占用.
     let maintenance: MaintenanceCenter
+    private var didCheckClaudeAtFirstWindow = false
+    private var claudeStartupPending = false
+    private var startupRecoveryToastPending = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
     /// 「稍后在偏好设置中下载」: the main page stops asking for Claude Code until the next launch.
@@ -125,7 +131,8 @@ final class AppModel: ObservableObject {
         try self.init(paths: paths, secrets: nil)
     }
 
-    init(paths: CCHPaths, secrets: SecretStore?) throws {
+    init(paths: CCHPaths, secrets: SecretStore?,
+         makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil) throws {
         store = AccountStore(paths: paths, secrets: secrets)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
@@ -140,7 +147,7 @@ final class AppModel: ObservableObject {
         let recovery = store.recoverInterruptedUpgrades()
         global = store.loadState()
         maintenance = MaintenanceCenter(paths: paths)
-        claudeCache = ClaudeCache(paths: paths)
+        claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
         baseAvailable = store.baseAvailable
         baseOutdated = Self.outdated(store)
@@ -208,8 +215,15 @@ final class AppModel: ObservableObject {
                 ? .recoveryError(message) : .error(message)
         }
         if !informational.isEmpty {
+            startupRecoveryToastPending = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.showToast(informational.joined(separator: "；"), duration: 6)
+                guard let self else { return }
+                let duration: TimeInterval = 6
+                self.showToast(informational.joined(separator: "；"), duration: duration)
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+                    self?.startupRecoveryToastPending = false
+                    self?.resumeClaudeStartup()
+                }
             }
         }
         NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
@@ -345,9 +359,32 @@ final class AppModel: ObservableObject {
 
     // MARK: Claude Code (shared, host network)
 
+    /// Existing accounts get one check when the first window is shown. The empty window uses its setup page.
+    func prepareClaudeCacheOnFirstWindow() {
+        guard !didCheckClaudeAtFirstWindow else { return }
+        didCheckClaudeAtFirstWindow = true
+        claudeStartupPending = selected != nil && claudeNeedsSetup
+        resumeClaudeStartup()
+    }
+
+    private func resumeClaudeStartupAfterDismissal() {
+        guard claudeStartupPending else { return }
+        // Let SwiftUI dismiss the previous presentation before presenting setup.
+        DispatchQueue.main.async { [weak self] in self?.resumeClaudeStartup() }
+    }
+
+    private func resumeClaudeStartup() {
+        guard claudeStartupPending, sheet == nil, dialog == nil, !startupRecoveryToastPending else { return }
+        claudeStartupPending = false
+        guard !isQuitting, selected != nil, claudeNeedsSetup, !baseSetup.isWorking, !claudeCache.isWorking else { return }
+        sheet = .claudeSetup
+        downloadClaudeCode()
+    }
+
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
     func downloadClaudeCode() {
         guard !baseNeedsSetup, !claudeCache.isWorking else { return }
+        claudeStartupPending = false
         claudeSetupDeferred = false
         claudeCache.clearError()
         let before = claudeCache.installedVersion

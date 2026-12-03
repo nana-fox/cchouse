@@ -174,8 +174,17 @@ final class UXMatrixTests: XCTestCase {
                                    cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
         try store.save(config)
         let runtime = AccountRuntime(config: config, store: store)
+        var overview: [(String, OverviewSpec)] = []
         func row(_ name: String) -> Row {
-            Row(operation: name, status: runtime.lifecycleRefusal ?? runtime.upgradeAdmissionRefusal ?? "—",
+            let spec = runtime.overview
+            overview.append((name, spec))
+            for control in OverviewSpec.Control.allCases {
+                // A refusing account leaves no 概览 write control enabled; read-only ones stay usable.
+                let refusal = control.writes ? runtime.lifecycleRefusal : nil
+                XCTAssertEqual(spec.isEnabled(control), refusal == nil, "\(name) \(control)")
+                XCTAssertEqual(spec.disabledReason(control), refusal, "\(name) \(control)")
+            }
+            return Row(operation: name, status: runtime.lifecycleRefusal ?? runtime.upgradeAdmissionRefusal ?? "—",
                 canBeginAnotherOperation: runtime.lifecycleRefusal == nil,
                 canEnterGuest: runtime.lifecycleRefusal == nil, canBeginUpgrade: runtime.upgradeAdmissionRefusal == nil)
         }
@@ -206,6 +215,13 @@ final class UXMatrixTests: XCTestCase {
         try FileManager.default.removeItem(at: binding)
         runtime.closeAdmission()
         rows.append(row("退出"))
+        let checking = OverviewSpec.derive(lifecycleRefusal: nil, checking: true)
+        let refusing = OverviewSpec.derive(lifecycleRefusal: try XCTUnwrap(runtime.lifecycleRefusal), checking: true)
+        XCTAssertFalse(checking.isEnabled(.probe))
+        XCTAssertEqual(checking.disabledReason(.probe), "正在检测节点")
+        XCTAssertTrue(checking.isEnabled(.network))
+        XCTAssertEqual(refusing.disabledReason(.probe), runtime.lifecycleRefusal)
+        overview.append(("检测中", checking))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try assertGolden("account-operation.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
@@ -213,6 +229,19 @@ final class UXMatrixTests: XCTestCase {
         try assertGolden("account-operation.md", header + rows.map {
             "| \($0.operation) | \($0.status) | \(bit($0.canBeginAnotherOperation)) | \(bit($0.canEnterGuest)) | \(bit($0.canBeginUpgrade)) |\n"
         }.joined())
+        let controls = OverviewSpec.Control.allCases
+        let json = overview.map { name, spec in
+            ["state": name, "refusal": spec.refusal ?? "—"].merging(controls.map { ($0.rawValue, bit(spec.isEnabled($0))) }) { $1 }
+        }
+        try assertGolden("overview.json", String(decoding: try encoder.encode(json), as: UTF8.self) + "\n")
+        let controlTitles = controls.map(\.rawValue).joined(separator: " | ")
+        let overviewHeader = "# 概览控件\n\n| 状态 | 账号拒绝原因 | \(controlTitles) |\n"
+        let separator = "| --- | --- |" + String(repeating: " --- |", count: controls.count) + "\n"
+        let overviewRows = overview.map { name, spec in
+            let states = controls.map { bit(spec.isEnabled($0)) }.joined(separator: " | ")
+            return "| \(name) | \(spec.refusal ?? "—") | \(states) |\n"
+        }
+        try assertGolden("overview.md", overviewHeader + separator + overviewRows.joined())
     }
 
     @MainActor func testNodeBindingTransitionMatrix() throws {

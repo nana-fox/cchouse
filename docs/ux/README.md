@@ -31,7 +31,9 @@ flowchart TD
     SetupFresh --> Claude
     SetupOutdated --> Claude
     WorkspaceOutdated --> Claude
-    Claude -- "缺失且未暂缓" --> SetupFresh
+    Claude -- "缺失且未暂缓" --> NeedsClaude{"已有账号？"}
+    NeedsClaude -- "无账号" --> SetupClaudePage["正在准备 cchouse（主页面）"]
+    NeedsClaude -- "有账号" --> SetupClaudeWorkspace["账号工作区 + 正在准备 cchouse 弹窗"]
     Claude -- "已就绪或用户暂缓" --> Accounts{"已有账号？"}
     Accounts -- "无账号" --> Welcome["空状态：还没有账号 + [新建账号]"]
     Accounts -- "有账号" --> Workspace["账号工作区（概览 / 浏览器 / 终端）"]
@@ -48,9 +50,12 @@ flowchart TD
 | 旧底包缺必需能力，无账号 | 主页面「需要更新运行环境」 | 等待底包更新 | 禁用 | 否 |
 | 旧底包缺必需能力，有账号 | 工作区概览、偏好设置和账号菜单提供「更新运行环境」 | 等待底包更新，禁止克隆、重置和升级账号磁盘 | 禁用 | 否 |
 | 官方 v0.1.5 底包 | 按已就绪处理，沿用宿主 Claude 缓存能力 | 缓存缺失时开始准备，已有同源账号沿用磁盘 | 下载期间禁用 | 是 |
-| 底包已就绪、缺 Claude Code 缓存 | 主页面「正在准备 cchouse」 | 自动走本机网络下载 `.zst` | 禁用（下载期间） | 是 |
+| 底包已就绪、缺 Claude Code 缓存、无账号 | 主页面「正在准备 cchouse」 | 自动走本机网络下载 `.zst` | 下载期间禁用 | 是 |
+| 底包已就绪、缺 Claude Code 缓存、有账号 | 账号工作区上的「正在准备 cchouse」弹窗。恢复提示和已打开的弹窗先处理 | 首次显示主窗口时，通过本机网络自动准备一次，含 CLI 后台启动后第一次从 Dock 或菜单打开 | 下载期间禁用 | 是 |
 | 底包已就绪、有可选新版底包 | 正常进入工作区（偏好设置提示更新） | 更新弹窗保留自己的进度、错误及重试，安装成功后才接续 Claude Code | 闲置可用，更新中禁用 | 已就绪则不重下 |
 | 底包与 Claude Code 均就绪 | 空状态「还没有账号」或上次账号工作区 | 无 | 可用 | — |
+
+[首窗状态矩阵](matrix/claude-startup.md) · [准备中](shots/workspace-claude-startup-progress.png) · [失败重试](shots/workspace-claude-startup-retry.png) · [稍后](shots/workspace-claude-startup-later.png)
 
 ---
 
@@ -62,7 +67,11 @@ flowchart TD
 
 新建、重置或升级时，如果运行环境的磁盘或 EFI 校验失败，打开现有运行环境面板。通过「重试」重新安装官方底包，也可从「其他来源」导入官方文件。关闭面板或取消重装后，偏好设置保留「修复」入口，直到重装成功。已有账号继续使用各自的磁盘。[修复矩阵](matrix/base-repair.md) · [修复面板快照](shots/setup-sheet-base-repair.png)
 
-环境升级确认框显示目标版本，并固定该底包的磁盘、EFI 和版本身份。底包在确认或登录态备份期间变化时，需要重新确认。有终端或 SSH 会话（包括连接中）时需要先退出会话。升级期间工作区留在概览，终端、浏览器和共享变更不可用。解绑浏览器时丢弃排队的输入。新运行环境连接 guestd 后才提交升级。
+环境升级确认框显示目标版本，并固定该底包的磁盘、EFI 和版本身份。底包在确认或登录态备份期间变化时，需要重新确认。有终端或 SSH 会话（包括连接中）时需要先退出会话。升级期间工作区留在概览，终端和浏览器不可用。概览中的「添加」「移除」「配置／绑定节点／更换」「检测」和「登录」随账号写入限制禁用，控件提示显示当前原因，「复制路径」仍可用。解绑浏览器时丢弃排队的输入。新运行环境连接 guestd 后才提交升级。
+
+概览控件状态见 [L2 矩阵](matrix/overview.md)。L3 的 `workspace-upgrade-locked` 沿用 720 × 600 pt 的实际工作区。按 macOS 构建及背板倍率匹配 `shots/` 的本机基线或 `shots/hosted/` 的 runner 基线，再精确比较解码像素。差异图和实际图写到测试临时目录。
+
+GitHub Actions 的渲染环境标识变化时，记录标识并继续精确比较 hosted 基线。基线缺失、尺寸不同或像素不同都会失败。本机找不到匹配基线时，该像素用例报告跳过，概览控件无障碍检查和矩阵检查继续运行。用 `CCH_UPDATE_SHOTS=1 swift test --package-path app --filter testRenderWorkspaceUpgradeLocked` 录制本机图。Hosted 图由 runner 实际渲染。更新任一基线时，PNG 和对应的 `.renderer.txt` 一并提交。
 
 旧升级仅剩可验证的准备目录时，原盘可直接沿用。无法读取旧升级阶段或无法确认旧版回滚结果时，保留账号原件与事务目录，禁用该账号的启动，并提供「在访达中显示」。
 
@@ -77,6 +86,10 @@ flowchart TD
 工作区一次显示一条横幅，优先顺序是启动未确认、节点断开、关机错误、登录中。若已提交固定节点绑定，启动超时显示「已绑定固定节点，账号环境未响应」，保留单向锁定。提交前失败仍提示绑定失败。
 
 [启动状态矩阵](matrix/workspace-startup.md) · [启动未确认快照](shots/workspace-startup-unconfirmed.png)
+
+### 终端登录
+
+主内置终端已连接或正在连接时，「登录」切回终端并提示手动输入 `claude`。首次登录仍在新终端打开后输入一次 `claude`。取消浏览器授权后，若主终端仍在等待授权码，提示先按 Ctrl+C，再输入 `claude` 重试。[终端登录矩阵](matrix/terminal-login.md)
 
 ## 4. 冻结默认项（`testFrozenDefaults` 机械锁定）
 

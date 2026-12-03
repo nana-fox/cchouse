@@ -38,6 +38,18 @@ struct OverviewView: View {
     }
 }
 
+extension AccountRuntime {
+    /// 概览's control gate, from the same refusal the backend answers with.
+    var overview: OverviewSpec { .derive(lifecycleRefusal: lifecycleRefusal, checking: checking) }
+}
+
+private extension View {
+    /// A 概览 control: while the account refuses changes it is disabled and its help says why.
+    func gated(_ control: OverviewSpec.Control, by spec: OverviewSpec, help: String = "") -> some View {
+        disabled(!spec.isEnabled(control)).help(spec.disabledReason(control) ?? help)
+    }
+}
+
 /// 概览 top banner while the shared Claude Code is missing: one click downloads it over the Mac's network.
 struct ClaudeCodeBanner: View {
     @EnvironmentObject var model: AppModel
@@ -167,6 +179,7 @@ struct ClaudeCard: View {
                     if s?.loggedIn == false || rt.vmState == .stopped {
                         // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
                         Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
+                            .gated(.login, by: rt.overview)
                     }
                 }
             }
@@ -238,6 +251,7 @@ struct NodeCard: View {
     private var offlineCard: some View {
         Card(label: "网络") {
             Button("配置") { model.sheet = .replaceNode(rt) }.buttonStyle(.ccPrimary)
+                .gated(.network, by: rt.overview)
         } content: {
             Text("未联网")
                 .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
@@ -249,6 +263,7 @@ struct NodeCard: View {
     private var hostDirectCard: some View {
         Card(label: "网络") {
             Button("绑定节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                .gated(.network, by: rt.overview)
         } content: {
             Text("本机网络")
                 .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
@@ -261,13 +276,9 @@ struct NodeCard: View {
         return Card(label: "网络") {
             HStack(spacing: 8) {
                 Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测").font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                if rt.phase == .online {
-                    Button(rt.checking ? "检测中…" : "检测") {
-                        rt.recheck { err in model.showToast(err ?? "检测正常") }
-                    }
-                    .buttonStyle(.ccGhost).disabled(rt.checking)
-                }
+                if rt.phase == .online { NodeProbeButton(rt: rt) }
                 Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                    .gated(.network, by: rt.overview)
             }
         } content: {
             let detailTooltip = [rt.config.proxy?.endpointLabel, probe.map { "\($0.latencyMs)ms" }]
@@ -285,6 +296,20 @@ struct NodeCard: View {
     }
 }
 
+/// Fixed-node health checks can update diagnostics or pause the connection.
+struct NodeProbeButton: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    var body: some View {
+        Button(rt.checking ? "检测中…" : "检测") {
+            rt.recheck { err in model.showToast(err ?? "检测正常") }
+        }
+        .buttonStyle(.ccGhost)
+        .gated(.probe, by: rt.overview)
+    }
+}
+
 struct FoldersCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -295,6 +320,7 @@ struct FoldersCard: View {
                 HStack(spacing: 4) { Image(systemName: "plus").font(.system(size: 11, weight: .medium)); Text("添加") }
             }
             .buttonStyle(.ccGhost)
+            .gated(.addFolder, by: rt.overview)
         } content: {
             if rt.config.sharedFolders.isEmpty {
                 Text("暂无文件夹")
@@ -356,12 +382,12 @@ struct FolderRow: View {
                     NSPasteboard.general.setString(guestPath, forType: .string)
                     model.showToast("已复制 \(guestPath)")
                 }
-                .help("复制路径")
+                .gated(.copyPath, by: rt.overview, help: "复制路径")
                 actionButton("xmark", hovered: $delHover, hoverColor: Palette.red, hoverFill: 0, redFill: true) {
                     model.removeFolder(folder, from: rt)
                 }
                 .opacity(hover ? 1 : 0)
-                .help("移除")
+                .gated(.removeFolder, by: rt.overview, help: "移除")
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8.5)
