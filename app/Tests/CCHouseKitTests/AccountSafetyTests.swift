@@ -982,6 +982,52 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: store.paths.accountsDir.path).isEmpty)
     }
 
+    func testUpgradeBackupUnlinkFailurePreservesOwnershipForStartupReplay() throws {
+        let store = try fixture()
+        let paths = store.paths
+        try store.save(config(.offline, version: "13.20260101.1200"))
+        let original = Data("original".utf8)
+        try original.write(to: paths.disk(id))
+        try installBase(store, disk: "replacement", efi: "EFI", version: "13.20260102.1200")
+        let target = try store.beginUpgrade(id, confirmedTarget: store.upgradeTarget(for: id))
+
+        let journal = paths.accountsDir.appendingPathComponent(".txn/\(id.rawValue)/op.json")
+        let operation = try JSONDecoder().decode(AccountTxn.Journal.self, from: Data(contentsOf: journal)).id.uuidString
+        let recovery = paths.accountDir(id).appendingPathComponent("recovery", isDirectory: true)
+        let backup = recovery.appendingPathComponent(operation, isDirectory: true)
+        let hidden = recovery.appendingPathComponent(".cleanup-\(operation)", isDirectory: true)
+        let oldDisk = backup.appendingPathComponent("disk.raw")
+        let hiddenDisk = hidden.appendingPathComponent("disk.raw")
+        let owner = try Data(contentsOf: backup.appendingPathComponent("owner.json"))
+        let activeDisk = try Data(contentsOf: paths.disk(id))
+        XCTAssertEqual(chflags(oldDisk.path, UInt32(UF_IMMUTABLE)), 0)
+        defer {
+            _ = chflags(oldDisk.path, 0)
+            _ = chflags(hiddenDisk.path, 0)
+        }
+
+        XCTAssertThrowsError(try store.commitUpgrade(id))
+        let cleanup = try Data(contentsOf: journal)
+        XCTAssertEqual(try JSONDecoder().decode(AccountTxn.Journal.self, from: cleanup).phase, .cleanup)
+
+        let blocked = AccountStore(paths: paths, secrets: FileSecretStore(root: paths.root))
+        XCTAssertFalse(blocked.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertEqual(try? Data(contentsOf: hidden.appendingPathComponent("owner.json")), owner)
+        XCTAssertEqual(blocked.recoveryLocation(for: id).path, hidden.path)
+        XCTAssertEqual(try Data(contentsOf: hiddenDisk), original)
+        XCTAssertEqual(try Data(contentsOf: journal), cleanup)
+        XCTAssertEqual(try Data(contentsOf: paths.disk(id)), activeDisk)
+        XCTAssertThrowsError(try blocked.load(id))
+
+        XCTAssertEqual(chflags(hiddenDisk.path, 0), 0)
+        let reopened = AccountStore(paths: paths, secrets: FileSecretStore(root: paths.root))
+        XCTAssertTrue(reopened.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertFalse(reopened.transactionPending(id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hidden.path))
+        XCTAssertEqual(try reopened.load(id), target)
+        XCTAssertEqual(try Data(contentsOf: paths.disk(id)), activeDisk)
+    }
+
     func testRecoverySweepsSecretScratchButProtectsAnUnloadableOwnersCredential() throws {
         let store = try fixture()
         let files = FileSecretStore(root: store.paths.root)
