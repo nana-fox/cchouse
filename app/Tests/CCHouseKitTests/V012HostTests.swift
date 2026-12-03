@@ -88,9 +88,19 @@ final class V012HostTests: XCTestCase {
         let offline = message(BaseSetup.failure(BaseDownload.Failure.download(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)), resumable: true))
         XCTAssertTrue(offline.0.contains("没有联网") && offline.0.contains("继续下载"), offline.0)
         XCTAssertNotNil(offline.1, "technical reason kept under 详细原因")
-        let blocked = message(BaseSetup.failure(BaseDownload.Failure.download(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)), resumable: false))
-        XCTAssertTrue(blocked.0.contains("高级选项"), blocked.0)
-        XCTAssertTrue(message(BaseSetup.failure(BaseDownload.Failure.http(404), resumable: true)).0.contains("下载地址已失效"))
+        for code in [NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed] {
+            let blocked = message(BaseSetup.failure(BaseDownload.Failure.download(NSError(domain: NSURLErrorDomain, code: code)), resumable: false))
+            XCTAssertTrue(blocked.0.contains("其他来源"), blocked.0)
+            XCTAssertTrue(blocked.0.contains("从文件导入…"), blocked.0)
+            XCTAssertFalse(blocked.0.contains("高级选项"), blocked.0)
+        }
+        for code in [404, 410] {
+            let gone = message(BaseSetup.failure(BaseDownload.Failure.http(code), resumable: true)).0
+            XCTAssertTrue(gone.contains("下载地址已失效"), gone)
+            XCTAssertTrue(gone.contains("其他来源"), gone)
+            XCTAssertTrue(gone.contains("从文件导入…"), gone)
+            XCTAssertFalse(gone.contains("高级选项"), gone)
+        }
         XCTAssertTrue(message(BaseSetup.failure(BaseDownload.Failure.http(503), resumable: false)).0.contains("请重试"))
     }
 

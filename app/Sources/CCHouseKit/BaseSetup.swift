@@ -282,6 +282,8 @@ final class BaseSetup: ObservableObject {
         }
     }
 
+    private static let alternateSourceHint = "在「其他来源」里更换镜像地址，或使用「从文件导入…」导入已下载的文件。"
+
     /// A download / install error as the user should read it: what happened and what to do next.
     /// The original text (hashes, errno, URL error) stays available as `detail`.
     static func failure(_ error: Error, resumable: Bool) -> State {
@@ -291,7 +293,7 @@ final class BaseSetup: ObservableObject {
         case .download(let ns)?:
             return .failed(friendly(ns, resume: resume), detail: raw)
         case .http(let code)?:
-            let msg = code == 404 || code == 410 ? "下载地址已失效（HTTP \(code)）。请更新 cchouse，或在「高级选项」里换一个下载地址。"
+            let msg = code == 404 || code == 410 ? "下载地址已失效（HTTP \(code)）。请更新 cchouse；也可\(alternateSourceHint)"
                 : "下载服务器暂时不可用（HTTP \(code)）。\(resume)"
             return .failed(msg, detail: nil)
         case nil:
@@ -314,7 +316,7 @@ final class BaseSetup: ObservableObject {
         case NSURLErrorTimedOut: return "连接下载服务器超时。\(resume)"
         case NSURLErrorNetworkConnectionLost: return "网络中断。\(resume)"
         case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
-            return "连不上下载服务器（GitHub），你所在的网络可能无法直接访问。可稍后重试，或在「高级选项」里换镜像地址、导入已下载的文件。"
+            return "连不上下载服务器（GitHub），你所在的网络可能无法直接访问。可稍后重试；也可\(alternateSourceHint)"
         case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
              NSURLErrorServerCertificateNotYetValid, NSURLErrorServerCertificateHasUnknownRoot:
             return "与下载服务器的安全连接失败（网络可能被代理或劫持）。换个网络后\(resume)"
