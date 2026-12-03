@@ -9,7 +9,7 @@ guard_data_root() {
   ( umask 077; printf '1\n' > "$1/layout-version" )
 }
 
-# Read-only half of guard_data_root: exit 1 unless ROOT is missing, empty, or marked layout-version=1
+# Read-only half of guard_data_root: exit 1 unless ROOT is missing, empty, or marked layout-version=1 or 2
 # without cchouse-cli traces. Never writes.
 check_data_root() {
   local root="$1" n
@@ -19,7 +19,10 @@ check_data_root() {
       echo "refusing $root: old cchouse-cli data (front.env / */instance.env). Back it up or move it away first, or set CCHOUSE_HOME to a new empty directory." >&2; exit 1
     fi
     if [ -f "$root/layout-version" ]; then
-      [ "$(tr -d '[:space:]' < "$root/layout-version")" = 1 ] || { echo "refusing $root: unsupported layout-version" >&2; exit 1; }
+      case "$(tr -d '[:space:]' < "$root/layout-version")" in
+        1|2) ;;
+        *) echo "refusing $root: unsupported layout-version" >&2; exit 1 ;;
+      esac
       return 0
     fi
     n="$(find "$root" -mindepth 1 -maxdepth 1 ! -name .DS_Store ! -name .localized | head -n1)"
