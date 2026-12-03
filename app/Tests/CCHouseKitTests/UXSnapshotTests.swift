@@ -139,6 +139,7 @@ final class UXSnapshotTests: XCTestCase {
         var config = fixtureAccount()
         config.baseVersion = officialVersion
         config.guestCapabilities = shipped
+        try store.save(config)
         XCTAssertFalse(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
         config.baseDiskSHA256 = (manifest["disk"] as? [String: String])?["sha256"]
         XCTAssertFalse(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
