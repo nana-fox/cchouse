@@ -126,6 +126,31 @@ final class CommandTests: XCTestCase {
         XCTAssertTrue(s.contains("离线"), s)
     }
 
+    func testNoDefaultAccountDistinguishesEmptyList() throws {
+        // Fresh environment (0 accounts): guide user to open cchouse, set up runtime, and create the first account.
+        let emptyResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 0)))
+        XCTAssertNil(emptyResp.account)
+        XCTAssertEqual(emptyResp.accountCount, 0)
+        let emptyClaude = DefaultAccountHint.forClaude(accountCount: emptyResp.accountCount)
+        XCTAssertTrue(emptyClaude.contains("还没有账号"), emptyClaude)
+        XCTAssertTrue(emptyClaude.contains("cchouse"), emptyClaude)
+        XCTAssertTrue(emptyClaude.contains("运行环境"), emptyClaude)
+        XCTAssertFalse(emptyClaude.contains("cch use"), emptyClaude)
+        let emptyUse = DefaultAccountHint.forUse(accountCount: emptyResp.accountCount)
+        XCTAssertTrue(emptyUse.contains("还没有账号"), emptyUse)
+        XCTAssertFalse(emptyUse.contains("cch use"), emptyUse)
+
+        // Existing accounts without default (or older app without account_count): keep existing guidance.
+        let existingResp = try XCTUnwrap(ControlResponse.parse(ControlResponse.defaultAccount(nil, accountCount: 2)))
+        XCTAssertEqual(existingResp.accountCount, 2)
+        XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: existingResp.accountCount),
+                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+        XCTAssertEqual(DefaultAccountHint.forUse(accountCount: existingResp.accountCount),
+                       "尚未设置默认账号。用 cch use <账号> 设置。")
+        XCTAssertEqual(DefaultAccountHint.forClaude(accountCount: nil),
+                       "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+    }
+
     func testUnsharedCwdNotice() {
         XCTAssertEqual(AttachHint.cwdNotice(sentCwd: "/Users/x/notes", guestCwd: nil), "提示：当前目录未共享，已在账号环境的家目录（~）运行")
         XCTAssertNil(AttachHint.cwdNotice(sentCwd: "/Users/x/app", guestCwd: "/home/claude/share/app"))
