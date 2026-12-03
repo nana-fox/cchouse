@@ -102,7 +102,10 @@ final class AppModel: ObservableObject {
     let claudeCache: ClaudeCache
     /// 「稍后在偏好设置中下载」: the main page stops asking for Claude Code until the next launch.
     @Published private(set) var claudeSetupDeferred = false
-    private let netWatcher = HostNetworkWatcher()
+    private lazy var netWatcher = HostNetworkWatcher(pathActions: .init(
+        invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
+        recover: { [weak self] _ in self?.runtimes.forEach { $0.hostNetworkRecovered() } }
+    ))
     private var upgrades: [AccountID: UpgradeMigration] = [:]
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
@@ -233,10 +236,6 @@ final class AppModel: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                                          object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.runtimes.forEach { $0.syncGuestClock() } }
-        }
-        // Wi-Fi ↔ wired etc.: running fixed-node accounts rebuild their upstream through the same node.
-        netWatcher.onChange = { [weak self] in
-            self?.runtimes.forEach { $0.hostNetworkChanged() }
         }
         netWatcher.start()
         maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -976,6 +975,7 @@ final class AppModel: ObservableObject {
         guard !isQuitting else { return }
         store.closeAccountWrites()
         isQuitting = true
+        netWatcher.stop()
         tab = .overview
         runtimes.forEach { $0.closeAdmission() }
         if let control {

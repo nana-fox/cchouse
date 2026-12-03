@@ -184,18 +184,29 @@ enum UpdateChecker {
     }
 }
 
-/// Watches the Mac's network path (Wi-Fi ↔ wired, interface up/down) and reports real changes, debounced.
+/// Watches the Mac's network path (Wi-Fi ↔ wired, interface up/down).
 @MainActor
 final class HostNetworkWatcher {
+    struct PathActions {
+        let invalidate: (NetworkChangeFilter.Signature) -> Void
+        let recover: (NetworkChangeFilter.Signature) -> Void
+    }
+
     private let monitor = NWPathMonitor()
     private var filter = NetworkChangeFilter()
     private var pending: DispatchWorkItem?
+    private var stopped = false
     private let debounce: TimeInterval
-    var onChange: (() -> Void)?
+    private let pathActions: PathActions
 
-    init(debounce: TimeInterval = 2) { self.debounce = debounce }
+    /// Separate path actions synchronously invalidate and debounce recovery of the latest usable path.
+    init(debounce: TimeInterval = 2, pathActions: PathActions) {
+        self.debounce = debounce
+        self.pathActions = pathActions
+    }
 
     func start() {
+        guard !stopped else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             let sig = NetworkChangeFilter.Signature(satisfied: path.status == .satisfied,
                                                     interfaces: path.availableInterfaces.map(\.name))
@@ -204,31 +215,67 @@ final class HostNetworkWatcher {
         monitor.start(queue: DispatchQueue(label: "cchouse.netwatch"))
     }
 
-    func stop() { monitor.cancel(); pending?.cancel() }
+    func stop() {
+        stopped = true
+        monitor.cancel()
+        cancelPendingRecovery()
+    }
 
-    private func observe(_ sig: NetworkChangeFilter.Signature) {
-        guard filter.shouldReconnect(after: sig) else { return }
+    func observe(_ sig: NetworkChangeFilter.Signature) {
+        // A path update can already be queued on the main actor when the monitor is cancelled.
+        guard !stopped else { return }
+        switch filter.transition(to: sig) {
+        case .unchanged:
+            break
+        case .lost:
+            cancelPendingRecovery()
+            pathActions.invalidate(sig)
+        case .switched:
+            scheduleRecovery(for: sig)
+            pathActions.invalidate(sig)
+        case .restored:
+            scheduleRecovery(for: sig)
+        }
+    }
+
+    private func cancelPendingRecovery() {
         pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.onChange?() }
+        pending = nil
+    }
+
+    private func scheduleRecovery(for sig: NetworkChangeFilter.Signature) {
+        cancelPendingRecovery()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pending = nil
+            self.pathActions.recover(sig)
+        }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
     }
 }
 
-/// Decides which path updates are worth a reconnect: the first one is the baseline; afterwards only a
-/// change of the interface set (or coming back online) while the network is usable.
+/// Classifies changes after the first path observation establishes the baseline.
 struct NetworkChangeFilter {
     struct Signature: Equatable {
         var satisfied: Bool
-        var interfaces: [String]
+        let interfaces: [String]
+
+        init(satisfied: Bool, interfaces: [String]) {
+            self.satisfied = satisfied
+            self.interfaces = Array(Set(interfaces)).sorted()
+        }
     }
+
+    enum Transition { case unchanged, lost, switched, restored }
 
     private var last: Signature?
 
-    mutating func shouldReconnect(after sig: Signature) -> Bool {
+    mutating func transition(to sig: Signature) -> Transition {
         defer { last = sig }
-        guard let last else { return false }
-        guard sig.satisfied else { return false }
-        return !last.satisfied || last.interfaces != sig.interfaces
+        guard let last else { return .unchanged }
+        if !sig.satisfied { return last.satisfied ? .lost : .unchanged }
+        if !last.satisfied { return .restored }
+        return last.interfaces == sig.interfaces ? .unchanged : .switched
     }
 }
