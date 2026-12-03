@@ -209,7 +209,7 @@ with tempfile.TemporaryDirectory() as directory:
         elif profile is not None:
             (home / '.zprofile').write_bytes(profile)
             (home / '.zprofile').chmod(profile_mode)
-        if case == 'foreign cch':
+        if case in ('foreign cch', 'foreign cch in pipeline'):
             bin_path = home / '.local/bin'
             bin_path.mkdir(parents=True)
             (bin_path / 'cch').write_text('preserve this command\n')
@@ -380,6 +380,12 @@ with tempfile.TemporaryDirectory() as directory:
 
     res, home, _, _ = run('foreign cch')
     assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+    assert export not in res.stderr, res.stderr
+    assert (home / '.local/bin/cch').read_text() == 'preserve this command\n'
+    res, home, _, events = run('foreign cch in pipeline', reply='', profile=b'# keep me')
+    assert res.returncode == 0 and events[-1] == 'open', res.stderr
+    assert prompt not in res.stderr and export not in res.stderr, res.stderr
+    assert (home / '.zprofile').read_bytes() == b'# keep me'
     assert (home / '.local/bin/cch').read_text() == 'preserve this command\n'
     res, home, system, _ = run('foreign cch symlink')
     assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
