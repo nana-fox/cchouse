@@ -141,23 +141,30 @@ final class OfficialBaseTrustTests: XCTestCase {
         XCTAssertEqual(st.st_ino, diskInode, "existing base disk inode changed", file: file, line: line)
     }
 
-    // MARK: 1. Missing pin & custom mirror refused, old base preserved
+    // MARK: 0. The shipped pin (official v0.1.5) is what a release build downloads
+
+    func testShippedOfficialPinIsV015AndReadyToDownload() throws {
+        XCTAssertEqual(OfficialBaseFixture.url,
+                       "https://github.com/nana-fox/cchouse/releases/download/v0.1.5/cchouse-base-v0.1.5-arm64.tar.zst")
+        XCTAssertEqual(OfficialBaseFixture.sha256, "5f12a66aa70fc897784c6f69d591bfc92be597633129554a3068b34046a227c9")
+        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: makeRoot("shipped"))),
+                              officialURL: OfficialBaseFixture.url, officialSHA256: OfficialBaseFixture.sha256,
+                              officialSizeMB: OfficialBaseFixture.sizeMB) { _ in }
+        XCTAssertNil(setup.downloadProblem)
+    }
+
+    // MARK: 1. Missing pin refused, old base preserved
 
     func testMissingOfficialPinRefusesDownloadAndImportAndPreservesOldBase() throws {
         let root = try preparedRoot("no-pin")
         let (oldManifest, oldInode) = try seedInstalledBase(in: root)
         let src = try makeBaseDir(in: makeRoot("src"), version: "candidate")
-        let (archiveURL, archiveSHA) = try makeArchive(from: src, compressed: true, name: "candidate")
+        let (archiveURL, _) = try makeArchive(from: src, compressed: true, name: "candidate")
 
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in
             XCTFail("must not install when official pin is missing")
         }
-        // The legacy url/sha256 setters are inert: a typed mirror and hash never become a source.
-        setup.url = "https://mirror.example/cchouse-base.tar.zst"
-        setup.sha256 = archiveSHA
-        XCTAssertEqual(setup.url, "")
-        XCTAssertEqual(setup.sha256, "")
-        XCTAssertNotNil(setup.downloadProblem, "mirror URL / missing official pin must be rejected")
+        XCTAssertNotNil(setup.downloadProblem, "missing official pin must be rejected")
         setup.startDownload(resume: true)
         XCTAssertFalse(setup.isWorking, "must not start download without pinned official source")
         XCTAssertEqual(setup.phase, .idle)

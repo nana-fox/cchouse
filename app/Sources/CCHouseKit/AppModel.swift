@@ -306,8 +306,6 @@ final class AppModel: ObservableObject {
     /// 「有新版运行环境」 → 下载更新: the runtime sheet, download started right away (official URL).
     func updateBase() {
         sheet = .baseSetup
-        baseSetup.url = BaseSetup.defaultURL
-        baseSetup.sha256 = ""
         baseSetup.startDownload(resume: true)
     }
 

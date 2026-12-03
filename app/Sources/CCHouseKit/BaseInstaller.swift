@@ -79,15 +79,18 @@ final class BaseInstaller: @unchecked Sendable {
         try checkFreeSpace()
         let extract = staging.appendingPathComponent("extract", isDirectory: true)
         try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: false)
+        // The caller's file can change at any time: hash and unpack a private snapshot of it instead.
+        let snapshot = try snapshotArchive(archive, into: staging, progress: progress)
         // Trust first: a wrong or tampered archive is refused before zstd or the tar reader ever sees it. Case and a
         // `sha256:` prefix don't matter; anything that is not a hash simply never matches.
         let expectedSHA256 = expectedSHA256.map { BaseManifest.normalizeSHA256($0) ?? $0 }
         if let want = expectedSHA256 {
             progress(.hashing(0))
-            let got = try sha256(archive) { f in progress(.hashing(f)) }
+            let got = try sha256(snapshot) { f in progress(.hashing(f)) }
             guard got == want else { throw Failure("运行环境 SHA-256 不匹配：期望 \(want)，实际 \(got)") }
         }
-        try self.extract(archive, into: extract, expectedSHA256: expectedSHA256, progress: progress)
+        try self.extract(snapshot, into: extract, progress: progress)
+        try? FileManager.default.removeItem(at: snapshot)
         let staged = staging.appendingPathComponent("base", isDirectory: true)
         try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: false)
         let found = try Self.locate(in: extract)
@@ -140,6 +143,24 @@ final class BaseInstaller: @unchecked Sendable {
         return url
     }
 
+    /// `archive` cloned (APFS, same volume) or copied into `staging` (0700), 0600 and a regular file.
+    private func snapshotArchive(_ archive: URL, into staging: URL, progress: @escaping (Step) -> Void) throws -> URL {
+        try checkCancel()
+        var st = stat()
+        guard stat(archive.path, &st) == 0 else { throw Failure("无法读取运行环境文件：\(String(cString: strerror(errno)))") }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { throw Failure("这不是运行环境：请选择 .tar.zst 压缩包文件") }
+        progress(.copying)
+        let snapshot = staging.appendingPathComponent("archive")
+        let flags = copyfile_flags_t(COPYFILE_CLONE) | copyfile_flags_t(COPYFILE_DATA)
+        guard copyfile(archive.path, snapshot.path, nil, flags) == 0 else {
+            throw Failure("复制运行环境文件失败：\(String(cString: strerror(errno)))")
+        }
+        guard chmod(snapshot.path, 0o600) == 0, Self.isRegularFile(snapshot) else {
+            throw Failure("复制运行环境文件失败：快照不是普通文件")
+        }
+        return snapshot
+    }
+
     private func checkFreeSpace() throws {
         let v = try? paths.runDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         if let free = v?.volumeAvailableCapacityForImportantUsage, free > 0, free < Self.requiredFreeBytes {
@@ -147,10 +168,9 @@ final class BaseInstaller: @unchecked Sendable {
         }
     }
 
-    /// archive → (zstd) → BaseTarReader (only the three base files, holes stay holes) into `dir`. The bytes are
-    /// hashed again on the way so a file swapped after the up-front check is still caught; a decompressed
-    /// stream or logical (sparse) size beyond `maxExtractedBytes` aborts.
-    private func extract(_ archive: URL, into dir: URL, expectedSHA256: String?, progress: @escaping (Step) -> Void) throws {
+    /// archive (the private snapshot) → (zstd) → BaseTarReader (only the three base files, holes stay holes) into
+    /// `dir`; a decompressed stream or logical (sparse) size beyond `maxExtractedBytes` aborts.
+    private func extract(_ archive: URL, into dir: URL, progress: @escaping (Step) -> Void) throws {
         let input: FileHandle
         do { input = try FileHandle(forReadingFrom: archive) } catch { throw Failure("无法读取运行环境文件：\(error.localizedDescription)") }
         defer { try? input.close() }
@@ -158,7 +178,6 @@ final class BaseInstaller: @unchecked Sendable {
 
         let limit = maxExtractedBytes
         let reader = BaseTarReader(into: dir, names: [Self.diskName, Self.efiName, Self.manifestName], maxLogicalBytes: limit)
-        var hasher = SHA256()
         var decoder: ZstdStream?
         var sniffed = false
         var read: Int64 = 0
@@ -179,7 +198,6 @@ final class BaseInstaller: @unchecked Sendable {
             let chunk: Data
             do { chunk = try input.read(upToCount: 1 << 20) ?? Data() } catch { throw Failure("读取运行环境文件失败：\(error.localizedDescription)") }
             if chunk.isEmpty { break }
-            hasher.update(data: chunk)
             read += Int64(chunk.count)
             if !sniffed {
                 sniffed = true
@@ -203,10 +221,6 @@ final class BaseInstaller: @unchecked Sendable {
             if f - lastReported >= 0.005 { lastReported = f; progress(.extracting(min(f, 1))) }
         }
         try checkCancel()
-        if let want = expectedSHA256 {
-            let got = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-            guard got == want else { throw Failure("运行环境文件在校验后被改动（SHA-256 不再匹配），请重新获取") }
-        }
         if let decoder, !decoder.atFrameEnd { throw Failure("运行环境压缩包不完整（下载是否中断？），请重新获取") }
         try reader.finish()
     }

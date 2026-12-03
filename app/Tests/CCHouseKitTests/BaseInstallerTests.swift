@@ -255,6 +255,26 @@ final class BaseInstallerTests: XCTestCase {
         XCTAssertLessThan(lastHash!, firstExtract!)
     }
 
+    /// zstd / tar only read the bytes that were hashed: the caller's file rewritten in place right after the
+    /// up-front check (same inode, as another process could) does not reach the decoder.
+    func testDecoderReadsOnlyTheHashedSnapshot() throws {
+        let archive = try makeArchive()
+        let sha = Self.hex(try Data(contentsOf: archive))
+        var rewritten = false
+        let release = try BaseInstaller(store: store).installArchive(archive, expectedSHA256: sha) { step in
+            guard !rewritten, case .hashing(let f) = step, f >= 1 else { return }
+            rewritten = true
+            let h = try! FileHandle(forWritingTo: archive)
+            try! h.write(contentsOf: Data("not an archive".utf8))
+            try! h.truncate(atOffset: 14)
+            try! h.close()
+        }
+        XCTAssertTrue(rewritten, "the hook ran after the whole file was hashed")
+        XCTAssertEqual(release.version, "0.1.0")
+        XCTAssertEqual(store.baseArchiveSHA256, sha)
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
     /// A small zstd file that inflates past the cap is stopped mid-stream, nothing installed.
     func testDecompressionBombStopped() throws {
         let src = work.appendingPathComponent("bomb")
@@ -286,16 +306,6 @@ final class BaseInstallerTests: XCTestCase {
         try p.run(); p.waitUntilExit()
         XCTAssertThrowsError(try install(gz)) { e in XCTAssertTrue("\(e)".contains("不支持的运行环境格式"), "\(e)") }
         XCTAssertFalse(store.baseAvailable)
-    }
-
-    func testOfficialSHAIsForcedForOfficialURL() {
-        let official = "https://example.com/cchouse-base.tar.zst"
-        let pinned = String(repeating: "c", count: 64), typed = String(repeating: "d", count: 64)
-        XCTAssertEqual(BaseSetup.expectedSHA256(url: " \(official) ", typed: typed, officialURL: official, officialSHA: pinned), pinned)
-        XCTAssertEqual(BaseSetup.expectedSHA256(url: official, typed: "", officialURL: official, officialSHA: pinned), pinned)
-        XCTAssertEqual(BaseSetup.expectedSHA256(url: "https://mirror.example/x.tar.zst", typed: typed, officialURL: official, officialSHA: pinned), typed)
-        XCTAssertNil(BaseSetup.expectedSHA256(url: "https://mirror.example/x.tar.zst", typed: "", officialURL: official, officialSHA: pinned))
-        XCTAssertEqual(BaseSetup.expectedSHA256(url: official, typed: typed, officialURL: official, officialSHA: nil), typed)
     }
 
     // MARK: directory

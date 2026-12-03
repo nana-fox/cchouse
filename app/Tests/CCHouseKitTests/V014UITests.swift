@@ -39,9 +39,9 @@ final class V014UITests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    // MARK: #8 / #48 disabled download reason stays visible; no custom mirror fields
+    // MARK: #8 the reason a download is disabled stays beside the button
 
-    func testDisabledDownloadReasonStaysOnFirstScreenAndMirrorInputsAreGone() throws {
+    func testDisabledDownloadReasonStaysOnFirstScreen() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-v014-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in }
@@ -51,9 +51,6 @@ final class V014UITests: XCTestCase {
         let form = try XCTUnwrap(src.components(separatedBy: "@ViewBuilder private var form").last?
             .components(separatedBy: "DisclosureGroup(").first)
         XCTAssertTrue(form.contains("if let p = setup.downloadProblem"), "reason rendered next to the disabled primary button")
-        for gone in ["NodeField(text: $setup.url", "NodeField(text: $setup.sha256", "SHA-256（可选）", "恢复默认"] {
-            XCTAssertFalse(src.contains(gone), "mirror UI removed: \(gone)")
-        }
     }
 
     // MARK: #9 GitHub rate limit

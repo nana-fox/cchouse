@@ -39,10 +39,6 @@ final class BaseSetup: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var phase: Phase = .idle
-    /// Inert: the source is always the pinned official one. Kept only because AppModel and UXSnapshotTests
-    /// (held by #66/#71) still assign them; delete with those assignments.
-    var url: String { get { officialURL } set { _ = newValue } }
-    var sha256: String { get { officialSHA256Value ?? "" } set { _ = newValue } }
 
     /// Release asset URL baked into Info.plist (`CCHBaseURL`); empty until a release exists.
     nonisolated static var defaultURL: String {
@@ -53,14 +49,6 @@ final class BaseSetup: ObservableObject {
     nonisolated static var officialSHA256: String? {
         guard !defaultURL.isEmpty else { return nil }
         return (Bundle.main.object(forInfoDictionaryKey: "CCHBaseSHA256") as? String).flatMap(BaseManifest.normalizeSHA256)
-    }
-
-    /// Legacy compatibility helper kept only for BaseInstallerTests (held by #71); BaseSetup no longer uses it.
-    nonisolated static func expectedSHA256(url: String, typed: String, officialURL: String = defaultURL,
-                               officialSHA: String? = officialSHA256) -> String? {
-        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let officialSHA, !officialURL.isEmpty, u == officialURL { return officialSHA }
-        return BaseManifest.normalizeSHA256(typed)
     }
 
     /// Approximate download size of the official archive (`CCHBaseSizeMB`), for progress display.
@@ -315,8 +303,7 @@ final class BaseSetup: ObservableObject {
             set(.failed("不再支持导入文件夹：请选择已下载的官方运行环境压缩包（.tar.zst）。", detail: nil), .idle); return
         }
         set(.working(title: "正在准备…", detail: picked.lastPathComponent, fraction: nil), .preparing)
-        // BaseInstaller hashes the file against the pin before zstd / tar see it, hashes it again while
-        // extracting (a file swapped in between is caught) and only then commits.
+        // BaseInstaller snapshots the file into its staging and checks the pin before zstd / tar see it.
         install(cleanup: nil) { inst, progress in try inst.installArchive(picked, expectedSHA256: pin, progress: progress) }
     }
 

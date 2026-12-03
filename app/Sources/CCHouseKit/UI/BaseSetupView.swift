@@ -113,7 +113,8 @@ struct BaseSetupView: View {
         }
     }
 
-    @State private var advanced = false
+    /// 「其他来源」 unfolded (snapshots start it open).
+    @State var otherSourcesOpen = false
     @State private var autoStarted = false
 
     private func autoStartIfNeeded() {
@@ -218,7 +219,7 @@ struct BaseSetupView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            DisclosureGroup(isExpanded: $advanced) {
+            DisclosureGroup(isExpanded: $otherSourcesOpen) {
                 advancedOptions.padding(.top, 10)
             } label: {
                 Text("其他来源").font(.system(size: 12)).foregroundStyle(Palette.ink3)
