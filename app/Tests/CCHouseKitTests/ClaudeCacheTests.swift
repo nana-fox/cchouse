@@ -117,11 +117,16 @@ final class ClaudeCacheTests: XCTestCase {
         return paths
     }
 
-    @MainActor private func launchModel(_ paths: CCHPaths) throws -> AppModel {
+    @MainActor private func makeStartupModel(_ paths: CCHPaths) throws -> AppModel {
         _ = NSApplication.shared
         let model = try AppModel(paths: paths, secrets: MemorySecretStore(), makeClaudeCache: makeCache)
         addTeardownBlock { @MainActor in model.shutdownControl() }
-        model.prepareClaudeCacheOnLaunch()
+        return model
+    }
+
+    @MainActor private func launchModel(_ paths: CCHPaths) throws -> AppModel {
+        let model = try makeStartupModel(paths)
+        model.prepareClaudeCacheOnFirstWindow()
         return model
     }
 
@@ -166,12 +171,17 @@ final class ClaudeCacheTests: XCTestCase {
         let paths = launchPaths()
         try seedLaunch(paths)
 
-        let model = try launchModel(paths)
+        let model = try makeStartupModel(paths)
         XCTAssertEqual(model.selected?.id, startupID)
         XCTAssertTrue(model.baseAvailable)
         XCTAssertFalse(model.baseOutdated)
         XCTAssertTrue(model.claudeNeedsSetup)
         XCTAssertNil(model.claudeCache.installedVersion)
+        XCTAssertNil(model.sheet)
+        XCTAssertFalse(model.claudeCache.isWorking)
+        XCTAssertEqual(requests, [])
+
+        model.prepareClaudeCacheOnFirstWindow()
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.claudeSetup.id)
         XCTAssertTrue(model.claudeCache.isWorking)
         guard model.claudeCache.isWorking else { return }
@@ -182,8 +192,10 @@ final class ClaudeCacheTests: XCTestCase {
         XCTAssertEqual(requests, ["/latest"])
 
         model.sheet = nil
+        model.prepareClaudeCacheOnFirstWindow()
         model.sheet = .preferences
         model.sheet = nil
+        model.prepareClaudeCacheOnFirstWindow()
         XCTAssertNil(model.sheet)
         XCTAssertFalse(model.claudeCache.isWorking)
         XCTAssertEqual(requests, ["/latest"])
@@ -296,6 +308,7 @@ final class ClaudeCacheTests: XCTestCase {
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.claudeSetup.id)
 
         model.deferClaudeCode()
+        model.prepareClaudeCacheOnFirstWindow()
         XCTAssertTrue(model.claudeSetupDeferred)
         XCTAssertNil(model.sheet)
         XCTAssertFalse(model.claudeCache.isWorking)

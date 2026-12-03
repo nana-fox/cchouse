@@ -71,10 +71,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .sink { [weak self] in self?.refreshStatusItem() }
             .store(in: &cancellables)
         refreshStatusItem()
-        if Self.showsWindowAtLaunch(environment: ProcessInfo.processInfo.environment) {
-            model.prepareClaudeCacheOnLaunch()
-            showMainWindow()
-        }
+        if Self.showsWindowAtLaunch(environment: ProcessInfo.processInfo.environment) { showMainWindow() }
         unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
     }
 
@@ -200,6 +197,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let w = window else { return }
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // A menu action can present its own sheet immediately after showing the window.
+        DispatchQueue.main.async { [weak model] in model?.prepareClaudeCacheOnFirstWindow() }
     }
 
     public func windowWillClose(_ notification: Notification) {

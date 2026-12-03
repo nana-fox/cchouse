@@ -95,6 +95,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var baseInfo: BaseUpgradePolicy.Base
     /// 检查更新 / 诊断包 / 磁盘占用.
     let maintenance: MaintenanceCenter
+    private var didCheckClaudeAtFirstWindow = false
     private var claudeStartupPending = false
     private var startupRecoveryToastPending = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
@@ -354,8 +355,10 @@ final class AppModel: ObservableObject {
 
     // MARK: Claude Code (shared, host network)
 
-    /// The normal window launch covers existing accounts. The empty window starts setup from its page.
-    func prepareClaudeCacheOnLaunch() {
+    /// Existing accounts get one check when the first window is shown. The empty window uses its setup page.
+    func prepareClaudeCacheOnFirstWindow() {
+        guard !didCheckClaudeAtFirstWindow else { return }
+        didCheckClaudeAtFirstWindow = true
         claudeStartupPending = selected != nil && claudeNeedsSetup
         resumeClaudeStartup()
     }
