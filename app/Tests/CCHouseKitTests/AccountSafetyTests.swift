@@ -471,6 +471,243 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(model.tab, .overview)
     }
 
+    func testControlStartFailsWhenVZStartsButGuestNeverAnswers() async throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        var completions: [Bool] = []
+        let instance = runtime.beginStartAttempt(mode: .offline, bootLabel: nil) { result in
+            switch result {
+            case .success: completions.append(true)
+            case .failure: completions.append(false)
+            }
+        }
+        var deadline: (@MainActor () -> Void)?
+        runtime.didStartMachine(for: instance, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        XCTAssertEqual(runtime.startupStatusLabel, "正在启动…")
+        XCTAssertNotNil(runtime.bootText)
+
+        async let start = Self.control(.start(id), socket: store.paths.controlSocket.path)
+        for _ in 0..<100 {
+            if runtime.pendingStartCount == 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(runtime.pendingStartCount, 2, "The real control request should wait for guestd")
+        XCTAssertTrue(completions.isEmpty)
+        let expire = try XCTUnwrap(deadline)
+        expire()
+
+        let reply = try await start
+        XCTAssertFalse(reply.ok)
+        XCTAssertEqual(reply.code, "start_failed")
+        let message = try XCTUnwrap(reply.error)
+        XCTAssertEqual(message, "账号环境服务未响应。可关机后重新启动。")
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(runtime.vmState, .running)
+        XCTAssertNil(runtime.bootText)
+        XCTAssertEqual(runtime.startupStatusLabel, "启动未确认")
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: nil, oauthPending: true,
+                                           startupError: runtime.guestStartupError), .startupError(message))
+
+        let repeated = try await Self.control(.start(id), socket: store.paths.controlSocket.path)
+        XCTAssertFalse(repeated.ok)
+        XCTAssertEqual(repeated.code, "start_failed")
+        XCTAssertEqual(repeated.error, message)
+
+        runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
+        expire()
+        let recovered = try await Self.control(.start(id), socket: store.paths.controlSocket.path)
+        XCTAssertTrue(recovered.ok)
+        XCTAssertEqual(recovered.state, .offline)
+        XCTAssertEqual(completions, [false], "Late readiness must not complete the first start again")
+        XCTAssertEqual(runtime.pendingStartCount, 0)
+        XCTAssertTrue(runtime.guiReady)
+        XCTAssertNil(runtime.startupStatusLabel)
+        XCTAssertNil(runtime.guestStartupError)
+    }
+
+    func testFixedNodeRestartTimeoutReportsCommittedBinding() throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.hostDirect))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let node = try NodeURI.parse(secret.exit).get()
+        let permit = try XCTUnwrap(runtime.beginOperation(.bind))
+        var deadline: (@MainActor () -> Void)?
+        runtime.finishFixedNodeBinding(secret: secret, node: node, probe: nil, permit: permit,
+                                       restarted: { NodeWizard.reportNodeRestart($0, model: model) }) { completion in
+            let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: completion)
+            runtime.didStartMachine(for: instance, timeout: .boundFixedNode,
+                                    scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        }
+        XCTAssertEqual(try model.store.load(id).network, .fixedNode)
+        XCTAssertTrue(model.store.isFixedNodeLocked(id))
+        XCTAssertFalse(model.store.bindingPending(id))
+        XCTAssertNil(model.toast)
+
+        try XCTUnwrap(deadline)()
+        XCTAssertEqual(model.toast?.message, "已绑定固定节点，账号环境未响应")
+        XCTAssertNil(model.dialog, "The committed binding must not produce a binding-failed dialog")
+        XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定固定节点，账号环境未响应") == true)
+        XCTAssertEqual(runtime.vmState, .running)
+        XCTAssertEqual(runtime.phase, .pausedDisconnected)
+        XCTAssertNil(runtime.operation)
+        XCTAssertNil(runtime.lifecycleRefusal, "The existing account restart action is available")
+        XCTAssertThrowsError(try model.store.save(config(.hostDirect)), "The one-way lock survives startup failure")
+    }
+
+    func testFixedNodeFailureBeforeCommitReportsBindingFailure() throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.hostDirect))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        _ = runtime.beginStartAttempt(mode: .hostDirect, bootLabel: nil, completion: nil)
+        let permit = try XCTUnwrap(runtime.beginOperation(.bind))
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        runtime.finishFixedNodeBinding(secret: secret, node: try NodeURI.parse(secret.exit).get(),
+                                       probe: nil, permit: permit,
+                                       restarted: { NodeWizard.reportNodeRestart($0, model: model) }) { _ in
+            XCTFail("No new VM may start before binding commits")
+        }
+        guard case .error(let message)? = model.dialog else { return XCTFail("Expected binding failure") }
+        XCTAssertTrue(message.hasPrefix("绑定固定节点失败："))
+        XCTAssertNil(model.toast)
+        XCTAssertEqual(try model.store.load(id).network, .hostDirect)
+        XCTAssertFalse(model.store.isFixedNodeLocked(id))
+        XCTAssertNil(runtime.operation)
+    }
+
+    func testControlStartAfterGuestPingDoesNotWaitForDesktop() async throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        var completions = 0
+        let instance = runtime.beginStartAttempt(mode: .offline, bootLabel: nil) { result in
+            if case .failure(let error) = result { XCTFail("Guest ping failed startup: \(error)") }
+            completions += 1
+        }
+        var deadline: (@MainActor () -> Void)?
+        runtime.didStartMachine(for: instance, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        runtime.confirmGuestStartup(for: instance, desktopReady: false)
+        XCTAssertFalse(runtime.guiReady)
+        XCTAssertNotNil(runtime.bootText, "The desktop overlay may still be in use")
+        XCTAssertNil(runtime.startupStatusLabel)
+        XCTAssertEqual(runtime.workspaceSidebarStatus, "已就绪 · 未联网")
+        XCTAssertEqual(runtime.workspaceToolbarStatus, "已就绪 · 未联网")
+
+        let reply = try await Self.control(.start(id), socket: store.paths.controlSocket.path)
+        XCTAssertTrue(reply.ok)
+        XCTAssertEqual(reply.state, .offline)
+        try XCTUnwrap(deadline)()
+        XCTAssertNil(runtime.bootText)
+        XCTAssertFalse(runtime.guiReady)
+        XCTAssertNil(runtime.guestStartupError)
+        runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
+        XCTAssertTrue(runtime.guiReady)
+        XCTAssertEqual(completions, 1)
+
+        // The current upgrade path checks that the guest control channel is connected.
+        let permit = try XCTUnwrap(runtime.beginOperation(.upgrade))
+        defer { runtime.finishOperation(permit) }
+        var upgradeReplies = 0
+        runtime.upgradeEnsureRunning { error in
+            XCTAssertEqual(error?.localizedDescription, "账号环境服务尚未就绪")
+            upgradeReplies += 1
+        }
+        XCTAssertEqual(upgradeReplies, 1)
+    }
+
+    func testGuestStartupIgnoresLateCallbacksFromStoppedInstance() throws {
+        let store = try fixture()
+        try store.save(config(.offline))
+        let runtime = AccountRuntime(config: try store.load(id), store: store)
+        var oldCompletions = 0
+        let old = runtime.beginStartAttempt(mode: .offline, bootLabel: nil) { result in
+            if case .success = result { XCTFail("Stopping an unconfirmed VM must fail its waiter") }
+            oldCompletions += 1
+        }
+        var oldDeadline: (@MainActor () -> Void)?
+        runtime.didStartMachine(for: old, scheduleDeadline: { oldDeadline = $0 }, connectGuest: {})
+        let oldEvent = try XCTUnwrap(runtime.guest.onEvent)
+        runtime.teardown(error: nil)
+        let current = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        defer { runtime.teardown(error: nil) }
+        runtime.didStartMachine(for: current, scheduleDeadline: { _ in }, connectGuest: {})
+
+        try XCTUnwrap(oldDeadline)()
+        oldEvent(.guiReady(width: 1280, height: 800))
+        runtime.confirmGuestStartup(for: old, desktopReady: false)
+        XCTAssertEqual(oldCompletions, 1)
+        XCTAssertTrue(runtime.awaitingGuestStartup)
+        XCTAssertFalse(runtime.guiReady)
+        XCTAssertNil(runtime.guestStartupError)
+        XCTAssertNotNil(runtime.bootText)
+    }
+
+    func testCLIStartReportsTimeoutAndLateRecovery() async throws {
+        _ = NSApplication.shared
+        guard let cli = ProcessInfo.processInfo.environment["CCH_TEST_START_CLI"] else {
+            throw XCTSkip("Set CCH_TEST_START_CLI to the built cch executable")
+        }
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        let instance = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        var deadline: (@MainActor () -> Void)?
+        runtime.didStartMachine(for: instance, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        try XCTUnwrap(deadline)()
+        let failed = try await runCLIStart(cli, root: store.paths.root)
+        XCTAssertEqual(failed.status, 1)
+        XCTAssertTrue(failed.output.isEmpty)
+        XCTAssertEqual(failed.error, "cch: 账号环境服务未响应。可关机后重新启动。\n")
+
+        runtime.confirmGuestStartup(for: instance, desktopReady: false)
+        let recovered = try await runCLIStart(cli, root: store.paths.root)
+        XCTAssertEqual(recovered.status, 0)
+        XCTAssertEqual(recovered.output, "safety 已启动 · 未联网\n")
+        XCTAssertTrue(recovered.error.isEmpty)
+    }
+
+    private func runCLIStart(_ executable: String, root: URL) async throws -> (status: Int32, output: String, error: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["start", id.rawValue]
+        // Match only the isolated test server. On a missing socket the CLI must not launch an App.
+        process.environment = ["CCHOUSE_HOME": root.path, "CCH_EXPECT_APP_PID": String(getpid())]
+        let output = Pipe(), error = Pipe()
+        process.standardOutput = output
+        process.standardError = error
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        for _ in 0..<200 {
+            if !process.isRunning {
+                return (process.terminationStatus,
+                        String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+                        String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        throw RuntimeError("cch start did not exit")
+    }
+
     func testControlSocketRefusesPTYSSHAndAnApprovedShareDuringUpgrade() async throws {
         _ = NSApplication.shared
         let store = try fixture()

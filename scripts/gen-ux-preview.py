@@ -99,6 +99,9 @@ SHOTS = [
      "check": ["旧环境停机确认前显示切换中"]},
     {"shot": "account-menu-restarting", "label": "账号菜单 · 重启中", "group": "已有账号",
      "check": ["显示重启状态，当前账号不可发起重置或升级"]},
+    {"shot": "workspace-startup-unconfirmed", "label": "工作区 · 启动未确认", "group": "已有账号",
+     "matrix": "workspace-startup", "match": {"id": "timeout"},
+     "check": ["侧栏和工具栏显示灰点与「启动未确认」", "超时横幅显示且桌面遮罩结束"]},
     {"shot": "account-menu-outdated", "label": "账号菜单 · 旧底包", "group": "已有账号",
      "check": ["旧底包状态显示「更新运行环境」"]},
     {"shot": "preferences-outdated", "label": "偏好设置 · 旧底包", "group": "已有账号",
@@ -155,7 +158,7 @@ def main():
     missing = []
     for s in SHOTS:
         matrix = s.get("matrix")
-        rows = setup_rows if matrix == "setup" else node_rows
+        rows = node_rows if matrix == "node-sheet" else matrices.get(matrix, [])
         row = find_row(rows, s["match"], "snapshot" if matrix == "setup" else None) if matrix else None
         if s["shot"] not in images:
             missing.append(s["shot"])
@@ -328,7 +331,9 @@ function renderFlow() {
 D.keyStates.forEach((k, i) => {
   views['key-' + i] = () => !k.row
     ? `<div class="card"><h3>${esc(k.label)}</h3>${shotBox(k.image)}${k.matrix ? '<p class="warn">矩阵中找不到对应状态</p>' : ''}${checks(k)}</div>`
-    : (k.matrix === 'setup' ? setupDetail(k.row, k.image, checks(k)) : nodeDetail(k.row, k.image, checks(k)));
+    : k.matrix === 'setup' ? setupDetail(k.row, k.image, checks(k))
+    : k.matrix === 'node-sheet' ? nodeDetail(k.row, k.image, checks(k))
+    : `<div class="card"><h3>${esc(k.label)}</h3>${shotBox(k.image)}${checks(k)}<pre>${esc(JSON.stringify(k.row, null, 2))}</pre></div>`;
 });
 D.extraShots.forEach(s => { views['shot-' + s.shot] = () => `<div class="card"><h3>${esc(s.shot)}.png</h3>${shotBox(s.image)}<p style="color:var(--ink3)">未登记到关键状态（scripts/gen-ux-preview.py · SHOTS）</p></div>`; });
 
