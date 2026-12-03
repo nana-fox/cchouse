@@ -244,6 +244,20 @@ final class OfficialBaseTrustTests: XCTestCase {
 
     // MARK: 5. Pinned official archive download & resume + #62 public progress first line
 
+    func testSmallPositiveDownloadProgressDoesNotRoundToZero() {
+        for offset: Int64 in [1, 250_000, 500_000] {
+            let detail = DownloadProgress.detail(received: offset, total: 3_000_000, bytesPerSecond: 0)
+            XCTAssertEqual(BaseSetupView.progressStatus(title: "正在继续下载…", detail: detail),
+                           "<1 / 3 MB · 0.0 MB/s", "saved offset: \(offset) bytes")
+        }
+        XCTAssertEqual(DownloadProgress.detail(received: 250_000, total: nil, bytesPerSecond: 1_260_000),
+                       "<1 / — MB · 1.3 MB/s")
+        XCTAssertEqual(DownloadProgress.detail(received: 0, total: 3_000_000, bytesPerSecond: 0),
+                       "0 / 3 MB · 0.0 MB/s")
+        XCTAssertEqual(DownloadProgress.detail(received: 500_001, total: 3_000_000, bytesPerSecond: 0),
+                       "1 / 3 MB · 0.0 MB/s")
+    }
+
     func testPinnedOfficialArchiveDownloadAndResumeUsesPublicProgress() throws {
         let root = try preparedRoot("resume-real")
         let (_, archiveData, archiveSHA) = try makeLargeZstArchive(version: "v018-real-zst")
@@ -327,9 +341,8 @@ final class OfficialBaseTrustTests: XCTestCase {
             return XCTFail("expected working state, got \(relaunched.state)")
         }
         XCTAssertEqual(title, "正在继续下载…")
-        let line = try XCTUnwrap(detail)
-        XCTAssertTrue(line.contains("正在确认"), "unknown offset must explicitly say confirming: \(line)")
-        XCTAssertFalse(line.hasPrefix("0 / "), "unknown offset must not fabricate 0 MB: \(line)")
+        XCTAssertEqual(detail, "正在确认已下载进度…")
+        XCTAssertEqual(BaseSetupView.progressStatus(title: title, detail: detail), "正在确认已下载进度…")
 
         waitUntil("unknown-offset resume completes and installs", timeout: 60) { !relaunched.isWorking }
         XCTAssertEqual(installedVersion, "v018-unknown-offset")
