@@ -291,9 +291,15 @@ final class BaseInstaller: @unchecked Sendable {
     }
 
     /// One atomic swap of `staged` with `base/` (the old base ends up in staging and is deleted with it).
+    /// The cancel flag is checked and the swap done under `lock`, which `cancel()` takes too: a cancel that wins
+    /// the lock keeps the old base, one that comes after the swap finds it done (the install then succeeds).
+    /// Lock order: baseLock, then lock; `cancel()` takes only lock.
     private func commit(_ staged: URL) throws {
         try store.baseLock.withLock {
-            try store.ensureLayout()
+            try store.ensureLayout() // may call onLayoutRefusal: not under lock
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelledFlag { throw Failure.cancelled }
             let fm = FileManager.default
             for name in [Self.diskName, Self.efiName, Self.manifestName] {
                 try? fm.setAttributes([.posixPermissions: name == Self.manifestName ? 0o644 : 0o600],

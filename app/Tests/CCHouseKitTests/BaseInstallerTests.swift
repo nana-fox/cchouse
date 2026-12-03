@@ -239,6 +239,18 @@ final class BaseInstallerTests: XCTestCase {
         XCTAssertEqual(runLeftovers(), [])
     }
 
+    /// 「取消」 while 正在安装 (the UI still offers it): a cancel that lands before the swap wins and the old
+    /// base stays; the swap itself checks under the same lock, so a success is only reported for a real swap.
+    func testCancelAtInstallingKeepsOldBase() throws {
+        try makeBase(in: store.paths.baseDir, version: "keep")
+        let inst = BaseInstaller(store: store)
+        XCTAssertThrowsError(try inst.installArchive(try makeArchive(version: "new"), expectedSHA256: nil) { step in
+            if case .installing = step { inst.cancel() }
+        }) { e in XCTAssertEqual(e as? BaseInstaller.Failure, .cancelled) }
+        XCTAssertEqual(installedVersion(), "keep")
+        XCTAssertEqual(runLeftovers(), [])
+    }
+
     func testSHA256CheckedBeforeAnythingIsUnpacked() throws {
         let archive = try makeArchive()
         var steps: [BaseInstaller.Step] = []
