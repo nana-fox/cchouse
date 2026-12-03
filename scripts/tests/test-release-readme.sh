@@ -18,8 +18,11 @@ for name, phrases in {
 }.items():
     content = (root / name).read_text()
     assert not re.search(r"cchouse-v\d+\.\d+\.\d+-arm64\.dmg", content)
-    for phrase in (*phrases, ".git/hooks", ".envrc", ".vscode/tasks.json", "CCH_GATE_BASE_ARCHIVE=",
-                   "--notes-file", "CCH_ALLOW_ADHOC=1", "23", "⌘Q"):
+    for phrase in (*phrases, ".git/hooks", ".envrc", ".vscode/tasks.json", "docs/releases/README.md", "23", "⌘Q"):
         assert phrase in content, (name, phrase)
-print("PASS v0.1.7 build 8 and both first-launch/security guides")
+release = (root / "docs/releases/README.md").read_text()
+for phrase in ("CCH_GATE_BASE_ARCHIVE=", "--notes-file", "--tier heavy", "--evidence-timeout",
+               "release-smoke.json", "fresh-install/", "previous-base-upgrade/", "耗时.md"):
+    assert phrase in release, phrase
+print("PASS first-launch/security guides and the linked release runbook")
 PY
