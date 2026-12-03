@@ -154,7 +154,7 @@ case .use(let id):
     do {
         let r = try conn.readResponse()
         guard let def = r.account else {
-            if id == nil { print("尚未设置默认账号。用 cch use <账号> 设置。"); exit(0) }
+            if id == nil { print(DefaultAccountHint.forUse(accountCount: r.accountCount)); exit(0) }
             fail("设置失败")
         }
         let name = (r.displayName ?? def) == def ? "" : "（\(r.displayName ?? "")）"
@@ -166,7 +166,7 @@ case .claude(let args):
     do {
         let r = try conn.readResponse()
         guard let raw = r.account, let id = AccountID(raw) else {
-            fail("尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。")
+            fail(DefaultAccountHint.forClaude(accountCount: r.accountCount))
         }
         account = id
     } catch { fail("\(error)") }
