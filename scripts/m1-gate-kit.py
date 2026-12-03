@@ -21,6 +21,7 @@ Subcommands (all arguments are non-secret):
   leak-scan PATH... [--exclude NAME] [--fd3] → exit 1 if any known secret appears under PATH,
                                         exit 2 if a PATH is missing / unreadable (scan failed)
 """
+import ctypes
 import fcntl
 import hashlib
 import ipaddress
@@ -359,6 +360,10 @@ def cmd_control(args):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(90)
     s.connect(args[0])
+    expected_pid = os.environ.get("CCH_EXPECT_APP_PID")
+    # Darwin sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 2.
+    if expected_pid is not None and s.getsockopt(0, 2) != int(expected_pid):
+        sys.exit("control.sock does not belong to the candidate App")
     s.sendall(req)
     buf = b""
     while not buf.endswith(b"\n"):
@@ -369,6 +374,15 @@ def cmd_control(args):
     s.close()
     sys.stdout.write(buf.decode("utf-8", "replace").splitlines()[0] if buf else "{}")
     sys.stdout.write("\n")
+
+
+def cmd_check_app(args):
+    pid, path = args
+    executable = ctypes.create_string_buffer(4096)
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(int(pid), executable, len(executable)) <= 0:
+        sys.exit(1)
+    if os.path.realpath(os.fsdecode(executable.value)) != os.path.realpath(path):
+        sys.exit(1)
 
 
 def cmd_public_ipv4(args):
@@ -444,6 +458,16 @@ def cmd_write_result(args):
         "passes": int(passes), "fails": int(fails), "blocked": int(blocked), "report_sha256": report_hash,
         "base_archive_sha256": base_archive, "base_version": base_version, "base_disk_sha256": base_disk,
     }
+    round_path = Path(directory) / "round.json"
+    if round_path.exists() or round_path.is_symlink():
+        if round_path.is_symlink():
+            sys.exit("m1-gate: invalid evidence round")
+        round_info = json.loads(round_path.read_bytes())
+        identifier = round_info["round"]
+        if (not re.fullmatch(r"[a-f0-9]{32}", identifier) or round_info["dmg_sha256"] != digest
+                or round_info["app_commit"] != commit):
+            sys.exit("m1-gate: round does not match the candidate DMG and App commit")
+        result["round"] = identifier
     # Publish a complete 0600 receipt without replacing another run's evidence.
     fd, temporary = tempfile.mkstemp(prefix=".m1-result.", dir=directory)
     try:
@@ -582,6 +606,8 @@ def main():
         cmd_seed(args)
     elif cmd == "control":
         cmd_control(args)
+    elif cmd == "check-app":
+        cmd_check_app(args)
     elif cmd == "public-ipv4":
         cmd_public_ipv4(args)
     elif cmd == "scrub":

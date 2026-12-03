@@ -26,7 +26,7 @@ if event == "codesign":
         fail("The timestamp service is not available.")
 elif event == "submit":
     Path("upload-name").write_text(Path(sys.argv[3]).name)
-    if case in {"lost", "missing", "unknown", "bad-history"} and count == 0:
+    if case in {"lost", "missing", "delayed", "unknown", "bad-history"} and count == 0:
         fail("connection lost")
     if case == "bad-auth":
         fail("HTTP status code: 401. Invalid credentials.")
@@ -39,7 +39,7 @@ elif event == "history":
     if case == "bad-history":
         print("{}")
     else:
-        history = [] if case == "missing" else [{"name": Path("upload-name").read_text(), "id": os.environ["SUB_ID"]}]
+        history = [] if case == "missing" or (case == "delayed" and count < 2) else [{"name": Path("upload-name").read_text(), "id": os.environ["SUB_ID"]}]
         print(json.dumps({"history": history}))
 elif event == "info":
     assert sys.argv[3] == os.environ["SUB_ID"]
@@ -74,7 +74,8 @@ run timestamp 0 'codesign codesign' sign --timestamp candidate.dmg
 run always-ts 1 'codesign codesign codesign' sign --timestamp candidate.dmg
 run bad-sign 1 'codesign' sign --timestamp candidate.dmg
 run lost 0 'submit history info' notarize candidate.dmg fixture
-run missing 0 'submit history history submit info' notarize candidate.dmg fixture
+run missing 1 'submit history history history' notarize candidate.dmg fixture
+run delayed 0 'submit history history history info' notarize candidate.dmg fixture
 run unknown 1 'submit history history history' notarize candidate.dmg fixture
 run bad-history 1 'submit history' notarize candidate.dmg fixture
 run bad-auth 1 'submit' notarize candidate.dmg fixture

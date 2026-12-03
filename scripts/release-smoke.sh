@@ -107,7 +107,8 @@ try:
             "app_commit": commit,
             "base": {"archive_sha256": pin, "version": version},
             "previous_base": {"archive_sha256": previous_pin, "version": previous_version},
-            "scenarios": {"fresh_install": "pass", "previous_base_upgrade": disposition},
+            "kind": "official-base-installer-model-smoke",
+            "scenarios": {"fresh_base_install": "pass", "previous_official_base": disposition},
         }, stream, indent=2)
         stream.write("\n")
     os.link(temporary, receipt)

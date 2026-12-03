@@ -57,7 +57,7 @@ printf '%s\n' "$3" >>"$FIXTURE/events"
 STUB
 chmod +x tools/* fixture.app/Contents/MacOS/cchouse
 smoke() {
-  bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --previous-plist previous.plist --receipt "$1"
+  bash "${TEST_RELEASE_SMOKE_SCRIPT:-$ROOT/scripts/release-smoke.sh}" --dmg candidate.dmg --previous-plist previous.plist --receipt "$1"
 }
 smoke evidence/release-smoke.json
 [ "$(paste -sd ' ' events)" = 'fresh previous' ]
@@ -68,16 +68,26 @@ import hashlib, json
 data = json.loads(Path("evidence/release-smoke.json").read_text())
 assert data["dmg_sha256"] == hashlib.sha256(Path("candidate.dmg").read_bytes()).hexdigest()
 assert data["app_commit"] == "a" * 40
-assert data["scenarios"] == {"fresh_install": "pass", "previous_base_upgrade": "updated"}
+assert data["kind"] == "official-base-installer-model-smoke"
+assert data["scenarios"] == {"fresh_base_install": "pass", "previous_official_base": "updated"}
 for label, name, version in (("base", "current", "2.0.0"), ("previous_base", "previous", "1.0.0")):
     assert data[label] == {"archive_sha256": hashlib.sha256(Path(name).read_bytes()).hexdigest(), "version": version}
 PY
-! FAIL_PREVIOUS=1 smoke evidence/failed.json
+if FAIL_PREVIOUS=1 smoke evidence/failed.json; then
+  echo 'expected smoke failure' >&2
+  exit 1
+fi
 [ ! -e evidence/failed.json ]
-! CHANGE_IMAGE=1 smoke evidence/changed.json
+if CHANGE_IMAGE=1 smoke evidence/changed.json; then
+  echo 'expected smoke failure' >&2
+  exit 1
+fi
 [ ! -e evidence/changed.json ]
 : >events
 printf 'corrupt\n' >>previous
-! smoke evidence/corrupt.json
+if smoke evidence/corrupt.json; then
+  echo 'expected smoke failure' >&2
+  exit 1
+fi
 [ ! -e evidence/corrupt.json ] && [ ! -s events ]
-echo 'PASS isolated final DMG, both archives checked before install, atomic bound receipt and failure guards'
+echo 'PASS stubbed mounts, downloads and App smoke verify archive pins, receipt and error handling'

@@ -173,6 +173,28 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(SharePrompt.reply("y", identity: identity), .allow(identity))
     }
 
+    func testCandidateSocketRequiresExpectedPeerPID() throws {
+        let path = "/tmp/cch-peer-\(UUID().uuidString)"
+        defer { unlink(path) }
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { close(listener) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(path.utf8) + [0]
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listener, 2), 0)
+        XCTAssertNoThrow(try ControlConnection.open(candidates: [path], expectedPeerPID: getpid()))
+        XCTAssertThrowsError(try ControlConnection.open(candidates: [path], expectedPeerPID: getpid() + 1))
+    }
+
     /// `folder_unshared` becomes a typed error carrying what `cch` needs to ask and retry.
     func testFolderUnsharedResponseIsTyped() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cch-\(UUID().uuidString.prefix(8))")

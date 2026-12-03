@@ -20,9 +20,15 @@ if command == .help { print(Command.usage); exit(0) }
 
 /// Connects, launching cchouse.app once (up to ~15 s) when it is not running. `list` never launches it.
 func connect() -> ControlConnection {
-    let paths = SocketLocator.candidates()
-    do { return try ControlConnection.open(candidates: paths) } catch ClientError.notRunning {
-        if command == .list { fail("cchouse 未运行。") }
+    let environment = ProcessInfo.processInfo.environment
+    let paths = SocketLocator.candidates(environment: environment)
+    let candidatePID = environment["CCH_EXPECT_APP_PID"]
+    let expectedPeer = candidatePID.flatMap(pid_t.init)
+    if candidatePID != nil && (expectedPeer ?? 0) <= 0 { fail("invalid candidate App PID") }
+    do {
+        return try ControlConnection.open(candidates: paths, expectedPeerPID: expectedPeer)
+    } catch ClientError.notRunning {
+        if command == .list || expectedPeer != nil { fail("cchouse 未运行。") }
         FileHandle.standardError.write(Data("cch: 正在启动 cchouse…\n".utf8))
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")

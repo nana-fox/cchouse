@@ -150,6 +150,10 @@ if [ -n "${CCH_GATE_DMG:-}" ]; then
     exit 2
   fi
   REPORT="$REPORT_DIR/m1-result.md"
+  if [ -e "$REPORT" ] || [ -L "$REPORT" ]; then
+    echo 'm1-gate: candidate report already exists; use a fresh evidence directory' >&2
+    exit 2
+  fi
 else
   REPORT="$REPORT_DIR/m1-gate-$STAMP.md"
   mkdir -p "$REPORT_DIR" 2>/dev/null
@@ -580,9 +584,18 @@ run_l2_vm() {
   python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
   APP_PID=$!
+  if [ -n "$DMG_SHA" ]; then export CCH_EXPECT_APP_PID="$APP_PID"; fi
   local i
-  for ((i = 0; i < 150; i++)); do [ -S "$CCHOUSE_HOME/run/control.sock" ] && break; sleep 0.2; done
+  for ((i = 0; i < 150; i++)); do
+    if ! kill -0 "$APP_PID" 2>/dev/null; then fail "候选 App 提前退出"; return; fi
+    [ -S "$CCHOUSE_HOME/run/control.sock" ] && break
+    sleep 0.2
+  done
   if [ ! -S "$CCHOUSE_HOME/run/control.sock" ]; then fail "app 未创建 control.sock"; return; fi
+  if [ -n "$DMG_SHA" ] && ! candidate_app_alive; then
+    fail "候选 App 提前退出或 control.sock 不属于挂载的候选 App"
+    return
+  fi
   pass "app 启动并监听 control.sock"
   # cch finds the socket through CCHOUSE_HOME (exported above); `list` never launches anything.
   local hostip=""
@@ -771,6 +784,13 @@ run_l2_host_direct() { # run_l2_host_direct HOST_EXIT_IP_OR_EMPTY
   if timeout_run 60 "$BIN/cch" stop "$ACCT_NAT" >/dev/null 2>&1; then pass "cch stop $ACCT_NAT"; else fail "cch stop $ACCT_NAT 失败"; fi
 }
 
+candidate_app_alive() {
+  local response
+  kill -0 "$APP_PID" 2>/dev/null && kit check-app "$APP_PID" "$APP/Contents/MacOS/cchouse" || return 1
+  response="$(control '{"cmd":"list"}')" || return 1
+  [ "$(jget ok <<<"$response")" = True ]
+}
+
 # ---------------------------------------------------------------- run
 for lv in $LEVELS; do
   case "$lv" in
@@ -781,6 +801,9 @@ for lv in $LEVELS; do
   esac
 done
 
+if [ -n "$DMG_SHA" ] && [ -n "$APP_PID" ] && ! candidate_app_alive; then
+  fail "候选 App 提前退出或 control.sock 已更换"
+fi
 if [ -n "$DMG_SHA" ] && [ "$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" != "$DMG_SHA" ]; then
   fail "候选 DMG 在 L2 期间发生变化"
 fi

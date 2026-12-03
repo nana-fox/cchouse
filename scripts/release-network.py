@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded retries for Developer ID timestamps and Apple notarization."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -63,8 +64,7 @@ def sign(args):
 
 
 def history_id(notary, name):
-    """Two successful empty snapshots before retrying an ambiguous upload."""
-    absent = 0
+    """An empty snapshot can mean the submission has not appeared yet."""
     for attempt in range(3):
         time.sleep(2 ** (attempt + 1))
         ok, output, error = notary("history")
@@ -81,10 +81,7 @@ def history_id(notary, name):
             raise RuntimeError(f"ambiguous notary history for {name}")
         if matches:
             return matches[0]
-        absent += 1
-        if absent == 2:
-            return None
-    raise RuntimeError("notary history unavailable; submission will not be repeated")
+    return None
 
 
 def notarize(dmg, profile):
@@ -97,19 +94,22 @@ def notarize(dmg, profile):
         upload = Path(temp) / f"{dmg.stem}-{uuid.uuid4().hex}.dmg"
         os.link(dmg, upload)
         print(f"Notary upload {upload.name}", flush=True)
-        for attempt in range(3):
-            ok, output, error = notary("submit", str(upload), timeout=600)
-            identifier = submission_id(document(output))
-            if identifier:
-                break
+        ok, output, error = notary("submit", str(upload), timeout=600)
+        identifier = submission_id(document(output))
+        if not identifier:
             if not ok and not TRANSIENT.search(error):
                 raise RuntimeError(f"notary upload failed: {error}")
-            identifier = history_id(notary, upload.name)
-            if identifier:
-                break
-            if attempt == 2:
-                raise RuntimeError(f"notary upload did not reach history after 3 attempts: {error}")
-            print(f"Confirmed upload absent from notary history (attempt {attempt + 2}/3)", flush=True)
+            try:
+                identifier = history_id(notary, upload.name)
+            except RuntimeError as recovery_error:
+                print(str(recovery_error), file=sys.stderr)
+            if not identifier:
+                with dmg.open("rb") as stream:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                print(f"Submission unknown for {upload.name}, DMG SHA-256 {digest.hexdigest()}", flush=True)
+                raise RuntimeError("check notarytool history before any manual upload")
 
     print(f"Notary submission ID {identifier}", flush=True)
     for attempt in range(60):

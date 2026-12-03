@@ -22,17 +22,30 @@ def classify():
     published = command(
         "gh", "api", "--hostname", "github.com", "--paginate",
         "repos/nana-fox/cchouse/releases?per_page=100", "--jq",
-        '.[] | select(.draft == false and .published_at != null) | [.published_at, .tag_name] | @tsv',
+        '.[] | select(.draft == false and .published_at != null) | .tag_name as $tag | '
+        '[.assets[] | select(.name == ("cchouse-" + $tag + "-arm64.dmg"))] as $images | '
+        'select(($images | length) > 0) | [.published_at, $tag, '
+        '(if ($images | length) == 1 and $images[0].state == "uploaded" and $images[0].size > 0 '
+        'then ($images[0].digest // "-") else "-" end)] | @tsv' ,
     ).decode().splitlines()
     if not published:
         return "no public release baseline"
     latest = max(row.split("\t")[0] for row in published)
-    tags = {row.split("\t")[1] for row in published if row.startswith(latest + "\t")}
-    if len(tags) != 1:
-        return "ambiguous most recent public release"
-    tag = tags.pop()
+    rows = {row for row in published if row.startswith(latest + "\t")}
+    if len(rows) != 1:
+        return "ambiguous most recent public App release"
+    _, tag, digest = rows.pop().split("\t")
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        return "public App asset has missing or contradictory digest evidence"
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?", tag):
         return "invalid public release tag"
+    checksums = command("gh", "release", "download", tag, "--repo", "github.com/nana-fox/cchouse",
+                        "--pattern", "SHA256SUMS", "--output", "-").decode()
+    expected_name = f"cchouse-{tag}-arm64.dmg"
+    matching = [parts[0] for line in checksums.splitlines() if len(parts := line.split()) == 2
+                and parts[1] == expected_name]
+    if matching != [digest.removeprefix("sha256:")]:
+        return "public App asset and SHA256SUMS disagree"
     ref = f"refs/tags/{tag}"
     local_ref = command("git", "rev-parse", "--verify", ref).strip()
     if command("git", "ls-remote", "--exit-code", "--tags", "--refs", "origin", ref).strip() != local_ref + b"\t" + ref.encode():

@@ -120,4 +120,4 @@ for scenario in normal wrong_code writable wrong_version wrong_cwd; do
       ;;
   esac
 done
-printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, actual cwd and read-only mount\n'
+printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, stubbed cwd probe and read-only mount\n'

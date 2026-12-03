@@ -17,7 +17,19 @@ git commit -qm public
 git tag -a v1.2.3 -m fixture
 git push -q origin refs/tags/v1.2.3
 git tag v9.9.9
-printf '#!/bin/sh\nprintf "2025-01-02T00:00:00Z\\tv1.2.3\\n"\n' >tools/gh
+cat >tools/gh <<'MOCK'
+#!/bin/bash
+case "$1" in
+  api)
+    if [ -e "$PWD/baseline/rows-extra" ]; then
+      case "$*" in *".assets"*) ;; *) printf '2025-01-03T00:00:00Z\tv1.2.4\n' ;; esac
+    fi
+    printf '2025-01-02T00:00:00Z\tv1.2.3\tsha256:%s\n' "$(printf 'a%.0s' {1..64})" ;;
+  release)
+    printf '%s  cchouse-v1.2.3-arm64.dmg\n' "$(printf '%64s' '' | tr ' ' "${CHECKSUM_CHAR:-a}")" ;;
+  *) exit 99 ;;
+esac
+MOCK
 chmod +x tools/gh
 export PATH="$work/tools:$PATH"
 public="$(git rev-parse HEAD)"
@@ -56,3 +68,32 @@ check heavy
 git tag -f v1.2.3 >/dev/null
 bash "$ROOT/scripts/release-tier.sh" | python3 -c 'import json,sys; assert json.load(sys.stdin)["tier"] == "heavy"'
 echo 'PASS full public-tag diff, exact allowlist, new/renamed/mode/mixed paths and force-heavy'
+
+git reset -q --hard "$public"
+printf 'network change\n' >mixed.swift
+git commit -qam network
+git tag -a v1.2.4 -m base-only
+git push -q origin refs/tags/v1.2.4
+printf 'docs only after base-only release\n' >docs/guide.md
+git commit -qam docs
+mkdir -p baseline
+touch baseline/rows-extra
+git tag -d v1.2.3 > /dev/null
+git fetch -q origin tag v1.2.3
+check heavy
+echo 'PASS a base-only release cannot omit intervening product changes'
+
+CHECKSUM_CHAR=b bash "$ROOT/scripts/release-tier.sh" | python3 -c   'import json,sys; p=json.load(sys.stdin); assert p["tier"] == "heavy" and "disagree" in p["reason"]'
+
+# Exercise compare-and-create and exact-owner deletion with real Git transport in the fixture.
+ref=refs/notes/cchouse-latest-lock
+newer="$(git rev-parse refs/tags/v1.2.4)"
+older="$(git rev-parse refs/tags/v1.2.3)"
+git push -q --no-follow-tags --force-with-lease="$ref:" origin "$newer:$ref"
+if git push -q --no-follow-tags --force-with-lease="$ref:" origin "$older:$ref" >"$work/locked.log" 2>&1; then
+  echo 'a second publisher acquired the same Latest lock' >&2
+  exit 1
+fi
+[ "$(git ls-remote --refs origin "$ref")" = "$newer"$'\t'"$ref" ]
+git push -q --no-follow-tags --force-with-lease="$ref:$newer" origin ":$ref"
+echo 'PASS Git transport rejects a competing Latest promotion lease'
