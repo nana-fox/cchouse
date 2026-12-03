@@ -391,7 +391,7 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(claude.title, fresh.title)
         XCTAssertEqual(fresh.autoAction, .downloadBase)
         XCTAssertEqual(claude.autoAction, .downloadClaude)
-        // Issue #24/#52 (pending the author's confirmation): a cancelled runtime download reads the same on the page
+        // Issue #24/#52 (decided by the author): a cancelled runtime download reads the same on the page
         // and in the runtime sheet, never resumes by itself, and offers 「继续下载」 / 「重新下载」 by resume point.
         for surface in Surface.allCases {
             let paused = try XCTUnwrap(UXMatrix.setup.first { $0.id == "\(surface.rawValue)-1024" })
