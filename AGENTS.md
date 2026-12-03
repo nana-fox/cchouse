@@ -16,3 +16,4 @@ Apple Silicon Mac 原生多账号 Claude 隔离客户端（SwiftUI/AppKit + Virt
 - 改路径策略、网络隔离或 VM 状态机，要做一次跨模型审查。
 - UI 和流程以 `docs/ux/` 为准，改 UI 同步更新矩阵和快照。
 - 发版只走 `scripts/release.sh`，流程见 [发布手册](docs/releases/README.md)。
+- 先设计、审查、批准，再派实现与合并，流程见 [开发流程](docs/dev-process.md)。

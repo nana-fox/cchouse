@@ -1,0 +1,47 @@
+# Observation mode: publishes the design-gate commit status but is not a required check yet.
+# Runs from the default branch only. It never checks out or executes PR code, and PR text and
+# comments stay data inside scripts/dev/devflow.py; only event numbers reach the shell via env.
+name: design-gate
+
+'on':
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+  issues:
+    types: [labeled, unlabeled, edited, closed, reopened]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+concurrency:
+  # Newer runs replace queued ones; every run re-reads the current snapshot before writing.
+  group: design-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Publish design-gate status
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: scripts/dev
+      - name: Evaluate the current snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            python3 -I scripts/dev/devflow.py gate --pr "$PR_NUMBER"
+          else
+            python3 -I scripts/dev/devflow.py gate --issue "$ISSUE_NUMBER"
+          fi
