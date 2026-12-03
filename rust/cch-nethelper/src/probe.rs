@@ -1,26 +1,25 @@
 use std::{
     error::Error as _,
-    io::{self, Read},
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use reqwest::{
-    Proxy,
-    blocking::Client,
+    Client, Proxy,
     dns::{Name, Resolve, Resolving},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Auth, Error, Result, dns_probe};
+use crate::{Auth, Error, Result, dns_probe, probe_race};
 
 const MAX_RESPONSE: u64 = 64 * 1024;
-const LOOKUPS: [Lookup; 2] = [Lookup::IpWho, Lookup::IpInfo];
+pub(crate) const LOOKUPS: [Lookup; 2] = [Lookup::IpWho, Lookup::IpInfo];
 
 #[derive(Clone, Copy)]
-enum Lookup {
+pub(crate) enum Lookup {
     IpWho,
     IpInfo,
 }
@@ -33,7 +32,7 @@ impl Lookup {
         }
     }
 
-    fn parse(self, payload: &[u8], latency_ms: u64) -> Result<ProbeResult> {
+    pub(crate) fn parse(self, payload: &[u8], latency_ms: u64) -> Result<ProbeResult> {
         match self {
             Self::IpWho => {
                 let result: LookupResponse =
@@ -148,6 +147,7 @@ fn client(request: &ProbeRequest) -> Result<Client> {
         .http1_only()
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|_| Error::Probe)
 }
@@ -171,44 +171,45 @@ pub fn probe_dns(request: &ProbeRequest) -> Result<()> {
     dns_probe::check(request, Instant::now() + probe_timeout(request)?)
 }
 
+/// Queries all lookup sources concurrently under a single unified deadline, returning the first
+/// valid result (or fail-closed error) and dropping the client and runtime immediately so any
+/// slower loser task and its underlying SOCKS5/TCP socket are reclaimed without leaking.
 fn lookup(request: &ProbeRequest, deadline: Instant) -> Result<ProbeResult> {
     let client = client(request)?;
-    let mut previous = Error::UpstreamConnect;
-    for (index, source) in LOOKUPS.iter().enumerate() {
-        let remaining = dns_probe::remaining(deadline).map_err(|_| Error::UpstreamConnect)?;
-        // A stuck primary must leave time for an independent HTTPS source.
-        let budget = remaining / (LOOKUPS.len() - index) as u32;
-        match fetch(&client, *source, budget) {
-            result @ (Ok(_) | Err(Error::ProxyAuth | Error::DnsHijackFakeIp(_))) => return result,
-            Err(error) => {
-                // HTTP-level evidence means CONNECT and TLS worked. An explicit TLS
-                // failure is likewise more informative than a generic connect failure.
-                if matches!(error, Error::Probe) || matches!(previous, Error::UpstreamConnect) {
-                    previous = error;
-                }
-            }
-        }
-    }
-    Err(previous)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Io)?;
+    let result = runtime.block_on(probe_race::race_lookups(
+        LOOKUPS,
+        deadline,
+        |source, budget| {
+            let client = client.clone();
+            async move { fetch(&client, source, budget).await }
+        },
+    ));
+    drop(client);
+    drop(runtime);
+    result
 }
 
-fn fetch(client: &Client, lookup: Lookup, timeout: Duration) -> Result<ProbeResult> {
+async fn fetch(client: &Client, lookup: Lookup, timeout: Duration) -> Result<ProbeResult> {
     let start = Instant::now();
-    let response = client
+    let mut response = client
         .get(lookup.url())
         .timeout(timeout)
         .send()
+        .await
         .map_err(|error| classify_request_error(&error))?;
     if !response.status().is_success() {
         return Err(Error::Probe);
     }
     let mut payload = Vec::new();
-    response
-        .take(MAX_RESPONSE + 1)
-        .read_to_end(&mut payload)
-        .map_err(|_| Error::Probe)?;
-    if payload.len() as u64 > MAX_RESPONSE {
-        return Err(Error::Probe);
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Probe)? {
+        if payload.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE {
+            return Err(Error::Probe);
+        }
+        payload.extend_from_slice(&chunk);
     }
     lookup.parse(&payload, start.elapsed().as_millis() as u64)
 }
@@ -350,12 +351,21 @@ mod tests {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = proxy.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for name in [b"ipwho.is\x01\xbb".as_slice(), b"ipinfo.io\x01\xbb"] {
-                let mut client = accept_lookup(&proxy, name);
+            // Both sources connect concurrently in unspecified order; verify both use SOCKS5
+            // remote domain resolution and close cleanly after CONNECT rejection.
+            let mut targets = Vec::new();
+            for _ in 0..2 {
+                let (mut client, _) = proxy.accept().unwrap();
+                targets.push(read_socks5_target(&mut client));
                 client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
                 let mut next = [0; 1];
                 assert_eq!(client.read(&mut next).unwrap(), 0);
             }
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
+            );
         });
         let result = probe(&ProbeRequest {
             proxy: endpoint,
@@ -366,35 +376,25 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn accept_lookup(proxy: &TcpListener, name: &[u8]) -> TcpStream {
-        let (mut client, _) = proxy.accept().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut hello = [0; 3];
-        client.read_exact(&mut hello).unwrap();
-        assert_eq!(hello, [5, 1, 0]);
-        client.write_all(&[5, 0]).unwrap();
-        let mut header = [0; 5];
-        client.read_exact(&mut header).unwrap();
-        assert_eq!(&header[..4], &[5, 1, 0, 3]);
-        let mut destination = vec![0; usize::from(header[4]) + 2];
-        client.read_exact(&mut destination).unwrap();
-        assert_eq!(destination, name);
-        client
-    }
-
     #[test]
     fn reports_tls_error_when_the_proxy_connects_but_tls_is_invalid() {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = proxy.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for name in [b"ipwho.is\x01\xbb".as_slice(), b"ipinfo.io\x01\xbb"] {
-                let mut client = accept_lookup(&proxy, name);
+            // Accept both concurrent sources regardless of arrival order.
+            let mut targets = Vec::new();
+            for _ in 0..2 {
+                let (mut client, _) = proxy.accept().unwrap();
+                targets.push(read_socks5_target(&mut client));
                 client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(client.read(&mut [0; 2048]).unwrap() > 0);
                 client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
             }
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
+            );
         });
         let result = probe(&ProbeRequest {
             proxy: endpoint,
@@ -504,5 +504,183 @@ mod tests {
         assert_eq!(result.location, "Portland, US");
         assert_eq!(result.isp, "AS1 Synthetic ISP");
         assert_eq!(result.latency_ms, 45);
+    }
+
+    fn read_socks5_target(client: &mut TcpStream) -> Vec<u8> {
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut hello = [0; 3];
+        client.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, [5, 1, 0]);
+        client.write_all(&[5, 0]).unwrap();
+        let mut header = [0; 5];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..4], &[5, 1, 0, 3]);
+        let mut destination = vec![0; usize::from(header[4]) + 2];
+        client.read_exact(&mut destination).unwrap();
+        destination
+    }
+
+    fn accept_within(proxy: &TcpListener, limit: Duration) -> Option<TcpStream> {
+        proxy.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + limit;
+        loop {
+            match proxy.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return Some(stream);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn launches_both_lookup_sources_concurrently() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            let first_target = read_socks5_target(&mut first);
+            // Keep `first` stalled and require the second source to connect concurrently.
+            let second = accept_within(&proxy, Duration::from_millis(500));
+            let Some(mut second) = second else {
+                let _ = first.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+                panic!("second lookup source did not connect concurrently while first was stalled");
+            };
+            let second_target = read_socks5_target(&mut second);
+            let mut targets = vec![first_target, second_target];
+            targets.sort();
+            let mut expected = vec![b"ipwho.is\x01\xbb".to_vec(), b"ipinfo.io\x01\xbb".to_vec()];
+            expected.sort();
+            assert_eq!(targets, expected);
+            let _ = first.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let _ = second.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+        });
+        let result = probe_exit(&ProbeRequest {
+            proxy: endpoint,
+            auth: None,
+            timeout_ms: Some(2000),
+        });
+        assert!(matches!(result, Err(Error::UpstreamConnect)), "{result:?}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_primary_reclaims_socket_when_backup_finishes_early() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            first
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hello = [0; 3];
+            first.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 2]);
+            // Stall first connection after accepting TCP + greeting.
+            let second = accept_within(&proxy, Duration::from_millis(500));
+            let Some(mut second) = second else {
+                drop(first);
+                panic!("second lookup source did not connect concurrently while first was stalled");
+            };
+            second
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hello2 = [0; 3];
+            second.read_exact(&mut hello2).unwrap();
+            assert_eq!(hello2, [5, 1, 2]);
+            second.write_all(&[5, 2]).unwrap();
+            second.read_exact(&mut [0; 11]).unwrap();
+            second.write_all(&[1, 1]).unwrap();
+
+            // Loser socket must be closed promptly after early ProxyAuth return.
+            first
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut buf = [0; 1];
+            match first.read(&mut buf) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => panic!("expected loser socket to be reclaimed promptly, got {other:?}"),
+            }
+        });
+        let start = Instant::now();
+        let result = probe_exit(&ProbeRequest {
+            proxy: endpoint,
+            auth: Some(Auth {
+                username: "user".into(),
+                password: "pass".into(),
+            }),
+            timeout_ms: Some(4000),
+        });
+        assert!(matches!(result, Err(Error::ProxyAuth)), "{result:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "took {:?}, expected prompt concurrent completion",
+            start.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unified_deadline_reclaims_both_stalled_socks5_sockets() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            let first_target = read_socks5_target(&mut first);
+            let mut second = accept_within(&proxy, Duration::from_millis(500))
+                .expect("second lookup source did not connect concurrently");
+            let second_target = read_socks5_target(&mut second);
+            let mut targets = vec![first_target, second_target];
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
+            );
+            for stream in [&mut first, &mut second] {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(1000)))
+                    .unwrap();
+                let mut buf = [0; 1];
+                match stream.read(&mut buf) {
+                    Ok(0) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                        ) => {}
+                    other => panic!("expected stalled socket to be reclaimed, got {other:?}"),
+                }
+            }
+        });
+        let start = Instant::now();
+        let result = probe_exit(&ProbeRequest {
+            proxy: endpoint,
+            auth: None,
+            timeout_ms: Some(300),
+        });
+        assert!(matches!(result, Err(Error::UpstreamConnect)), "{result:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "expected unified deadline around 300ms, took {:?}",
+            start.elapsed()
+        );
+        server.join().unwrap();
     }
 }
