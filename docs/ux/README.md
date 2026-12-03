@@ -31,7 +31,9 @@ flowchart TD
     SetupFresh --> Claude
     SetupOutdated --> Claude
     WorkspaceOutdated --> Claude
-    Claude -- "缺失且未暂缓" --> SetupFresh
+    Claude -- "缺失且未暂缓" --> NeedsClaude{"已有账号？"}
+    NeedsClaude -- "无账号" --> SetupClaudePage["正在准备 cchouse（主页面）"]
+    NeedsClaude -- "有账号" --> SetupClaudeWorkspace["账号工作区 + 正在准备 cchouse 弹窗"]
     Claude -- "已就绪或用户暂缓" --> Accounts{"已有账号？"}
     Accounts -- "无账号" --> Welcome["空状态：还没有账号 + [新建账号]"]
     Accounts -- "有账号" --> Workspace["账号工作区（概览 / 浏览器 / 终端）"]
@@ -48,9 +50,12 @@ flowchart TD
 | 旧底包缺必需能力，无账号 | 主页面「需要更新运行环境」 | 等待底包更新 | 禁用 | 否 |
 | 旧底包缺必需能力，有账号 | 工作区概览、偏好设置和账号菜单提供「更新运行环境」 | 等待底包更新，禁止克隆、重置和升级账号磁盘 | 禁用 | 否 |
 | 官方 v0.1.5 底包 | 按已就绪处理，沿用宿主 Claude 缓存能力 | 缓存缺失时开始准备，已有同源账号沿用磁盘 | 下载期间禁用 | 是 |
-| 底包已就绪、缺 Claude Code 缓存 | 主页面「正在准备 cchouse」 | 自动走本机网络下载 `.zst` | 禁用（下载期间） | 是 |
+| 底包已就绪、缺 Claude Code 缓存、无账号 | 主页面「正在准备 cchouse」 | 自动走本机网络下载 `.zst` | 下载期间禁用 | 是 |
+| 底包已就绪、缺 Claude Code 缓存、有账号 | 账号工作区上的「正在准备 cchouse」弹窗。恢复提示和已打开的弹窗先处理 | 首次显示主窗口时，通过本机网络自动准备一次，含 CLI 后台启动后第一次从 Dock 或菜单打开 | 下载期间禁用 | 是 |
 | 底包已就绪、有可选新版底包 | 正常进入工作区（偏好设置提示更新） | 更新弹窗保留自己的进度、错误及重试，安装成功后才接续 Claude Code | 闲置可用，更新中禁用 | 已就绪则不重下 |
 | 底包与 Claude Code 均就绪 | 空状态「还没有账号」或上次账号工作区 | 无 | 可用 | — |
+
+[首窗状态矩阵](matrix/claude-startup.md) · [准备中](shots/workspace-claude-startup-progress.png) · [失败重试](shots/workspace-claude-startup-retry.png) · [稍后](shots/workspace-claude-startup-later.png)
 
 ---
 
