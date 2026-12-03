@@ -16,6 +16,10 @@ rustls = { version = "0.23", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
 url.workspace = true
 zeroize = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
 
