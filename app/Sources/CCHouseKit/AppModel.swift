@@ -857,13 +857,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 「在终端中登录」: the terminal runs `claude`; its OAuth link opens in this account's browser
-    /// (`oauth_url` above) and `watchOAuth` returns to the terminal once the login lands.
+    /// 「在终端中登录」 starts `claude` in a new terminal. An existing or connecting terminal
+    /// may have a foreground task, so bring it back and let the user start login by hand (#17).
     func loginInTerminal(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt) else { return }
+        guard !isQuitting, lifecycleAllowed(rt) else { return }
         selectedID = rt.id
-        rt.terminal.run("claude")
-        setTab(.terminal)
+        if rt.terminal.queueCommandForNewSession("claude") {
+            setTab(.terminal)
+            return
+        }
+        tab = .terminal
+        imeVisible = false
+        noteUserGesture(rt)
+        showToast("如有任务在运行，请先结束，再输入 claude 登录", duration: 6)
     }
 
     /// Login banner 「取消」 (Issue #12): stop waiting, go back to that account's terminal if it is the one
@@ -877,7 +883,11 @@ final class AppModel: ObservableObject {
         if selectedID == id, tab != .terminal {
             if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
         }
-        showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
+        if selectedID == id, selected?.terminal.isLive == true {
+            showToast("已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试", duration: 6)
+        } else {
+            showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
+        }
     }
 
     /// Links clicked in the built-in terminal open in the guest browser.
