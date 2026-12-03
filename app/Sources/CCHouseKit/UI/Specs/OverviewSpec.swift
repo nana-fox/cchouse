@@ -5,7 +5,8 @@ struct OverviewSpec: Equatable {
     enum Control: String, CaseIterable {
         case addFolder = "添加"
         case removeFolder = "移除"
-        /// 配置 (offline), 绑定节点 (本机网络), 更换 (fixed node): all open the node sheet.
+        /// 配置 (offline), 绑定节点 (本机网络), 更换 (fixed node) open the node sheet; 检测 can save a probe,
+        /// pause the connection or schedule a reconnect.
         case network = "网络"
         case login = "登录"
         case copyPath = "复制路径"

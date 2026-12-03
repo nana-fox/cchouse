@@ -281,6 +281,7 @@ struct NodeCard: View {
                         rt.recheck { err in model.showToast(err ?? "检测正常") }
                     }
                     .buttonStyle(.ccGhost).disabled(rt.checking)
+                    .gated(.network, by: rt.overview)
                 }
                 Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
                     .gated(.network, by: rt.overview)
