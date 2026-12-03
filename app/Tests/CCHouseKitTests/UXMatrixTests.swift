@@ -211,10 +211,14 @@ final class UXMatrixTests: XCTestCase {
             ["state": name, "refusal": spec.refusal ?? "—"].merging(controls.map { ($0.rawValue, bit(spec.isEnabled($0))) }) { $1 }
         }
         try assertGolden("overview.json", String(decoding: try encoder.encode(json), as: UTF8.self) + "\n")
-        try assertGolden("overview.md", "# 概览控件\n\n| 状态 | 账号拒绝原因 | " + controls.map(\.rawValue).joined(separator: " | ")
-            + " |\n| --- | --- |" + String(repeating: " --- |", count: controls.count) + "\n" + overview.map { name, spec in
-                "| \(name) | \(spec.refusal ?? "—") | " + controls.map { bit(spec.isEnabled($0)) }.joined(separator: " | ") + " |\n"
-            }.joined())
+        let controlTitles = controls.map(\.rawValue).joined(separator: " | ")
+        let overviewHeader = "# 概览控件\n\n| 状态 | 账号拒绝原因 | \(controlTitles) |\n"
+        let separator = "| --- | --- |" + String(repeating: " --- |", count: controls.count) + "\n"
+        let overviewRows = overview.map { name, spec in
+            let states = controls.map { bit(spec.isEnabled($0)) }.joined(separator: " | ")
+            return "| \(name) | \(spec.refusal ?? "—") | \(states) |\n"
+        }
+        try assertGolden("overview.md", overviewHeader + separator + overviewRows.joined())
     }
 
     @MainActor func testNodeBindingTransitionMatrix() throws {
