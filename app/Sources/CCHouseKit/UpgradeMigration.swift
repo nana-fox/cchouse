@@ -78,6 +78,8 @@ enum UpgradeScripts {
 /// What the migration needs from a live account (AccountRuntime; a fake in unit tests).
 @MainActor
 protocol UpgradeHost: AnyObject {
+    var upgradeIsActive: Bool { get }
+    var upgradeCanChangeDisks: Bool { get }
     /// Boots the VM if needed and calls back once the guest daemon can be reached (or with an error).
     func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void)
     /// Adds (`dir` non-nil; read-only when `readOnly`) or removes the migration directory from the live share.
@@ -107,22 +109,34 @@ final class UpgradeMigration {
     private let store: AccountStore
     private let host: UpgradeHost
     private let id: AccountID
+    private let confirmedTarget: AccountStore.UpgradeTarget
+    private let stillOwnsAccount: () -> Bool
     private let progress: (Phase) -> Void
     private var completion: ((Result<AccountConfig, Error>) -> Void)?
     private var staging: URL?
     private var swapped = false
     private(set) var hadLoginState = false
 
-    init(store: AccountStore, host: UpgradeHost, id: AccountID, progress: @escaping (Phase) -> Void = { _ in }) {
-        self.store = store; self.host = host; self.id = id; self.progress = progress
+    init(store: AccountStore, host: UpgradeHost, id: AccountID, confirmedTarget: AccountStore.UpgradeTarget,
+         stillOwnsAccount: @escaping () -> Bool = { true }, progress: @escaping (Phase) -> Void = { _ in }) {
+        self.store = store; self.host = host; self.id = id; self.confirmedTarget = confirmedTarget
+        self.stillOwnsAccount = stillOwnsAccount; self.progress = progress
+    }
+
+    private var active: Bool { stillOwnsAccount() && host.upgradeIsActive }
+
+    private func cancelled() {
+        finish(.failure(Failure("升级已取消，重启 cchouse 将恢复账号")))
     }
 
     func run(_ completion: @escaping (Result<AccountConfig, Error>) -> Void) {
         self.completion = completion
+        guard active else { return cancelled() }
         do { staging = try store.prepareUpgradeStaging(id) } catch { return finish(.failure(error)) }
         progress(.backingUp)
         host.upgradeEnsureRunning { [weak self] err in
             guard let self else { return }
+            guard self.active else { return self.cancelled() }
             if let err { return self.fail("无法启动账号以备份登录态：\(err.localizedDescription)") }
             self.host.upgradeAttach(self.staging, readOnly: false)
             self.host.upgradeExec(UpgradeScripts.backup(), timeout: 600) { [weak self] r in self?.backedUp(r) }
@@ -130,6 +144,7 @@ final class UpgradeMigration {
     }
 
     private func backedUp(_ r: Result<Int, Error>) {
+        guard active else { return cancelled() }
         switch r {
         case .failure(let e): return fail("备份登录态失败：\(e.localizedDescription)")
         case .success(UpgradeScripts.nothingToKeep): hadLoginState = false
@@ -148,14 +163,26 @@ final class UpgradeMigration {
     }
 
     private func swap() {
+        guard active else { return cancelled() }
+        guard host.upgradeCanChangeDisks else { return fail("账号环境尚未停止，磁盘未更改") }
         let config: AccountConfig
-        do { config = try store.beginUpgrade(id) } catch { return fail("换用新版运行环境失败：\(error)") }
+        do {
+            config = try store.beginUpgrade(id, confirmedTarget: confirmedTarget)
+        } catch {
+            if store.upgradeState(id) != nil {
+                let reason = "换用新版运行环境失败：\(error)。重启 cchouse 将继续恢复账号。"
+                host.upgradeBlock(reason)
+                return finish(.failure(Failure(reason)))
+            }
+            return fail("换用新版运行环境失败：\(error)")
+        }
         swapped = true
         host.upgradeAdopt(config)
         guard hadLoginState else { return succeed(config) }
         progress(.restoring)
         host.upgradeEnsureRunning { [weak self] err in
             guard let self else { return }
+            guard self.active else { return self.cancelled() }
             if let err { return self.fail("新环境启动失败：\(err.localizedDescription)") }
             // The guest only reads the backup now; it must still be the plain file the backup produced.
             guard let staging = self.staging, Self.isUsableArchive(staging.appendingPathComponent(UpgradeScripts.archiveName)) else {
@@ -164,6 +191,7 @@ final class UpgradeMigration {
             self.host.upgradeAttach(staging, readOnly: true)
             self.host.upgradeExec(UpgradeScripts.restore(), timeout: 600) { [weak self] r in
                 guard let self else { return }
+                guard self.active else { return self.cancelled() }
                 switch r {
                 case .success(0):
                     self.host.upgradeAttach(nil, readOnly: false)
@@ -179,6 +207,7 @@ final class UpgradeMigration {
 
     /// Only reached after the guest verified the restored credentials (or there were none to restore).
     private func succeed(_ config: AccountConfig) {
+        guard active else { return cancelled() }
         do { try store.commitUpgrade(id) } catch {
             NSLog("cchouse: account \(id.rawValue) upgrade commit failed: \(error)")
             if store.upgradeState(id) == .committing {
@@ -192,6 +221,7 @@ final class UpgradeMigration {
 
     /// Before the swap: just clean up. After it: stop, put the old disk back, report.
     private func fail(_ message: String) {
+        guard active else { return cancelled() }
         host.upgradeAttach(nil, readOnly: false)
         guard swapped else {
             if let staging { try? FileManager.default.removeItem(at: staging) }
@@ -199,6 +229,10 @@ final class UpgradeMigration {
         }
         host.upgradeStop { [weak self] in
             guard let self else { return }
+            guard self.active else { return self.cancelled() }
+            guard self.host.upgradeCanChangeDisks else {
+                return self.finish(.failure(Failure(message + "。重启 cchouse 将继续恢复账号。")))
+            }
             do {
                 if let restored = try self.store.rollbackUpgrade(self.id) { self.host.upgradeAdopt(restored) }
                 self.finish(.failure(Failure(message + "。已回滚到升级前的环境，登录态不受影响。")))

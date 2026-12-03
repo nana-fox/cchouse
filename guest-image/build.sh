@@ -147,19 +147,21 @@ GUESTD_SHA=$(shasum -a 256 "$GUESTD_DIR/cch-guestd" | cut -d' ' -f1)
 python3 -I "$HERE/scripts/write-manifest.py" "$STAGE/manifest.json" "$NAME" "$IMG.tar.xz" "$IMG_SHA512" \
   "$RAW_SHA" "$(stat -f %z "$STAGE/$NAME.raw")" "$EFI_SHA" "$GUESTD_SHA" "$CLAUDE_VER" "$CLAUDE_CODE_VERSION" "$INCLUDE_HOST_KEYS" \
   || { echo "manifest rejected (see above); image not exported" >&2; rm -rf "$STAGE"; exit 1; }
-# The builder installs the display-scale helper and requires a guestd that supports it.
-python3 -I - "$STAGE/manifest.json" <<'PY' || { echo "display_scale manifest update failed; image not exported" >&2; rm -rf "$STAGE"; exit 1; }
+# Provisioning installs the display-scale helper and the host-cache-aware Claude launcher.
+python3 -I - "$STAGE/manifest.json" <<'PY' || { echo "manifest capability update failed; image not exported" >&2; rm -rf "$STAGE"; exit 1; }
 import json
 import sys
 
 with open(sys.argv[1], "r+", encoding="utf-8") as manifest_file:
     manifest = json.load(manifest_file)
-    if "display_scale" not in manifest["capabilities"]:
-        manifest["capabilities"].append("display_scale")
-        manifest_file.seek(0)
-        json.dump(manifest, manifest_file, indent=2)
-        manifest_file.write("\n")
-        manifest_file.truncate()
+    capabilities = manifest["capabilities"]
+    for capability in ("display_scale", "claude_cache"):
+        if capability not in capabilities:
+            capabilities.append(capability)
+    manifest_file.seek(0)
+    json.dump(manifest, manifest_file, indent=2)
+    manifest_file.write("\n")
+    manifest_file.truncate()
 PY
 for f in "$NAME.raw" "$NAME.efi" manifest.json; do mv -f "$STAGE/$f" "$OUT/$f"; done
 rmdir "$STAGE"

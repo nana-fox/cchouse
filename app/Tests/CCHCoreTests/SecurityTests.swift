@@ -427,7 +427,7 @@ final class FolderTOCTOUTests: XCTestCase {
         let data = alias + "/future/cchouse"
         XCTAssertTrue(FolderPolicy.overlapsDataRoot(home, dataRoot: data))
         XCTAssertEqual(FolderPolicy.warning(for: home, home: alias, dataRoot: data), .dataDirectory)
-        XCTAssertEqual(FolderPolicy.warning(for: home, home: alias, dataRoot: "/nonexistent-data"), .homeDirectory)
+        XCTAssertEqual(FolderPolicy.warning(for: home, home: alias, dataRoot: "/nonexistent-data"), .dataDirectory)
         XCTAssertEqual(FolderPolicy.warning(for: home + "/.ssh", home: alias, dataRoot: "/nonexistent-data"), .sensitive("~/.ssh"))
         XCTAssertNil(FolderPolicy.warning(for: proj, home: alias, dataRoot: data))
     }
@@ -487,10 +487,32 @@ final class FolderTOCTOUTests: XCTestCase {
         XCTAssertEqual(FolderPolicy.warning(for: base.path, home: home, dataRoot: future), .dataDirectory)
     }
 
+    func testBothInstanceRootsBlockSelectionRevalidationAndPinning() throws {
+        let defaultRoot = URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/cchouse")
+        let currentRoot = base.appendingPathComponent("custom-instance")
+        for (index, root) in [defaultRoot, currentRoot].enumerated() {
+            let child = root.appendingPathComponent("secrets")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            let link = base.appendingPathComponent("root-link-\(index)")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: child)
+            let snap = try FolderPolicy.inspect(link.path)
+            let folder = FolderPolicy.makeFolder(snap, existing: [], sensitiveAck: true)
+            XCTAssertEqual(FolderPolicy.warning(for: link.path, home: home, dataRoot: currentRoot.path), .dataDirectory)
+            XCTAssertThrowsError(try FolderPolicy.revalidate(snap, allowWarning: true, home: home, dataRoot: currentRoot.path)) {
+                XCTAssertEqual($0 as? FolderCheckError, .blocked(.dataDirectory))
+            }
+            XCTAssertThrowsError(try FolderPolicy.pin(folder, home: home, dataRoot: currentRoot.path)) {
+                XCTAssertEqual($0 as? FolderCheckError, .blocked(.dataDirectory))
+            }
+        }
+    }
+
     func testDefaultDataRootIsTheResolvedHome() {
         XCTAssertEqual(FolderPolicy.defaultDataRoot, CCHPaths.resolve().root.path)
-        XCTAssertEqual(FolderPolicy.warning(for: CCHPaths.resolve().root.path, home: home), .dataDirectory)
-        XCTAssertEqual(FolderPolicy.warning(for: NSHomeDirectory()), .dataDirectory) // $HOME contains the default data root
+        let defaultRoot = CCHPaths.defaultRoot(home: URL(fileURLWithPath: home))
+        let active = base.appendingPathComponent("custom-instance").path
+        XCTAssertEqual(FolderPolicy.warning(for: defaultRoot.path, home: home, dataRoot: active), .dataDirectory)
+        XCTAssertEqual(FolderPolicy.warning(for: home, home: home, dataRoot: active), .dataDirectory)
     }
 
     // MARK: fd pinning

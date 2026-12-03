@@ -34,17 +34,6 @@ final class BaseSetup: ObservableObject {
             }
         }
 
-        /// The hint under the progress bar, true for this phase only.
-        var footnote: String {
-            switch self {
-            case .connecting, .downloading: return "下载在后台进行，可随时关闭此窗口；中途取消或断网，可稍后从断点继续。"
-            case .cancelling: return "正在清理临时文件，现有数据不受影响。"
-            case .idle, .preparing, .hashing, .extracting, .copying, .verifying, .installing:
-                return "完成校验前不会改动现有数据；中途取消会回滚并清理临时文件。"
-            }
-        }
-
-        var cancelTitle: String { isDownload ? "取消下载" : "取消" }
         var canCancel: Bool { self != .cancelling && self != .idle }
     }
 
@@ -111,10 +100,11 @@ final class BaseSetup: ObservableObject {
         return baseAvailable ? (baseVersion ?? "未知版本") : "未安装"
     }
 
-    /// 偏好设置 → 运行环境, the button that opens the runtime sheet.
-    nonisolated static func settingsButtonTitle(phase: Phase, baseAvailable: Bool, baseNeedsSetup: Bool) -> String {
-        if phase != .idle { return "查看进度" }
-        return baseNeedsSetup ? (baseAvailable ? "更新…" : "准备…") : "重新安装…"
+    /// 偏好设置 → 运行环境, the button that opens the runtime sheet: 进度 / 更新 / 安装, none once it is ready.
+    nonisolated static func settingsButtonTitle(phase: Phase, baseAvailable: Bool, baseNeedsSetup: Bool) -> String? {
+        if phase != .idle { return "进度" }
+        guard baseNeedsSetup else { return nil }
+        return baseAvailable ? "更新" : "安装"
     }
 
     private func set(_ state: State, _ phase: Phase) {
@@ -162,7 +152,11 @@ final class BaseSetup: ObservableObject {
         let saved = resume ? resumable : nil
         if saved == nil { discardResume() }
         let dest = runDir.appendingPathComponent(BaseInstaller.downloadPrefix + UUID().uuidString + ".part")
-        set(.working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: nil, fraction: nil), .connecting)
+        let estimatedTotal = urlString == Self.defaultURL
+            ? Self.officialSizeMB.flatMap { Int64(exactly: Double($0) * Double(1 << 20)) }.flatMap { $0 > 0 ? $0 : nil }
+            : nil
+        let initialDetail = DownloadProgress.detail(received: saved?.receivedBytes ?? 0, total: estimatedTotal, bytesPerSecond: 0)
+        set(.working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: initialDetail, fraction: nil), .connecting)
         let dl = BaseDownload(url: remote, destination: dest)
         download = dl
         let onResume: (Data) -> Void = { [weak self] data in
@@ -173,11 +167,12 @@ final class BaseSetup: ObservableObject {
                 self?.resumeVersion += 1
             }
         }
-        dl.start(resumeData: saved?.resumeData, progress: { [weak self] received, total in
+        dl.start(resumeData: saved?.resumeData, progress: { [weak self] received, total, speed in
             DispatchQueue.main.async {
                 guard let self, self.download === dl else { return }
-                let detail = total.map { "\(Self.mb(received)) / \(Self.mb($0))" } ?? Self.mb(received)
-                self.set(.working(title: "正在下载运行环境", detail: detail, fraction: total.map { Double(received) / Double(max($0, 1)) }), .downloading)
+                let detail = DownloadProgress.detail(received: received, total: total ?? estimatedTotal, bytesPerSecond: speed)
+                let fraction = total.map { min(1, Double(received) / Double($0)) }
+                self.set(.working(title: "正在下载运行环境", detail: detail, fraction: fraction), .downloading)
             }
         }, onResumeData: onResume, completion: { [weak self] result in
             DispatchQueue.main.async {
@@ -384,7 +379,11 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     private let url: URL
     private let destination: URL
     private var session: URLSession?
-    private var progress: ((Int64, Int64?) -> Void)?
+    private var progress: ((Int64, Int64?, Double) -> Void)?
+    private var progressSample = DownloadProgress()
+    private var progressTimer: DispatchSourceTimer?
+    private var received: Int64 = 0
+    private var total: Int64?
     private var completion: ((Result<URL, Error>) -> Void)?
     /// Resume data URLSession produced when the transfer stopped (cancel or network error).
     private var onResumeData: ((Data) -> Void)?
@@ -396,7 +395,7 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
 
     init(url: URL, destination: URL) { self.url = url; self.destination = destination }
 
-    func start(resumeData: Data? = nil, progress: @escaping (Int64, Int64?) -> Void,
+    func start(resumeData: Data? = nil, progress: @escaping (Int64, Int64?, Double) -> Void,
                onResumeData: @escaping (Data) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
         self.progress = progress
         self.completion = completion
@@ -413,8 +412,13 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         let q = OperationQueue(); q.maxConcurrentOperationCount = 1
         let s = URLSession(configuration: config, delegate: self, delegateQueue: q)
         session = s
+        progressTimer = DownloadProgress.ticker(on: q) { [weak self] in self?.expireRate() }
         resumedFrom = resumeData
         (resumeData.map { s.downloadTask(withResumeData: $0) } ?? s.downloadTask(with: url)).resume()
+    }
+
+    private func expireRate() {
+        if let speed = progressSample.expireRate() { progress?(received, total, speed) }
     }
 
     /// Stops the transfer; URLSession hands back a resume point (via `onResumeData`) when the server allows one.
@@ -435,12 +439,23 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         gotBytes = true
-        progress?(totalBytesWritten, totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil)
+        let previousReceived = received
+        let previousTotal = total
+        received = totalBytesWritten
+        total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
+        if let speed = progressSample.sample(received: received, complete: received == total) {
+            progress?(received, total, speed)
+        } else if received != previousReceived || total != previousTotal {
+            progress?(received, total, progressSample.lastRate)
+        }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didResumeAtOffset fileOffset: Int64,
                     expectedTotalBytes: Int64) {
-        progress?(fileOffset, expectedTotalBytes > 0 ? expectedTotalBytes : nil)
+        received = fileOffset
+        total = expectedTotalBytes > 0 ? expectedTotalBytes : nil
+        progressSample = DownloadProgress(received: received)
+        progress?(received, total, 0)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
@@ -450,6 +465,13 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         }
         // The temp file is deleted when this returns: move it now (into run/, next to base/).
         do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: location.path)
+            received = (attributes[.size] as? NSNumber)?.int64Value ?? received
+            let previousTotal = total
+            total = received
+            if let speed = progressSample.finishProgress(received: received, totalChanged: previousTotal != total) {
+                progress?(received, total, speed)
+            }
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: location, to: destination)
             moved = .success(destination)
@@ -467,6 +489,10 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         if !wasCancelled, resumedFrom != nil, !gotBytes, resumeData == nil, ns?.domain == NSURLErrorDomain {
             resumedFrom = nil
             moved = nil
+            received = 0
+            total = nil
+            progressSample = DownloadProgress()
+            progress?(received, total, 0)
             session.downloadTask(with: url).resume()
             return
         }
@@ -478,6 +504,8 @@ final class BaseDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         } else {
             result = moved ?? .failure(BaseInstaller.Failure("下载失败：没有收到文件"))
         }
+        progressTimer?.cancel()
+        progressTimer = nil
         session.finishTasksAndInvalidate()
         let done = completion
         completion = nil

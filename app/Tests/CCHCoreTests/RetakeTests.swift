@@ -61,8 +61,7 @@ final class DataLayoutTests: XCTestCase {
         XCTAssertThrowsError(try DataLayout.prepare(root)) { e in
             guard case .legacyCLI(_, let evidence)? = e as? DataLayout.Refusal else { return XCTFail("\(e)") }
             XCTAssertEqual(evidence, "cc01/instance.env")
-            XCTAssertTrue("\(e)".contains("cchouse-cli"))
-            XCTAssertTrue("\(e)".contains("备份或移走"))
+            XCTAssertEqual("\(e)", "此目录含旧版或未知数据，请移走后重新打开。\n\(root.path)")
             XCTAssertFalse("\(e)".contains("secret"))
         }
         XCTAssertEqual(tree(root), before)
@@ -84,6 +83,7 @@ final class DataLayoutTests: XCTestCase {
         let before = tree(root)
         XCTAssertThrowsError(try DataLayout.prepare(root)) {
             guard case .unmarked? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+            XCTAssertEqual("\($0)", "此目录含旧版或未知数据，请移走后重新打开。\n\(root.path)")
         }
         XCTAssertEqual(tree(root), before)
     }

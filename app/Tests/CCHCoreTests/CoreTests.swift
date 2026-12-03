@@ -267,10 +267,10 @@ final class FolderPolicyTests: XCTestCase {
     let home = "/Users/tester"
 
     func testWarnings() {
-        let data = "/Volumes/elsewhere/cchouse" // keep the data-root rule out of the $HOME cases
-        XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester", home: home, dataRoot: data), .homeDirectory)
-        XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester/", home: home, dataRoot: data), .homeDirectory)
-        XCTAssertEqual(FolderPolicy.warning(for: "/Users", home: home, dataRoot: data), .homeDirectory)
+        let data = "/Volumes/elsewhere/cchouse" // current instance is separate from the default root
+        XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester", home: home, dataRoot: data), .dataDirectory)
+        XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester/", home: home, dataRoot: data), .dataDirectory)
+        XCTAssertEqual(FolderPolicy.warning(for: "/Users", home: home, dataRoot: data), .dataDirectory)
         XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester/.ssh", home: home, dataRoot: data), .sensitive("~/.ssh"))
         XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester/.aws/x", home: home, dataRoot: data), .sensitive("~/.aws"))
         XCTAssertEqual(FolderPolicy.warning(for: "/", home: home, dataRoot: data), .systemRoot)
@@ -279,6 +279,23 @@ final class FolderPolicyTests: XCTestCase {
         XCTAssertEqual(FolderPolicy.warning(for: "/Users/tester", home: home, dataRoot: "/Users/tester/Library/Application Support/cchouse"), .dataDirectory)
         XCTAssertEqual(FolderPolicy.warning(for: "/Users", home: home, dataRoot: "/Users/tester/Library/Application Support/cchouse"), .dataDirectory)
         XCTAssertTrue(FolderPolicy.Warning.dataDirectory.isBlocking)
+    }
+
+    func testGeneratedShareNameReservesSuffixWithinByteLimit() {
+        let maxName = String(repeating: "a", count: 64)
+        let shortName = String(maxName.prefix(62))
+        XCTAssertEqual(FolderPolicy.shareName(for: "/tmp/\(maxName)a", existing: []), maxName)
+        let taken = [maxName] + (2...9).map { "\(shortName)-\($0)" }
+        let deduplicated = FolderPolicy.shareName(for: "/tmp/\(maxName)", existing: taken)
+        XCTAssertEqual(deduplicated, String(maxName.prefix(61)) + "-10")
+        XCTAssertNil(FolderPolicy.validateAlias(deduplicated, existing: taken))
+
+        let unicodePath = "/tmp/" + String(repeating: "文", count: 60) + "📁end"
+        let first = FolderPolicy.shareName(for: unicodePath, existing: [])
+        let second = FolderPolicy.shareName(for: unicodePath, existing: [first])
+        XCTAssertNil(FolderPolicy.validateAlias(first, existing: []))
+        XCTAssertNil(FolderPolicy.validateAlias(second, existing: [first]))
+        XCTAssertTrue(second.hasSuffix("-2"))
     }
 
     func testShareNamesAndMapping() {

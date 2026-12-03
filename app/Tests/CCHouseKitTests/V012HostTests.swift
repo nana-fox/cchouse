@@ -23,7 +23,7 @@ final class V012HostTests: XCTestCase {
     func testAllNewAccountEntryPointsAreGated() throws {
         let root = try source("UI/RootView.swift")
         XCTAssertTrue(root.contains(".disabled(!model.canCreateAccount)"), "sidebar 新建 must be disabled")
-        XCTAssertTrue(root.contains("请先准备运行环境"))
+        XCTAssertTrue(root.contains("准备中…"))
         let delegate = try source("AppDelegate.swift")
         XCTAssertTrue(delegate.contains("item.action == #selector(newAccount) { return model?.canCreateAccount ?? false }"))
         let model = try source("AppModel.swift")
@@ -133,7 +133,7 @@ final class V012HostTests: XCTestCase {
 
     // MARK: vocabulary
 
-    /// User-facing strings say 运行环境 / 账号环境 / 你的 Mac, never 底包 / 客机 / 虚拟机 / 宿主机.
+    /// The reset warning names exactly which files will be erased. General UI uses everyday terminology.
     func testUserFacingVocabulary() throws {
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
         for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".swift") {
@@ -141,6 +141,9 @@ final class V012HostTests: XCTestCase {
             for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
                 for quoted in line.split(separator: "\"").enumerated().filter({ $0.offset % 2 == 1 }).map(\.element) {
                     for bad in ["底包", "客机", "虚拟机", "宿主机"] {
+                        if name == "NodeSheet.swift", bad == "客机", quoted == "将清空客机内所有文件，节点与共享文件夹保留。" {
+                            continue
+                        }
                         XCTAssertFalse(quoted.contains(bad), "\(name): \"\(quoted)\"")
                     }
                 }

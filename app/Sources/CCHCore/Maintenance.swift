@@ -45,9 +45,14 @@ public enum BaseUpgradePolicy {
         public var version: String?
         public var builtAt: Date?
         public var capabilities: Set<GuestCapability>
+        public var diskSHA256: String?
+        public var efiSHA256: String?
 
-        public init(version: String?, builtAt: Date?, capabilities: Set<GuestCapability>) {
+        public init(version: String?, builtAt: Date?, capabilities: Set<GuestCapability>,
+                    diskSHA256: String? = nil, efiSHA256: String? = nil) {
             self.version = version; self.builtAt = builtAt; self.capabilities = capabilities
+            self.diskSHA256 = diskSHA256
+            self.efiSHA256 = efiSHA256
         }
 
         public init(manifest data: Data?) {
@@ -55,6 +60,9 @@ public enum BaseUpgradePolicy {
             version = obj?["version"] as? String
             builtAt = (obj?["built_at"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
             capabilities = BaseManifest.capabilities(data)
+            diskSHA256 = BaseManifest.diskSHA256(in: obj)
+            let efi = obj?["efi"] as? [String: Any]
+            efiSHA256 = (efi?["sha256"] as? String).flatMap(BaseManifest.normalizeSHA256)
         }
     }
 
@@ -63,7 +71,10 @@ public enum BaseUpgradePolicy {
     /// - both base versions are known and the installed one is greater; or
     /// - the account predates `base_version` tracking and the base was built after the account was created.
     public static func isAvailable(account: AccountConfig, base: Base) -> Bool {
-        if !base.capabilities.isSubset(of: account.guestCapabilities) { return true }
+        if let disk = account.baseDiskSHA256.flatMap(BaseManifest.normalizeSHA256), disk == base.diskSHA256 { return false }
+        let capabilities = BaseManifest.clonedCapabilities(account.guestCapabilities, diskHash: account.baseDiskSHA256,
+                                                          version: account.baseVersion)
+        if !base.capabilities.isSubset(of: capabilities) { return true }
         guard let current = base.version else { return false }
         if let mine = account.baseVersion { return current.compare(mine, options: .numeric) == .orderedDescending }
         if let built = base.builtAt { return built > account.createdAt }

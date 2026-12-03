@@ -4,7 +4,7 @@ import XCTest
 @testable import CCHouseKit
 
 /// v0.1.4 UI / flow fixes: #8 (disabled download reason while 高级选项 is folded), #9 (GitHub rate limit),
-/// #10 (sidebar accounts as real buttons), #11 (first-run Claude Code hint), #12 (cancelling the login banner).
+/// #10 (sidebar accounts as real buttons), #11 (first-run Claude Code hint, now frozen off), #12 (cancelling the login banner).
 @MainActor
 final class V014UITests: XCTestCase {
     private func source(_ path: String) throws -> String {
@@ -38,7 +38,7 @@ final class V014UITests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    // MARK: #8 download disabled while 高级选项 is folded
+    // MARK: #8 download disabled while 其他来源 is folded
 
     func testDisabledReasonShowsNextToTheButtonWhenAdvancedIsFolded() {
         let bad = "仅支持 https:// 下载链接"
@@ -64,29 +64,29 @@ final class V014UITests: XCTestCase {
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in }
         setup.url = "http://mirror.example/cchouse-base.tar.zst"
         XCTAssertNotNil(setup.downloadProblem)
-        XCTAssertFalse(setup.needsSource, "高级选项 stays folded for a typed link")
+        XCTAssertFalse(setup.needsSource, "其他来源 stays folded for a typed link")
         XCTAssertEqual(BaseSetupView.foldedProblem(setup.downloadProblem, advancedVisible: false), setup.downloadProblem)
 
         let src = try source("UI/BaseSetupView.swift")
         let form = try XCTUnwrap(src.components(separatedBy: "@ViewBuilder private var form").last?
             .components(separatedBy: "DisclosureGroup(").first)
         XCTAssertTrue(form.contains("Self.foldedProblem("), "reason rendered next to the primary button")
-        XCTAssertTrue(form.contains("restoreButton"), "「恢复官方地址」 next to the primary button")
-        XCTAssertTrue(src.contains("Button(\"恢复官方地址\")"))
+        XCTAssertTrue(form.contains("restoreButton"), "「恢复默认」 next to the primary button")
+        XCTAssertTrue(src.contains("Button(\"恢复默认\")"))
     }
 
     // MARK: #9 GitHub rate limit
 
     func testRateLimitedUpdateRowIsPlainAndOpensReleasePage() throws {
         let page = URL(string: "https://github.com/nana-fox/cchouse/releases")!
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"),
-                       "GitHub 匿名检查次数已用完，请稍后再试")
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前 0.1.4 · 只在点击时访问 GitHub")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "检查次数用完")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前 0.1.4")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(.upToDate("0.1.4"), current: "0.1.4"), "0.1.4 · 已是最新")
         let src = try source("UI/NodeSheet.swift")
         let row = try XCTUnwrap(src.components(separatedBy: "private var updateRow").last?
-            .components(separatedBy: "@State private var showUninstall").first)
+            .components(separatedBy: "private var usageRow").first)
         XCTAssertTrue(row.contains("case .rateLimited(let page)"))
-        XCTAssertTrue(row.contains("Button(\"打开 GitHub 发布页\") { model.maintenance.openReleasePage(page) }"))
+        XCTAssertTrue(row.contains("Button(\"发布页\") { model.maintenance.openReleasePage(page) }"))
     }
 
     // MARK: #10 sidebar accounts in the accessibility tree
@@ -110,7 +110,7 @@ final class V014UITests: XCTestCase {
     }
 
 
-    // MARK: #11 first-run Claude Code hint
+    // MARK: #11 first-run Claude Code hint (frozen off: docs/ux/README.md §4 「终端登录指引条」)
 
     func testFirstRunHintSaysWhatToPress() {
         let hint = ClaudeLoginGuide.firstRun
@@ -120,18 +120,16 @@ final class V014UITests: XCTestCase {
         for word in jargon { XCTAssertFalse(hint.contains(word), word) }
     }
 
-    func testFirstRunHintOnTheReadyPageAndTheTerminal() throws {
+    func testNoLoginGuideOnTheReadyPageOrAboveTheTerminal() throws {
         let sheet = try source("UI/NodeSheet.swift")
         let ready = try XCTUnwrap(sheet.components(separatedBy: "case .ready(let id):").dropFirst().first?
             .components(separatedBy: "private var nodeFields").first)
-        XCTAssertTrue(ready.contains("ClaudeLoginGuide.firstRun"), "新建账号完成页")
+        XCTAssertFalse(ready.contains("ClaudeLoginGuide"), "新建账号完成页: title + two buttons only")
         let tabs = try source("UI/Tabs.swift")
         let terminal = try XCTUnwrap(tabs.components(separatedBy: "struct TerminalTabView: View").last?
             .components(separatedBy: "private struct TerminalDirectoryMenu").first)
-        XCTAssertTrue(terminal.contains("ClaudeLoginGuide.firstRun"), "终端首次引导")
-        XCTAssertTrue(ClaudeLoginGuide.showsInTerminal(loggedIn: false))
-        XCTAssertFalse(ClaudeLoginGuide.showsInTerminal(loggedIn: true))
-        XCTAssertFalse(ClaudeLoginGuide.showsInTerminal(loggedIn: nil), "status not read yet: no hint")
+        XCTAssertFalse(terminal.contains("ClaudeLoginGuide"), "no banner above the terminal")
+        XCTAssertFalse(terminal.contains("内置终端"))
     }
 
     // MARK: #12 cancelling the login banner

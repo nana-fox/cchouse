@@ -1,4 +1,5 @@
 import CCHCore
+import CryptoKit
 import Darwin
 import XCTest
 @testable import CCHouseKit
@@ -15,11 +16,13 @@ private func isolatedStore() throws -> AccountStore {
 }
 
 private func installBase(_ store: AccountStore, disk: String, version: String,
-                         capabilities: [String] = ["share_bind", "netmode_dhcp", "display_scale"], builtAt: String = "2026-11-30T08:00:00Z") throws {
+                         capabilities: [String] = BaseManifest.required.map(\.rawValue).sorted(), builtAt: String = "2026-11-30T08:00:00Z") throws {
     try Data(disk.utf8).write(to: store.paths.baseDisk)
     try Data("efi-\(version)".utf8).write(to: store.paths.baseEFI)
     try JSONSerialization.data(withJSONObject: ["name": "debian13-arm64", "version": version, "built_at": builtAt,
-                                                "capabilities": capabilities]).write(to: store.paths.baseManifest)
+                                                "capabilities": capabilities,
+                                                "disk": ["sha256": fixtureDigest(disk)], "efi": ["sha256": fixtureDigest("efi-\(version)")]] as [String: Any])
+        .write(to: store.paths.baseManifest)
 }
 
 private func readString(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }
@@ -298,6 +301,10 @@ final class UpgradePolicyTests: XCTestCase {
     }
 }
 
+private func fixtureDigest(_ bytes: String) -> String {
+    SHA256.hash(data: Data(bytes.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
 final class UpgradeStoreTests: XCTestCase {
     private let id = AccountID("cc01")!
 
@@ -314,21 +321,149 @@ final class UpgradeStoreTests: XCTestCase {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
         XCTAssertEqual(try store.load(id).baseVersion, "13.20261001.1200")
-        let c = try store.beginUpgrade(id)
+        let c = try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
         XCTAssertEqual(c.baseVersion, "13.20261130.0800")
         XCTAssertEqual(readString(store.paths.disk(id)), "new-disk")
         XCTAssertEqual(readString(store.upgradeOld(id).appendingPathComponent("disk.raw")), "old-disk+login")
-        XCTAssertThrowsError(try store.beginUpgrade(id)) // one at a time
+        XCTAssertThrowsError(try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))) // one at a time
         try store.commitUpgrade(id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.upgradeOld(id).path))
         XCTAssertEqual(readString(store.paths.disk(id)), "new-disk")
         XCTAssertEqual(try store.load(id).baseVersion, "13.20261130.0800")
     }
 
+    func testUpgradeRollbackKeepsBackupAcrossConfigFailure() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
+        let config = store.paths.configFile(id)
+        // The current config remains readable, but even an atomic replacement must fail.
+        XCTAssertEqual(chflags(config.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(config.path, 0) }
+        XCTAssertThrowsError(try store.rollbackUpgrade(id))
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertEqual(readString(store.upgradeOld(id).appendingPathComponent("disk.raw")), "old-disk+login")
+        XCTAssertEqual(chflags(config.path, 0), 0)
+        XCTAssertEqual(AccountStore(paths: store.paths).recoverInterruptedUpgrades().rolledBack, [id])
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertEqual(try store.load(id).baseVersion, "13.20261001.1200")
+    }
+
+    func testResetConfigSaveFailureAndRelaunchKeepOriginal() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let config = store.paths.configFile(id)
+        let before = try Data(contentsOf: config)
+        let beforeEFI = try Data(contentsOf: store.paths.efi(id))
+        let fm = FileManager.default
+        XCTAssertThrowsError(try store.reset(id) { checkpoint in
+            if checkpoint == .beforeConfig {
+                try fm.removeItem(at: config)
+                try fm.createDirectory(at: config, withIntermediateDirectories: false)
+            }
+        })
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), beforeEFI)
+        XCTAssertTrue(store.resetPending(id))
+        try fm.removeItem(at: config)
+        let relaunched = AccountStore(paths: store.paths)
+        XCTAssertEqual(relaunched.recoverInterruptedUpgrades().resetRecovered, [id])
+        XCTAssertEqual(try Data(contentsOf: config), before)
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertFalse(relaunched.resetPending(id))
+    }
+
+    func testResetPreparedCrashRollsBackConfigWithoutInstallingDisks() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let configPath = store.paths.configFile(id)
+        let before = try Data(contentsOf: configPath)
+        let journal = store.resetJournal(id)
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        try before.write(to: journal.appendingPathComponent("config.json"))
+        try Data("prepared".utf8).write(to: journal.appendingPathComponent("state"))
+        var config = try AccountConfig.decode(before)
+        config.baseVersion = "13.20261130.0800"
+        try config.encoded().write(to: configPath)
+        XCTAssertThrowsError(try store.load(id))
+        XCTAssertEqual(AccountStore(paths: store.paths).recoverInterruptedUpgrades().resetRecovered, [id])
+        XCTAssertEqual(try Data(contentsOf: configPath), before)
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+    }
+
+    func testResetCrashBetweenDiskAndEFIRenamesRollsForwardAfterRelaunch() throws {
+        enum Interrupted: Error { case synthetic }
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let oldEFI = try Data(contentsOf: store.paths.efi(id))
+        XCTAssertThrowsError(try store.reset(id) { checkpoint in
+            if checkpoint == .afterDisk { throw Interrupted.synthetic }
+        })
+        let journal = store.resetJournal(id)
+        XCTAssertEqual(readString(journal.appendingPathComponent("old-disk.raw")), "old-disk+login")
+        XCTAssertEqual(readString(store.paths.disk(id)), "new-disk")
+        XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), oldEFI)
+        XCTAssertThrowsError(try store.load(id))
+        let relaunched = AccountStore(paths: store.paths)
+        XCTAssertEqual(relaunched.recoverInterruptedUpgrades().resetRecovered, [id])
+        XCTAssertEqual(readString(store.paths.disk(id)), "new-disk")
+        XCTAssertEqual(readString(store.paths.efi(id)), "efi-13.20261130.0800")
+        XCTAssertEqual(try relaunched.load(id).baseVersion, "13.20261130.0800")
+        XCTAssertFalse(relaunched.resetPending(id))
+        XCTAssertTrue(relaunched.recoverInterruptedUpgrades().resetRecovered.isEmpty)
+    }
+
+    func testUpgradeRollbackCanRetryAfterOnlyTheDiskWasRestored() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
+        let backup = store.upgradeOld(id)
+        let efi = store.paths.efi(id)
+        // The raw replacement succeeds, then the EFI rename fails while both backups still exist.
+        try FileManager.default.removeItem(at: efi)
+        try FileManager.default.createDirectory(at: efi, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try store.rollbackUpgrade(id))
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertEqual(readString(backup.appendingPathComponent("disk.raw")), "old-disk+login")
+        XCTAssertEqual(readString(backup.appendingPathComponent("efi.nvram")), "efi-13.20261001.1200")
+        XCTAssertThrowsError(try store.load(id))
+        try FileManager.default.removeItem(at: efi)
+        XCTAssertEqual(AccountStore(paths: store.paths).recoverInterruptedUpgrades().rolledBack, [id])
+        XCTAssertEqual(try store.load(id).baseVersion, "13.20261001.1200")
+        XCTAssertEqual(readString(efi), "efi-13.20261001.1200")
+    }
+
+    func testUpgradeRelaunchRestoresDiskMovedUnderSwappingMarker() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let old = store.upgradeOld(id)
+        let fm = FileManager.default
+        try fm.createDirectory(at: old, withIntermediateDirectories: false)
+        try fm.copyItem(at: store.paths.configFile(id), to: old.appendingPathComponent("config.json"))
+        try Data("swapping\n".utf8).write(to: old.appendingPathComponent("state"))
+        try fm.moveItem(at: store.paths.disk(id), to: old.appendingPathComponent("disk.raw"))
+        XCTAssertEqual(AccountStore(paths: store.paths).recoverInterruptedUpgrades().rolledBack, [id])
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertEqual(try store.load(id).baseVersion, "13.20261001.1200")
+    }
+
+    func testInterruptedLegacyResetRestoresOldDiskOnLaunch() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let stash = store.paths.accountDir(id).appendingPathComponent(".reset-old")
+        try FileManager.default.createDirectory(at: stash, withIntermediateDirectories: false)
+        try FileManager.default.moveItem(at: store.paths.disk(id), to: stash.appendingPathComponent("disk.raw"))
+        try Data("interrupted reset".utf8).write(to: store.paths.disk(id))
+        let paths = store.paths
+        _ = store.recoverInterruptedUpgrades()
+        XCTAssertEqual(readString(paths.disk(id)), "old-disk+login")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stash.path))
+    }
+
     func testRollbackRestoresOldDiskAndConfig() throws {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        try store.beginUpgrade(id)
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
         let restored = try XCTUnwrap(try store.rollbackUpgrade(id))
         XCTAssertEqual(restored.baseVersion, "13.20261001.1200")
         XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
@@ -340,7 +475,7 @@ final class UpgradeStoreTests: XCTestCase {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
         try store.prepareUpgradeStaging(id)
-        try store.beginUpgrade(id)
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
         XCTAssertEqual(store.recoverInterruptedUpgrades().rolledBack, [id])
         XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.upgradeStaging(id).path))
@@ -351,7 +486,7 @@ final class UpgradeStoreTests: XCTestCase {
     func testPendingUpgradeIsNotLoaded() throws {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        try store.beginUpgrade(id)
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
         XCTAssertEqual(store.upgradeState(id), .swapped)
         XCTAssertThrowsError(try store.load(id)) { XCTAssertTrue("\($0)".contains(".upgrade-old")) }
         XCTAssertTrue(store.loadAllReporting().configs.isEmpty)
@@ -360,7 +495,7 @@ final class UpgradeStoreTests: XCTestCase {
     func testCrashWhileCommittingFinishesTheCommit() throws {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        try store.beginUpgrade(id)
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
         // The restored login was verified and the `committing` mark written, then the app died.
         try Data("committing\n".utf8).write(to: store.upgradeOld(id).appendingPathComponent("state"))
         let r = store.recoverInterruptedUpgrades()
@@ -374,10 +509,10 @@ final class UpgradeStoreTests: XCTestCase {
     func testRollbackFailureIsReportedAndAccountStaysUnloaded() throws {
         let store = try seeded()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        try store.beginUpgrade(id)
+        try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
         try FileManager.default.removeItem(at: store.upgradeOld(id).appendingPathComponent("disk.raw"))
         XCTAssertThrowsError(try store.rollbackUpgrade(id)) {
-            guard case AccountStore.StoreError.rollbackFailed = $0 else { return XCTFail("\($0)") }
+            guard case AccountStore.StoreError.uncertainLegacyRollback = $0 else { return XCTFail("\($0)") }
         }
         let r = store.recoverInterruptedUpgrades()
         XCTAssertEqual(r.failed.map(\.0), [id])
@@ -545,6 +680,8 @@ final class UpgradeMigrationTests: XCTestCase {
         var adopted: AccountConfig?
         var blocked: String?
         var stops = 0
+        var upgradeIsActive = true
+        var upgradeCanChangeDisks = true
         var onStop: (Int) -> Void = { _ in }
 
         func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) { log.append("run"); done(nil) }
@@ -577,9 +714,80 @@ final class UpgradeMigrationTests: XCTestCase {
 
     private func run(_ store: AccountStore, _ host: FakeHost) -> (Result<AccountConfig, Error>, UpgradeMigration) {
         var result: Result<AccountConfig, Error>?
-        let m = UpgradeMigration(store: store, host: host, id: id)
+        let m = UpgradeMigration(store: store, host: host, id: id, confirmedTarget: try! store.upgradeTarget(for: id))
         m.run { result = $0 }
         return (result!, m) // the fake host completes synchronously
+    }
+
+    func testChangedTargetDuringBackupCannotReplaceAccountDisk() throws {
+        for (replacement, version) in [("old-disk", "13.20261001.1200"),
+                                       ("other-new-disk", "13.20261201.1200")] {
+            let store = try seeded()
+            defer { try? FileManager.default.removeItem(at: store.paths.root) }
+            let before = try Data(contentsOf: store.paths.configFile(id))
+            let host = FakeHost()
+            host.onStop = { number in
+                if number == 1 { try! installBase(store, disk: replacement, version: version) }
+            }
+            let (result, _) = run(store, host)
+            XCTAssertThrowsError(try result.get()) {
+                XCTAssertTrue(String(describing: $0).contains("运行环境在备份期间已更换"))
+            }
+            XCTAssertNil(host.adopted)
+            XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+            XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), before)
+            XCTAssertNil(store.upgradeState(id))
+        }
+    }
+
+    func testCancelledOwnerCannotUseALateStopCallback() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let host = FakeHost()
+        var ownerIsCurrent = true
+        host.onStop = { _ in ownerIsCurrent = false }
+        let migration = UpgradeMigration(store: store, host: host, id: id,
+                                         confirmedTarget: try store.upgradeTarget(for: id),
+                                         stillOwnsAccount: { ownerIsCurrent })
+        var result: Result<AccountConfig, Error>?
+        migration.run { result = $0 }
+        XCTAssertThrowsError(try XCTUnwrap(result).get())
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertNil(store.upgradeState(id))
+        XCTAssertNil(host.adopted)
+    }
+
+    func testStopCallbackCannotSwapWhileAHostStillHasAVM() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let host = FakeHost()
+        host.upgradeCanChangeDisks = false
+        let (result, _) = run(store, host)
+        XCTAssertThrowsError(try result.get()) {
+            XCTAssertTrue(String(describing: $0).contains("磁盘未更改"))
+        }
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertNil(store.upgradeState(id))
+        XCTAssertNil(host.adopted)
+    }
+
+    func testRechecksEligibilityEvenWhenTheTargetHashDidNotChange() throws {
+        let store = try seeded()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let host = FakeHost()
+        host.onStop = { number in
+            if number == 1 {
+                var config = try! store.load(self.id)
+                config.baseDiskSHA256 = store.baseInfo.diskSHA256
+                config.baseVersion = store.baseInfo.version
+                try! store.save(config)
+            }
+        }
+        let (result, _) = run(store, host)
+        XCTAssertThrowsError(try result.get())
+        XCTAssertNil(host.adopted)
+        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertNil(store.upgradeState(id))
     }
 
     func testSuccessKeepsNewDiskAndCleansUp() throws {

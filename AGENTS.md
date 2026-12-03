@@ -16,3 +16,10 @@ Apple Silicon Mac 原生多账号 Claude 隔离客户端（SwiftUI/AppKit + Virt
    - **安全边界即刻对抗审**：改动路径策略、网络隔离或 VM 状态机时，立即做一次跨模型对抗审查，不拖到发版前；
    - **发版前两道信息隔离一次性检查**（不带开发记忆）：① 只读代码的跨模型盲审（功能/架构/隐私/安全）；② 禁读代码的陌生人真机演练（从最终 `.dmg` 与 README 起步，附关键截图链）；
    - 无 mock 真组件集成测试（`scripts/m1-gate.sh` + `CCH_HOSTILE=1` 恶劣环境检查）与 GitHub Actions 干净环境 CI 全绿。
+
+## UI 规格与发布硬红线
+1. **先锁矩阵再改 UI**：所有交互与界面真相在 `docs/ux/README.md`（L1 意图与冻结项）、`docs/ux/matrix/*.md|json`（L2 测试生成的全状态矩阵）与 `docs/ux/shots/*.png` + `docs/ux/preview.html`（L3 真实渲染快照）；改 UI/流程必须同步更新矩阵与快照，改冻结默认项须经作者明确批准。
+2. **先复现红灯再修绿**：UI/流程类 bug 必须先落成矩阵不变式、冻结项或离屏布局测试，严禁只在 View 里打临时补丁。
+3. **页面与弹窗文案强分离 + 进度带量纲**：主页面与弹窗按 `surface: .page | .sheet` 分开，主页面禁用「关闭此窗口」类文案；所有下载统一显示 `已下载 / 总量 MB · 速度 MB/s`；准备/下载期间全局禁用 `+ 新建账号` 与 `⌘N`。
+4. **跨模型盲审 P0 / P1 零豁免**：盲审报出的 P0/P1 必须当场修完复审，禁止口头解释绕过或拖到下版。
+5. **唯一发布口 `scripts/release.sh`**：强制清理重编、核验 `CFBundleShortVersionString` + `CCHGitCommit` + 签名，并对最终 DMG 跑「全新空目录 + 上一版旧底包升级」双场景验证留痕后才准发 Release。

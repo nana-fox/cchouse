@@ -259,7 +259,7 @@ final class BaseInstaller: @unchecked Sendable {
         return release
     }
 
-    private func sha256(_ url: URL, progress: ((Double) -> Void)?) throws -> String {
+    func sha256(_ url: URL, progress: ((Double) -> Void)? = nil) throws -> String {
         guard let h = try? FileHandle(forReadingFrom: url) else { throw Failure("无法读取 \(url.lastPathComponent)") }
         defer { try? h.close() }
         let total = max(Double((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)??.int64Value ?? 1), 1)
@@ -278,20 +278,22 @@ final class BaseInstaller: @unchecked Sendable {
 
     /// One atomic swap of `staged` with `base/` (the old base ends up in staging and is deleted with it).
     private func commit(_ staged: URL) throws {
-        try store.ensureLayout()
-        let fm = FileManager.default
-        for name in [Self.diskName, Self.efiName, Self.manifestName] {
-            try? fm.setAttributes([.posixPermissions: name == Self.manifestName ? 0o644 : 0o600],
-                                  ofItemAtPath: staged.appendingPathComponent(name).path)
-        }
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staged.path)
-        let base = paths.baseDir.path
-        if fm.fileExists(atPath: base) {
-            guard renamex_np(staged.path, base, UInt32(RENAME_SWAP)) == 0 else {
-                throw Failure("替换运行环境失败：\(String(cString: strerror(errno)))")
+        try store.baseLock.withLock {
+            try store.ensureLayout()
+            let fm = FileManager.default
+            for name in [Self.diskName, Self.efiName, Self.manifestName] {
+                try? fm.setAttributes([.posixPermissions: name == Self.manifestName ? 0o644 : 0o600],
+                                      ofItemAtPath: staged.appendingPathComponent(name).path)
             }
-        } else {
-            guard rename(staged.path, base) == 0 else { throw Failure("安装运行环境失败：\(String(cString: strerror(errno)))") }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staged.path)
+            let base = paths.baseDir.path
+            if fm.fileExists(atPath: base) {
+                guard renamex_np(staged.path, base, UInt32(RENAME_SWAP)) == 0 else {
+                    throw Failure("替换运行环境失败：\(String(cString: strerror(errno)))")
+                }
+            } else {
+                guard rename(staged.path, base) == 0 else { throw Failure("安装运行环境失败：\(String(cString: strerror(errno)))") }
+            }
         }
     }
 }

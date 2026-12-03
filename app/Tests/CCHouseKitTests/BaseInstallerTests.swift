@@ -34,7 +34,8 @@ final class BaseInstallerTests: XCTestCase {
 
     /// raw (with a hole-friendly zero tail) + efi + manifest in `dir`.
     @discardableResult
-    private func makeBase(in dir: URL, version: String = "0.1.0", capabilities: [String] = ["share_bind", "netmode_dhcp", "display_scale"],
+    private func makeBase(in dir: URL, version: String = "0.1.0",
+                          capabilities: [String] = ["share_bind", "netmode_dhcp", "display_scale", "claude_cache"],
                           lieAboutDisk: Bool = false, disk customDisk: Data? = nil) throws -> Data {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var disk = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 7) })
@@ -71,7 +72,8 @@ final class BaseInstallerTests: XCTestCase {
 
     /// `.tar.zst` with the three files at the archive root (export-release.sh layout).
     private func makeArchive(nested: Bool = false, compress: Bool = true, version: String = "0.1.0",
-                             capabilities: [String] = ["share_bind", "netmode_dhcp", "display_scale"], lieAboutDisk: Bool = false) throws -> URL {
+                             capabilities: [String] = ["share_bind", "netmode_dhcp", "display_scale", "claude_cache"],
+                             lieAboutDisk: Bool = false) throws -> URL {
         let src = work.appendingPathComponent("src-\(UUID().uuidString)")
         let filesDir = nested ? src.appendingPathComponent("cchouse-base") : src
         try makeBase(in: filesDir, version: version, capabilities: capabilities, lieAboutDisk: lieAboutDisk)
@@ -182,11 +184,19 @@ final class BaseInstallerTests: XCTestCase {
 
     func testOldManifestWithoutRequiredCapabilitiesRejected() throws {
         XCTAssertThrowsError(try install(try makeArchive(capabilities: ["share_bind"]))) { e in
-            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale", "netmode_dhcp"]))
+            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale", "netmode_dhcp"]))
         }
-        // v0.1.0-beta bases (no 1x / 2x display scale) are too old for v0.1.1.
+        // v0.1.0-beta bases also lack 1x / 2x display scale.
         XCTAssertThrowsError(try install(try makeArchive(capabilities: ["share_bind", "netmode_dhcp"]))) { e in
-            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale"]))
+            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale"]))
+        }
+        XCTAssertFalse(store.baseAvailable)
+    }
+
+    func testV011BaseWithoutClaudeCacheIsOutdated() throws {
+        let archive = try makeArchive(version: "0.1.1", capabilities: ["share_bind", "netmode_dhcp", "display_scale"])
+        XCTAssertThrowsError(try install(archive)) {
+            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache"]))
         }
         XCTAssertFalse(store.baseAvailable)
     }
@@ -305,7 +315,7 @@ final class BaseInstallerTests: XCTestCase {
         let dir = work.appendingPathComponent("old")
         try makeBase(in: dir, capabilities: [])
         XCTAssertThrowsError(try BaseInstaller(store: store).installDirectory(dir) { _ in }) { e in
-            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale", "netmode_dhcp", "share_bind"]))
+            XCTAssertEqual(e as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale", "netmode_dhcp", "share_bind"]))
         }
         XCTAssertFalse(store.baseAvailable)
     }

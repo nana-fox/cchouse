@@ -134,6 +134,13 @@ final class ClaudeCacheTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: binary(version, in: paths)), raw)
         XCTAssertEqual(try fm.attributesOfItem(atPath: binary(version, in: paths).path)[.posixPermissions] as? Int, 0o755)
         XCTAssertTrue(states.contains { if case .working(_, _, 1?) = $0 { return true }; return false })
+        let downloadDetails = states.compactMap { state -> String? in
+            guard case .working("正在下载 Claude Code", let detail, _) = state else { return nil }
+            return detail
+        }
+        XCTAssertFalse(downloadDetails.isEmpty)
+        XCTAssertTrue(downloadDetails.allSatisfy { $0.contains(" / 1 MB · ") && $0.hasSuffix(" MB/s") },
+                      "\(downloadDetails)")
         XCTAssertEqual(requests, ["/latest", "/\(version)/manifest.json", "/\(version)/manifest.zst.json",
                                   "/\(version)/linux-arm64/claude.zst"])
         try assertNoStaging(in: paths)

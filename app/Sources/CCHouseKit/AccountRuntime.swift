@@ -58,6 +58,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var retryCount = 0
     @Published private(set) var reconnecting = false
     @Published var bootText: String?
+    @Published private(set) var isBindingFixedNode = false
     @Published private(set) var guiReady = false
     @Published private(set) var claude: ClaudeStatus?
     @Published var lastError: String?
@@ -105,7 +106,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var claudeRetry = 0
     private var healthTimer: Timer?
     private var statusTimer: Timer?
-    private var startWaiters: [(Result<Void, Error>) -> Void] = []
+    private var readyVM: UUID?
+    private var startWaiters: [UUID: [(Result<Void, Error>) -> Void]] = [:]
     private var acceptIPChange = false
     /// Set when the exit IP changed: stay paused until the user explicitly retries.
     private var holdForUser = false
@@ -126,43 +128,61 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.xray = XraySupervisor(logURL: store.paths.logsDir(config.id).appendingPathComponent("xray.log"),
                                    pidfile: XraySupervisor.pidfile(runDir: store.paths.runDir, owner: config.id.rawValue))
         super.init()
+    }
+
+    private func wireGuestReady(for readyVM: UUID) {
         guest.onEvent = { [weak self] e in
-            guard let self, self.vmState == .running else { return }
-            if case .guiReady = e { self.guiReady = true; self.bootText = nil; self.flushStartWaiters(.success(())) }
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            if case .guiReady = e {
+                self.guiReady = true
+                self.bootText = nil
+                self.flushStartWaiters(for: readyVM, .success(()))
+            }
             if case .clipboardChanged(let t) = e { self.flushClipboardWaiters(t) }
             self.onGuestEvent?(self, e)
         }
         guest.onConnected = { [weak self] in
-            guard self?.vmState == .running else { return }
-            self?.guestScroll = .unknown // a new guestd may (not) have the uinput op
-            self?.claudeRetry = 0
-            self?.syncGuestClock()
-            self?.sendDisplayScale()
-            self?.refreshClaudeStatus()
-            self?.guest.send(.ping) { r in
-                guard self?.vmState == .running, case .success(let body) = r else { return }
-                // guestd answers: the environment (PTY, control) is usable; don't make callers wait for X11.
-                self?.flushStartWaiters(.success(()))
-                if body["gui_ready"]?.bool == true { self?.guiReady = true; self?.bootText = nil }
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.guestScroll = .unknown
+            self.claudeRetry = 0
+            self.syncGuestClock()
+            self.sendDisplayScale()
+            self.refreshClaudeStatus()
+            self.guest.send(.ping) { [weak self] r in
+                guard let self, self.acceptsReadyVM(readyVM), case .success(let body) = r else { return }
+                if body["gui_ready"]?.bool == true { self.guiReady = true; self.bootText = nil }
+                self.flushStartWaiters(for: readyVM, .success(()))
             }
         }
+    }
+
+    static func acceptsReadyVM(_ readyVM: UUID, current: UUID?, state: VMState) -> Bool {
+        current == readyVM && state == .running
+    }
+
+    private func acceptsReadyVM(_ readyVM: UUID) -> Bool {
+        Self.acceptsReadyVM(readyVM, current: self.readyVM, state: vmState)
     }
 
     // MARK: lifecycle
 
     /// Boots the VM (idempotent). `completion` fires when the guest GUI is ready or start failed.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
-               completion: ((Result<Void, Error>) -> Void)? = nil) {
+               owner: OperationPermit? = nil, completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
-        if let refusal = lifecycleRefusal {
+        if let refusal = lifecycleRefusal(for: owner) {
             completion?(.failure(RuntimeError(refusal)))
             return
         }
-        if let completion {
-            if vmState == .running && guiReady { completion(.success(())); return }
-            startWaiters.append(completion)
+        if vmState == .starting || vmState == .running, let readyVM {
+            if vmState == .running && guiReady { completion?(.success(())) }
+            else if let completion { startWaiters[readyVM, default: []].append(completion) }
+            return
         }
-        guard vmState == .stopped else { return }
+        guard vmState == .stopped, vm == nil else {
+            completion?(.failure(RuntimeError("请等待账号环境停止")))
+            return
+        }
         lastError = nil
         let mode = config.network
         do {
@@ -190,6 +210,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             machine.delegate = self
             gateway = gw
             vm = machine
+            let readyVM = UUID()
+            self.readyVM = readyVM
+            if let completion { startWaiters[readyVM, default: []].append(completion) }
             bootedMode = mode
             vmState = .starting
             netGate.open()
@@ -211,13 +234,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     guard let self else { return }
                     self.vmState = state
                     self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
+                    self.wireGuestReady(for: readyVM)
                     self.guest.attach(to: machine)
                     self.startTimers()
                     // Readiness normally arrives when guestd answers; don't hang forever if it is absent.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-                        guard let self, self.vm === machine, self.vmState == .running, !self.guiReady else { return }
+                        guard let self, self.acceptsReadyVM(readyVM), !self.guiReady else { return }
                         self.bootText = nil
-                        self.flushStartWaiters(.success(()))
+                        self.flushStartWaiters(for: readyVM, .success(()))
                     }
                 case .finishStop:
                     self?.finishStopping(machine)
@@ -231,6 +255,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
         } catch {
             teardown(error: "\(error)")
+            completion?(.failure(error))
         }
     }
 
@@ -239,9 +264,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Refused (false, `completion` never fires) while 升级环境 owns the VM, unless `force` (app quit:
     /// the persisted upgrade mark rolls the account back at next launch).
     @discardableResult
-    func stop(force: Bool = false, completion: (() -> Void)? = nil) -> Bool {
+    func stop(force: Bool = false, immediate: Bool = false, owner: OperationPermit? = nil,
+              completion: (() -> Void)? = nil) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
-        if !force, upgrading != nil, !upgradeCall { return false }
+        if force {
+            operation = nil
+            isBindingFixedNode = false
+        } else if owner != operation {
+            return false
+        }
         if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
         var next = vmState
         guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
@@ -255,6 +286,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         // VZ cannot stop a machine during its start operation. The start callback above owns its
         // cancellation and retains the instance until it can stop or has failed to start.
         if disposition == .waitForStart { return true }
+        if immediate {
+            finishStopping(machine)
+            return true
+        }
         if machine.canRequestStop {
             try? machine.requestStop()
         }
@@ -277,8 +312,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, self.vm === target, self.vmState == .stopping else { return }
-                            if !failed { self.teardown(error: nil) }
-                            else { self.retryStopping(target) }
+                            if !failed && (target.state == .stopped || target.state == .error) {
+                                self.teardown(error: nil)
+                            } else {
+                                self.retryStopping(target)
+                            }
                         }
                     }
                 }
@@ -294,23 +332,81 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Callers of `stop` waiting for the teardown of the current VM.
     private var stopWaiters: [() -> Void] = []
 
-    func restart() {
-        guard lifecycleRefusal == nil else { return }
-        stop { [weak self] in self?.start() }
+    enum OperationKind: Equatable {
+        case restart, reset, upgrade, bind, delete
+
+        var status: String {
+            switch self {
+            case .restart: return "正在重启账号环境"
+            case .reset: return "正在重置账号环境"
+            case .upgrade: return "正在升级环境，请等待完成后再操作"
+            case .bind: return "正在切换到固定节点…"
+            case .delete: return "正在删除账号"
+            }
+        }
     }
 
-    /// Why start / stop / restart / node changes are refused right now (nil: allowed). While 升级环境
-    /// runs only the migration itself (`upgradeCall`) drives the VM; after a failed rollback the account
-    /// stays blocked until the next launch retries the recovery.
-    var lifecycleRefusal: String? {
+    struct OperationPermit: Equatable {
+        let kind: OperationKind
+        fileprivate let nonce = UUID()
+    }
+
+    @Published private(set) var operation: OperationPermit?
+    var isResetting: Bool { operation?.kind == .reset }
+
+    func beginOperation(_ kind: OperationKind) -> OperationPermit? {
+        guard lifecycleRefusal == nil else { return nil }
+        let permit = OperationPermit(kind: kind)
+        operation = permit
+        return permit
+    }
+
+    func finishOperation(_ permit: OperationPermit) {
+        if operation == permit { operation = nil }
+    }
+
+    func requireStopped(_ permit: OperationPermit) throws {
+        guard operation == permit, vm == nil, vmState == .stopped else {
+            throw RuntimeError("账号环境尚未停止，磁盘未更改")
+        }
+    }
+
+    /// Holds the account from the stop request through the caller's final start callback or error.
+    /// A callback cancelled by app quit has no authority even if a new operation starts later.
+    @discardableResult
+    func runStoppedOperation(_ kind: OperationKind, requestStop: ((@escaping () -> Void) -> Void)? = nil,
+                             onFailure: @escaping (Error) -> Void,
+                             perform: @escaping (OperationPermit) throws -> Void) -> Bool {
+        guard let permit = beginOperation(kind) else { return false }
+        var awaitingStop = true
+        let stopped = { [weak self] in
+            guard let self, awaitingStop, self.operation == permit else { return }
+            awaitingStop = false
+            do {
+                try self.requireStopped(permit)
+                try perform(permit)
+            } catch {
+                self.finishOperation(permit)
+                onFailure(error)
+            }
+        }
+        if let requestStop { requestStop(stopped) }
+        else { stop(owner: permit, completion: stopped) }
+        return true
+    }
+
+    var lifecycleRefusal: String? { lifecycleRefusal(for: nil) }
+
+    private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if let lifecycleBlock { return lifecycleBlock }
-        if upgrading != nil && !upgradeCall { return "正在升级环境，请等待完成后再操作" }
+        if store.resetPending(id) { return "正在恢复账号环境，请重启 cchouse" }
+        if store.bindingPending(id) { return "节点绑定尚未恢复，请重启 cchouse" }
+        if owner != operation { return operation?.kind.status ?? "账号操作已取消" }
         return nil
     }
+
     /// Set when an upgrade rollback failed (the disk under the account is not trustworthy).
     private(set) var lifecycleBlock: String?
-    /// True only while an UpgradeHost method is calling into start / stop.
-    private var upgradeCall = false
 
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         let which = ObjectIdentifier(virtualMachine)
@@ -336,6 +432,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Releases VM, gateway (after the VM — it owns the guest fd) and Xray.
     private func teardown(error: String?) {
+        let stoppedVM = readyVM
+        readyVM = nil
         healthTimer?.invalidate(); statusTimer?.invalidate()
         guest.close()
         terminal.close()
@@ -358,7 +456,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         holdForUser = false
         acceptIPChange = false
         if let error { lastError = error }
-        flushStartWaiters(error.map { .failure(RuntimeError($0)) } ?? .failure(RuntimeError("已关机")))
+        if let stoppedVM {
+            flushStartWaiters(for: stoppedVM, error.map { .failure(RuntimeError($0)) } ?? .failure(RuntimeError("已关机")))
+        }
         // Last: a waiter may start the next VM (restart).
         let stopped = stopWaiters
         stopWaiters.removeAll()
@@ -401,9 +501,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         reconnectNow(userInitiated: false)
     }
 
-    private func flushStartWaiters(_ r: Result<Void, Error>) {
-        let w = startWaiters
-        startWaiters.removeAll()
+    private func flushStartWaiters(for instance: UUID, _ r: Result<Void, Error>) {
+        let w = startWaiters.removeValue(forKey: instance) ?? []
         w.forEach { $0(r) }
     }
 
@@ -558,41 +657,97 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         waiters.forEach { $0(text) }
     }
 
-    /// Node set from the sheet (replace / configure / upgrade): persist, then reconnect.
-    /// - fixed_node → fixed_node and offline → fixed_node: hot (atomic revoke via pause + set_proxy;
-    ///   an offline VM already has the paused gateway as its only NIC).
-    /// - host_direct → fixed_node: the NIC type changes, so the VM restarts; the lock is persisted first.
-    /// The store refuses any other transition (one-way lock).
-    /// `restarted` fires only for the host_direct upgrade, once the VM is back (or failed to boot).
+    static let fixedNodeBindingStatus = "正在切换到固定节点…"
+
+    var willRestartWhenApplyingNode: Bool { vmState == .running && bootedMode == .hostDirect }
+
+    var canApplyNodeBinding: Bool {
+        mode != .hostDirect || vmState == .stopped || willRestartWhenApplyingNode
+    }
+
+    /// The fixed-node commit only runs from the stop acknowledgement. A failed detach still requests
+    /// an immediate hard stop and deliberately discards the commit.
+    static func stopForFixedNodeBinding(detach: () -> Bool, hardStop: (@escaping () -> Void) -> Void,
+                                        afterStop: @escaping () -> Void) throws {
+        guard detach() else {
+            hardStop({})
+            throw RuntimeError("未能断开本机网络，已请求关机。请关机后重试绑定")
+        }
+        hardStop(afterStop)
+    }
+
+    /// Running NAT guests must disconnect and stop before the new mode can become visible or durable.
+    /// Offline and fixed-node guests already use the only allowed gateway NIC.
     func applyNewNode(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?,
                       restarted: ((Result<Void, Error>) -> Void)? = nil) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
-        try store.ensureLayout()
-        var c = config
-        let from = c.network
-        guard NetworkMode.canTransition(from: from, to: .fixedNode) else { throw AccountStore.StoreError.illegalTransition(from: from, to: .fixedNode) }
-        c.network = .fixedNode
-        c.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
-        c.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
-        try store.secrets.save(secret, for: id)
-        do { try store.save(c) } catch {
-            if from != .fixedNode { store.secrets.delete(id) } // no orphan secret for a non-fixed account
-            throw error
+        guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定固定节点") }
+        guard NetworkMode.canTransition(from: mode, to: .fixedNode) else {
+            throw AccountStore.StoreError.illegalTransition(from: mode, to: .fixedNode)
         }
-        config = c
-        guard vmState == .running || vmState == .starting else { return }
-        if bootedMode == .hostDirect {
-            let label = "正在重启 \(c.displayName) 并锁定零直连…"
-            bootText = label
-            stop { [weak self] in self?.start(bootText: label, completion: restarted) }
+        guard let permit = beginOperation(.bind) else { throw RuntimeError("账号正在执行其他操作") }
+        var waitsForNewVM = false
+        defer { if !waitsForNewVM { finishOperation(permit) } }
+        if willRestartWhenApplyingNode {
+            guard let machine = vm else { throw RuntimeError("未找到正在运行的账号环境") }
+            waitsForNewVM = true
+            isBindingFixedNode = true
+            bootText = Self.fixedNodeBindingStatus
+            do {
+                try Self.stopForFixedNodeBinding(detach: {
+                    let devices = machine.networkDevices
+                    for device in devices { device.attachment = nil }
+                    return !devices.isEmpty && devices.allSatisfy { $0.attachment == nil }
+                }, hardStop: { finished in
+                    stop(immediate: true, owner: permit, completion: finished)
+                }, afterStop: { [weak self] in
+                    guard let self, self.operation == permit else { return }
+                    self.isBindingFixedNode = false
+                    do {
+                        try self.requireStopped(permit)
+                        try self.persistNodeBinding(secret: secret, node: node, probe: probe)
+                        self.start(bootText: Self.fixedNodeBindingStatus, owner: permit) { [weak self] result in
+                            guard let self, self.operation == permit else { return }
+                            self.finishOperation(permit)
+                            restarted?(result)
+                        }
+                    } catch {
+                        self.finishOperation(permit)
+                        restarted?(.failure(error))
+                    }
+                })
+            } catch {
+                waitsForNewVM = false
+                isBindingFixedNode = false
+                bootText = nil
+                throw error
+            }
             return
         }
-        // offline → fixed_node: same single gateway NIC; from now on it is a fixed-node VM.
+
+        try persistNodeBinding(secret: secret, node: node, probe: probe)
+        guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
         pauseNetwork()
         retryCount = 0
         holdForUser = false
         connectNetwork(secret: secret, userInitiated: true)
+    }
+
+    private func persistNodeBinding(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?) throws {
+        try store.ensureLayout()
+        var updated = config
+        let from = updated.network
+        updated.network = .fixedNode
+        updated.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
+        updated.lastProbe = probe.map { .init(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
+        if from == .fixedNode {
+            try store.secrets.save(secret, for: id)
+            try store.save(updated)
+        } else {
+            try store.bindFixedNode(updated, secret: secret)
+        }
+        config = updated
     }
 
     private func recordProbe(_ p: ProxyProbe.Result) {
@@ -776,15 +931,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 }
 
 extension AccountRuntime: UpgradeHost {
+    var upgradeIsActive: Bool { operation?.kind == .upgrade }
+    var upgradeCanChangeDisks: Bool { upgradeIsActive && vm == nil && vmState == .stopped }
+
     func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) {
+        guard let permit = operation, permit.kind == .upgrade else { return done(RuntimeError("升级已取消")) }
         if vmState == .running && guest.isConnected { return done(nil) }
-        upgradeCall = true
-        defer { upgradeCall = false }
         if vmState == .stopping {
-            stop { [weak self] in self?.upgradeEnsureRunning(done) }
+            stop(owner: permit) { [weak self] in self?.upgradeEnsureRunning(done) }
             return
         }
-        start(bootText: "正在启动 \(config.displayName)…") { r in
+        start(bootText: "正在启动 \(config.displayName)…", owner: permit) { r in
             if case .failure(let e) = r { done(e) } else { done(nil) }
         }
     }
@@ -796,14 +953,13 @@ extension AccountRuntime: UpgradeHost {
     }
 
     func upgradeExec(_ cmd: [String], timeout: TimeInterval, _ done: @escaping (Result<Int, Error>) -> Void) {
-        guard let vm, vmState == .running else { return done(.failure(RuntimeError("账号环境未运行"))) }
+        guard let vm, vmState == .running, upgradeIsActive else { return done(.failure(RuntimeError("账号环境未运行"))) }
         GuestExec.run(vm, cmd: cmd, timeout: timeout, done)
     }
 
     func upgradeStop(_ done: @escaping () -> Void) {
-        upgradeCall = true
-        defer { upgradeCall = false }
-        stop(completion: done)
+        guard let permit = operation, permit.kind == .upgrade else { done(); return }
+        stop(owner: permit, completion: done)
     }
 
     func upgradeAdopt(_ c: AccountConfig) { config = c }

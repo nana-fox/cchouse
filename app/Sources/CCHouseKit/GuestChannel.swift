@@ -97,6 +97,7 @@ final class GuestChannel {
     private var nextID = 1
     private var pending: [String: (Result<Body, Error>) -> Void] = [:]
     private weak var vm: VZVirtualMachine?
+    private var attachment = UUID()
     private var closed = false
 
     var onEvent: ((GuestProtocol.Event) -> Void)?
@@ -111,19 +112,23 @@ final class GuestChannel {
     /// Starts (re)connecting; called on main once the VM is running.
     func attach(to vm: VZVirtualMachine) {
         self.vm = vm
+        attachment = UUID()
         closed = false
-        dial()
+        dial(for: attachment)
     }
 
-    private func dial() {
-        guard !closed, let vm else { return }
+    private func dial(for attachment: UUID) {
+        guard !closed, self.attachment == attachment, let vm else { return }
         Vsock.connectRetrying(vm, port: VsockPort.control) { [weak self] r in
-            guard let self, !self.closed else { return }
+            guard let self, !self.closed, self.attachment == attachment, self.vm === vm else {
+                if case .success(let stale) = r { stale.close() }
+                return
+            }
             switch r {
             case .success(let conn): self.adopt(conn)
             case .failure:
                 if vm.state == .running {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.dial() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.dial(for: attachment) }
                 }
             }
         }
@@ -136,6 +141,7 @@ final class GuestChannel {
         splitter = LineSplitter()
         isConnected = true
         let fd = conn.fileDescriptor
+        let attachment = self.attachment
         writer = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.guest.write")
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         readHandle = handle
@@ -146,10 +152,10 @@ final class GuestChannel {
             // pinning a core and piling blocks onto the main queue.
             if data.isEmpty { h.readabilityHandler = nil }
             DispatchQueue.main.async {
-                guard let self, self.connection === conn else { return }
+                guard let self, self.attachment == attachment, self.connection === conn else { return }
                 if data.isEmpty {
                     self.dropConnection()
-                    if !self.closed { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.dial() } }
+                    if !self.closed { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.dial(for: attachment) } }
                     return
                 }
                 for line in self.splitter.feed(data) { self.handle(line) }
@@ -187,6 +193,8 @@ final class GuestChannel {
 
     func close() {
         closed = true
+        attachment = UUID()
+        vm = nil
         dropConnection()
     }
 

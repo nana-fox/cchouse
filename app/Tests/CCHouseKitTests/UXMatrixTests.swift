@@ -1,0 +1,338 @@
+import CCHCore
+import Darwin
+import XCTest
+@testable import CCHouseKit
+
+private struct SetupRow: Encodable {
+    let id: String
+    let snapshot: SetupSnapshot
+    let spec: SetupScreenSpec
+
+    init(id: String, snapshot: SetupSnapshot) {
+        self.id = id
+        self.snapshot = snapshot
+        self.spec = .derive(snapshot)
+    }
+}
+
+private struct NodeRow: Encodable {
+    let flavor: String
+    let netMode: NetworkMode
+    let phase: String
+    let willRestart: Bool
+    let spec: NodeSheetSpec
+}
+
+private enum UXMatrix {
+    static var setup: [SetupRow] {
+        Surface.allCases.flatMap { surface in
+            // Visit every combination, including overlapping work and transient model updates.
+            (0..<1024).map { flags in
+                func has(_ bit: Int) -> Bool { flags & (1 << bit) != 0 }
+                return SetupRow(id: "\(surface.rawValue)-\(flags)", snapshot: .init(
+                    baseAvailable: has(0), baseOutdated: has(1), baseUpdateAvailable: has(2),
+                    claudeInstalled: has(3), claudeDeferred: has(4), setupWorking: has(5),
+                    claudeWorking: has(6), hasDownloadProblem: has(7),
+                    runtimeRequested: has(8), baseFailed: has(9), surface: surface
+                ))
+            }
+        }
+    }
+
+    static var node: [NodeRow] {
+        let flavors: [(String, NodeWizard.Flavor)] = [
+            ("new", .new), ("replace", .replace), ("upgrade", .upgrade), ("configure", .configure),
+        ]
+        let phases: [(String, NodeWizard.Phase)] = [
+            ("edit", .edit), ("checking", .checking), ("failed", .failed("检查失败")),
+            ("passed", .passed), ("building", .building(0.5, "正在创建")),
+            ("ready", .ready(AccountID("example")!)),
+        ]
+        return flavors.flatMap { flavorName, flavor in
+            NodeSheetSpec.modeOrder.flatMap { mode in
+                phases.flatMap { phaseName, phase in
+                    let restartStates = flavor == .upgrade && phase == .passed ? [false, true] : [false]
+                    return restartStates.map { willRestart in
+                        NodeRow(flavor: flavorName, netMode: mode, phase: phaseName, willRestart: willRestart,
+                                spec: .derive(.init(flavor: flavor, netMode: mode, phase: phase, willRestart: willRestart)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+final class UXMatrixTests: XCTestCase {
+    func testSetupMatrix() throws {
+        let rows = UXMatrix.setup
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        // Keep one line per state so a golden diff identifies the exact input that changed.
+        let json = try rows.map { "  " + String(decoding: try encoder.encode($0), as: UTF8.self) }
+        try assertGolden("setup.json", "[\n" + json.joined(separator: ",\n") + "\n]\n")
+
+        var markdown = """
+        # 运行环境准备矩阵
+
+        由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
+
+        | 状态 | 有底包 | 过旧 | 可更新 | Claude 已安装 | 暂缓 | 底包工作中 | Claude 工作中 | 下载设置有误 | 由运行环境入口打开 | 底包失败 | 标题 | 显示 Claude 下载 | 默认下载按钮 | 自动动作 | 新建账号可用（欢迎页 / 侧栏 / ⌘N） |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+
+        """
+        for row in rows {
+            let s = row.snapshot
+            let spec = row.spec
+            let input = [s.baseAvailable, s.baseOutdated, s.baseUpdateAvailable, s.claudeInstalled, s.claudeDeferred,
+                         s.setupWorking, s.claudeWorking, s.hasDownloadProblem, s.runtimeRequested, s.baseFailed].map(bit)
+            let output = [spec.title, bit(spec.claudeStep), spec.downloadTitle,
+                          spec.autoAction.rawValue, bit(spec.newAccountEnabled)]
+            markdown += "| " + ([row.id] + input + output).joined(separator: " | ") + " |\n"
+        }
+        try assertGolden("setup.md", markdown)
+    }
+
+    func testNodeSheetMatrix() throws {
+        struct Matrix: Encodable {
+            let defaultNetMode = NodeSheetSpec.defaultNetMode
+            let modeOptions = NodeSheetSpec.modeOptions
+            let rows: [NodeRow]
+        }
+        let rows = UXMatrix.node
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let json = try encoder.encode(Matrix(rows: rows))
+        try assertGolden("node-sheet.json", String(decoding: json, as: UTF8.self) + "\n")
+
+        let options = NodeSheetSpec.modeOptions.map(\.title).joined(separator: " → ")
+        var markdown = """
+        # 节点向导矩阵
+
+        由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
+
+        | 用途 | 网络模式 | 阶段 | 会重启 | 标题 | 显示模式选择 | 提示 | 确认按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+
+        """
+        for row in rows {
+            let spec = row.spec
+            let columns = [row.flavor, row.netMode.rawValue, row.phase, bit(row.willRestart), spec.title, bit(spec.showModePicker),
+                           spec.warning ?? "—", spec.applyTitle ?? "—", spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
+            markdown += "| " + columns.joined(separator: " | ") + " |\n"
+        }
+        try assertGolden("node-sheet.md", markdown)
+    }
+
+    @MainActor func testAccountOperationMatrix() throws {
+        struct Row: Encodable {
+            let operation: String
+            let status: String
+            let canBeginAnotherOperation: Bool
+        }
+        let root = URL(fileURLWithPath: "/tmp/cch-ops-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        try store.prepareDirectories()
+        let id = AccountID("ops")!
+        let config = AccountConfig(id: id, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        let runtime = AccountRuntime(config: config, store: store)
+        var rows = [Row(operation: "空闲", status: runtime.lifecycleRefusal ?? "—",
+                        canBeginAnotherOperation: runtime.lifecycleRefusal == nil)]
+        let actions: [(String, AccountRuntime.OperationKind)] = [
+            ("重启", .restart), ("重置", .reset), ("升级", .upgrade), ("绑定固定节点", .bind),
+        ]
+        for (name, action) in actions {
+            let permit = try XCTUnwrap(runtime.beginOperation(action))
+            rows.append(Row(operation: name, status: runtime.lifecycleRefusal ?? "—",
+                            canBeginAnotherOperation: runtime.lifecycleRefusal == nil))
+            runtime.finishOperation(permit)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try assertGolden("account-operation.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
+        let header = "# 账号操作互斥\n\n| 正在进行 | 界面状态 | 可开始其他账号操作 |\n| --- | --- | --- |\n"
+        try assertGolden("account-operation.md", header + rows.map {
+            "| \($0.operation) | \($0.status) | \(bit($0.canBeginAnotherOperation)) |\n"
+        }.joined())
+    }
+
+    @MainActor func testNodeBindingTransitionMatrix() throws {
+        struct Row: Encodable {
+            let state: String
+            let status: String
+            let fixedNodePublished: Bool
+        }
+        let switching = AccountRuntime.fixedNodeBindingStatus
+        let rows = [
+            Row(state: "拆除 NAT 网卡", status: switching, fixedNodePublished: false),
+            Row(state: "等待旧环境硬停确认", status: switching, fixedNodePublished: false),
+            Row(state: "旧环境已停止，保存后启动", status: switching, fixedNodePublished: true),
+        ]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try assertGolden("node-binding.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
+        let header = "# 本机网络切换到固定节点\n\n| 状态 | 界面状态 | 已发布固定节点 |\n| --- | --- | --- |\n"
+        try assertGolden("node-binding.md", header + rows.map {
+            "| \($0.state) | \($0.status) | \(bit($0.fixedNodePublished)) |\n"
+        }.joined())
+    }
+
+    @MainActor func testConfirmationCopyMatrix() throws {
+        struct Row: Encodable {
+            let surface: String
+            let message: String
+        }
+        let rows = [
+            Row(surface: "重置环境", message: DialogsModifier.resetMessage),
+            Row(surface: "升级环境", message: DialogsModifier.upgradeMessage),
+            Row(surface: "选择共享文件夹", message: AppModel.folderChooserAccessMessage),
+        ]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try assertGolden("confirmations.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
+
+        let header = "# 操作确认文案\n\n由 UXMatrixTests 生成。\n\n| 界面 | 文案 |\n| --- | --- |\n"
+        let lines = rows.map { "| \($0.surface) | \($0.message) |" }
+        try assertGolden("confirmations.md", header + lines.joined(separator: "\n") + "\n")
+    }
+
+    private func bit(_ value: Bool) -> String { value ? "1" : "0" }
+
+    private func assertGolden(_ name: String, _ contents: String) throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../docs/ux/matrix").standardizedFileURL
+        let url = directory.appendingPathComponent(name)
+        let generated = Data(contents.utf8)
+        if ProcessInfo.processInfo.environment["CCH_UPDATE_GOLDEN"] == "1" {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try generated.write(to: url, options: .atomic)
+        } else {
+            let expected = try XCTUnwrap(try? Data(contentsOf: url), "缺少 \(name)，请使用 CCH_UPDATE_GOLDEN=1 生成")
+            XCTAssertTrue(expected == generated, "\(name) 与当前规格不同，请检查后使用 CCH_UPDATE_GOLDEN=1 更新")
+        }
+    }
+}
+
+final class UXInvariantTests: XCTestCase {
+    func testSetupInvariantsAcrossMatrix() throws {
+        for row in UXMatrix.setup {
+            let snapshot = row.snapshot
+            let spec = row.spec
+            let copy = try encodedSpec(spec)
+            XCTAssertNil(copy["intro"], row.id)
+            XCTAssertNil(copy["firstSetup"], row.id)
+            XCTAssertNil(copy["progressFootnote"], row.id)
+            if snapshot.surface == .page {
+                for text in copy.values.compactMap({ $0 as? String }) {
+                    XCTAssertFalse(text.contains("关闭此窗口") || text.contains("关闭窗口"), row.id)
+                }
+            }
+            let baseNeedsSetup = !snapshot.baseAvailable || snapshot.baseOutdated
+            let canCreate = !baseNeedsSetup && !snapshot.setupWorking && !snapshot.claudeWorking
+            XCTAssertEqual(spec.newAccountEnabled, canCreate, row.id)
+            XCTAssertEqual(AppModel.canCreateAccount(baseNeedsSetup: baseNeedsSetup,
+                                                     baseWorking: snapshot.setupWorking,
+                                                     claudeWorking: snapshot.claudeWorking), canCreate, row.id)
+            if snapshot.baseOutdated {
+                XCTAssertFalse(spec.claudeStep, row.id)
+                XCTAssertNotEqual(spec.autoAction, .downloadClaude, row.id)
+                XCTAssertEqual(spec.title, "需要更新运行环境", row.id)
+                XCTAssertEqual(spec.downloadTitle, "更新", row.id)
+            } else if !snapshot.baseAvailable || spec.claudeStep {
+                XCTAssertEqual(spec.title, "正在准备 cchouse", row.id)
+                XCTAssertEqual(spec.downloadTitle, "下载", row.id)
+            } else if snapshot.baseUpdateAvailable || (snapshot.surface == .sheet && (snapshot.runtimeRequested || snapshot.baseFailed)) {
+                XCTAssertEqual(spec.title, "更新运行环境", row.id)
+                XCTAssertEqual(spec.downloadTitle, "更新", row.id)
+            }
+
+            let autoDownloadBase = snapshot.surface == .page && !snapshot.baseAvailable
+                && !snapshot.hasDownloadProblem && !snapshot.setupWorking && !snapshot.baseFailed
+            XCTAssertEqual(spec.autoAction == .downloadBase, autoDownloadBase, row.id)
+            let autoDownloadClaude = snapshot.surface == .page && !baseNeedsSetup
+                && !snapshot.claudeInstalled && !snapshot.claudeDeferred
+                && !snapshot.setupWorking && !snapshot.claudeWorking
+            XCTAssertEqual(spec.autoAction == .downloadClaude, autoDownloadClaude, row.id)
+            if snapshot.surface == .sheet {
+                XCTAssertEqual(spec.autoAction, .none, row.id)
+                if snapshot.runtimeRequested || snapshot.baseFailed {
+                    XCTAssertFalse(spec.claudeStep, row.id)
+                }
+            }
+        }
+    }
+
+    func testSetupButtonsUseShortLabels() throws {
+        let fresh = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-0" }).spec
+        let claude = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1" }).spec
+        let update = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-3" }).spec
+        XCTAssertEqual(fresh.primaryTitle(resumable: false, failed: false), "下载")
+        XCTAssertEqual(fresh.primaryTitle(resumable: true, failed: false), "继续")
+        XCTAssertEqual(update.primaryTitle(resumable: false, failed: false), "更新")
+        XCTAssertEqual(update.primaryTitle(resumable: true, failed: true), "继续")
+        XCTAssertEqual(update.primaryTitle(resumable: false, failed: true), "重试")
+        XCTAssertEqual(claude.primaryTitle(resumable: false, failed: true), "重试")
+        XCTAssertEqual(SetupScreenSpec.cancelTitle, "取消")
+        XCTAssertEqual(SetupScreenSpec.laterTitle, "稍后")
+    }
+
+    func testNodeSheetCopyAcrossMatrix() throws {
+        let titles = ["new": "新建账号", "replace": "更换节点", "upgrade": "绑定固定节点", "configure": "绑定固定节点"]
+        let lockWarning = "绑定后单向锁定，无法切回本机网络。"
+        let warnings = ["replace": "更换地区可能触发风控", "upgrade": lockWarning,
+                        "configure": "绑定后单向锁定，无法切回离线或本机网络。"]
+        for row in UXMatrix.node {
+            let spec = row.spec
+            let id = "\(row.flavor)/\(row.netMode.rawValue)/\(row.phase)"
+            XCTAssertEqual(spec.title, titles[row.flavor], id)
+            let bindsExisting = row.flavor == "upgrade" || row.flavor == "configure"
+            let warns = row.phase == "edit" || (row.phase == "passed" && bindsExisting)
+            XCTAssertEqual(spec.warning, warns ? warnings[row.flavor] : nil, id)
+            let apply = ["new": "创建", "replace": "应用", "configure": "绑定",
+                         "upgrade": row.willRestart ? "重启并绑定" : "绑定"]
+            XCTAssertEqual(spec.applyTitle, row.phase == "passed" ? apply[row.flavor] : nil, id)
+            XCTAssertEqual(spec.showModePicker, row.flavor == "new" && row.phase == "edit", id)
+            if row.phase == "ready" {
+                let copy = try encodedSpec(spec)
+                XCTAssertNil(copy["readyBody"], id)
+                XCTAssertNil(copy["readyLoginGuide"], id)
+                XCTAssertEqual(spec.readyPrimaryTitle, row.netMode == .offline ? "完成" : "登录 Claude", id)
+                XCTAssertEqual(spec.readySecondaryTitle, "添加文件夹…", id)
+                if row.netMode == .offline {
+                    for text in copy.values.compactMap({ $0 as? String }) {
+                        XCTAssertFalse(text.contains("登录"), id)
+                    }
+                }
+            } else {
+                XCTAssertNil(spec.readyPrimaryTitle, id)
+                XCTAssertNil(spec.readySecondaryTitle, id)
+            }
+        }
+    }
+
+    private func encodedSpec(_ spec: some Encodable) throws -> [String: Any] {
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(spec))
+        return try XCTUnwrap(json as? [String: Any])
+    }
+
+    @MainActor func testFrozenDefaults() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cch-ux-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try AppModel(paths: CCHPaths(root: root))
+        defer { model.shutdownControl() }
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+
+        XCTAssertEqual(wizard.netMode, .fixedNode)
+        XCTAssertEqual(NodeSheetSpec.defaultNetMode, .fixedNode)
+        XCTAssertEqual(NodeSheetSpec.modeOrder, [.fixedNode, .hostDirect, .offline])
+        XCTAssertEqual(NodeSheetSpec.modeOptions.map(\.title), ["固定节点", "本机网络", "离线"])
+        let fresh = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-0" }).spec
+        let claude = try XCTUnwrap(UXMatrix.setup.first { $0.id == "page-1" }).spec
+        XCTAssertEqual(fresh.title, "正在准备 cchouse")
+        XCTAssertEqual(claude.title, fresh.title)
+        XCTAssertEqual(fresh.autoAction, .downloadBase)
+        XCTAssertEqual(claude.autoAction, .downloadClaude)
+        XCTAssertEqual(BaseManifest.required, [.shareBind, .netmodeDHCP, .displayScale, .claudeCache])
+    }
+}

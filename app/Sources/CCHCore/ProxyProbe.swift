@@ -133,9 +133,9 @@ public enum NodeCheckStep: Int, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .connectivity: return "节点连通性"
-        case .stableIP: return "连续 3 次 IP 一致"
-        case .dns: return "网址查询也走节点"
+        case .connectivity: return "连通"
+        case .stableIP: return "出口 IP"
+        case .dns: return "DNS"
         }
     }
 }

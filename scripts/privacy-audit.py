@@ -78,9 +78,9 @@ APPROVED_FIXTURES = {
         31: ("non-example-ipv4", "2b87af09b23b95f0eee9fb1ab81e0b26d7115511724f74eb22afb4901c7180c4"),
     },
     b"app/Tests/CCHouseKitTests/V011Tests.swift": {
-        149: ("credential", "80f72abbaef08aca496446b7cb9392b6ae67ceefad1edce84376dd6f239bd411"),
-        154: ("uri-credential", "84f85301eb63374273edd30c8a831b92c18e9c62b819c4f0c464f910e7e47789"),
-        155: ("uri-credential", "245e8b17299ae20f14ae8b3e174c65076afdc0a91e0c0497faa308092a1026c4"),
+        152: ("credential", "80f72abbaef08aca496446b7cb9392b6ae67ceefad1edce84376dd6f239bd411"),
+        157: ("uri-credential", "84f85301eb63374273edd30c8a831b92c18e9c62b819c4f0c464f910e7e47789"),
+        158: ("uri-credential", "245e8b17299ae20f14ae8b3e174c65076afdc0a91e0c0497faa308092a1026c4"),
     },
     b"rust/cch-gateway/src/policy.rs": {
         81: ("non-example-ipv4", "f107b9824291d3cc084655720a0a76f49190852697cb45bdd6781503cf023d5b"),

@@ -65,11 +65,11 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertEqual(BaseSetup.settingsSubtitle(phase: .idle, baseAvailable: true, baseVersion: "0.1.3"), "0.1.3")
         XCTAssertEqual(BaseSetup.settingsSubtitle(phase: .idle, baseAvailable: true, baseVersion: nil), "未知版本")
 
-        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .downloading, baseAvailable: false, baseNeedsSetup: true), "查看进度")
-        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .verifying, baseAvailable: true, baseNeedsSetup: false), "查看进度")
-        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .idle, baseAvailable: false, baseNeedsSetup: true), "准备…")
-        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .idle, baseAvailable: true, baseNeedsSetup: true), "更新…")
-        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .idle, baseAvailable: true, baseNeedsSetup: false), "重新安装…")
+        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .downloading, baseAvailable: false, baseNeedsSetup: true), "进度")
+        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .verifying, baseAvailable: true, baseNeedsSetup: false), "进度")
+        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .idle, baseAvailable: false, baseNeedsSetup: true), "安装")
+        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: .idle, baseAvailable: true, baseNeedsSetup: true), "更新")
+        XCTAssertNil(BaseSetup.settingsButtonTitle(phase: .idle, baseAvailable: true, baseNeedsSetup: false), "ready: no 重新安装")
     }
 
     /// The preferences sheet re-renders on the setup's own changes (it used to observe AppModel only).
@@ -83,10 +83,10 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertTrue(src.contains("@ObservedObject var claudeCache: ClaudeCache"))
     }
 
-    /// 偏好设置 → Claude Code: version when downloaded, the host-network hint when not, live progress while working.
+    /// 偏好设置 → Claude Code: version when downloaded, 「未下载」 when not, live progress while working.
     func testClaudeCodeSettingsSubtitle() {
         XCTAssertEqual(PreferencesSheet.claudeSubtitle(.idle, installed: "2.1.334"), "2.1.334")
-        XCTAssertTrue(PreferencesSheet.claudeSubtitle(.idle, installed: nil).contains("不消耗节点流量"))
+        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.idle, installed: nil), "未下载")
         XCTAssertEqual(PreferencesSheet.claudeSubtitle(.working(title: "正在下载", detail: "12 / 140 MB", fraction: 0.1), installed: nil),
                        "正在下载 · 12 / 140 MB")
         XCTAssertEqual(PreferencesSheet.claudeSubtitle(.working(title: "正在校验", detail: nil, fraction: nil), installed: "2.1.334"), "正在校验")
@@ -95,23 +95,19 @@ final class Issue6BaseSetupTests: XCTestCase {
 
     // MARK: progress sheet
 
-    func testProgressHintAndCancelMatchThePhase() {
-        for p in [Phase.connecting, .downloading] {
-            XCTAssertTrue(p.footnote.contains("断点"), "\(p)")
-            XCTAssertTrue(p.footnote.contains("后台"), "\(p)")
-            XCTAssertEqual(p.cancelTitle, "取消下载")
-            XCTAssertTrue(p.canCancel)
+    /// One 「取消」 for every phase; the line under the bar is the download's quantity or one short status.
+    func testProgressStatusAndCancelMatchThePhase() {
+        for p in [Phase.connecting, .downloading, .preparing, .hashing, .extracting, .copying, .verifying, .installing] {
+            XCTAssertTrue(p.canCancel, "\(p)")
         }
-        for p in [Phase.preparing, .hashing, .extracting, .copying, .verifying, .installing] {
-            XCTAssertFalse(p.footnote.contains("断点"), "\(p)")
-            XCTAssertTrue(p.footnote.contains("不会改动现有数据"), "\(p)")
-            XCTAssertTrue(p.footnote.contains("回滚"), "\(p)")
-            XCTAssertEqual(p.cancelTitle, "取消")
-            XCTAssertTrue(p.canCancel)
-        }
-        XCTAssertTrue(Phase.cancelling.footnote.contains("清理临时文件"))
-        XCTAssertFalse(Phase.cancelling.footnote.contains("断点"))
         XCTAssertFalse(Phase.cancelling.canCancel)
+        XCTAssertEqual(SetupScreenSpec.cancelTitle, "取消")
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在下载运行环境", detail: "312.4 / 820.0 MB · 6.3 MB/s"),
+                       "312.4 / 820.0 MB · 6.3 MB/s")
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在连接…", detail: nil), "正在下载…")
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在校验下载的文件", detail: "37%"), "正在安装…")
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在解压并校验 Claude Code", detail: "2.1.334"), "正在安装…")
+        XCTAssertEqual(BaseSetupView.progressStatus(title: "正在取消…", detail: nil), "正在取消…")
     }
 
     /// Close button / Esc dismiss the sheet while work runs; cancel is a separate, Esc-free button.
@@ -121,8 +117,10 @@ final class Issue6BaseSetupTests: XCTestCase {
         XCTAssertFalse(src.contains(".disabled(setup.isWorking)"))
         XCTAssertTrue(src.contains(".keyboardShortcut(.cancelAction)"))
         XCTAssertEqual(src.components(separatedBy: ".keyboardShortcut(.cancelAction)").count - 1, 1, "only the close button takes Esc")
-        XCTAssertTrue(src.contains("phase.cancelTitle"))
-        XCTAssertTrue(src.contains("phase.footnote"))
-        XCTAssertFalse(src.contains("完成校验前不会改动现有数据；中途取消或断网，可稍后从断点继续。"))
+        XCTAssertTrue(src.contains("SetupScreenSpec.cancelTitle"))
+        // No footnotes at all: nothing on the page can say 「关闭此窗口」 (AGENTS.md UI §3).
+        for gone in ["关闭此窗口", "断点继续", "不会改动现有数据", "SetupSteps", "intro"] {
+            XCTAssertFalse(src.contains(gone), gone)
+        }
     }
 }

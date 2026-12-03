@@ -78,8 +78,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "cchouse 无法使用这个数据目录"
-        alert.informativeText = "\(error)\n\n数据目录：\(paths.root.path)"
+        alert.messageText = "无法使用数据目录"
+        if let refusal = error as? DataLayout.Refusal {
+            alert.informativeText = refusal.description
+        } else {
+            alert.informativeText = "\(error)\n\n数据目录：\(paths.root.path)"
+        }
         alert.addButton(withTitle: "退出")
         alert.addButton(withTitle: "在访达中显示")
         // Nothing is read or written here: revealing the folder only lets the user back it up / move it.
@@ -339,6 +343,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 /// Entry point used by the `cchouse` executable.
 @MainActor
 public func runCCHouse() {
+    if CommandLine.arguments.dropFirst().first == "--release-base-smoke" {
+        do { try ReleaseBaseSmoke.run(arguments: Array(CommandLine.arguments.dropFirst(2))) }
+        catch {
+            FileHandle.standardError.write(Data("release-base-smoke: \(error)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+        return
+    }
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate

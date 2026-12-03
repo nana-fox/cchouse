@@ -222,7 +222,7 @@ final class NodeCheckReportTests: XCTestCase {
     func testMessageIsCompleteAndMultiline() {
         let e = ProxyProbe.ProbeError.nethelper(NetHelperFailure(stderr: Data(#"{"error_code":"tls_handshake_failed","message":"TLS/REALITY 握手失败，请检查节点的 SNI、证书或 REALITY 参数。"}"#.utf8)))
         let m = NodeCheckReport.message(for: e, at: .connectivity, xrayDiagnostics: ["REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"])
-        XCTAssertTrue(m.hasPrefix("「节点连通性」未通过："))
+        XCTAssertTrue(m.hasPrefix("「连通」未通过："))
         XCTAssertTrue(m.contains("tls_handshake_failed"))
         XCTAssertTrue(m.contains("\nXray 诊断：REALITY"))
     }

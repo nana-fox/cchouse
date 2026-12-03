@@ -25,9 +25,9 @@ struct RootView: View {
             switch sheet {
             case .newAccount(let prefill): NodeSheet(wizard: NodeWizard(model: model, kind: .new, prefill: prefill))
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
-            case .addFolder(let rt): FolderAddSheet(rt: rt)
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
-            case .baseSetup: BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: true)
+            case .baseSetup: BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: true, runtimeRequested: true)
+            case .claudeSetup: BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: true)
             }
         }
         .modifier(DialogsModifier())
@@ -52,20 +52,10 @@ struct SidebarView: View {
             .padding(.trailing, 6)
             .frame(height: 16)
             .padding(.bottom, 18)
-            if model.runtimes.isEmpty {
-                VStack {
-                    Spacer()
-                    Text("暂无账号")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Palette.ink3)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else {
-                ScrollView {
-                    VStack(spacing: 3) {
-                        ForEach(model.runtimes) { rt in SidebarRow(rt: rt) }
-                    }
+            // No 「暂无账号」 placeholder: the welcome page beside it already says so.
+            ScrollView {
+                VStack(spacing: 3) {
+                    ForEach(model.runtimes) { rt in SidebarRow(rt: rt) }
                 }
             }
             Button { model.newAccount() } label: {
@@ -77,7 +67,7 @@ struct SidebarView: View {
             .buttonStyle(SidebarAddButtonStyle())
             // Every account is cloned from the runtime environment: none can be created before it is ready.
             .disabled(!model.canCreateAccount)
-            .help(model.canCreateAccount ? "新建账号（⌘N）" : "请先准备运行环境")
+            .help(model.canCreateAccount ? "新建账号（⌘N）" : "准备中…")
             .padding(.top, 10)
         }
         .padding(.top, 11).padding(.horizontal, 10).padding(.bottom, 12)
@@ -106,8 +96,7 @@ struct SidebarRow: View {
             .animation(.easeOut(duration: 0.12), value: active)
             .contextMenu {
                 Button(rt.vmState == .stopped ? "启动" : "关机") { model.powerToggle(rt) }
-                Button("打开浏览器") { model.selectedID = rt.id; model.setTab(.browser) }
-                if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认账号") { model.setDefault(rt) } }
+                if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认") { model.setDefault(rt) } }
             }
     }
 
@@ -149,7 +138,20 @@ struct SidebarRow: View {
     }
 }
 
-/// Toolbar + unified banners + tab content, for one account.
+/// The one banner a workspace shows, most urgent first.
+enum WorkspaceBanner: Equatable {
+    case disconnect
+    case error(String)
+    case oauth
+
+    static func pick(disconnected: Bool, error: String?, oauthPending: Bool) -> WorkspaceBanner? {
+        if disconnected { return .disconnect }
+        if let error { return .error(error) }
+        return oauthPending ? .oauth : nil
+    }
+}
+
+/// Toolbar + one banner + tab content, for one account.
 struct WorkspaceView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -157,22 +159,26 @@ struct WorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             ToolbarView(rt: rt)
-            if rt.showsDisconnect {
+            // At most one banner: 断开 > 错误 > 登录中.
+            switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
+                                        error: rt.vmState == .stopped ? rt.lastError : nil,
+                                        oauthPending: model.oauthPending == rt.id) {
+            case .disconnect?:
                 DisconnectBanner(rt: rt)
-            }
-            if !rt.showsDisconnect, model.oauthPending == rt.id || model.oauthDone == rt.id {
-                // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
-                OAuthBanner(rt: rt)
-            }
-            if let err = rt.lastError, !rt.showsDisconnect, rt.vmState == .stopped {
+            case .error(let err)?:
                 HStack {
                     Text(err).font(.system(size: 12.5)).foregroundStyle(Color(hex: 0x991B1B))
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button("知道了") { rt.lastError = nil }.buttonStyle(.ccGhost)
+                    Button("好") { rt.lastError = nil }.buttonStyle(.ccGhost)
                 }
                 .padding(.horizontal, 22).padding(.vertical, 8)
                 .background(Color(hex: 0xFEF2F2))
+            case .oauth?:
+                // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
+                OAuthBanner(rt: rt)
+            case nil:
+                EmptyView()
             }
             ZStack {
                 switch model.tab {
@@ -180,9 +186,9 @@ struct WorkspaceView: View {
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
                 }
-                if model.tab != .overview, let text = rt.bootText ?? (model.resetting == rt.id ? "正在重置…" : nil) {
+                if model.tab != .overview, let text = rt.bootText ?? (rt.isResetting ? "正在重置…" : nil) {
                     BootOverlay(text: text)
-                } else if model.resetting == rt.id {
+                } else if rt.isResetting {
                     BootOverlay(text: "正在重置…")
                 }
             }
@@ -214,14 +220,17 @@ struct ToolbarView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
-                if model.showsDefaultControls { DefaultTagButton(rt: rt) }
+                if model.showsDefaultControls, model.isDefault(rt) {
+                    Image(systemName: "star.fill").font(.system(size: 10.5)).foregroundStyle(Palette.accent)
+                        .help("cch claude 使用此账号")
+                }
                 Toggle("", isOn: Binding(get: { rt.vmState == .running || rt.vmState == .starting },
                                          set: { _ in model.powerToggle(rt) }))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .tint(Palette.green)
                     .labelsHidden()
-                    .disabled(rt.vmState == .stopping || model.resetting == rt.id)
+                    .disabled(rt.vmState == .stopping || rt.lifecycleRefusal != nil)
                     .help(rt.vmState == .stopped ? "启动" : "关机")
                 MoreMenu(rt: rt)
             }
@@ -295,54 +304,74 @@ struct MoreMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
     @State private var open = false
+    var previewOpen = false
 
     var body: some View {
+        if previewOpen {
+            menuContent
+        } else {
+            trigger
+        }
+    }
+
+    private var trigger: some View {
         Button { open.toggle() } label: {
             Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium))
         }
         .buttonStyle(IconButtonStyle(active: open))
         .help("更多")
-        .popover(isPresented: $open, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 1) {
-                if model.cliInstalled {
-                    MoreMenuRow(title: "复制终端命令", code: "cch \(rt.id.rawValue)") {
-                        open = false
-                        copy("cch \(rt.id)")
-                    }
-                    Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
-                }
-                if model.showsDefaultControls, !model.isDefault(rt) {
-                    MoreMenuRow(title: "设为默认账号", code: "cch claude") {
-                        open = false
-                        model.setDefault(rt)
-                    }
-                }
-                if rt.vmState == .running {
-                    MoreMenuRow(title: "重启") {
-                        open = false
-                        model.restart(rt)
-                    }
-                }
-                if model.upgradeAvailable(rt) {
-                    MoreMenuRow(title: "升级环境（保留 Claude Code 登录态）…") {
-                        open = false
-                        model.dialog = .upgrade(rt)
-                    }
-                }
-                MoreMenuRow(title: "重置环境…") {
+        .popover(isPresented: $open, arrowEdge: .bottom) { menuContent }
+    }
+
+    private var menuContent: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            if let operation = rt.operation {
+                Text(operation.kind.status)
+                    .font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+            }
+            if model.cliInstalled {
+                MoreMenuRow(title: "复制命令", code: "cch \(rt.id.rawValue)") {
                     open = false
-                    model.dialog = .reset(rt)
+                    copy("cch \(rt.id)")
                 }
                 Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
-                MoreMenuRow(title: "删除账号…", danger: true) {
+            }
+            if model.showsDefaultControls, !model.isDefault(rt) {
+                MoreMenuRow(title: "设为默认", code: "cch claude") {
+                    open = false
+                    model.setDefault(rt)
+                }
+            }
+            if rt.vmState == .running && rt.lifecycleRefusal == nil {
+                MoreMenuRow(title: "重启") {
+                    open = false
+                    model.restart(rt)
+                }
+            }
+            if model.upgradeAvailable(rt) {
+                MoreMenuRow(title: "升级环境…") {
+                    open = false
+                    model.presentUpgradeConfirmation(rt)
+                }
+            }
+            if rt.lifecycleRefusal == nil || model.baseNeedsSetup {
+                MoreMenuRow(title: model.runtimeMenuTitle) {
+                    open = false
+                    model.openRuntimeMenuAction(for: rt)
+                }
+            }
+            Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
+            if rt.lifecycleRefusal == nil {
+                MoreMenuRow(title: "删除…", danger: true) {
                     open = false
                     model.dialog = .delete(rt)
                 }
             }
-            .padding(5)
-            .frame(width: 232)
-            .environment(\.colorScheme, .light)
         }
+        .padding(5)
+        .frame(width: 200)
+        .environment(\.colorScheme, .light)
     }
 
     private func copy(_ s: String) {
@@ -392,11 +421,9 @@ struct DisconnectBanner: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                (Text("节点已断开").bold().foregroundColor(Color(hex: 0x7F1D1D))
-                 + Text(" · \(rt.config.displayName) 已暂停联网\(rt.reconnecting ? "，正在重试（第 \(max(rt.retryCount, 1)) 次）" : "")"))
-                if let e = rt.lastError { Text(e).font(.system(size: 11.5)).opacity(0.8).lineLimit(1) }
-            }
+            (Text("节点已断开").bold().foregroundColor(Color(hex: 0x7F1D1D))
+             + Text(rt.reconnecting ? " · 重试中（\(max(rt.retryCount, 1))）" : ""))
+                .help(rt.lastError ?? "")
             Spacer()
             HStack(spacing: 7) {
                 Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
@@ -411,65 +438,17 @@ struct DisconnectBanner: View {
     }
 }
 
-/// `.default-tag-btn`: 「设为默认」 (hover → accent) or the is-def state (★ 默认).
-struct DefaultTagButton: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var rt: AccountRuntime
-    @State private var hovered = false
-
-    var body: some View {
-        let isDef = model.isDefault(rt)
-        Group {
-            if isDef {
-                HStack(spacing: 4) {
-                    Image(systemName: "star").font(.system(size: 9.5, weight: .semibold))
-                    Text("默认")
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.accent)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(Capsule().fill(Palette.accentSoft))
-                .help("在你的 Mac 终端里运行 cch claude 时使用这个账号")
-            } else {
-                Button { model.setDefault(rt) } label: {
-                    Text("设为默认")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(hovered ? Palette.accent : Palette.ink2)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(Capsule().fill(hovered ? Palette.accentSoft : Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.03)))
-                        .overlay(Capsule().strokeBorder(hovered ? Palette.accent.opacity(0.20) : Palette.hairline, lineWidth: 0.5))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .onHover { hovered = $0 }
-                .animation(.easeOut(duration: 0.12), value: hovered)
-                .help("在你的 Mac 终端里运行 cch claude 时使用这个账号")
-            }
-        }
-        .fixedSize()
-    }
-}
-
 struct OAuthBanner: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
         HStack(spacing: 8) {
-            if model.oauthDone == rt.id {
-                Image(systemName: "checkmark.circle.fill")
-                Text(rt.config.displayName).bold() + Text(" 已登录，已自动切回终端")
-                Spacer()
-            } else {
-                ProgressView().controlSize(.mini)
-                Text("正在为终端登录 ") + Text(rt.config.displayName).bold()
-                    + Text(model.tab == .browser ? "：请在下方浏览器完成授权，完成后自动切回终端" : "：授权页已在「浏览器」打开，完成后自动切回终端")
-                Spacer()
-                if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCButtonStyle(kind: .ghost, tint: Color(hex: 0x1E40AF))) }
-                Button("取消") { model.cancelOAuth() }.buttonStyle(CCButtonStyle(kind: .ghost, tint: Color(hex: 0x1E40AF)))
-            }
+            ProgressView().controlSize(.mini)
+            Text(model.tab == .browser ? "请在下方完成授权" : "等待浏览器授权…")
+            Spacer()
+            if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCButtonStyle(kind: .ghost, tint: Color(hex: 0x1E40AF))) }
+            Button("取消") { model.cancelOAuth() }.buttonStyle(CCButtonStyle(kind: .ghost, tint: Color(hex: 0x1E40AF)))
         }
         .font(.system(size: 12.5))
         .foregroundStyle(Color(hex: 0x1E40AF))
@@ -517,8 +496,7 @@ struct ToastView: View {
     }
 }
 
-/// Unified empty state: clean welcome card that launches the same full account wizard
-/// (account name + single-hop / two-hop) as the sidebar's "+ 新建账号".
+/// Empty state: icon, 「还没有账号」 and the same 新建账号 as the sidebar.
 struct WelcomeView: View {
     @EnvironmentObject var model: AppModel
 
@@ -541,28 +519,21 @@ struct WelcomeView: View {
             .frame(width: 42, height: 42)
             .padding(.bottom, 18)
 
-            Text("新建第一个账号")
+            Text("还没有账号")
                 .font(.system(size: 20, weight: .semibold))
                 .tracking(-0.35)
                 .foregroundStyle(Palette.ink)
-                .padding(.bottom, 8)
-
-            Text("每个账号都是一个独立的隔离环境，推荐绑定固定节点（出口 IP 固定、零直连），也支持先用本机网络或离线创建。")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.ink2)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 24)
+                .padding(.bottom, 20)
 
             Button { model.newAccount() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12.5, weight: .semibold))
-                    Text("新建第一个账号")
+                    Text("新建账号")
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(CCButtonStyle(kind: .primary, large: true))
-
+            .disabled(!model.canCreateAccount)
         }
         .padding(30)
         .frame(width: 420)
@@ -584,13 +555,18 @@ struct WelcomeView: View {
 struct NodeField: View {
     @Binding var text: String
     var placeholder: String
+    /// A status dot at the field's right end (the node link's validity).
+    var dot: Color? = nil
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        TextField(placeholder, text: $text)
-            .textFieldStyle(.plain)
-            .font(.system(size: 12.5, design: .monospaced))
-            .focused($isFocused)
+        HStack(spacing: 8) {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5, design: .monospaced))
+                .focused($isFocused)
+            if let dot { StatusDot(color: dot, size: 6.5) }
+        }
             .padding(.horizontal, 11).padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)

@@ -243,23 +243,43 @@ final class BaseManifestReleaseTests: XCTestCase {
     }
 
     func testRelease() throws {
-        let r = try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "display_scale", "future_thing"]))
+        let r = try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "display_scale", "claude_cache", "future_thing"]))
         XCTAssertEqual(r.diskSHA256, h)
         XCTAssertEqual(r.efiSHA256, h)
         XCTAssertEqual(r.diskSize, 12)
         XCTAssertEqual(r.version, "0.1.0")
+        XCTAssertEqual(r.capabilities, BaseManifest.required)
         XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind"]))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale", "netmode_dhcp"]))
+            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale", "netmode_dhcp"]))
         }
         XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind", "netmode_dhcp"]))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["display_scale"]))
+            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale"]))
         }
-        XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "display_scale"], disk: ["size_bytes": 1]))) {
+        XCTAssertThrowsError(try BaseManifest.release(manifest(
+            ["share_bind", "netmode_dhcp", "display_scale", "claude_cache"], disk: ["size_bytes": 1]
+        ))) {
             XCTAssertEqual($0 as? BaseManifest.ManifestError, .missing("disk.sha256"))
         }
         XCTAssertThrowsError(try BaseManifest.release(Data("{".utf8))) {
             XCTAssertEqual($0 as? BaseManifest.ManifestError, .unreadable)
         }
+    }
+
+    func testOfficialBaseCompatibilityUsesDiskHash() throws {
+        let shipped = ["share_bind", "netmode_dhcp", "display_scale"]
+        let officialHash = "30dedee72b04796535041801c1b71ad3a34eadcdb1ed22f4a5aec2cc69c8bc1d"
+        let official = manifest(shipped, disk: ["sha256": officialHash, "size_bytes": 12])
+        XCTAssertEqual(BaseManifest.capabilities(official), BaseManifest.required)
+        XCTAssertEqual(try BaseManifest.release(official).capabilities, BaseManifest.required)
+
+        let unrecognized = manifest(shipped)
+        XCTAssertFalse(BaseManifest.capabilities(unrecognized).isSuperset(of: BaseManifest.required))
+        XCTAssertThrowsError(try BaseManifest.release(unrecognized)) {
+            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache"]))
+        }
+        let current = manifest(shipped + ["claude_cache"])
+        XCTAssertEqual(BaseManifest.capabilities(current), BaseManifest.required)
+        XCTAssertEqual(try BaseManifest.release(current).capabilities, BaseManifest.required)
     }
 
     func testNormalizeSHA256() {

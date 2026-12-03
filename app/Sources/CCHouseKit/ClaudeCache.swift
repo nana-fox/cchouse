@@ -360,7 +360,7 @@ private enum ClaudeCacheInstaller {
         if let compressed {
             downloadedCompressed = try await ifAvailable {
                 try await download(platform.appendingPathComponent("claude.zst"), to: archive, artifact: compressed,
-                                   version: version, configuration: configuration, progress: progress)
+                                   configuration: configuration, progress: progress)
             } != nil
         }
         if downloadedCompressed {
@@ -368,7 +368,7 @@ private enum ClaudeCacheInstaller {
             try decompress(archive, to: binary, expected: raw)
         } else {
             try await download(platform.appendingPathComponent("claude"), to: binary, artifact: raw,
-                               version: version, configuration: configuration, progress: progress)
+                               configuration: configuration, progress: progress)
         }
         try ClaudeCacheStorage.publish(staged, artifact: raw, version: version, in: paths)
     }
@@ -438,16 +438,16 @@ private enum ClaudeCacheInstaller {
         case cancelled
     }
 
-    private static func download(_ url: URL, to destination: URL, artifact: ClaudeArtifact, version: String,
+    private static func download(_ url: URL, to destination: URL, artifact: ClaudeArtifact,
                                  configuration: URLSessionConfiguration,
                                  progress: @escaping @Sendable (ClaudeCache.State) -> Void) async throws {
         try Task.checkCancellation()
         let file = try outputFile(destination)
         let transfer = OSAllocatedUnfairLock(initialState: Transfer.pending)
-        func report(_ fraction: Double) {
-            progress(.working(title: "正在下载 Claude Code", detail: version, fraction: fraction))
+        func report(_ fraction: Double, _ detail: String) {
+            progress(.working(title: "正在下载 Claude Code", detail: detail, fraction: fraction))
         }
-        report(0)
+        report(0, DownloadProgress.detail(received: 0, total: artifact.size, bytesPerSecond: 0))
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
                 let delegate = ClaudePayloadDelegate(file: file, artifact: artifact, progress: report, completion: completion)
@@ -494,13 +494,14 @@ private class ClaudeHTTPSDelegate: NSObject, URLSessionTaskDelegate, @unchecked 
 /// A dedicated URLSession serial delegate queue owns the output handle and digest until transfer completion.
 private final class ClaudePayloadDelegate: ClaudeHTTPSDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let file: FileHandle
-    private let progress: (Double) -> Void
+    private let progress: (Double, String) -> Void
     private let completion: CheckedContinuation<Void, Error>
     private var digest: ClaudeDigest
     private var failure: Error?
-    private var reported = 0.0
+    private var progressSample = DownloadProgress()
+    private var progressTimer: DispatchSourceTimer?
 
-    init(file: FileHandle, artifact: ClaudeArtifact, progress: @escaping (Double) -> Void,
+    init(file: FileHandle, artifact: ClaudeArtifact, progress: @escaping (Double, String) -> Void,
          completion: CheckedContinuation<Void, Error>) {
         self.file = file
         self.progress = progress
@@ -512,6 +513,8 @@ private final class ClaudePayloadDelegate: ClaudeHTTPSDelegate, URLSessionDataDe
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         do {
             try Self.validate(response)
+            progressSample = DownloadProgress()
+            progressTimer = DownloadProgress.ticker(on: session.delegateQueue) { [weak self] in self?.expireRate() }
             completionHandler(.allow)
         } catch {
             failure = error
@@ -524,22 +527,31 @@ private final class ClaudePayloadDelegate: ClaudeHTTPSDelegate, URLSessionDataDe
         do {
             try digest.consume(data)
             try file.write(contentsOf: data)
-            let fraction = Double(digest.count) / Double(digest.expected.size)
-            if fraction - reported >= 0.01 || fraction == 1 {
-                reported = fraction
-                progress(fraction)
-            }
+            if let speed = progressSample.sample(received: digest.count, complete: false) { report(speed) }
         } catch {
             failure = error
             dataTask.cancel()
         }
     }
 
+    private func report(_ speed: Double) {
+        let total = digest.expected.size
+        progress(Double(digest.count) / Double(total),
+                 DownloadProgress.detail(received: digest.count, total: total, bytesPerSecond: speed))
+    }
+
+    private func expireRate() {
+        if let speed = progressSample.expireRate() { report(speed) }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        progressTimer?.cancel()
+        progressTimer = nil
         session.finishTasksAndInvalidate()
         do {
             if let failure = failure ?? error { throw failure }
             try digest.verify()
+            if let speed = progressSample.finishProgress(received: digest.count) { report(speed) }
             try file.synchronize()
             try file.close()
             completion.resume()

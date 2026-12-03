@@ -91,11 +91,13 @@ public enum FolderPolicy {
         }
     }
 
+    private static let aliasByteLimit = 64
+
     /// `[A-Za-z0-9._-]+`, not `.`/`..`, at most 64 bytes, unique among `existing` share names.
     public static func validateAlias(_ alias: String, existing: [String]) -> AliasError? {
         if alias.isEmpty { return .empty }
         let ok = alias.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || "._-".unicodeScalars.contains($0) }
-        if !ok || alias.utf8.count > 64 { return .invalidChars }
+        if !ok || alias.utf8.count > aliasByteLimit { return .invalidChars }
         if alias == "." || alias == ".." { return .reserved }
         if existing.contains(alias) { return .taken(alias) }
         return nil
@@ -107,7 +109,7 @@ public enum FolderPolicy {
         public var message: String {
             switch self {
             case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有节点密钥），任何情况下都不能共享给账号环境。"
-            case .homeDirectory: return "这是你的整个家目录，账号环境将能读写里面所有文件（含密钥与浏览器数据）。建议只添加具体项目文件夹。"
+            case .homeDirectory: return "将可读写整个家目录，含密钥与浏览器数据。"
             case .sensitive(let name): return "「\(name)」存放密钥或凭据，共享后账号环境可直接读取。确定要共享吗？"
             case .systemRoot: return "不能共享系统根目录。"
             }
@@ -197,7 +199,11 @@ public enum FolderPolicy {
             }
             if id == directoryIdentity("/System") { return .systemRoot }
         }
-        if overlapsDataRoot(p, identity: id, dataRoot: dataRoot) { return .dataDirectory }
+        let defaultRoot = CCHPaths.defaultRoot(home: URL(fileURLWithPath: home, isDirectory: true)).path
+        if overlapsDataRoot(p, identity: id, dataRoot: dataRoot)
+            || (defaultRoot != dataRoot && overlapsDataRoot(p, identity: id, dataRoot: defaultRoot)) {
+            return .dataDirectory
+        }
         if isHomeOrAncestor(p, identity: id, home: home) { return .homeDirectory }
         let h = normalize(home)
         for name in sensitiveNames.sorted() {
@@ -302,9 +308,16 @@ public enum FolderPolicy {
         var base = (normalize(hostPath) as NSString).lastPathComponent
         base = String(base.map { c in (c.isASCII && (c.isLetter || c.isNumber || "-_.".contains(c))) ? c : "-" })
         if base.isEmpty || base == "." || base == ".." { base = "folder" }
-        var name = base, n = 2
+        // Every character is ASCII after sanitizing, so character and UTF-8 byte counts agree.
+        base = String(base.prefix(aliasByteLimit))
+        var name = base
+        var n = 2
         let taken = Set(existing)
-        while taken.contains(name) { name = "\(base)-\(n)"; n += 1 }
+        while taken.contains(name) {
+            let suffix = "-\(n)"
+            name = base.prefix(aliasByteLimit - suffix.utf8.count) + suffix
+            n += 1
+        }
         return name
     }
 

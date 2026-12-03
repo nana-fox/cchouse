@@ -57,15 +57,11 @@ final class NodeWizard: ObservableObject {
     @Published var front = ""
     /// 新建 only: which kind of environment to create (本机网络 first: no node needed to get going).
     @Published var netMode: NetworkMode = .fixedNode
-    /// 两跳 lives under 高级选项.
-    @Published var showAdvanced = false
     @Published var phase: Phase = .edit
     @Published var steps: [StepState] = [.waiting, .waiting, .waiting]
-    @Published var elapsed = 0
     @Published private(set) var dial: Dial = .notNeeded
     @Published private(set) var buildingName: String?
     private var result: ProxyProbe.Result?
-    private var timer: Timer?
     private var bag: Set<AnyCancellable> = []
     private var resolveGen = 0
 
@@ -83,6 +79,10 @@ final class NodeWizard: ObservableObject {
         }
         self.exit = prefill ?? ""
         self.name = ""
+        if case .replace(let rt) = kind {
+            rt.$vmState.combineLatest(rt.$bootedMode).dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        }
         if prefill != nil { netMode = .fixedNode }
         Publishers.CombineLatest3($exit, $front, $twoHop)
             .debounce(for: .milliseconds(450), scheduler: DispatchQueue.main)
@@ -92,14 +92,21 @@ final class NodeWizard: ObservableObject {
 
     var isReplace: Bool { if case .replace = kind { return true }; return false }
     private var targetName: String { if case .replace(let rt) = kind { return rt.config.displayName }; return "" }
-    var title: String {
-        switch flavor {
-        case .new: return "新建账号"
-        case .replace: return "更换 \(targetName) 的节点"
-        case .upgrade: return "升级 \(targetName) 为固定节点"
-        case .configure: return "为 \(targetName) 配置固定节点"
-        }
+    /// Title, warning and ready-page buttons: the same derivation docs/ux/matrix/node-sheet.* is generated from.
+    var canApplyNodeBinding: Bool {
+        guard case .replace(let rt) = kind else { return true }
+        return rt.canApplyNodeBinding
     }
+
+    private var willRestart: Bool {
+        guard flavor == .upgrade, case .replace(let rt) = kind else { return false }
+        return rt.willRestartWhenApplyingNode
+    }
+
+    var spec: NodeSheetSpec {
+        NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase, willRestart: willRestart))
+    }
+    var title: String { spec.title }
 
     var targetDisplayName: String { targetName }
 
@@ -110,8 +117,6 @@ final class NodeWizard: ObservableObject {
 
     /// 新建 with 本机网络: no node at all.
     var createsWithoutNode: Bool { flavor == .new && netMode != .fixedNode }
-
-    var exitPreview: String { NodeURI.preview(exit) }
 
     /// What the account is called in the app: the name as typed (any language), or 「账号 N」.
     var displayName: String { Self.displayName(typed: name, existing: model.runtimes.map(\.config.displayName)) }
@@ -151,11 +156,11 @@ final class NodeWizard: ObservableObject {
         }
         if twoHop {
             switch NodeURI.parse(front) {
-            case .failure(let e): return "加密前置：\(e.description)"
-            case .success(let n): if let r = n.unsupportedReason { return "加密前置：\(r)" }
+            case .failure(let e): return "前置节点：\(e.description)"
+            case .success(let n): if let r = n.unsupportedReason { return "前置节点：\(r)" }
             }
         }
-        if case .failed(let host, _) = dial, host == firstHopDomain { return "无法解析节点地址 \(host)" }
+        if case .failed(let host, _) = dial, host == firstHopDomain { return "无法解析 \(host)" }
         return nil
     }
 
@@ -218,10 +223,10 @@ final class NodeWizard: ObservableObject {
     func retryDial() { resolveGen += 1; dial = .notNeeded; refreshDial() }
 
     /// Runs the 3 checks through the node itself (temporary Xray child, every protocol). Never direct.
-    /// 1. 节点连通性: `cch-nethelper probe-exit` — a complete, certificate-verified TLS session through
+    /// 1. 连通: `cch-nethelper probe-exit` — a complete, certificate-verified TLS session through
     ///    the whole chain (Xray CONNECT success alone proves nothing).
-    /// 2. 连续 3 次 IP 一致: two more `probe-exit` runs; same, non-reserved exit IP all three times.
-    /// 3. 网址查询也走节点: `probe-dns` — the guest DNS path (TCP 8.8.8.8:53) through the same upstream.
+    /// 2. 出口 IP: two more `probe-exit` runs; same, non-reserved exit IP all three times.
+    /// 3. DNS: `probe-dns` — the guest DNS path (TCP 8.8.8.8:53) through the same upstream.
     /// Steps run strictly in order, each with its own command. A classified failure turns the row it
     /// belongs to red; every row that didn't complete shows 「未执行」.
     func runCheck() {
@@ -289,50 +294,43 @@ final class NodeWizard: ObservableObject {
         guard createsWithoutNode, nameError == nil, let id = accountID, model.canCreateAccount else { return }
         let display = displayName
         buildingName = display
-        phase = .building(0.35, "正在准备账号环境…")
-        elapsed = 0
-        timer = mainTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.elapsed += 1 }
+        phase = .building(0.35, "")
         do {
             let config = try model.store.create(id: id, displayName: display, tier: model.global.defaultTier,
                                                 network: netMode, node: nil, secret: nil, probe: nil)
             let rt = model.added(config)
             model.tab = .overview
-            phase = .building(0.72, "正在启动账号环境…")
+            phase = .building(0.72, "")
             rt.start { [weak self] r in
                 guard let self else { return }
-                self.timer?.invalidate()
                 switch r {
                 case .success: self.phase = .ready(id)
                 case .failure(let e): self.phase = .failed("已创建，但启动失败：\(e)")
                 }
             }
         } catch {
-            timer?.invalidate()
             phase = .failed("\(error)")
         }
     }
 
     func apply() {
-        guard phase == .passed, dialReady else { return }
+        guard phase == .passed, dialReady, canApplyNodeBinding else { return }
         let secret = self.secret
         guard let node = try? NodeURI.parse(secret.exit).get() else { return }
         switch kind {
         case .replace(let rt):
-            let name = rt.config.displayName
             let flavor = self.flavor
-            let restarts = flavor == .upgrade && rt.vmState != .stopped
+            let restarts = willRestart
             do {
                 try rt.applyNewNode(secret: secret, node: node, probe: result) { [weak model] r in
-                    guard case .success = r else { return }
-                    model?.showToast("\(name) 已升级为固定节点并锁定零直连")
+                    switch r {
+                    case .success: model?.showToast("已切换节点")
+                    case .failure(let error): model?.dialog = .error("绑定固定节点失败：\(error)")
+                    }
                 }
                 model.sheet = nil
-                switch flavor {
-                case .upgrade where !restarts: model.showToast("\(name) 已升级为固定节点并锁定零直连")
-                case .upgrade: break // toast once the restart finishes
-                case .configure: model.showToast("\(name) 已配置固定节点")
-                default: model.showToast("\(name) 节点已更换")
-                }
+                // An upgrade that restarts toasts once the restart finishes.
+                if !(flavor == .upgrade && restarts) { model.showToast("已切换节点") }
             } catch {
                 phase = .failed("保存失败：\(error)")
             }
@@ -340,31 +338,25 @@ final class NodeWizard: ObservableObject {
             guard let id = accountID, nameError == nil, model.canCreateAccount else { return }
             let display = displayName
             buildingName = display
-            phase = .building(0.3, "正在准备账号环境并锁定入口地址…")
-            elapsed = 0
-            timer = mainTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.elapsed += 1 }
+            phase = .building(0.3, "")
             let probe = result.map { AccountConfig.Probe(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
             do {
                 let config = try model.store.create(id: id, displayName: display, tier: model.global.defaultTier,
                                                     network: .fixedNode, node: node, secret: secret, probe: probe)
                 let rt = model.added(config)
-                phase = .building(0.72, "正在启动账号环境（零直连）…")
+                phase = .building(0.72, "")
                 rt.start { [weak self] r in
                     guard let self else { return }
-                    self.timer?.invalidate()
                     switch r {
                     case .success: self.phase = .ready(id)
                     case .failure(let e): self.phase = .failed("已创建，但启动失败：\(e)")
                     }
                 }
             } catch {
-                timer?.invalidate()
                 phase = .failed("\(error)")
             }
         }
     }
-
-    deinit { timer?.invalidate() }
 }
 
 struct NodeSheet: View {
@@ -392,6 +384,7 @@ struct NodeSheet: View {
             Spacer(minLength: 0)
 
             HStack { footer }
+                .frame(minHeight: 28)
                 .padding(.horizontal, 22).padding(.vertical, 12)
                 .background(Color(hex: 0xF8F9FB))
                 .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
@@ -410,18 +403,14 @@ struct NodeSheet: View {
         case .edit:
             if wizard.flavor == .new {
                 ModeTabs(selection: $wizard.netMode)
-                field("名称") { NodeField(text: $wizard.name, placeholder: "例如：工作号（可留空）") }
+                field("名称") {
+                    NodeField(text: $wizard.name, placeholder: NodeWizard.displayName(typed: "", existing: model.runtimes.map(\.config.displayName)))
+                }
                 if let e = wizard.nameError {
                     Text(e).font(.system(size: 12)).foregroundStyle(Palette.red)
-                } else if let id = wizard.accountID, model.cliInstalled {
-                    Text("终端命令：cch \(id.rawValue)").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink3)
                 }
             }
-            if wizard.flavor == .new && wizard.netMode == .hostDirect {
-                NoteBox(tone: .neutral, text: "和你的 Mac 用同一个网络出口（不隔离 IP），适合先上手。之后可在概览的「网络」里随时绑定固定节点：出口 IP 固定，断网时也不会回落到本机网络。")
-            } else if wizard.flavor == .new && wizard.netMode == .offline {
-                NoteBox(tone: .neutral, text: "完全断网创建，不连接外部网络；内置只读缓存的 Claude Code 仍可本地启动。之后可在概览的「网络」里随时绑定固定节点再登录。")
-            } else {
+            if !wizard.createsWithoutNode {
                 nodeFields
             }
         case .checking, .failed, .passed:
@@ -430,134 +419,79 @@ struct NodeSheet: View {
             } else {
                 checkRows
             }
-        case .building(let p, let msg):
-            buildingRows(p, msg)
+        case .building(let p, _):
+            Text("正在创建「\(wizard.buildingName ?? wizard.displayName)」").bold().foregroundStyle(Palette.ink)
+            WizardProgressBar(value: p)
         case .ready(let id):
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
                 Text("\(model.runtime(id)?.config.displayName ?? id.rawValue) 已就绪").bold().foregroundStyle(Palette.ink)
                 Spacer()
             }
-            if wizard.netMode == .offline {
-                Text("账号已离线创建完成。可在概览的「网络」里绑定固定节点后再登录 Claude，或直接打开终端。")
-                    .font(.system(size: 12.5)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("下一步：在终端里运行 Claude Code 并登录。登录页会在这个账号自己的浏览器里打开，完成后自动回到终端。")
-                    .font(.system(size: 12.5)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-                Text(ClaudeLoginGuide.firstRun)
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 
     @ViewBuilder private var nodeFields: some View {
-            if wizard.flavor == .upgrade {
-                NoteBox(tone: .amber, text: "", attributed: Self.upgradeNote(wizard.targetDisplayName))
-            } else if wizard.flavor == .replace {
-                NoteBox(tone: .amber, text: "已登录的账号更换不同地区的 IP 存在风控风险。")
+            // The only two warnings the form keeps: binding locks the account to the node (and restarts it),
+            // and a different region can trip risk control on a logged-in account.
+            if let warning = wizard.spec.warning {
+                NoteBox(tone: .amber, text: warning)
             }
-            field(wizard.twoHop ? "固定出口节点" : "节点链接") { NodeField(text: $wizard.exit, placeholder: "socks5://、vless://、trojan://、ss://") }
-            HStack(spacing: 8) {
-                StatusDot(color: previewDotColor, size: 6.5)
-                Text(wizard.exitPreview)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(wizard.exit.trimmingCharacters(in: .whitespaces).isEmpty ? Palette.ink3 : Palette.ink2)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
+            field(wizard.twoHop ? "出口节点" : "节点") {
+                NodeField(text: $wizard.exit, placeholder: "socks5://、vless://、trojan://、ss://", dot: linkDotColor)
             }
-            .padding(.horizontal, 11).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF4F6F9)))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
             DialIPBox(dial: wizard.dial, retry: { wizard.retryDial() })
-
-            DisclosureGroup(isExpanded: Binding(get: { wizard.showAdvanced || wizard.twoHop }, set: { wizard.showAdvanced = $0 })) {
-                twoHopBox.padding(.top, 8)
-            } label: {
-                Text("高级选项（两跳节点）").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+            HStack {
+                Text("两跳").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Spacer()
+                Toggle("两跳", isOn: $wizard.twoHop.animation(.easeOut(duration: 0.16)))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .tint(Palette.accent)
+                    .labelsHidden()
             }
-            .tint(Palette.ink3)
-            if let dup = wizard.duplicateOf { NoteBox(tone: .amber, text: "\(dup.config.displayName) 也在使用这个 IP") }
+            if wizard.twoHop {
+                field("前置节点") { NodeField(text: $wizard.front, placeholder: "vless://…@front.example.com:443?security=reality") }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            if let dup = wizard.duplicateOf { NoteBox(tone: .amber, text: Self.duplicateNote(dup.config.displayName)) }
             if let err = wizard.validationError, !wizard.exit.isEmpty, !isDialFailure, err != wizard.nameError {
                 Text(err).font(.system(size: 12)).foregroundStyle(Palette.red)
             }
     }
 
-    @ViewBuilder private var twoHopBox: some View {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("使用两跳节点")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(Palette.ink)
-                        Text("先经加密前置中转，再从固定出口访问")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Palette.ink3)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $wizard.twoHop.animation(.easeOut(duration: 0.16)))
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .tint(Palette.accent)
-                        .labelsHidden()
-                }
-                if wizard.twoHop {
-                    field("加密前置") { NodeField(text: $wizard.front, placeholder: "vless://…@front.example.com:443?security=reality") }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-            }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0xF7F8FA)))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
-    }
+    static func duplicateNote(_ name: String) -> String { "与「\(name)」IP 相同" }
 
     private var isDialFailure: Bool { if case .failed = wizard.dial { return true }; return false }
-
-    static func upgradeNote(_ name: String) -> AttributedString {
-        var bold = AttributedString(name)
-        bold.font = .system(size: 12.5, weight: .semibold)
-        return AttributedString("绑定后会重启 ") + bold + AttributedString(" 并锁定零直连：之后所有流量只走这个节点，断网时也不会回落到本机网络。")
-    }
 
     @ViewBuilder private var checkRows: some View {
             ForEach(NodeCheckStep.allCases, id: \.rawValue) { step in
                 StepRow(title: step.title, state: wizard.steps[step.rawValue])
             }
             if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
+            if case .passed = wizard.phase, let warning = wizard.spec.warning {
+                NoteBox(tone: .amber, text: warning)
+            }
             if case .passed = wizard.phase, let dup = wizard.duplicateOf {
-                NoteBox(tone: .amber, text: "\(dup.config.displayName) 也在使用这个 IP")
+                NoteBox(tone: .amber, text: Self.duplicateNote(dup.config.displayName))
             }
-    }
-
-    @ViewBuilder private func buildingRows(_ p: Double, _ msg: String) -> some View {
-            HStack {
-                Text("正在创建 \(wizard.buildingName ?? wizard.displayName)").bold().foregroundStyle(Palette.ink)
-                Spacer()
-                Text(String(format: "%02d:%02d", wizard.elapsed / 60, wizard.elapsed % 60))
-                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.ink3)
-            }
-            WizardProgressBar(value: p)
-            Text(msg).font(.system(size: 12.5))
     }
 
     @ViewBuilder private var footer: some View {
         switch wizard.phase {
         case .edit where wizard.createsWithoutNode:
-            Text("之后可随时绑定固定节点").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
             Spacer()
-            Button("创建账号") { wizard.createWithoutNode() }
+            Button("创建") { wizard.createWithoutNode() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.nameError != nil || !model.canCreateAccount)
                 .keyboardShortcut(.defaultAction)
         case .edit:
-            Text("零直连：断网时不会回落到本机网络").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
             Spacer()
-            Button(wizard.duplicateOf != nil ? "仍然检测" : "检测节点") { wizard.runCheck() }
+            Button(wizard.duplicateOf != nil ? "仍然检测" : "检测") { wizard.runCheck() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount))
                 .keyboardShortcut(.defaultAction)
-        case .checking:
-            Text("正在检测…").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+        case .checking, .building:
             Spacer()
         case .failed(let msg) where msg.hasPrefix("已创建"):
             // The account exists already (only its first boot failed): going back would create a second one.
@@ -565,56 +499,38 @@ struct NodeSheet: View {
             Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary)
         case .failed:
             Spacer()
-            Button(wizard.createsWithoutNode ? "返回" : "修改节点") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary)
+            Button("返回") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary)
         case .passed:
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Palette.green)
-                Text("检测通过")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color(hex: 0x15803D))
+            Spacer()
+            if let title = wizard.spec.applyTitle {
+                Button(title) { wizard.apply() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+                    .disabled(!wizard.canApplyNodeBinding)
             }
-            Spacer()
-            Button(applyTitle) { wizard.apply() }
-                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-        case .building:
-            Spacer()
         case .ready(let id):
-            Button("添加项目文件夹…") {
-                guard let rt = model.runtime(id) else { model.sheet = nil; return }
+            Button(wizard.spec.readySecondaryTitle ?? "添加文件夹…") {
+                model.sheet = nil
+                guard let rt = model.runtime(id) else { return }
                 model.selectedID = id
-                model.sheet = .addFolder(rt)
+                // The folder chooser opens once the sheet is gone.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { model.pickFolder(for: rt) }
             }
             .buttonStyle(.cc)
             Spacer()
-            if wizard.netMode == .offline {
-                Button("进入概览") { model.sheet = nil }
-                    .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-            } else {
-                Button("打开终端，运行 Claude") {
-                    model.sheet = nil
-                    if let rt = model.runtime(id) { model.loginInTerminal(rt) }
-                }
-                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            Button(wizard.spec.readyPrimaryTitle ?? "完成") {
+                model.sheet = nil
+                if wizard.netMode != .offline, let rt = model.runtime(id) { model.loginInTerminal(rt) }
             }
+            .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         }
     }
 
-    private var previewDotColor: Color {
+    /// The link's state as a dot at the field's right end: gray empty, green usable, amber unsupported, red invalid.
+    private var linkDotColor: Color {
         let trimmed = wizard.exit.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return Palette.grayDot }
         switch NodeURI.parse(trimmed) {
         case .success(let n): return n.unsupportedReason == nil ? Palette.green : Palette.amber
         case .failure: return Palette.red
-        }
-    }
-
-    private var applyTitle: String {
-        switch wizard.flavor {
-        case .upgrade: return "重启并升级 \(wizard.targetDisplayName)"
-        case .configure, .replace: return "应用到 \(wizard.targetDisplayName)"
-        case .new: return "创建 \(wizard.displayName)"
         }
     }
 
@@ -626,22 +542,18 @@ struct NodeSheet: View {
     }
 }
 
-/// `.mode-tabs`: 绑定固定节点（推荐） / 本机网络 / 离线创建.
+/// `.mode-tabs`: 固定节点 / 本机网络 / 离线 (order and titles from NodeSheetSpec).
 private struct ModeTabs: View {
     @Binding var selection: NetworkMode
     @State private var hovered: NetworkMode?
-    static let order: [(NetworkMode, String)] = [
-        (.fixedNode, "绑定固定节点（推荐）"),
-        (.hostDirect, "本机网络"),
-        (.offline, "离线创建"),
-    ]
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(Self.order, id: \.0) { mode, title in
+            ForEach(NodeSheetSpec.modeOptions, id: \.mode) { option in
+                let mode = option.mode
                 let active = selection == mode
                 Button { withAnimation(.easeOut(duration: 0.14)) { selection = mode } } label: {
-                    Text(title)
+                    Text(option.title)
                         .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                         .foregroundStyle(active || hovered == mode ? Palette.ink : Palette.ink2)
                         .lineLimit(1).truncationMode(.tail)
@@ -680,13 +592,13 @@ private struct DialIPBox: View {
             EmptyView()
         case .failed(let host, let message):
             HStack(alignment: .top, spacing: 8) {
-                Text("无法解析节点地址 \(host)，请检查网络或节点链接后重试。")
+                Text("无法解析 \(host)")
                     .help(message)
                     .font(.system(size: 12)).foregroundStyle(Color(hex: 0x991B1B))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重新解析", action: retry).buttonStyle(.cc)
+                Button("重试", action: retry).buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 9)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xFEF2F2)))
@@ -767,14 +679,11 @@ struct PreferencesSheet: View {
                     .tracking(-0.2)
                     .foregroundStyle(Palette.ink)
                 Spacer()
-                Button { model.sheet = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .medium)) }
-                    .buttonStyle(IconButtonStyle())
             }
             .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
             VStack(spacing: 16) {
                 TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
-                row("运行环境", BaseSetup.settingsSubtitle(phase: setup.phase, baseAvailable: model.baseAvailable, baseVersion: model.baseVersion),
-                    mono: model.baseAvailable) {
+                row("运行环境", baseSubtitle, mono: model.baseAvailable && !setup.phase.isDownload) {
                     HStack(spacing: 8) {
                         if let status = setup.phase.statusText {
                             HStack(spacing: 5) {
@@ -789,20 +698,15 @@ struct PreferencesSheet: View {
                             }
                             .font(.system(size: 12)).foregroundStyle(Palette.ink2)
                         }
-                        if setup.isWorking {
-                            Button(BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
-                                                                 baseNeedsSetup: model.baseNeedsSetup)) { model.sheet = .baseSetup }
-                                .buttonStyle(.ccPrimary)
-                        } else if model.baseUpdateAvailable && !model.baseNeedsSetup {
+                        if model.baseUpdateAvailable && !model.baseNeedsSetup && !setup.isWorking {
                             Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
-                        } else {
-                            Button(BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
-                                                                 baseNeedsSetup: model.baseNeedsSetup)) { model.sheet = .baseSetup }
-                                .buttonStyle(model.baseNeedsSetup ? .ccPrimary : .cc)
+                        } else if let action = BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
+                                                                             baseNeedsSetup: model.baseNeedsSetup) {
+                            Button(action) { model.sheet = .baseSetup }.buttonStyle(.ccPrimary)
                         }
                     }
                 }
-                claudeRow
+                if !model.baseNeedsSetup { claudeRow }
                 cliRow
                 updateRow
                 usageRow
@@ -819,18 +723,23 @@ struct PreferencesSheet: View {
         .onAppear { model.refreshDiskUsage() }
     }
 
+    private var baseSubtitle: String {
+        if setup.phase.isDownload, case .working(_, let detail?, _) = setup.state { return detail }
+        return BaseSetup.settingsSubtitle(phase: setup.phase, baseAvailable: model.baseAvailable, baseVersion: model.baseVersion)
+    }
+
     static let width: CGFloat = 428
     static let horizontalPadding: CGFloat = 22
 
     /// The 检查更新 row's subtitle for each state.
     static func updateSubtitle(_ state: UpdateChecker.State, current: String) -> String {
         switch state {
-        case .available(let v, _): return "当前 \(current) · 新版本 \(v)"
-        case .checking: return "当前 \(current) · 正在访问 GitHub…"
-        case .upToDate(let latest): return "当前 \(current) · 已是最新（\(latest)）"
-        case .rateLimited: return "GitHub 匿名检查次数已用完，请稍后再试"
+        case .available(let v, _): return "新版本 \(v)"
+        case .checking: return "正在检查…"
+        case .upToDate: return "\(current) · 已是最新"
+        case .rateLimited: return "检查次数用完"
         case .failed(let msg): return msg
-        case .idle: return "当前 \(current) · 只在点击时访问 GitHub"
+        case .idle: return "当前 \(current)"
         }
     }
 
@@ -839,7 +748,7 @@ struct PreferencesSheet: View {
         switch state {
         case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
         case .failed(let msg, _): return msg
-        case .idle: return installed ?? "未下载（建议走本机网络提前下载，不消耗节点流量）"
+        case .idle: return installed ?? "未下载"
         }
     }
 
@@ -860,10 +769,10 @@ struct PreferencesSheet: View {
             if claudeCache.isWorking {
                 Button("取消") { model.cancelClaudeCode() }.buttonStyle(.cc)
             } else if claudeCache.isInstalled {
-                Button("检查更新") { model.downloadClaudeCode() }.buttonStyle(.cc)
+                Button("更新") { model.downloadClaudeCode() }.buttonStyle(.cc)
             } else {
                 Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
-                    .help("下载 Claude Code（\(ClaudeCodeText.size)），\(ClaudeCodeText.why)")
+                    .help(ClaudeCodeText.size)
             }
         }
     }
@@ -873,59 +782,32 @@ struct PreferencesSheet: View {
         row("检查更新", Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
             switch state {
             case .available(_, let page):
-                Button("前往下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
+                Button("下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
             case .checking:
                 ProgressView().controlSize(.small)
             case .upToDate:
-                Button("再次检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+                Button("检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             case .rateLimited(let page):
                 // Issue #9: GitHub's anonymous API quota is used up; the release page needs no quota.
-                Button("打开 GitHub 发布页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
+                Button("发布页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
             case .failed:
                 Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             case .idle:
-                Button("检查更新") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
+                Button("检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
             }
         }
     }
 
-    @State private var showUninstall = false
-
+    /// 磁盘占用: one total; the per-item breakdown is the row's help.
     @ViewBuilder private var usageRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            row("磁盘占用", model.maintenance.usage.map { "各项合计 \(DiskUsage.format($0.total))，实际占用更少" } ?? "正在计算…") {
-                Button(showUninstall ? "收起" : "如何干净卸载") { showUninstall.toggle() }.buttonStyle(.ccGhost)
-            }
-            if let u = model.maintenance.usage {
-                VStack(alignment: .leading, spacing: 3) {
-                    usageLine("运行环境", u.base)
-                    ForEach(Array(u.accounts.enumerated()), id: \.offset) { _, a in usageLine(a.name, a.bytes) }
-                    Text("各账号与运行环境共用大部分数据，Mac 上的实际总占用远小于各项之和。")
-                        .font(.system(size: 11)).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 3)
-                }
-                .padding(.horizontal, 11).padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
-            }
-            if showUninstall {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(model.maintenance.uninstallSteps.enumerated()), id: \.offset) { i, step in
-                        Text("\(i + 1). \(step)").font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
-                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                }
-                .padding(.horizontal, 11).padding(.vertical, 9)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
-            }
-        }
+        let u = model.maintenance.usage
+        row("磁盘占用", u.map { DiskUsage.format($0.total) } ?? "正在计算…") { EmptyView() }
+            .help(u.map(Self.usageBreakdown) ?? "")
     }
 
-    private func usageLine(_ name: String, _ bytes: Int64) -> some View {
-        HStack {
-            Text(name).font(.system(size: 11.5)).foregroundStyle(Palette.ink2).lineLimit(1)
-            Spacer()
-            Text(DiskUsage.format(bytes)).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink3)
-        }
+    static func usageBreakdown(_ u: MaintenanceCenter.DiskReport) -> String {
+        ([("运行环境", u.base)] + u.accounts.map { ($0.name, $0.bytes) })
+            .map { "\($0.0)  \(DiskUsage.format($0.1))" }.joined(separator: "\n")
     }
 
     @ViewBuilder private var cliRow: some View {
@@ -936,7 +818,7 @@ struct PreferencesSheet: View {
                     .font(.system(size: 12)).foregroundStyle(Palette.ink2)
             }
         case .notInstalled:
-            row("终端命令 cch", "在你的 Mac 终端里运行 cch claude，直接进入账号") {
+            row("终端命令 cch", "cch claude", mono: true) {
                 Button("启用") { model.installCLI() }.buttonStyle(.ccPrimary)
             }
         case .stale(let at):
@@ -963,7 +845,7 @@ struct PreferencesSheet: View {
                 }
                 if let hint = CLIInstaller.pathHint(for: at) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("新开的终端如果提示找不到 cch，把下面一行加入 ~/.zprofile（或直接改用管理员权限安装）：")
+                        Text("找不到 cch？加入 ~/.zprofile：")
                             .font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 6) {
@@ -976,7 +858,7 @@ struct PreferencesSheet: View {
                             }
                             .buttonStyle(.ccGhost)
                         }
-                        Button("用管理员权限安装（无需改配置）") { model.installCLIAsAdmin() }.buttonStyle(.ccGhost)
+                        Button("管理员安装") { model.installCLIAsAdmin() }.buttonStyle(.ccGhost)
                     }
                     .padding(.horizontal, 11).padding(.vertical, 9)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
@@ -1006,7 +888,7 @@ struct TierPreferenceRow: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("新账号的配置").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-                Text("CPU 与内存，只影响之后新建的账号").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                Text("仅影响新账号").font(.system(size: 12)).foregroundStyle(Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
@@ -1081,9 +963,9 @@ struct DialogsModifier: ViewModifier {
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
-            case .upgrade(let rt):
+            case .upgrade(let rt, let target):
                 Button("取消", role: .cancel) {}
-                Button("升级") { model.upgrade(rt) }
+                Button("升级") { model.upgrade(rt, confirmedTarget: target) }
             case .delete(let rt):
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { model.delete(rt) }
@@ -1092,29 +974,39 @@ struct DialogsModifier: ViewModifier {
                 Button("仍然添加", role: .destructive) { model.addFolder(snap, to: rt, sensitiveAck: true, alias: alias) }
             case .error:
                 Button("好", role: .cancel) {}
+            case .recoveryError:
+                Button("在访达中显示") { model.revealRecoveryAccounts() }
+                Button("好", role: .cancel) {}
             }
         } message: { d in
             switch d {
-            case .shutdown: Text("终端里还有运行中的会话，关机会结束当前任务，Claude 登录状态会保留。")
-            case .reset(let rt): Text("会清除 \(rt.config.displayName) 的登录状态与临时软件；节点与项目文件夹会保留。")
-            case .upgrade(let rt): Text("用新版运行环境重建 \(rt.config.displayName)：Claude Code 登录态、网络设置与项目文件夹（~/share）会保留；内置浏览器里的网页登录需要重新登录；账号环境里自行安装的软件和 ~/share 以外的文件会被清除。过程中会自动重启一次，任何一步失败都会恢复到升级前。")
-            case .delete: Text("会删除该账号环境与登录状态，不可恢复。项目文件夹里你的 Mac 上的代码不受影响。")
+            case .shutdown: Text(Self.shutdownMessage)
+            case .reset: Text(Self.resetMessage)
+            case .upgrade: Text(Self.upgradeMessage)
+            case .delete: Text(Self.deleteMessage)
             case .folderWarning(_, _, let w, _): Text(w.message)
-            case .error(let m): Text(m)
+            case .error(let m), .recoveryError(let m): Text(m)
             }
         }
     }
 
     private func dismiss() { model.dialog = nil }
 
+    /// One sentence per alert. Keep the scope of data loss explicit.
+    static let shutdownMessage = "会结束正在运行的任务。"
+    static let resetMessage = "将清空客机内所有文件，节点与共享文件夹保留。"
+    static let upgradeMessage = "将清除未迁移文件与浏览器登录态。"
+    static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
+
     private var title: String {
         switch model.dialog {
         case .shutdown(let rt)?: return "关闭 \(rt.config.displayName)？"
         case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
-        case .upgrade(let rt)?: return "升级 \(rt.config.displayName) 的环境？"
+        case .upgrade(let rt, let target)?: return "升级 \(rt.config.displayName) 的环境至 \(target.version)？"
         case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return "出错了"
+        case .recoveryError?: return "需要恢复账号"
         case nil: return ""
         }
     }

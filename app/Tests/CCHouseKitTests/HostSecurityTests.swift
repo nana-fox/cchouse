@@ -55,7 +55,6 @@ final class XrayLogRedactionTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        unsetenv("CCH_XRAY"); unsetenv("CCH_NETHELPER")
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -71,10 +70,17 @@ final class XrayLogRedactionTests: XCTestCase {
         exit 23
         """.write(to: fake, atomically: true, encoding: .utf8)
         chmod(fake.path, 0o755)
-        setenv("CCH_XRAY", fake.path, 1)
-        let helper = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../rust/target/release/cch-nethelper").standardizedFileURL.path
+        let environment = ProcessInfo.processInfo.environment
+        defer {
+            for key in ["CCH_XRAY", "CCH_NETHELPER"] {
+                if let original = environment[key] { setenv(key, original, 1) } else { unsetenv(key) }
+            }
+        }
+        let helper = environment["CCH_NETHELPER"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("../../../rust/target/release/cch-nethelper").standardizedFileURL.path
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: helper), "build rust/ first")
+        setenv("CCH_XRAY", fake.path, 1)
         setenv("CCH_NETHELPER", helper, 1)
 
         let log = dir.appendingPathComponent("xray.log")

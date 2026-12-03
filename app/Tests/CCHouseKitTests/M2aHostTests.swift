@@ -39,7 +39,8 @@ final class NetworkLockTests: XCTestCase {
         XCTAssertFalse(store.isFixedNodeLocked(id))
         XCTAssertThrowsError(try store.save(config(.fixedNode, proxy: false))) // fixed_node needs a node
         XCTAssertThrowsError(try store.save(config(.offline, proxy: false)))
-        try store.save(config(.fixedNode, proxy: true))
+        XCTAssertThrowsError(try store.save(config(.fixedNode, proxy: true)))
+        try store.bindFixedNode(config(.fixedNode, proxy: true), secret: ProxySecret(exit: "socks5://192.0.2.1:1080"))
         XCTAssertTrue(store.isFixedNodeLocked(id))
         for back in [NetworkMode.hostDirect, .offline] {
             XCTAssertThrowsError(try store.save(config(back, proxy: false))) { error in
@@ -96,6 +97,39 @@ final class NetworkLockTests: XCTestCase {
 }
 
 final class BaseCapabilityTests: XCTestCase {
+    func testAllCloneOperationsRejectOutdatedRuntimeBeforeWriting() throws {
+        let store = try tempStore()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let id = AccountID("existing")!
+        let new = AccountID("new")!
+        try installBase(store, capabilities: BaseManifest.required.map(\.rawValue))
+        _ = try store.create(id: id, displayName: "existing", tier: .light, network: .offline,
+                             node: nil, secret: nil, probe: nil)
+        let config = try Data(contentsOf: store.paths.configFile(id))
+        let before = Data("account files".utf8)
+        try before.write(to: store.paths.disk(id))
+        try installBase(store, capabilities: ["share_bind", "display_scale", "netmode_dhcp"])
+        for clone in [
+            { try store.create(id: new, displayName: "new", tier: .light, network: .offline, node: nil, secret: nil, probe: nil) },
+            { try store.reset(id) },
+        ] {
+            XCTAssertThrowsError(try clone()) { error in
+                guard case AccountStore.StoreError.baseTooOld = error else { return XCTFail("\(error)") }
+                XCTAssertTrue(String(describing: error).contains("更新运行环境"))
+            }
+        }
+        let hash = String(repeating: "a", count: 64)
+        let target = try XCTUnwrap(AccountStore.UpgradeTarget(base: .init(version: "test", builtAt: nil,
+                                      capabilities: BaseManifest.required, diskSHA256: hash, efiSHA256: hash)))
+        XCTAssertThrowsError(try store.beginUpgrade(id, confirmedTarget: target)) { error in
+            guard case AccountStore.StoreError.upgradeTargetChanged = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(new).path))
+        XCTAssertNil(store.upgradeState(id))
+        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), before)
+        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), config)
+    }
+
     func testHostDirectNeedsNetmodeDHCPBase() throws {
         let store = try tempStore()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
@@ -104,18 +138,14 @@ final class BaseCapabilityTests: XCTestCase {
             XCTAssertThrowsError(try store.create(id: AccountID("nat")!, displayName: "n", tier: .light, network: .hostDirect,
                                                   node: nil, secret: nil, probe: nil)) { error in
                 guard case AccountStore.StoreError.baseTooOld = error else { return XCTFail("\(error)") }
-                XCTAssertEqual("\(error)", "当前运行环境版本过旧，请先在 cchouse 偏好设置中更新运行环境以支持本机网络模式")
+                XCTAssertTrue(String(describing: error).contains("更新运行环境"))
             }
             XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(AccountID("nat")!).path))
         }
-        // Offline needs no new guest feature.
-        let off = try store.create(id: AccountID("off")!, displayName: "o", tier: .light, network: .offline, node: nil, secret: nil, probe: nil)
-        XCTAssertEqual(off.guestCapabilities, [.shareBind])
-
-        try installBase(store, capabilities: ["netmode_dhcp", "share_bind"])
+        try installBase(store, capabilities: BaseManifest.required.map(\.rawValue))
         let nat = try store.create(id: AccountID("nat")!, displayName: "n", tier: .light, network: .hostDirect,
                                    node: nil, secret: nil, probe: nil)
-        XCTAssertEqual(nat.guestCapabilities, [.netmodeDHCP, .shareBind])
+        XCTAssertEqual(nat.guestCapabilities, BaseManifest.required)
         XCTAssertEqual(try store.load(nat.id).shareRoot, FolderPolicy.guestShareRoot)
     }
 
@@ -123,16 +153,20 @@ final class BaseCapabilityTests: XCTestCase {
     func testResetAdoptsNewBaseCapabilities() throws {
         let store = try tempStore()
         defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        try installBase(store, capabilities: nil)
-        var c = try store.create(id: AccountID("old")!, displayName: "o", tier: .light, network: .offline, node: nil, secret: nil, probe: nil)
-        XCTAssertEqual(c.guestCapabilities, [])
+        let id = AccountID("old")!
+        // Seed an existing pre-capability clone directly, since creating a new one is now prohibited.
+        var c = AccountConfig(id: id, displayName: "o", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
+                              network: .offline, proxy: nil, machineIdB64: "AAAA")
+        try store.save(c)
+        try Data("old disk".utf8).write(to: store.paths.disk(id))
+        try Data("old EFI".utf8).write(to: store.paths.efi(id))
         c.sharedFolders = [.init(id: "proj-1", hostPath: "/Users/x/app", guestMount: "\(c.shareRoot)/app")]
         try store.save(c)
         XCTAssertEqual(try store.load(c.id).sharedFolders.map(\.guestMount), ["/mnt/share/app"])
 
-        try installBase(store, capabilities: ["netmode_dhcp", "share_bind"])
+        try installBase(store, capabilities: BaseManifest.required.map(\.rawValue))
         let fresh = try store.reset(c.id)
-        XCTAssertEqual(fresh.guestCapabilities, [.netmodeDHCP, .shareBind])
+        XCTAssertEqual(fresh.guestCapabilities, BaseManifest.required)
         XCTAssertEqual(fresh.sharedFolders.map(\.guestMount), ["/home/claude/share/app"])
         XCTAssertEqual(try store.load(c.id), fresh)
     }

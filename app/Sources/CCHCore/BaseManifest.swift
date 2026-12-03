@@ -8,14 +8,51 @@ public enum GuestCapability: String, Codable, Sendable, CaseIterable {
     case netmodeDHCP = "netmode_dhcp"
     /// v0.1.1: guestd applies `display_scale` (1x / 2x: Xft.dpi + Chromium scale) for non-Retina screens.
     case displayScale = "display_scale"
+    /// The guest uses the host's read-only Claude Code cache.
+    case claudeCache = "claude_cache"
 }
 
 public enum BaseManifest {
-    /// Capabilities of a manifest; a missing / unreadable manifest or field means a pre-M2a image (none).
+    private struct OfficialDisk {
+        let version: String
+        let declared: Set<GuestCapability>
+        let supplemental: Set<GuestCapability>
+    }
+
+    /// Official disks whose manifest omitted a capability already implemented by the guest.
+    private static let officialDisks: [String: OfficialDisk] = [
+        // v0.1.5 (guest commit 7694eeb)
+        "30dedee72b04796535041801c1b71ad3a34eadcdb1ed22f4a5aec2cc69c8bc1d":
+            OfficialDisk(version: "13.20261202.1208", declared: [.shareBind, .netmodeDHCP, .displayScale],
+                         supplemental: [.claudeCache]),
+    ]
+
+    static func diskSHA256(in manifest: [String: Any]?) -> String? {
+        let disk = manifest?["disk"] as? [String: Any]
+        return (disk?["sha256"] as? String).flatMap(normalizeSHA256)
+    }
+
+    /// Older configs recorded the source version and its exact declared capability set, without a hash.
+    /// The writable account disk changes after cloning, so its current hash cannot identify the source.
+    static func clonedCapabilities(_ declared: Set<GuestCapability>, diskHash: String?, version: String?) -> Set<GuestCapability> {
+        let official: OfficialDisk?
+        if let diskHash {
+            official = normalizeSHA256(diskHash).flatMap { officialDisks[$0] }
+        } else {
+            official = officialDisks.values.first { $0.version == version && $0.declared == declared }
+        }
+        return declared.union(official?.supplemental ?? [])
+    }
+
     public static func capabilities(_ data: Data?) -> Set<GuestCapability> {
-        guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let caps = obj["capabilities"] as? [String] else { return [] }
-        return Set(caps.compactMap(GuestCapability.init))
+        guard let data, let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return capabilities(in: manifest, diskHash: diskSHA256(in: manifest))
+    }
+
+    private static func capabilities(in manifest: [String: Any], diskHash: String?) -> Set<GuestCapability> {
+        let declared = (manifest["capabilities"] as? [String]) ?? []
+        let supplemental = diskHash.flatMap { officialDisks[$0]?.supplemental } ?? []
+        return Set(declared.compactMap(GuestCapability.init)).union(supplemental)
     }
 
     public static func capabilities(at url: URL) -> Set<GuestCapability> {
@@ -24,9 +61,8 @@ public enum BaseManifest {
 }
 
 extension BaseManifest {
-    /// What this app needs from a base it installs: `~/share` folders, host_direct accounts and 1x / 2x
-    /// display scale. A base without all of them is 「版本过旧」 (offered an update; accounts on it an upgrade).
-    public static let required: Set<GuestCapability> = [.shareBind, .netmodeDHCP, .displayScale]
+    /// A base missing any of these capabilities is 「版本过旧」.
+    public static let required: Set<GuestCapability> = [.shareBind, .netmodeDHCP, .displayScale, .claudeCache]
 
     /// The checkable facts of a release base (`write-manifest.py`): what the staged files must hash to.
     public struct Release: Equatable, Sendable {
@@ -52,14 +88,14 @@ extension BaseManifest {
         }
     }
 
-    /// Parses and checks a manifest: hashes present and well-formed, every `required` capability declared.
+    /// Parses and checks a manifest: hashes present and well-formed, every `required` capability accounted for.
     public static func release(_ data: Data) throws -> Release {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ManifestError.unreadable }
         let disk = obj["disk"] as? [String: Any], efi = obj["efi"] as? [String: Any]
         guard let diskHash = (disk?["sha256"] as? String).flatMap(normalizeSHA256) else { throw ManifestError.missing("disk.sha256") }
         guard let size = (disk?["size_bytes"] as? NSNumber)?.int64Value, size > 0 else { throw ManifestError.missing("disk.size_bytes") }
         guard let efiHash = (efi?["sha256"] as? String).flatMap(normalizeSHA256) else { throw ManifestError.missing("efi.sha256") }
-        let caps = capabilities(data)
+        let caps = capabilities(in: obj, diskHash: diskHash)
         let lacking = required.subtracting(caps).map(\.rawValue).sorted()
         guard lacking.isEmpty else { throw ManifestError.lacksCapabilities(lacking) }
         return Release(version: obj["version"] as? String ?? "未知版本", diskSHA256: diskHash, diskSize: UInt64(size),

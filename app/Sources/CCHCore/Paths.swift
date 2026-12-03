@@ -11,9 +11,11 @@ public struct CCHPaths: Sendable, Equatable {
         if let home = environment["CCHOUSE_HOME"], !home.isEmpty {
             return CCHPaths(root: URL(fileURLWithPath: (home as NSString).expandingTildeInPath, isDirectory: true))
         }
-        let support = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/cchouse", isDirectory: true)
-        return CCHPaths(root: support)
+        return CCHPaths(root: defaultRoot())
+    }
+
+    public static func defaultRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        home.appendingPathComponent("Library/Application Support/cchouse", isDirectory: true)
     }
 
     public var stateFile: URL { root.appendingPathComponent("state.json") }
@@ -69,12 +71,8 @@ public enum DataLayout {
 
         public var description: String {
             switch self {
-            case .legacyCLI(let root, let evidence):
-                return "数据目录「\(root)」里是旧版 cchouse-cli 的数据（发现 \(evidence)）。为避免读写或覆盖旧数据，cchouse 已停止启动。"
-                    + "请先把这个目录备份或移走（例如改名为 cchouse-cli-backup），再重新打开 cchouse；或用环境变量 CCHOUSE_HOME 指定一个新的空目录。"
-            case .unmarked(let root):
-                return "数据目录「\(root)」不是空目录，也没有 cchouse 的 \(DataLayout.markerName) 标记，无法确认是本应用的数据。"
-                    + "为避免覆盖未知数据，cchouse 已停止启动。请先备份或移走该目录，或用环境变量 CCHOUSE_HOME 指定一个新的空目录。"
+            case .legacyCLI(let root, _), .unmarked(let root):
+                return "此目录含旧版或未知数据，请移走后重新打开。\n\(root)"
             case .unsupportedVersion(let root, let v):
                 return "数据目录「\(root)」的布局版本是「\(v)」，当前 cchouse 只认识版本 \(DataLayout.currentVersion)。请使用匹配版本的 cchouse，或先备份移走该目录。"
             case .notDirectory(let root):

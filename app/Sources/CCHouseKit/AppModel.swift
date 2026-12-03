@@ -25,19 +25,21 @@ final class AppModel: ObservableObject {
         case shutdown(AccountRuntime)
         case reset(AccountRuntime)
         /// 升级环境（保留登录态）.
-        case upgrade(AccountRuntime)
+        case upgrade(AccountRuntime, AccountStore.UpgradeTarget)
         case delete(AccountRuntime)
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
         case error(String)
+        case recoveryError(String)
 
         var id: String {
             switch self {
             case .shutdown(let r): return "shutdown-\(r.id)"
             case .reset(let r): return "reset-\(r.id)"
-            case .upgrade(let r): return "upgrade-\(r.id)"
+            case .upgrade(let r, _): return "upgrade-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
             case .error(let m): return "error-\(m)"
+            case .recoveryError: return "recovery-error"
             }
         }
     }
@@ -46,18 +48,17 @@ final class AppModel: ObservableObject {
         case newAccount(prefill: String?)
         /// 更换 / 配置 / 升级 node (the wizard picks its flavor from the account's network mode).
         case replaceNode(AccountRuntime)
-        /// 添加项目文件夹 (Mac 目录 ↔ ~/share/<alias>).
-        case addFolder(AccountRuntime)
         case preferences
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
+        case claudeSetup
         var id: String {
             switch self {
             case .newAccount: return "new"
             case .replaceNode(let r): return "replace-\(r.id)"
-            case .addFolder(let r): return "folder-\(r.id)"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
+            case .claudeSetup: return "claude-setup"
             }
         }
     }
@@ -66,8 +67,6 @@ final class AppModel: ObservableObject {
     @Published var selectedID: AccountID? { didSet { if oldValue != selectedID { selectionChanged() } } }
     @Published var tab: Tab = .overview
     @Published var oauthPending: AccountID?
-    /// OAuth auto-switch just finished for this account (brief confirmation in the status bar).
-    @Published var oauthDone: AccountID?
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
     @Published private(set) var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
@@ -80,7 +79,6 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var global: GlobalState
-    @Published var resetting: AccountID?
     @Published private(set) var baseAvailable: Bool
     /// Base present but missing a capability this app needs (pre-M2a image): offer an update.
     @Published private(set) var baseOutdated: Bool
@@ -148,9 +146,27 @@ final class AppModel: ObservableObject {
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
         baseSetup = BaseSetup(store: store) { [weak self] release in self?.baseInstalled(release) }
+        // 「+ 新建账号」 and the menu follow the download / install state (canCreateAccount).
+        baseSetupSink = baseSetup.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         normalizeDefault()
         store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }
         var recovered: [String] = []
+        if !recovery.bindingRecovered.isEmpty {
+            recovered.append("已处理上次中断的节点绑定："
+                             + recovery.bindingRecovered.map(\.rawValue).joined(separator: "、"))
+        }
+        if !recovery.bindingFailed.isEmpty {
+            recovered.append("以下账号的节点绑定恢复失败，暂不加载：\n"
+                             + recovery.bindingFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
+        }
+        if !recovery.resetRecovered.isEmpty {
+            recovered.append("上次中断的重置已恢复："
+                             + recovery.resetRecovered.map(\.rawValue).joined(separator: "、"))
+        }
+        if !recovery.resetFailed.isEmpty {
+            recovered.append("以下账号的重置恢复失败，暂不加载：\n"
+                             + recovery.resetFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
+        }
         if !recovery.rolledBack.isEmpty {
             recovered.append("上次「升级环境」没有完成，已自动恢复到升级前（Claude Code 登录态保留）："
                              + recovery.rolledBack.map(\.rawValue).joined(separator: "、"))
@@ -160,7 +176,7 @@ final class AppModel: ObservableObject {
         }
         if !recovery.failed.isEmpty {
             // These accounts stay marked and are not loaded (a half-swapped disk is never booted).
-            recovered.append("以下账号的升级回滚失败，暂不加载（升级前的磁盘保留在账号目录 .upgrade-old 中）：\n"
+            recovered.append("以下账号的升级回滚需要处理，暂不加载：\n"
                              + recovery.failed.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
         }
         // Only what still needs the user (an account that could not be loaded) is a dialog; an
@@ -172,7 +188,11 @@ final class AppModel: ObservableObject {
         }
         if let error = loaded.enumerationError { blocking.append("账号列表无法读取：\(error)") }
         if clipboardMigrationError != nil { blocking.append("剪贴板设置暂未迁移，同步仍关闭。请重启 cchouse 重试。") }
-        if !blocking.isEmpty { dialog = .error(blocking.joined(separator: "\n\n")) }
+        if !blocking.isEmpty {
+            let message = blocking.joined(separator: "\n\n")
+            dialog = !recovery.failed.isEmpty || !recovery.bindingFailed.isEmpty || !recovery.resetFailed.isEmpty
+                ? .recoveryError(message) : .error(message)
+        }
         if !informational.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.showToast(informational.joined(separator: "；"), duration: 6)
@@ -198,6 +218,7 @@ final class AppModel: ObservableObject {
     }
     private var maintenanceSink: AnyCancellable?
     private var claudeSink: AnyCancellable?
+    private var baseSetupSink: AnyCancellable?
 
     /// Every refused write surfaces as an explicit error; nothing is written (AccountStore.ensureLayout).
     private(set) var layoutRefusals = 0
@@ -237,15 +258,28 @@ final class AppModel: ObservableObject {
     /// The main window shows 「准备运行环境」 instead of the welcome card.
     var baseNeedsSetup: Bool { !baseAvailable || baseOutdated }
 
-    /// Runtime environment ready, Claude Code not downloaded yet (first run cut short, or skipped).
-    var claudeNeedsSetup: Bool { !baseNeedsSetup && !claudeCache.isInstalled }
+    /// The main page asks for Claude Code (step 2): only once the runtime environment is usable — an old one
+    /// is updated first, never skipped — and not after 「稍后在偏好设置中下载」 (docs/ux/README.md §2).
+    var claudeNeedsSetup: Bool { Self.claudeNeedsSetup(baseAvailable: baseAvailable, baseOutdated: baseOutdated,
+                                                       claudeInstalled: claudeCache.isInstalled,
+                                                       claudeDeferred: claudeSetupDeferred) }
+    nonisolated static func claudeNeedsSetup(baseAvailable: Bool, baseOutdated: Bool, claudeInstalled: Bool,
+                                             claudeDeferred: Bool) -> Bool {
+        baseAvailable && !baseOutdated && !claudeInstalled && !claudeDeferred
+    }
 
     /// The main page (no account selected) is the setup screen: runtime first, then Claude Code.
-    var showsSetupPage: Bool { baseNeedsSetup || (claudeNeedsSetup && !claudeSetupDeferred) }
+    var showsSetupPage: Bool { baseNeedsSetup || claudeNeedsSetup }
 
-    /// 「+ 新建账号」 / ⌘N: a new account clones the runtime environment, so it needs a usable one (P0-2).
-    var canCreateAccount: Bool { Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup) }
-    nonisolated static func canCreateAccount(baseNeedsSetup: Bool) -> Bool { !baseNeedsSetup }
+    /// 「+ 新建账号」 / 菜单 / ⌘N: a new account clones the runtime environment, so it needs a usable one (P0-2),
+    /// and nothing is created while the runtime environment or Claude Code is being prepared (docs/ux/README.md §3.3).
+    var canCreateAccount: Bool {
+        Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup, baseWorking: baseSetup?.isWorking ?? false,
+                              claudeWorking: claudeCache.isWorking)
+    }
+    nonisolated static func canCreateAccount(baseNeedsSetup: Bool, baseWorking: Bool = false, claudeWorking: Bool = false) -> Bool {
+        !baseNeedsSetup && !baseWorking && !claudeWorking
+    }
 
     /// Opens the new-account wizard, or (no usable runtime environment yet) the runtime setup instead.
     func newAccount(prefill: String? = nil) {
@@ -290,6 +324,7 @@ final class AppModel: ObservableObject {
         }
         // Second step of the same setup: the sheet / main page stays and shows the Claude Code progress;
         // a failure stays there with a retry that never downloads the runtime environment again.
+        if sheet?.id == Sheet.baseSetup.id { sheet = .claudeSetup }
         showToast("运行环境已就绪，正在下载 Claude Code…")
         downloadClaudeCode()
     }
@@ -298,8 +333,8 @@ final class AppModel: ObservableObject {
 
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
     func downloadClaudeCode() {
+        guard !baseNeedsSetup, !claudeCache.isWorking else { return }
         claudeSetupDeferred = false
-        guard !claudeCache.isWorking else { return }
         claudeCache.clearError()
         let before = claudeCache.installedVersion
         claudeCache.ensureLatest(forceCheck: true) { [weak self] ok in
@@ -312,12 +347,12 @@ final class AppModel: ObservableObject {
     /// 「稍后在偏好设置中下载」.
     func deferClaudeCode() {
         claudeSetupDeferred = true
-        if sheet?.id == Sheet.baseSetup.id { sheet = nil }
+        if sheet?.id == Sheet.claudeSetup.id { sheet = nil }
     }
 
     private func claudeCodeFinished(_ ok: Bool, before: String?) {
         guard ok, let version = claudeCache.installedVersion else { return } // failed / cancelled: the UI shows the state
-        if sheet?.id == Sheet.baseSetup.id, !baseNeedsSetup { sheet = nil }
+        if sheet?.id == Sheet.claudeSetup.id, !baseNeedsSetup { sheet = nil }
         if before == nil {
             showToast("Claude Code 已就绪（\(version)），所有账号共用")
         } else if before != version {
@@ -406,10 +441,21 @@ final class AppModel: ObservableObject {
 
     func restart(_ rt: AccountRuntime) {
         guard lifecycleAllowed(rt) else { return }
-        rt.bootText = "正在重启 \(rt.config.displayName)…"
-        rt.stop { [weak self] in
-            rt.start { r in if case .success = r { self?.showToast("\(rt.config.displayName) 已重启") } }
+        let label = "正在重启 \(rt.config.displayName)…"
+        rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
+            self?.dialog = .error("重启失败：\(error)")
+        }) { [weak self, weak rt] owner in
+            guard let rt else { return }
+            rt.start(bootText: label, owner: owner) { [weak self, weak rt] result in
+                guard let rt, rt.operation == owner else { return }
+                rt.finishOperation(owner)
+                switch result {
+                case .success: self?.showToast("\(rt.config.displayName) 已重启")
+                case .failure(let error): self?.dialog = .error("重启失败：\(error)")
+                }
+            }
         }
+        if rt.operation?.kind == .restart, rt.vmState == .stopping { rt.bootText = label }
     }
 
     /// `~/share` when the account shares folders (all of them are visible there), else the guest home.
@@ -476,69 +522,113 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ rt: AccountRuntime) {
-        guard upgrades[rt.id] == nil, lifecycleAllowed(rt) else { return }
+        guard lifecycleAllowed(rt) else { return }
         let name = rt.config.displayName
-        rt.stop { [weak self] in
-            guard let self else { return }
-            do {
-                try self.store.delete(rt.id)
-                self.runtimes.removeAll { $0.id == rt.id }
-                self.bag[rt.id] = nil
-                if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
-                self.normalizeDefault()
-                self.tab = .overview
-                self.showToast("已删除 \(name)")
-            } catch {
-                self.dialog = .error("删除失败：\(error.localizedDescription)")
-            }
+        rt.runStoppedOperation(.delete, onFailure: { [weak self] error in
+            self?.dialog = .error("删除失败：\(error.localizedDescription)")
+        }) { [weak self, weak rt] owner in
+            guard let self, let rt else { return }
+            try self.store.delete(rt.id)
+            rt.finishOperation(owner)
+            self.runtimes.removeAll { $0.id == rt.id }
+            self.bag[rt.id] = nil
+            if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
+            self.normalizeDefault()
+            self.tab = .overview
+            self.showToast("已删除 \(name)")
         }
     }
 
-    /// 重置环境: stop, re-clone disk + EFI from the golden image, boot into the browser.
+    var runtimeMenuTitle: String { baseNeedsSetup ? "更新运行环境" : "重置…" }
+
+    func openRuntimeMenuAction(for account: AccountRuntime) {
+        if baseNeedsSetup {
+            sheet = .baseSetup
+        } else if lifecycleAllowed(account) {
+            dialog = .reset(account)
+        }
+    }
+
     func reset(_ rt: AccountRuntime) {
-        guard upgrades[rt.id] == nil, lifecycleAllowed(rt) else { return }
-        resetting = rt.id
-        rt.stop { [weak self] in
-            guard let self else { return }
-            do {
-                // A fresh clone carries the current base's capabilities (share root, host_direct DHCP).
-                rt.config = try self.store.reset(rt.id)
-                self.resetting = nil
-                self.tab = .overview
-                rt.start { r in if case .success = r { self.showToast("\(rt.config.displayName) 已重置") } }
-            } catch {
-                self.resetting = nil
-                self.dialog = .error("重置失败：\(error)")
+        guard lifecycleAllowed(rt), requireCurrentCloneBase() else { return }
+        rt.runStoppedOperation(.reset, onFailure: { [weak self] error in
+            self?.dialog = .error("重置失败：\(error)")
+        }) { [weak self, weak rt] owner in
+            guard let self, let rt else { return }
+            rt.config = try self.store.reset(rt.id)
+            self.tab = .overview
+            rt.start(owner: owner) { [weak self, weak rt] result in
+                guard let rt, rt.operation == owner else { return }
+                rt.finishOperation(owner)
+                switch result {
+                case .success: self?.showToast("\(rt.config.displayName) 已重置")
+                case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
+                }
             }
         }
     }
 
     // MARK: 升级环境（保留登录态）
 
-    /// The installed base is newer than this account's disk (and usable by this app).
     func upgradeAvailable(_ rt: AccountRuntime) -> Bool {
-        baseAvailable && !baseOutdated && rt.upgrading == nil && resetting != rt.id
-            && BaseUpgradePolicy.isAvailable(account: rt.config, base: baseInfo)
+        baseAvailable && !baseOutdated && AccountStore.UpgradeTarget(base: baseInfo) != nil
+            && rt.lifecycleRefusal == nil && BaseUpgradePolicy.isAvailable(account: rt.config, base: baseInfo)
     }
 
-    func upgrade(_ rt: AccountRuntime) {
-        guard upgrades[rt.id] == nil, resetting != rt.id, lifecycleAllowed(rt) else { return }
-        let m = UpgradeMigration(store: store, host: rt, id: rt.id) { [weak rt] phase in rt?.upgrading = phase }
-        upgrades[rt.id] = m
+    func presentUpgradeConfirmation(_ rt: AccountRuntime) {
+        guard lifecycleAllowed(rt), requireCurrentCloneBase() else { return }
+        do {
+            dialog = .upgrade(rt, try store.upgradeTarget(for: rt.id))
+        } catch {
+            dialog = .error("升级环境失败：\(error)")
+        }
+    }
+
+    func upgrade(_ rt: AccountRuntime, confirmedTarget: AccountStore.UpgradeTarget) {
+        guard lifecycleAllowed(rt) else { return }
+        do {
+            _ = try store.upgradeTarget(for: rt.id, matching: confirmedTarget)
+        } catch {
+            dialog = .error("升级环境失败：\(error)")
+            return
+        }
+        guard let owner = rt.beginOperation(.upgrade) else { return }
+        let migration = UpgradeMigration(store: store, host: rt, id: rt.id, confirmedTarget: confirmedTarget,
+                                         stillOwnsAccount: { [weak rt] in rt?.operation == owner }) { [weak rt] phase in
+            rt?.upgrading = phase
+        }
+        upgrades[rt.id] = migration
         rt.upgrading = .backingUp
         tab = .overview
-        m.run { [weak self, weak rt] r in
-            guard let self, let rt else { return }
+        migration.run { [weak self, weak rt] r in
+            guard let self, let rt, self.upgrades[rt.id] === migration else { return }
             self.upgrades[rt.id] = nil
             rt.upgrading = nil
+            guard rt.operation == owner else { return }
+            rt.finishOperation(owner)
             switch r {
             case .success:
-                self.showToast(m.hadLoginState ? "\(rt.config.displayName) 已升级环境，Claude Code 登录态已保留（内置浏览器需重新登录）"
-                                               : "\(rt.config.displayName) 已升级环境")
+                self.showToast(migration.hadLoginState ? "\(rt.config.displayName) 已升级环境，Claude Code 登录态已保留（内置浏览器需重新登录）"
+                                                       : "\(rt.config.displayName) 已升级环境")
                 rt.refreshClaudeStatus()
-            case .failure(let e):
-                self.dialog = .error("升级环境失败：\(e)")
+            case .failure(let error):
+                self.dialog = .error("升级环境失败：\(error)")
             }
+        }
+    }
+
+    func revealRecoveryAccounts() {
+        NSWorkspace.shared.activateFileViewerSelecting([store.paths.accountsDir])
+    }
+
+    private func requireCurrentCloneBase() -> Bool {
+        do {
+            try store.requireCloneBase()
+            return true
+        } catch {
+            sheet = .baseSetup
+            showToast("\(error)")
+            return false
         }
     }
 
@@ -559,23 +649,32 @@ final class AppModel: ObservableObject {
 
     // MARK: folders
 
-    /// 「＋ 添加」: the side-by-side sheet (left: NSOpenPanel 选择文件夹…, right: ~/share/<alias>).
-    func pickFolder(for rt: AccountRuntime) { sheet = .addFolder(rt) }
+    /// 「＋ 添加」: straight to the native folder chooser; the alias is generated (unique among the account's
+    /// folders) and the folder is added — sensitive locations still stop at the confirmation alert.
+    func pickFolder(for rt: AccountRuntime) {
+        chooseFolder(for: rt, in: nil) { [weak self, weak rt] snap in
+            guard let self, let rt, let snap else { return }
+            let alias = FolderPolicy.shareName(for: snap.realPath, existing: rt.config.sharedFolders.map(\.shareName))
+            self.confirmFolder(snap, alias: alias, to: rt)
+        }
+    }
 
-    /// The native folder chooser behind 「选择文件夹…」. Returns what the user picked (real path +
+    static let folderChooserAccessMessage = "账号环境可读写所选文件夹。"
+
+    /// The native folder chooser behind 「＋ 添加」. Returns what the user picked (real path +
     /// identity); every later step re-checks against it. Blocking locations are refused right here.
     func chooseFolder(for rt: AccountRuntime, in window: NSWindow?, completion: @escaping (FolderSnapshot?) -> Void) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "选择"
-        panel.message = "选择要共享给 \(rt.config.displayName) 的项目文件夹（账号环境内为 ~/share/<别名>）"
+        panel.prompt = "添加"
+        panel.message = "添加到 \(rt.config.displayName)\n\(Self.folderChooserAccessMessage)"
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard let self, resp == .OK, let url = panel.url else { completion(nil); return }
             do {
                 let snap = try FolderPolicy.inspect(url.path)
-                if let w = FolderPolicy.warning(for: snap.realPath, dataRoot: self.store.paths.root.path), w.isBlocking {
+                if let w = FolderPolicy.warning(for: snap, dataRoot: self.store.paths.root.path), w.isBlocking {
                     self.showToast(w.message); completion(nil); return
                 }
                 completion(snap)
@@ -586,14 +685,14 @@ final class AppModel: ObservableObject {
         PanelPresenter.present(panel, over: window, completion: handle)
     }
 
-    /// 确认添加 from the sheet. Sensitive locations still go through the confirmation dialog.
+    /// Adds the chosen folder. Sensitive locations still go through the confirmation dialog.
     /// Returns false when nothing was added (yet).
     @discardableResult
     func confirmFolder(_ snap: FolderSnapshot, alias: String, to rt: AccountRuntime) -> Bool {
         if rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
             showToast("已在列表中"); return false
         }
-        if let w = FolderPolicy.warning(for: snap.realPath, dataRoot: store.paths.root.path) {
+        if let w = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path) {
             dialog = w.isBlocking ? .error(w.message) : .folderWarning(rt, snapshot: snap, warning: w, alias: alias)
             return false
         }
@@ -693,7 +792,6 @@ final class AppModel: ObservableObject {
             programmaticFocus(rt)
             AppDelegate.shared?.showMainWindow()
             selectedID = rt.id
-            oauthDone = nil
             oauthPending = rt.id
             setTab(.browser, byUser: false)
             watchOAuth(rt)
@@ -719,12 +817,8 @@ final class AppModel: ObservableObject {
                 t.invalidate()
                 rt.refreshClaudeStatus()
                 self.oauthPending = nil
-                self.oauthDone = rt.id
                 self.setTab(.terminal, byUser: false)
                 self.showToast("\(rt.config.displayName) 已登录")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                    if self.oauthDone == rt.id { self.oauthDone = nil }
-                }
             }
         }
     }
@@ -742,7 +836,6 @@ final class AppModel: ObservableObject {
     func cancelOAuth() {
         let id = oauthPending
         oauthPending = nil
-        oauthDone = nil
         oauthTimer?.invalidate()
         oauthTimer = nil
         guard let id else { return }
@@ -781,7 +874,7 @@ final class AppModel: ObservableObject {
     func setTier(_ t: SizeTier) { global.defaultTier = t; store.saveState(global) }
 
     func stopAll(completion: @escaping () -> Void) {
-        let live = runtimes.filter { $0.vmState != .stopped }
+        let live = runtimes.filter { $0.vmState != .stopped || $0.operation != nil }
         guard !live.isEmpty else { control?.stop(); completion(); return }
         var remaining = live.count
         for rt in live {
