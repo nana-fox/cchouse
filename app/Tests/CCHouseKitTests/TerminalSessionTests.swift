@@ -254,6 +254,9 @@ final class TerminalSessionTests: XCTestCase {
     }
     // MARK: #17 「登录」 while the main terminal is in use
 
+    private static let uxDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../../docs/ux").standardizedFileURL
+
     /// A fake guest PTY server on one end of a socketpair; the session adopts the other end.
     @MainActor private final class FakePTY {
         private var ours: Int32
@@ -330,6 +333,16 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [flushed], timeout: 3), .completed)
     }
 
+    private func assertLoginToast(_ expected: String?, model: AppModel, matrixRow: String,
+                                  file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(model.toast?.message, expected, file: file, line: line)
+        let url = Self.uxDir.appendingPathComponent("matrix/terminal-login.md")
+        let matrix = try String(contentsOf: url, encoding: .utf8)
+        let cell = expected.map { "「\($0)」" } ?? "—"
+        XCTAssertTrue(matrix.split(separator: "\n").contains { $0.hasPrefix("| \(matrixRow) | \(cell) |") },
+                      "Toast value must match the L2 matrix for \(matrixRow)", file: file, line: line)
+    }
+
     /// Capture the existing terminal tab with the real toast overlay, after the action set it.
     private func verifyLoginShot(_ name: String, model: AppModel, runtime: AccountRuntime) throws {
         let host = NSHostingView(rootView: TerminalTabView(rt: runtime)
@@ -347,8 +360,7 @@ final class TerminalSessionTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: bounds))
         host.cacheDisplay(in: bounds, to: rep)
-        let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../docs/ux/shots/\(name).png").standardizedFileURL
+        let path = Self.uxDir.appendingPathComponent("shots/\(name).png")
         if ProcessInfo.processInfo.environment["CCH_UPDATE_SHOTS"] == "1" {
             let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             try png.write(to: path, options: .atomic)
@@ -377,7 +389,8 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNil(rt.terminal.pendingInput)
         XCTAssertEqual(model.selectedID, rt.id)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertEqual(model.toast?.message, "如有任务在运行，请先结束，再输入 claude 登录")
+        try assertLoginToast("如有任务在运行，请先结束，再输入 claude 登录", model: model,
+                             matrixRow: "点击「登录」，主会话已连接（含空闲 shell）")
         try verifyLoginShot("terminal-login-active", model: model, runtime: rt)
     }
 
@@ -390,7 +403,8 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(rt.terminal.connecting)
         XCTAssertNil(rt.terminal.pendingInput)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertEqual(model.toast?.message, "如有任务在运行，请先结束，再输入 claude 登录")
+        try assertLoginToast("如有任务在运行，请先结束，再输入 claude 登录", model: model,
+                             matrixRow: "点击「登录」，主会话正在连接")
         let main = FakePTY()
         main.attach(rt.terminal)
         flushWrites(rt.terminal)
@@ -411,7 +425,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(queued, Data("\u{15}claude\r".utf8))
         XCTAssertEqual(model.selectedID, rt.id)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertNil(model.toast)
+        try assertLoginToast(nil, model: model, matrixRow: "点击「登录」，尚无会话")
         XCTAssertNotNil(rt.lastError, "the terminal tab attempted to boot")
     }
 
@@ -429,7 +443,8 @@ final class TerminalSessionTests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertEqual(model.toast?.message, "已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试")
+        try assertLoginToast("已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试", model: model,
+                             matrixRow: "取消授权，当前账号的主会话仍打开")
         try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
 
         model.setTab(.overview)
