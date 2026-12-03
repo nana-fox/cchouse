@@ -1,26 +1,25 @@
 use std::{
     error::Error as _,
-    io::{self, Read},
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use reqwest::{
-    Proxy,
-    blocking::Client,
+    Client, Proxy,
     dns::{Name, Resolve, Resolving},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Auth, Error, Result, dns_probe};
+use crate::{Auth, Error, Result, dns_probe, probe_race};
 
 const MAX_RESPONSE: u64 = 64 * 1024;
-const LOOKUPS: [Lookup; 2] = [Lookup::IpWho, Lookup::IpInfo];
+pub(crate) const LOOKUPS: [Lookup; 2] = [Lookup::IpWho, Lookup::IpInfo];
 
 #[derive(Clone, Copy)]
-enum Lookup {
+pub(crate) enum Lookup {
     IpWho,
     IpInfo,
 }
@@ -33,7 +32,7 @@ impl Lookup {
         }
     }
 
-    fn parse(self, payload: &[u8], latency_ms: u64) -> Result<ProbeResult> {
+    pub(crate) fn parse(self, payload: &[u8], latency_ms: u64) -> Result<ProbeResult> {
         match self {
             Self::IpWho => {
                 let result: LookupResponse =
@@ -148,6 +147,7 @@ fn client(request: &ProbeRequest) -> Result<Client> {
         .http1_only()
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|_| Error::Probe)
 }
@@ -171,44 +171,45 @@ pub fn probe_dns(request: &ProbeRequest) -> Result<()> {
     dns_probe::check(request, Instant::now() + probe_timeout(request)?)
 }
 
+/// Queries all lookup sources concurrently under a single unified deadline, returning the first
+/// valid result (or fail-closed error) and dropping the client and runtime immediately so any
+/// slower loser task and its underlying SOCKS5/TCP socket are reclaimed without leaking.
 fn lookup(request: &ProbeRequest, deadline: Instant) -> Result<ProbeResult> {
     let client = client(request)?;
-    let mut previous = Error::UpstreamConnect;
-    for (index, source) in LOOKUPS.iter().enumerate() {
-        let remaining = dns_probe::remaining(deadline).map_err(|_| Error::UpstreamConnect)?;
-        // A stuck primary must leave time for an independent HTTPS source.
-        let budget = remaining / (LOOKUPS.len() - index) as u32;
-        match fetch(&client, *source, budget) {
-            result @ (Ok(_) | Err(Error::ProxyAuth | Error::DnsHijackFakeIp(_))) => return result,
-            Err(error) => {
-                // HTTP-level evidence means CONNECT and TLS worked. An explicit TLS
-                // failure is likewise more informative than a generic connect failure.
-                if matches!(error, Error::Probe) || matches!(previous, Error::UpstreamConnect) {
-                    previous = error;
-                }
-            }
-        }
-    }
-    Err(previous)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Io)?;
+    let result = runtime.block_on(probe_race::race_lookups(
+        LOOKUPS,
+        deadline,
+        |source, budget| {
+            let client = client.clone();
+            async move { fetch(&client, source, budget).await }
+        },
+    ));
+    drop(client);
+    drop(runtime);
+    result
 }
 
-fn fetch(client: &Client, lookup: Lookup, timeout: Duration) -> Result<ProbeResult> {
+async fn fetch(client: &Client, lookup: Lookup, timeout: Duration) -> Result<ProbeResult> {
     let start = Instant::now();
-    let response = client
+    let mut response = client
         .get(lookup.url())
         .timeout(timeout)
         .send()
+        .await
         .map_err(|error| classify_request_error(&error))?;
     if !response.status().is_success() {
         return Err(Error::Probe);
     }
     let mut payload = Vec::new();
-    response
-        .take(MAX_RESPONSE + 1)
-        .read_to_end(&mut payload)
-        .map_err(|_| Error::Probe)?;
-    if payload.len() as u64 > MAX_RESPONSE {
-        return Err(Error::Probe);
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Probe)? {
+        if payload.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE {
+            return Err(Error::Probe);
+        }
+        payload.extend_from_slice(&chunk);
     }
     lookup.parse(&payload, start.elapsed().as_millis() as u64)
 }
@@ -350,12 +351,21 @@ mod tests {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = proxy.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for name in [b"ipwho.is\x01\xbb".as_slice(), b"ipinfo.io\x01\xbb"] {
-                let mut client = accept_lookup(&proxy, name);
+            // Both sources connect concurrently in unspecified order; verify both use SOCKS5
+            // remote domain resolution and close cleanly after CONNECT rejection.
+            let mut targets = Vec::new();
+            for _ in 0..2 {
+                let (mut client, _) = proxy.accept().unwrap();
+                targets.push(read_socks5_target(&mut client));
                 client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
                 let mut next = [0; 1];
                 assert_eq!(client.read(&mut next).unwrap(), 0);
             }
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
+            );
         });
         let result = probe(&ProbeRequest {
             proxy: endpoint,
@@ -366,35 +376,25 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn accept_lookup(proxy: &TcpListener, name: &[u8]) -> TcpStream {
-        let (mut client, _) = proxy.accept().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut hello = [0; 3];
-        client.read_exact(&mut hello).unwrap();
-        assert_eq!(hello, [5, 1, 0]);
-        client.write_all(&[5, 0]).unwrap();
-        let mut header = [0; 5];
-        client.read_exact(&mut header).unwrap();
-        assert_eq!(&header[..4], &[5, 1, 0, 3]);
-        let mut destination = vec![0; usize::from(header[4]) + 2];
-        client.read_exact(&mut destination).unwrap();
-        assert_eq!(destination, name);
-        client
-    }
-
     #[test]
     fn reports_tls_error_when_the_proxy_connects_but_tls_is_invalid() {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = proxy.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for name in [b"ipwho.is\x01\xbb".as_slice(), b"ipinfo.io\x01\xbb"] {
-                let mut client = accept_lookup(&proxy, name);
+            // Accept both concurrent sources regardless of arrival order.
+            let mut targets = Vec::new();
+            for _ in 0..2 {
+                let (mut client, _) = proxy.accept().unwrap();
+                targets.push(read_socks5_target(&mut client));
                 client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(client.read(&mut [0; 2048]).unwrap() > 0);
                 client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
             }
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
+            );
         });
         let result = probe(&ProbeRequest {
             proxy: endpoint,
@@ -504,5 +504,495 @@ mod tests {
         assert_eq!(result.location, "Portland, US");
         assert_eq!(result.isp, "AS1 Synthetic ISP");
         assert_eq!(result.latency_ms, 45);
+    }
+
+    fn read_socks5_target(client: &mut TcpStream) -> Vec<u8> {
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut hello = [0; 3];
+        client.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, [5, 1, 0]);
+        client.write_all(&[5, 0]).unwrap();
+        let mut header = [0; 5];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..4], &[5, 1, 0, 3]);
+        let mut destination = vec![0; usize::from(header[4]) + 2];
+        client.read_exact(&mut destination).unwrap();
+        destination
+    }
+
+    fn accept_within(proxy: &TcpListener, limit: Duration) -> Option<TcpStream> {
+        proxy.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + limit;
+        loop {
+            match proxy.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return Some(stream);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn launches_both_lookup_sources_concurrently() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            let first_target = read_socks5_target(&mut first);
+            // Keep `first` stalled and require the second source to connect concurrently.
+            let second = accept_within(&proxy, Duration::from_millis(500));
+            let Some(mut second) = second else {
+                let _ = first.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+                panic!("second lookup source did not connect concurrently while first was stalled");
+            };
+            let second_target = read_socks5_target(&mut second);
+            let mut targets = vec![first_target, second_target];
+            targets.sort();
+            let mut expected = vec![b"ipwho.is\x01\xbb".to_vec(), b"ipinfo.io\x01\xbb".to_vec()];
+            expected.sort();
+            assert_eq!(targets, expected);
+            let _ = first.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let _ = second.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+        });
+        let result = probe_exit(&ProbeRequest {
+            proxy: endpoint,
+            auth: None,
+            timeout_ms: Some(2000),
+        });
+        assert!(matches!(result, Err(Error::UpstreamConnect)), "{result:?}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_primary_reclaims_socket_when_backup_finishes_early() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            first
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hello = [0; 3];
+            first.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 2]);
+            // Stall first connection after accepting TCP + greeting.
+            let second = accept_within(&proxy, Duration::from_millis(500));
+            let Some(mut second) = second else {
+                drop(first);
+                panic!("second lookup source did not connect concurrently while first was stalled");
+            };
+            second
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hello2 = [0; 3];
+            second.read_exact(&mut hello2).unwrap();
+            assert_eq!(hello2, [5, 1, 2]);
+            second.write_all(&[5, 2]).unwrap();
+            second.read_exact(&mut [0; 11]).unwrap();
+            second.write_all(&[1, 1]).unwrap();
+
+            // Loser socket must be closed promptly after early ProxyAuth return.
+            first
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut buf = [0; 1];
+            match first.read(&mut buf) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => panic!("expected loser socket to be reclaimed promptly, got {other:?}"),
+            }
+        });
+        let start = Instant::now();
+        let result = probe_exit(&ProbeRequest {
+            proxy: endpoint,
+            auth: Some(Auth {
+                username: "user".into(),
+                password: "pass".into(),
+            }),
+            timeout_ms: Some(4000),
+        });
+        assert!(matches!(result, Err(Error::ProxyAuth)), "{result:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "took {:?}, expected prompt concurrent completion",
+            start.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unified_deadline_reclaims_both_stalled_socks5_sockets() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            let first_target = read_socks5_target(&mut first);
+            let mut second = accept_within(&proxy, Duration::from_millis(500))
+                .expect("second lookup source did not connect concurrently");
+            let second_target = read_socks5_target(&mut second);
+            let mut targets = vec![first_target, second_target];
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![b"ipinfo.io\x01\xbb".to_vec(), b"ipwho.is\x01\xbb".to_vec()]
+            );
+            for stream in [&mut first, &mut second] {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(1000)))
+                    .unwrap();
+                let mut buf = [0; 1];
+                match stream.read(&mut buf) {
+                    Ok(0) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                        ) => {}
+                    other => panic!("expected stalled socket to be reclaimed, got {other:?}"),
+                }
+            }
+        });
+        let start = Instant::now();
+        let result = probe_exit(&ProbeRequest {
+            proxy: endpoint,
+            auth: None,
+            timeout_ms: Some(300),
+        });
+        assert!(matches!(result, Err(Error::UpstreamConnect)), "{result:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "expected unified deadline around 300ms, took {:?}",
+            start.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct TestPki {
+        ca_der: Vec<u8>,
+        leaf_der: Vec<u8>,
+        leaf_key_der: Vec<u8>,
+    }
+
+    fn run_openssl(args: &[&str]) {
+        let output = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("failed to execute openssl");
+        assert!(
+            output.status.success(),
+            "openssl {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn generate_test_pki() -> TestPki {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cch-nethelper-test-pki-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let ext = dir.join("ext.cnf");
+        let ca_key = dir.join("ca.key");
+        let ca_pem = dir.join("ca.pem");
+        let ca_der = dir.join("ca.der");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_key_der = dir.join("leaf.key.der");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_pem = dir.join("leaf.pem");
+        let leaf_der = dir.join("leaf.der");
+
+        std::fs::write(
+            &ext,
+            "[req]\ndistinguished_name = dn\n[dn]\n\
+             [v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\n\
+             [v3_leaf]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n\
+             extendedKeyUsage = serverAuth\nsubjectAltName = DNS:ipinfo.io, DNS:ipwho.is\n",
+        )
+        .unwrap();
+
+        let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &p(&ca_key),
+        ]);
+        run_openssl(&[
+            "req",
+            "-new",
+            "-x509",
+            "-sha256",
+            "-key",
+            &p(&ca_key),
+            "-subj",
+            "/CN=cch-test-ca",
+            "-days",
+            "1",
+            "-extensions",
+            "v3_ca",
+            "-config",
+            &p(&ext),
+            "-out",
+            &p(&ca_pem),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-in",
+            &p(&ca_pem),
+            "-outform",
+            "DER",
+            "-out",
+            &p(&ca_der),
+        ]);
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &p(&leaf_key),
+        ]);
+        run_openssl(&[
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            &p(&leaf_key),
+            "-outform",
+            "DER",
+            "-out",
+            &p(&leaf_key_der),
+        ]);
+        run_openssl(&[
+            "req",
+            "-new",
+            "-key",
+            &p(&leaf_key),
+            "-subj",
+            "/CN=ipinfo.io",
+            "-config",
+            &p(&ext),
+            "-out",
+            &p(&leaf_csr),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-sha256",
+            "-in",
+            &p(&leaf_csr),
+            "-CA",
+            &p(&ca_pem),
+            "-CAkey",
+            &p(&ca_key),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            &p(&ext),
+            "-extensions",
+            "v3_leaf",
+            "-out",
+            &p(&leaf_pem),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-in",
+            &p(&leaf_pem),
+            "-outform",
+            "DER",
+            "-out",
+            &p(&leaf_der),
+        ]);
+
+        TestPki {
+            ca_der: std::fs::read(&ca_der).unwrap(),
+            leaf_der: std::fs::read(&leaf_der).unwrap(),
+            leaf_key_der: std::fs::read(&leaf_key_der).unwrap(),
+        }
+    }
+
+    fn assert_tcp_closed_within(stream: &mut TcpStream, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let mut buf = [0u8; 1024];
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .expect("expected loser TCP socket to close before deadline");
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            match stream.read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return;
+                }
+                Err(error) => {
+                    panic!("expected loser TCP socket to be closed promptly, got {error:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_reqwest_https_backup_success_closes_stalled_primary_socket() {
+        let pki = generate_test_pki();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    rustls::pki_types::CertificateDer::from(pki.leaf_der),
+                    rustls::pki_types::CertificateDer::from(pki.ca_der.clone()),
+                ],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(pki.leaf_key_der),
+                ),
+            )
+            .unwrap(),
+        );
+
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = proxy.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&proxy, Duration::from_secs(2))
+                .expect("first lookup source did not connect");
+            let first_target = read_socks5_target(&mut first);
+            let mut second = accept_within(&proxy, Duration::from_millis(1000))
+                .expect("second lookup source did not connect concurrently");
+            let second_target = read_socks5_target(&mut second);
+
+            let (mut primary, mut backup) =
+                match (first_target.as_slice(), second_target.as_slice()) {
+                    (b"ipwho.is\x01\xbb", b"ipinfo.io\x01\xbb") => (first, second),
+                    (b"ipinfo.io\x01\xbb", b"ipwho.is\x01\xbb") => (second, first),
+                    other => panic!("unexpected SOCKS5 targets: {other:?}"),
+                };
+
+            // Complete SOCKS5 CONNECT for both; stall primary during TLS while backup serves HTTPS.
+            primary
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .unwrap();
+            backup.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            backup
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            backup
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            let conn = rustls::ServerConnection::new(server_config).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, backup);
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF while reading HTTPS request");
+                req_buf.extend_from_slice(&chunk[..n]);
+            }
+            assert!(
+                req_buf.starts_with(b"GET /json HTTP/1.1\r\n"),
+                "unexpected request: {}",
+                String::from_utf8_lossy(&req_buf)
+            );
+
+            let body =
+                br#"{"ip":"1.1.1.1","city":"Portland","country":"US","org":"AS1 Synthetic Backup"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.write_all(body).unwrap();
+            tls.flush().unwrap();
+            drop(tls);
+
+            // Once backup returns a valid HTTPS result, reqwest must close the stalled primary socket.
+            assert_tcp_closed_within(&mut primary, Duration::from_millis(1500));
+        });
+
+        let proxy_cfg = Proxy::all(format!("socks5h://{endpoint}")).unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .proxy(proxy_cfg)
+            .dns_resolver(Arc::new(NoLocalDns))
+            .https_only(true)
+            .http1_only()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
+            .add_root_certificate(reqwest::Certificate::from_der(&pki.ca_der).unwrap())
+            .build()
+            .unwrap();
+
+        let start = Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime
+            .block_on(probe_race::race_lookups(
+                LOOKUPS,
+                Instant::now() + Duration::from_secs(4),
+                |source, budget| {
+                    let client = client.clone();
+                    async move { fetch(&client, source, budget).await }
+                },
+            ))
+            .unwrap();
+        drop(client);
+        drop(runtime);
+
+        assert_eq!(result.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+        assert_eq!(result.location, "Portland, US");
+        assert_eq!(result.isp, "AS1 Synthetic Backup");
+        assert!(
+            start.elapsed() < Duration::from_millis(2000),
+            "expected prompt HTTPS backup win, took {:?}",
+            start.elapsed()
+        );
+        server.join().unwrap();
     }
 }
