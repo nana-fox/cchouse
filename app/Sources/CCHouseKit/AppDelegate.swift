@@ -71,7 +71,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .sink { [weak self] in self?.refreshStatusItem() }
             .store(in: &cancellables)
         refreshStatusItem()
-        if Self.showsWindowAtLaunch(environment: ProcessInfo.processInfo.environment) { showMainWindow() }
+        if Self.showsWindowAtLaunch(environment: ProcessInfo.processInfo.environment) {
+            model.prepareClaudeCacheOnLaunch()
+            showMainWindow()
+        }
         unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
     }
 
