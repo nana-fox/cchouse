@@ -344,18 +344,14 @@ final class NodeWizard: ObservableObject {
         guard let node = try? NodeURI.parse(secret.exit).get() else { return }
         switch kind {
         case .replace(let rt):
-            let flavor = self.flavor
-            let restarts = willRestart
+            let restarts = rt.willRestartWhenApplyingNode
             do {
                 try rt.applyNewNode(secret: secret, node: node, probe: result) { [weak model] r in
-                    switch r {
-                    case .success: model?.showToast("已切换节点")
-                    case .failure(let error): model?.dialog = .error("绑定固定节点失败：\(error)")
-                    }
+                    Self.reportNodeRestart(r, model: model)
                 }
                 model.sheet = nil
-                // An upgrade that restarts toasts once the restart finishes.
-                if !(flavor == .upgrade && restarts) { model.showToast("已切换节点") }
+                // A restart reports its outcome after the binding and guest startup settle.
+                if !restarts { model.showToast("已切换节点") }
             } catch {
                 phase = .failed("保存失败：\(error)")
             }
@@ -380,6 +376,17 @@ final class NodeWizard: ObservableObject {
             } catch {
                 phase = .failed("\(error)")
             }
+        }
+    }
+
+    static func reportNodeRestart(_ result: Result<Void, Error>, model: AppModel?) {
+        switch result {
+        case .success: model?.showToast("已切换节点")
+        case .failure(let timeout as AccountRuntime.GuestStartupTimeout):
+            model?.showToast(timeout.title)
+        case .failure(let error as AccountRuntime.BoundNodeStartupError):
+            model?.dialog = .error(error.description)
+        case .failure(let error): model?.dialog = .error("绑定固定节点失败：\(error)")
         }
     }
 }

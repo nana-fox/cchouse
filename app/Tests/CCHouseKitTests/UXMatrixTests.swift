@@ -1,5 +1,6 @@
 import CCHCore
 import Darwin
+import SwiftUI
 import XCTest
 @testable import CCHouseKit
 
@@ -210,6 +211,91 @@ final class UXMatrixTests: XCTestCase {
         try assertGolden("node-binding.md", header + rows.map {
             "| \($0.state) | \($0.status) | \(bit($0.fixedNodePublished)) |\n"
         }.joined())
+    }
+
+    @MainActor func testWorkspaceStartupMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let state: String
+            let sidebar: String
+            let toolbar: String
+            let dot: String
+            let halo: Bool
+            let banner: String
+            let desktopOverlay: Bool
+            let start: String
+        }
+
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-start-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        try store.prepareDirectories()
+        let config = AccountConfig(id: AccountID("startup")!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "AAAA")
+        let runtime = AccountRuntime(config: config, store: store)
+        defer { runtime.teardown(error: nil) }
+        var rows: [Row] = []
+        func record(_ id: String, _ state: String) {
+            var start = "等待"
+            runtime.start { result in
+                switch result {
+                case .success: start = "成功"
+                case .failure: start = "start_failed"
+                }
+            }
+            let banner: String
+            switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect, error: runtime.lastError,
+                                        oauthPending: false, startupError: runtime.guestStartupError) {
+            case .startupError(let error), .error(let error): banner = error
+            case .disconnect: banner = "节点已断开"
+            case .oauth: banner = "登录中"
+            case nil: banner = "—"
+            }
+            let color = runtime.workspaceStatusDot
+            let dot = color == Palette.grayDot ? "灰" : (color == Palette.red ? "红" : "绿")
+            rows.append(.init(id: id, state: state, sidebar: runtime.workspaceSidebarStatus,
+                              toolbar: runtime.workspaceToolbarStatus, dot: dot, halo: runtime.workspaceStatusHalo,
+                              banner: banner, desktopOverlay: runtime.workspaceBootOverlay(for: .browser) != nil,
+                              start: start))
+            XCTAssertEqual(runtime.workspaceBootOverlay(for: .terminal), runtime.workspaceBootOverlay(for: .browser))
+            XCTAssertNil(runtime.workspaceBootOverlay(for: .overview))
+        }
+
+        var deadline: (@MainActor () -> Void)?
+        let normal = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        record("starting", "虚拟机正在开机")
+        runtime.didStartMachine(for: normal, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        record("waiting", "已开机，等待服务应答")
+        runtime.confirmGuestStartup(for: normal, desktopReady: false)
+        record("desktop-loading", "服务已应答，桌面加载中")
+        runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
+        record("desktop-ready", "桌面已就绪")
+        try XCTUnwrap(deadline)()
+        runtime.teardown(error: nil)
+
+        let slow = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        runtime.didStartMachine(for: slow, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        try XCTUnwrap(deadline)()
+        record("timeout", "服务应答超时")
+        runtime.guest.onEvent?(.guiReady(width: 1280, height: 800))
+        record("late-recovery", "同一实例迟到恢复")
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try assertGolden("workspace-startup.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
+        let header = """
+            # 账号启动状态
+
+            由 UXMatrixTests 生成。示例为离线账号。横幅优先级由 UXSnapshotTests 校验。
+
+            | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
+            | --- | --- | --- | --- | --- | --- | --- |
+
+            """
+        let lines = rows.map {
+            "| \($0.state) | \($0.sidebar) | \($0.toolbar) | \($0.dot) | \($0.banner) | \($0.desktopOverlay ? "显示" : "—") | \($0.start) |"
+        }
+        try assertGolden("workspace-startup.md", header + lines.joined(separator: "\n") + "\n")
     }
 
     @MainActor func testConfirmationCopyMatrix() throws {

@@ -472,6 +472,7 @@ final class AccountSafetyTests: XCTestCase {
     }
 
     func testControlStartFailsWhenVZStartsButGuestNeverAnswers() async throws {
+        _ = NSApplication.shared
         let store = try fixture()
         try store.save(config(.offline))
         let model = try AppModel(paths: store.paths)
@@ -529,7 +530,66 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertNil(runtime.guestStartupError)
     }
 
+    func testFixedNodeRestartTimeoutReportsCommittedBinding() throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.hostDirect))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let node = try NodeURI.parse(secret.exit).get()
+        let permit = try XCTUnwrap(runtime.beginOperation(.bind))
+        var deadline: (@MainActor () -> Void)?
+        runtime.finishFixedNodeBinding(secret: secret, node: node, probe: nil, permit: permit,
+                                       restarted: { NodeWizard.reportNodeRestart($0, model: model) }) { completion in
+            let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: completion)
+            runtime.didStartMachine(for: instance, timeout: .boundFixedNode,
+                                    scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        }
+        XCTAssertEqual(try model.store.load(id).network, .fixedNode)
+        XCTAssertTrue(model.store.isFixedNodeLocked(id))
+        XCTAssertFalse(model.store.bindingPending(id))
+        XCTAssertNil(model.toast)
+
+        try XCTUnwrap(deadline)()
+        XCTAssertEqual(model.toast?.message, "已绑定固定节点，账号环境未响应")
+        XCTAssertNil(model.dialog, "The committed binding must not produce a binding-failed dialog")
+        XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定固定节点，账号环境未响应") == true)
+        XCTAssertEqual(runtime.vmState, .running)
+        XCTAssertEqual(runtime.phase, .pausedDisconnected)
+        XCTAssertNil(runtime.operation)
+        XCTAssertNil(runtime.lifecycleRefusal, "The existing account restart action is available")
+        XCTAssertThrowsError(try model.store.save(config(.hostDirect)), "The one-way lock survives startup failure")
+    }
+
+    func testFixedNodeFailureBeforeCommitReportsBindingFailure() throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.hostDirect))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        _ = runtime.beginStartAttempt(mode: .hostDirect, bootLabel: nil, completion: nil)
+        let permit = try XCTUnwrap(runtime.beginOperation(.bind))
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        runtime.finishFixedNodeBinding(secret: secret, node: try NodeURI.parse(secret.exit).get(),
+                                       probe: nil, permit: permit,
+                                       restarted: { NodeWizard.reportNodeRestart($0, model: model) }) { _ in
+            XCTFail("No new VM may start before binding commits")
+        }
+        guard case .error(let message)? = model.dialog else { return XCTFail("Expected binding failure") }
+        XCTAssertTrue(message.hasPrefix("绑定固定节点失败："))
+        XCTAssertNil(model.toast)
+        XCTAssertEqual(try model.store.load(id).network, .hostDirect)
+        XCTAssertFalse(model.store.isFixedNodeLocked(id))
+        XCTAssertNil(runtime.operation)
+    }
+
     func testControlStartAfterGuestPingDoesNotWaitForDesktop() async throws {
+        _ = NSApplication.shared
         let store = try fixture()
         try store.save(config(.offline))
         let model = try AppModel(paths: store.paths)
@@ -547,6 +607,8 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertFalse(runtime.guiReady)
         XCTAssertNotNil(runtime.bootText, "The desktop overlay may still be in use")
         XCTAssertNil(runtime.startupStatusLabel)
+        XCTAssertEqual(runtime.workspaceSidebarStatus, "已就绪 · 未联网")
+        XCTAssertEqual(runtime.workspaceToolbarStatus, "已就绪 · 未联网")
 
         let reply = try await Self.control(.start(id), socket: store.paths.controlSocket.path)
         XCTAssertTrue(reply.ok)
@@ -559,12 +621,12 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertTrue(runtime.guiReady)
         XCTAssertEqual(completions, 1)
 
-        // Upgrade requires its own live ping even after normal start has been confirmed.
+        // The current upgrade path checks that the guest control channel is connected.
         let permit = try XCTUnwrap(runtime.beginOperation(.upgrade))
         defer { runtime.finishOperation(permit) }
         var upgradeReplies = 0
         runtime.upgradeEnsureRunning { error in
-            XCTAssertNotNil(error, "The upgrade must not use normal startup's earlier proof")
+            XCTAssertEqual(error?.localizedDescription, "账号环境服务尚未就绪")
             upgradeReplies += 1
         }
         XCTAssertEqual(upgradeReplies, 1)
@@ -598,6 +660,7 @@ final class AccountSafetyTests: XCTestCase {
     }
 
     func testCLIStartReportsTimeoutAndLateRecovery() async throws {
+        _ = NSApplication.shared
         guard let cli = ProcessInfo.processInfo.environment["CCH_TEST_START_CLI"] else {
             throw XCTSkip("Set CCH_TEST_START_CLI to the built cch executable")
         }

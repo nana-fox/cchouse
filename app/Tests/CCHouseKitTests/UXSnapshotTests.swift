@@ -390,8 +390,10 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// The workspace shows at most one banner: 断开 > 错误 > 登录中.
+    /// The workspace shows at most one banner: 启动未确认 > 断开 > 错误 > 登录中.
     func testOneBannerAtATime() {
+        XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true,
+                                           startupError: "启动未确认"), .startupError("启动未确认"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true), .disconnect)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true), .error("x"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true), .oauth)
@@ -437,6 +439,23 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
+
+    func testRenderWorkspaceStartupUnconfirmed() throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        let instance = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        var deadline: (@MainActor () -> Void)?
+        runtime.didStartMachine(for: instance, scheduleDeadline: { deadline = $0 }, connectGuest: {})
+        try XCTUnwrap(deadline)()
+        XCTAssertEqual(runtime.workspaceSidebarStatus, "启动未确认")
+        XCTAssertEqual(runtime.workspaceToolbarStatus, "启动未确认")
+        XCTAssertEqual(runtime.workspaceStatusDot, Palette.grayDot)
+        XCTAssertFalse(runtime.workspaceStatusHalo)
+        XCTAssertNil(runtime.workspaceBootOverlay(for: .browser))
+        try shot("workspace-startup-unconfirmed", RootView(), model: model, canvas: CGSize(width: 940, height: 600))
+    }
 
     func testRenderShots() throws {
         let (model, root) = try makeModel()

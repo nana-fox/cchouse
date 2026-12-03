@@ -88,7 +88,7 @@ struct SidebarRow: View {
         // A real button (Issue #10): VoiceOver / accessibility clients see one switch control per account.
         Button { model.selectedID = rt.id } label: { label(active: active) }
             .buttonStyle(.plain)
-            .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: status))
+            .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.workspaceSidebarStatus))
             .accessibilityAddTraits(Self.accessibilityTraits(active: active))
             .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
             .onHover { hover = $0 }
@@ -104,12 +104,9 @@ struct SidebarRow: View {
     static func accessibilityTraits(active: Bool) -> AccessibilityTraits { active ? [.isButton, .isSelected] : [.isButton] }
     static func accessibilityIdentifier(_ id: AccountID) -> String { "sidebar.account.\(id.rawValue)" }
 
-    private var status: String { rt.startupStatusLabel ?? rt.sidebarSubtitle }
-
     private func label(active: Bool) -> some View {
         HStack(spacing: 10) {
-            StatusDot(color: rt.startupStatusLabel == nil ? rt.dotColor : Palette.grayDot,
-                      size: 7.5, halo: rt.startupStatusLabel == nil && rt.dotHalo)
+            StatusDot(color: rt.workspaceStatusDot, size: 7.5, halo: rt.workspaceStatusHalo)
                 .frame(width: 12, height: 12)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -120,7 +117,7 @@ struct SidebarRow: View {
                         .lineLimit(1)
                     if model.showsDefaultControls, model.isDefault(rt) { DefaultPill() }
                 }
-                Text(status)
+                Text(rt.workspaceSidebarStatus)
                     .font(.system(size: 11.5))
                     .foregroundStyle(Palette.ink2)
                     .lineLimit(1)
@@ -145,6 +142,20 @@ extension AccountRuntime {
     var startupStatusLabel: String? {
         if awaitingGuestStartup { return "正在启动…" }
         return guestStartupError == nil ? nil : "启动未确认"
+    }
+
+    var workspaceSidebarStatus: String {
+        if let startupStatusLabel { return startupStatusLabel }
+        // After guestd answers, the browser may still need the desktop overlay on this running VM.
+        return vmState == .running && bootText != nil ? statusLabel : sidebarSubtitle
+    }
+    var workspaceToolbarStatus: String { startupStatusLabel ?? statusLabel }
+    var workspaceStatusDot: Color { startupStatusLabel == nil ? dotColor : Palette.grayDot }
+    var workspaceStatusHalo: Bool { startupStatusLabel == nil && dotHalo }
+
+    func workspaceBootOverlay(for tab: AppModel.Tab) -> String? {
+        if tab != .overview, let bootText { return bootText }
+        return isResetting ? "正在重置…" : nil
     }
 }
 
@@ -197,10 +208,8 @@ struct WorkspaceView: View {
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
                 }
-                if model.tab != .overview, let text = rt.bootText ?? (rt.isResetting ? "正在重置…" : nil) {
+                if let text = rt.workspaceBootOverlay(for: model.tab) {
                     BootOverlay(text: text)
-                } else if rt.isResetting {
-                    BootOverlay(text: "正在重置…")
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -228,8 +237,8 @@ struct ToolbarView: View {
             HStack(spacing: 10) {
                 Text(rt.config.displayName).font(.system(size: 15, weight: .semibold)).tracking(-0.2).lineLimit(1)
                 HStack(spacing: 6) {
-                    StatusDot(color: rt.startupStatusLabel == nil ? rt.dotColor : Palette.grayDot)
-                    Text(rt.startupStatusLabel ?? rt.statusLabel).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    StatusDot(color: rt.workspaceStatusDot)
+                    Text(rt.workspaceToolbarStatus).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 }
                 .foregroundStyle(rt.showsDisconnect ? Palette.red : Palette.ink2)
             }

@@ -16,8 +16,26 @@ import Foundation
 final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualMachineDelegate {
     enum VMState: Equatable { case stopped, starting, running, stopping }
 
-    private enum GuestStartup { case waiting, ready, timedOut }
-    private static let guestStartupTimeoutMessage = "账号环境服务未响应。可关机后重新启动。"
+    private enum GuestStartup: Equatable { case waiting, ready, timedOut(GuestStartupTimeout) }
+
+    enum GuestStartupTimeout: LocalizedError, CustomStringConvertible {
+        case ordinary, boundFixedNode
+
+        var title: String {
+            switch self {
+            case .ordinary: return "账号环境服务未响应"
+            case .boundFixedNode: return "已绑定固定节点，账号环境未响应"
+            }
+        }
+
+        var description: String { "\(title)。可关机后重新启动。" }
+        var errorDescription: String? { description }
+    }
+
+    struct BoundNodeStartupError: Error, CustomStringConvertible {
+        let cause: Error
+        var description: String { "已绑定固定节点，启动失败：\(cause)" }
+    }
 
     enum StartDisposition: Equatable {
         case run, finishStop, startFailed, stopDetached, discard
@@ -94,8 +112,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// The 已暂停联网 banner: fixed-node VM running, gateway paused, and not still in first boot.
     var showsDisconnect: Bool { vmState == .running && bootedMode == .fixedNode && !netConnected && bootText == nil }
     var awaitingGuestStartup: Bool { vmState == .starting || (vmState == .running && guestStartup == .waiting) }
-    var guestStartupError: String? {
-        vmState == .running && guestStartup == .timedOut ? Self.guestStartupTimeoutMessage : nil
+    var guestStartupError: String? { guestStartupTimeout?.description }
+    private var guestStartupTimeout: GuestStartupTimeout? {
+        guard vmState == .running, case .timedOut(let error) = guestStartup else { return nil }
+        return error
     }
     var isTwoHop: Bool { config.proxy?.mode == "two_hop" }
 
@@ -208,6 +228,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// The VZ completion publishes power state before the guest channel can answer.
     func didStartMachine(for instance: UUID,
+                         timeout: GuestStartupTimeout = .ordinary,
                          scheduleDeadline: (@escaping @MainActor () -> Void) -> Void = { fire in
                              DispatchQueue.main.asyncAfter(deadline: .now() + 30) { fire() }
                          }, connectGuest: () -> Void) {
@@ -221,8 +242,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             // End the desktop overlay on its original deadline even after guestd has answered.
             self.bootText = nil
             guard self.guestStartup == .waiting else { return }
-            self.guestStartup = .timedOut
-            self.flushStartWaiters(for: instance, .failure(RuntimeError(Self.guestStartupTimeoutMessage)))
+            self.guestStartup = .timedOut(timeout)
+            self.flushStartWaiters(for: instance, .failure(timeout))
         }
     }
 
@@ -236,7 +257,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         if vmState == .starting || vmState == .running, let readyVM {
             if vmState == .running && guestStartup == .ready { completion?(.success(())) }
-            else if let error = guestStartupError { completion?(.failure(RuntimeError(error))) }
+            else if let error = guestStartupTimeout { completion?(.failure(error)) }
             else if let completion { startWaiters[readyVM, default: []].append(completion) }
             return
         }
@@ -283,7 +304,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 switch action {
                 case .run:
                     guard let self else { return }
-                    self.didStartMachine(for: readyVM) {
+                    let timeout: GuestStartupTimeout = owner?.kind == .bind ? .boundFixedNode : .ordinary
+                    self.didStartMachine(for: readyVM, timeout: timeout) {
                         self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
                         self.guest.attach(to: machine)
                         self.startTimers()
@@ -791,19 +813,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 }, hardStop: { finished in
                     stop(immediate: true, owner: permit, completion: finished)
                 }, afterStop: { [weak self] in
-                    guard let self, self.operation == permit else { return }
-                    self.isBindingFixedNode = false
-                    do {
-                        try self.requireStopped(permit)
-                        try self.persistNodeBinding(secret: secret, node: node, probe: probe)
-                        self.start(bootText: Self.fixedNodeBindingStatus, owner: permit) { [weak self] result in
-                            guard let self, self.operation == permit else { return }
-                            self.finishOperation(permit)
-                            restarted?(result)
-                        }
-                    } catch {
-                        self.finishOperation(permit)
-                        restarted?(.failure(error))
+                    guard let self else { return }
+                    self.finishFixedNodeBinding(secret: secret, node: node, probe: probe, permit: permit,
+                                                restarted: restarted) { completion in
+                        self.start(bootText: Self.fixedNodeBindingStatus, owner: permit, completion: completion)
                     }
                 })
             } catch {
@@ -837,6 +850,28 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         retryCount = 0
         holdForUser = false
         connectNetwork(secret: secret, userInitiated: true)
+    }
+
+    /// Commits the binding after the old VM's stop acknowledgement, then starts the new VM.
+    func finishFixedNodeBinding(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?,
+                                permit: OperationPermit, restarted: ((Result<Void, Error>) -> Void)?,
+                                startBoundVM: (@escaping (Result<Void, Error>) -> Void) -> Void) {
+        guard operation == permit else { return }
+        isBindingFixedNode = false
+        do {
+            try requireStopped(permit)
+            try persistNodeBinding(secret: secret, node: node, probe: probe)
+            startBoundVM { [weak self] result in
+                guard let self, self.operation == permit else { return }
+                self.finishOperation(permit)
+                restarted?(result.mapError { error in
+                    error is GuestStartupTimeout ? error : BoundNodeStartupError(cause: error)
+                })
+            }
+        } catch {
+            finishOperation(permit)
+            restarted?(.failure(error))
+        }
     }
 
     private func persistNodeBinding(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?) throws {
