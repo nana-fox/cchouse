@@ -176,35 +176,21 @@ final class BaseSetup: ObservableObject {
     /// Bumped whenever the resume file changes (SwiftUI re-reads `resumable`).
     @Published private var resumeVersion = 0
 
-    /// Drops the resume point and the downloaded bytes it points at; a pause stays (the button becomes 「重新下载」).
+    /// Drops the resume point (the next download starts from zero); a pause stays (the button becomes 「重新下载」).
+    /// The bytes URLSession already wrote stay in its own temporary file: that directory is shared with every other
+    /// process of this user and the file's name only appears in URLSession's private resume data, so nothing proves
+    /// it is ours. It is never deleted here; the system reclaims it.
     func discardResume() {
         downloadGeneration += 1
-        let runDir = store.paths.runDir
-        let old = BaseResume.load(runDir: runDir)
-        BaseResume.clear(runDir: runDir)
-        if let old { deletePartial(of: old) }
+        BaseResume.clear(runDir: store.paths.runDir)
         resumeVersion += 1
     }
 
-    /// The partial file the running transfer continues (it was resumed from a saved point): never deleted under it.
-    private var activePartial: URL?
-
-    /// Deletes the partial download `point` names, unless the saved point or the running transfer still uses it.
-    private func deletePartial(of point: BaseResume) {
-        guard let file = point.partialFile, file != activePartial,
-              BaseResume.load(runDir: store.paths.runDir)?.partialFile != file else { return }
-        try? FileManager.default.removeItem(at: file)
-    }
-
     /// Saves resume data a transfer produced (on cancel or a network error). It may arrive after cancel()
-    /// returned and is still kept then, unless a newer download started or the point was discarded meanwhile;
-    /// a refused point's partial file is deleted, as is the one a newer point of this transfer replaces.
+    /// returned and is still kept then, unless a newer download started or the point was discarded meanwhile.
     func resumeDataArrived(_ point: BaseResume, generation: Int) {
-        let runDir = store.paths.runDir
-        guard generation == downloadGeneration else { return deletePartial(of: point) }
-        let replaced = BaseResume.load(runDir: runDir)
-        do { try point.save(runDir: runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
-        if let replaced { deletePartial(of: replaced) }
+        guard generation == downloadGeneration else { return }
+        do { try point.save(runDir: store.paths.runDir) } catch { NSLog("cchouse: base resume point not saved: \(error)") }
         resumeVersion += 1
     }
 
@@ -228,7 +214,6 @@ final class BaseSetup: ObservableObject {
         set(.working(title: saved == nil ? "正在连接…" : "正在继续下载…", detail: initialDetail, fraction: nil), .connecting)
         let dl = BaseDownload(url: remote, destination: dest)
         download = dl
-        activePartial = saved?.partialFile
         let onResume: (Data) -> Void = { [weak self] data in
             let point = BaseResume(url: urlString, expectedSHA256: expected, resumeData: data,
                                    receivedBytes: BaseResume.receivedBytes(in: data))
@@ -252,7 +237,6 @@ final class BaseSetup: ObservableObject {
                 self?.transferSettled(dl)
                 guard let self, self.download === dl else { try? FileManager.default.removeItem(at: dest); return }
                 self.download = nil
-                self.activePartial = nil
                 switch result {
                 case .success(let file):
                     self.discardResume() // the bytes are complete; the hash-first install decides from here
@@ -306,7 +290,6 @@ final class BaseSetup: ObservableObject {
         }
         download?.cancel() // its completion is then ignored (download === nil); the resume point arrives via onResumeData
         download = nil
-        activePartial = nil
         if let installer {
             installer.cancel() // the install task reports back and returns to idle; nothing is kept
             set(.working(title: "正在取消…", detail: nil, fraction: nil), .cancelling)
@@ -468,33 +451,6 @@ struct BaseResume: Codable, Equatable {
     /// The saved point applies to this download (same URL, same pinned / typed hash).
     func matches(url: String, expectedSHA256: String?) -> Bool {
         self.url == url.trimmingCharacters(in: .whitespacesAndNewlines) && self.expectedSHA256 == expectedSHA256
-    }
-
-    /// URLSession's partial download file this point continues: a `CFNetworkDownload_*.tmp` directly in this process's
-    /// temporary directory, as named in the resume data. Anything else (another directory, another name) is not ours.
-    var partialFile: URL? { Self.partialFile(in: resumeData) }
-
-    static func partialFile(in data: Data, tmp: URL = FileManager.default.temporaryDirectory) -> URL? {
-        func strings(_ v: Any) -> [String] {
-            if let s = v as? String { return [s] }
-            if let a = v as? [Any] { return a.flatMap(strings) }
-            if let d = v as? [String: Any] { return d.values.flatMap(strings) }
-            return []
-        }
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) else { return nil }
-        let dir = tmp.resolvingSymlinksInPath().standardizedFileURL
-        for s in strings(plist) {
-            let name = (s as NSString).lastPathComponent
-            guard name.hasPrefix("CFNetworkDownload_"), name.hasSuffix(".tmp"),
-                  name.dropFirst(18).dropLast(4).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
-                  name.count > 22 else { continue }
-            if s.hasPrefix("/") {
-                guard URL(fileURLWithPath: s).deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == dir
-                else { continue }
-            } else if s != name { continue }
-            return tmp.appendingPathComponent(name).standardizedFileURL
-        }
-        return nil
     }
 
     /// `NSURLSessionResumeBytesReceived` inside URLSession's resume data, when present.

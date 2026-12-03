@@ -400,7 +400,8 @@ final class UXInvariantTests: XCTestCase {
             XCTAssertEqual(paused.buttons.primaryTitle, "重新下载", surface.rawValue)
             XCTAssertEqual(paused.buttons.primaryTitleResumable, "继续下载", surface.rawValue)
         }
-        // Dropping the resume point keeps the pause: it only clears the bytes, the user starts the download again.
+        // Dropping the resume point keeps the pause: it only drops the record (the next download starts from zero) and
+        // never deletes files in the shared temporary directory; the user starts the download again.
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root)), onInstalled: { _ in })
         setup.url = "https://127.0.0.1:9/cchouse-base.tar.zst"
         setup.startDownload(resume: false)

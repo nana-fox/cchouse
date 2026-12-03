@@ -245,14 +245,12 @@ final class Issue6BaseSetupTests: XCTestCase {
         let root = try preparedRoot()
         let o = try origin(.stall)
         let setup = launch(root, from: o)
-        let before = partialDownloads()
         setup.startDownload(resume: true)
         waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
         setup.discardResume() // before URLSession's resume data can reach the main queue
         letLateCallbacksLand()
         XCTAssertNil(BaseResume.load(runDir: runDir(root)), "late callback of a discarded transfer")
-        XCTAssertEqual(partialDownloads().subtracting(before), [], "the refused point's partial file is deleted too")
         XCTAssertTrue(setup.downloadPaused)
         XCTAssertFalse(setup.isWorking)
         XCTAssertEqual(screen(setup).title, "运行环境下载已暂停")
@@ -265,7 +263,6 @@ final class Issue6BaseSetupTests: XCTestCase {
         let root = try preparedRoot()
         let o = try origin(.stall)
         let setup = launch(root, from: o)
-        let before = partialDownloads()
         setup.startDownload(resume: true)
         waitUntil("bytes arrive") { setup.phase == .downloading }
         setup.cancel()
@@ -277,54 +274,30 @@ final class Issue6BaseSetupTests: XCTestCase {
         setup.cancel()
         waitUntil("the current transfer's own point is kept") { setup.resumable != nil }
         XCTAssertEqual(o.requests.map(\.range), [nil, nil])
-        let kept = try XCTUnwrap(setup.resumable)
-        XCTAssertEqual(partialDownloads().subtracting(before), Set(partialFiles(in: kept.resumeData)),
-                       "only the current transfer's partial file is left")
     }
 
-    /// URLSession's partial download files (`CFNetworkDownload_*.tmp` in this process's temporary directory).
-    private func partialDownloads() -> Set<URL> {
-        let tmp = FileManager.default.temporaryDirectory
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? []
-        return Set(names.filter { $0.hasPrefix("CFNetworkDownload_") && $0.hasSuffix(".tmp") }
-            .map { tmp.appendingPathComponent($0).standardizedFileURL })
-    }
-
-    /// The partial file a resume point names, found independently of BaseResume (any nesting, name or path).
-    private func partialFiles(in resumeData: Data) -> [URL] {
-        func names(_ v: Any) -> [String] {
-            if let s = v as? String { return s.contains("CFNetworkDownload_") && s.hasSuffix(".tmp") ? [s] : [] }
-            if let a = v as? [Any] { return a.flatMap(names) }
-            if let d = v as? [String: Any] { return d.values.flatMap(names) }
-            return []
-        }
-        let plist = (try? PropertyListSerialization.propertyList(from: resumeData, format: nil)) ?? [:]
-        let tmp = FileManager.default.temporaryDirectory
-        return Array(Set(names(plist).map {
-            ($0.hasPrefix("/") ? URL(fileURLWithPath: $0) : tmp.appendingPathComponent($0)).standardizedFileURL
-        }))
-    }
-
-    /// 「重新下载」 after the resume point arrived drops the downloaded bytes on disk, not just the record (L1).
-    func testIssue24DiscardDeletesThePartialDownload() throws {
+    /// The per-user temporary directory is shared with every other process of this user, and URLSession's partial
+    /// file name only appears in its private resume data: nothing proves a file there is ours, so none is deleted.
+    func testIssue24DiscardNeverDeletesFilesInTheSharedTempDirectory() throws {
         let root = try preparedRoot()
-        let o = try origin(.stall)
-        let setup = launch(root, from: o)
-        let before = partialDownloads()
-        setup.startDownload(resume: true)
-        waitUntil("bytes arrive") { setup.phase == .downloading }
-        setup.cancel()
-        waitUntil("URLSession hands back resume data") { setup.resumable != nil }
-        let files = partialFiles(in: try XCTUnwrap(setup.resumable).resumeData)
-        XCTAssertEqual(files.count, 1, "the resume point names its partial file")
-        XCTAssertEqual(Set(files), partialDownloads().subtracting(before))
-        let size = (try? files.first?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        XCTAssertGreaterThan(size, 0)
+        let setup = launch(root)
+        let tmp = FileManager.default.temporaryDirectory
+        let decoys = (0..<3).map { tmp.appendingPathComponent("CFNetworkDownload_cchDecoy\($0)\(UUID().uuidString.prefix(6)).tmp") }
+        for d in decoys { try Data("not cchouse's".utf8).write(to: d) }
+        addTeardownBlock { decoys.forEach { try? FileManager.default.removeItem(at: $0) } }
+        func point(_ fields: [String: String]) throws -> BaseResume {
+            let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
+            return BaseResume(url: pauseURL, expectedSHA256: nil, resumeData: data, receivedBytes: nil)
+        }
+        try point(["unrelated": decoys[0].lastPathComponent]).save(runDir: runDir(root))
         setup.discardResume()
-        XCTAssertEqual(partialDownloads().subtracting(before), [], "downloaded bytes removed from disk")
+        try point(["NSURLSessionResumeInfoTempFileName": decoys[1].lastPathComponent]).save(runDir: runDir(root))
+        setup.discardResume()
+        setup.resumeDataArrived(try point(["NSURLSessionResumeInfoTempFileName": decoys[2].lastPathComponent,
+                                           "unrelated": decoys[2].lastPathComponent]),
+                                generation: setup.downloadGeneration - 1) // refused
         XCTAssertNil(BaseResume.load(runDir: runDir(root)))
-        XCTAssertTrue(setup.downloadPaused, "discarding keeps the pause")
-        XCTAssertEqual(o.requests.count, 1)
+        for d in decoys { XCTAssertTrue(FileManager.default.fileExists(atPath: d.path), d.lastPathComponent) }
     }
 
     /// The base download follows only https redirects: an http hop is refused before any request is sent to it.
@@ -395,21 +368,6 @@ final class Issue6BaseSetupTests: XCTestCase {
             XCTAssertFalse(BaseDownload.allowsRedirect(to: URL(string: bad)), bad)
         }
         XCTAssertFalse(BaseDownload.allowsRedirect(to: nil))
-    }
-
-    /// Only URLSession's own partial file in this process's temporary directory is ever treated as ours.
-    func testIssue24PartialFileIsLimitedToTheSessionTempFile() throws {
-        let tmp = FileManager.default.temporaryDirectory
-        func data(_ v: Any) throws -> Data { try PropertyListSerialization.data(fromPropertyList: v, format: .binary, options: 0) }
-        XCTAssertEqual(BaseResume.partialFile(in: try data(["NSURLSessionResumeInfoTempFileName": "CFNetworkDownload_Ab12.tmp"])),
-                       tmp.appendingPathComponent("CFNetworkDownload_Ab12.tmp").standardizedFileURL)
-        XCTAssertEqual(BaseResume.partialFile(in: try data(["p": tmp.appendingPathComponent("CFNetworkDownload_Zz9.tmp").path])),
-                       tmp.appendingPathComponent("CFNetworkDownload_Zz9.tmp").standardizedFileURL)
-        for foreign in ["/Users/x/CFNetworkDownload_Ab12.tmp", "../CFNetworkDownload_Ab12.tmp", "CFNetworkDownload_.tmp",
-                        "CFNetworkDownload_a/b.tmp", "notes.tmp", tmp.appendingPathComponent("sub/CFNetworkDownload_Ab12.tmp").path] {
-            XCTAssertNil(BaseResume.partialFile(in: try data(["k": foreign])), foreign)
-        }
-        XCTAssertNil(BaseResume.partialFile(in: Data("not a plist".utf8)))
     }
 
     /// The quit wait is bounded: with a cancel still pending and no time allowed, the quit goes on at once.
