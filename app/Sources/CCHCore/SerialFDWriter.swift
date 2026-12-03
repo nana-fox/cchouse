@@ -14,6 +14,7 @@ public final class SerialFDWriter: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var dead = false
+    private var interactionGeneration = 0
 
     public init(fd: Int32, generation: Int, label: String = "cchouse.fdwriter") {
         self.fd = fd
@@ -23,10 +24,16 @@ public final class SerialFDWriter: @unchecked Sendable {
 
     public var isCancelled: Bool { lock.withLock { dead } }
 
-    /// Writes all of `data` in order. `onFailure` runs (on the writer queue) if the write fails while
-    /// the writer is still live; a cancelled writer drops data silently.
-    public func write(_ data: Data, onFailure: (@Sendable () -> Void)? = nil) {
+    /// Writes all of `data` in order. `onFailure` runs on the writer queue if the live writer
+    /// encounters a write error or discards a queued interaction. A dead writer drops data silently.
+    public func write(_ data: Data, interaction: Bool = false, onFailure: (@Sendable () -> Void)? = nil) {
+        let admission = interaction ? lock.withLock { interactionGeneration } : nil
         queue.async { [self] in
+            let (live, admitted) = lock.withLock { (!dead, admission == nil || admission == interactionGeneration) }
+            guard live else { return }
+            // This check commits the whole frame to the stream. Revoking interaction admission
+            // after this point cannot interrupt it. Only closing the connection can do that.
+            guard admitted else { onFailure?(); return }
             var off = 0
             let ok: Bool = data.withUnsafeBytes { raw in
                 while off < raw.count {
@@ -41,6 +48,12 @@ public final class SerialFDWriter: @unchecked Sendable {
             }
             if !ok, !isCancelled { onFailure?() }
         }
+    }
+
+    public func cancelQueuedInteractions() { lock.withLock { interactionGeneration += 1 } }
+
+    public func afterPendingWrites(_ completion: @escaping @Sendable () -> Void) {
+        queue.async(execute: completion)
     }
 
     /// See type docs. Idempotent; must not be called from the writer's own queue.

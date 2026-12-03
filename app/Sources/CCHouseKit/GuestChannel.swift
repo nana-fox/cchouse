@@ -105,10 +105,17 @@ final class GuestChannel {
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
     private var closed = false
+    private var interactionsAllowed = true
 
     var onEvent: ((GuestProtocol.Event) -> Void)?
     var onConnected: (() -> Void)?
     private(set) var isConnected = false
+
+    init(writer: SerialFDWriter? = nil) {
+        self.writer = writer
+        generation = writer?.generation ?? 0
+        isConnected = writer != nil
+    }
 
     struct GuestError: Error, CustomStringConvertible {
         let message: String
@@ -204,18 +211,37 @@ final class GuestChannel {
         dropConnection()
     }
 
+    func setInteractionsAllowed(_ allowed: Bool) {
+        if !allowed { writer?.cancelQueuedInteractions() }
+        interactionsAllowed = allowed
+    }
+
+    func afterPendingWrites(_ completion: @escaping @MainActor () -> Void) {
+        guard let writer else { completion(); return }
+        writer.afterPendingWrites { DispatchQueue.main.async { completion() } }
+    }
+
     /// Sends a request; completion on main. Fails fast when not connected or over limits.
     func send(_ req: GuestProtocol.Request, timeout: TimeInterval = 10, completion: ((Result<Body, Error>) -> Void)? = nil) {
         let cb = completion ?? { _ in }
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
-        guard connection != nil, let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "账号环境尚未就绪"))); return }
+        let interaction: Bool
+        switch req {
+        case .clipboardSet, .pasteText, .openURL, .scroll: interaction = true
+        case .ping, .dropCaches, .claudeStatus, .syncTime, .displayScale: interaction = false
+        }
+        guard !interaction || interactionsAllowed else {
+            cb(.failure(GuestError(message: "账号操作期间暂停发送输入")))
+            return
+        }
+        guard let w = writer, !w.isCancelled else { cb(.failure(GuestError(message: "账号环境尚未就绪"))); return }
         let id = String(nextID); nextID += 1
         guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return }
         // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
         guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return }
         pending[id] = cb
         let gen = w.generation
-        w.write(line) { [weak self] in
+        w.write(line, interaction: interaction) { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.pending.removeValue(forKey: id)?(.failure(GuestError(message: "写入失败")))

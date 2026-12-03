@@ -119,8 +119,12 @@ final class AppModel: ObservableObject {
 
     /// Throws `DataLayout.Refusal` when the data root is not ours (AppDelegate alerts and quits);
     /// a refusal that turns up later, on any write, is shown every time via `layoutRefused`.
-    init(paths: CCHPaths = .resolve()) throws {
-        store = AccountStore(paths: paths)
+    convenience init(paths: CCHPaths = .resolve()) throws {
+        try self.init(paths: paths, secrets: nil)
+    }
+
+    init(paths: CCHPaths, secrets: SecretStore?) throws {
+        store = AccountStore(paths: paths, secrets: secrets)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
         // instance's Xray children (it throws InstanceLock.Busy and AppDelegate quits).

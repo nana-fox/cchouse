@@ -8,8 +8,8 @@ import XCTest
 final class AccountSafetyTests: XCTestCase {
     private let id = AccountID("safety")!
 
-    private func fixture() throws -> AccountStore {
-        let root = URL(fileURLWithPath: "/tmp/cch-safety-\(UUID().uuidString.prefix(8))")
+    private func fixture(parent: String = "/tmp") throws -> AccountStore {
+        let root = URL(fileURLWithPath: parent).appendingPathComponent("cch-safety-\(UUID().uuidString.prefix(8))")
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths, secrets: FileSecretStore(root: root))
@@ -83,25 +83,95 @@ final class AccountSafetyTests: XCTestCase {
     }
 
     func testCaseAliasOnDefaultAPFSKeepsAccountCredentialAndSignalsRename() throws {
-        let store = try fixture()
+        try checkCaseAlias(try fixture(), caseSensitive: false)
+    }
+
+    func testCaseAliasOnCaseSensitiveAPFSKeepsAccountCredentialAndSignalsRename() throws {
+        try checkCaseAlias(try caseSensitiveFixture(), caseSensitive: true)
+    }
+
+    private func caseSensitiveFixture() throws -> AccountStore {
+        guard let mount = ProcessInfo.processInfo.environment["CCH_CASE_SENSITIVE_ROOT"] else {
+            throw XCTSkip("Set CCH_CASE_SENSITIVE_ROOT to an isolated case-sensitive APFS mount")
+        }
+        return try fixture(parent: mount)
+    }
+
+    private func checkCaseAlias(_ store: AccountStore, caseSensitive: Bool) throws {
         try store.save(config(.fixedNode))
         let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
         try store.secrets.save(secret, for: id)
+        var target = config(.fixedNode)
+        target.displayName = "换绑测试"
+        XCTAssertThrowsError(try store.bindFixedNode(target, secret: replacement) {
+            if $0 == .readyWritten { throw RuntimeError("simulated cut") }
+        })
+        let staged = FileSecretStore(root: store.paths.root).directory.appendingPathComponent(".safety.replacement")
+        let fm = FileManager.default
         let canonical = store.paths.accountDir(id)
         let interim = canonical.deletingLastPathComponent().appendingPathComponent("interim")
         let alias = canonical.deletingLastPathComponent().appendingPathComponent("Safety")
-        try FileManager.default.moveItem(at: canonical, to: interim)
-        try FileManager.default.moveItem(at: interim, to: alias)
-        // The default case-insensitive APFS path resolves to the same directory.
-        XCTAssertEqual(try store.load(id).id, id)
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
-        XCTAssertEqual(try store.secrets.load(id), secret)
+        try fm.moveItem(at: canonical, to: interim)
+        try fm.moveItem(at: interim, to: alias)
+        XCTAssertEqual(fm.fileExists(atPath: canonical.path), !caseSensitive)
+        func firstLaunch() throws {
+            let model = try AppModel(paths: store.paths, secrets: FileSecretStore(root: store.paths.root))
+            defer { model.shutdownControl() }
+            XCTAssertTrue(model.runtimes.isEmpty)
+            guard case .recoveryError(let message)? = model.dialog else { return XCTFail("Provide the Finder recovery dialog") }
+            XCTAssertTrue(message.contains("改为 safety"))
+        }
+        try firstLaunch()
+        XCTAssertTrue(try store.secrets.load(id) == secret, "Original credential must survive the first launch")
+        XCTAssertTrue(fm.fileExists(atPath: staged.path), "Ready replacement must survive the first launch")
         XCTAssertTrue(store.takenAccountIDs.contains(id.rawValue))
         XCTAssertEqual(store.loadAllReporting().failures.map { $0.0 }, [id])
-        let model = try AppModel(paths: store.paths)
-        defer { model.shutdownControl() }
-        guard case .recoveryError(let message)? = model.dialog else { return XCTFail("Provide the Finder recovery dialog") }
-        XCTAssertTrue(message.contains("改为 safety"))
+        try fm.moveItem(at: alias, to: interim)
+        try fm.moveItem(at: interim, to: canonical)
+        let relaunched = try AppModel(paths: store.paths, secrets: FileSecretStore(root: store.paths.root))
+        defer { relaunched.shutdownControl() }
+        XCTAssertEqual(relaunched.runtimes.map(\.config), [target])
+        XCTAssertTrue(try store.secrets.load(id) == replacement, "Second launch must finish the same transaction")
+        XCTAssertFalse(fm.fileExists(atPath: staged.path))
+    }
+
+    func testCaseSensitiveAliasCleanupRequiresProofBeforeDeletingCredentials() throws {
+        let store = try caseSensitiveFixture()
+        let files = FileSecretStore(root: store.paths.root)
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let fm = FileManager.default
+        let canonical = store.paths.accountDir(id)
+        let alias = store.paths.accountsDir.appendingPathComponent("Safety")
+        let aliasConfig = alias.appendingPathComponent("config.json")
+        let staged = files.directory.appendingPathComponent(".safety.replacement")
+        try store.save(config(.fixedNode))
+        try files.save(secret, for: id)
+        try files.stageReplacement(secret, for: id, transaction: UUID())
+        try fm.moveItem(at: canonical, to: alias)
+        XCTAssertFalse(fm.fileExists(atPath: canonical.path))
+
+        XCTAssertEqual(chmod(aliasConfig.path, 0), 0)
+        defer { chmod(aliasConfig.path, 0o600) }
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(try files.load(id) == secret)
+        XCTAssertTrue(fm.fileExists(atPath: staged.path))
+        XCTAssertTrue(store.takenAccountIDs.contains(id.rawValue))
+        XCTAssertTrue(store.loadAllReporting().failures.first.map { "\($0.1)".contains("改为 safety") } == true)
+
+        XCTAssertEqual(chmod(aliasConfig.path, 0o600), 0)
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(try files.load(id) == secret)
+        XCTAssertFalse(fm.fileExists(atPath: staged.path), "Verified owner has no replacement intent")
+
+        var unrelated = config(.fixedNode)
+        unrelated.id = try XCTUnwrap(AccountID("unrelated"))
+        try FileOps.writeAtomically(unrelated.encoded(), to: aliasConfig, mode: 0o600)
+        try files.stageReplacement(secret, for: id, transaction: UUID())
+        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertNil(try files.load(id))
+        XCTAssertFalse(fm.fileExists(atPath: staged.path))
+        XCTAssertFalse(store.takenAccountIDs.contains(id.rawValue))
     }
 
     func testBaselinePreparationBeforeStatePublishedRecoversOriginalMedia() throws {
@@ -133,6 +203,47 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertThrowsError(try store.load(id))
     }
 
+    func testRetryAfterFailedIntentWriteRequiresUnchangedOriginalNode() throws {
+        let store = try fixture()
+        let original = config(.fixedNode)
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        try store.save(original)
+        try store.secrets.save(secret, for: id)
+        let gate = NetGate()
+        let previous = gate.open()
+        let rt = AccountRuntime(config: try store.load(id), store: store, netGate: gate)
+        let directory = store.paths.accountDir(id)
+        XCTAssertEqual(chmod(directory.path, 0o500), 0)
+        defer { chmod(directory.path, 0o700) }
+        XCTAssertThrowsError(try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)) {
+            XCTAssertEqual(($0 as? FileOps.POSIXError)?.op, "open")
+        }
+        XCTAssertFalse(store.bindingPending(id))
+        XCTAssertFalse(gate.acceptsTraffic)
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        XCTAssertNil(rt.networkRetrySecret(userInitiated: false))
+
+        XCTAssertEqual(chmod(directory.path, 0o600), 0)
+        XCTAssertTrue(store.bindingPending(id), "An inaccessible intent is ambiguous")
+        XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
+        XCTAssertEqual(chmod(directory.path, 0o700), 0)
+        var changed = original
+        changed.displayName = "changed"
+        try store.save(changed)
+        XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
+        try store.save(original)
+        try store.secrets.save(replacement, for: id)
+        XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
+        XCTAssertFalse(gate.acceptsTraffic)
+        try store.secrets.save(secret, for: id)
+
+        XCTAssertTrue(rt.networkRetrySecret(userInitiated: true) == secret)
+        XCTAssertTrue(gate.acceptsTraffic)
+        XCTAssertThrowsError(try gate.arm(previous) { XCTFail("Revoked probe must not arm") })
+        XCTAssertNoThrow(try gate.arm(gate.current) {})
+    }
+
     func testHeldOldProbeCannotArmAfterReadyNodeSaveFailure() throws {
         let store = try fixture()
         try store.save(config(.fixedNode))
@@ -152,6 +263,8 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertThrowsError(try rt.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil))
         XCTAssertTrue(store.bindingPending(id))
         XCTAssertEqual(try store.secrets.load(id), replacement, "failure injected after ready and promotion")
+        XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
+        XCTAssertFalse(gate.acceptsTraffic)
         XCTAssertThrowsError(try completeOldProbe())
         XCTAssertFalse(attemptedOldProxy)
         XCTAssertEqual(chflags(configPath, 0), 0)

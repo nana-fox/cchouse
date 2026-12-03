@@ -20,6 +20,7 @@ final class AccountStore {
         case lockViolation(AccountID, NetworkMode), baseTooOld, upgradePending(AccountID)
         case resetPending(AccountID), bindingPending(AccountID), bindingRequired
         case accountDirectoryAlias(String, AccountID)
+        case accountDirectoryConflict(String, AccountID)
         case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID), ambiguousUpgrade(AccountID)
         case deleteCleanup(AccountID, String)
         case rollbackFailed(AccountID, cause: String, rollback: String)
@@ -34,6 +35,8 @@ final class AccountStore {
             case .bindingRequired: return "请通过绑定固定节点完成这次网络切换"
             case .accountDirectoryAlias(let name, let id):
                 return "账号目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
+            case .accountDirectoryConflict(let name, let id):
+                return "账号目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
             case .upgradeTargetChanged: return "运行环境在备份期间已更换或与弹框时不同，请重新打开升级确认"
             case .uncertainLegacyRollback(let id):
                 return "无法确认账号 \(id) 当前磁盘属于升级前的环境。请先复制整个账号目录保留原件，再从升级前的备份恢复或联系支持。"
@@ -130,7 +133,8 @@ final class AccountStore {
         do { names = try FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) }
         catch { return LoadedAccounts(configs: [], enumerationError: error) }
         var configs: [AccountConfig] = [], failures: [(AccountID, Error)] = []
-        for id in names.compactMap(AccountID.init) {
+        let aliases = caseAliases(in: names)
+        for id in names.compactMap(AccountID.init) where aliases[id] == nil {
             do { configs.append(try load(id)) } catch {
                 // config.json never holds secrets, so its load error is safe to log.
                 NSLog("cchouse: account \(id.rawValue) not loaded: \(error)")
@@ -138,9 +142,12 @@ final class AccountStore {
             }
         }
         let namesOnDisk = Set(names)
-        for name in names {
-            if let id = caseAlias(name), !namesOnDisk.contains(id.rawValue) {
-                failures.append((id, StoreError.accountDirectoryAlias(name, id)))
+        for (id, candidates) in aliases {
+            for candidate in candidates {
+                let name = candidate.directory.lastPathComponent
+                let error: StoreError = namesOnDisk.contains(id.rawValue)
+                    ? .accountDirectoryConflict(name, id) : .accountDirectoryAlias(name, id)
+                failures.append((id, error))
             }
         }
         return LoadedAccounts(configs: configs.sorted { $0.createdAt < $1.createdAt }, failures: failures)
@@ -256,7 +263,11 @@ final class AccountStore {
     }
 
     private func bindingIntentURL(_ id: AccountID) -> URL {
-        paths.accountDir(id).appendingPathComponent(".fixed-node-binding.json")
+        bindingIntentURL(in: paths.accountDir(id))
+    }
+
+    private func bindingIntentURL(in directory: URL) -> URL {
+        directory.appendingPathComponent(".fixed-node-binding.json")
     }
 
     /// Only ENOENT proves absence. Permissions and other lookup failures keep the account blocked.
@@ -366,17 +377,38 @@ final class AccountStore {
 
     var takenAccountIDs: Set<String> {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)) ?? []
-        return Set(names.compactMap { (AccountID($0) ?? caseAlias($0))?.rawValue })
+        return Set(names.compactMap { AccountID($0)?.rawValue }).union(caseAliases(in: names).keys.map(\.rawValue))
     }
 
-    private func caseAlias(_ name: String) -> AccountID? {
-        guard let id = AccountID(name.lowercased()), id.rawValue != name else { return nil }
-        var canonical = stat(), alias = stat()
-        let alternate = paths.accountsDir.appendingPathComponent(name)
-        guard lstat(paths.accountDir(id).path, &canonical) == 0, lstat(alternate.path, &alias) == 0,
-              (canonical.st_mode & S_IFMT) == S_IFDIR,
-              canonical.st_dev == alias.st_dev, canonical.st_ino == alias.st_ino else { return nil }
-        return id
+    private struct AccountAlias {
+        let directory: URL
+        let verifiedOwner: Bool
+    }
+
+    /// Enumerate spellings even when APFS does not resolve them through the canonical path.
+    /// Unknown ownership reserves the ID. Only a definite non-owner can be excluded from recovery.
+    private func caseAliases(in names: [String]) -> [AccountID: [AccountAlias]] {
+        var aliases: [AccountID: [AccountAlias]] = [:]
+        for name in names {
+            guard let id = AccountID(name.lowercased()), id.rawValue != name else { continue }
+            let directory = paths.accountsDir.appendingPathComponent(name)
+            var info = stat()
+            var owner: AccountID?
+            if lstat(directory.path, &info) == 0 {
+                switch info.st_mode & S_IFMT {
+                case S_IFDIR:
+                    let config = directory.appendingPathComponent("config.json")
+                    if lstat(config.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG {
+                        owner = (try? AccountConfig.decode(Data(contentsOf: config)))?.id
+                    }
+                case S_IFLNK: break // Keep uncertain ownership without following the link.
+                default: continue
+                }
+            } else if errno == ENOENT { continue }
+            if let owner, owner != id { continue }
+            aliases[id, default: []].append(AccountAlias(directory: directory, verifiedOwner: owner == id))
+        }
+        return aliases
     }
 
     /// clonefile the golden disk + EFI store, mint MAC + machine identifier, persist config and secret.
@@ -899,8 +931,9 @@ final class AccountStore {
         var out = UpgradeRecovery()
         guard DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) else { return out }
-        recoverAccountDirectories(names, failures: &out.cleanupFailures)
-        for id in names.compactMap(AccountID.init) {
+        let aliases = caseAliases(in: names)
+        recoverAccountDirectories(names, aliases: aliases, failures: &out.cleanupFailures)
+        for id in names.compactMap(AccountID.init) where aliases[id] == nil {
             if bindingPending(id) {
                 do {
                     try recoverBinding(id)
@@ -940,7 +973,7 @@ final class AccountStore {
         return out
     }
 
-    private func recoverAccountDirectories(_ names: [String], failures: inout [Error]) {
+    private func recoverAccountDirectories(_ names: [String], aliases: [AccountID: [AccountAlias]], failures: inout [Error]) {
         let fm = FileManager.default
         for name in names {
             if name.hasPrefix(".creating-"), UUID(uuidString: String(name.dropFirst(".creating-".count))) != nil {
@@ -953,27 +986,31 @@ final class AccountStore {
                 let staged = paths.accountsDir.appendingPathComponent(name)
                 let config = (try? Data(contentsOf: staged.appendingPathComponent("config.json"))).flatMap { try? AccountConfig.decode($0) }
                 let id = config?.id
-                do { try finishDeletion(staged, id: id) }
+                do { try finishDeletion(staged, id: id, aliases: aliases) }
                 catch { failures.append(error) }
             }
         }
         if let files = secrets as? FileSecretStore {
             do {
-                try files.clearAbandonedWrites(keepReplacement: bindingPending) {
+                try files.clearAbandonedWrites(keepReplacement: { id in
+                    bindingPending(id) || (aliases[id] ?? []).contains { candidate in
+                        !candidate.verifiedOwner || (try? isDefinitelyAbsent(bindingIntentURL(in: candidate.directory))) != true
+                    }
+                }) {
                     diskCheckpoint("recovery.secretScratch")
                 }
             } catch { failures.append(error) }
         }
         do {
             for id in try secrets.accountIDs() {
-                do { try removeOrphanedSecret(id, checkpoint: "recovery.orphanSecret") }
+                do { try removeOrphanedSecret(id, aliases: aliases, checkpoint: "recovery.orphanSecret") }
                 catch { failures.append(error) }
             }
         } catch { failures.append(error) }
     }
 
-    private func removeOrphanedSecret(_ id: AccountID, checkpoint: String) throws {
-        if try isDefinitelyAbsent(paths.accountDir(id)) {
+    private func removeOrphanedSecret(_ id: AccountID, aliases: [AccountID: [AccountAlias]], checkpoint: String) throws {
+        if aliases[id] == nil, try isDefinitelyAbsent(paths.accountDir(id)) {
             try secrets.delete(id)
             diskCheckpoint(checkpoint)
         }
@@ -981,8 +1018,8 @@ final class AccountStore {
 
     /// A tombstone is only published after checking the live account. Once hidden, it is never
     /// loaded again. If another account now owns the ID, its credential belongs to that account.
-    private func finishDeletion(_ staged: URL, id: AccountID?) throws {
-        if let id { try removeOrphanedSecret(id, checkpoint: "delete.secret") }
+    private func finishDeletion(_ staged: URL, id: AccountID?, aliases: [AccountID: [AccountAlias]]) throws {
+        if let id { try removeOrphanedSecret(id, aliases: aliases, checkpoint: "delete.secret") }
         try FileManager.default.removeItem(at: staged)
         diskCheckpoint("delete.directory")
     }
@@ -993,7 +1030,10 @@ final class AccountStore {
         let staged = paths.accountsDir.appendingPathComponent(".deleting-\(UUID().uuidString)", isDirectory: true)
         try renameExclusively(paths.accountDir(id), to: staged)
         diskCheckpoint("delete.hide")
-        do { try finishDeletion(staged, id: id) }
+        do {
+            let names = try FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)
+            try finishDeletion(staged, id: id, aliases: caseAliases(in: names))
+        }
         catch { throw StoreError.deleteCleanup(id, String(describing: error)) }
     }
 }
