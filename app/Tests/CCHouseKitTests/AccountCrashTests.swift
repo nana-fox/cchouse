@@ -261,7 +261,7 @@ final class AccountCrashTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: [
             "version": version,
             "capabilities": BaseManifest.required.map(\.rawValue),
-            "disk": ["sha256": digest(disk)],
+            "disk": ["sha256": digest(disk), "size_bytes": disk.count],
             "efi": ["sha256": digest(efi)]
         ]).write(to: store.paths.baseManifest)
     }

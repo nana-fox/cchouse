@@ -19,10 +19,10 @@ private func installBase(_ store: AccountStore, disk: String, version: String,
                          capabilities: [String] = BaseManifest.required.map(\.rawValue).sorted(), builtAt: String = "2026-11-30T08:00:00Z") throws {
     try Data(disk.utf8).write(to: store.paths.baseDisk)
     try Data("efi-\(version)".utf8).write(to: store.paths.baseEFI)
-    try JSONSerialization.data(withJSONObject: ["name": "debian13-arm64", "version": version, "built_at": builtAt,
-                                                "capabilities": capabilities,
-                                                "disk": ["sha256": fixtureDigest(disk)], "efi": ["sha256": fixtureDigest("efi-\(version)")]] as [String: Any])
-        .write(to: store.paths.baseManifest)
+    try JSONSerialization.data(withJSONObject: [
+        "name": "debian13-arm64", "version": version, "built_at": builtAt, "capabilities": capabilities,
+        "disk": ["sha256": fixtureDigest(disk), "size_bytes": disk.utf8.count], "efi": ["sha256": fixtureDigest("efi-\(version)")],
+    ] as [String: Any]).write(to: store.paths.baseManifest)
 }
 
 private func readString(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }

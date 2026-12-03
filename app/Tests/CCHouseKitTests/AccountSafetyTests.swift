@@ -36,7 +36,7 @@ final class AccountSafetyTests: XCTestCase {
         try efiBytes.write(to: store.paths.baseEFI)
         let manifest: [String: Any] = [
             "version": version, "capabilities": BaseManifest.required.map(\.rawValue),
-            "disk": ["sha256": digest(diskBytes)], "efi": ["sha256": digest(efiBytes)],
+            "disk": ["sha256": digest(diskBytes), "size_bytes": diskBytes.count], "efi": ["sha256": digest(efiBytes)],
         ]
         try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
     }

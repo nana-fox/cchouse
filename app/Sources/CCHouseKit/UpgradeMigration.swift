@@ -115,6 +115,7 @@ final class UpgradeMigration {
     private let progress: (Phase) -> Void
     private var completion: ((Result<AccountConfig, Error>) -> Void)?
     private var staging: URL?
+    private var mediaTask: Task<Void, Never>?
     private var swapped = false
     private(set) var hadLoginState = false
 
@@ -167,17 +168,42 @@ final class UpgradeMigration {
     private func swap() {
         guard active else { return cancelled() }
         guard host.upgradeCanChangeDisks else { return fail("账号环境尚未停止，磁盘未更改") }
-        let config: AccountConfig
-        do {
-            config = try store.beginUpgrade(id, confirmedTarget: confirmedTarget, owner: owner)
-        } catch {
-            if store.upgradeState(id) != nil {
-                let reason = "换用新版运行环境失败：\(error)。账号暂不可用。"
-                host.upgradeBlock(reason)
-                return finish(.failure(Failure(reason)))
-            }
-            return fail("换用新版运行环境失败：\(error)")
+        guard let owner else {
+            do { swappedMedia(try store.beginUpgrade(id, confirmedTarget: confirmedTarget)) }
+            catch { failedMediaSwap(error) }
+            return
         }
+        mediaTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.mediaTask = nil }
+            do {
+                let config = try await self.store.beginUpgradeAwaitingMedia(self.id, confirmedTarget: self.confirmedTarget, owner: owner) {
+                    guard self.active, self.host.upgradeCanChangeDisks else { throw RuntimeError("账号环境尚未停止，磁盘未更改") }
+                }
+                self.swappedMedia(config)
+            } catch {
+                self.failedMediaSwap(error)
+            }
+        }
+    }
+
+    func cancelMediaVerification() { mediaTask?.cancel() }
+
+    private func failedMediaSwap(_ error: Error) {
+        guard active else { return cancelled() }
+        if store.upgradeState(id) != nil {
+            let reason = "换用新版运行环境失败：\(error)。账号暂不可用。"
+            host.upgradeBlock(reason)
+            return finish(.failure(Failure(reason)))
+        }
+        if error is BaseInstaller.InstalledMediaFailure {
+            if let staging { try? FileManager.default.removeItem(at: staging) }
+            return finish(.failure(error))
+        }
+        fail("换用新版运行环境失败：\(error)")
+    }
+
+    private func swappedMedia(_ config: AccountConfig) {
         swapped = true
         host.upgradeAdopt(config)
         progress(.restoring)

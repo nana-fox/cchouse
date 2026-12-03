@@ -1141,10 +1141,13 @@ extension AccountRuntime: UpgradeHost {
 
     func upgradeAdopt(_ c: AccountConfig) { config = c }
 
-    func resetDisks(owner: OperationPermit) throws {
+    func resetDisks(owner: OperationPermit) async throws {
         try requireStopped(owner)
-        do { config = try store.reset(id, owner: owner) }
+        do {
+            config = try await store.resetAwaitingMedia(id, owner: owner) { try requireStopped(owner) }
+        }
         catch {
+            guard operation == owner, store.transactionPending(id) else { throw error }
             let generation = config.generation
             if let recovered = try store.recoverAccount(id, owner: owner) {
                 config = recovered

@@ -1,4 +1,5 @@
 import CCHCore
+import CryptoKit
 import Darwin
 import XCTest
 @testable import CCHouseKit
@@ -11,11 +12,18 @@ private func tempStore() throws -> AccountStore {
 
 /// Tiny stand-in golden image (clonefile works on any file) with an optional manifest.
 private func installBase(_ store: AccountStore, capabilities: [String]?) throws {
-    try Data("disk".utf8).write(to: store.paths.baseDisk)
-    try Data("efi".utf8).write(to: store.paths.baseEFI)
+    let disk = Data("disk".utf8), efi = Data("efi".utf8)
+    try disk.write(to: store.paths.baseDisk)
+    try efi.write(to: store.paths.baseEFI)
     try? FileManager.default.removeItem(at: store.paths.baseManifest)
     if let capabilities {
-        try JSONSerialization.data(withJSONObject: ["name": "debian13-arm64", "capabilities": capabilities]).write(to: store.paths.baseManifest)
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        try JSONSerialization.data(withJSONObject: [
+            "name": "debian13-arm64", "capabilities": capabilities,
+            "disk": ["sha256": digest(disk), "size_bytes": disk.count], "efi": ["sha256": digest(efi)],
+        ]).write(to: store.paths.baseManifest)
     }
 }
 

@@ -98,6 +98,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var claudeSetupDeferred = false
     private let netWatcher = HostNetworkWatcher()
     private var upgrades: [AccountID: UpgradeMigration] = [:]
+    private var resetMediaTasks: [AccountID: Task<Void, Never>] = [:]
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
@@ -572,18 +573,32 @@ final class AppModel: ObservableObject {
 
     func reset(_ rt: AccountRuntime) {
         guard lifecycleAllowed(rt), requireCurrentCloneBase() else { return }
-        rt.runStoppedOperation(.reset, onFailure: { [weak self] error in
-            self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
-        }) { [weak self, weak rt] owner in
+        let id = rt.id
+        let reportFailure: (Error) -> Void = { [weak self] error in
+            guard let self, !self.presentBaseRepair(for: error) else { return }
+            self.showAccountRecoveryError(id, message: "重置失败：\(error)")
+        }
+        rt.runStoppedOperation(.reset, onFailure: reportFailure) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
-            try rt.resetDisks(owner: owner)
-            self.tab = .overview
-            rt.start(owner: owner) { [weak self, weak rt] result in
-                guard let rt, rt.operation == owner else { return }
-                rt.finishOperation(owner)
-                switch result {
-                case .success: self?.showToast("\(rt.config.displayName) 已重置")
-                case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
+            self.resetMediaTasks[id] = Task { [weak self, weak rt] in
+                guard let self, let rt else { return }
+                defer { self.resetMediaTasks[id] = nil }
+                do { try await rt.resetDisks(owner: owner) }
+                catch {
+                    guard !self.isQuitting, rt.operation == owner else { return }
+                    rt.finishOperation(owner)
+                    reportFailure(error)
+                    return
+                }
+                guard !self.isQuitting, rt.operation == owner else { return }
+                self.tab = .overview
+                rt.start(owner: owner) { [weak self, weak rt] result in
+                    guard let rt, rt.operation == owner else { return }
+                    rt.finishOperation(owner)
+                    switch result {
+                    case .success: self?.showToast("\(rt.config.displayName) 已重置")
+                    case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
+                    }
                 }
             }
         }
@@ -635,7 +650,9 @@ final class AppModel: ObservableObject {
                                                        : "\(rt.config.displayName) 已升级环境")
                 rt.refreshClaudeStatus()
             case .failure(let error):
-                self.showAccountRecoveryError(rt.id, message: "升级环境失败：\(error)")
+                if !self.presentBaseRepair(for: error) {
+                    self.showAccountRecoveryError(rt.id, message: "升级环境失败：\(error)")
+                }
             }
         }
     }
@@ -662,6 +679,14 @@ final class AppModel: ObservableObject {
             showToast("\(error)")
             return false
         }
+    }
+
+    @discardableResult
+    func presentBaseRepair(for error: Error) -> Bool {
+        guard !isQuitting, let failure = error as? BaseInstaller.InstalledMediaFailure else { return false }
+        sheet = .baseSetup
+        showToast(failure.description)
+        return true
     }
 
     // MARK: diagnostics
@@ -937,6 +962,8 @@ final class AppModel: ObservableObject {
         guard !isQuitting else { return }
         store.closeAccountWrites()
         isQuitting = true
+        resetMediaTasks.values.forEach { $0.cancel() }
+        upgrades.values.forEach { $0.cancelMediaVerification() }
         tab = .overview
         runtimes.forEach { $0.closeAdmission() }
         if let control {

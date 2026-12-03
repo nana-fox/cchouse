@@ -302,11 +302,76 @@ final class AccountStore {
 
     func reserve(_ kind: AccountTxn.Kind, for id: AccountID) -> AccountTxn.Permit? {
         accountLock.withLock {
-            guard writesOpen, state(of: id) == .idle else { return nil }
+            let ready: AccountTxn.State = kind == .create ? .absent : .idle
+            guard writesOpen, state(of: id) == ready else { return nil }
             let permit = AccountTxn.Permit(account: id, kind: kind)
             owners[id] = permit
             return permit
         }
+    }
+
+    private struct MediaOperation {
+        let owner: AccountTxn.Permit
+        let reservedHere: Bool
+        let installer: BaseInstaller
+        let clone: BaseInstaller.InstalledClone
+    }
+
+    private func captureMedia(for id: AccountID, kind: AccountTxn.Kind, owner: AccountTxn.Permit?,
+                              target: UpgradeTarget?) throws -> MediaOperation {
+        let permit = try accountLock.withLock {
+            try ensureLayout()
+            try requireOwner(id, owner, kind: kind)
+            if let owner { return owner }
+            if kind == .create {
+                guard !takenAccountIDs.contains(id.rawValue) else { throw StoreError.exists(id) }
+            }
+            guard let permit = reserve(kind, for: id) else { throw StoreError.transactionPending(id) }
+            return permit
+        }
+        do {
+            try Task.checkCancellation()
+            try baseLock.withLock { _ = try requireCloneBase(matching: target) }
+            let installer = BaseInstaller(store: self)
+            let clone = try installer.snapshotInstalledClone()
+            return MediaOperation(owner: permit, reservedHere: owner == nil, installer: installer, clone: clone)
+        } catch {
+            if owner == nil { release(permit) }
+            throw error
+        }
+    }
+
+    private func finishMedia(_ media: MediaOperation) {
+        try? FileManager.default.removeItem(at: media.clone.directory)
+        if media.reservedHere { release(media.owner) }
+    }
+
+    private func withVerifiedMedia<T>(for id: AccountID, kind: AccountTxn.Kind, owner: AccountTxn.Permit? = nil,
+                                      target: UpgradeTarget? = nil, commit: (MediaOperation) throws -> T) throws -> T {
+        let media = try captureMedia(for: id, kind: kind, owner: owner, target: target)
+        defer { finishMedia(media) }
+        try media.installer.verifyInstalledCloneBlocking(media.clone)
+        try Task.checkCancellation()
+        return try commit(media)
+    }
+
+    @MainActor
+    private func withVerifiedMediaAsync<T>(for id: AccountID, kind: AccountTxn.Kind, owner: AccountTxn.Permit? = nil,
+                                           target: UpgradeTarget? = nil, commit: (MediaOperation) throws -> T) async throws -> T {
+        let media = try captureMedia(for: id, kind: kind, owner: owner, target: target)
+        defer { finishMedia(media) }
+        do {
+            _ = try await withTaskCancellationHandler {
+                try await media.installer.verifyInstalledClone(media.clone)
+            } onCancel: {
+                media.installer.cancel()
+            }
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
+        try Task.checkCancellation()
+        return try commit(media)
     }
 
     func closeAccountWrites() {
@@ -709,15 +774,30 @@ final class AccountStore {
     /// accounts hold no secret at all).
     func create(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode = .fixedNode,
                 node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?) throws -> AccountConfig {
-        try accountLock.withLock { try baseLock.withLock {
+        let proxy = try creationProxy(id: id, network: network, node: node, secret: secret)
+        return try withVerifiedMedia(for: id, kind: .create) { media in
+            try commitCreation(id: id, displayName: displayName, tier: tier, network: network,
+                               proxy: proxy, secret: secret, probe: probe, media: media)
+        }
+    }
+
+    private func creationProxy(id: AccountID, network: NetworkMode, node: NodeSpec?, secret: ProxySecret?) throws -> AccountConfig.Proxy? {
+        try ensureLayout()
+        switch (network, node, secret) {
+        case (.fixedNode, let n?, let s?): return Self.proxyBlock(id: id, node: n, secret: s)
+        case (.fixedNode, _, _): throw StoreError.missingNode
+        default: return nil
+        }
+    }
+
+    private func commitCreation(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode,
+                                proxy: AccountConfig.Proxy?, secret: ProxySecret?, probe: AccountConfig.Probe?,
+                                media: MediaOperation) throws -> AccountConfig {
+        try accountLock.withLock {
             try ensureLayout()
-            let proxy: AccountConfig.Proxy?
-            switch (network, node, secret) {
-            case (.fixedNode, let n?, let s?): proxy = Self.proxyBlock(id: id, node: n, secret: s)
-            case (.fixedNode, _, _): throw StoreError.missingNode
-            default: proxy = nil
-            }
-            let base = try requireCloneBase()
+            try Task.checkCancellation()
+            try requireOwner(id, media.owner, kind: .create)
+            let base = media.clone.base
             let fm = FileManager.default
             let destination = paths.accountDir(id)
             guard !takenAccountIDs.contains(id.rawValue) else { throw StoreError.exists(id) }
@@ -736,7 +816,7 @@ final class AccountStore {
                 lastProbe: network == .fixedNode ? probe : nil, sharedFolders: [], clipboardSync: true, createdAt: Date(),
                 machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
                 guestCapabilities: base.capabilities, baseVersion: base.version, baseDiskSHA256: base.diskSHA256)
-            var record = try beginJournal(.create, id: id, owner: nil, before: nil, target: config)
+            var record = try beginJournal(.create, id: id, owner: media.owner, before: nil, target: config)
             diskCheckpoint("create.intent")
             let dir = transactionDirectory(id).appendingPathComponent("new-account", isDirectory: true)
             do {
@@ -745,7 +825,7 @@ final class AccountStore {
                 try fm.createDirectory(at: dir.appendingPathComponent("logs"), withIntermediateDirectories: false,
                                        attributes: [.posixPermissions: 0o700])
                 diskCheckpoint("create.logs")
-                try cloneDisks(in: dir, operation: "create")
+                try cloneDisks(media.clone, in: dir, operation: "create")
                 if network == .fixedNode, let secret {
                     try secrets.stageReplacement(secret, for: id, transaction: record.id)
                     diskCheckpoint("create.credentialStaged")
@@ -767,7 +847,7 @@ final class AccountStore {
             }
             do { try retireTxn(record) } catch { NSLog("cchouse: account \(id.rawValue) creation cleanup deferred") }
             return try snapshot(record.target, id: id)
-        } }
+        }
     }
 
     private func settleCreate(_ record: AccountTxn.Journal) throws -> AccountConfig? {
@@ -812,13 +892,13 @@ final class AccountStore {
               endpointLabel: node.preview, keychainRef: AccountConfig.keychainRef(for: id))
     }
 
-    private func cloneDisks(in dir: URL, operation: String) throws {
+    private func cloneDisks(_ clone: BaseInstaller.InstalledClone, in dir: URL, operation: String) throws {
         let disk = dir.appendingPathComponent("disk.raw"), efi = dir.appendingPathComponent("efi.nvram")
-        try FileOps.clone(paths.baseDisk, to: disk)
+        try FileOps.clone(clone.disk, to: disk)
         diskCheckpoint(operation + ".cloneDisk")
         chmod(disk.path, 0o600)
         diskCheckpoint(operation + ".diskMode")
-        try FileOps.clone(paths.baseEFI, to: efi)
+        try FileOps.clone(clone.efi, to: efi)
         diskCheckpoint(operation + ".cloneEFI")
         chmod(efi.path, 0o600)
         diskCheckpoint(operation + ".efiMode")
@@ -855,19 +935,37 @@ final class AccountStore {
     @discardableResult
     func reset(_ id: AccountID, owner: AccountTxn.Permit? = nil,
                checkpoint: (ResetCheckpoint) throws -> Void = { _ in }) throws -> AccountConfig {
-        try accountLock.withLock { try baseLock.withLock {
+        try withVerifiedMedia(for: id, kind: .reset, owner: owner) { media in
+            try commitReset(id, media: media, checkpoint: checkpoint)
+        }
+    }
+
+    @discardableResult
+    @MainActor
+    func resetAwaitingMedia(_ id: AccountID, owner: AccountTxn.Permit,
+                            validateCommit: () throws -> Void = {}) async throws -> AccountConfig {
+        try await withVerifiedMediaAsync(for: id, kind: .reset, owner: owner) { media in
+            try validateCommit()
+            return try commitReset(id, media: media) { _ in }
+        }
+    }
+
+    private func commitReset(_ id: AccountID, media: MediaOperation,
+                             checkpoint: (ResetCheckpoint) throws -> Void) throws -> AccountConfig {
+        try accountLock.withLock {
             try ensureLayout()
-            let base = try requireCloneBase()
+            try Task.checkCancellation()
+            try requireOwner(id, media.owner, kind: .reset)
             let original = try load(id)
-            let target = try updatedMediaConfig(original, base: base)
+            let target = try updatedMediaConfig(original, base: media.clone.base)
             let hadEFI = try !isDefinitelyAbsent(paths.efi(id))
-            var record = try beginJournal(.reset, id: id, owner: owner, before: original, target: target, hadEFI: hadEFI)
+            var record = try beginJournal(.reset, id: id, owner: media.owner, before: original, target: target, hadEFI: hadEFI)
             let journal = transactionDirectory(id)
             diskCheckpoint("reset.directory")
             try backupMedia(record, disk: "old-disk.raw", efi: "old-efi.nvram", hadEFI: hadEFI)
-            try FileOps.clone(paths.baseDisk, to: journal.appendingPathComponent("disk.raw"))
+            try FileOps.clone(media.clone.disk, to: journal.appendingPathComponent("disk.raw"))
             diskCheckpoint("reset.cloneDisk")
-            try FileOps.clone(paths.baseEFI, to: journal.appendingPathComponent("efi.nvram"))
+            try FileOps.clone(media.clone.efi, to: journal.appendingPathComponent("efi.nvram"))
             diskCheckpoint("reset.cloneEFI")
             try mark(.prepared, in: &record)
             diskCheckpoint("reset.prepared")
@@ -876,7 +974,7 @@ final class AccountStore {
             try mark(.commit, in: &record)
             diskCheckpoint("reset.installing")
             return try settleReset(record, checkpoint: checkpoint)
-        } }
+        }
     }
 
     private func updatedMediaConfig(_ config: AccountConfig, base: BaseUpgradePolicy.Base) throws -> AccountConfig {
@@ -1197,22 +1295,44 @@ final class AccountStore {
 
     @discardableResult
     func beginUpgrade(_ id: AccountID, confirmedTarget: UpgradeTarget, owner: AccountTxn.Permit? = nil) throws -> AccountConfig {
-        try accountLock.withLock { try baseLock.withLock {
-            let base = try requireCloneBase(matching: confirmedTarget)
+        try withVerifiedMedia(for: id, kind: .upgrade, owner: owner, target: confirmedTarget) { media in
+            try commitUpgradeSwap(id, confirmedTarget: confirmedTarget, media: media)
+        }
+    }
+
+    @discardableResult
+    @MainActor
+    func beginUpgradeAwaitingMedia(_ id: AccountID, confirmedTarget: UpgradeTarget,
+                                   owner: AccountTxn.Permit,
+                                   validateCommit: () throws -> Void = {}) async throws -> AccountConfig {
+        try await withVerifiedMediaAsync(for: id, kind: .upgrade, owner: owner, target: confirmedTarget) { media in
+            try validateCommit()
+            return try commitUpgradeSwap(id, confirmedTarget: confirmedTarget, media: media)
+        }
+    }
+
+    private func commitUpgradeSwap(_ id: AccountID, confirmedTarget: UpgradeTarget,
+                                   media: MediaOperation) throws -> AccountConfig {
+        try accountLock.withLock {
+            try ensureLayout()
+            try Task.checkCancellation()
+            try requireOwner(id, media.owner, kind: .upgrade)
+            let base = media.clone.base
+            guard UpgradeTarget(base: base) == confirmedTarget else { throw StoreError.upgradeTargetChanged }
             let original = try load(id)
             _ = try checkedUpgradeTarget(base, account: original)
             let target = try updatedMediaConfig(original, base: base)
             let hadEFI = try !isDefinitelyAbsent(paths.efi(id))
-            var record = try beginJournal(.upgrade, id: id, owner: owner, before: original, target: target, hadEFI: hadEFI)
+            var record = try beginJournal(.upgrade, id: id, owner: media.owner, before: original, target: target, hadEFI: hadEFI)
             let directory = transactionDirectory(id)
             diskCheckpoint("upgrade.publish")
             do {
                 try backupMedia(record, disk: "disk.raw", efi: "efi.nvram", hadEFI: hadEFI)
                 let disk = directory.appendingPathComponent("next-disk.raw")
                 let efi = directory.appendingPathComponent("next-efi.nvram")
-                try FileOps.clone(paths.baseDisk, to: disk)
+                try FileOps.clone(media.clone.disk, to: disk)
                 diskCheckpoint("upgrade.cloneDisk")
-                try FileOps.clone(paths.baseEFI, to: efi)
+                try FileOps.clone(media.clone.efi, to: efi)
                 diskCheckpoint("upgrade.cloneEFI")
                 try mark(.prepared, in: &record)
                 diskCheckpoint("upgrade.prepared")
@@ -1234,7 +1354,7 @@ final class AccountStore {
                 }
                 throw error
             }
-        } }
+        }
     }
 
     /// The new environment has been verified. This marker makes the decision durable even if

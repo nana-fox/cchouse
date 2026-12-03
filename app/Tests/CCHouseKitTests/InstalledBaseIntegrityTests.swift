@@ -6,11 +6,6 @@ import XCTest
 final class InstalledBaseIntegrityTests: XCTestCase {
     private let id = AccountID("existing")!
 
-    override func setUpWithError() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["CCH_ISSUE46_COPY_REGRESSION"] == "1",
-                          "Set CCH_ISSUE46_COPY_REGRESSION=1 to run the AccountStore copy regressions pending #66 integration")
-    }
-
     private func fixture() throws -> (AccountStore, URL) {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("cch-base-integrity-\(UUID())")
         addTeardownBlock { try FileManager.default.removeItem(at: work) }
@@ -71,6 +66,8 @@ final class InstalledBaseIntegrityTests: XCTestCase {
         XCTAssertFalse(store.resetPending(id))
         XCTAssertNil(store.upgradeState(id))
         XCTAssertNoThrow(try store.load(id))
+        let runFiles = try FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)
+        XCTAssertFalse(runFiles.contains { $0.hasPrefix(BaseInstaller.stagingPrefix) })
     }
 
     private func writeSameSize(_ bytes: Data, to file: URL) throws {
@@ -96,20 +93,28 @@ final class InstalledBaseIntegrityTests: XCTestCase {
         try assertAccountPreserved(in: store, files: oldFiles)
     }
 
-    func testResetRejectsInstalledEFIFromAnotherVerifiedArchive() throws {
+    @MainActor
+    func testResetRejectsInstalledEFIFromAnotherVerifiedArchive() async throws {
         let (store, work) = try fixture()
         let oldFiles = try seedAccount(in: store, work: work)
         let pin = try install(store, in: work, version: "13.20260102.1200", disk: "other raw", efi: "efi-replaced")
         try writeSameSize(Data("efi-original".utf8), to: store.paths.baseEFI)
         XCTAssertEqual(store.baseArchiveSHA256, pin)
 
-        XCTAssertThrowsError(try store.reset(id)) { error in
+        let runtime = AccountRuntime(config: try store.load(id), store: store)
+        let owner = try XCTUnwrap(runtime.beginOperation(.reset))
+        defer { runtime.finishOperation(owner) }
+        do {
+            try await runtime.resetDisks(owner: owner)
+            XCTFail("Reset must refuse the mismatched EFI")
+        } catch {
             XCTAssertTrue(String(describing: error).contains("EFI 校验失败"), "\(error)")
         }
         try assertAccountPreserved(in: store, files: oldFiles)
     }
 
-    func testUpgradeRejectsInstalledRawCorruptedAfterTargetConfirmed() throws {
+    @MainActor
+    func testUpgradeRejectsInstalledRawCorruptedAfterTargetConfirmed() async throws {
         let (store, work) = try fixture()
         let oldFiles = try seedAccount(in: store, work: work)
         let pin = try install(store, in: work, version: "13.20260102.1200", disk: "upgrade raw", efi: "upgrade EFI")
@@ -117,9 +122,44 @@ final class InstalledBaseIntegrityTests: XCTestCase {
         try writeSameSize(Data("damaged raw".utf8), to: store.paths.baseDisk)
         XCTAssertEqual(store.baseArchiveSHA256, pin)
 
-        XCTAssertThrowsError(try store.beginUpgrade(id, confirmedTarget: target)) { error in
+        let owner = try XCTUnwrap(store.reserve(.upgrade, for: id))
+        defer { store.release(owner) }
+        do {
+            try await store.beginUpgradeAwaitingMedia(id, confirmedTarget: target, owner: owner)
+            XCTFail("Upgrade must refuse the damaged raw")
+        } catch {
             XCTAssertTrue(String(describing: error).contains("磁盘校验失败"), "\(error)")
         }
         try assertAccountPreserved(in: store, files: oldFiles)
+    }
+
+    @MainActor
+    func testResetRechecksCancellationAndOwnershipAfterVerification() async throws {
+        for cancel in [true, false] {
+            let (store, work) = try fixture()
+            let oldFiles = try seedAccount(in: store, work: work)
+            _ = try install(store, in: work, version: "13.20260102.1200", disk: "fresh raw", efi: "fresh EFI")
+            let owner = try XCTUnwrap(store.reserve(.reset, for: id))
+            let task = Task {
+                try await store.resetAwaitingMedia(id, owner: owner) {
+                    if cancel { withUnsafeCurrentTask { $0?.cancel() } }
+                    else { store.release(owner) }
+                }
+            }
+            do {
+                _ = try await task.value
+                XCTFail("Reset must check its authority again before publishing")
+            } catch is CancellationError {
+                XCTAssertTrue(cancel)
+            } catch AccountStore.StoreError.transactionPending(let account) {
+                XCTAssertFalse(cancel)
+                XCTAssertEqual(account, id)
+            } catch {
+                XCTFail("Unexpected reset error: \(error)")
+            }
+            store.release(owner)
+            try assertAccountPreserved(in: store, files: oldFiles)
+            XCTAssertFalse(store.transactionPending(id))
+        }
     }
 }
