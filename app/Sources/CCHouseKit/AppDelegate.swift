@@ -63,6 +63,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             return
         }
         installTerminationSignals()
+        launchUI(for: model, environment: ProcessInfo.processInfo.environment)
+        unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
+    }
+
+    func launchUI(for model: AppModel, environment: [String: String]) {
+        self.model = model
         NSApp.mainMenu = buildMainMenu()
         buildWindow()
         buildStatusItem()
@@ -71,8 +77,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .sink { [weak self] in self?.refreshStatusItem() }
             .store(in: &cancellables)
         refreshStatusItem()
-        if Self.showsWindowAtLaunch(environment: ProcessInfo.processInfo.environment) { showMainWindow() }
-        unsetenv(Self.launchedByCLIKey) // not passed on to Xray / helper children
+        if Self.showsWindowAtLaunch(environment: environment) { showMainWindow() }
     }
 
     private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {

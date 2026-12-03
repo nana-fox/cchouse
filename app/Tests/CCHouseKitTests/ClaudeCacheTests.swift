@@ -606,3 +606,208 @@ final class ClaudeCacheTests: XCTestCase {
         }
     }
 }
+
+// MARK: First-window routing and UX evidence through the real AppDelegate UI phase
+
+extension ClaudeCacheTests {
+    private struct StartupRouteRow: Encodable {
+        let id: String
+        let entry: String
+        let windowVisible: Bool
+        let sheet: String
+        let latestRequests: Int
+        let deferred: Bool
+    }
+
+    private static let uxDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../../docs/ux").standardizedFileURL
+
+    @MainActor private func withBackgroundWindow(
+        _ paths: CCHPaths, run: (AppDelegate, AppModel, NSWindow) async throws -> Void
+    ) async throws {
+        let app = NSApplication.shared
+        let oldActivation = app.activationPolicy()
+        let oldMenu = app.mainMenu
+        let oldWindowsMenu = app.windowsMenu
+        let oldDelegate = AppDelegate.shared
+        let oldModel = AppModel.shared
+        app.setActivationPolicy(.prohibited)
+        defer {
+            app.mainMenu = oldMenu
+            app.windowsMenu = oldWindowsMenu
+            app.setActivationPolicy(oldActivation)
+            AppDelegate.shared = oldDelegate
+            AppModel.shared = oldModel
+        }
+        let model = try makeStartupModel(paths)
+        let delegate = AppDelegate()
+        delegate.launchUI(for: model, environment: [AppDelegate.launchedByCLIKey: "1"])
+        let window = try XCTUnwrap(delegate.window)
+        _ = window.setFrameAutosaveName("")
+        window.setContentSize(NSSize(width: 1180, height: 760))
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        defer { window.orderOut(nil); model.shutdownControl() }
+        await nextMainQueueTurn()
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(model.selected?.id, startupID)
+        XCTAssertNil(model.sheet)
+        XCTAssertFalse(model.claudeCache.isWorking)
+        XCTAssertEqual(requests, [])
+        try await run(delegate, model, window)
+    }
+
+    @MainActor private func nextMainQueueTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    @MainActor private func openMainWindowFromMenu() throws {
+        let item = try XCTUnwrap(NSApp.windowsMenu?.item(withTitle: "cchouse 主窗口"))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+    }
+
+    @MainActor func testCLIBackgroundFirstWindowRoutesAndMatrix() async throws {
+        var rows: [StartupRouteRow] = []
+        for fromDock in [true, false] {
+            serve(["/latest": Reply(status: 503)])
+            let paths = launchPaths()
+            try seedLaunch(paths)
+            try await withBackgroundWindow(paths) { delegate, model, window in
+                @MainActor func record(_ id: String, _ entry: String) {
+                    rows.append(.init(id: id, entry: entry, windowVisible: window.isVisible,
+                                      sheet: model.sheet?.id ?? "—", latestRequests: requests.count,
+                                      deferred: model.claudeSetupDeferred))
+                }
+
+                if fromDock {
+                    record("cli-background", "CLI 后台启动")
+                    XCTAssertTrue(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
+                } else {
+                    try openMainWindowFromMenu()
+                }
+                await nextMainQueueTurn()
+                XCTAssertTrue(window.isVisible)
+                guard model.sheet?.id == AppModel.Sheet.claudeSetup.id else {
+                    return XCTFail("\(fromDock ? "Dock" : "菜单") 首次显示缺少准备弹窗，请求为 \(requests)")
+                }
+                await waitForFailure(model)
+                XCTAssertEqual(requests, ["/latest"])
+                record(fromDock ? "first-window-dock" : "first-window-menu",
+                       fromDock ? "Dock 首次打开" : "菜单首次打开")
+
+                if fromDock { model.sheet = nil } else { model.deferClaudeCode() }
+                try openMainWindowFromMenu()
+                XCTAssertTrue(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true))
+                await nextMainQueueTurn()
+                XCTAssertNil(model.sheet)
+                XCTAssertFalse(model.claudeCache.isWorking)
+                XCTAssertEqual(requests, ["/latest"])
+                record(fromDock ? "reopen-after-dock" : "later-after-menu",
+                       fromDock ? "关闭弹窗后再次打开" : "选择「稍后」后再次打开")
+            }
+        }
+        guard rows.count == 5 else { return }
+        try assertStartupMatrix(rows)
+    }
+
+    private func assertStartupMatrix(_ rows: [StartupRouteRow]) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var markdown = """
+        # 已有账号的 Claude Code 首窗矩阵
+
+        由 ClaudeCacheTests 通过真实 AppDelegate 入口生成。各行使用合格底包和空宿主缓存，替身返回 HTTP 503 以便观察弹窗和请求次数。请求数按同一实例累计。
+
+        | 状态 | 入口 | 主窗口可见 | 弹窗 | 请求数 | 已暂缓 |
+        | --- | --- | --- | --- | --- | --- |
+
+        """
+        for row in rows {
+            markdown += "| \(row.id) | \(row.entry) | \(row.windowVisible ? "是" : "否") | \(row.sheet) | \(row.latestRequests) | \(row.deferred ? "是" : "否") |\n"
+        }
+        let artifacts = [("claude-startup.json", try encoder.encode(rows) + Data("\n".utf8)),
+                         ("claude-startup.md", Data(markdown.utf8))]
+        for (name, data) in artifacts {
+            let path = Self.uxDirectory.appendingPathComponent("matrix/\(name)")
+            if ProcessInfo.processInfo.environment["CCH_UPDATE_GOLDEN"] == "1" {
+                try data.write(to: path, options: .atomic)
+            } else {
+                XCTAssertEqual(try Data(contentsOf: path), data, name)
+            }
+        }
+    }
+
+    @MainActor func testCLIBackgroundFirstWindowNativeSnapshots() async throws {
+        let paths = launchPaths()
+        try seedLaunch(paths)
+        let raw = Data(repeating: 42, count: 48 << 20)
+        serve([
+            "/latest": Reply(body: Data(version.utf8)),
+            "/\(version)/manifest.json": try manifest(version, data: raw),
+            "/\(version)/linux-arm64/claude": Reply(body: raw.prefix(7 << 20), hold: true),
+        ])
+        try await withBackgroundWindow(paths) { _, model, window in
+            try openMainWindowFromMenu()
+            await nextMainQueueTurn()
+            _ = try XCTUnwrap(model.sheet, "首窗准备弹窗")
+            await waitForCache(model) {
+                guard case .working(_, let detail, let fraction) = $0 else { return false }
+                return (fraction ?? 0) > 0 && detail?.contains("MB/s") == true
+            }
+            try assertStartupSnapshot("progress", window: window, hasSheet: true)
+            model.cancelClaudeCode()
+            await waitForCache(model) { $0 == .idle }
+
+            serve(["/latest": Reply(status: 503)])
+            model.downloadClaudeCode()
+            await waitForFailure(model)
+            try assertStartupSnapshot("retry", window: window, hasSheet: true)
+            model.deferClaudeCode()
+            XCTAssertTrue(model.claudeSetupDeferred)
+            try assertStartupSnapshot("later", window: window, hasSheet: false)
+            XCTAssertEqual(requests, ["/latest"])
+        }
+    }
+
+    @MainActor private func assertStartupSnapshot(_ state: String, window: NSWindow, hasSheet: Bool) throws {
+        // Let AppKit finish attaching/detaching the real SwiftUI sheet.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+        XCTAssertEqual(window.attachedSheet != nil, hasSheet, state)
+        let path = Self.uxDirectory.appendingPathComponent("shots/workspace-claude-startup-\(state).png")
+        guard ProcessInfo.processInfo.environment["CCH_UPDATE_SHOTS"] == "1" else {
+            let saved = try XCTUnwrap(NSImage(contentsOf: path), path.lastPathComponent)
+            XCTAssertGreaterThan(saved.size.width, 0)
+            return
+        }
+
+        let content = try XCTUnwrap(window.contentView)
+        let workspace = try startupBitmap(content)
+        let png: Data
+        if let sheet = window.attachedSheet {
+            let sheetContent = try XCTUnwrap(sheet.contentView)
+            let modal = try startupBitmap(sheetContent)
+            let modalRect = window.convertFromScreen(sheet.convertToScreen(sheetContent.convert(sheetContent.bounds, to: nil)))
+            let image = NSImage(size: content.bounds.size, flipped: false) { rect in
+                workspace.draw(in: rect)
+                NSColor.black.withAlphaComponent(0.14).setFill()
+                rect.fill(using: .sourceOver)
+                modal.draw(in: modalRect)
+                return true
+            }
+            let composite = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
+            png = try XCTUnwrap(composite.representation(using: .png, properties: [:]))
+        } else {
+            png = try XCTUnwrap(workspace.representation(using: .png, properties: [:]))
+        }
+        try png.write(to: path, options: .atomic)
+    }
+
+    @MainActor private func startupBitmap(_ view: NSView) throws -> NSBitmapImageRep {
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
+        return bitmap
+    }
+}
