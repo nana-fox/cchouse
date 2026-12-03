@@ -1,3 +1,4 @@
+import CCHCore
 import Foundation
 import XCTest
 @testable import CCHouseKit
@@ -74,6 +75,26 @@ final class V014MaintenanceTests: XCTestCase {
             XCTAssertTrue(decoded.contains("构建号：未知"))
             XCTAssertTrue(decoded.contains("运行环境版本：未知"))
         }
+    }
+
+    @MainActor
+    func testUninstallStepsRemoveCLIBeforeQuittingApp() throws {
+        let customRoot = URL(fileURLWithPath: "/tmp/cchouse-uninstall-test", isDirectory: true)
+        let steps = MaintenanceCenter(paths: CCHPaths(root: customRoot)).uninstallSteps
+
+        let closeIndex = try XCTUnwrap(steps.firstIndex { $0.contains("关闭所有账号") })
+        let removeCLIIndex = try XCTUnwrap(steps.firstIndex { $0.contains("偏好设置") && $0.contains("终端命令 cch") && $0.contains("移除") })
+        let quitIndex = try XCTUnwrap(steps.firstIndex { $0.contains("退出 cchouse") })
+        let trashIndex = try XCTUnwrap(steps.firstIndex { $0.contains("废纸篓") })
+        let dataDirIndex = try XCTUnwrap(steps.firstIndex { $0.contains(customRoot.path) })
+
+        XCTAssertLessThan(closeIndex, quitIndex, "应先关闭所有账号再退出 App")
+        XCTAssertLessThan(removeCLIIndex, quitIndex, "偏好设置里移除 CLI 必须在退出 cchouse 之前")
+        XCTAssertLessThanOrEqual(quitIndex, trashIndex, "退出 cchouse 应在拖到废纸篓之前或同一步")
+        XCTAssertLessThan(quitIndex, dataDirIndex, "删除数据目录应在退出 cchouse 之后")
+        XCTAssertTrue(steps.contains { $0.contains("~/.local/bin/cch") && $0.contains("/usr/local/bin/cch") },
+                      "应保留手动删除 CLI 软链的兜底说明")
+        XCTAssertTrue(steps.contains { $0.contains("~/.cchouse") }, "应保留删除 ~/.cchouse 的步骤")
     }
 
     private func body(of url: URL) throws -> String {

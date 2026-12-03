@@ -96,11 +96,11 @@ final class MaintenanceCenter: ObservableObject {
         let home = NSHomeDirectory()
         let root = paths.root.path.hasPrefix(home + "/") ? "~" + paths.root.path.dropFirst(home.count) : paths.root.path
         return [
-            "在 cchouse 里关闭所有账号，退出 cchouse",
-            "偏好设置 →「终端命令 cch」点「移除」（或删除 ~/.local/bin/cch、/usr/local/bin/cch 软链）",
-            "把「应用程序」里的 cchouse 拖到废纸篓",
+            "在 cchouse 里关闭所有账号",
+            "如装过命令行工具，在偏好设置 →「终端命令 cch」点「移除」",
+            "退出 cchouse，把「应用程序」里的 cchouse 拖到废纸篓",
             "删除数据目录 \(root)（含运行环境、全部账号磁盘与节点密钥，不可恢复）",
-            "删除 ~/.cchouse（只是指向数据目录 run/ 的快捷链接）",
+            "删除 ~/.cchouse（只是指向数据目录 run/ 的快捷链接）；若未在偏好设置移除，也可手动删除 ~/.local/bin/cch 或 /usr/local/bin/cch 软链",
         ]
     }
 
