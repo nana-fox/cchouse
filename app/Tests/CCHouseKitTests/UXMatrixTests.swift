@@ -73,6 +73,29 @@ private enum UXMatrix {
 }
 
 final class UXMatrixTests: XCTestCase {
+    func testBaseRepairMatrix() throws {
+        let snapshot = SetupSnapshot(baseAvailable: true, baseOutdated: false, baseUpdateAvailable: false,
+                                     claudeInstalled: true, claudeDeferred: false, setupWorking: false,
+                                     claudeWorking: false, hasDownloadProblem: false, runtimeRequested: true,
+                                     baseFailed: true, surface: .sheet)
+        let spec = SetupScreenSpec.derive(snapshot)
+        let retry = spec.primaryTitle(resumable: false, failed: true)
+        let resume = spec.primaryTitle(resumable: true, failed: true)
+        let rows: [(String, BaseSetup.Phase, Bool, String)] = [
+            ("校验失败", .idle, true, "\(spec.title)／\(retry)（有断点为\(resume)）"),
+            ("正在重装", .verifying, true, "显示当前进度"),
+            ("取消重装", .idle, true, "保留修复入口"),
+            ("重装成功", .idle, false, "运行环境已就绪"),
+        ]
+        var markdown = "# 运行环境修复\n\n| 状态 | 偏好设置按钮 | 运行环境面板 |\n| --- | --- | --- |\n"
+        for (name, phase, needsRepair, panel) in rows {
+            let button = BaseSetup.settingsButtonTitle(phase: phase, baseAvailable: true, baseNeedsSetup: false,
+                                                      installedMediaNeedsRepair: needsRepair) ?? "—"
+            markdown += "| \(name) | \(button) | \(panel) |\n"
+        }
+        try assertGolden("base-repair.md", markdown)
+    }
+
     func testSetupMatrix() throws {
         let rows = UXMatrix.setup
         let encoder = JSONEncoder()

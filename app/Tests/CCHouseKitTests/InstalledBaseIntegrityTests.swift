@@ -7,7 +7,7 @@ final class InstalledBaseIntegrityTests: XCTestCase {
     private let id = AccountID("existing")!
 
     private func fixture() throws -> (AccountStore, URL) {
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("cch-base-integrity-\(UUID())")
+        let work = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-base-integrity-\(UUID())")
         addTeardownBlock { try FileManager.default.removeItem(at: work) }
         let store = AccountStore(paths: CCHPaths(root: work.appendingPathComponent("home")))
         try store.prepareDirectories()
@@ -77,6 +77,83 @@ final class InstalledBaseIntegrityTests: XCTestCase {
         try bytes.write(to: file)
     }
 
+    @MainActor
+    func testNewAccountWizardOpensRuntimeRepairForDamagedInstalledBase() async throws {
+        let (store, work) = try fixture()
+        let oldFiles = try seedAccount(in: store, work: work)
+        let version = "13.20260102.1200"
+        let pin = try install(store, in: work, version: version, disk: "good raw", efi: "good EFI")
+        try writeSameSize(Data("bad! raw".utf8), to: store.paths.baseDisk)
+        // Keep the repair test on the local archive origin even when installation completes.
+        try ClaudeCacheStorage.prepareVersions(in: store.paths)
+        let claude = ClaudeCacheStorage.directory(for: "1.0.0", in: store.paths)
+        try FileOps.writeAtomically(Data("fixture".utf8), to: claude.appendingPathComponent("claude"), mode: 0o755)
+        try FileOps.writeAtomically(Data("1.0.0\n".utf8), to: store.paths.claudeCurrentFile)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        model.newAccount()
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        wizard.netMode = .offline
+        wizard.name = "Repair fixture"
+        let proposed = try XCTUnwrap(wizard.accountID)
+        wizard.createWithoutNode()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while case .building = wizard.phase, model.sheet?.id != AppModel.Sheet.baseSetup.id, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.sheet?.id, AppModel.Sheet.baseSetup.id)
+        guard case .failed(let message, _) = model.baseSetup.state else { return XCTFail("Repair details are absent") }
+        XCTAssertTrue(message.contains("重新安装"))
+        XCTAssertTrue(model.baseSetup.installedMediaNeedsRepair)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(proposed).path))
+        try assertAccountPreserved(in: store, files: oldFiles)
+        model.sheet = nil
+        XCTAssertEqual(BaseSetup.settingsButtonTitle(phase: model.baseSetup.phase, baseAvailable: model.baseAvailable,
+                                                    baseNeedsSetup: model.baseNeedsSetup,
+                                                    installedMediaNeedsRepair: model.baseSetup.installedMediaNeedsRepair), "修复")
+        model.sheet = .baseSetup
+
+        // Reinstall the same pinned version via the panel's download action.
+        let archive = try Data(contentsOf: work.appendingPathComponent(version).appendingPathExtension("tar"))
+        let origin = try RangeOrigin(body: archive, head: archive.count, afterHead: .stall)
+        defer { origin.stop() }
+        model.baseSetup.configureOfficialSourceForTesting(url: origin.url, sha256: pin, allowLoopbackHTTP: true)
+        model.baseSetup.startDownload()
+        XCTAssertTrue(model.baseSetup.isWorking)
+        let repairDeadline = ContinuousClock.now + .seconds(15)
+        while model.baseSetup.isWorking, ContinuousClock.now < repairDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.baseSetup.installedMediaNeedsRepair)
+        XCTAssertEqual(model.baseSetup.state, .idle)
+        XCTAssertEqual(origin.requests.map(\.sent), [archive.count])
+        XCTAssertEqual(try Data(contentsOf: store.paths.baseDisk), Data("good raw".utf8))
+        XCTAssertEqual(store.baseArchiveSHA256, pin)
+        try assertAccountPreserved(in: store, files: oldFiles)
+    }
+
+    @MainActor
+    func testResetCommitsTheVerifiedSnapshotAfterAnotherBaseIsInstalled() async throws {
+        let (store, work) = try fixture()
+        _ = try seedAccount(in: store, work: work)
+        let captured = "13.20260102.1200"
+        _ = try install(store, in: work, version: captured, disk: "verified raw", efi: "verified EFI")
+        let owner = try XCTUnwrap(store.reserve(.reset, for: id))
+        defer { store.release(owner) }
+        let replacement = "13.20260103.1200"
+        let config = try await store.resetAwaitingMedia(id, owner: owner) {
+            _ = try install(store, in: work, version: replacement, disk: "replacement raw", efi: "replacement EFI")
+        }
+        XCTAssertEqual(config.baseVersion, captured)
+        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), Data("verified raw".utf8))
+        XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), Data("verified EFI".utf8))
+        XCTAssertEqual(try Data(contentsOf: store.paths.baseDisk), Data("replacement raw".utf8))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path).contains {
+            $0.hasPrefix(BaseInstaller.stagingPrefix)
+        })
+        XCTAssertFalse(store.transactionPending(id))
+    }
+
     func testCreateRejectsInstalledRawCorruptionWithArchivePinIntact() throws {
         let (store, work) = try fixture()
         let oldFiles = try seedAccount(in: store, work: work)
@@ -134,16 +211,20 @@ final class InstalledBaseIntegrityTests: XCTestCase {
     }
 
     @MainActor
-    func testResetRechecksCancellationAndOwnershipAfterVerification() async throws {
+    func testResetRechecksCancellationAndReplacedPermitAfterVerification() async throws {
         for cancel in [true, false] {
             let (store, work) = try fixture()
             let oldFiles = try seedAccount(in: store, work: work)
             _ = try install(store, in: work, version: "13.20260102.1200", disk: "fresh raw", efi: "fresh EFI")
             let owner = try XCTUnwrap(store.reserve(.reset, for: id))
+            var replacement: AccountTxn.Permit?
             let task = Task {
                 try await store.resetAwaitingMedia(id, owner: owner) {
                     if cancel { withUnsafeCurrentTask { $0?.cancel() } }
-                    else { store.release(owner) }
+                    else {
+                        store.release(owner)
+                        replacement = try XCTUnwrap(store.reserve(.reset, for: id))
+                    }
                 }
             }
             do {
@@ -158,6 +239,12 @@ final class InstalledBaseIntegrityTests: XCTestCase {
                 XCTFail("Unexpected reset error: \(error)")
             }
             store.release(owner)
+            if !cancel {
+                let replacement = try XCTUnwrap(replacement)
+                XCTAssertNotEqual(owner, replacement)
+                XCTAssertEqual(store.state(of: id), .operating(replacement))
+                store.release(replacement)
+            }
             try assertAccountPreserved(in: store, files: oldFiles)
             XCTAssertFalse(store.transactionPending(id))
         }

@@ -64,6 +64,7 @@ final class NodeWizard: ObservableObject {
     private var result: ProxyProbe.Result?
     private var bag: Set<AnyCancellable> = []
     private var resolveGen = 0
+    private var creation: Task<Void, Never>?
 
     init(model: AppModel, kind: Kind, prefill: String?) {
         self.model = model
@@ -317,25 +318,7 @@ final class NodeWizard: ObservableObject {
     /// 先用本机网络: no node, no secret; boots right away, then the same 「已就绪」 page as a fixed node.
     func createWithoutNode() {
         guard createsWithoutNode, nameError == nil, let id = accountID, model.canCreateAccount else { return }
-        let display = displayName
-        buildingName = display
-        phase = .building(0.35, "")
-        do {
-            let config = try model.store.create(id: id, displayName: display, tier: model.global.defaultTier,
-                                                network: netMode, node: nil, secret: nil, probe: nil)
-            let rt = model.added(config)
-            model.tab = .overview
-            phase = .building(0.72, "")
-            rt.start { [weak self] r in
-                guard let self else { return }
-                switch r {
-                case .success: self.phase = .ready(id)
-                case .failure(let e): self.phase = .failed("已创建，但启动失败：\(e)")
-                }
-            }
-        } catch {
-            phase = .failed("\(error)")
-        }
+        create(id: id, network: netMode, node: nil, secret: nil, probe: nil)
     }
 
     func apply() {
@@ -357,15 +340,26 @@ final class NodeWizard: ObservableObject {
             }
         case .new:
             guard let id = accountID, nameError == nil, model.canCreateAccount else { return }
-            let display = displayName
-            buildingName = display
-            phase = .building(0.3, "")
             let probe = result.map { AccountConfig.Probe(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
+            create(id: id, network: .fixedNode, node: node, secret: secret, probe: probe)
+        }
+    }
+
+    private func create(id: AccountID, network: NetworkMode, node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?) {
+        guard creation == nil else { return }
+        let display = displayName
+        let tier = model.global.defaultTier
+        buildingName = display
+        phase = .building(network == .fixedNode ? 0.3 : 0.35, "")
+        creation = Task { [weak self, weak model] in
+            guard let model else { return }
+            defer { self?.creation = nil }
             do {
-                let config = try model.store.create(id: id, displayName: display, tier: model.global.defaultTier,
-                                                    network: .fixedNode, node: node, secret: secret, probe: probe)
+                let config = try await model.store.createAwaitingMedia(id: id, displayName: display, tier: tier,
+                                                                       network: network, node: node, secret: secret, probe: probe)
                 let rt = model.added(config)
-                phase = .building(0.72, "")
+                if network != .fixedNode { model.tab = .overview }
+                self?.phase = .building(0.72, "")
                 rt.start { [weak self] r in
                     guard let self else { return }
                     switch r {
@@ -374,10 +368,13 @@ final class NodeWizard: ObservableObject {
                     }
                 }
             } catch {
-                phase = .failed("\(error)")
+                guard !Task.isCancelled, !model.isQuitting else { return }
+                if !model.presentBaseRepair(for: error) { self?.phase = .failed("\(error)") }
             }
         }
     }
+
+    func cancelCreation() { creation?.cancel() }
 
     static func reportNodeRestart(_ result: Result<Void, Error>, model: AppModel?) {
         switch result {
@@ -425,6 +422,7 @@ struct NodeSheet: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(Color.white)
         .interactiveDismissDisabled(isBuilding)
+        .onDisappear { wizard.cancelCreation() }
         .fittedSheet()
     }
 
@@ -725,15 +723,16 @@ struct PreferencesSheet: View {
                             .font(.system(size: 12)).foregroundStyle(Palette.ink2)
                         } else if model.baseAvailable {
                             HStack(spacing: 5) {
-                                StatusDot(color: model.baseOutdated || model.baseUpdateAvailable ? Palette.amber : Palette.green)
-                                Text(model.baseOutdated ? "版本过旧" : (model.baseUpdateAvailable ? "有新版" : "已就绪"))
+                                StatusDot(color: model.baseOutdated || model.baseUpdateAvailable || setup.installedMediaNeedsRepair ? Palette.amber : Palette.green)
+                                Text(setup.installedMediaNeedsRepair ? "需要修复" : (model.baseOutdated ? "版本过旧" : (model.baseUpdateAvailable ? "有新版" : "已就绪")))
                             }
                             .font(.system(size: 12)).foregroundStyle(Palette.ink2)
                         }
-                        if model.baseUpdateAvailable && !model.baseNeedsSetup && !setup.isWorking {
+                        if model.baseUpdateAvailable && !model.baseNeedsSetup && !setup.isWorking && !setup.installedMediaNeedsRepair {
                             Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
                         } else if let action = BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
-                                                                             baseNeedsSetup: model.baseNeedsSetup) {
+                                                                             baseNeedsSetup: model.baseNeedsSetup,
+                                                                             installedMediaNeedsRepair: setup.installedMediaNeedsRepair) {
                             Button(action) { model.sheet = .baseSetup }.buttonStyle(.ccPrimary)
                         }
                     }

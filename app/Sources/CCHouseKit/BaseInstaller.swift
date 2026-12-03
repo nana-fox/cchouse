@@ -3,7 +3,6 @@ import CryptoKit
 import Darwin
 import Foundation
 import libzstd
-import os
 
 /// Installs the shared system base (`base/{debian13-arm64.raw, debian13-arm64.efi, manifest.json}`) from a
 /// release archive (`.tar.zst`, or an uncompressed `.tar`) or from an existing base directory.
@@ -395,18 +394,9 @@ final class BaseInstaller: @unchecked Sendable {
         }
     }
 
-    /// Synchronous account callers keep their error contract. App callers should await verification.
-    func verifyInstalledCloneBlocking(_ clone: InstalledClone) throws {
-        guard Thread.isMainThread else { _ = try verifyCloneContents(clone); return }
-        let failure = OSAllocatedUnfairLock<Error?>(initialState: nil)
-        let finished = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            defer { finished.signal() }
-            do { _ = try verifyCloneContents(clone) }
-            catch { failure.withLock { $0 = error } }
-        }
-        finished.wait()
-        if let error = failure.withLock({ $0 }) { throw error }
+    /// Synchronous callers such as the release smoke command have no interactive UI to keep responsive.
+    func verifyInstalledCloneSynchronously(_ clone: InstalledClone) throws {
+        _ = try verifyCloneContents(clone)
     }
 
     private func verifyCloneContents(_ clone: InstalledClone) throws -> BaseManifest.Release {

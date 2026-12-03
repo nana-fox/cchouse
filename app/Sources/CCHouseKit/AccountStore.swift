@@ -350,7 +350,7 @@ final class AccountStore {
                                       target: UpgradeTarget? = nil, commit: (MediaOperation) throws -> T) throws -> T {
         let media = try captureMedia(for: id, kind: kind, owner: owner, target: target)
         defer { finishMedia(media) }
-        try media.installer.verifyInstalledCloneBlocking(media.clone)
+        try media.installer.verifyInstalledCloneSynchronously(media.clone)
         try Task.checkCancellation()
         return try commit(media)
     }
@@ -776,6 +776,16 @@ final class AccountStore {
                 node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?) throws -> AccountConfig {
         let proxy = try creationProxy(id: id, network: network, node: node, secret: secret)
         return try withVerifiedMedia(for: id, kind: .create) { media in
+            try commitCreation(id: id, displayName: displayName, tier: tier, network: network,
+                               proxy: proxy, secret: secret, probe: probe, media: media)
+        }
+    }
+
+    @MainActor
+    func createAwaitingMedia(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode,
+                            node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?) async throws -> AccountConfig {
+        let proxy = try creationProxy(id: id, network: network, node: node, secret: secret)
+        return try await withVerifiedMediaAsync(for: id, kind: .create) { media in
             try commitCreation(id: id, displayName: displayName, tier: tier, network: network,
                                proxy: proxy, secret: secret, probe: probe, media: media)
         }

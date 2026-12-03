@@ -683,9 +683,9 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func presentBaseRepair(for error: Error) -> Bool {
-        guard !isQuitting, let failure = error as? BaseInstaller.InstalledMediaFailure else { return false }
+        guard !isQuitting, error is BaseInstaller.InstalledMediaFailure else { return false }
+        baseSetup.reportInstalledMediaFailure()
         sheet = .baseSetup
-        showToast(failure.description)
         return true
     }
 

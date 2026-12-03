@@ -444,6 +444,18 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
+    func testRenderBaseRepairSheet() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        XCTAssertTrue(model.presentBaseRepair(for: BaseInstaller.InstalledMediaFailure(detail: "磁盘校验失败")))
+        XCTAssertEqual(model.sheet?.id, AppModel.Sheet.baseSetup.id)
+        var facts = BaseSetupView.Facts(baseAvailable: true, baseOutdated: false, claudeInstalled: true)
+        facts.base = model.baseSetup.state
+        let sheet = setupView(model, facts, inSheet: true, runtimeRequested: true)
+        XCTAssertLessThanOrEqual(fitting(sheet, model: model).height, Self.sheetLimit)
+        try shot("setup-sheet-base-repair", sheet, model: model)
+    }
+
     func testRenderWorkspaceStartupUnconfirmed() throws {
         let (model, root) = try makeModel(account: fixtureAccount())
         defer { dispose(model, root) }

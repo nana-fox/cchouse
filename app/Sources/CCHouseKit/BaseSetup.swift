@@ -39,6 +39,7 @@ final class BaseSetup: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var installedMediaNeedsRepair = false
 
     /// Release asset URL baked into Info.plist (`CCHBaseURL`); empty until a release exists.
     nonisolated static var defaultURL: String {
@@ -121,14 +122,25 @@ final class BaseSetup: ObservableObject {
     }
 
     /// 偏好设置 → 运行环境, the button that opens the runtime sheet: 进度 / 更新 / 安装, none once it is ready.
-    nonisolated static func settingsButtonTitle(phase: Phase, baseAvailable: Bool, baseNeedsSetup: Bool) -> String? {
+    nonisolated static func settingsButtonTitle(phase: Phase, baseAvailable: Bool, baseNeedsSetup: Bool,
+                                               installedMediaNeedsRepair: Bool = false) -> String? {
         if phase != .idle { return "进度" }
+        if installedMediaNeedsRepair { return "修复" }
         guard baseNeedsSetup else { return nil }
         return baseAvailable ? "更新" : "安装"
     }
 
+    func reportInstalledMediaFailure() {
+        installedMediaNeedsRepair = true
+        if !isWorking { set(.idle, .idle) }
+    }
+
     private func set(_ state: State, _ phase: Phase) {
-        self.state = state
+        if state == .idle, installedMediaNeedsRepair {
+            self.state = .failed("运行环境校验失败，请重新安装。", detail: nil)
+        } else {
+            self.state = state
+        }
         self.phase = Self.isWorking(state) ? phase : .idle
     }
 
@@ -370,6 +382,7 @@ final class BaseSetup: ObservableObject {
                 self.installer = nil
                 switch result {
                 case .success(let release):
+                    self.installedMediaNeedsRepair = false
                     self.setDownloadPaused(false)
                     self.set(.idle, .idle)
                     self.onInstalled(release)
