@@ -101,6 +101,27 @@ final class BaseInstallerTests: XCTestCase {
         try BaseInstaller(store: store).installArchive(archive, expectedSHA256: sha) { _ in }
     }
 
+    private var installedManifestFingerprint: URL {
+        store.paths.baseDir.appendingPathComponent(".verified-manifest-sha256")
+    }
+
+    private func cloneInstalledMedia() throws -> (disk: URL, efi: URL) {
+        let dir = work.appendingPathComponent("clone-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let disk = dir.appendingPathComponent("disk.raw"), efi = dir.appendingPathComponent("efi.nvram")
+        try FileOps.clone(store.paths.baseDisk, to: disk)
+        try FileOps.clone(store.paths.baseEFI, to: efi)
+        return (disk, efi)
+    }
+
+    private func changeFirstByte(of file: URL) throws {
+        let handle = try FileHandle(forUpdating: file)
+        defer { try? handle.close() }
+        let byte = try XCTUnwrap(try handle.read(upToCount: 1)?.first)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data([byte ^ 1]))
+    }
+
     // MARK: archive
 
     func testArchiveInstallsAtomicallyAndKeepsFilesPrivate() throws {
@@ -127,6 +148,81 @@ final class BaseInstallerTests: XCTestCase {
         _ = try install(try makeArchive(version: "0.1.1"))
         XCTAssertNil(store.baseArchiveSHA256)
         XCTAssertEqual(runLeftovers(), [])
+    }
+
+    func testVerifiedInstallRecordsManifestFingerprint() throws {
+        let archive = try makeArchive()
+        let pin = Self.hex(try Data(contentsOf: archive))
+        _ = try install(archive, sha: pin)
+
+        let manifest = try Data(contentsOf: store.paths.baseManifest)
+        XCTAssertEqual(try String(contentsOf: installedManifestFingerprint, encoding: .utf8), Self.hex(manifest) + "\n")
+        XCTAssertEqual(store.baseArchiveSHA256, pin)
+    }
+
+    func testInstalledCloneVerificationRejectsMediaChangesAndAllowsReinstall() throws {
+        let archive = try makeArchive()
+        let pin = Self.hex(try Data(contentsOf: archive))
+        let release = try install(archive, sha: pin)
+        let installer = BaseInstaller(store: store)
+        let original = try cloneInstalledMedia()
+
+        try changeFirstByte(of: store.paths.baseDisk)
+        let diskMismatch = try cloneInstalledMedia()
+        XCTAssertEqual(store.baseArchiveSHA256, pin)
+        XCTAssertEqual(try installer.verifyInstalledClone(disk: original.disk, efi: original.efi), release)
+        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: diskMismatch.disk, efi: diskMismatch.efi)) {
+            XCTAssertTrue($0 is BaseInstaller.InstalledMediaFailure)
+            let message = $0.localizedDescription
+            XCTAssertTrue(message.contains("磁盘校验失败"), message)
+            XCTAssertTrue(message.contains("重新下载或导入运行环境"), message)
+        }
+
+        _ = try install(archive, sha: pin)
+        try changeFirstByte(of: store.paths.baseEFI)
+        let efiMismatch = try cloneInstalledMedia()
+        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: efiMismatch.disk, efi: efiMismatch.efi)) {
+            XCTAssertTrue(String(describing: $0).contains("EFI 校验失败"), "\($0)")
+        }
+        _ = try install(archive, sha: pin)
+        let repaired = try cloneInstalledMedia()
+        XCTAssertEqual(try installer.verifyInstalledClone(disk: repaired.disk, efi: repaired.efi), release)
+        XCTAssertEqual(try Data(contentsOf: original.disk), try Data(contentsOf: repaired.disk))
+        XCTAssertEqual(try Data(contentsOf: original.efi), try Data(contentsOf: repaired.efi))
+    }
+
+    func testInstalledManifestFingerprintRejectsMatchingReplacementMediaAndManifest() throws {
+        let archive = try makeArchive()
+        let pin = Self.hex(try Data(contentsOf: archive))
+        let installer = BaseInstaller(store: store)
+        _ = try install(archive, sha: pin)
+
+        let replacement = work.appendingPathComponent("replacement")
+        try makeBase(in: replacement, version: "0.1.1")
+        for name in [BaseInstaller.diskName, BaseInstaller.efiName, BaseInstaller.manifestName] {
+            try Data(contentsOf: replacement.appendingPathComponent(name))
+                .write(to: store.paths.baseDir.appendingPathComponent(name))
+        }
+        XCTAssertEqual(try installer.verify(store.paths.baseDir) { _ in }.version, "0.1.1")
+        XCTAssertEqual(store.baseArchiveSHA256, pin)
+        let clone = try cloneInstalledMedia()
+        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi)) {
+            XCTAssertTrue(String(describing: $0).contains("manifest.json 校验失败"), "\($0)")
+        }
+    }
+
+    func testInstalledCloneVerificationAcceptsLegacyManifestWithoutFingerprint() throws {
+        let release = try install(try makeArchive(version: "0.1.0"))
+        try FileManager.default.removeItem(at: installedManifestFingerprint)
+        XCTAssertNil(store.baseArchiveSHA256)
+        let clone = try cloneInstalledMedia()
+        let installer = BaseInstaller(store: store)
+        XCTAssertEqual(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi), release)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installedManifestFingerprint.path))
+        try changeFirstByte(of: clone.efi)
+        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi)) {
+            XCTAssertTrue(String(describing: $0).contains("EFI 校验失败"), "\($0)")
+        }
     }
 
     func testMismatchedHashKeepsPreviousRecord() throws {
@@ -405,6 +501,26 @@ final class BaseInstallerTests: XCTestCase {
         let allocated = Self.allocatedBytes(raw)
         print("official base: logical \(release.diskSize) bytes, allocated \(allocated) bytes")
         XCTAssertLessThanOrEqual(allocated, 3 << 30)
+    }
+
+    func testOfficialInstalledCloneAcceptsLegacyManifestAndRejectsChangedEFI() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["CCH_OFFICIAL_BASE_ARCHIVE"], !path.isEmpty,
+              let pin = env["CCH_OFFICIAL_BASE_SHA256"].flatMap(BaseManifest.normalizeSHA256) else {
+            throw XCTSkip("CCH_OFFICIAL_BASE_ARCHIVE and CCH_OFFICIAL_BASE_SHA256 are required")
+        }
+        let release = try install(URL(fileURLWithPath: path), sha: pin)
+        try FileManager.default.removeItem(at: installedManifestFingerprint)
+        XCTAssertEqual(store.baseArchiveSHA256, pin)
+        let clone = try cloneInstalledMedia()
+        let installer = BaseInstaller(store: store)
+        XCTAssertEqual(try installer.verifyInstalledClone(disk: clone.disk, efi: clone.efi), release)
+        try changeFirstByte(of: store.paths.baseEFI)
+        let mismatched = try cloneInstalledMedia()
+        XCTAssertEqual(store.baseArchiveSHA256, pin)
+        XCTAssertThrowsError(try installer.verifyInstalledClone(disk: mismatched.disk, efi: mismatched.efi)) {
+            XCTAssertTrue(String(describing: $0).contains("EFI 校验失败"), "\($0)")
+        }
     }
 
     /// Zero blocks inside the tar stream (a dense, non-sparse archive) become holes as well.

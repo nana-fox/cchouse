@@ -29,11 +29,19 @@ final class BaseInstaller: @unchecked Sendable {
         static let cancelled = Failure("已取消")
     }
 
+    struct InstalledMediaFailure: LocalizedError, CustomStringConvertible {
+        let detail: String
+        var description: String { "\(detail)。请重新下载或导入运行环境" }
+        var errorDescription: String? { description }
+    }
+
     static let diskName = "debian13-arm64.raw"
     static let efiName = "debian13-arm64.efi"
     static let manifestName = "manifest.json"
     /// SHA-256 of the archive the installed base was extracted from (absent for folder imports / unchecked archives).
     static let archiveSHAName = ".archive-sha256"
+    /// Fingerprint of the manifest whose media passed verification, also for folder imports.
+    private static let verifiedManifestSHAName = ".verified-manifest-sha256"
     static let stagingPrefix = "base-staging-"
     static let downloadPrefix = "base-download-"
     /// Sparse raw (~2 GiB allocated, zero blocks stay holes) + EFI + headroom.
@@ -94,7 +102,7 @@ final class BaseInstaller: @unchecked Sendable {
         for name in [Self.diskName, Self.efiName, Self.manifestName] {
             try FileManager.default.moveItem(at: found.appendingPathComponent(name), to: staged.appendingPathComponent(name))
         }
-        let release = try verify(staged, progress: progress)
+        let release = try verify(staged, recordManifestSHA: true, progress: progress)
         // Which published archive this base came from (verified above): the app compares it with its
         // built-in CCHBaseSHA256 to offer 「有新版运行环境」.
         if let want = expectedSHA256 {
@@ -125,7 +133,7 @@ final class BaseInstaller: @unchecked Sendable {
             guard rc == 0 else { throw Failure("复制 \(name) 失败：\(String(cString: strerror(errno)))") }
         }
         // Hash what will be installed, not the source (it could change underneath us).
-        let release = try verify(staged, progress: progress)
+        let release = try verify(staged, recordManifestSHA: true, progress: progress)
         try checkCancel()
         progress(.installing)
         try commit(staged)
@@ -246,9 +254,54 @@ final class BaseInstaller: @unchecked Sendable {
     }
 
     /// Manifest checks, then the SHA-256 and size of the staged disk / EFI against it.
-    func verify(_ staged: URL, progress: @escaping (Step) -> Void) throws -> BaseManifest.Release {
-        let release = try BaseManifest.release(try Self.readManifest(staged.appendingPathComponent(Self.manifestName)))
-        let disk = staged.appendingPathComponent(Self.diskName), efi = staged.appendingPathComponent(Self.efiName)
+    func verify(_ staged: URL, recordManifestSHA: Bool = false,
+                progress: @escaping (Step) -> Void) throws -> BaseManifest.Release {
+        let manifest = try Self.readManifest(staged.appendingPathComponent(Self.manifestName))
+        let release = try BaseManifest.release(manifest)
+        try verifyMedia(disk: staged.appendingPathComponent(Self.diskName),
+                        efi: staged.appendingPathComponent(Self.efiName), against: release, progress: progress)
+        if recordManifestSHA {
+            try FileOps.writeAtomically(Self.manifestFingerprint(manifest),
+                                        to: staged.appendingPathComponent(Self.verifiedManifestSHAName), mode: 0o600)
+        }
+        return release
+    }
+
+    /// Verify the private copies that will become the account's writable media. The caller must
+    /// exclude installer swaps with `baseLock` while taking the clones and matching their manifest.
+    /// Run off the main thread and finish before publishing the clones or changing live account files.
+    func verifyInstalledClone(disk: URL, efi: URL) throws -> BaseManifest.Release {
+        do {
+            let manifest = try Self.readManifest(paths.baseManifest)
+            let fingerprint = paths.baseDir.appendingPathComponent(Self.verifiedManifestSHAName)
+            var info = stat()
+            let result = lstat(fingerprint.path, &info)
+            if result == 0 || errno != ENOENT {
+                guard result == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                      (try? Self.readManifest(fingerprint)) == Self.manifestFingerprint(manifest) else {
+                    throw Failure("运行环境 manifest.json 校验失败（与安装时不符）")
+                }
+            }
+            // Older installations have only the manifest; check both media against it without
+            // creating a new record or interpreting the archive pin as a media checksum.
+            let release = try BaseManifest.release(manifest)
+            try verifyMedia(disk: disk, efi: efi, against: release, progress: { _ in })
+            return release
+        } catch {
+            throw InstalledMediaFailure(detail: String(describing: error))
+        }
+    }
+
+    private static func manifestFingerprint(_ manifest: Data) -> Data {
+        let digest = SHA256.hash(data: manifest).map { String(format: "%02x", $0) }.joined()
+        return Data((digest + "\n").utf8)
+    }
+
+    private func verifyMedia(disk: URL, efi: URL, against release: BaseManifest.Release,
+                             progress: @escaping (Step) -> Void) throws {
+        guard Self.isRegularFile(disk), Self.isRegularFile(efi) else {
+            throw Failure("运行环境磁盘或 EFI 不是普通文件，无法校验")
+        }
         let size = (try? FileManager.default.attributesOfItem(atPath: disk.path)[.size] as? NSNumber)??.uint64Value ?? 0
         guard size == release.diskSize else { throw Failure("运行环境磁盘大小与 manifest 不符（\(size) ≠ \(release.diskSize)）") }
         progress(.verifying(0))
@@ -256,7 +309,6 @@ final class BaseInstaller: @unchecked Sendable {
         guard diskHash == release.diskSHA256 else { throw Failure("运行环境磁盘校验失败（SHA-256 与 manifest 不符），文件可能已损坏") }
         guard try sha256(efi, progress: nil) == release.efiSHA256 else { throw Failure("运行环境 EFI 校验失败（SHA-256 与 manifest 不符）") }
         progress(.verifying(1))
-        return release
     }
 
     func sha256(_ url: URL, progress: ((Double) -> Void)? = nil) throws -> String {
