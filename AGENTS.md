@@ -10,8 +10,10 @@ Apple Silicon Mac 多账号 Claude 隔离客户端。
 
 ## 协作与验收
 
+- `main` 主工作区仅用于只读排查、调研、复盘和发版，禁止直接修改代码或提交。收到问题或需求反馈先只读查证根因与可选方案并对齐，确认要改后再建/关联 Issue（挂目标 Milestone），在本仓可见的独立 Orca worktree 与功能分支（`fix/...`、`feat/...`、`docs/...`）实施。
 - 每单由一位处理人查证触发、问题与根因，选最小处置（修、删、归并或关闭），负责实施、CI、合流、合并和原单证据；审查分歧先与审稿人核证。主控只定归属、裁决真实阻塞并请求维护者授权，半小时复盘仅在有变化、阻塞或待裁决时简报。
-- 独立 worker 用本仓可见的 Orca 会话与工作树，最多三条无文件冲突开发线。T3 子任务在当前会话完成。
+- 最多三条无文件冲突并行开发线；T3 子任务仅在当前独立任务分支内完成，不在 `main` 主工作区直接改动。
+- 采用主干合流：所有功能与修复 PR 直接合入 `main`（每次合并保持 `main` 可编译且 CI 绿），不建长期 release 集成分支，版本范围由 GitHub Milestone 管理。
 - Bug 先红后绿。路径、网络或 VM 状态机改动及时跨模型复审。UI 按[规格](docs/ux/README.md)更新矩阵和快照，冻结项经作者批准。
 - 合并前按当前 PR SHA 做一次独立审查，并以编译零警告、`scripts/privacy-audit.sh` 零发现和 CI 为准；合并后由另一位按实际合并 SHA 做一次验收，注明真机、真组件或替身再关单。实质变化或 P0/P1 修复只复核受影响部分。
-- 发版只走 `scripts/release.sh`，按[发布手册](docs/releases/README.md)验收最终 DMG。盲审 P0/P1 修复后复审。
+- 封板时只提一个薄 `vX.Y.Z-release-candidate -> main` PR（更新版本号、清单与文档），合入且 `main` `push` CI 绿后再走 `scripts/release.sh`，按[发布手册](docs/releases/README.md)验收最终 DMG。盲审 P0/P1 修复后复审。

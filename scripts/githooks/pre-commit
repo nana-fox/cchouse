@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Guard against accidental direct commits on main.
+# Enable locally with: git config core.hooksPath scripts/githooks
+set -euo pipefail
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [ "$branch" = "main" ]; then
+  echo "error: 禁止直接在 main 分支提交。请先确认 Issue 并使用独立 Orca worktree 与功能分支提 PR。" >&2
+  exit 1
+fi
