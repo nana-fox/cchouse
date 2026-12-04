@@ -15,6 +15,9 @@ struct OverviewView: View {
                 if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseSetup.isWorking {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
+                if rt.restorePending {
+                    NoteBox(tone: .amber, text: "上次备份恢复未完成，登录态可能缺失。可删除此账号后重新从备份恢复。")
+                }
                 ClaudeCard(rt: rt)
                 NodeCard(rt: rt)
                 FoldersCard(rt: rt)
@@ -239,10 +242,12 @@ struct NodeCard: View {
 
     private var fixedCard: some View {
         let probe = rt.config.lastProbe
+        let pending = rt.config.proxy?.isPendingBinding == true
         return Card(label: "网络") {
             HStack(spacing: 8) {
-                Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测").font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                if rt.phase == .online { NodeProbeButton(rt: rt) }
+                Text(pending ? "未配置" : (probe.map { Fmt.relative($0.checkedAt) } ?? "未检测"))
+                    .font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                if !pending, rt.phase == .online { NodeProbeButton(rt: rt) }
                 Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
                     .gated(.network, by: rt.overview)
             }
@@ -250,10 +255,11 @@ struct NodeCard: View {
             let detailTooltip = [rt.config.proxy?.endpointLabel, probe.map { "\($0.latencyMs)ms" }]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             VStack(alignment: .leading, spacing: 6) {
-                Text(rt.showsDisconnect ? "已暂停联网" : (probe?.ip ?? "—"))
-                    .font(.system(size: 24, weight: .semibold, design: .monospaced)).tracking(-0.6)
-                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                Text([rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
+                Text(pending ? "待配置节点" : (rt.showsDisconnect ? "已暂停联网" : (probe?.ip ?? "—")))
+                    .font(.system(size: pending ? 18 : 24, weight: .semibold, design: pending ? .default : .monospaced))
+                    .tracking(pending ? -0.27 : -0.6)
+                    .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                Text(pending ? "尚未绑定固定节点，配置后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 13)).foregroundStyle(Palette.ink2)
             }
@@ -289,9 +295,13 @@ struct FoldersCard: View {
             .gated(.addFolder, by: rt.overview)
         } content: {
             if rt.config.sharedFolders.isEmpty {
-                Text("暂无文件夹")
+                let text = rt.restoredFolderNames.isEmpty
+                    ? "暂无文件夹"
+                    : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))，可按需重新添加）"
+                Text(text)
                     .font(.system(size: 12.5))
                     .foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 2)
             } else {
                 VStack(spacing: 2) {

@@ -64,6 +64,32 @@ pub enum Operation {
     ImeReset {
         generation: u64,
     },
+    ChromiumPause {
+        #[serde(default, deserialize_with = "pause_ttl")]
+        ttl_secs: Option<u64>,
+    },
+    ChromiumResume {
+        #[serde(deserialize_with = "lease_token")]
+        lease_token: String,
+    },
+}
+
+fn pause_ttl<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let ttl = Option::<u64>::deserialize(deserializer)?;
+    if let Some(secs) = ttl
+        && !(10..=600).contains(&secs)
+    {
+        return Err(serde::de::Error::custom("ttl_secs must be between 10 and 600"));
+    }
+    Ok(ttl)
+}
+
+fn lease_token<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let token = String::deserialize(deserializer)?;
+    if token.is_empty() || token.len() > 128 {
+        return Err(serde::de::Error::custom("lease_token must be 1..=128 bytes"));
+    }
+    Ok(token)
 }
 
 impl Operation {
@@ -463,5 +489,43 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Request>(wire).is_err(), "{wire}");
         }
+    }
+
+    #[test]
+    fn chromium_pause_and_resume_validate_arguments() {
+        let default_pause: Request =
+            serde_json::from_str(r#"{"id":"p1","op":"chromium_pause"}"#).unwrap();
+        assert!(matches!(
+            default_pause.operation,
+            Operation::ChromiumPause { ttl_secs: None }
+        ));
+
+        let bounded_pause: Request =
+            serde_json::from_str(r#"{"id":"p2","op":"chromium_pause","ttl_secs":120}"#).unwrap();
+        assert!(matches!(
+            bounded_pause.operation,
+            Operation::ChromiumPause { ttl_secs: Some(120) }
+        ));
+
+        for bad_ttl in ["0", "9", "601", "-5", "\"120\""] {
+            let wire = format!(r#"{{"id":"p3","op":"chromium_pause","ttl_secs":{bad_ttl}}}"#);
+            assert!(serde_json::from_str::<Request>(&wire).is_err(), "{bad_ttl}");
+        }
+
+        let resume: Request = serde_json::from_str(
+            r#"{"id":"r1","op":"chromium_resume","lease_token":"deadbeef"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            resume.operation,
+            Operation::ChromiumResume { lease_token } if lease_token == "deadbeef"
+        ));
+
+        let empty_resume = r#"{"id":"r2","op":"chromium_resume","lease_token":""}"#;
+        assert!(serde_json::from_str::<Request>(empty_resume).is_err());
+        let oversized_token = "a".repeat(129);
+        let long_resume =
+            format!(r#"{{"id":"r3","op":"chromium_resume","lease_token":"{oversized_token}"}}"#);
+        assert!(serde_json::from_str::<Request>(&long_resume).is_err());
     }
 }

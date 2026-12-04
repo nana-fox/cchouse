@@ -342,6 +342,24 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(sheet.height, Self.sheetLimit)
     }
 
+    func testBackupAndRestoreSheetsFitSheetLimit() throws {
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        let (model, root) = try makeModel(readyBase: true, account: fixed)
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        let exportSize = fitting(ExportBackupSheet(rt: runtime), model: model)
+        XCTAssertEqual(exportSize.width, 456, accuracy: 0.5)
+        XCTAssertGreaterThan(exportSize.height, 200)
+        XCTAssertLessThanOrEqual(exportSize.height, Self.sheetLimit)
+
+        let restoreSize = fitting(RestoreBackupSheet(), model: model)
+        XCTAssertEqual(restoreSize.width, 456, accuracy: 0.5)
+        XCTAssertGreaterThan(restoreSize.height, 180)
+        XCTAssertLessThanOrEqual(restoreSize.height, Self.sheetLimit)
+    }
+
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
     func testRenderPreferencesUpdateRateLimited() throws {

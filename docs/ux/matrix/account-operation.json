@@ -26,6 +26,18 @@
   {
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
+    "operation" : "导出备份",
+    "status" : "正在导出备份…"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canEnterGuest" : false,
+    "operation" : "恢复登录态",
+    "status" : "正在恢复登录态…"
+  },
+  {
+    "canBeginAnotherOperation" : false,
+    "canEnterGuest" : false,
     "operation" : "删除",
     "status" : "正在删除账号"
   },

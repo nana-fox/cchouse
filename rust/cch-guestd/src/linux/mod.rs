@@ -1,3 +1,4 @@
+mod chromium_pause;
 mod control;
 mod desktop;
 mod ime;

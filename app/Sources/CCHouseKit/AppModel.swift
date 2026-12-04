@@ -45,6 +45,8 @@ final class AppModel: ObservableObject {
         case newAccount(prefill: String?)
         /// 更换 / 配置 / 升级 node (the wizard picks its flavor from the account's network mode).
         case replaceNode(AccountRuntime)
+        case exportBackup(AccountRuntime)
+        case restoreBackup
         case preferences
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
@@ -52,6 +54,8 @@ final class AppModel: ObservableObject {
             switch self {
             case .newAccount: return "new"
             case .replaceNode(let r): return "replace-\(r.id)"
+            case .exportBackup(let r): return "export-\(r.id)"
+            case .restoreBackup: return "restore"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
             }
@@ -69,8 +73,9 @@ final class AppModel: ObservableObject {
     @Published var dialog: Dialog?
     @Published var sheet: Sheet? {
         didSet {
-            // Changing the node restarts / re-arms the VM: not while 升级环境 owns it.
+            // Changing the node or exporting restarts / locks the VM: not while another operation owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
+            if case .exportBackup(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
         }
     }
     @Published var global: GlobalState
@@ -128,6 +133,7 @@ final class AppModel: ObservableObject {
         // Before any account starts: kill Xray children orphaned by a crashed previous instance.
         XraySupervisor.reapOrphans(runDir: paths.runDir)
         BaseSetup.cleanStaging(in: paths)
+        store.cleanBackupStaging()
         let recovery = store.recoverInterruptedTransactions()
         global = store.loadState()
         maintenance = MaintenanceCenter(paths: paths)
@@ -244,6 +250,12 @@ final class AppModel: ObservableObject {
     }
 
     var baseNeedsSetup: Bool { !baseAvailable }
+
+    var localChromiumMajor: Int? {
+        baseSetup.manifest?.debPackages
+            .first(where: { $0.name == "chromium" })
+            .flatMap { LogicalStateScripts.parseChromiumMajor($0.version) }
+    }
 
     var showsSetupPage: Bool { baseNeedsSetup || !claudeCache.isInstalled }
 

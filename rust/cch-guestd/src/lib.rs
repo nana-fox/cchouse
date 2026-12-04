@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod chromium_meta;
 pub mod claude;
 pub mod protocol;
 

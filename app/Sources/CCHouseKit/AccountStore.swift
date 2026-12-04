@@ -483,7 +483,7 @@ final class AccountStore {
         try requireOwner(id, owner, kind: kind)
         guard !transactionPending(id), !legacyPending(id) else { throw StoreError.transactionPending(id) }
         let nonce = owner?.id ?? UUID()
-        let credential = kind == .bind || target?.network == .fixedNode && kind == .create ? nonce : credential
+        let credential = kind == .bind || (target?.network == .fixedNode && target?.proxy?.isPendingBinding != true && kind == .create) ? nonce : credential
         let record = AccountTxn.Journal(account: id, id: nonce, kind: kind, before: try before?.encoded(),
                                         target: try target?.encoded(), artifacts: .init(hadEFI: hadEFI, credential: credential))
         let fm = FileManager.default
@@ -771,19 +771,28 @@ final class AccountStore {
     }
 
     /// clonefile the golden disk + EFI store, mint MAC + machine identifier, persist config and secret.
-    /// `node`/`secret` are required for `fixed_node` and must be nil otherwise (offline / host_direct
-    /// accounts hold no secret at all).
+    /// `node`/`secret` are required for `fixed_node` unless `allowPendingFixedNode` is true (used by backup
+    /// restore when the user chose not to carry proxy credentials), and must be nil otherwise.
     func create(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode = .fixedNode,
-                node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?) throws -> AccountConfig {
+                node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?,
+                cpus: Int? = nil, memoryMiB: Int? = nil, clipboardSync: Bool = true,
+                allowPendingFixedNode: Bool = false,
+                markRestorePending: Bool = false,
+                restoredFolderNames: [String] = []) throws -> AccountConfig {
         try ensureLayout()
         try verifyLocalBaseForClone()
         return try accountLock.withLock { try baseLock.withLock {
             try ensureLayout()
             let proxy: AccountConfig.Proxy?
             switch (network, node, secret) {
-            case (.fixedNode, let n?, let s?): proxy = Self.proxyBlock(id: id, node: n, secret: s)
-            case (.fixedNode, _, _): throw StoreError.missingNode
-            default: proxy = nil
+            case (.fixedNode, let n?, let s?):
+                proxy = Self.proxyBlock(id: id, node: n, secret: s)
+            case (.fixedNode, nil, nil) where allowPendingFixedNode:
+                proxy = AccountConfig.Proxy.pendingBinding(for: id)
+            case (.fixedNode, _, _):
+                throw StoreError.missingNode
+            default:
+                proxy = nil
             }
             let base = try requireCloneBase()
             try requireVerifiedLocalBase()
@@ -795,14 +804,14 @@ final class AccountStore {
                       try deletionRecords().contains(where: { $0.account == id && $0.artifacts.credential == identity && isCommittedDeletion($0) }) else {
                     throw StoreError.transactionPending(id)
                 }
-                if network != .fixedNode { try secrets.delete(id) }
+                if network != .fixedNode || secret == nil { try secrets.delete(id) }
             }
             let config = AccountConfig(
                 id: id, displayName: displayName,
                 macAddress: VZMACAddress.randomLocallyAdministered().string,
-                cpus: tier.cpus, memoryMiB: tier.memoryMiB,
+                cpus: cpus ?? tier.cpus, memoryMiB: memoryMiB ?? tier.memoryMiB,
                 network: network, proxy: proxy,
-                lastProbe: network == .fixedNode ? probe : nil, sharedFolders: [], clipboardSync: true, createdAt: Date(),
+                lastProbe: (network == .fixedNode && secret != nil) ? probe : nil, sharedFolders: [], clipboardSync: clipboardSync, createdAt: Date(),
                 machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
                 baseVersion: base.version, baseDiskSHA256: base.disk.sha256)
             var record = try beginJournal(.create, id: id, owner: nil, before: nil, target: config)
@@ -815,13 +824,22 @@ final class AccountStore {
                                        attributes: [.posixPermissions: 0o700])
                 diskCheckpoint("create.logs")
                 try cloneDisks(in: dir, operation: "create")
-                if network == .fixedNode, let secret {
-                    try secrets.stageReplacement(secret, for: id, transaction: record.id)
-                    diskCheckpoint("create.credentialStaged")
-                    try secrets.promoteReplacement(id, transaction: record.id)
-                    diskCheckpoint("create.secret")
+                if network == .fixedNode {
+                    if let secret {
+                        try secrets.stageReplacement(secret, for: id, transaction: record.id)
+                        diskCheckpoint("create.credentialStaged")
+                        try secrets.promoteReplacement(id, transaction: record.id)
+                        diskCheckpoint("create.secret")
+                    }
                     try FileOps.writeAtomically(Data("fixed_node\n".utf8), to: dir.appendingPathComponent(".fixed-node-locked"), mode: 0o600)
                     diskCheckpoint("create.lock")
+                }
+                if markRestorePending {
+                    try FileOps.writeAtomically(Data("pending\n".utf8), to: dir.appendingPathComponent(Self.restorePendingFileName), mode: 0o600)
+                }
+                if !restoredFolderNames.isEmpty {
+                    let namesData = try JSONEncoder().encode(restoredFolderNames)
+                    try FileOps.writeAtomically(namesData, to: dir.appendingPathComponent(Self.restoredFoldersFileName), mode: 0o600)
                 }
                 try FileOps.writeAtomically(config.encoded(), to: dir.appendingPathComponent("config.json"), mode: 0o600)
                 diskCheckpoint("create.config")
@@ -860,13 +878,86 @@ final class AccountStore {
                 throw StoreError.transactionPending(id)
             }
             if current.network == .fixedNode {
-                guard let identity = record.artifacts.credential, isFixedNodeLocked(id),
-                      try secrets.credentialID(id, assigningIfMissing: false) == identity else { throw StoreError.missingNode }
+                guard isFixedNodeLocked(id) else { throw StoreError.missingNode }
+                if current.proxy?.isPendingBinding == true {
+                    guard record.artifacts.credential == nil else { throw StoreError.transactionPending(id) }
+                } else {
+                    guard let identity = record.artifacts.credential,
+                          try secrets.credentialID(id, assigningIfMissing: false) == identity else { throw StoreError.missingNode }
+                }
             }
             result = current
         }
         try retireTxn(record)
         return result
+    }
+
+    // MARK: - Backup & Restore Markers / Staging
+
+    static let restorePendingFileName = ".restore-pending"
+    static let restoredFoldersFileName = ".restored-folders.json"
+    static let backupStagingPrefix = "backup-stage-"
+
+    func restorePendingFile(_ id: AccountID) -> URL {
+        paths.accountDir(id).appendingPathComponent(Self.restorePendingFileName)
+    }
+
+    func restoredFoldersFile(_ id: AccountID) -> URL {
+        paths.accountDir(id).appendingPathComponent(Self.restoredFoldersFileName)
+    }
+
+    func isRestorePending(_ id: AccountID) -> Bool {
+        FileManager.default.fileExists(atPath: restorePendingFile(id).path)
+    }
+
+    func clearRestorePending(_ id: AccountID) throws {
+        try accountLock.withLock {
+            try ensureLayout()
+            try requireWritesOpen()
+            let url = restorePendingFile(id)
+            if unlink(url.path) != 0, errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+    }
+
+    func restoredFolderNames(_ id: AccountID) -> [String] {
+        let url = restoredFoldersFile(id)
+        guard regularFile(url), let data = try? Data(contentsOf: url),
+              let names = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return names
+    }
+
+    func clearRestoredFolderNames(_ id: AccountID) {
+        let url = restoredFoldersFile(id)
+        guard DataLayout.check(paths.root) == nil else { return }
+        _ = unlink(url.path)
+    }
+
+    func prepareBackupStaging(prefix: String, opID: UUID) throws -> URL {
+        try ensureLayout()
+        try requireWritesOpen()
+        var url = paths.runDir.appendingPathComponent("\(Self.backupStagingPrefix)\(prefix)-\(opID.uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard chmod(url.path, 0o700) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? url.setResourceValues(rv)
+        return url
+    }
+
+    func cleanBackupStaging() {
+        guard DataLayout.check(paths.root) == nil,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: paths.runDir.path) else {
+            return
+        }
+        for name in names where name.hasPrefix(Self.backupStagingPrefix) {
+            try? FileManager.default.removeItem(at: paths.runDir.appendingPathComponent(name, isDirectory: true))
+        }
     }
 
     private func renameExclusively(_ source: URL, to destination: URL) throws {
@@ -1406,7 +1497,7 @@ final class AccountStore {
         case .reset: return try settleReset(record)
         case .create: return try settleCreate(record)
         case .delete: return try settleDelete(record)
-        case .restart: throw StoreError.transactionPending(record.account)
+        case .restart, .exportBackup, .restore: throw StoreError.transactionPending(record.account)
         }
     }
 

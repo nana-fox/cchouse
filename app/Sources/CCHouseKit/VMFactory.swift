@@ -164,8 +164,9 @@ enum VMFactory {
     /// as the share is live: the approved inode stays referenced (its st_ino can't be recycled by a
     /// recreated directory), and `AccountRuntime` re-checks `isStillInPlace` after VZ has attached
     /// and on every hot-mount, dropping any folder that was renamed or replaced in between.
-    static func share(for folders: [AccountConfig.SharedFolder], dataRoot: String) -> Share {
-        var dirs: [String: VZSharedDirectory] = [:]
+    static func share(for folders: [AccountConfig.SharedFolder], dataRoot: String,
+                      extra: [String: VZSharedDirectory] = [:]) -> Share {
+        var dirs = extra
         var rejected: Rejected = []
         var pins: [PinnedFolder] = []
         for f in folders {

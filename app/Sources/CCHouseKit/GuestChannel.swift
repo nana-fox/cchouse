@@ -232,8 +232,10 @@ final class GuestChannel {
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
         let interaction: Bool
         switch req {
-        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset: interaction = true
-        case .ping, .dropCaches, .claudeStatus, .syncTime, .displayScale: interaction = false
+        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset:
+            interaction = true
+        case .ping, .dropCaches, .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume:
+            interaction = false
         }
         guard !interaction || interactionsAllowed else {
             cb(.failure(GuestError(message: "账号操作期间暂停发送输入")))
@@ -254,6 +256,14 @@ final class GuestChannel {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.pending.removeValue(forKey: id)?(.failure(GuestError(message: "账号环境响应超时")))
+        }
+    }
+
+    func sendAsync(_ req: GuestProtocol.Request, timeout: TimeInterval = 15) async throws -> Body {
+        try await withCheckedThrowingContinuation { continuation in
+            send(req, timeout: timeout) { result in
+                continuation.resume(with: result)
+            }
         }
     }
 }

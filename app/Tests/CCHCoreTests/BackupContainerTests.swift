@@ -327,4 +327,53 @@ final class BackupContainerTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: outURL.path))
     }
+
+    func testSealAndOpenCancelCleanlyWithoutLeavingFiles() throws {
+        let claude = try makeFile("claude.tgz", data: Data(repeating: 0x3C, count: 200_000))
+        let outDir = tmpRoot.appendingPathComponent("cancel-out", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let outURL = outDir.appendingPathComponent("cancelled.cchbackup")
+        var chunks = 0
+        XCTAssertThrowsError(try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: claude,
+            browserArchiveURL: nil,
+            passphrase: "valid-passphrase-1",
+            to: outURL,
+            chunkSize: BackupContainer.minChunkSize,
+            isCancelled: {
+                chunks += 1
+                return chunks >= 2
+            }
+        )) { error in
+            XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outDir.path), [])
+
+        let fullURL = outDir.appendingPathComponent("full.cchbackup")
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: claude,
+            browserArchiveURL: nil,
+            passphrase: "valid-passphrase-1",
+            to: fullURL,
+            chunkSize: BackupContainer.minChunkSize
+        )
+        let stageDir = tmpRoot.appendingPathComponent("cancel-stage", isDirectory: true)
+        var readChunks = 0
+        XCTAssertThrowsError(try BackupContainer.open(
+            at: fullURL,
+            passphrase: "valid-passphrase-1",
+            stagingDirectory: stageDir,
+            isCancelled: {
+                readChunks += 1
+                return readChunks >= 2
+            }
+        )) { error in
+            XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stageDir.path), [])
+    }
 }

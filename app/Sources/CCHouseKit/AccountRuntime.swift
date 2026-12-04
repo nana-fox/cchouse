@@ -83,6 +83,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var guiReady = false
     @Published private var guestStartup: GuestStartup = .waiting
     @Published private(set) var guestBuild: String?
+    @Published private(set) var activeBootNetworkOverride: NetworkMode?
+    @Published private(set) var restorePending: Bool = false
+    @Published private(set) var restoredFolderNames: [String] = []
     @Published private(set) var claude: ClaudeStatus?
     @Published var lastError: String?
     @Published private(set) var externalSessions = 0
@@ -154,6 +157,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var readyVM: UUID?
     private var startWaiters: [UUID: [(Result<Void, Error>) -> Void]] = [:]
     var pendingStartCount: Int { readyVM.flatMap { startWaiters[$0]?.count } ?? 0 }
+    private var transferShare: (url: URL, readOnly: Bool)?
+    private var operationCancel: (() -> Void)?
     private var acceptIPChange = false
     /// Set when the exit IP changed: stay paused until the user explicitly retries.
     private var holdForUser = false
@@ -176,7 +181,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.paths = store.paths
         self.xray = XraySupervisor(logURL: store.paths.logsDir(config.id).appendingPathComponent("xray.log"),
                                    pidfile: XraySupervisor.pidfile(runDir: store.paths.runDir, owner: config.id.rawValue))
+        self.restorePending = store.isRestorePending(config.id)
+        self.restoredFolderNames = store.restoredFolderNames(config.id)
         super.init()
+    }
+
+    func refreshRestoreMarkers() {
+        restorePending = store.isRestorePending(id)
+        restoredFolderNames = store.restoredFolderNames(id)
     }
 
     private func wireGuestReady(for readyVM: UUID) {
@@ -221,6 +233,18 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    func ensureGuestBuild() async throws -> String? {
+        if let guestBuild { return guestBuild }
+        guard guest.isConnected else { return nil }
+        let body = try await guest.sendAsync(.ping, timeout: 8)
+        if let readyVM {
+            confirmGuestPing(for: readyVM, body: body)
+        } else {
+            guestBuild = body["build"]?.string
+        }
+        return guestBuild
+    }
+
     /// A guestd reply confirms startup even while the desktop is still loading.
     func confirmGuestStartup(for instance: UUID, desktopReady: Bool) {
         guard acceptsReadyVM(instance) else { return }
@@ -244,10 +268,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     // MARK: lifecycle
 
     func beginStartAttempt(instance: UUID = UUID(), mode: NetworkMode, bootLabel: String?,
+                           networkOverride: NetworkMode? = nil,
                            completion: ((Result<Void, Error>) -> Void)?) -> UUID {
         readyVM = instance
         if let completion { startWaiters[instance, default: []].append(completion) }
         bootedMode = mode
+        activeBootNetworkOverride = networkOverride
         guestStartup = .waiting
         guestBuild = nil
         vmState = .starting
@@ -287,7 +313,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
-               owner: OperationPermit? = nil, completion: ((Result<Void, Error>) -> Void)? = nil) {
+               owner: OperationPermit? = nil, bootNetworkOverride: NetworkMode? = nil,
+               completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
         if preparationBlocksStart() {
             completion?(.failure(RuntimeError("正在准备运行环境，请等待完成")))
@@ -298,6 +325,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         if vmState == .starting || vmState == .running, let readyVM {
+            if let bootNetworkOverride, bootedMode != bootNetworkOverride {
+                completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
+                return
+            }
             if vmState == .running && guestStartup == .ready { completion?(.success(())) }
             else if let error = guestStartupTimeout { completion?(.failure(error)) }
             else if let completion { startWaiters[readyVM, default: []].append(completion) }
@@ -311,9 +342,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         do {
             config = try store.load(id)
             let guestBinDir = try GuestBinStore.bundled(in: paths)?.prepareGuestBin()
-            let mode = config.network
+            let mode = bootNetworkOverride ?? config.network
             var secret: ProxySecret?
             if mode == .fixedNode {
+                if config.proxy?.isPendingBinding == true {
+                    throw RuntimeError("该固定节点账号尚未绑定节点，请先点击「更换」配置节点")
+                }
                 guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的节点信息（\(store.secrets.kind.label)），请重新「更换」节点") }
                 secret = s
             }
@@ -339,7 +373,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             machine.delegate = self
             gateway = gw
             vm = machine
-            let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel, completion: completion)
+            let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel,
+                                            networkOverride: bootNetworkOverride, completion: completion)
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
             machine.start { [weak self] r in
                 // In particular a host_direct VM can finish starting after a fixed_node upgrade
@@ -381,6 +416,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
               completion: (() -> Void)? = nil) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         if force {
+            cancelActiveOperation()
             if let operation { finishOperation(operation) }
             isBindingFixedNode = false
         } else if owner != operation {
@@ -453,6 +489,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func closeAdmission() {
         admissionClosed = true
+        cancelActiveOperation()
         if let operation { finishOperation(operation) }
         netGate.close()
         pauseNetwork()
@@ -460,6 +497,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         terminal.close()
         applyIMEState(.inactive)
         vmView?.setGuestMachine(nil)
+    }
+
+    func registerOperationCancel(_ cancel: (() -> Void)?) {
+        operationCancel = cancel
+    }
+
+    private func cancelActiveOperation() {
+        let cancel = operationCancel
+        operationCancel = nil
+        cancel?()
     }
 
     var isResetting: Bool { operation?.kind == .reset }
@@ -473,6 +520,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func finishOperation(_ permit: OperationPermit) {
         guard operation == permit else { return }
+        operationCancel = nil
         store.release(permit)
         operation = nil
     }
@@ -566,6 +614,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         netQueue.async { x.stop() }
         vmState = .stopped
         bootedMode = nil
+        activeBootNetworkOverride = nil
+        transferShare = nil
         netConnected = false
         reconnecting = false
         clearRecheck()
@@ -905,7 +955,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var willRestartWhenApplyingNode: Bool { vmState == .running && bootedMode == .hostDirect }
 
     var canApplyNodeBinding: Bool {
-        vmState == .stopped || vmState == .running
+        activeBootNetworkOverride == nil && (vmState == .stopped || vmState == .running)
     }
 
     /// The fixed-node commit only runs from the stop acknowledgement. A failed detach still requests
@@ -924,6 +974,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func applyNewNode(secret: ProxySecret, node: NodeSpec, probe: ProxyProbe.Result?,
                       restarted: ((Result<Void, Error>) -> Void)? = nil) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        guard activeBootNetworkOverride == nil else {
+            throw RuntimeError("当前处于临时离线维护状态，请等待完成后再绑定节点")
+        }
         guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定固定节点") }
         guard NetworkMode.canTransition(from: mode, to: .fixedNode) else {
             throw AccountStore.StoreError.illegalTransition(from: mode, to: .fixedNode)
@@ -1136,7 +1189,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         c.sharedFolders = folders
         config = try store.save(c)
         folderIssues = folderIssues.filter { id, _ in folders.contains { $0.id == id } }
+        if !folders.isEmpty && !restoredFolderNames.isEmpty {
+            store.clearRestoredFolderNames(id)
+            restoredFolderNames = []
+        }
         remount(folders)
+    }
+
+    func attachTransferShare(_ dir: URL?, readOnly: Bool) {
+        transferShare = dir.map { ($0, readOnly) }
+        remount(config.sharedFolders)
     }
 
     /// Live update of the virtiofs share (re-pinned and re-verified inside); the guest re-reads after
@@ -1149,7 +1211,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func remount(_ folders: [AccountConfig.SharedFolder], attempt: Int = 0) {
         guard let vm, let dev = vm.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
             .first(where: { $0.tag == VMFactory.shareTag }) else { return }
-        let s = VMFactory.share(for: folders, dataRoot: paths.root.path)
+        let extra = transferShare.map {
+            [AccountBackupCoordinator.transferShareName: VZSharedDirectory(url: $0.url, readOnly: $0.readOnly)]
+        } ?? [:]
+        let s = VMFactory.share(for: folders, dataRoot: paths.root.path, extra: extra)
         dev.share = s.share
         folderPins = s.pins
         noteFolderRejections(s.rejected)
