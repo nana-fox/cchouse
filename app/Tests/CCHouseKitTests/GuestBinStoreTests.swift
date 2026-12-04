@@ -36,6 +36,7 @@ final class GuestBinStoreTests: XCTestCase {
         XCTAssertEqual(dir.deletingLastPathComponent(), paths.guestBinDir)
         XCTAssertEqual(dir.lastPathComponent.count, 64)
         XCTAssertEqual(try fm.attributesOfItem(atPath: paths.guestBinDir.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o755)
         for (name, data) in files {
             let binary = dir.appendingPathComponent(name)
             XCTAssertEqual(try Data(contentsOf: binary), data)
@@ -118,6 +119,21 @@ final class GuestBinStoreTests: XCTestCase {
         let store = try XCTUnwrap(GuestBinStore.bundled(in: paths, bundle: packaged))
         let dir = try store.prepareGuestBin()
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("cch-guestd")), data)
+    }
+
+    func testUpgradesLegacyPrivateVersionDirectoryAndRejectsWritableDirectory() throws {
+        let (paths, resources) = try fixture()
+        let payload = Data("guest daemon".utf8)
+        let store = try install(["cch-guestd": payload], paths: paths, resources: resources)
+        let dir = try store.prepareGuestBin()
+        XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o755)
+        XCTAssertEqual(chmod(dir.path, 0o700), 0)
+        _ = try store.prepareGuestBin()
+        XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o755)
+        XCTAssertEqual(chmod(dir.path, 0o775), 0)
+        XCTAssertThrowsError(try store.prepareGuestBin()) {
+            XCTAssertEqual($0 as? GuestBinStore.Failure, .invalidDirectory)
+        }
     }
 
     @MainActor func testReadOnlyGuestShareInEveryNetworkMode() async throws {

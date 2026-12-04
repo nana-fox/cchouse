@@ -56,13 +56,15 @@ struct GuestBinStore: GuestBinProviding {
         try Self.layoutLock.withLock { try DataLayout.prepare(paths.root) }
         let root = paths.guestBinDir
         if mkdir(root.path, 0o700) != 0, errno != EEXIST { throw Failure.invalidDirectory }
-        let rootFD = try Self.openDirectory(root, privateDirectory: true)
+        let rootFD = try Self.openDirectory(root, expectedMode: 0o700)
         defer { close(rootFD) }
         let destination = root.appendingPathComponent(version, isDirectory: true)
         if !Self.exists(destination) {
             let staging = root.appendingPathComponent(".\(UUID().uuidString)", isDirectory: true)
-            guard mkdir(staging.path, 0o700) == 0 else { throw Failure.invalidDirectory }
+            guard mkdir(staging.path, 0o755) == 0 else { throw Failure.invalidDirectory }
             defer { try? FileManager.default.removeItem(at: staging) }
+            // Guest users (`claude`) traverse the read-only virtiofs mount under `/mnt/cchbin`.
+            guard chmod(staging.path, 0o755) == 0 else { throw Failure.invalidDirectory }
             for file in files {
                 try FileOps.writeAtomically(file.bytes, to: staging.appendingPathComponent(file.name), mode: 0o755)
             }
@@ -72,7 +74,7 @@ struct GuestBinStore: GuestBinProviding {
             }
         }
 
-        let target = try Self.openDirectory(destination, privateDirectory: true)
+        let target = try Self.openDirectory(destination, expectedMode: 0o755, upgradeFrom: 0o700)
         defer { close(target) }
         let names = try FileManager.default.contentsOfDirectory(atPath: destination.path)
         guard Set(names) == Set(checksums.keys) else { throw Failure.invalidDirectory }
@@ -87,12 +89,23 @@ struct GuestBinStore: GuestBinProviding {
         return lstat(url.path, &info) == 0 || errno != ENOENT
     }
 
-    private static func openDirectory(_ url: URL, privateDirectory: Bool = false) throws -> Int32 {
+    private static func openDirectory(_ url: URL, expectedMode: mode_t? = nil,
+                                      upgradeFrom: mode_t? = nil) throws -> Int32 {
         let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Failure.invalidDirectory }
-        if privateDirectory {
+        if let expectedMode {
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o700 else {
+            guard fstat(fd, &info) == 0, info.st_uid == geteuid() else {
+                close(fd)
+                throw Failure.invalidDirectory
+            }
+            if let upgradeFrom, info.st_mode & 0o7777 == upgradeFrom {
+                guard fchmod(fd, expectedMode) == 0, fstat(fd, &info) == 0 else {
+                    close(fd)
+                    throw Failure.invalidDirectory
+                }
+            }
+            guard info.st_mode & 0o7777 == expectedMode else {
                 close(fd)
                 throw Failure.invalidDirectory
             }
