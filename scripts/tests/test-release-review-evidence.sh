@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as work:
     valid = json.dumps(payload)
     receipt.write_text(valid)
     receipt.chmod(0o600)
-    assert verify(directory, commit, digest, info)[0] == payload
+    assert verify(directory, commit, digest, info) == payload
     receipt.write_text('{"app_commit":"synthetic private data",' + valid[1:])
     try:
         verify(directory, commit, digest, info)

@@ -1,19 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ruby -ryaml - "$ROOT" <<'RUBY'
+ruby -ryaml -ropen3 -rtmpdir -rfileutils - "$ROOT" <<'RUBY'
 root = ARGV.fetch(0)
 def require_check(condition, message)
   abort("RED CI: #{message}") unless condition
 end
 paths = %w[ci scheduled-verify].map { |file| File.join(root, '.github', 'workflows', "#{file}.yml") }
 paths.each { |path| require_check(File.file?(path), "missing #{File.basename(path)}") }
-daily, scheduled = paths.map { |path| YAML.safe_load(File.read(path)) }
-require_check(daily.fetch('on').key?('push'), 'push is not gated')
+daily, scheduled = paths.map { |path| YAML.safe_load(File.read(path), aliases: true) }
+require_check(daily.fetch('on') == {'push' => {'branches' => ['main']}, 'pull_request' => nil},
+              'required checks must run for all PRs and main pushes')
+require_check(daily.fetch('jobs').values.map { |job| job['name'] } == ['Privacy and shell checks', 'Rust, App and CLI'],
+              'required check names changed')
+require_check(daily.fetch('jobs').values.none? { |job| job.key?('if') }, 'required check gated at job level')
+concurrency = daily.fetch('concurrency')
+require_check(concurrency.fetch('group').include?('|| github.run_id') &&
+              concurrency.fetch('cancel-in-progress').include?("github.event_name == 'pull_request'"),
+              'a later push could cancel a main CI run')
 require_check(daily.fetch('jobs').values.all? { |job| job['runs-on'] == 'macos-15' }, 'daily runner is not macos-15')
 daily_steps = daily.fetch('jobs').values.flat_map { |job| job.fetch('steps') }
 daily_commands = daily_steps.map { |step| step['run'] }.compact.join("\n")
 require_check(daily_commands.include?('scripts/privacy-audit.sh') && daily_commands.include?('scripts/tests/test-*.sh'), 'missing fast scripts/privacy layer')
+audit = daily_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
+require_check(audit && !audit.key?('if'), 'docs bypass worktree privacy audit')
+scope = daily_steps.select { |step| step['id'] == 'scope' }
+require_check(scope.length == 2 && scope.all? { |step| step['if'] == "github.event_name == 'pull_request'" },
+              'PR scope leaks into main push checks')
+full = daily_steps.find { |step| step['run'] == 'bash scripts/ci-native.sh test' }
+require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'swift'",
+              'main pushes do not always reach full native tests')
+swift = daily_steps.find { |step| step['if'] == "steps.scope.outputs.kind == 'swift'" }.fetch('run')
+require_check(swift.include?('cargo build') && swift.include?('--exclude cch-guestd') &&
+              swift.include?('with-case-sensitive-apfs.sh') && !swift.match?(/cargo (clippy|test)/),
+              'Swift-only checks must build host Rust and run only Swift tests')
+shell_tests = daily_steps.find { |step| step['name'] == 'Run shell tests' }
+require_check(shell_tests.fetch('if') == "steps.scope.outputs.kind != 'docs'", 'docs needlessly run shell tests')
 require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('Swatinem/rust-cache@') }, 'Rust cache is missing')
 %w[app cli].each do |package|
   require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('actions/cache@') && step.dig('with', 'path') == "#{package}/.build" }, "#{package}/.build has no cache")
@@ -30,7 +52,43 @@ require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
 require_check(scheduled_commands.include?('scripts/select-latest-xcode.sh') && scheduled_commands.include?('scripts/ci-native.sh build'), 'latest Xcode compile job is missing')
 require_check(scheduled_commands.include?('scripts/check-runtime-sources.py app/Resources/runtime-manifest.json'), 'runtime source verification is missing')
-puts 'ci-workflows: macOS arm64 push checks, per-package caches, latest Xcode and weekly runtime verification passed'
+
+Dir.mktmpdir do |repo|
+  Dir.chdir(repo) do
+    def git(*args)
+      output, status = Open3.capture2('git', *args)
+      require_check(status.success?, "fixture git #{args.first} failed")
+      output.strip
+    end
+    def add(path)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, "fixture\n")
+      git('add', '--', path)
+      git('commit', '-qm', 'change path')
+      git('rev-parse', 'HEAD')
+    end
+    git('init', '-q')
+    git('config', 'user.name', 'Fixture')
+    git('config', 'user.email', 'fixture')
+    origin = add('README.md')
+    base = add('rust/base-only.rs')
+    {
+      "docs/中文\n名称.md" => 'docs', 'docs/screenshots/product.png' => 'docs',
+      'docs/releases/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'README.en.md' => 'full',
+      'app/Sources/CCHCore/Core.swift' => 'swift', 'cli/Tests/CLITests.swift' => 'swift',
+      'app/Package.swift' => 'full', 'rust/other.rs' => 'full', 'unknown.txt' => 'full',
+    }.each do |path, expected|
+      git('checkout', '--quiet', '--detach', origin)
+      head = add(path)
+      output = File.join(repo, 'scope.txt')
+      File.write(output, '')
+      _, status = Open3.capture2({'PR_BASE' => base, 'PR_HEAD' => head, 'GITHUB_OUTPUT' => output},
+                                'bash', '-e', '-c', scope.first.fetch('run'))
+      require_check(status.success? && File.read(output).strip == "kind=#{expected}", "wrong scope for #{path.inspect}")
+    end
+  end
+end
+puts 'ci-workflows: required checks, PR path scopes, main push checks, caches and scheduled verification passed'
 RUBY
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT

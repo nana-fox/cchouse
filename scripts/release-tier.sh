@@ -3,19 +3,71 @@
 set -euo pipefail
 exec python3 -I - "$@" <<'PY'
 import argparse
+from fnmatch import fnmatchcase
 import json
+import plistlib
 import re
 import subprocess
+import sys
+from xml.parsers.expat import ExpatError
 
 parser = argparse.ArgumentParser(description="Classify a candidate against the last public cchouse release.")
 parser.add_argument("--head", default="HEAD")
-parser.add_argument("--tier", choices=["heavy"])
+parser.add_argument("--tier", choices=["heavy", "light"])
+parser.add_argument("--reason")
 args = parser.parse_args()
+if args.tier == "light":
+    if not args.reason or not args.reason.strip() or len(args.reason.splitlines()) != 1 or args.reason.endswith(("\n", "\r")):
+        parser.error("--tier light requires a non-empty single-line --reason")
+elif args.reason is not None:
+    parser.error("--reason requires --tier light")
 result = {"tier": "heavy", "reason": "", "previous_tag": None, "previous_commit": None}
 
 
 def command(*argv):
     return subprocess.check_output(argv, timeout=30, stderr=subprocess.DEVNULL)
+
+
+HARD_PATHS = (
+    "rust/*", "guest-image/*", "app/Sources/CCHCore/*", "app/Sources/CCHGateway*",
+    "app/Sources/cchouse/*", "app/Sources/CCHouseKit/UI/NodeSheet.swift",
+    "app/Sources/CCHouseKit/UI/BackupSheets.swift", "app/scripts/*", "cli/Sources/*",
+    "cli/scripts/*", "app/Package.swift", "cli/Package.swift", "app/Resources/Packages.gz",
+    ".github/workflows/*", "scripts/release*", "scripts/dmg-package.sh", "scripts/build-app*",
+    "scripts/privacy-audit*", "scripts/m1-gate*", "scripts/ci-native.sh", "install.sh",
+)
+HARD_NAMES = {"runtime-manifest.json", "cchouse.entitlements", "Package.resolved", "Cargo.lock"}
+INFO_PLIST = "app/Resources/Info.plist"
+
+
+class UniquePlistDict(dict):
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError("duplicate plist key")
+        super().__setitem__(key, value)
+
+
+def version_only(base, head):
+    try:
+        def nonversion_fields(revision):
+            fields = plistlib.loads(command("git", "show", f"{revision}:{INFO_PLIST}"), dict_type=UniquePlistDict)
+            for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+                if not isinstance(fields.pop(key), str):
+                    raise ValueError("invalid version field")
+            return plistlib.dumps(fields, fmt=plistlib.FMT_BINARY)
+
+        return nonversion_fields(base) == nonversion_fields(head)
+    except (ValueError, KeyError, AttributeError, TypeError, ExpatError, plistlib.InvalidFileException,
+            subprocess.SubprocessError):
+        return False
+
+
+def hard_path(path, base, head):
+    if path == INFO_PLIST:
+        return not version_only(base, head)
+    if path.startswith("app/Sources/CCHouseKit/") and not path.startswith("app/Sources/CCHouseKit/UI/"):
+        return True
+    return path.rsplit("/", 1)[-1] in HARD_NAMES or any(fnmatchcase(path, rule) for rule in HARD_PATHS)
 
 
 def classify():
@@ -29,7 +81,8 @@ def classify():
         '[.published_at, $tag, '
         '(if ($images | length) == 1 and $images[0].state == "uploaded" and $images[0].size > 0 '
         'then ($images[0].digest // "-") else "-" end), '
-        '(if ($commits | length) == 1 then $commits[0] else "-" end)] | @tsv',
+        '(if ($commits | length) == 0 then "-" elif ($commits | length) == 1 '
+        'then $commits[0] else "ambiguous" end)] | @tsv',
     ).decode().splitlines()
     if not published:
         return "no public release baseline"
@@ -53,8 +106,12 @@ def classify():
     local_ref = command("git", "rev-parse", "--verify", ref).strip()
     if command("git", "ls-remote", "--exit-code", "--tags", "--refs", "origin", ref).strip() != local_ref + b"\t" + ref.encode():
         return "local tag disagrees with the public remote"
+    if command("git", "cat-file", "-t", local_ref).strip() != b"tag":
+        return "public release tag is not annotated"
     base = command("git", "rev-parse", "--verify", f"{ref}^{{commit}}").strip().decode()
-    if base != published_commit:
+    tag_commits = re.findall(rb"(?m)^cchouse-release-cch-release\.[A-Za-z0-9]{6}-([a-f0-9]{40})$",
+                             command("git", "for-each-ref", "--format=%(contents)", ref))
+    if published_commit not in ("-", base) or (tag_commits and tag_commits != [base.encode()]):
         return "public App release marker disagrees with the tag commit"
     head = command("git", "rev-parse", "--verify", "--end-of-options", f"{args.head}^{{commit}}").strip().decode()
     command("git", "merge-base", "--is-ancestor", base, head)
@@ -66,28 +123,34 @@ def classify():
     fields = raw.split(b"\0")[:-1]
     if not fields:
         return "no changed paths since the public release"
-    if any(fields[i].split()[0:2] != [b":100644", b"100644"] or fields[i].split()[-1] != b"M"
-           for i in range(0, len(fields), 2)):
-        return "new, deleted, renamed or non-regular path in the diff"
-
     allowlist = "scripts/release-tier-allowlist.txt"
-    paths = fields[1::2]
-    if allowlist.encode() in paths:
-        return "allowlist changed"
-    allowed = {line for line in command("git", "show", f"{head}:{allowlist}").splitlines()
-               if line and not line.startswith(b"#")}
-    outside = [path.decode("utf-8", "backslashreplace") for path in paths if path not in allowed]
-    if outside:
-        return f"{len(outside)} path(s) outside the allowlist, including {outside[0]}"
+    paths = [path.decode() for path in fields[1::2]]
+    for metadata, path in zip(fields[::2], paths):
+        if hard_path(path, base, head):
+            return f"hard release boundary: {path!r}"
+        old, new = metadata[1:].split()[:2]
+        modes = {old, new} - {b"000000"}
+        if modes != {b"100644"} and not (modes == {b"100755"} and path.startswith("scripts/tests/")):
+            return f"non-regular path or unsupported mode in the diff: {path!r}"
+    allowed = [line for line in command("git", "show", f"{head}:{allowlist}").decode().splitlines()
+               if line and not line.startswith("#")]
+    outside = [path for path in paths if not any(fnmatchcase(path, rule) for rule in allowed)]
     if args.tier == "heavy":
         return "operator required heavy"
+    if args.tier == "light":
+        result["tier"] = "light"
+        return f"maintainer override: {args.reason}"
+    if outside:
+        return f"{len(outside)} path(s) outside the allowlist, including {outside[0]!r}"
     result["tier"] = "light"
-    return f"all {len(paths)} modified paths match the allowlist"
+    return f"all {len(paths)} changed paths match the allowlist"
 
 
 try:
     result["reason"] = classify()
 except (OSError, ValueError, subprocess.SubprocessError):
     result["reason"] = "could not verify the public release baseline or its complete diff"
+if args.tier == "light" and result["tier"] == "heavy":
+    sys.exit(f"release tier: cannot override heavy ({result['reason']})")
 print(json.dumps(result, ensure_ascii=True))
 PY

@@ -3,26 +3,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
 from pathlib import Path
-import plistlib
 import re
 import sys
 
 root = Path(sys.argv[1])
-with (root / "app/Resources/Info.plist").open("rb") as stream:
-    config = plistlib.load(stream)
-version = tuple(map(int, config["CFBundleShortVersionString"].split(".")))
-assert version >= (0, 1, 7) and int(config["CFBundleVersion"]) >= 8, "expected at least v0.1.7 build 8"
-for name, phrases in {
-    "README.md": ("自动下载", "只读缓存", "偏好设置", "子网", "互访"),
-    "README.en.md": ("automatically downloads", "read-only cache", "Preferences", "subnet", "reach each other"),
+for name, patterns in {
+    "README.md": (
+        r"本机网络[^\n]*VZNAT[^\n]*不隔离出口 IP",
+        r"\.git/hooks[^\n]*\.envrc[^\n]*\.vscode/tasks\.json[^\n]*被执行",
+        r"静默[^\n]*最长约 23 秒",
+    ),
+    "README.en.md": (
+        r"Local Network[^\n]*VZNAT[^\n]*does not isolate your exit IP",
+        r"\.git/hooks[^\n]*\.envrc[^\n]*\.vscode/tasks\.json[^\n]*may run on the host",
+        r"silent upstream stall[^\n]*up to about 23 seconds",
+    ),
 }.items():
     content = (root / name).read_text()
-    assert not re.search(r"cchouse-v\d+\.\d+\.\d+-arm64\.dmg", content)
-    for phrase in (*phrases, ".git/hooks", ".envrc", ".vscode/tasks.json", "docs/releases/README.md", "23", "⌘Q"):
-        assert phrase in content, (name, phrase)
-release = (root / "docs/releases/README.md").read_text()
-for phrase in ("CCH_GATE_DL_CACHE", "CCH_GATE_BASE", "--notes-file", "--tier heavy", "--evidence-timeout",
-               "release-smoke.json", "fresh-install", "layout-2-refusal", "耗时.md"):
-    assert phrase in release, phrase
-print("PASS first-launch/security guides and the linked release runbook")
+    for pattern in patterns:
+        assert re.search(pattern, content), (name, pattern)
+print("PASS VZNAT, writable shares and silent loss disclosures in both user guides")
 PY

@@ -25,6 +25,7 @@
 #                   node's known exit; otherwise L1's probe-exit result is the expectation). Required for
 #                   L1 positive / L2 egress (missing → BLOCKED, non-zero exit).
 #   CCH_GATE_BASE   optional layout 3 public disk directory (raw, EFI and manifest), APFS cloned.
+#                   Defaults to the verified disk ID cache in ~/Library/Caches/cchouse-gate/base/.
 #   CCH_GATE_DL_CACHE  optional layout 3 downloads/ directory. Verified files are APFS cloned before cold setup.
 #   Without either seed, the isolated App downloads and installs the runtime normally.
 #   CCH_GATE_DMG    final candidate DMG to mount read-only (L2 only, no local App build).
@@ -76,6 +77,7 @@ safe_rm_work() { # deletes WORK only if it still is exactly our temp dir
 
 CALLER_TMP="${TMPDIR:-/tmp}"
 REPORT_DIR="${CCH_GATE_REPORT_DIR:-$CALLER_TMP/cch-gate-reports}"
+caller_home="${CCHOUSE_HOME:-}"
 CCHOUSE_HOME="$WORK/home"   # exported only inside L2 (unit tests resolve the default root themselves)
 ACCT="gate01"        # fixed_node
 ACCT_OFF="gate02"    # offline
@@ -378,6 +380,85 @@ seed_base() {
     cp -c "$base/$f" "$home/base/$f" || return 1
   done
 }
+
+safe_base_path() {
+  local dir="$1" real_home
+  case "$dir/" in *"Application Support/cchouse"*|*cchouse-cli*) return 1 ;; esac
+  if [ -n "$caller_home" ] && real_home="$(cd "$caller_home" 2>/dev/null && pwd -P)"; then
+    case "$dir/" in "$real_home/"*) return 1 ;; esac
+  fi
+  while [ "$dir" != / ]; do
+    if [ -e "$dir/layout-version" ] || [ -L "$dir/layout-version" ] ||
+       [ -d "$dir/accounts" ] || [ -d "$dir/secrets" ]; then
+      return 1
+    fi
+    dir="$(dirname "$dir")"
+  done
+}
+
+verify_base() {
+  local base="$1" expected_id="$2" expected_version="$3" media efi_sha
+  if [ ! -f "$base/manifest.json" ] || [ -L "$base/manifest.json" ] ||
+     ! "$WORK/gate-manifest" "$base/manifest.json" >"$WORK/base-metadata.json" 2>"$WORK/manifest.out"; then
+    BASE_VALIDATION_ERROR="公共盘 manifest 无效，请使用当前 App 生成的运行环境"
+    return 1
+  fi
+  for media in debian13-arm64.raw debian13-arm64.efi; do
+    [ -f "$base/$media" ] && [ ! -L "$base/$media" ] || { BASE_VALIDATION_ERROR="缺少公共盘文件"; return 1; }
+  done
+  BASE_VERSION="$(jget base_version <"$WORK/base-metadata.json")"
+  BASE_DISK_SHA="$(jget base_disk_sha256 <"$WORK/base-metadata.json")"
+  DISK_ID="$(jget disk_id <"$WORK/base-metadata.json")"
+  efi_sha="$(jget base_efi_sha256 <"$WORK/base-metadata.json")"
+  if [ -n "$expected_id" ] && { [ "$DISK_ID" != "$expected_id" ] || [ "$BASE_VERSION" != "$expected_version" ]; }; then
+    BASE_VALIDATION_ERROR="公共盘与候选 App 的运行环境清单不符"
+    return 1
+  fi
+  if [ "$(shasum -a 256 <"$base/debian13-arm64.raw" | awk '{print $1}')" != "$BASE_DISK_SHA" ] ||
+     [ "$(shasum -a 256 <"$base/debian13-arm64.efi" | awk '{print $1}')" != "$efi_sha" ]; then
+    BASE_VALIDATION_ERROR="公共盘 raw 或 EFI SHA-256 不匹配"
+    return 1
+  fi
+}
+
+gate_cache_home() {
+  (cd "$HOME" && pwd -P)
+}
+
+cache_base() {
+  # Stage only the three verified base files and publish the directory atomically.
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+source, parent = map(Path, sys.argv[1:3])
+disk_id = sys.argv[3]
+for part in ("Library", "Caches", "cchouse-gate", "base"):
+    parent /= part
+    parent.mkdir(exist_ok=True, mode=0o700)
+    if parent.is_symlink() or not parent.is_dir() or (parent / "layout-version").exists():
+        sys.exit("unsafe L2 cache directory")
+    if part in ("cchouse-gate", "base") and (parent.stat().st_uid != os.getuid() or parent.stat().st_mode & 0o077):
+        sys.exit("L2 cache directory must be private")
+
+target = parent / disk_id
+if not target.exists() and not target.is_symlink():
+    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=parent) as work:
+        staged = Path(work) / "base"
+        staged.mkdir(mode=0o700)
+        for name in ("debian13-arm64.raw", "debian13-arm64.efi", "manifest.json"):
+            subprocess.run(["cp", "-c", source / name, staged / name], check=True)
+        try:
+            staged.rename(target)
+        except OSError:
+            if not target.is_dir() or target.is_symlink():
+                raise
+PY
+}
+
 seed_account() { # seed_account ACCT MODE (clone of the temporary base)
   local acct="$1" mode="$2" dir="$CCHOUSE_HOME/accounts/$1"
   mkdir -p "$dir/logs" || return 1
@@ -477,7 +558,8 @@ host_exit_ip() {
 
 run_l2() {
   section "L2 · 真 gateway + VM + guestd + cch + VirtioFS + 剪贴板（无头）"
-  local base="${CCH_GATE_BASE:-}" pinned="" claude_version
+  local base="${CCH_GATE_BASE:-}" pinned="" claude_version="" expected_id="" expected_version="" cache=""
+  local BASE_VALIDATION_ERROR=""
   if [ -n "${CCH_GATE_DMG:-}" ]; then
     [ "$LEVELS" = L2 ] && [ -f "$CCH_GATE_DMG" ] || { fail "CCH_GATE_DMG 只用于 L2 且必须是镜像文件"; return; }
     DMG_SHA="$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" || { fail "无法计算候选镜像 SHA-256"; return; }
@@ -499,48 +581,59 @@ run_l2() {
     log "- 候选 DMG SHA-256：$DMG_SHA"
     pinned="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$APP")" ||
       { fail "候选 App 的运行环境清单或 guestd 校验失败"; return; }
+    expected_id="$(jget disk_id <<<"$pinned")"
+    expected_version="$(jget version <<<"$pinned")"
+    GUESTD_COMMIT="$(jget guestd_commit <<<"$pinned")"
+    log "- guestd 提交：$GUESTD_COMMIT"
   fi
   [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 App（先跑 L0）"; return; }
-  if [ -n "$base" ]; then
-    base="$(cd "$base" && pwd -P)" || { fail "CCH_GATE_BASE 目录不存在"; return; }
-    case "$base" in *"Application Support/cchouse"*|*cchouse-cli*) fail "CCH_GATE_BASE 不能指向 cchouse 数据目录或其备份"; return ;; esac
-  else
-    if ! prepare_host_claude "" >"$WORK/claude-version"; then
-      fail "App 未通过宿主首启流程准备运行环境与 Claude Code"
-      return
-    fi
-    base="$WORK/cache-prep-home/base"
-    claude_version="$(cat "$WORK/claude-version")"
-    pass "App 通过宿主首启流程准备运行环境与 Claude Code"
-  fi
   export CCHOUSE_HOME
   if ! swiftc -warnings-as-errors "$ROOT/app/Sources/CCHCore/BaseManifest.swift" "$ROOT/scripts/m1-gate-manifest.swift" \
        -o "$WORK/gate-manifest" >"$WORK/manifest-build.out" 2>&1; then
     fail "无法编译公共盘清单解析器"
     return
   fi
-  if ! "$WORK/gate-manifest" "$base/manifest.json" >"$WORK/base-metadata.json" 2>"$WORK/manifest.out"; then
-    fail "公共盘 manifest 无效，请使用当前 App 生成的运行环境"
-    return
-  fi
-  for media in debian13-arm64.raw debian13-arm64.efi; do
-    [ -f "$base/$media" ] && [ ! -L "$base/$media" ] || { fail "缺少公共盘文件"; return; }
-  done
-  local efi_sha
-  BASE_VERSION="$(jget base_version <"$WORK/base-metadata.json")"
-  BASE_DISK_SHA="$(jget base_disk_sha256 <"$WORK/base-metadata.json")"
-  DISK_ID="$(jget disk_id <"$WORK/base-metadata.json")"
-  efi_sha="$(jget base_efi_sha256 <"$WORK/base-metadata.json")"
-  if [ "$(shasum -a 256 <"$base/debian13-arm64.raw" | awk '{print $1}')" != "$BASE_DISK_SHA" ] ||
-     [ "$(shasum -a 256 <"$base/debian13-arm64.efi" | awk '{print $1}')" != "$efi_sha" ]; then
-    fail "公共盘 raw 或 EFI SHA-256 不匹配"; return
-  fi
-  if [ -n "$pinned" ]; then
-    if [ "$DISK_ID" != "$(jget disk_id <<<"$pinned")" ] || [ "$BASE_VERSION" != "$(jget version <<<"$pinned")" ]; then
-      fail "公共盘与候选 App 的运行环境清单不符"; return
+  if [ -n "$base" ]; then
+    base="$(cd "$base" && pwd -P)" || { fail "CCH_GATE_BASE 目录不存在"; return; }
+    safe_base_path "$base" || { fail "CCH_GATE_BASE 不能指向 cchouse 数据目录或其备份"; return; }
+    verify_base "$base" "$expected_id" "$expected_version" || { fail "$BASE_VALIDATION_ERROR"; return; }
+  else
+    if [ -z "$pinned" ]; then
+      local manifest="$APP/Contents/Resources/runtime-manifest.json"
+      expected_id="$(jget disk_id <"$manifest")"
+      expected_version="$(jget manifest_version <"$manifest")"
     fi
-    GUESTD_COMMIT="$(jget guestd_commit <<<"$pinned")"
-    log "- guestd 提交：$GUESTD_COMMIT"
+    if ! [[ "$expected_id" =~ ^[a-f0-9]{64}$ ]] || [ -z "$expected_version" ]; then
+      fail "App 运行环境清单缺少有效的公共盘标识"; return
+    fi
+    local cache_home
+    if cache_home="$(gate_cache_home)"; then
+      cache="$cache_home/Library/Caches/cchouse-gate/base/$expected_id"
+    fi
+    if [ -n "$cache" ] && [ -d "$cache" ] && [ ! -L "$cache" ] &&
+       [ "$(stat -f '%Lp:%u' "$cache")" = "700:$(id -u)" ]; then
+      local cached
+      if cached="$(cd "$cache" && pwd -P)" && [ "$cached" = "$cache" ] && safe_base_path "$cached" &&
+         verify_base "$cached" "$expected_id" "$expected_version"; then
+        base="$cached"
+        pass "使用已校验的 L2 公共盘缓存"
+      else
+        log "- L2 公共盘缓存不可用，回退到宿主首启准备"
+      fi
+    fi
+    if [ -z "$base" ]; then
+      if ! prepare_host_claude "" >"$WORK/claude-version"; then
+        fail "App 未通过宿主首启流程准备运行环境与 Claude Code"; return
+      fi
+      base="$WORK/cache-prep-home/base"
+      claude_version="$(cat "$WORK/claude-version")"
+      verify_base "$base" "$expected_id" "$expected_version" || { fail "$BASE_VALIDATION_ERROR"; return; }
+      pass "App 通过宿主首启流程准备运行环境与 Claude Code"
+      if [ -n "$cache" ] && ! { safe_base_path "$cache" &&
+         cache_base "$base" "$cache_home" "$expected_id" >"$WORK/base-cache.out" 2>&1; }; then
+        log "- 无法保存 L2 公共盘缓存，本轮继续使用已校验的首启产物"
+      fi
+    fi
   fi
   log "- 运行环境 disk_id：$DISK_ID"
   log "- 公共盘 SHA-256：$BASE_DISK_SHA"
