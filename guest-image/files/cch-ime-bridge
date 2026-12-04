@@ -31,6 +31,7 @@ MAX_CLIENTS = 4
 MAX_GENERATION = (1 << 64) - 1
 FOCUS_CHANGED = "IME focus changed"
 DEFAULT_COMMIT_SETTLE_MS = 25
+MAX_COMMIT_SETTLE_MS = 250
 
 
 class ProtocolError(Exception):
@@ -86,6 +87,8 @@ def dispatch_on_main(
     try:
         return result.result(timeout=start_timeout)
     except TimeoutError:
+        if result.done():
+            return result.result(timeout=0)
         with lock:
             if not started:
                 result.cancel()
@@ -99,6 +102,8 @@ def dispatch_on_main(
             try:
                 return result.result(timeout=0.05)
             except TimeoutError:
+                if result.done():
+                    return result.result(timeout=0)
                 if stop_event.is_set():
                     raise ProtocolError("IME bridge shutting down") from None
 
@@ -190,7 +195,7 @@ class BridgeController:
         self._engine: ImeEngineAdapter | None = None
         self._on_state_change = None
         self._dispatch = dispatch
-        self._commit_settle_ms = commit_settle_ms
+        self._commit_settle_ms = min(MAX_COMMIT_SETTLE_MS, max(0, commit_settle_ms))
 
     def set_on_state_change(self, callback: Any) -> None:
         with self._lock:
@@ -590,7 +595,10 @@ def run_ibus_bridge() -> int:
     loop = GLib.MainLoop()
 
     try:
-        commit_settle_ms = max(0, int(os.getenv("CCH_IME_COMMIT_SETTLE_MS", str(DEFAULT_COMMIT_SETTLE_MS))))
+        commit_settle_ms = min(
+            MAX_COMMIT_SETTLE_MS,
+            max(0, int(os.getenv("CCH_IME_COMMIT_SETTLE_MS", str(DEFAULT_COMMIT_SETTLE_MS)))),
+        )
     except ValueError:
         commit_settle_ms = DEFAULT_COMMIT_SETTLE_MS
     stop_event = threading.Event()

@@ -276,6 +276,35 @@ class DispatchTests(unittest.TestCase):
                 glib, lambda: True, settle_ms=25, start_timeout=0, stop_event=stop_event
             )
 
+    def test_callback_timeout_error_propagates_without_spinning(self):
+        class SyncGLib(FakeGLib):
+            def idle_add(self, callback):
+                self.idle_callback = callback
+                callback()
+                return 1
+
+        glib = SyncGLib()
+
+        def fail_timeout():
+            raise bridge.TimeoutError("dbus timed out")
+
+        with self.assertRaisesRegex(bridge.TimeoutError, "dbus timed out"):
+            bridge.dispatch_on_main(glib, fail_timeout, start_timeout=1.5)
+
+        stop_event = threading.Event()
+        timer = threading.Timer(0.2, stop_event.set)
+        timer.daemon = True
+        timer.start()
+        try:
+            with self.assertRaisesRegex(bridge.TimeoutError, "dbus timed out"):
+                bridge.dispatch_on_main(glib, fail_timeout, start_timeout=0, stop_event=stop_event)
+        finally:
+            timer.cancel()
+
+    def test_commit_settle_ms_is_clamped_within_rpc_budget(self):
+        self.assertEqual(bridge.BridgeController(commit_settle_ms=2500)._commit_settle_ms, bridge.MAX_COMMIT_SETTLE_MS)
+        self.assertEqual(bridge.BridgeController(commit_settle_ms=-10)._commit_settle_ms, 0)
+
 
 class SocketTests(unittest.TestCase):
     def connect(self, server):
