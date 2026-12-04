@@ -42,6 +42,11 @@ final class ClaudeCache: ObservableObject {
         installedVersion = ClaudeCacheStorage.current(in: paths)
     }
 
+    func installPinned(_ artifact: PreparedClaudeComponent, manifest: ClaudeCodePinned) async throws {
+        defer { refresh() }
+        try await ClaudeCacheStorage.installPinned(artifact, manifest: manifest, in: paths)
+    }
+
     func ensureLatest(forceCheck: Bool = true, onDone: ((Bool) -> Void)? = nil) {
         if let onDone { completions.append(onDone) }
         guard work == nil else { return }
@@ -238,6 +243,11 @@ enum ClaudeCacheStorage {
     }
 
     fileprivate static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths) throws {
+        try publish(staged, artifact: artifact, version: version, in: paths, preservingNewerVersion: false)
+    }
+
+    private static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths,
+                                preservingNewerVersion: Bool) throws {
         let binary = staged.appendingPathComponent("claude")
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
         try FileOps.writeAtomically(JSONEncoder().encode(artifact), to: staged.appendingPathComponent("manifest.json"))
@@ -253,6 +263,11 @@ enum ClaudeCacheStorage {
         }
         try Task.checkCancellation()
         let previous = current(in: paths)
+        if preservingNewerVersion, let previous {
+            if numericVersion(version).lexicographicallyPrecedes(numericVersion(previous)) { return }
+            if previous == version, receipt(for: version, in: paths) == artifact,
+               try matches(artifact, version: version, in: paths) { return }
+        }
         let destination = directory(for: version, in: paths)
         let existing = attributes(destination)
         if let existing, existing[.type] as? FileAttributeType != .typeDirectory {
@@ -287,6 +302,66 @@ enum ClaudeCacheStorage {
         let keep = previous.flatMap { version in older.first { $0.0.lastPathComponent == version } }
             ?? older.max { $0.1 < $1.1 }
         for (url, _) in older where url != keep?.0 { try? fm.removeItem(at: url) }
+    }
+
+    private static func numericVersion(_ version: String) -> [Int] {
+        String(version.prefix { $0 != "-" }).split(separator: ".").compactMap { Int($0) }
+    }
+
+    static func installPinned(_ prepared: PreparedClaudeComponent, manifest: ClaudeCodePinned, in paths: CCHPaths) async throws {
+        try Task.checkCancellation()
+        guard validVersion(manifest.version) else { throw ClaudeCacheError.invalidVersion }
+        let raw = try pinnedArtifact(size: manifest.rawSizeBytes, hash: manifest.rawSHA256)
+        try prepareVersions(in: paths)
+        let workspace = paths.claudeCacheDir.appendingPathComponent(".install-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: workspace) }
+        let staged = workspace.appendingPathComponent("release", isDirectory: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: false)
+        let binary = staged.appendingPathComponent("claude")
+        switch prepared {
+        case .zst(let url):
+            let compressed = try pinnedArtifact(size: manifest.zstSizeBytes, hash: manifest.zstSHA256)
+            let input = try pinnedInput(url, expected: compressed)
+            defer { try? input.close() }
+            // Revalidate the archive through the same descriptor before handing bytes to zstd.
+            var digest = ClaudeDigest(expected: compressed)
+            try ClaudeCacheInstaller.readChunks(input) { try digest.consume($0) }
+            try digest.verify()
+            try input.seek(toOffset: 0)
+            try ClaudeCacheInstaller.decompress(input, to: binary, expected: raw)
+        case .raw(let url):
+            let input = try pinnedInput(url, expected: raw)
+            defer { try? input.close() }
+            let output = try ClaudeCacheInstaller.outputFile(binary)
+            defer { try? output.close() }
+            var digest = ClaudeDigest(expected: raw)
+            try ClaudeCacheInstaller.readChunks(input) { data in
+                try digest.consume(data)
+                try output.write(contentsOf: data)
+            }
+            try digest.verify()
+            try output.synchronize()
+        }
+        try publish(staged, artifact: raw, version: manifest.version, in: paths, preservingNewerVersion: true)
+    }
+
+    private static func pinnedArtifact(size: UInt64, hash: String) throws -> ClaudeArtifact {
+        guard let size = Int64(exactly: size) else { throw ClaudeCacheError.invalidSize }
+        let artifact = ClaudeArtifact(checksum: hash, size: size)
+        guard artifact.isValid else { throw ClaudeCacheError.invalidManifest }
+        return artifact
+    }
+
+    private static func pinnedInput(_ url: URL, expected: ClaudeArtifact) throws -> FileHandle {
+        guard url.isFileURL else { throw ClaudeCacheError.invalidDirectory }
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == expected.size else { throw ClaudeCacheError.invalidSize }
+        return input
     }
 }
 
@@ -398,7 +473,7 @@ private enum ClaudeCacheInstaller {
         }
     }
 
-    private static func outputFile(_ url: URL) throws -> FileHandle {
+    fileprivate static func outputFile(_ url: URL) throws -> FileHandle {
         let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -407,6 +482,10 @@ private enum ClaudeCacheInstaller {
     private static func decompress(_ source: URL, to destination: URL, expected: ClaudeArtifact) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
+        try decompress(input, to: destination, expected: expected)
+    }
+
+    fileprivate static func decompress(_ input: FileHandle, to destination: URL, expected: ClaudeArtifact) throws {
         let output = try outputFile(destination)
         defer { try? output.close() }
         let decoder = try ZstdStream()
