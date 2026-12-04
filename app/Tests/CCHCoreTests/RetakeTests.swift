@@ -118,6 +118,19 @@ final class DataLayoutTests: XCTestCase {
     }
 }
 
+final class RuntimePathsTests: XCTestCase {
+    func testReservedRuntimePathsAreRootedOutsideThePublishedBase() {
+        let root = URL(fileURLWithPath: "/tmp/cchouse-runtime-paths", isDirectory: true)
+        let paths = CCHPaths(root: root)
+        let id = UUID()
+        XCTAssertEqual(paths.downloadsDir.path, root.path + "/downloads")
+        XCTAssertEqual(paths.downloadsSHA256Dir.path, root.path + "/downloads/sha256")
+        XCTAssertEqual(paths.downloadsPartDir.path, root.path + "/downloads/part")
+        XCTAssertEqual(paths.guestBinDir.path, root.path + "/guest-bin")
+        XCTAssertEqual(paths.baseStagingDir(id).path, root.path + "/run/base-staging-" + id.uuidString)
+    }
+}
+
 /// Host → guest clipboard is limited by the encoded NDJSON line, not the raw text (vsock 1024).
 final class ClipboardLineTests: XCTestCase {
     func encodedSize(_ t: String) throws -> Int {

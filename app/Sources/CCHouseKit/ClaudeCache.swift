@@ -150,8 +150,7 @@ enum ClaudeCacheStorage {
     private static let fm = FileManager.default
 
     static func validVersion(_ version: String) -> Bool {
-        version.range(of: #"\A[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[A-Za-z0-9._-]+)?\z"#,
-                      options: .regularExpression) != nil
+        ClaudeCodePinned.isValidVersion(version)
     }
 
     private static func attributes(_ url: URL) -> [FileAttributeKey: Any]? {
