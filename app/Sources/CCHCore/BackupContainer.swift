@@ -376,7 +376,9 @@ public enum BackupContainer {
         guard manifestData.count <= maxJSONMemberBytes,
               (secretData?.count ?? 0) <= maxJSONMemberBytes,
               (claudeInput?.size ?? 0) <= limits.maxEntryBytes,
-              (browserInput?.size ?? 0) <= limits.maxEntryBytes
+              (browserInput?.size ?? 0) <= limits.maxEntryBytes,
+              (claudeInput?.size ?? 0) <= UInt64(UInt32.max),
+              (browserInput?.size ?? 0) <= UInt64(UInt32.max)
         else {
             throw Error.sizeLimitExceeded
         }
@@ -388,10 +390,20 @@ public enum BackupContainer {
             tlvSegments.append(.memory(tag: .secret, data: secretData))
         }
         if let claudeInput {
-            tlvSegments.append(.file(tag: .claudeArchive, fd: claudeInput.fd, byteCount: claudeInput.size))
+            tlvSegments.append(.file(
+                tag: .claudeArchive,
+                fd: claudeInput.fd,
+                byteCount: claudeInput.size,
+                expectedSHA256: claudeInput.sha256
+            ))
         }
         if let browserInput {
-            tlvSegments.append(.file(tag: .browserArchive, fd: browserInput.fd, byteCount: browserInput.size))
+            tlvSegments.append(.file(
+                tag: .browserArchive,
+                fd: browserInput.fd,
+                byteCount: browserInput.size,
+                expectedSHA256: browserInput.sha256
+            ))
         }
 
         let totalPlaintextBytes = tlvSegments.reduce(UInt64(0)) { $0 + 5 + $1.byteCount }
@@ -471,8 +483,9 @@ public enum BackupContainer {
                     offset += take
                     try flushFullChunks()
                 }
-            case .file(_, let fd, let expectedSize):
+            case .file(let tag, let fd, let expectedSize, let expectedSHA256):
                 var remaining = expectedSize
+                var segmentHasher = SHA256()
                 var ioBuf = [UInt8](repeating: 0, count: min(chunkSize, 262_144))
                 while remaining > 0 {
                     let want = Int(min(UInt64(ioBuf.count), remaining))
@@ -483,9 +496,14 @@ public enum BackupContainer {
                     if n <= 0 {
                         throw Error.ioError("读取归档输入提前结束")
                     }
+                    segmentHasher.update(data: ioBuf[0..<n])
                     pending.append(contentsOf: ioBuf[0..<n])
                     remaining -= UInt64(n)
                     try flushFullChunks()
+                }
+                let streamedDigest = segmentHasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard streamedDigest == expectedSHA256 else {
+                    throw Error.digestMismatch(tag == .claudeArchive ? "Claude" : "浏览器")
                 }
             }
         }
@@ -652,19 +670,19 @@ public enum BackupContainer {
 
     private enum TLVInputSegment {
         case memory(tag: TLVTag, data: Data)
-        case file(tag: TLVTag, fd: Int32, byteCount: UInt64)
+        case file(tag: TLVTag, fd: Int32, byteCount: UInt64, expectedSHA256: String)
 
         var tag: TLVTag {
             switch self {
             case .memory(let tag, _): return tag
-            case .file(let tag, _, _): return tag
+            case .file(let tag, _, _, _): return tag
             }
         }
 
         var byteCount: UInt64 {
             switch self {
             case .memory(_, let data): return UInt64(data.count)
-            case .file(_, _, let count): return count
+            case .file(_, _, let count, _): return count
             }
         }
     }

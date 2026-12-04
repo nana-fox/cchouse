@@ -319,6 +319,45 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName).path))
     }
 
+    func testInvalidBrowserArchiveDoesNotPartiallyOverwriteClaudeState() throws {
+        let existingHome = tmpRoot.appendingPathComponent("atomic-both-home", isDirectory: true)
+        let existingProf = existingHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingProf, withIntermediateDirectories: true)
+        let originalClaude = Data("{\"existing\":\"claude\"}".utf8)
+        let originalLocalState = Data("{\"existing\":\"browser\"}".utf8)
+        try originalClaude.write(to: existingHome.appendingPathComponent(".claude.json"))
+        try originalLocalState.write(to: existingProf.appendingPathComponent("Local State"))
+
+        // Valid claude-home.tgz + invalid chromium-profile.tgz
+        let claudeTgz = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        let browserTgz = shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'{"new":"claude"}'
+            ti = tarfile.TarInfo(".claude.json")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [claudeTgz.path])
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'bad'
+            ti = tarfile.TarInfo("../escape")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [browserTgz.path])
+
+        let res = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: true), home: existingHome)
+        XCTAssertEqual(res.code, LogicalStateScripts.unsafeArchive)
+        XCTAssertEqual(try Data(contentsOf: existingHome.appendingPathComponent(".claude.json")), originalClaude)
+        XCTAssertEqual(try Data(contentsOf: existingProf.appendingPathComponent("Local State")), originalLocalState)
+
+        let leftoverStaging = try FileManager.default.contentsOfDirectory(atPath: existingHome.path)
+            .filter { $0.hasPrefix(".cch-restore.") }
+        XCTAssertEqual(leftoverStaging, [])
+    }
+
     func testParseChromiumMajor() {
         XCTAssertEqual(LogicalStateScripts.parseChromiumMajor("131.0.6778.204-1~deb13u1\n"), 131)
         XCTAssertEqual(LogicalStateScripts.parseChromiumMajor("1:135.0.7049.52-1"), 135)

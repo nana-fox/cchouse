@@ -70,12 +70,13 @@ public enum LogicalStateScripts {
         umask 077
         DEST=\(shellQuote(dir))
         INC_BROWSER=\(includeBrowserFlag)
-        STAGE=$(mktemp -d)
+        STAGE=$(mktemp -d "$HOME/.cch-backup.XXXXXX")
+        chmod 0700 "$STAGE"
         trap 'rm -rf "$STAGE"' EXIT
 
         cd "$HOME"
         pack_tgz() {
-          python3 - "$1" "$2" <<'PY'
+          python3 -I - "$1" "$2" <<'PY'
         import os, sys, tarfile
         src_dir, out_tgz = sys.argv[1], sys.argv[2]
         def _fail(_err):
@@ -116,7 +117,7 @@ public enum LogicalStateScripts {
               cp -p "$HOME/.claude.json" "$CLAUDE_STAGE/.claude.json"
             fi
             if [ -d "$HOME/.claude" ]; then
-              python3 - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
+              python3 -I - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
         import os, shutil, sys
         src, dst = sys.argv[1], sys.argv[2]
         def _fail(_err):
@@ -138,7 +139,7 @@ public enum LogicalStateScripts {
             for jf in "$CLAUDE_STAGE/.claude.json" "$CLAUDE_STAGE/.claude/.credentials.json"; do
               if [ -f "$jf" ]; then
                 [ -s "$jf" ] || return 1
-                python3 -m json.tool "$jf" >/dev/null 2>&1 || return 1
+                python3 -I -m json.tool "$jf" >/dev/null 2>&1 || return 1
               fi
             done
             return 0
@@ -177,7 +178,7 @@ public enum LogicalStateScripts {
             fi
           done
 
-          python3 - "$BSTAGE" <<'PY'
+          python3 -I - "$BSTAGE" <<'PY'
         import sqlite3, sys
         base = sys.argv[1]
         checks = [
@@ -203,7 +204,7 @@ public enum LogicalStateScripts {
                 con.close()
         PY
 
-          python3 - "$PROF" "$BSTAGE" <<'PY'
+          python3 -I - "$PROF" "$BSTAGE" <<'PY'
         import os, shutil, sys
         src_root, dst_root = sys.argv[1], sys.argv[2]
         plain_files = [
@@ -283,11 +284,12 @@ public enum LogicalStateScripts {
         DO_BROWSER=\(restoreBrowserFlag)
         CLAUDE_TGZ="$SRC/\(claudeArchiveName)"
         BROWSER_TGZ="$SRC/\(browserArchiveName)"
-        RSTAGE=$(mktemp -d)
+        RSTAGE=$(mktemp -d "$HOME/.cch-restore.XXXXXX")
+        chmod 0700 "$RSTAGE"
         trap 'rm -rf "$RSTAGE"' EXIT
 
         inspect_and_extract() {
-          python3 - "$1" "$2" "$3" "\(maxBytes)" "\(maxEntries)" <<'PY'
+          python3 -I - "$1" "$2" "$3" "\(maxBytes)" "\(maxEntries)" <<'PY'
         import os, posixpath, stat, sys, tarfile
 
         archive_path, target_dir, mode, max_bytes, max_entries = (
@@ -332,7 +334,7 @@ public enum LogicalStateScripts {
         def allowed_claude(rel, is_dir):
             if rel == ".":
                 return is_dir
-            return rel == ".claude.json" or rel == ".claude" or rel.startswith(".claude/")
+            return rel == ".claude.json" or (rel == ".claude" and is_dir) or rel.startswith(".claude/")
 
         def allowed_browser(rel, is_dir):
             if rel == ".":
@@ -400,9 +402,12 @@ public enum LogicalStateScripts {
         }
 
         install_staged_claude() {
-          python3 - "$1" "$2" <<'PY'
+          python3 -I - "$1" "$2" <<'PY'
         import os, shutil, stat, sys
         src_root, dst_root = sys.argv[1], sys.argv[2]
+
+        def _fail(_err):
+            sys.exit(\(verifyFailed))
 
         def check_dest_no_symlink(rel):
             cur = dst_root
@@ -416,7 +421,7 @@ public enum LogicalStateScripts {
                 if idx < len(parts) - 1 and os.path.exists(cur) and not os.path.isdir(cur):
                     sys.exit(\(unsafeSource))
 
-        for root, dirs, files in os.walk(src_root, followlinks=False):
+        for root, dirs, files in os.walk(src_root, followlinks=False, onerror=_fail):
             rel_dir = os.path.relpath(root, src_root)
             if rel_dir != ".":
                 check_dest_no_symlink(rel_dir)
@@ -430,7 +435,7 @@ public enum LogicalStateScripts {
                 if os.path.isdir(target_file):
                     sys.exit(\(unsafeSource))
 
-        for root, dirs, files in os.walk(src_root, followlinks=False):
+        for root, dirs, files in os.walk(src_root, followlinks=False, onerror=_fail):
             rel_dir = os.path.relpath(root, src_root)
             target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
             os.makedirs(target_dir, mode=0o700, exist_ok=True)
@@ -456,26 +461,30 @@ public enum LogicalStateScripts {
         }
 
         DID_WORK=0
+        HAVE_CLAUDE_STAGE=0
+        HAVE_BROWSER_STAGE=0
+        CLAUDE_STAGE="$RSTAGE/claude"
+        BROWSER_STAGE="$RSTAGE/chromium"
+        PROF="$HOME/.config/chromium"
+
         if [ -e "$CLAUDE_TGZ" ]; then
           DID_WORK=1
-          CLAUDE_STAGE="$RSTAGE/claude"
+          HAVE_CLAUDE_STAGE=1
           inspect_and_extract "$CLAUDE_TGZ" "$CLAUDE_STAGE" "claude"
           for cf in "$CLAUDE_STAGE/.claude.json" "$CLAUDE_STAGE/.claude/.credentials.json"; do
             if [ -e "$cf" ]; then
               if [ -L "$cf" ] || [ ! -f "$cf" ] || [ ! -s "$cf" ] || [ ! -r "$cf" ]; then
                 exit \(verifyFailed)
               fi
-              python3 -m json.tool "$cf" >/dev/null 2>&1 || exit \(verifyFailed)
+              python3 -I -m json.tool "$cf" >/dev/null 2>&1 || exit \(verifyFailed)
             fi
           done
-          install_staged_claude "$CLAUDE_STAGE" "$HOME"
         fi
 
         if [ "$DO_BROWSER" = "1" ] && [ -e "$BROWSER_TGZ" ]; then
           DID_WORK=1
-          PROF="$HOME/.config/chromium"
+          HAVE_BROWSER_STAGE=1
           if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeSource); fi
-          BROWSER_STAGE="$RSTAGE/chromium"
           inspect_and_extract "$BROWSER_TGZ" "$BROWSER_STAGE" "browser"
           rm -f "$BROWSER_STAGE/SingletonLock" "$BROWSER_STAGE/SingletonSocket" "$BROWSER_STAGE/SingletonCookie" "$BROWSER_STAGE/RunningChromeVersion" "$BROWSER_STAGE/lockfile"
           for rel in "Default/Network/Cookies" "Default/Cookies" "Default/Login Data" "Default/Login Data For Account" "Default/Web Data"; do
@@ -488,16 +497,31 @@ public enum LogicalStateScripts {
               [ "$qc" = "ok" ] || exit \(verifyFailed)
             fi
           done
-          mkdir -p "$HOME/.config"
-          chmod 0700 "$HOME/.config"
-          if [ -e "$PROF" ]; then
-            mv "$PROF" "$RSTAGE/old-chromium"
-          fi
-          mv "$BROWSER_STAGE" "$PROF"
-          chmod 0700 "$PROF"
         fi
 
         [ "$DID_WORK" = "1" ] || exit \(unsafeArchive)
+
+        if [ "$HAVE_CLAUDE_STAGE" = "1" ]; then
+          install_staged_claude "$CLAUDE_STAGE" "$HOME"
+        fi
+
+        if [ "$HAVE_BROWSER_STAGE" = "1" ]; then
+          if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeSource); fi
+          mkdir -p "$HOME/.config"
+          chmod 0700 "$HOME/.config"
+          HAD_OLD_PROF=0
+          if [ -e "$PROF" ]; then
+            mv "$PROF" "$RSTAGE/old-chromium"
+            HAD_OLD_PROF=1
+          fi
+          if ! mv "$BROWSER_STAGE" "$PROF"; then
+            if [ "$HAD_OLD_PROF" = "1" ] && [ -e "$RSTAGE/old-chromium" ] && [ ! -e "$PROF" ]; then
+              mv "$RSTAGE/old-chromium" "$PROF" || true
+            fi
+            exit \(verifyFailed)
+          fi
+          chmod 0700 "$PROF"
+        fi
         sync
         """]
     }
