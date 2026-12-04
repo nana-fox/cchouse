@@ -118,6 +118,45 @@ refuses 'a missing release root in NFD' "$(nfd "$official")"
 refuses 'a missing release root, case-folded' "$fake/library/application support/CCHOUSE/x"
 [ ! -e "$official" ] && ok 'refusals create no release root' || bad 'a refusal created the release root'
 
+# Dangling symlinks are checked where they lead, and the default dev root may not be a link to the release root.
+ln -s "$official" "$work/links/dangling"
+refuses 'a dangling link to the missing release root' "$work/links/dangling"
+ln -s "$official" "$dev"
+if run > "$work/out" 2>&1; then bad 'accepted a default dev root linked to the missing release root'
+elif grep -q 'refusing' "$work/out"; then ok 'refuses a default dev root linked to the missing release root'
+else bad "wrong error for a linked default dev root: $(cat "$work/out")"; fi
+rm -f "$dev"
+make_official "$disk_id"
+before_aliases="$(cd "$official" && find . | sort)"
+ln -s "$official/new" "$work/links/dangling-in"
+refuses 'a dangling link into the release root' "$work/links/dangling-in"
+ln -s "$official" "$dev"
+if run > "$work/out" 2>&1; then bad 'accepted a default dev root linked to the release root'
+elif grep -q 'refusing' "$work/out"; then ok 'refuses a default dev root linked to the release root'
+else bad "wrong error for a linked default dev root: $(cat "$work/out")"; fi
+rm -f "$dev"
+# $(...) drops trailing newlines: the guard must refuse control characters rather than approve one spelling.
+refuses 'a trailing newline' "$official"$'\n'
+refuses 'a trailing newline after a new child' "$official/new"$'\n\n'
+refuses 'a carriage return' "$official"$'\r'
+refuses 'a newline inside the path' "$fake/x"$'\n'"y"
+[ "$(cd "$official" && find . | sort)" = "$before_aliases" ] && ok 'alias refusals leave the release root as it was' ||
+  bad 'an alias refusal changed the release root'
+
+# disk-id walks root -> base -> manifest.json without following any link and reads only a single-link file.
+guard_py() { python3 -I "$ROOT/scripts/dev-run-guard.py" "$@"; }
+[ "$(guard_py disk-id "$official")" = "$disk_id" ] && ok 'disk-id reads a plain manifest' || bad 'disk-id misread a plain manifest'
+mkdir "$work/decoy-root" && cp -R "$official/base" "$work/decoy-base"
+mv "$official/base" "$work/real-base" && ln -s "$work/decoy-base" "$official/base"
+[ -z "$(guard_py disk-id "$official")" ] && ok 'disk-id does not follow a symlinked base/' || bad 'disk-id followed base/'
+rm "$official/base" && mv "$work/real-base" "$official/base"
+mv "$official/base/manifest.json" "$work/m.json" && ln -s "$work/m.json" "$official/base/manifest.json"
+[ -z "$(guard_py disk-id "$official")" ] && ok 'disk-id does not follow a symlinked manifest' || bad 'disk-id followed the manifest'
+rm "$official/base/manifest.json" && mv "$work/m.json" "$official/base/manifest.json"
+ln "$official/base/manifest.json" "$work/m-link"
+[ -z "$(guard_py disk-id "$official")" ] && ok 'disk-id refuses a hard-linked manifest' || bad 'disk-id read a hard-linked manifest'
+rm "$work/m-link"
+
 # Seeding never follows or copies a symlink (or a hard-linked file) out of the release root.
 leaked() { grep -rqs 'secret' "$dev" || [ -n "$(find "$dev" -type l 2>/dev/null)" ]; }
 seed_case() { # seed_case <label> <part that must stay unseeded: base|claude-bin> <setup...>

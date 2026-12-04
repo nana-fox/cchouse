@@ -26,6 +26,25 @@ public struct CCHPaths: Sendable, Equatable {
         home.appendingPathComponent("Library/Application Support/cchouse-dev", isDirectory: true)
     }
 
+    /// Why the dev bundle must not use its default root, checked before anything under it is opened: it is a
+    /// symlink (live or dangling, wherever it points) or the release root itself. nil for the release build,
+    /// an explicit CCHOUSE_HOME, a missing dev root or a real directory of its own.
+    public static func devRootRefusal(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                      devBuild: Bool = DevBuild.current,
+                                      home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        guard devBuild, (environment["CCHOUSE_HOME"] ?? "").isEmpty else { return nil }
+        let dev = devRoot(home: home).path
+        var st = stat()
+        guard lstat(dev, &st) == 0 else { return nil }
+        let message = "开发版数据目录「\(dev)」是符号链接或指向正式数据目录，已拒绝使用。请移走它，或用 CCHOUSE_HOME 指定独立目录。"
+        if (st.st_mode & S_IFMT) == S_IFLNK { return message }
+        var release = stat()
+        if stat(defaultRoot(home: home).path, &release) == 0, release.st_dev == st.st_dev, release.st_ino == st.st_ino {
+            return message
+        }
+        return nil
+    }
+
     public var stateFile: URL { root.appendingPathComponent("state.json") }
     public var baseDir: URL { root.appendingPathComponent("base", isDirectory: true) }
     public var baseDisk: URL { baseDir.appendingPathComponent("debian13-arm64.raw") }

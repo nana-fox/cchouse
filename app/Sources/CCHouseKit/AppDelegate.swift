@@ -43,6 +43,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         signal(SIGPIPE, SIG_IGN)
         // Old cchouse-cli data (or any unmarked, non-empty root) is never read or written: refuse to start.
         let paths = CCHPaths.resolve()
+        if let refusal = CCHPaths.devRootRefusal() {
+            refuseDataRoot(paths, DevRootRefusal(description: refusal))
+            return
+        }
         do {
             try DataLayout.prepare(paths.root)
         } catch {
@@ -89,6 +93,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         refreshStatusItem()
         if Self.showsWindowAtLaunch(environment: environment) { showMainWindow() }
     }
+
+    private struct DevRootRefusal: Error, CustomStringConvertible { let description: String }
 
     private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
         NSLog("cchouse: refusing data root \(paths.root.path): \(error)")

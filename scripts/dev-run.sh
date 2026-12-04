@@ -29,7 +29,7 @@ done
 [ "$(uname -m)" = arm64 ] || die 'an Apple Silicon Mac is required'
 
 # The release data root, anything inside it and any root that holds it are refused, under every spelling
-# (symlink, /System/Volumes/Data firmlink, case, Unicode normalization).
+# (symlink, dangling symlink, /System/Volumes/Data firmlink, case, Unicode normalization, control characters).
 official="$HOME/Library/Application Support/cchouse"
 paths() { python3 -I "$ROOT/scripts/dev-run-guard.py" "$@"; }
 home="$(paths guard "$home" "$official")" || exit 1 # the guard has said why
@@ -47,7 +47,7 @@ seed_home() {
   have=
   if { [ -e "$official/base" ] || [ -L "$official/base" ]; } &&
      paths tree "$official/base" debian13-arm64.raw debian13-arm64.efi manifest.json; then
-    have="$(paths disk-id "$official/base/manifest.json")"
+    have="$(paths disk-id "$official")"
   fi
   parent="$(dirname "$home")"
   mkdir -p "$parent"

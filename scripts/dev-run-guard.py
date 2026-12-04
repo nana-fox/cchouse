@@ -1,12 +1,15 @@
 """Path checks for scripts/dev-run.sh (run with python3 -I).
 
 guard HOME RELEASE   print HOME's real path, or exit 3 when HOME is, is inside, or contains RELEASE.
+                     The printed path is the one checked: symlinks (dangling ones too) are resolved first.
                      Existing parts compare by (st_dev, st_ino), so firmlink (/System/Volumes/Data/...),
                      symlink, case and Unicode spellings of one directory are the same directory; parts
                      not created yet compare NFD-normalized and case-folded, as APFS looks them up.
+                     Control characters are refused (the shell's $(...) would drop a trailing newline).
 tree DIR [FILE...]   exit 1 unless DIR and everything under it are real directories or regular files with
                      one link (no symlink anywhere, nothing followed) and each FILE is such a file in DIR.
-disk-id MANIFEST     print the manifest's disk_id ("" when it is missing, unreadable or not a regular file).
+disk-id ROOT         print ROOT/base/manifest.json's disk_id, opened step by step without following any link
+                     and read only as a single-link regular file (fstat of the same fd); "" otherwise.
 """
 import json
 import os
@@ -19,9 +22,14 @@ def fold(name):
     return unicodedata.normalize("NFD", name).casefold()
 
 
+def canonical(path):
+    """Absolute path with every symlink resolved, dangling ones included."""
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
 def split(path):
     """(identity of the nearest existing ancestor, its real path, folded names of the missing rest)."""
-    path = os.path.abspath(os.path.expanduser(path))
+    path = canonical(path)
     rest = []
     while not os.path.exists(path):
         parent, name = os.path.split(path)
@@ -57,6 +65,10 @@ def within(inner, outer):
 
 
 def guard(home, release):
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in home):
+        print(f"dev-run: refusing a data root with control characters: {home!r}", file=sys.stderr)
+        return 3
+    home = canonical(home)
     h, r = split(home), split(release)
     if within(h, r):
         print(f"dev-run: refusing the release data root: {home}", file=sys.stderr)
@@ -64,7 +76,7 @@ def guard(home, release):
     if within(r, h):
         print(f"dev-run: refusing a data root that contains the release data root: {home}", file=sys.stderr)
         return 3
-    print(os.path.realpath(os.path.abspath(os.path.expanduser(home))))
+    print(home)
     return 0
 
 
@@ -94,16 +106,24 @@ def tree(top, files):
     return 0
 
 
-def disk_id(manifest):
+def disk_id(root):
+    fds = []
     try:
-        fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW)
+        directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fds.append(os.open(root, directory))
+        fds.append(os.open("base", directory, dir_fd=fds[-1]))
+        fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1 << 20:
                 raise ValueError
             value = json.loads(stream.read(1 << 20)).get("disk_id", "")
         print(value if isinstance(value, str) else "")
     except (OSError, ValueError, AttributeError):
         print("")
+    finally:
+        for fd in fds:
+            os.close(fd)
     return 0
 
 
