@@ -59,8 +59,19 @@ final class V014UITests: XCTestCase {
         let src = try source("UI/NodeSheet.swift")
         let row = try XCTUnwrap(src.components(separatedBy: "private var updateRow").last?
             .components(separatedBy: "private var usageRow").first)
-        XCTAssertTrue(row.contains("case .rateLimited(let page)"))
+        XCTAssertTrue(row.contains("case .rateLimited(let page, _)"))
         XCTAssertTrue(row.contains("Button(\"发布页\") { model.maintenance.openReleasePage(page) }"))
+    }
+
+    func testRateLimitedUpdateSubtitleUsesServerWaitTime() throws {
+        for (seconds, subtitle) in [("42", "检查受限，请约 42 秒后再试"),
+                                    ("60", "检查受限，请约 1 分钟后再试"),
+                                    ("61", "检查受限，请约 2 分钟后再试")] {
+            let response = try XCTUnwrap(HTTPURLResponse(url: UpdateChecker.latestAPI, statusCode: 429,
+                                                        httpVersion: "HTTP/1.1", headerFields: ["Retry-After": seconds]))
+            let state = UpdateChecker.evaluateResponse(nil, response: response, error: nil, current: "0.1.4")
+            XCTAssertEqual(PreferencesSheet.updateSubtitle(state, current: "0.1.4"), subtitle)
+        }
     }
 
     // MARK: #10 sidebar accounts in the accessibility tree
