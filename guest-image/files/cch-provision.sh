@@ -1,16 +1,16 @@
 #!/bin/bash
-# Runs once inside the builder VM (cloud-init runcmd, root, builder NAT network). Prints CCH-* markers on hvc0.
+# Runs once inside the builder VM (cloud-init runcmd, root). Prints CCH-* markers on hvc0.
 set -euo pipefail
 LOG=/var/log/cch-provision.log
 exec >>"$LOG" 2>&1
 # Reopen hvc0 per write: the hvc0 getty vhangup()s the tty, so a long-lived fd would turn every marker into EIO.
-say() { { echo "$*" > /dev/hvc0; } 2>/dev/null || true; }
+say() { { printf '\n%s\n' "$*" > /dev/hvc0; } 2>/dev/null || true; }
 step() { echo "== $*"; say "CCH-STEP $*"; }
 fail() {
   say "CCH-PROVISION-FAILED line $1: $2"
   tail -n 40 "$LOG" | while IFS= read -r l; do say "  | $l"; done
 }
-trap 'fail $LINENO "$BASH_COMMAND"' ERR
+trap 'fail "$LINENO" "$BASH_COMMAND"' ERR
 export DEBIAN_FRONTEND=noninteractive
 
 step seed
@@ -18,20 +18,57 @@ SEED=$(blkid -t TYPE=iso9660 -o device | head -n1)
 mkdir -p /mnt/seed && mount -o ro "$SEED" /mnt/seed
 F=/mnt/seed/files
 
+install_offline_packages() (
+  set -e
+  mkdir -p /mnt/cchdeb
+  mount -t virtiofs -o ro cchdeb /mnt/cchdeb
+  apt_root=$(mktemp -d /run/cch-apt.XXXXXX)
+  trap 'rm -rf "$apt_root"; umount /mnt/cchdeb' EXIT
+  chmod 0755 "$apt_root"
+  mkdir "$apt_root/lists" "$apt_root/archives"
+  printf '%s\n' 'deb [trusted=yes] file:/mnt/cchdeb ./' > "$apt_root/sources.list"
+  # APT sees only the verified local repository. Original sources and apt state stay in place.
+  local_apt=(
+    -o "Dir::Etc::sourcelist=$apt_root/sources.list" -o Dir::Etc::sourceparts=-
+    -o "Dir::State::lists=$apt_root/lists" -o "Dir::Cache::archives=$apt_root/archives"
+    -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+  )
+  apt-get "${local_apt[@]}" update --error-on=any
+  step apt-install-start
+  apt-get "${local_apt[@]}" install -y --no-install-recommends --no-remove "$@"
+  step apt-install-end
+)
+
 step packages
-apt-get update
-apt-get install -y --no-install-recommends \
-  xserver-xorg-core xserver-xorg-input-libinput xinit x11-xserver-utils x11-utils xauth \
-  openbox chromium xsettingsd xclip xdotool fonts-noto-cjk fonts-noto-color-emoji \
-  openssh-server sudo git curl ca-certificates python3 sqlite3 less procps iproute2 udev util-linux
-apt-get -y full-upgrade
+mapfile -t packages < "$F/cch-packages"
+offline=0
+if [ -e "$F/offline-provision" ]; then
+  offline=1
+  test "$(ls /sys/class/net)" = lo
+  step 'guest-network loopback-only'
+  # Capture the base image's stock sources before APT sees the temporary repository.
+  sources_sha=$(sha256sum /etc/apt/sources.list.d/debian.sources | cut -d' ' -f1)
+  install_offline_packages "${packages[@]}"
+  echo "$sources_sha  /etc/apt/sources.list.d/debian.sources" | sha256sum --check
+  step "apt-sources-sha256 $sources_sha"
+else
+  apt-get update
+  apt-get install -y --no-install-recommends "${packages[@]}"
+  apt-get -y full-upgrade
+fi
 
 step guest-binaries
-install -m 0755 /mnt/seed/bin/cch-guestd /usr/local/bin/cch-guestd
-install -m 0755 /mnt/seed/bin/cch-open-url /usr/local/bin/cch-open-url
+for f in cch-guestd cch-open-url; do
+  if [ -f "/mnt/seed/bin/$f" ]; then
+    install -m 0755 "/mnt/seed/bin/$f" "/usr/local/bin/$f"
+  fi
+done
 for f in cch-chromium cch-resize-watch cch-set-display-scale cch-statusline; do install -m 0755 "$F/$f" /usr/local/bin/$f; done
 install -m 0755 "$F/claude" /usr/local/bin/claude
 install -D -m 0644 "$F/claude-code-version" /usr/local/share/cchouse/claude-code-version
+if [ -f "$F/cch-guestd-launch" ]; then
+  install -m 0755 "$F/cch-guestd-launch" /usr/local/bin/cch-guestd-launch
+fi
 install -m 0644 "$F/cch-guestd.service" /etc/systemd/system/cch-guestd.service
 install -m 0644 "$F/cch-ssh-hostkeys.service" /etc/systemd/system/cch-ssh-hostkeys.service
 install -m 0755 "$F/cch-netmode" /usr/local/bin/cch-netmode
@@ -86,7 +123,8 @@ systemctl set-default multi-user.target
 # hvc0 is the host's output-only console log: no login prompt there (and no vhangup eating markers).
 systemctl mask serial-getty@hvc0.service
 systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
-mkdir -p /mnt/share /mnt/cchclaude
+mkdir -p /mnt/share /mnt/cchclaude /mnt/cchbin
+grep -q '^cchbin ' /etc/fstab || echo 'cchbin /mnt/cchbin virtiofs ro,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
 grep -q '^cchshare ' /etc/fstab || echo 'cchshare /mnt/share virtiofs rw,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
 grep -q '^cchclaude ' /etc/fstab || echo 'cchclaude /mnt/cchclaude virtiofs ro,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
 # M2a: each shared folder is ~/share/<alias> (bind of the virtiofs root); the empty dir stays when nothing is shared.
@@ -111,5 +149,11 @@ rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* $H/.cache
 journalctl --rotate && journalctl --vacuum-time=1s || true
 umount /mnt/seed
 sync
-fstrim -av || true
+step fstrim-start
+if [ "$offline" = 1 ]; then
+  fstrim -v /
+else
+  fstrim -av || true
+fi
+step fstrim-end
 say "CCH-PROVISIONED"

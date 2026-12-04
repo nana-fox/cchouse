@@ -12,6 +12,7 @@ final class AccountStore {
     let paths: CCHPaths
     // A verified base swap must not interleave with inspecting and cloning the installed image.
     let baseLock = NSLock()
+    private var verifiedLocalBase: LocalBaseSnapshot? // protected by baseLock
     private let convenienceRunLink: () -> URL
     /// Node secrets: `$CCHOUSE_HOME/secrets/` (0600 files); memory under tests.
     let secrets: SecretStore
@@ -213,6 +214,120 @@ final class AccountStore {
     var baseArchiveSHA256: String? {
         (try? String(contentsOf: paths.baseDir.appendingPathComponent(BaseInstaller.archiveSHAName), encoding: .utf8))
             .flatMap(BaseManifest.normalizeSHA256)
+    }
+
+    /// Publish only a complete local base. Hash outside both locks, then confirm the same files at
+    /// the cutover. The caller still owns unsuccessful staging and may remove it after this returns.
+    func commitBaseStaging(_ stagingDir: URL, expectedDiskID: String, isCancelled: () -> Bool) throws {
+        try ensureLayout()
+        if isCancelled() { throw CancellationError() }
+        guard paths.isBaseStagingDirectory(stagingDir) else { throw ProvisioningError.invalidStaging }
+        try requirePrivateDirectory(stagingDir)
+        let files = Set(try FileManager.default.contentsOfDirectory(atPath: stagingDir.path))
+        guard files == Set([BaseInstaller.diskName, BaseInstaller.efiName, BaseInstaller.manifestName]),
+              let candidate = try LocalBaseSnapshot.read(stagingDir), candidate.diskID == expectedDiskID else {
+            throw ProvisioningError.invalidStaging
+        }
+        try candidate.verify(in: stagingDir, isCancelled: isCancelled)
+
+        let swapped = try accountLock.withLock { try baseLock.withLock {
+            try requireWritesOpen()
+            try ensureLayout()
+            if isCancelled() { throw CancellationError() }
+            try requirePrivateDirectory(stagingDir)
+            guard paths.isBaseStagingDirectory(stagingDir),
+                  Set(try FileManager.default.contentsOfDirectory(atPath: stagingDir.path)) == files,
+                  try LocalBaseSnapshot.read(stagingDir) == candidate else {
+                throw ProvisioningError.invalidStaging
+            }
+            var status = stat()
+            let exists = lstat(paths.baseDir.path, &status) == 0
+            if exists {
+                try requirePrivateDirectory(paths.baseDir, allowGroupAndOther: true)
+                guard renamex_np(stagingDir.path, paths.baseDir.path, UInt32(RENAME_SWAP)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } else {
+                guard errno == ENOENT, rename(stagingDir.path, paths.baseDir.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            verifiedLocalBase = candidate
+            return exists
+        } }
+        if swapped {
+            do { try FileManager.default.removeItem(at: stagingDir) }
+            catch { NSLog("cchouse: old base cleanup deferred") } // launch staging cleanup retries removal
+        }
+    }
+
+    private struct LocalBaseSnapshot: Equatable {
+        let diskID: String
+        let checksums: BaseManifest.Release
+        let manifest: ProvisioningMedia.Fingerprint
+        let disk: ProvisioningMedia.Fingerprint
+        let efi: ProvisioningMedia.Fingerprint
+
+        static func read(_ directory: URL) throws -> Self? {
+            let manifestURL = directory.appendingPathComponent(BaseInstaller.manifestName)
+            var status = stat()
+            if lstat(manifestURL.path, &status) != 0, errno == ENOENT { return nil }
+            let before = try ProvisioningMedia.fingerprint(manifestURL)
+            guard before.size <= 1 << 20 else { throw ProvisioningError.invalidComponents }
+            let fd = open(manifestURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw ProvisioningError.invalidComponents }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            guard try ProvisioningMedia.fingerprint(fd) == before,
+                  let data = try handle.read(upToCount: (1 << 20) + 1), UInt64(data.count) == before.size,
+                  try ProvisioningMedia.fingerprint(manifestURL) == before else {
+                throw ProvisioningError.invalidComponents
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let diskID = obj["disk_id"] else { return nil } // legacy archive base
+            guard let id = diskID as? String, id == BaseManifest.normalizeSHA256(id),
+                  id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  let version = obj["version"] as? String, !version.isEmpty,
+                  let builtAt = obj["built_at"] as? String, !builtAt.isEmpty else {
+                throw ProvisioningError.invalidComponents
+            }
+            let release = try BaseManifest.release(data)
+            let disk = try ProvisioningMedia.fingerprint(directory.appendingPathComponent(BaseInstaller.diskName))
+            let efi = try ProvisioningMedia.fingerprint(directory.appendingPathComponent(BaseInstaller.efiName))
+            guard before.links == 1, disk.links == 1, efi.links == 1,
+                  disk.size == release.diskSize, efi.size > 0 else { throw ProvisioningError.invalidComponents }
+            return .init(diskID: id, checksums: release, manifest: before, disk: disk, efi: efi)
+        }
+
+        func verify(in directory: URL, isCancelled: () -> Bool = { false }) throws {
+            let diskURL = directory.appendingPathComponent(BaseInstaller.diskName)
+            let efiURL = directory.appendingPathComponent(BaseInstaller.efiName)
+            guard try ProvisioningMedia.sha256(diskURL, isCancelled: isCancelled) == checksums.diskSHA256,
+                  try ProvisioningMedia.sha256(efiURL, isCancelled: isCancelled) == checksums.efiSHA256 else {
+                throw ProvisioningError.invalidComponents
+            }
+        }
+    }
+
+    /// After relaunch, establish the local base fingerprint once, outside the clone's locks.
+    private func verifyLocalBaseForClone() throws {
+        let candidate = try baseLock.withLock {
+            let current = try LocalBaseSnapshot.read(paths.baseDir)
+            return current == verifiedLocalBase ? nil : current
+        }
+        guard let candidate else { return }
+        try candidate.verify(in: paths.baseDir)
+        try baseLock.withLock {
+            guard try LocalBaseSnapshot.read(paths.baseDir) == candidate else { throw ProvisioningError.invalidComponents }
+            verifiedLocalBase = candidate
+        }
+    }
+
+    /// Recheck immediately before the existing clone transaction, while baseLock prevents a swap.
+    private func requireVerifiedLocalBase() throws {
+        if let current = try LocalBaseSnapshot.read(paths.baseDir), current != verifiedLocalBase {
+            throw ProvisioningError.invalidComponents
+        }
     }
 
     func isFixedNodeLocked(_ id: AccountID) -> Bool { FileManager.default.fileExists(atPath: paths.fixedNodeLock(id).path) }
@@ -713,7 +828,9 @@ final class AccountStore {
     /// accounts hold no secret at all).
     func create(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode = .fixedNode,
                 node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?) throws -> AccountConfig {
-        try accountLock.withLock { try baseLock.withLock {
+        try ensureLayout()
+        try verifyLocalBaseForClone()
+        return try accountLock.withLock { try baseLock.withLock {
             try ensureLayout()
             let proxy: AccountConfig.Proxy?
             switch (network, node, secret) {
@@ -722,6 +839,7 @@ final class AccountStore {
             default: proxy = nil
             }
             let base = try requireCloneBase()
+            try requireVerifiedLocalBase()
             let fm = FileManager.default
             let destination = paths.accountDir(id)
             guard !takenAccountIDs.contains(id.rawValue) else { throw StoreError.exists(id) }
@@ -823,6 +941,7 @@ final class AccountStore {
         chmod(disk.path, 0o600)
         diskCheckpoint(operation + ".diskMode")
         try FileOps.clone(paths.baseEFI, to: efi)
+        try requireVerifiedLocalBase()
         diskCheckpoint(operation + ".cloneEFI")
         chmod(efi.path, 0o600)
         diskCheckpoint(operation + ".efiMode")
@@ -859,9 +978,12 @@ final class AccountStore {
     @discardableResult
     func reset(_ id: AccountID, owner: AccountTxn.Permit? = nil,
                checkpoint: (ResetCheckpoint) throws -> Void = { _ in }) throws -> AccountConfig {
-        try accountLock.withLock { try baseLock.withLock {
+        try ensureLayout()
+        try verifyLocalBaseForClone()
+        return try accountLock.withLock { try baseLock.withLock {
             try ensureLayout()
             let base = try requireCloneBase()
+            try requireVerifiedLocalBase()
             let original = try load(id)
             let target = try updatedMediaConfig(original, base: base)
             let hadEFI = try !isDefinitelyAbsent(paths.efi(id))
@@ -872,6 +994,7 @@ final class AccountStore {
             try FileOps.clone(paths.baseDisk, to: journal.appendingPathComponent("disk.raw"))
             diskCheckpoint("reset.cloneDisk")
             try FileOps.clone(paths.baseEFI, to: journal.appendingPathComponent("efi.nvram"))
+            try requireVerifiedLocalBase()
             diskCheckpoint("reset.cloneEFI")
             try mark(.prepared, in: &record)
             diskCheckpoint("reset.prepared")
@@ -1240,8 +1363,11 @@ final class AccountStore {
 
     @discardableResult
     func beginUpgrade(_ id: AccountID, confirmedTarget: UpgradeTarget, owner: AccountTxn.Permit? = nil) throws -> AccountConfig {
-        try accountLock.withLock { try baseLock.withLock {
+        try ensureLayout()
+        try verifyLocalBaseForClone()
+        return try accountLock.withLock { try baseLock.withLock {
             let base = try requireCloneBase(matching: confirmedTarget)
+            try requireVerifiedLocalBase()
             let original = try load(id)
             _ = try checkedUpgradeTarget(base, account: original)
             let target = try updatedMediaConfig(original, base: base)
@@ -1256,6 +1382,7 @@ final class AccountStore {
                 try FileOps.clone(paths.baseDisk, to: disk)
                 diskCheckpoint("upgrade.cloneDisk")
                 try FileOps.clone(paths.baseEFI, to: efi)
+                try requireVerifiedLocalBase()
                 diskCheckpoint("upgrade.cloneEFI")
                 try mark(.prepared, in: &record)
                 diskCheckpoint("upgrade.prepared")
