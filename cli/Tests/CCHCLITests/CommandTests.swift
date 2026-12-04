@@ -25,9 +25,14 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Command.parse(["list", "x"]), .failure(.unexpected("x")))
     }
 
-    func testExplicitAttachAcceptsSubcommandAccountIDs() {
-        for raw in ["claude", "list", "ls", "start", "stop", "ssh-proxy", "attach", "use", "help"] {
-            XCTAssertEqual(Command.parse(["attach", raw]), .success(.attach(id(raw), exec: [])), raw)
+    func testCopiedCommandAttachesToStoredAccount() throws {
+        let accountIDs = ["claude", "list", "ls", "start", "stop", "ssh-proxy", "attach", "use", "help",
+                          "work-01", "12345678901234567890123456789012"]
+        for raw in accountIDs {
+            let stored = try JSONDecoder().decode(AccountID.self, from: Data("\"\(raw)\"".utf8))
+            let words = stored.cliAttachCommand.split(separator: " ").map(String.init)
+            XCTAssertEqual(words.first, "cch", raw)
+            XCTAssertEqual(Command.parse(Array(words.dropFirst())), .success(.attach(stored, exec: [])), raw)
         }
     }
 

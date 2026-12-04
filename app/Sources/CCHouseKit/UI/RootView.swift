@@ -365,7 +365,7 @@ struct MoreMenu: View {
                     .padding(.horizontal, 8).padding(.vertical, 6)
             }
             if cliInstalled {
-                let command = "cch attach \(rt.id.rawValue)"
+                let command = rt.id.cliAttachCommand
                 MoreMenuRow(title: "复制命令", code: command) {
                     open = false
                     copy(command)

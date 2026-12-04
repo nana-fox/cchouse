@@ -71,6 +71,9 @@ public struct AccountID: Hashable, Codable, Sendable, CustomStringConvertible, C
         try c.encode(rawValue)
     }
 
+    /// The explicit subcommand works even when the ID matches a CLI subcommand.
+    public var cliAttachCommand: String { "cch attach \(rawValue)" }
+
     public var description: String { rawValue }
     public static func < (a: AccountID, b: AccountID) -> Bool { a.rawValue < b.rawValue }
 }
