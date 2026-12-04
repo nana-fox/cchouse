@@ -1,0 +1,571 @@
+import CCHCore
+import CryptoKit
+import Virtualization
+import XCTest
+@testable import CCHouseKit
+
+final class AccountBackupTests: XCTestCase {
+    private var root: URL!
+    private var store: AccountStore!
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/cch-backup-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        let media = Data("fake-disk".utf8)
+        let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+        try media.write(to: paths.baseDisk)
+        try media.write(to: paths.baseEFI)
+        try BaseManifest(
+            version: "13.20261204.1",
+            diskID: hash,
+            diskSHA256: hash,
+            diskSize: UInt64(media.count),
+            efiSHA256: hash
+        ).encoded().write(to: paths.baseManifest)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func sampleProxyConfig(id: AccountID, network: NetworkMode) -> AccountConfig {
+        let proxy: AccountConfig.Proxy? = network == .fixedNode
+            ? .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080", keychainRef: AccountConfig.keychainRef(for: id))
+            : nil
+        return AccountConfig(
+            id: id,
+            displayName: "Demo",
+            macAddress: "02:11:22:33:44:55",
+            cpus: 2,
+            memoryMiB: 3072,
+            network: network,
+            proxy: proxy,
+            machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString()
+        )
+    }
+
+    // MARK: - Store & Isolation Invariants
+
+    func testOfflineNetworkOverrideBuildsGatewayNICWithoutNATOrMarker() throws {
+        var socks: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_DGRAM, 0, &socks), 0)
+        defer { close(socks[0]); close(socks[1]) }
+
+        let id = AccountID("natacc")!
+        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: store.paths.disk(id))
+        _ = try VZEFIVariableStore(creatingVariableStoreAt: store.paths.efi(id))
+        let hostDirectConfig = sampleProxyConfig(id: id, network: .hostDirect)
+        let built = try VMFactory.buildConfiguration(.init(
+            config: hostDirectConfig,
+            paths: store.paths,
+            network: .offline,
+            gatewayFD: socks[1],
+            displayPixels: CGSize(width: 1280, height: 800),
+            consoleLog: root.appendingPathComponent("console.log")
+        ))
+        try VMFactory.assertIsolation(built.config, mode: .offline)
+        let nics = built.config.networkDevices.map(\.attachment)
+        XCTAssertEqual(nics.count, 1)
+        XCTAssertTrue(nics[0] is VZFileHandleNetworkDeviceAttachment)
+        XCTAssertFalse(nics.contains { $0 is VZNATNetworkDeviceAttachment })
+        let shareTags = built.config.directorySharingDevices
+            .compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }
+        XCTAssertFalse(shareTags.contains(VMFactory.natMarkerTag))
+    }
+
+    @MainActor
+    func testOfflineOverrideAndBackupPermitRefuseNodeBinding() throws {
+        let id = AccountID("bindblock")!
+        let cfg = sampleProxyConfig(id: id, network: .offline)
+        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: true)
+        try store.save(cfg)
+        let rt = AccountRuntime(config: cfg, store: store)
+        defer { rt.teardown(error: nil) }
+
+        let node = try NodeURI.parse("socks5://192.0.2.10:1080#n").get()
+        let secret = ProxySecret(exit: "socks5://192.0.2.10:1080#n")
+
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        XCTAssertThrowsError(try rt.applyNewNode(secret: secret, node: node, probe: nil))
+        rt.finishOperation(permit)
+
+        _ = rt.beginStartAttempt(mode: .offline, bootLabel: nil, networkOverride: .offline, completion: nil)
+        XCTAssertFalse(rt.canApplyNodeBinding)
+        XCTAssertThrowsError(try rt.applyNewNode(secret: secret, node: node, probe: nil))
+    }
+
+    func testPendingFixedNodeCreateCrashReplayAndLaterBind() throws {
+        let id = AccountID("pendingfn")!
+        XCTAssertThrowsError(try store.create(
+            id: id, displayName: "Blocked", tier: .light, network: .fixedNode,
+            node: nil, secret: nil, probe: nil
+        )) { error in
+            guard case AccountStore.StoreError.missingNode = error else { return XCTFail("\(error)") }
+        }
+
+        let created = try store.create(
+            id: id, displayName: "Restored", tier: .light, network: .fixedNode,
+            node: nil, secret: nil, probe: nil,
+            allowPendingFixedNode: true,
+            markRestorePending: true,
+            restoredFolderNames: ["proj-a", "proj-b"]
+        )
+        XCTAssertTrue(created.proxy?.isPendingBinding == true)
+        XCTAssertTrue(store.isFixedNodeLocked(id))
+        XCTAssertNil(try store.secrets.load(id))
+        XCTAssertTrue(store.isRestorePending(id))
+        XCTAssertEqual(store.restoredFolderNames(id), ["proj-a", "proj-b"])
+
+        try store.clearRestorePending(id)
+        XCTAssertFalse(store.isRestorePending(id))
+        store.clearRestoredFolderNames(id)
+        XCTAssertEqual(store.restoredFolderNames(id), [])
+
+        let node = try NodeURI.parse("socks5://192.0.2.20:1080#bound").get()
+        let secret = ProxySecret(exit: "socks5://192.0.2.20:1080#bound")
+        var next = created
+        next.proxy = AccountStore.proxyBlock(id: id, node: node, secret: secret)
+        let bound = try store.bindFixedNode(next, secret: secret)
+        XCTAssertEqual(bound.proxy?.isPendingBinding, false)
+        XCTAssertEqual(try store.secrets.load(id), secret)
+    }
+
+    func testCleanBackupStagingRemovesOrphanDirectories() throws {
+        let orphan = try store.prepareBackupStaging(prefix: "export", opID: UUID())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+        store.cleanBackupStaging()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    // MARK: - Coordinator Flows (FakeBackupHost)
+
+    @MainActor
+    private final class FakeBackupHost: BackupAccountHost {
+        let id: AccountID
+        var config: AccountConfig
+        var vmState: AccountRuntime.VMState
+        var lifecycleRefusal: String? { currentPermit?.kind.status }
+
+        var currentPermit: AccountTxn.Permit?
+        var cancelHandler: (() -> Void)?
+        var buildString: String? = "deadbeef"
+        var pauseLease = ChromiumPauseLease(token: "lease-1", chromiumVersion: "156.0.8078.114-1~deb13u1", chromiumMajor: 156)
+        var attachedShares: [(url: URL?, readOnly: Bool)] = []
+        var bootOverrides: [NetworkMode?] = []
+        var stopCount = 0
+        var resumeTokens: [String] = []
+        var resumeError: Error?
+        var execHandler: ([String], URL?) async throws -> Int32 = { _, _ in 0 }
+        private(set) var currentShareDir: URL?
+
+        init(config: AccountConfig, vmState: AccountRuntime.VMState) {
+            self.id = config.id
+            self.config = config
+            self.vmState = vmState
+        }
+
+        func beginOperation(_ kind: AccountTxn.Kind) -> AccountTxn.Permit? {
+            guard currentPermit == nil else { return nil }
+            let permit = AccountTxn.Permit(account: id, kind: kind)
+            currentPermit = permit
+            return permit
+        }
+
+        func finishOperation(_ permit: AccountTxn.Permit) {
+            if currentPermit == permit {
+                currentPermit = nil
+                cancelHandler = nil
+            }
+        }
+
+        func registerOperationCancel(_ cancel: (() -> Void)?) {
+            cancelHandler = cancel
+        }
+
+        func refreshRestoreMarkers() {}
+
+        func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws {
+            bootOverrides.append(bootNetworkOverride)
+            vmState = .running
+        }
+
+        func stopForBackup(owner: AccountTxn.Permit) async {
+            stopCount += 1
+            vmState = .stopped
+        }
+
+        func ensureGuestBuild() async throws -> String? {
+            buildString
+        }
+
+        func attachTransferShare(_ dir: URL?, readOnly: Bool) {
+            currentShareDir = dir
+            attachedShares.append((dir, readOnly))
+        }
+
+        func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
+            pauseLease
+        }
+
+        func chromiumResume(leaseToken: String) async throws {
+            resumeTokens.append(leaseToken)
+            if let resumeError { throw resumeError }
+        }
+
+        func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
+            try await execHandler(cmd, currentShareDir)
+        }
+    }
+
+    @MainActor
+    func testExportStoppedHostDirectBootsOfflineStopsAfterwardAndRoundTripsRestore() async throws {
+        let srcID = AccountID("src")!
+        let srcCfg = try store.create(
+            id: srcID, displayName: "Source", tier: .light, network: .hostDirect,
+            node: nil, secret: nil, probe: nil
+        )
+        let host = FakeBackupHost(config: srcCfg, vmState: .stopped)
+        host.execHandler = { _, share in
+            let dir = try XCTUnwrap(share)
+            try Data("claude-tgz".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+            try Data("browser-tgz".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
+            return 0
+        }
+
+        let dest = root.appendingPathComponent("out.cchbackup")
+        try await AccountBackupCoordinator.exportAccount(
+            host: host,
+            store: store,
+            passphrase: "correct horse battery staple",
+            includeProxySecret: false,
+            destinationURL: dest,
+            appVersion: "0.1.9",
+            expectedGuestBuild: "deadbeef"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertEqual(host.bootOverrides, [.offline])
+        XCTAssertEqual(host.stopCount, 1)
+        XCTAssertEqual(host.vmState, .stopped)
+        XCTAssertEqual(host.resumeTokens, ["lease-1"])
+        XCTAssertNil(host.currentPermit)
+
+        let inspected = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: dest,
+            passphrase: "correct horse battery staple",
+            store: store
+        )
+        XCTAssertEqual(inspected.manifest.account.network, .hostDirect)
+        XCTAssertTrue(inspected.manifest.contents.hasClaudeState)
+        XCTAssertTrue(inspected.manifest.contents.hasBrowserState)
+
+        let restoredID = AccountID("restored")!
+        var restoreHost: FakeBackupHost?
+        let restoredConfig = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspected,
+            options: .init(
+                displayName: "Restored",
+                targetID: restoredID,
+                allowHostDirect: false,
+                restoreBrowserState: true
+            ),
+            store: store,
+            targetBaseChromiumMajor: 156,
+            expectedGuestBuild: "deadbeef",
+            makeRuntime: { cfg in
+                let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                rt.execHandler = { _, share in
+                    XCTAssertNotNil(share)
+                    return 0
+                }
+                restoreHost = rt
+                return rt
+            }
+        )
+        XCTAssertEqual(restoredConfig.network, .offline, "host_direct defaults to offline unless opted in")
+        XCTAssertFalse(store.isRestorePending(restoredID))
+        XCTAssertEqual(restoreHost?.bootOverrides, [.offline])
+        XCTAssertEqual(restoreHost?.stopCount, 1)
+        XCTAssertEqual(restoreHost?.attachedShares.first?.readOnly, true)
+    }
+
+    @MainActor
+    func testExportRejectsStaleGuestBuildAndInvalidatedLeaseWithoutWritingArchive() async throws {
+        let srcID = AccountID("stale")!
+        let srcCfg = try store.create(
+            id: srcID, displayName: "Stale", tier: .light, network: .offline,
+            node: nil, secret: nil, probe: nil
+        )
+        let host = FakeBackupHost(config: srcCfg, vmState: .running)
+        host.buildString = "old-commit"
+
+        let dest = root.appendingPathComponent("should-not-exist.cchbackup")
+        do {
+            try await AccountBackupCoordinator.exportAccount(
+                host: host,
+                store: store,
+                passphrase: "correct horse battery staple",
+                includeProxySecret: false,
+                destinationURL: dest,
+                expectedGuestBuild: "new-commit"
+            )
+            XCTFail("expected staleGuestService")
+        } catch let error as AccountBackupCoordinator.BackupError {
+            XCTAssertEqual(error, .staleGuestService)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertEqual(host.stopCount, 0, "running account must stay running when export fails early")
+
+        host.buildString = "new-commit"
+        host.execHandler = { _, _ in LogicalStateScripts.nothingToKeep }
+        host.resumeError = AccountBackupCoordinator.BackupError.leaseInvalidated
+        do {
+            try await AccountBackupCoordinator.exportAccount(
+                host: host,
+                store: store,
+                passphrase: "correct horse battery staple",
+                includeProxySecret: false,
+                destinationURL: dest,
+                expectedGuestBuild: "new-commit"
+            )
+            XCTFail("expected leaseInvalidated")
+        } catch let error as AccountBackupCoordinator.BackupError {
+            XCTAssertEqual(error, .leaseInvalidated)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+    }
+
+    @MainActor
+    func testRestoreBlocksChromiumDowngradeUnlessClaudeOnly() async throws {
+        let srcID = AccountID("fn")!
+        let node = try NodeURI.parse("socks5://192.0.2.30:1080#exit").get()
+        let secret = ProxySecret(exit: "socks5://192.0.2.30:1080#exit")
+        let srcCfg = try store.create(
+            id: srcID, displayName: "Fixed", tier: .standard, network: .fixedNode,
+            node: node, secret: secret, probe: nil
+        )
+        let host = FakeBackupHost(config: srcCfg, vmState: .running)
+        host.pauseLease = .init(token: "t1", chromiumVersion: "156.0.8078.114-1~deb13u1", chromiumMajor: 156)
+        host.execHandler = { _, share in
+            let dir = try XCTUnwrap(share)
+            try Data("c".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+            try Data("b".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
+            return 0
+        }
+
+        let dest = root.appendingPathComponent("fn.cchbackup")
+        try await AccountBackupCoordinator.exportAccount(
+            host: host,
+            store: store,
+            passphrase: "passphrase-for-fn",
+            includeProxySecret: false,
+            destinationURL: dest,
+            expectedGuestBuild: "deadbeef"
+        )
+
+        let inspected = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: dest,
+            passphrase: "passphrase-for-fn",
+            store: store
+        )
+        XCTAssertFalse(inspected.manifest.contents.hasProxySecret)
+
+        let targetID = AccountID("fn-restored")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(
+                    displayName: "Fixed Restored",
+                    targetID: targetID,
+                    allowHostDirect: false,
+                    restoreBrowserState: true
+                ),
+                store: store,
+                targetBaseChromiumMajor: 155,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
+            )
+            XCTFail("expected chromiumDowngrade")
+        } catch let error as AccountBackupCoordinator.BackupError {
+            XCTAssertEqual(error, .chromiumDowngrade(sourceMajor: 156, targetMajor: 155))
+        }
+
+        // Now opt into Claude-only restore (no proxy secret -> pending locked fixed_node).
+        let cfg = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspected,
+            options: .init(
+                displayName: "Fixed Restored",
+                targetID: targetID,
+                allowHostDirect: false,
+                restoreBrowserState: false
+            ),
+            store: store,
+            targetBaseChromiumMajor: 155,
+            expectedGuestBuild: "deadbeef",
+            makeRuntime: { cfg in
+                let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                rt.execHandler = { _, _ in 0 }
+                return rt
+            }
+        )
+        XCTAssertEqual(cfg.network, .fixedNode)
+        XCTAssertTrue(cfg.proxy?.isPendingBinding == true)
+        XCTAssertTrue(store.isFixedNodeLocked(targetID))
+        XCTAssertFalse(store.isRestorePending(targetID))
+    }
+
+    @MainActor
+    func testGuestRestoreFailurePreservesPendingMarker() async throws {
+        let srcID = AccountID("failsrc")!
+        let srcCfg = try store.create(
+            id: srcID, displayName: "FailSrc", tier: .light, network: .offline,
+            node: nil, secret: nil, probe: nil
+        )
+        let host = FakeBackupHost(config: srcCfg, vmState: .running)
+        host.execHandler = { _, share in
+            let dir = try XCTUnwrap(share)
+            try Data("c".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+            return 0
+        }
+        let dest = root.appendingPathComponent("fail.cchbackup")
+        try await AccountBackupCoordinator.exportAccount(
+            host: host,
+            store: store,
+            passphrase: "passphrase-fail",
+            includeProxySecret: false,
+            destinationURL: dest,
+            expectedGuestBuild: "deadbeef"
+        )
+        let inspected = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: dest,
+            passphrase: "passphrase-fail",
+            store: store
+        )
+
+        let targetID = AccountID("fail-target")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(
+                    displayName: "Fail Target",
+                    targetID: targetID,
+                    allowHostDirect: false,
+                    restoreBrowserState: true
+                ),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.execHandler = { _, _ in LogicalStateScripts.verifyFailed }
+                    return rt
+                }
+            )
+            XCTFail("expected restore failure")
+        } catch {
+            // Expected failure
+        }
+        XCTAssertTrue(store.isRestorePending(targetID))
+    }
+
+    @MainActor
+    func testExportCancellationStopsTempVMAndCleansStagingWithoutDestination() async throws {
+        let srcID = AccountID("cancelexp")!
+        let srcCfg = try store.create(
+            id: srcID, displayName: "CancelExp", tier: .light, network: .offline,
+            node: nil, secret: nil, probe: nil
+        )
+        let host = FakeBackupHost(config: srcCfg, vmState: .stopped)
+        let startedExec = expectation(description: "guest exec started")
+        host.execHandler = { _, _ in
+            startedExec.fulfill()
+            while !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw CancellationError()
+        }
+
+        let dest = root.appendingPathComponent("cancelled-export.cchbackup")
+        let task = Task { @MainActor in
+            try await AccountBackupCoordinator.exportAccount(
+                host: host,
+                store: store,
+                passphrase: "cancel-passphrase-1",
+                includeProxySecret: false,
+                destinationURL: dest,
+                expectedGuestBuild: "deadbeef"
+            )
+        }
+        await fulfillment(of: [startedExec], timeout: 2)
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("expected cancellation")
+        } catch {
+            // Expected CancellationError
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertEqual(host.vmState, .stopped)
+        XCTAssertGreaterThanOrEqual(host.stopCount, 1)
+        XCTAssertNil(host.currentPermit)
+        let runItems = (try? FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)) ?? []
+        XCTAssertFalse(runItems.contains { $0.hasPrefix(AccountStore.backupStagingPrefix) })
+    }
+
+    @MainActor
+    func testRestoreWithSecretAndExplicitHostDirectOptIn() async throws {
+        let srcID = AccountID("withsecret")!
+        let node = try NodeURI.parse("socks5://192.0.2.40:1080#exit").get()
+        let secret = ProxySecret(exit: "socks5://192.0.2.40:1080#exit")
+        let srcCfg = try store.create(
+            id: srcID, displayName: "WithSecret", tier: .light, network: .fixedNode,
+            node: node, secret: secret, probe: nil
+        )
+        let host = FakeBackupHost(config: srcCfg, vmState: .running)
+        host.execHandler = { _, _ in LogicalStateScripts.nothingToKeep }
+        let destFixed = root.appendingPathComponent("withsecret.cchbackup")
+        try await AccountBackupCoordinator.exportAccount(
+            host: host, store: store, passphrase: "secret-passphrase-1",
+            includeProxySecret: true, destinationURL: destFixed, expectedGuestBuild: "deadbeef"
+        )
+        let inspectedFixed = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: destFixed, passphrase: "secret-passphrase-1", store: store
+        )
+        let targetFixed = AccountID("restored-fn")!
+        let restoredFixed = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspectedFixed,
+            options: .init(displayName: "RestoredFN", targetID: targetFixed, allowHostDirect: false, restoreBrowserState: false),
+            store: store,
+            expectedGuestBuild: "deadbeef",
+            makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
+        )
+        XCTAssertEqual(restoredFixed.network, .fixedNode)
+        XCTAssertEqual(restoredFixed.proxy?.isPendingBinding, false)
+        XCTAssertEqual(restoredFixed.proxy?.keychainRef, AccountConfig.keychainRef(for: targetFixed))
+        XCTAssertEqual(try store.secrets.load(targetFixed), secret)
+
+        // host_direct explicit opt-in stays .hostDirect
+        let natID = AccountID("natkeep")!
+        let natCfg = try store.create(id: natID, displayName: "NAT", tier: .light, network: .hostDirect, node: nil, secret: nil, probe: nil)
+        let natHost = FakeBackupHost(config: natCfg, vmState: .running)
+        natHost.execHandler = { _, _ in LogicalStateScripts.nothingToKeep }
+        let destNat = root.appendingPathComponent("natkeep.cchbackup")
+        try await AccountBackupCoordinator.exportAccount(
+            host: natHost, store: store, passphrase: "nat-passphrase-1",
+            includeProxySecret: false, destinationURL: destNat, expectedGuestBuild: "deadbeef"
+        )
+        let inspectedNat = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: destNat, passphrase: "nat-passphrase-1", store: store
+        )
+        let targetNat = AccountID("nat-restored")!
+        let restoredNat = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspectedNat,
+            options: .init(displayName: "NatRestored", targetID: targetNat, allowHostDirect: true, restoreBrowserState: false),
+            store: store,
+            expectedGuestBuild: "deadbeef",
+            makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
+        )
+        XCTAssertEqual(restoredNat.network, .hostDirect)
+    }
+}

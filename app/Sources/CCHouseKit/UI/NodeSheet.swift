@@ -507,12 +507,22 @@ struct NodeSheet: View {
     @ViewBuilder private var footer: some View {
         switch wizard.phase {
         case .edit where wizard.createsWithoutNode:
+            if wizard.flavor == .new {
+                Button("从备份恢复…") { model.sheet = .restoreBackup }
+                    .buttonStyle(.ccGhost)
+                    .disabled(!model.canCreateAccount)
+            }
             Spacer()
             Button("创建") { wizard.createWithoutNode() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.nameError != nil || !model.canCreateAccount)
                 .keyboardShortcut(.defaultAction)
         case .edit:
+            if wizard.flavor == .new {
+                Button("从备份恢复…") { model.sheet = .restoreBackup }
+                    .buttonStyle(.ccGhost)
+                    .disabled(!model.canCreateAccount)
+            }
             Spacer()
             Button(wizard.duplicateOf != nil ? "仍然检测" : "检测") { wizard.runCheck() }
                 .buttonStyle(.ccPrimary)

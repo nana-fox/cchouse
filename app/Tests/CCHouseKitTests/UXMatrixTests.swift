@@ -153,7 +153,7 @@ final class UXMatrixTests: XCTestCase {
         }
         var rows = [row("空闲")]
         let actions: [(String, AccountRuntime.OperationKind)] = [
-            ("重启", .restart), ("重置", .reset), ("绑定固定节点", .bind), ("删除", .delete),
+            ("重启", .restart), ("重置", .reset), ("绑定固定节点", .bind), ("导出备份", .exportBackup), ("恢复登录态", .restore), ("删除", .delete),
         ]
         for (name, action) in actions {
             let permit = try XCTUnwrap(runtime.beginOperation(action))
