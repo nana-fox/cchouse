@@ -32,6 +32,7 @@ require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps
               'main pushes do not always reach full native tests')
 swift = daily_steps.find { |step| step['if'] == "steps.scope.outputs.kind == 'swift'" }.fetch('run')
 require_check(swift.include?('cargo build') && swift.include?('--exclude cch-guestd') &&
+              swift.include?('--features tokio/process') &&
               swift.include?('with-case-sensitive-apfs.sh') && !swift.match?(/cargo (clippy|test)/),
               'Swift-only checks must build host Rust and run only Swift tests')
 shell_tests = daily_steps.find { |step| step['name'] == 'Run shell tests' }

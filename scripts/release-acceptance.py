@@ -260,7 +260,8 @@ def main():
         info = plistlib.load(stream)
 
     pin = runtime_pin(json_document(args.runtime_manifest.read_bytes()), info)
-    standalone_l2 = args.smoke_dir is None and args.team and args.tier == "heavy"
+    # A standalone L2 check can verify an existing report without issuing a release receipt.
+    standalone_l2 = args.smoke_dir is None and bool(args.team) and args.tier == "heavy"
     smoke = None
     result = {"fresh_install": "not-covered", "layout_2_refusal": "not-covered",
               "m1_l2": "not-covered" if args.tier == "light" else "pending"}

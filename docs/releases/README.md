@@ -1,10 +1,12 @@
 # cchouse 发布手册
 
-`scripts/release-tier.sh` 比较候选提交与最近一次交付 arm64 App 的公开 Release。基线取与远端一致的注释 tag 所指提交，同时核对已发布 DMG 的摘要与 `SHA256SUMS`。发布说明中的提交 marker 可选，存在时须与 tag 一致。
+`scripts/release-tier.sh` 比较最近一次交付 arm64 App 的公开 Release 与候选提交。白名单上已有的纯文档、展示资源或静态文案可走 light。可用 `--tier heavy` 升档。
 
-- 变动全部匹配 [light 白名单](../../scripts/release-tier-allowlist.txt) 时自动走 light。App 的 `Info.plist` 仅限版本键变化。
+基线取与远端一致的注释 tag 所指提交，同时核对已发布 DMG 的摘要与 `SHA256SUMS`。发布说明或标签中的提交 marker 可选，存在时须与 tag 一致。
+
+- 变动全部匹配路径规则时自动走 light。新增和删除的普通文件也按路径判断。App 的 `Info.plist` 仅限版本键变化。 [light 白名单](../../scripts/release-tier-allowlist.txt)
 - 白名单外的变动默认走 heavy。维护者确认变动未触及硬底线后，可传 `--tier light --reason "理由"`，理由写入本地 `release-acceptance.json`。
-- 触及网络、VM、存储、凭据、运行环境清单、依赖锁文件或发布门禁等硬底线时强制 heavy。基线无法核验时也强制 heavy。可用 `--tier heavy` 主动升档。
+- 触及网络、VM、存储、凭据、运行环境清单、依赖锁文件或发布门禁等硬底线时强制 heavy。基线无法核验时也强制 heavy。
 
 | 档位 | 验收 | 预计耗时 |
 | --- | --- | --- |

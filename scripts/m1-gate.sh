@@ -389,7 +389,7 @@ safe_base_path() {
   fi
   while [ "$dir" != / ]; do
     if [ -e "$dir/layout-version" ] || [ -L "$dir/layout-version" ] ||
-       [ -d "$dir/accounts" ] || [ -d "$dir/secrets" ]; then
+       { [ -d "$dir/accounts" ] && { [ -d "$dir/secrets" ] || [ -e "$dir/state.json" ]; }; }; then
       return 1
     fi
     dir="$(dirname "$dir")"
@@ -475,7 +475,7 @@ prepare_host_claude() {
   if [ -n "${CCH_GATE_DL_CACHE:-}" ]; then
     local cache file
     cache="$(cd "$CCH_GATE_DL_CACHE" && pwd -P)" || return 1
-    case "$cache" in *"Application Support/cchouse"*|*cchouse-cli*) return 1 ;; esac
+    safe_base_path "$cache" || return 1
     [ -d "$cache/sha256" ] && [ ! -L "$cache/sha256" ] || return 1
     mkdir -p "$prep_home/downloads/sha256" || return 1
     printf '3\n' >"$prep_home/layout-version" || return 1

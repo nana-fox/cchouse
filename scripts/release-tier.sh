@@ -33,7 +33,8 @@ HARD_PATHS = (
     "app/Sources/cchouse/*", "app/Sources/CCHouseKit/UI/NodeSheet.swift",
     "app/Sources/CCHouseKit/UI/BackupSheets.swift", "app/scripts/*", "cli/Sources/*",
     "cli/scripts/*", "app/Package.swift", "cli/Package.swift", "app/Resources/Packages.gz",
-    ".github/workflows/*", "scripts/release*", "scripts/dmg-package.sh", "scripts/build-app*",
+    ".github/workflows/*", "scripts/release*", "scripts/dmg-package*", "scripts/build-dmg*",
+    "scripts/build-app*", "scripts/check-release-test-hooks*",
     "scripts/privacy-audit*", "scripts/m1-gate*", "scripts/ci-native.sh", "install.sh",
 )
 HARD_NAMES = {"runtime-manifest.json", "cchouse.entitlements", "Package.resolved", "Cargo.lock"}

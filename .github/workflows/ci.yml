@@ -25,6 +25,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Audit the worktree
+        run: scripts/privacy-audit.sh
       - &pr_scope
         name: Determine PR test scope
         id: scope
@@ -85,8 +87,6 @@ jobs:
         run: |
           tier="$(scripts/release-tier.sh --head "$PR_HEAD")"
           printf '%s\n' "$tier" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Audit the worktree
-        run: scripts/privacy-audit.sh
       - name: Run shell tests
         if: steps.scope.outputs.kind != 'docs'
         env:
@@ -176,7 +176,8 @@ jobs:
             "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps")"
           export CARGO_ENCODED_RUSTFLAGS
           export CCH_NETHELPER="$PWD/rust/target/release/cch-nethelper"
-          cargo build --manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --locked --release
+          # Keep the host dependency features from the full workspace build, including guestd's tokio/process.
+          cargo build --manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --features tokio/process --locked --release
           for package in app cli; do
             before="$(shasum -a 256 "$package/Package.resolved")"
             options=(--force-resolved-versions --disable-index-store -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)

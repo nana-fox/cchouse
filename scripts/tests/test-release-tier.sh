@@ -99,7 +99,8 @@ for path in rust/test.md guest-image/example app/Sources/CCHGatewayC/header.h \
   app/Sources/CCHCore/example.md app/Sources/CCHouseKit/AccountRuntime.swift \
   app/Sources/CCHouseKit/UI/{NodeSheet,BackupSheets}.swift runtime-manifest.json cchouse.entitlements \
   app/Package.resolved Cargo.lock scripts/release-extra.sh scripts/m1-gate-test.sh \
-  scripts/dmg-package.sh scripts/privacy-audit.sh app/scripts/build-app.sh; do
+  scripts/dmg-package.sh scripts/build-dmg.sh scripts/check-release-test-hooks.sh \
+  scripts/privacy-audit.sh app/scripts/build-app.sh; do
   mkdir -p "$(dirname "$path")"
   printf 'fixture\n' >"$path"
   git add -- "$path"
