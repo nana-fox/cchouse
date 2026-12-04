@@ -51,7 +51,7 @@ enum ProbeResult {
     Confirmation {
         health: Health,
         began: Instant,
-        reachable: bool,
+        verified: Option<Instant>,
     },
 }
 
@@ -207,8 +207,18 @@ impl Gateway {
                             self.state = State::Connected;
                             state_changed(self.state);
                         }
-                        ProbeResult::Confirmation { health, began, reachable }
-                            if reachable || upstream.activity.received_since(began) => {
+                        ProbeResult::Confirmation {
+                            mut health,
+                            began,
+                            verified,
+                        } if verified.is_some()
+                            || upstream.activity.last_received_since(began).is_some() =>
+                        {
+                            if let Some(at) = verified
+                                .or_else(|| upstream.activity.last_received_since(began))
+                            {
+                                health.mark_verified(at);
+                            }
                             self.health = Some(health);
                         }
                         _ => {
@@ -228,10 +238,20 @@ impl Gateway {
                         {
                             let limiter = self.limiter;
                             self.probes.spawn(async move {
-                                let reachable = health
-                                    .confirm(&upstream.proxy, limiter, check)
+                                let verified = health
+                                    .confirm(
+                                        &upstream.proxy,
+                                        limiter,
+                                        &upstream.activity,
+                                        check,
+                                        began,
+                                    )
                                     .await;
-                                ProbeResult::Confirmation { health, began, reachable }
+                                ProbeResult::Confirmation {
+                                    health,
+                                    began,
+                                    verified,
+                                }
                             });
                         } else {
                             self.health = Some(health);

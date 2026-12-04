@@ -76,6 +76,7 @@ struct Health {
     record_dials: AtomicBool,
     blackhole: AtomicBool,
     skip_next: AtomicBool,
+    skip_probes: AtomicUsize,
     expire_health: watch::Sender<u64>,
     delay_ms: AtomicU64,
     replies: AtomicUsize,
@@ -92,6 +93,7 @@ impl Default for Health {
             record_dials: AtomicBool::new(false),
             blackhole: AtomicBool::new(false),
             skip_next: AtomicBool::new(false),
+            skip_probes: AtomicUsize::new(0),
             expire_health: watch::channel(0).0,
             delay_ms: AtomicU64::new(0),
             replies: AtomicUsize::new(0),
@@ -265,7 +267,11 @@ async fn respond_dns(
         let blackholed_probe = probe
             && (health.blackhole.load(Ordering::SeqCst)
                 || health.blocked.load(Ordering::SeqCst) & (1 << target) != 0
-                || health.skip_next.swap(false, Ordering::SeqCst));
+                || health.skip_next.swap(false, Ordering::SeqCst)
+                || health
+                    .skip_probes
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok());
         if query.starts_with(&HELD_ID) || blackholed_probe {
             let closure = socket.read_u8().await;
             assert!(closure.is_err(), "held DNS handle still carried bytes");
@@ -1063,7 +1069,7 @@ async fn production_gateway_revokes_within_one_second_of_confirmation() {
                         _ => {}
                     }
                     if let Some(at) = last_probe_closed
-                        .filter(|_| probes_closed == 2 && tcp_closed && dns_closed == 2)
+                        .filter(|_| probes_closed == 4 && tcp_closed && dns_closed == 2)
                     {
                         break (at, Instant::now());
                     }
@@ -1083,8 +1089,8 @@ async fn production_gateway_revokes_within_one_second_of_confirmation() {
         revoked - detected,
     );
     assert!(
-        detected - fault <= Duration::from_secs(10),
-        "warm confirmation took {:?}",
+        detected - fault <= Duration::from_secs(20),
+        "confirmation took {:?}",
         detected - fault
     );
     assert!(
@@ -1508,7 +1514,7 @@ async fn production_cold_wake_confirms_within_twenty_seconds_of_first_request() 
 }
 
 #[tokio::test]
-async fn production_warm_request_does_not_inherit_the_cold_wake_budget() {
+async fn production_warm_request_falls_back_to_cold_dial_within_twenty_seconds() {
     let mut proxy = Proxy::start().await;
     proxy.health.allowed.store(3, Ordering::SeqCst);
     let mut h = Harness::with_timing(None).await;
@@ -1521,21 +1527,28 @@ async fn production_warm_request_does_not_inherit_the_cold_wake_budget() {
     proxy
         .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
         .await;
-    // Both health sockets were warm when the business request started.
+    // Both health sockets were warm when the business request started, then closed.
     sleep(Duration::from_millis(100)).await;
     proxy.health.blackhole.store(true, Ordering::SeqCst);
     proxy.health.record_dials.store(true, Ordering::SeqCst);
     proxy.health.expire_health.send_modify(|n| *n += 1);
 
-    let paused = tokio::time::timeout_at(began + Duration::from_secs(10), h.states.recv()).await;
+    let paused = tokio::time::timeout_at(began + Duration::from_secs(20), h.states.recv()).await;
     assert_eq!(paused.ok().flatten(), Some(State::PausedDisconnected));
     println!(
-        "warm request paused in {:?} after both sockets closed",
+        "warm request fell back to cold dial and paused in {:?} after both sockets closed",
         began.elapsed()
     );
+    let mut saw_cold_dial = false;
     while let Ok(event) = proxy.events.try_recv() {
-        assert!(!matches!(event, ProxyEvent::ColdDial(..)));
+        if matches!(event, ProxyEvent::ColdDial(..)) {
+            saw_cold_dial = true;
+        }
     }
+    assert!(
+        saw_cold_dial,
+        "expected cold dial fallback after warm sockets closed"
+    );
     resets(&h, &[&flow], None).await;
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
@@ -1579,6 +1592,168 @@ async fn warm_rtt_jump_keeps_a_healthy_connection_without_cold_dialing() {
             "warm RTT jump triggered a cold dial"
         );
     }
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn warm_sockets_retired_during_business_fall_back_to_cold_dial() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut flow = active(&h, 42601).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+
+    // Public resolvers / proxies retire idle TCP connections during active sessions.
+    // A subsequent pause in business replies must fall back to cold dial instead of
+    // sending zero probes and revoking.
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    proxy.health.expire_health.send_modify(|n| *n += 1);
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::ColdDial(..)))
+        .await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Probe(_)))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(600), h.states.recv())
+            .await
+            .is_err(),
+        "healthy proxy falsely revoked after warm socket idle retirement"
+    );
+
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn warm_timeout_spike_recovers_via_cold_dial() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let mut flow = active(&h, 42602).await;
+    while proxy.events.try_recv().is_ok() {}
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.skip_probes.store(2, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::ColdDial(..)))
+        .await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Probe(_)))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(600), h.states.recv())
+            .await
+            .is_err(),
+        "transient warm probe stall falsely revoked despite healthy cold dial"
+    );
+
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn single_expired_dns_tracker_in_blackhole_still_revokes_within_twenty_seconds() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    let mut held = QUERY.to_vec();
+    held[..2].copy_from_slice(&HELD_ID);
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    h.send(&udp(guest(43603), GUEST_DNS, &held)).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Dns(q) if *q == held))
+        .await;
+
+    let state = timeout(Duration::from_secs(21), h.states.recv()).await;
+    assert_eq!(
+        state.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "blackholed single DNS tracker did not revoke within 20s"
+    );
+    assert!(
+        began.elapsed() <= Duration::from_secs(20),
+        "confirmation + revocation took {:?}",
+        began.elapsed()
+    );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cold_rescue_by_early_business_reply_still_detects_following_blackhole_within_twenty_seconds()
+ {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut flow = active(&h, 42604).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    // Expire warm sockets so the next unanswered write starts a cold confirmation round.
+    proxy.health.expire_health.send_modify(|n| *n += 1);
+    sleep(Duration::from_millis(100)).await;
+
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+
+    // An early business reply rescues the in-flight cold round.
+    sleep(Duration::from_millis(100)).await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+
+    // Immediately issue a new unanswered write into the blackholed proxy.
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    let next_request = Instant::now();
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+
+    let state = timeout(Duration::from_secs(21), h.states.recv()).await;
+    assert_eq!(
+        state.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "following blackholed request took {:?} (exceeded 20s)",
+        next_request.elapsed()
+    );
+    assert!(
+        next_request.elapsed() <= Duration::from_secs(20),
+        "following blackholed request took {:?}",
+        next_request.elapsed()
+    );
+    resets(&h, &[&flow], None).await;
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
 }

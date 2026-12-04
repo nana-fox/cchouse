@@ -10,20 +10,18 @@ use parking_lot::Mutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::Notify,
+    sync::{Notify, watch},
     time::Instant,
 };
 
 #[derive(Default)]
 struct Progress {
     next_id: u64,
-    period: u64,
     waiting: BTreeMap<u64, Instant>,
     incoming: Option<Instant>,
 }
 
 pub(crate) struct Pending {
-    pub(crate) period: u64,
     pub(crate) since: Instant,
 }
 
@@ -31,6 +29,7 @@ pub(crate) struct Pending {
 pub(crate) struct Activity {
     progress: Mutex<Progress>,
     changed: Arc<Notify>,
+    incoming_tx: watch::Sender<Option<Instant>>,
 }
 
 impl Activity {
@@ -38,6 +37,7 @@ impl Activity {
         Self {
             progress: Mutex::default(),
             changed,
+            incoming_tx: watch::channel(None).0,
         }
     }
 
@@ -52,13 +52,21 @@ impl Activity {
         let progress = self.progress.lock();
         let oldest = *progress.waiting.first_key_value()?.1;
         Some(Pending {
-            period: progress.period,
             since: progress.incoming.unwrap_or(oldest).max(oldest),
         })
     }
 
-    pub(crate) fn received_since(&self, start: Instant) -> bool {
-        self.progress.lock().incoming.is_some_and(|at| at >= start)
+    pub(crate) fn last_received_since(&self, start: Instant) -> Option<Instant> {
+        self.progress.lock().incoming.filter(|&at| at >= start)
+    }
+
+    pub(crate) async fn wait_received_since(&self, start: Instant) -> Instant {
+        let mut rx = self.incoming_tx.subscribe();
+        let guard = rx
+            .wait_for(|at| at.is_some_and(|t| t >= start))
+            .await
+            .expect("incoming_tx stays alive with Activity");
+        guard.expect("incoming timestamp is Some")
     }
 }
 
@@ -73,9 +81,6 @@ impl Tracked<'_> {
             let mut progress = self.activity.progress.lock();
             let id = progress.next_id;
             progress.next_id += 1;
-            if progress.waiting.is_empty() {
-                progress.period = id;
-            }
             progress.waiting.insert(id, Instant::now());
             self.id = Some(id);
             self.activity.changed.notify_one();
@@ -83,11 +88,13 @@ impl Tracked<'_> {
     }
 
     pub(crate) fn received(&mut self) {
+        let now = Instant::now();
         let mut progress = self.activity.progress.lock();
-        progress.incoming = Some(Instant::now());
+        progress.incoming = Some(now);
         if let Some(id) = self.id.take() {
             progress.waiting.remove(&id);
         }
+        self.activity.incoming_tx.send_replace(Some(now));
         self.activity.changed.notify_one();
     }
 }
