@@ -160,14 +160,17 @@ impl Control {
                 text,
                 cursor_begin,
                 cursor_end,
+                generation,
             } => {
-                self.ime.preedit(&text, cursor_begin, cursor_end).await?;
+                self.ime
+                    .preedit(&text, cursor_begin, cursor_end, generation)
+                    .await?;
             }
-            Operation::ImeCommit { text } => {
-                self.ime.commit(&text).await?;
+            Operation::ImeCommit { text, generation } => {
+                self.ime.commit(&text, generation).await?;
             }
-            Operation::ImeReset => {
-                self.ime.reset().await?;
+            Operation::ImeReset { generation } => {
+                self.ime.reset(generation).await?;
             }
         }
         Ok(json!({}))
@@ -409,6 +412,7 @@ mod tests {
         let initial = ImeState {
             available: true,
             active: true,
+            generation: 37,
             x: 420,
             y: 680,
             width: 2,
@@ -430,6 +434,7 @@ mod tests {
             assert!(read_line(&mut reader, &mut buffer, MAX_LINE).await.unwrap());
             let event: Value = serde_json::from_slice(&buffer).unwrap();
             assert_eq!(event["event"], "ime_state");
+            assert_eq!(event["generation"], 37);
             assert!(event.get("id").is_none());
             assert_eq!(serde_json::from_value::<ImeState>(event).unwrap(), initial);
 
@@ -437,6 +442,7 @@ mod tests {
             assert!(read_line(&mut reader, &mut buffer, MAX_LINE).await.unwrap());
             let event: Value = serde_json::from_slice(&buffer).unwrap();
             assert_eq!(event["event"], "ime_state");
+            assert_eq!(event["generation"], 0);
             assert_eq!(
                 serde_json::from_value::<ImeState>(event).unwrap(),
                 ImeState::default()

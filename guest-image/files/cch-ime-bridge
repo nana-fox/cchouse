@@ -6,6 +6,7 @@ from __future__ import annotations
 from concurrent.futures import Future, TimeoutError
 from dataclasses import dataclass, field
 import errno
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,9 @@ MAX_LINE_BYTES = 2 * 1024 * 1024
 PASSWORD_PURPOSES = frozenset((8, 9))
 DEBOUNCE_SECONDS = 0.015
 MAX_CLIENTS = 4
+MAX_GENERATION = (1 << 64) - 1
+FOCUS_CHANGED = "IME focus changed"
+DEFAULT_COMMIT_SETTLE_MS = 25
 
 
 class ProtocolError(Exception):
@@ -41,8 +45,50 @@ class ImeEngineAdapter(Protocol):
     def reset(self) -> None: ...
 
 
-def dispatch_now(command: Any) -> Any:
+def dispatch_now(command: Any, *, settle_ms: int = 0) -> Any:
     return command()
+
+
+def dispatch_on_main(
+    glib: Any, command: Any, *, settle_ms: int = 0, start_timeout: float = 1.5
+) -> Any:
+    result = Future()
+    lock = threading.Lock()
+    started = False
+
+    def apply() -> bool:
+        nonlocal started
+        with lock:
+            if result.cancelled():
+                return False
+            started = True
+        try:
+            applied = command()
+            if applied and settle_ms:
+                # Keep the main loop free to handle IBus events while waiting.
+                def settled() -> bool:
+                    result.set_result(applied)
+                    return False
+
+                glib.timeout_add(settle_ms, settled)
+            else:
+                result.set_result(applied)
+        except Exception as error:
+            result.set_exception(error)
+        return False
+
+    source = glib.idle_add(apply)
+    try:
+        return result.result(timeout=start_timeout)
+    except TimeoutError:
+        with lock:
+            if not started:
+                result.cancel()
+                glib.source_remove(source)
+                raise ProtocolError("IBus request timed out") from None
+        # A commit may already have reached IBus. Give execution and its
+        # settle callback a short grace period for the actual result.
+        return result.result(timeout=0.25 + settle_ms / 1000)
 
 
 @dataclass(frozen=True)
@@ -50,6 +96,7 @@ class ImeState:
     available: bool = True
     active: bool = False
     password: bool = False
+    generation: int = 0
     x: int = 0
     y: int = 0
     width: int = 0
@@ -61,6 +108,7 @@ class ImeState:
             "available": self.available,
             "active": self.active,
             "password": self.password,
+            "generation": self.generation if self.available and self.active and not self.password else 0,
             "x": self.x,
             "y": self.y,
             "width": self.width,
@@ -79,6 +127,8 @@ def _is_int(value: Any) -> bool:
 def validate_preedit_args(text: Any, cursor_begin: Any, cursor_end: Any) -> tuple[str, int, int]:
     if not isinstance(text, str):
         raise ProtocolError("IME preedit text must be a string")
+    if "\x00" in text:
+        raise ProtocolError("IBus cannot represent NUL in text")
     try:
         encoded = text.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
@@ -101,6 +151,8 @@ def validate_commit_args(text: Any) -> str:
         raise ProtocolError("IME commit text must be a string")
     if not text:
         raise ProtocolError("IME commit text must be non-empty")
+    if "\x00" in text:
+        raise ProtocolError("IBus cannot represent NUL in text")
     try:
         encoded = text.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
@@ -113,10 +165,12 @@ def validate_commit_args(text: Any) -> str:
 class BridgeController:
     """Thread-safe IME state tracker and NDJSON request dispatcher."""
 
-    def __init__(self, dispatch: Any = dispatch_now) -> None:
+    def __init__(self, dispatch: Any = dispatch_now, *, commit_settle_ms: int = 0) -> None:
         self._lock = threading.Lock()
         self._focused = False
         self._password = False
+        self._next_generation = 1
+        self._active_generation = 0
         self._x = 0
         self._y = 0
         self._width = 0
@@ -124,23 +178,31 @@ class BridgeController:
         self._engine: ImeEngineAdapter | None = None
         self._on_state_change = None
         self._dispatch = dispatch
+        self._commit_settle_ms = commit_settle_ms
 
     def set_on_state_change(self, callback: Any) -> None:
         with self._lock:
             self._on_state_change = callback
 
-    def attach_engine(self, engine: ImeEngineAdapter | None) -> None:
+    def _activate_generation(self) -> None:
+        # A restarted bridge within the same guest boot must not reuse an old
+        # focus identifier still held by the host.
+        self._active_generation = max(self._next_generation, time.monotonic_ns())
+        self._next_generation = self._active_generation + 1
+
+    def on_focus_in(self, engine: ImeEngineAdapter, purpose: int = 0) -> None:
         with self._lock:
             self._engine = engine
-
-    def on_focus_in(self) -> None:
-        with self._lock:
-            if not self._focused:
-                self._x = 0
-                self._y = 0
-                self._width = 0
-                self._height = 0
             self._focused = True
+            self._password = is_password_purpose(purpose)
+            if self._password:
+                self._active_generation = 0
+            else:
+                self._activate_generation()
+            self._x = 0
+            self._y = 0
+            self._width = 0
+            self._height = 0
             cb = self._on_state_change
         if cb is not None:
             cb()
@@ -149,6 +211,8 @@ class BridgeController:
         with self._lock:
             self._focused = False
             self._password = False
+            self._active_generation = 0
+            self._engine = None
             self._x = 0
             self._y = 0
             self._width = 0
@@ -161,6 +225,10 @@ class BridgeController:
         with self._lock:
             password = is_password_purpose(purpose)
             engine_to_reset = self._engine if self._focused and password and not self._password else None
+            if password:
+                self._active_generation = 0
+            elif self._focused and self._password:
+                self._activate_generation()
             self._password = password
             cb = self._on_state_change
         if cb is not None:
@@ -193,6 +261,7 @@ class BridgeController:
                 available=True,
                 active=active,
                 password=self._password,
+                generation=self._active_generation,
                 x=self._x,
                 y=self._y,
                 width=self._width,
@@ -219,7 +288,10 @@ class BridgeController:
             return {"id": "", "ok": False, "error": "missing request id"}
 
         op = message.get("op")
+        generation = message.get("generation")
         try:
+            if not _is_int(generation) or not 1 <= generation <= MAX_GENERATION:
+                raise ProtocolError(FOCUS_CHANGED)
             if op == "ime_preedit":
                 args = validate_preedit_args(
                     message.get("text"),
@@ -238,24 +310,22 @@ class BridgeController:
         try:
             # Perform the focus check and the IBus call on the same main-loop
             # turn. A queued commit must respect focus changes while waiting.
-            if not self._dispatch(lambda: self._apply(op, args)):
-                return {"id": req_id, "ok": False, "error": "IME input context unavailable"}
+            settle_ms = self._commit_settle_ms if op == "ime_commit" else 0
+            if not self._dispatch(lambda: self._apply(op, args, generation), settle_ms=settle_ms):
+                return {"id": req_id, "ok": False, "error": FOCUS_CHANGED}
         except Exception:
             return {"id": req_id, "ok": False, "error": "IME bridge operation failed"}
 
         return {"id": req_id, "ok": True}
 
-    def _apply(self, op: str, args: tuple) -> bool:
+    def _apply(self, op: str, args: tuple, generation: int) -> bool:
         with self._lock:
-            engine = self._engine if self._focused else None
-            password = self._password
-        if op == "ime_reset" or (op == "ime_preedit" and not args[0]):
-            if engine is not None:
-                engine.reset()
-            return True
-        if engine is None or password:
+            engine = self._engine if generation == self._active_generation else None
+        if engine is None:
             return False
-        if op == "ime_preedit":
+        if op == "ime_reset" or (op == "ime_preedit" and not args[0]):
+            engine.reset()
+        elif op == "ime_preedit":
             engine.update_preedit(*args)
         else:
             engine.commit(*args)
@@ -507,26 +577,14 @@ def run_ibus_bridge() -> int:
         return 1
     loop = GLib.MainLoop()
 
-    def on_main(command: Any) -> Any:
-        result = Future()
-
-        def apply() -> bool:
-            if result.set_running_or_notify_cancel():
-                try:
-                    result.set_result(command())
-                except Exception:
-                    result.set_exception(ProtocolError("IBus operation failed"))
-            return False
-
-        source = GLib.idle_add(apply)
-        try:
-            return result.result(timeout=1.5)
-        except TimeoutError:
-            if result.cancel():
-                GLib.source_remove(source)
-            raise ProtocolError("IBus request timed out") from None
-
-    controller = BridgeController(dispatch=on_main)
+    try:
+        commit_settle_ms = max(0, int(os.getenv("CCH_IME_COMMIT_SETTLE_MS", str(DEFAULT_COMMIT_SETTLE_MS))))
+    except ValueError:
+        commit_settle_ms = DEFAULT_COMMIT_SETTLE_MS
+    controller = BridgeController(
+        dispatch=partial(dispatch_on_main, GLib), commit_settle_ms=commit_settle_ms
+    )
+    connection = bus.get_connection()
     focused_engine = None
 
     class CCHHostInputEngine(IBus.Engine):
@@ -535,8 +593,6 @@ def run_ibus_bridge() -> int:
         purpose = 0
 
         def update_preedit(self, text: str, cursor_begin: int, cursor_end: int) -> None:
-            if "\x00" in text:
-                raise ProtocolError("IBus cannot represent NUL in text")
             preedit = IBus.Text.new_from_string(text)
             if text:
                 preedit.append_attribute(IBus.AttrType.UNDERLINE, IBus.AttrUnderline.SINGLE, 0, len(text))
@@ -549,10 +605,11 @@ def run_ibus_bridge() -> int:
             )
 
         def commit(self, text: str) -> None:
-            if "\x00" in text:
-                raise ProtocolError("IBus cannot represent NUL in text")
             self.reset()
             self.commit_text(IBus.Text.new_from_string(text))
+            flush = getattr(connection, "flush_sync", None)
+            if callable(flush):
+                flush(None)
 
         def reset(self) -> None:
             self.update_preedit("", 0, 0)
@@ -566,25 +623,20 @@ def run_ibus_bridge() -> int:
                 if focused_engine is not None:
                     focused_engine.do_focus_out()
                 return
-            if focused_engine is self and self.context == object_path:
-                return
-            if focused_engine is not None:
+            if focused_engine is not None and (focused_engine is not self or self.context != object_path):
                 focused_engine.do_focus_out()
             self.context = object_path
             focused_engine = self
-            controller.attach_engine(self)
-            controller.on_content_type(self.purpose)
-            controller.on_focus_in()
+            controller.on_focus_in(self, self.purpose)
 
         def do_focus_out(self) -> None:
             nonlocal focused_engine
             self.context = None
             self.purpose = 0
             if focused_engine is self:
-                self.reset()
                 focused_engine = None
                 controller.on_focus_out()
-                controller.attach_engine(None)
+                self.reset()
 
         def do_focus_out_id(self, object_path: str) -> None:
             if self.context == object_path:
@@ -627,7 +679,7 @@ def run_ibus_bridge() -> int:
                 has_focus_id=True,
             )
 
-    factory = Factory(connection=bus.get_connection(), object_path=IBus.PATH_FACTORY)
+    factory = Factory(connection=connection, object_path=IBus.PATH_FACTORY)
     component = IBus.Component(
         name=BUS_NAME, description="cchouse host input bridge", version="1", license="MIT",
         author="cchouse", homepage="", command_line="", textdomain="",

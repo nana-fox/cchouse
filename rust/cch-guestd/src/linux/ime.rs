@@ -16,7 +16,7 @@ use tokio::{
     time::{Instant, sleep, timeout_at},
 };
 
-use crate::protocol::{MAX_LINE, line, read_line};
+use crate::protocol::{IME_FOCUS_CHANGED, MAX_LINE, line, read_line};
 
 const RECONNECT_MIN: Duration = Duration::from_millis(300);
 const RECONNECT_MAX: Duration = Duration::from_secs(1);
@@ -29,6 +29,7 @@ pub(crate) struct ImeState {
     pub available: bool,
     pub active: bool,
     pub password: bool,
+    pub generation: u64,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -114,23 +115,26 @@ impl ImeBridge {
         text: &str,
         cursor_begin: u32,
         cursor_end: u32,
+        generation: u64,
     ) -> io::Result<()> {
         self.send_request(json!({
             "op": "ime_preedit",
             "text": text,
             "cursor_begin": cursor_begin,
             "cursor_end": cursor_end,
+            "generation": generation,
         }))
         .await
     }
 
-    pub(crate) async fn commit(&self, text: &str) -> io::Result<()> {
-        self.send_request(json!({"op": "ime_commit", "text": text}))
+    pub(crate) async fn commit(&self, text: &str, generation: u64) -> io::Result<()> {
+        self.send_request(json!({"op": "ime_commit", "text": text, "generation": generation}))
             .await
     }
 
-    pub(crate) async fn reset(&self) -> io::Result<()> {
-        self.send_request(json!({"op": "ime_reset"})).await
+    pub(crate) async fn reset(&self, generation: u64) -> io::Result<()> {
+        self.send_request(json!({"op": "ime_reset", "generation": generation}))
+            .await
     }
 
     async fn send_request(&self, message: Value) -> io::Result<()> {
@@ -178,7 +182,7 @@ async fn serve_connection(
     next_id: &mut u64,
 ) {
     let (reader, mut writer) = stream.into_split();
-    let inflight: Mutex<Option<(String, oneshot::Sender<bool>)>> = Mutex::new(None);
+    let inflight: Mutex<Option<(String, oneshot::Sender<io::Result<()>>)>> = Mutex::new(None);
 
     // Keep reading state and EOF while waiting for the host or a command reply.
     let read = async {
@@ -195,6 +199,8 @@ async fn serve_connection(
                 if let Ok(mut next) = serde_json::from_value::<ImeState>(value) {
                     if !next.available {
                         next = ImeState::default();
+                    } else if !next.active || next.password {
+                        next.generation = 0;
                     }
                     publish(state, next);
                 }
@@ -205,7 +211,15 @@ async fn serve_connection(
                     .is_some_and(|(id, _)| value["id"].as_str() == Some(id))
                 {
                     if let Some((_, ack)) = pending.take() {
-                        let _ = ack.send(value["ok"].as_bool() == Some(true));
+                        // Only the known focus error may cross the bridge.
+                        let reply = if value["ok"].as_bool() == Some(true) {
+                            Ok(())
+                        } else if value["error"].as_str() == Some(IME_FOCUS_CHANGED) {
+                            Err(io::Error::other(IME_FOCUS_CHANGED))
+                        } else {
+                            Err(io::Error::other("IME bridge request failed"))
+                        };
+                        let _ = ack.send(reply);
                     }
                 }
             }
@@ -242,14 +256,7 @@ async fn serve_connection(
             // Abandon this connection if a frame was only partially written or
             // was never acknowledged. Pending commands do not cross a reconnect.
             let disconnect = result.is_err();
-            let reply = result.and_then(|ok| {
-                if ok {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("IME bridge request failed"))
-                }
-            });
-            let _ = req.reply.send(reply);
+            let _ = req.reply.send(result.and_then(|reply| reply));
             if disconnect {
                 break;
             }
@@ -375,7 +382,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream
                 .write_all(
-                    br#"{"event":"ime_state","available":true,"active":true,"password":false,"x":420,"y":680,"width":2,"height":20}"#,
+                    br#"{"event":"ime_state","available":true,"active":true,"password":false,"generation":37,"x":420,"y":680,"width":2,"height":20}"#,
                 )
                 .await
                 .unwrap();
@@ -397,6 +404,7 @@ mod tests {
             assert_eq!(req1["text"], "nihao");
             assert_eq!(req1["cursor_begin"], 0);
             assert_eq!(req1["cursor_end"], 5);
+            assert_eq!(req1["generation"], 37);
             wr.write_all(&line(&json!({"id": req1["id"], "ok": true}), MAX_LINE).unwrap())
                 .await
                 .unwrap();
@@ -410,11 +418,16 @@ mod tests {
             let req2: Value = serde_json::from_slice(&line_buf).unwrap();
             assert_eq!(req2["op"], "ime_commit");
             assert_eq!(req2["text"], "你好");
+            assert_eq!(req2["generation"], 37);
             wr.write_all(&line(&json!({"id": req2["id"], "ok": true}), MAX_LINE).unwrap())
                 .await
                 .unwrap();
 
-            for (id, ok) in [("3", true), ("4", false)] {
+            for (id, generation, error) in [
+                ("3", 36, Some(IME_FOCUS_CHANGED)),
+                ("4", 37, None),
+                ("5", 37, Some("secret-leak-probe")),
+            ] {
                 assert!(
                     read_line(&mut reader, &mut line_buf, MAX_LINE)
                         .await
@@ -423,9 +436,10 @@ mod tests {
                 let req: Value = serde_json::from_slice(&line_buf).unwrap();
                 assert_eq!(req["op"], "ime_reset");
                 assert_eq!(req["id"], id);
+                assert_eq!(req["generation"], generation);
                 wr.write_all(
                     &line(
-                        &json!({"id": id, "ok": ok, "error": "secret-leak-probe"}),
+                        &json!({"id": id, "ok": error.is_none(), "error": error}),
                         MAX_LINE,
                     )
                     .unwrap(),
@@ -462,6 +476,7 @@ mod tests {
                 available: true,
                 active: true,
                 password: false,
+                generation: 37,
                 x: 420,
                 y: 680,
                 width: 2,
@@ -470,10 +485,12 @@ mod tests {
         );
         assert!(bridge.is_available());
 
-        bridge.preedit("nihao", 0, 5).await.unwrap();
-        bridge.commit("你好").await.unwrap();
-        bridge.reset().await.unwrap();
-        let err = bridge.reset().await.unwrap_err();
+        bridge.preedit("nihao", 0, 5, 37).await.unwrap();
+        bridge.commit("你好", 37).await.unwrap();
+        let err = bridge.reset(36).await.unwrap_err();
+        assert_eq!(err.to_string(), IME_FOCUS_CHANGED);
+        bridge.reset(37).await.unwrap();
+        let err = bridge.reset(37).await.unwrap_err();
         assert_eq!(err.to_string(), "IME bridge request failed");
 
         drop(bridge);
@@ -510,7 +527,7 @@ mod tests {
         let client = async {
             let mut state = bridge.state();
             state.wait_for(|s| s.available).await.unwrap();
-            let error = bridge.commit("text").await.unwrap_err();
+            let error = bridge.commit("text", 1).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(error.to_string(), "IME bridge request timed out");
             state.wait_for(|s| !s.available).await.unwrap();
@@ -540,7 +557,7 @@ mod tests {
         // First connection: send active state, then close immediately.
         let (mut s1, _) = listener.accept().await.unwrap();
         s1.write_all(
-            br#"{"event":"ime_state","available":true,"active":true,"password":false,"x":10,"y":20,"width":2,"height":18}"#,
+            br#"{"event":"ime_state","available":true,"active":true,"password":false,"generation":38,"x":10,"y":20,"width":2,"height":18}"#,
         )
         .await
         .unwrap();
@@ -555,6 +572,7 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(rx.borrow().generation, 38);
         drop(s1);
 
         // Must reset to ImeState::default() (available: false).
@@ -566,10 +584,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*rx.borrow(), ImeState::default());
+        assert_eq!(rx.borrow().generation, 0);
         assert!(!bridge.is_available());
 
         // While disconnected, requests fail immediately with static error.
-        let err = bridge.commit("绝不泄露").await.unwrap_err();
+        let err = bridge.commit("绝不泄露", 38).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
         assert_eq!(err.to_string(), "IME bridge unavailable");
         assert!(!err.to_string().contains("绝不泄露"));
@@ -587,15 +606,28 @@ mod tests {
         .await
         .unwrap();
         assert!(bridge.is_available());
+        assert_eq!(rx.borrow().generation, 0);
+
+        s2.write_all(
+            b"{\"event\":\"ime_state\",\"available\":true,\"active\":true,\"password\":false,\"generation\":39,\"x\":0,\"y\":0,\"width\":0,\"height\":0}\n",
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), rx.wait_for(|state| state.active))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.borrow().generation, 39);
 
         let (rd, mut wr) = s2.split();
         let mut reader = BufReader::new(rd);
-        let (commit_res, server_res) = tokio::join!(bridge.commit("恢复"), async {
+        let (commit_res, server_res) = tokio::join!(bridge.commit("恢复", 39), async {
             let mut buf = Vec::new();
             assert!(read_line(&mut reader, &mut buf, MAX_LINE).await.unwrap());
             let req: Value = serde_json::from_slice(&buf).unwrap();
             assert_eq!(req["op"], "ime_commit");
             assert_eq!(req["text"], "恢复");
+            assert_eq!(req["generation"], 39);
             wr.write_all(&line(&json!({"id": req["id"], "ok": true}), MAX_LINE).unwrap())
                 .await
                 .unwrap();
