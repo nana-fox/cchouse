@@ -60,35 +60,26 @@ final class ShareAliasTests: XCTestCase {
          "shared_folders":[{"id":"p","host_path":"/Users/x/demo","guest_mount":"/mnt/share/demo","read_only":false}],
          "clipboard_sync":true,"created_at":"2026-12-01T18:00:00Z","machine_id_b64":"Zm9v"}
         """
-        // Old clone (no capabilities): the legacy /mnt/share path is kept, not broken.
+        // Stored guest paths are normalized to the layout 3 share root.
         let c = try AccountConfig.decode(Data(json.utf8))
-        XCTAssertEqual(c.sharedFolders[0].guestMount, "/mnt/share/demo")
-        XCTAssertEqual(c.shareRoot, "/mnt/share")
+        XCTAssertEqual(c.sharedFolders[0].guestMount, "/home/claude/share/demo")
+        XCTAssertEqual(c.shareRoot, "/home/claude/share")
         XCTAssertEqual(c.sharedFolders[0].shareName, "demo")
         XCTAssertFalse(String(decoding: try c.encoded(), as: UTF8.self).contains("guest_capabilities"))
         // A share_bind disk exposes the same folder at ~/share/<alias>; unknown capability names are ignored.
         let tagged = json.replacingOccurrences(of: #""clipboard_sync""#, with: #""guest_capabilities":["share_bind","future_x"],"clipboard_sync""#)
         let n = try AccountConfig.decode(Data(tagged.utf8))
-        XCTAssertEqual(n.guestCapabilities, [.shareBind])
         XCTAssertEqual(n.sharedFolders[0].guestMount, "/home/claude/share/demo")
         XCTAssertEqual(n.shareRoot, "/home/claude/share")
         XCTAssertEqual(try AccountConfig.decode(n.encoded()), n)
         let obj = try JSONSerialization.jsonObject(with: n.encoded()) as! [String: Any]
-        XCTAssertEqual(obj["guest_capabilities"] as? [String], ["share_bind"])
+        XCTAssertNil(obj["guest_capabilities"])
     }
 
     func testMakeFolderUsesAccountShareRoot() {
         let snap = FolderSnapshot(realPath: "/Users/x/app", identity: FolderIdentity(dev: 1, ino: 2))
         XCTAssertEqual(FolderPolicy.makeFolder(snap, existing: [], alias: "app").guestMount, "/home/claude/share/app")
         XCTAssertEqual(FolderPolicy.makeFolder(snap, existing: [], alias: "app", root: FolderPolicy.guestRoot).guestMount, "/mnt/share/app")
-    }
-
-    func testBaseManifestCapabilities() {
-        XCTAssertEqual(BaseManifest.capabilities(nil), [])
-        XCTAssertEqual(BaseManifest.capabilities(Data(#"{"name":"debian13-arm64"}"#.utf8)), [])
-        XCTAssertEqual(BaseManifest.capabilities(Data("garbage".utf8)), [])
-        XCTAssertEqual(BaseManifest.capabilities(Data(#"{"capabilities":["netmode_dhcp","share_bind","x"]}"#.utf8)),
-                       [.netmodeDHCP, .shareBind])
     }
 
     func testValidateAlias() {
@@ -231,58 +222,9 @@ final class DefaultAccountProtocolTests: XCTestCase {
     }
 }
 
-final class BaseManifestReleaseTests: XCTestCase {
-    private let h = String(repeating: "ab", count: 32)
-
-    private func manifest(_ caps: [String], disk: [String: Any]? = nil) -> Data {
-        try! JSONSerialization.data(withJSONObject: [
-            "version": "0.1.0", "capabilities": caps,
-            "disk": disk ?? ["sha256": h.uppercased(), "size_bytes": 12],
-            "efi": ["sha256": "sha256:" + h],
-        ])
-    }
-
-    func testRelease() throws {
-        let r = try BaseManifest.release(manifest(["share_bind", "netmode_dhcp", "display_scale", "claude_cache", "future_thing"]))
-        XCTAssertEqual(r.diskSHA256, h)
-        XCTAssertEqual(r.efiSHA256, h)
-        XCTAssertEqual(r.diskSize, 12)
-        XCTAssertEqual(r.version, "0.1.0")
-        XCTAssertEqual(r.capabilities, BaseManifest.required)
-        XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind"]))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale", "netmode_dhcp"]))
-        }
-        XCTAssertThrowsError(try BaseManifest.release(manifest(["share_bind", "netmode_dhcp"]))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache", "display_scale"]))
-        }
-        XCTAssertThrowsError(try BaseManifest.release(manifest(
-            ["share_bind", "netmode_dhcp", "display_scale", "claude_cache"], disk: ["size_bytes": 1]
-        ))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .missing("disk.sha256"))
-        }
-        XCTAssertThrowsError(try BaseManifest.release(Data("{".utf8))) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .unreadable)
-        }
-    }
-
-    func testOfficialBaseCompatibilityUsesDiskHash() throws {
-        let shipped = ["share_bind", "netmode_dhcp", "display_scale"]
-        let officialHash = "30dedee72b04796535041801c1b71ad3a34eadcdb1ed22f4a5aec2cc69c8bc1d"
-        let official = manifest(shipped, disk: ["sha256": officialHash, "size_bytes": 12])
-        XCTAssertEqual(BaseManifest.capabilities(official), BaseManifest.required)
-        XCTAssertEqual(try BaseManifest.release(official).capabilities, BaseManifest.required)
-
-        let unrecognized = manifest(shipped)
-        XCTAssertFalse(BaseManifest.capabilities(unrecognized).isSuperset(of: BaseManifest.required))
-        XCTAssertThrowsError(try BaseManifest.release(unrecognized)) {
-            XCTAssertEqual($0 as? BaseManifest.ManifestError, .lacksCapabilities(["claude_cache"]))
-        }
-        let current = manifest(shipped + ["claude_cache"])
-        XCTAssertEqual(BaseManifest.capabilities(current), BaseManifest.required)
-        XCTAssertEqual(try BaseManifest.release(current).capabilities, BaseManifest.required)
-    }
-
+final class BaseManifestTests: XCTestCase {
     func testNormalizeSHA256() {
+        let h = String(repeating: "a", count: 64)
         XCTAssertEqual(BaseManifest.normalizeSHA256("  \(h.uppercased())  cchouse-base.tar.zst\n"), h)
         XCTAssertEqual(BaseManifest.normalizeSHA256("SHA256:\(h)"), h)
         XCTAssertNil(BaseManifest.normalizeSHA256(String(h.dropLast())))

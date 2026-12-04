@@ -15,8 +15,8 @@ import uuid
 from pathlib import Path
 
 
-SCENARIOS = ("fresh-install", "previous-base-upgrade")
-SMOKE_KIND = "official-base-installer-model-smoke"
+SCENARIOS = ("fresh-install", "layout-2-refusal")
+SMOKE_KIND = "packaged-runtime-smoke"
 
 
 def json_document(data):
@@ -42,11 +42,36 @@ def atomic_receipt(path, value):
         os.unlink(temporary)
 
 
-def base_pin(info):
-    pin, version = info["CCHBaseSHA256"], info["CCHBaseVersion"]
-    if not isinstance(pin, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", pin) or not version:
-        raise ValueError("missing or invalid official base pin")
-    return {"archive_sha256": pin.lower(), "version": version}
+def runtime_pin(manifest, info):
+    disk_id = manifest["disk_id"]
+    version = manifest["manifest_version"]
+    guest = info["CCHGuestdCommit"]
+    if not re.fullmatch(r"[a-f0-9]{64}", disk_id) or not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version):
+        raise ValueError("invalid runtime manifest identity")
+    if not re.fullmatch(r"[a-f0-9]{40}", guest) or guest != info["CCHGitCommit"]:
+        raise ValueError("guestd commit does not match the candidate App")
+    return {"disk_id": disk_id, "version": version, "guestd_commit": guest}
+
+
+def bundled_runtime(app):
+    info = read_plist(app / "Contents/Info.plist")
+    resources = app / "Contents/Resources"
+    manifest = json_document(regular_file(resources / "runtime-manifest.json").read_bytes())
+    pin = runtime_pin(manifest, info)
+    guest = regular_file(resources / "guest/cch-guestd").read_bytes()
+    if pin["guestd_commit"].encode() not in guest:
+        raise ValueError("bundled guestd lacks the candidate build commit")
+    if hashlib.sha256(guest).hexdigest() != info["CCHGuestBinChecksums"]["cch-guestd"]:
+        raise ValueError("bundled guestd SHA-256 disagrees with the App pin")
+    index = regular_file(resources / "Packages.gz").read_bytes()
+    if manifest["packages_index"]["resource"] != "Packages.gz" or hashlib.sha256(index).hexdigest() != manifest["packages_index"]["sha256"]:
+        raise ValueError("bundled package index SHA-256 disagrees with the runtime manifest")
+    return pin
+
+
+def smoke_result(commit, digest, pin):
+    return {"dmg_sha256": digest, "app_commit": commit, "runtime": pin, "kind": SMOKE_KIND,
+            "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}
 
 
 def read_plist(path):
@@ -67,8 +92,7 @@ def scene_metadata(round_info, directory, scenario):
         "dmg_sha256": round_info["dmg_sha256"],
         "app_commit": round_info["app_commit"],
         "scenario": scenario,
-        "base": round_info["base"],
-        "previous_base": round_info["previous_base"] if scenario == SCENARIOS[1] else None,
+        "runtime": round_info["runtime"],
         "verdict": "PASS",
         "screenshots": screenshots(directory / scenario, round_info["started_ns"]),
     }
@@ -96,14 +120,13 @@ def create_scene(directory, scenario, dmg):
         raise
 
 
-def create_round(path, commit, digest, candidate, previous):
+def create_round(path, commit, digest, manifest, candidate):
     atomic_receipt(path, {
         "round": uuid.uuid4().hex,
         "started_ns": time.time_ns(),
         "app_commit": commit,
         "dmg_sha256": digest,
-        "base": base_pin(read_plist(candidate)),
-        "previous_base": base_pin(read_plist(previous)),
+        "runtime": runtime_pin(json_document(Path(manifest).read_bytes()), read_plist(candidate)),
     })
 
 
@@ -139,24 +162,15 @@ def verify_private_directory(directory):
         raise ValueError("evidence directory must be private")
 
 
-def verify_smoke_evidence(directory, commit, digest, candidate, previous):
+def verify_smoke_evidence(directory, commit, digest, pin):
     path = regular_file(directory / "release-smoke.json")
     if path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("release smoke result must have mode 0600")
 
-    current_base, previous_base = base_pin(candidate), base_pin(previous)
-    same_pin = current_base["archive_sha256"] == previous_base["archive_sha256"]
-    expected = {
-        "dmg_sha256": digest,
-        "app_commit": commit,
-        "base": current_base,
-        "previous_base": previous_base,
-        "kind": SMOKE_KIND,
-        "scenarios": {"fresh_base_install": "pass", "previous_official_base": "retained" if same_pin else "updated"},
-    }
+    expected = smoke_result(commit, digest, pin)
     receipt = path.read_bytes()
     if json_document(receipt) != expected:
-        raise ValueError("release smoke result does not match the candidate DMG, App commit, both base pins and scenarios")
+        raise ValueError("release smoke result does not match the candidate DMG, App commit, runtime manifest, guestd commit and scenarios")
     return expected, (json.dumps(expected, indent=2) + "\n").encode()
 
 
@@ -172,13 +186,10 @@ def wait_for_evidence(timeout, verify):
             time.sleep(min(2, remaining))
 
 
-def verify_mac_evidence(directory, commit, digest, current, previous, round_file):
+def verify_mac_evidence(directory, commit, digest, pin, round_file):
     round_info = json_document(regular_file(round_file).read_bytes())
-    pin = base_pin(current)
-    base_digest, base_version = pin["archive_sha256"], pin["version"]
-    if (round_info["app_commit"] != commit or round_info["dmg_sha256"] != digest or round_info["base"] != pin
-            or round_info["previous_base"] != base_pin(previous)):
-        raise ValueError("evidence round does not match the candidate and previous official base")
+    if round_info["app_commit"] != commit or round_info["dmg_sha256"] != digest or round_info["runtime"] != pin:
+        raise ValueError("evidence round does not match the candidate runtime")
     started_ns = round_info["started_ns"]
     result_path = recent_file(directory / "m1-result.json", started_ns)
     if result_path.stat().st_mode & 0o777 != 0o600:
@@ -196,8 +207,10 @@ def verify_mac_evidence(directory, commit, digest, current, previous, round_file
         raise ValueError("M1 L2 must be PASS with no failures or blocks")
 
     disk_sha = result.get("base_disk_sha256")
-    if result.get("base_archive_sha256") != base_digest or result.get("base_version") != base_version:
-        raise ValueError("M1 base archive digest or version does not match the candidate App pin")
+    if any(result.get(key) != value for key, value in {
+        "disk_id": pin["disk_id"], "base_version": pin["version"], "guestd_commit": pin["guestd_commit"],
+    }.items()):
+        raise ValueError("M1 runtime disk ID, version or guestd commit does not match the candidate")
     if not isinstance(disk_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", disk_sha):
         raise ValueError("missing or invalid M1 base disk SHA-256")
 
@@ -209,9 +222,10 @@ def verify_mac_evidence(directory, commit, digest, current, previous, round_file
         "- levels: L2",
         f"- 候选 App 提交：{commit}",
         f"- 候选 DMG SHA-256：{digest}",
-        f"- 官方底包归档 SHA-256：{base_digest}",
-        f"- 底包磁盘 SHA-256：{disk_sha}",
-        f"- 底包：{base_version}",
+        f"- 运行环境 disk_id：{pin['disk_id']}",
+        f"- guestd 提交：{pin['guestd_commit']}",
+        f"- 公共盘 SHA-256：{disk_sha}",
+        f"- 运行环境清单：{pin['version']}",
         f"- 通过 {counts[0]} · 失败 0 · 阻塞 0",
     }
     if not required.issubset(lines) or lines[-2:] != ["- 报告明文凭据扫描：0 命中", "- 结果：**PASS**"]:
@@ -230,7 +244,7 @@ def verify_mac_evidence(directory, commit, digest, current, previous, round_file
         seen.update(hashes)
         shots[scenario.replace("-", "_")] = expected["screenshots"]
     fields = ("levels", "verdict", "passes", "fails", "blocked", "report_sha256",
-              "base_archive_sha256", "base_version", "base_disk_sha256")
+              "disk_id", "base_version", "base_disk_sha256", "guestd_commit")
     metadata = {key: result[key] for key in fields}
     return metadata, report, shots
 
@@ -246,7 +260,7 @@ def main():
     parser.add_argument("--team")
     parser.add_argument("--tier", choices=("heavy", "light"), default="heavy")
     parser.add_argument("--wait-timeout", type=int, default=0)
-    parser.add_argument("--previous-plist", type=Path)
+    parser.add_argument("--runtime-manifest", type=Path, required=True)
     parser.add_argument("--round-file", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--ci-run", type=int)
@@ -255,29 +269,27 @@ def main():
     with args.plist.open("rb") as stream:
         info = plistlib.load(stream)
 
-    tests = ("m1_l2", "fresh_install", "previous_base_upgrade")
+    pin = runtime_pin(json_document(args.runtime_manifest.read_bytes()), info)
+    tests = ("m1_l2", "fresh_install", "layout_2_refusal")
     result = {test: "pending" for test in tests}
     m1 = shots = smoke = None
     if args.team or args.tier == "light":
         if not args.evidence or not args.report_out or (args.team and (not args.ci_run or args.ci_run < 1)):
             parser.error("release requires final-DMG evidence and publication requires a successful CI run")
-        if not args.previous_plist:
-            parser.error("release evidence requires the previous public App's base pin")
-        previous = read_plist(args.previous_plist)
         if args.tier == "heavy" and not args.round_file:
             parser.error("heavy publication requires a release evidence round")
 
         def verify():
             verify_private_directory(args.evidence)
             if args.tier == "light":
-                return verify_smoke_evidence(args.evidence, args.commit, args.digest, info, previous)
-            return verify_mac_evidence(args.evidence, args.commit, args.digest, info, previous, args.round_file)
+                return verify_smoke_evidence(args.evidence, args.commit, args.digest, pin)
+            return verify_mac_evidence(args.evidence, args.commit, args.digest, pin, args.round_file)
 
         try:
             checked = wait_for_evidence(args.wait_timeout, verify)
             if args.tier == "light":
                 smoke, report = checked
-                result = {test: "not-covered" for test in tests}
+                result = dict(smoke["scenarios"], m1_l2="not-covered")
             else:
                 m1, report, shots = checked
                 result = {test: "pass" for test in tests}
@@ -300,9 +312,6 @@ def main():
         "bundle_identifier": info["CFBundleIdentifier"],
         "ci_run_id": args.ci_run,
         "tier": args.tier,
-        "official_archive_test": "pass" if args.tier == "heavy" else "not-required",
-        "automated_base_smoke": (["fresh", "outdated-fixture", "retain"] if args.tier == "heavy"
-                                  else ["fresh-base-install", "previous-official-base"]),
         "release_smoke": smoke,
         "real_mac": result,
         "m1_gate": m1,
@@ -312,9 +321,7 @@ def main():
             "cargo_lock_sha256": sha256(args.cargo_lock),
             "xray_version": info["CCHXrayVersion"],
             "xray_sha256": sha256(info["CCHXraySHA256"]),
-            "base_url": info["CCHBaseURL"],
-            "base_version": info["CCHBaseVersion"],
-            "base_sha256": sha256(info["CCHBaseSHA256"]),
+            "runtime": pin,
         },
     }, indent=2))
 
@@ -322,8 +329,13 @@ def main():
 if __name__ == "__main__":
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "new-round":
-            path, commit, digest, current, previous = sys.argv[2:]
-            create_round(Path(path), commit, digest, current, previous)
+            path, commit, digest, manifest, current = sys.argv[2:]
+            create_round(Path(path), commit, digest, manifest, current)
+        elif len(sys.argv) > 1 and sys.argv[1] == "runtime-pin":
+            print(json.dumps(bundled_runtime(Path(sys.argv[2]))))
+        elif len(sys.argv) > 1 and sys.argv[1] == "smoke-receipt":
+            receipt, commit, digest, pin = sys.argv[2:]
+            atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin)))
         elif len(sys.argv) > 1 and sys.argv[1] == "scene":
             parser = argparse.ArgumentParser(description="Attest a completed desktop scene with this round's images.")
             parser.add_argument("directory", type=Path)

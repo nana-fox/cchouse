@@ -6,65 +6,41 @@ enum ClaudeCodeText {
     static let size = "约 140 MB"
 }
 
-/// 「正在准备 cchouse」: the main window's first screen while base/ or Claude Code is missing, and the
-/// 偏好设置 → 运行环境 sheet. One progress for the whole setup: the official runtime archive (its SHA-256 is
-/// pinned in the app and checked before anything is extracted), then Claude Code; offline official archive
-/// import and resume reset sit under 其他来源.
 struct BaseSetupView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var setup: BaseSetup
-    @ObservedObject var claudeCache: ClaudeCache
     /// Presented as a sheet (close button, no canvas) rather than as the main page.
     var inSheet = false
-    var runtimeRequested = false
     /// Offscreen snapshots / layout tests (UXSnapshotTests): fixed facts instead of the live objects, no auto-start.
     var preview: Facts? = nil
 
-    /// The live state the screen is decided from (or `preview`); SetupScreenSpec turns it into what is shown.
     struct Facts: Equatable {
-        var baseAvailable: Bool
-        var baseOutdated: Bool
-        var baseUpdateAvailable = false
-        var baseVersion: String? = nil
-        var claudeInstalled = false
-        var claudeDeferred = false
-        var hasDownloadProblem = false
-        var base: BaseSetup.State = .idle
-        var phase: BaseSetup.Phase = .idle
-        var claude: ClaudeCache.State = .idle
-        /// Issue #24/#52: the user stopped the runtime download (BaseSetup.downloadPaused).
+        var updating = false
+        var state: BaseSetup.State = .idle
         var downloadPaused = false
-
-        var baseWorking: Bool { if case .working = base { return true }; return false }
-        var claudeWorking: Bool { if case .working = claude { return true }; return false }
-
-        var baseFailed: Bool { if case .failed = base { return true }; return false }
-
-        func snapshot(_ surface: Surface, runtimeRequested: Bool = false) -> SetupSnapshot {
-            SetupSnapshot(baseAvailable: baseAvailable, baseOutdated: baseOutdated, baseUpdateAvailable: baseUpdateAvailable,
-                          claudeInstalled: claudeInstalled, claudeDeferred: claudeDeferred, setupWorking: baseWorking,
-                          claudeWorking: claudeWorking, hasDownloadProblem: hasDownloadProblem,
-                          runtimeRequested: runtimeRequested, baseFailed: baseFailed, downloadPaused: downloadPaused,
-                          surface: surface)
-        }
+        var hasPartial = false
+        var cancelling = false
     }
 
-    private var facts: Facts { preview ?? Self.liveFacts(model) }
-
-    static func liveFacts(_ model: AppModel) -> Facts {
-        let setup = model.baseSetup!
-        let claudeCache = model.claudeCache
-        return Facts(baseAvailable: model.baseAvailable, baseOutdated: model.baseOutdated,
-                     baseUpdateAvailable: model.baseUpdateAvailable, baseVersion: model.baseVersion,
-                     claudeInstalled: claudeCache.isInstalled, claudeDeferred: model.claudeSetupDeferred,
-                     hasDownloadProblem: setup.downloadProblem != nil,
-                     base: setup.state, phase: setup.phase, claude: claudeCache.state, downloadPaused: setup.downloadPaused)
+    private var facts: Facts {
+        preview ?? Facts(updating: model.baseAvailable && model.baseUpdateAvailable, state: setup.state,
+                         downloadPaused: setup.downloadPaused, hasPartial: setup.hasPartial, cancelling: setup.cancelling)
     }
 
-    /// Title, step, button titles and auto action: the same derivation docs/ux/matrix/setup.* is generated from.
     private var spec: SetupScreenSpec {
-        SetupScreenSpec.derive(facts.snapshot(inSheet ? .sheet : .page, runtimeRequested: runtimeRequested))
+        let working: Bool
+        let failed: Bool
+        switch facts.state {
+        case .working: working = true; failed = false
+        case .failed: working = false; failed = true
+        case .idle: working = false; failed = false
+        }
+        return .derive(.init(surface: inSheet ? .sheet : .page, needsSetup: model.showsSetupPage,
+                             updating: facts.updating, working: working, failed: failed,
+                             paused: facts.downloadPaused, hasPartial: facts.hasPartial))
     }
+
+    private var title: String { spec.title }
 
     var body: some View {
         if inSheet {
@@ -109,134 +85,30 @@ struct BaseSetupView: View {
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Palette.canvas)
-            .onAppear(perform: autoStartIfNeeded)
         }
     }
-
-    /// 「其他来源」 unfolded (snapshots start it open).
-    @State var otherSourcesOpen = false
-    @State private var autoStarted = false
-
-    private func autoStartIfNeeded() {
-        guard !inSheet, preview == nil, !autoStarted else { return }
-        autoStarted = true
-        switch spec.autoAction {
-        case .downloadBase: setup.startDownload(resume: true)
-        case .downloadClaude: model.downloadClaudeCode()
-        case .none: break
-        }
-    }
-
-    /// One title for the whole first setup (runtime environment, then Claude Code): no steps, no copy paragraph.
-    private var title: String { spec.title }
-    /// Runtime environment ready, Claude Code still missing: only the Claude Code download is left
-    /// (never the runtime again); an old runtime environment is always updated first.
-    private var claudeStep: Bool { spec.claudeStep }
 
     @ViewBuilder private var content: some View {
-        if claudeStep {
-            claudeContent
-        } else {
-            switch facts.base {
-            case .working(let t, let detail, let fraction):
-                progress(Self.progressStatus(title: t, detail: detail), fraction, canCancel: facts.phase.canCancel) { setup.cancel() }
-            case .idle, .failed:
-                form
-            }
-        }
-    }
-
-    /// The Claude Code half of the setup: progress, or 下载 / 重试 with 「稍后」 as the way out.
-    @ViewBuilder private var claudeContent: some View {
-        switch facts.claude {
-        case .working(let t, let detail, let fraction):
-            progress(Self.progressStatus(title: t, detail: detail), fraction, canCancel: true) { model.cancelClaudeCode() }
-        case .idle, .failed:
-            VStack(alignment: .leading, spacing: 12) {
-                if case .failed(let msg, let detail) = facts.claude { FailureNote(message: msg, detail: detail) }
-                Button { model.downloadClaudeCode() } label: {
-                    Text(spec.primaryTitle(resumable: false, failed: claudeFailed)).frame(maxWidth: .infinity)
-                }
-                .buttonStyle(CCButtonStyle(kind: .primary, large: true))
-                .keyboardShortcut(.defaultAction)
-                HStack {
-                    Spacer()
-                    Button(SetupScreenSpec.laterTitle) { model.deferClaudeCode() }.buttonStyle(.ccGhost)
-                    Spacer()
-                }
-            }
-        }
-    }
-
-    private var claudeFailed: Bool { if case .failed = facts.claude { return true }; return false }
-
-    /// The line under the bar: the download's `已下载 / 总量 MB · 速度 MB/s`, else one short word for
-    /// what runs now (verifying, unpacking and installing are all 「正在安装…」 to the user).
-    static func progressStatus(title: String, detail: String?) -> String {
-        if let detail, detail.contains("MB") || detail.contains("正在确认") { return detail }
-        if title.contains("取消") { return "正在取消…" }
-        if title.contains("校验") || title.contains("解压") || title.contains("安装") || title.contains("复制") {
-            return "正在安装…"
-        }
-        if title.contains("下载") || title.contains("连接") { return "正在下载…" }
-        return "正在安装…"
-    }
-
-    @ViewBuilder private func progress(_ status: String, _ fraction: Double?, canCancel: Bool,
-                                       cancel: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let fraction {
-                WizardProgressBar(value: fraction)
-            } else {
-                ProgressView().progressViewStyle(.linear).controlSize(.small).tint(Palette.accent)
-            }
-            HStack {
-                Text(status).font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.ink3)
-                    .lineLimit(1)
-                Spacer()
-                Button(SetupScreenSpec.cancelTitle, action: cancel).buttonStyle(.cc).disabled(!canCancel)
-            }
-        }
-    }
-
-    private var baseFailed: Bool { if case .failed = facts.base { return true }; return false }
-
-    /// 下载 / 更新 / 继续下载 / 重新下载 / 重试: the size is in the progress line, not on the button.
-    private var primaryLabel: String { spec.primaryTitle(resumable: setup.resumable != nil, failed: baseFailed) }
-
-    @ViewBuilder private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if case .failed(let msg, let detail) = facts.base { FailureNote(message: msg, detail: detail) }
-            Button { setup.startDownload(resume: true) } label: {
-                Text(primaryLabel).frame(maxWidth: .infinity)
+            switch facts.state {
+            case .working(let title, let detail, let fraction):
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                if let fraction { WizardProgressBar(value: fraction) }
+                else { ProgressView().progressViewStyle(.linear) }
+                if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Palette.ink2).monospacedDigit() }
+                Button(SetupScreenSpec.cancelTitle) { setup.cancel() }
+                    .buttonStyle(.cc).disabled(facts.cancelling)
+            case .idle, .failed:
+                if case .failed(let message, let detail) = facts.state { FailureNote(message: message, detail: detail) }
+                HStack(spacing: 8) {
+                    Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
+                    if facts.hasPartial {
+                        Button("丢弃断点") { setup.discardResume() }.buttonStyle(.cc)
+                    }
+                }
             }
-            .buttonStyle(CCButtonStyle(kind: .primary, large: true))
-            .keyboardShortcut(.defaultAction)
-            .disabled(setup.downloadProblem != nil)
-            // Issue #8: whenever the primary download button is disabled, the reason stays visible beside it.
-            if let p = setup.downloadProblem {
-                Text(p).font(.system(size: 12)).foregroundStyle(Palette.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            DisclosureGroup(isExpanded: $otherSourcesOpen) {
-                advancedOptions.padding(.top, 10)
-            } label: {
-                Text("其他来源").font(.system(size: 12)).foregroundStyle(Palette.ink3)
-            }
-            .tint(Palette.ink3)
         }
-    }
-
-    @ViewBuilder private var advancedOptions: some View {
-        HStack(spacing: 8) {
-            if setup.resumable != nil {
-                // Only drops the resume point: a paused download stays paused until the user starts it again.
-                Button("重新下载") { setup.discardResume() }.buttonStyle(.cc)
-            }
-            Spacer(minLength: 0)
-            Button("从文件导入…") { setup.chooseImport() }.buttonStyle(.cc)
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

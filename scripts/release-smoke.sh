@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Run production base setup on a packaged app in isolated scratch data roots.
+# Launch the packaged App against fresh, private roots and attest the actual observations.
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release-smoke: $*" >&2; exit 1; }
-dmg="" previous="" receipt="" mounted=""
+dmg="" receipt="" mounted=""
 case "$#" in
   1) app="$1" ;;
-  6) [ "$1" = --dmg ] && [ "$3" = --previous-plist ] && [ "$5" = --receipt ] ||
-       die 'expected --dmg IMAGE --previous-plist PLIST --receipt FILE'
-     dmg="$2"; previous="$4"; receipt="$6" ;;
-  *) die 'usage: release-smoke.sh MOUNTED_APP | --dmg IMAGE --previous-plist PLIST --receipt FILE' ;;
+  4) [ "$1" = --dmg ] && [ "$3" = --receipt ] ||
+       die 'expected --dmg IMAGE --receipt FILE'
+     dmg="$2"; receipt="$4" ;;
+  *) die 'usage: release-smoke.sh MOUNTED_APP | --dmg IMAGE --receipt FILE' ;;
 esac
 work="$(mktemp -d /tmp/cch-release-smoke.XXXXXX)"
 work="$(cd "$work" && pwd -P)"
@@ -18,8 +18,8 @@ cleanup() {
   local rc=$? mounts
   trap '' HUP INT TERM
   if [ -n "$mounted" ] && ! hdiutil detach "$mounted" -quiet; then
-    mounts="$(mount)" || die 'could not inspect mounts; retained the scratch directory'
-    [[ "$mounts" != *" on $mounted ("* ]] || die 'could not detach DMG; retained the scratch directory'
+    mounts="$(mount)" || die 'could not inspect mounts; retained scratch'
+    [[ "$mounts" != *" on $mounted ("* ]] || die 'could not detach DMG; retained scratch'
   fi
   rm -rf -- "$work" || rc=1
   exit "$rc"
@@ -29,102 +29,94 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
-base_pin() {
-  python3 -I - "$1" "$dmg" <<'PY'
-import plistlib
-import re
-import sys
-
-with open(sys.argv[1], "rb") as stream:
-    config = plistlib.load(stream)
-url, digest, version = (config.get(key) for key in ("CCHBaseURL", "CCHBaseSHA256", "CCHBaseVersion"))
-root = "https://github.com/nana-fox/cchouse/releases/download/"
-tag = r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?"
-if not isinstance(url, str) or not re.fullmatch(re.escape(root) + rf"({tag})/cchouse-base-\1-arm64\.tar\.zst", url):
-    sys.exit("release-smoke: invalid official CCHBaseURL")
-if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
-    sys.exit("release-smoke: invalid official CCHBaseSHA256")
-if sys.argv[2]:
-    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
-        sys.exit("release-smoke: invalid official CCHBaseVersion")
-else:
-    version = ""
-print(url, digest.lower(), version, sep="\t")
-PY
-}
-download() {
-  curl -q --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 600 \
-    --proto '=https' --proto-redir '=https' --output "$2" "$1"
-  [ "$(sha256 "$2")" = "$3" ] || die 'official archive SHA-256 mismatch'
-}
 if [ -n "$dmg" ]; then
   digest="$(sha256 "$dmg")"
-  mountpoint="$work/volume"
-  mkdir "$mountpoint"
-  mounted="$mountpoint"
+  mounted="$work/volume"
+  mkdir "$mounted"
   hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mounted" -quiet
   app="$mounted/cchouse.app"
 fi
-info="$app/Contents/Info.plist"
-pins="$(base_pin "$info")"
-IFS=$'\t' read -r url pin version <<<"$pins"
-archive="$work/${url##*/}"
-download "$url" "$archive" "$pin"
-
-if [ -n "$dmg" ]; then
-  previous_pins="$(base_pin "$previous")"
-  IFS=$'\t' read -r previous_url previous_pin previous_version <<<"$previous_pins"
-  previous_archive="$archive"
-  disposition=retained
-  if [ "$previous_pin" != "$pin" ]; then
-    mkdir "$work/previous"
-    previous_archive="$work/previous/${previous_url##*/}"
-    download "$previous_url" "$previous_archive" "$previous_pin"
-    disposition=updated
-  fi
-  commit="$(/usr/libexec/PlistBuddy -c 'Print :CCHGitCommit' "$info")"
-  [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || die 'invalid candidate commit'
-  binary="$app/Contents/MacOS/cchouse"
-  "$binary" --release-base-smoke "$archive" fresh
-  "$binary" --release-base-smoke "$archive" previous "$previous_archive" "$previous_pin" "$previous_version"
-  hdiutil detach "$mounted" -quiet || die 'could not detach the candidate cleanly'
-  mounted=""
-  [ "$(sha256 "$dmg")" = "$digest" ] || die 'DMG changed during smoke'
-  python3 -I - "$receipt" "$digest" "$commit" "$pin" "$version" "$previous_pin" "$previous_version" "$disposition" <<'PY'
+pin="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$app")"
+python3 -I - "$app" "$work" "$pin" <<'PY'
+import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
-import tempfile
+import time
 
-receipt, digest, commit, pin, version, previous_pin, previous_version, disposition = sys.argv[1:]
-receipt = Path(receipt)
-fd, temporary = tempfile.mkstemp(prefix=".release-smoke.", dir=receipt.parent)
-try:
-    with os.fdopen(fd, "w") as stream:
-        json.dump({
-            "dmg_sha256": digest,
-            "app_commit": commit,
-            "base": {"archive_sha256": pin, "version": version},
-            "previous_base": {"archive_sha256": previous_pin, "version": previous_version},
-            "kind": "official-base-installer-model-smoke",
-            "scenarios": {"fresh_base_install": "pass", "previous_official_base": disposition},
-        }, stream, indent=2)
-        stream.write("\n")
-    os.link(temporary, receipt)
-finally:
-    os.unlink(temporary)
+app, work = map(Path, sys.argv[1:3])
+pin = json.loads(sys.argv[3])
+manifest = json.loads((app / "Contents/Resources/runtime-manifest.json").read_bytes())
+binary = (app / "Contents/MacOS/cchouse").resolve()
+
+def await_launch(home, name, check, timeout):
+    log = work / (name + ".log")
+    with log.open("wb") as stream:
+        env = dict(os.environ, CCHOUSE_HOME=str(home))
+        env.pop("CCH_LAUNCHED_BY_CLI", None)
+        process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
+        try:
+            deadline = time.monotonic() + timeout
+            while not check(log):
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    sys.exit(f"release-smoke: {name} did not reach its expected state")
+                time.sleep(0.25)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                status = process.wait(25)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                sys.exit(f"release-smoke: {name} did not drain before exit")
+            if name == "fresh" and status != 0:
+                sys.exit(f"release-smoke: fresh App exited with status {status}")
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+old = work / "old"
+old.mkdir()
+marker, sentinel = old / "layout-version", old / "sentinel"
+marker.write_bytes(b"2\n")
+sentinel.write_bytes(b"preserve me\n")
+before = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in old.iterdir()}
+await_launch(old, "old", lambda log: "refusing data root" in log.read_text(errors="replace"), 30)
+after = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in old.iterdir()}
+if after != before:
+    sys.exit("release-smoke: layout 2 data changed")
+print("PASS layout-version=2 refused with original files intact", flush=True)
+
+home = work / "fresh"
+home.mkdir()
+await_launch(home, "fresh", lambda _: (home / "claude-bin/current").is_file() and (home / "base/manifest.json").is_file(), 1800)
+base = home / "base"
+local = json.loads((base / "manifest.json").read_bytes())
+claude = manifest["claude_code"]
+version = (home / "claude-bin/current").read_text().strip()
+if (home / "layout-version").read_text().strip() != "3" or local["disk_id"] != pin["disk_id"] or local["version"] != pin["version"]:
+    sys.exit("release-smoke: fresh layout or system disk identity disagrees with the signed manifest")
+if (digest(base / "debian13-arm64.raw") != local["disk"]["sha256"]
+        or digest(base / "debian13-arm64.efi") != local["efi"]["sha256"]
+        or version != claude["version"]
+        or digest(home / "claude-bin/versions" / version / "claude") != claude["raw_sha256"]):
+    sys.exit("release-smoke: fresh system disk or Claude Code hash disagrees with its pin")
+if list((home / "run").glob("base-staging-*")):
+    sys.exit("release-smoke: provisioner staging survived shutdown")
+print("PASS empty-root setup produced verified layout 3 media and pinned Claude Code")
 PY
-  exit 0
+if [ -n "$dmg" ]; then
+  hdiutil detach "$mounted" -quiet || die 'could not detach candidate'
+  mounted=""
+  [ "$(sha256 "$dmg")" = "$digest" ] || die 'DMG changed during smoke'
+  commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["guestd_commit"])' <<<"$pin")"
+  python3 -I "$ROOT/scripts/release-acceptance.py" smoke-receipt "$receipt" "$commit" "$digest" "$pin"
 fi
-
-for scenario in fresh outdated retain; do
-  "$app/Contents/MacOS/cchouse" --release-base-smoke "$archive" "$scenario"
-done
-# Exercise the official archive XCTest with exactly the archive mounted-app smoke used.
-if ! CCH_OFFICIAL_BASE_ARCHIVE="$archive" CCH_OFFICIAL_BASE_SHA256="$pin" \
-     bash "$ROOT/scripts/ci-native.sh" app-base >"$work/official-app-test.log" 2>&1; then
-  cat "$work/official-app-test.log" >&2
-  exit 1
-fi
-printf 'PASS testOfficialArchiveInstallsSparse\n'

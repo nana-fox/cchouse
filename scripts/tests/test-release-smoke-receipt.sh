@@ -4,20 +4,23 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-mkdir -p evidence tools fixture.app/Contents/MacOS
+mkdir -p evidence tools fixture.app/Contents/{MacOS,Resources/guest}
 chmod 700 evidence
 printf 'candidate image\n' >candidate.dmg
-printf 'current official\n' >current
-printf 'previous official\n' >previous
 export FIXTURE="$work" PATH="$work/tools:$PATH"
 python3 - <<'PY'
-import hashlib, plistlib
+import hashlib, json, plistlib
 from pathlib import Path
-for version, file, plist in (("2.0.0", "current", "fixture.app/Contents/Info.plist"),
-                             ("1.0.0", "previous", "previous.plist")):
-    url = f"https://github.com/nana-fox/cchouse/releases/download/v{version}/cchouse-base-v{version}-arm64.tar.zst"
-    Path(plist).write_bytes(plistlib.dumps(dict(CCHBaseURL=url, CCHBaseVersion=version, CCHGitCommit="a" * 40,
-        CCHBaseSHA256=hashlib.sha256(Path(file).read_bytes()).hexdigest())))
+contents = Path("fixture.app/Contents")
+res = contents / "Resources"
+guest = b"a" * 40
+(res / "guest/cch-guestd").write_bytes(guest)
+(res / "Packages.gz").write_bytes(b"index")
+(contents / "Info.plist").write_bytes(plistlib.dumps(dict(CCHGitCommit="a" * 40, CCHGuestdCommit="a" * 40,
+    CCHGuestBinChecksums={"cch-guestd": hashlib.sha256(guest).hexdigest()})))
+(res / "runtime-manifest.json").write_text(json.dumps(dict(disk_id="b" * 64, manifest_version="13.1.2",
+    claude_code=dict(version="2.1.1", raw_sha256=hashlib.sha256(b"Claude").hexdigest()),
+    packages_index=dict(resource="Packages.gz", sha256=hashlib.sha256(b"index").hexdigest()))))
 PY
 cat >tools/hdiutil <<'STUB'
 #!/usr/bin/env bash
@@ -30,37 +33,47 @@ case "$1" in
   detach) [ -d "$2/cchouse.app" ] ;;
 esac
 STUB
-cat >tools/curl <<'STUB'
-#!/usr/bin/env bash
-set -eu
-while [ "$1" != --output ]; do shift; done
-case "$3" in
-  */v2.0.0/*) cp current "$2" ;;
-  */v1.0.0/*) cp previous "$2" ;;
-  *) exit 99 ;;
-esac
-STUB
 cat >fixture.app/Contents/MacOS/cchouse <<'STUB'
-#!/usr/bin/env bash
-set -eu
-[ "$1" = --release-base-smoke ]
-case "$3" in
-  fresh) cmp current "$2"; echo 'PASS clean base install: 2.0.0' ;;
-  previous) cmp current "$2"; cmp previous "$4"
-    [ "$5" = "$(shasum -a 256 <previous | cut -d' ' -f1)" ] && [ "$6" = 1.0.0 ]
-    [ "${FAIL_PREVIOUS:-0}" = 0 ]
-    if [ "${CHANGE_IMAGE:-0}" = 1 ]; then echo changed >>candidate.dmg; fi
-    echo 'PASS previous official base: updated' ;;
-  *) exit 99 ;;
-esac
-printf '%s\n' "$3" >>"$FIXTURE/events"
+#!/usr/bin/env python3
+import hashlib, json, os, signal, sys, time
+from pathlib import Path
+home = Path(os.environ["CCHOUSE_HOME"])
+fixture = Path(os.environ["FIXTURE"])
+with (fixture / "events").open("a") as stream:
+    print(home.name, file=stream)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if home.name == "old":
+    assert (home / "layout-version").read_text() == "2\n"
+    if os.getenv("CHANGE_OLD"):
+        (home / "sentinel").write_text("changed")
+    print("refusing data root", flush=True)
+else:
+    assert not list(home.iterdir())
+    (home / "layout-version").write_text("3\n")
+    base = home / "base"
+    base.mkdir()
+    raw, efi = b"disk", b"efi"
+    (base / "debian13-arm64.raw").write_bytes(raw)
+    (base / "debian13-arm64.efi").write_bytes(efi)
+    (base / "manifest.json").write_text(json.dumps(dict(
+        disk_id="b" * 64, version="13.1.2", disk=dict(sha256=hashlib.sha256(raw).hexdigest()),
+        efi=dict(sha256=hashlib.sha256(efi).hexdigest()))))
+    (home / "run").mkdir()
+    directory = home / "claude-bin/versions/2.1.1"
+    directory.mkdir(parents=True)
+    (directory / "claude").write_bytes(b"bad" if os.getenv("WRONG_CLAUDE") else b"Claude")
+    if os.getenv("CHANGE_IMAGE"):
+        (fixture / "candidate.dmg").write_text("changed")
+    (home / "claude-bin/current").write_text("2.1.1\n")
+while True:
+    time.sleep(0.1)
 STUB
 chmod +x tools/* fixture.app/Contents/MacOS/cchouse
 smoke() {
-  bash "${TEST_RELEASE_SMOKE_SCRIPT:-$ROOT/scripts/release-smoke.sh}" --dmg candidate.dmg --previous-plist previous.plist --receipt "$1"
+  bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt "$1"
 }
 smoke evidence/release-smoke.json
-[ "$(paste -sd ' ' events)" = 'fresh previous' ]
+[ "$(paste -sd ' ' events)" = 'old fresh' ]
 [ "$(stat -f %Lp evidence/release-smoke.json)" = 600 ]
 python3 - <<'PY'
 from pathlib import Path
@@ -68,26 +81,14 @@ import hashlib, json
 data = json.loads(Path("evidence/release-smoke.json").read_text())
 assert data["dmg_sha256"] == hashlib.sha256(Path("candidate.dmg").read_bytes()).hexdigest()
 assert data["app_commit"] == "a" * 40
-assert data["kind"] == "official-base-installer-model-smoke"
-assert data["scenarios"] == {"fresh_base_install": "pass", "previous_official_base": "updated"}
-for label, name, version in (("base", "current", "2.0.0"), ("previous_base", "previous", "1.0.0")):
-    assert data[label] == {"archive_sha256": hashlib.sha256(Path(name).read_bytes()).hexdigest(), "version": version}
+assert data["runtime"] == dict(disk_id="b" * 64, version="13.1.2", guestd_commit="a" * 40)
+assert data["kind"] == "packaged-runtime-smoke"
+assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"}
 PY
-if FAIL_PREVIOUS=1 smoke evidence/failed.json; then
-  echo 'expected smoke failure' >&2
-  exit 1
-fi
-[ ! -e evidence/failed.json ]
-if CHANGE_IMAGE=1 smoke evidence/changed.json; then
-  echo 'expected smoke failure' >&2
-  exit 1
-fi
-[ ! -e evidence/changed.json ]
-: >events
-printf 'corrupt\n' >>previous
-if smoke evidence/corrupt.json; then
-  echo 'expected smoke failure' >&2
-  exit 1
-fi
-[ ! -e evidence/corrupt.json ] && [ ! -s events ]
-echo 'PASS stubbed mounts, downloads and App smoke verify archive pins, receipt and error handling'
+! CHANGE_OLD=1 smoke evidence/changed-old.json
+! WRONG_CLAUDE=1 smoke evidence/wrong-claude.json
+! CHANGE_IMAGE=1 smoke evidence/changed-image.json
+printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
+! smoke evidence/wrong-guest.json
+[ "$(find evidence -type f | wc -l | tr -d ' ')" = 1 ]
+echo 'PASS packaged runtime smoke binds digest, guestd, disk identity and both launch scenarios'

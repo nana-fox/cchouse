@@ -1,5 +1,6 @@
 import AppKit
 import CCHCore
+import CryptoKit
 import SwiftUI
 import XCTest
 @testable import CCHouseKit
@@ -21,29 +22,47 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: fixtures
 
-    /// Short root under /tmp: control.sock must fit a unix socket path. `readyBase`: an installed runtime
-    /// environment with every required capability (empty placeholder files), so 新建账号 can create.
-    private func makeModel(readyBase: Bool = false, outdatedBase: Bool = false, account: AccountConfig? = nil) throws -> (AppModel, URL) {
+    /// Short root under /tmp so control.sock fits a unix socket path.
+    private func makeModel(readyBase: Bool = false, account: AccountConfig? = nil, runtimeUpdate: Bool = false) throws -> (AppModel, URL) {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths)
         try store.prepareDirectories()
         if let account { try store.save(account) }
-        if readyBase || outdatedBase {
-            let fm = FileManager.default
-            for file in [paths.baseDisk, paths.baseEFI, paths.baseManifest] {
-                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            }
-            try Data().write(to: paths.baseDisk)
-            try Data().write(to: paths.baseEFI)
-            let capabilities = outdatedBase ? BaseManifest.required.subtracting([.claudeCache]) : BaseManifest.required
-            let manifest = ["version": "2026.12.1", "capabilities": capabilities.map(\.rawValue).sorted()] as [String: Any]
-            try JSONSerialization.data(withJSONObject: manifest).write(to: paths.baseManifest)
+        if readyBase {
+            let media = Data("fixture".utf8)
+            let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+            try media.write(to: paths.baseDisk)
+            try media.write(to: paths.baseEFI)
+            try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash,
+                             diskSize: UInt64(media.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
+            let version = "2.1.1"
+            let directory = paths.claudeVersionsDir.appendingPathComponent(version)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileOps.writeAtomically(media, to: directory.appendingPathComponent("claude"), mode: 0o700)
+            try Data((version + "\n").utf8).write(to: paths.claudeCurrentFile)
         }
-        let model = try AppModel(paths: paths)
-        if readyBase { XCTAssertTrue(model.baseAvailable && !model.baseOutdated, "fixture: ready runtime environment") }
-        if outdatedBase { XCTAssertTrue(model.baseAvailable && model.baseOutdated, "fixture: outdated runtime environment") }
+        let bundle: Bundle
+        if runtimeUpdate {
+            let bundleURL = root.appendingPathComponent("Runtime.bundle")
+            let contents = bundleURL.appendingPathComponent("Contents")
+            let resources = contents.appendingPathComponent("Resources")
+            let repoResources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources")
+            try FileManager.default.createDirectory(at: resources.appendingPathComponent("guest"), withIntermediateDirectories: true)
+            let info: [String: Any] = ["CFBundleIdentifier": "com.cchouse.snapshot", "CFBundlePackageType": "BNDL",
+                                       "CCHGuestBinChecksums": ["cch-guestd": String(repeating: "a", count: 64)]]
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            for name in ["runtime-manifest.json", "Packages.gz"] {
+                try FileManager.default.copyItem(at: repoResources.appendingPathComponent(name),
+                                                 to: resources.appendingPathComponent(name))
+            }
+            bundle = try XCTUnwrap(Bundle(url: bundleURL))
+        } else { bundle = .main }
+        let model = try AppModel(paths: paths, secrets: nil, runtimeBundle: bundle)
+        if runtimeUpdate { XCTAssertTrue(model.baseUpdateAvailable) }
+        if readyBase { XCTAssertTrue(model.canCreateAccount) }
         return (model, root)
     }
 
@@ -80,98 +99,17 @@ final class UXSnapshotTests: XCTestCase {
             .appendingPathComponent("../../Sources/CCHouseKit/\(path)").standardizedFileURL, encoding: .utf8)
     }
 
-    private func setupView(_ model: AppModel, _ facts: BaseSetupView.Facts, inSheet: Bool = false,
-                           runtimeRequested: Bool = false, otherSourcesOpen: Bool = false) -> BaseSetupView {
-        // The shipped official pin, as in a release build (the test bundle has none).
-        model.baseSetup.configureOfficialSourceForTesting(url: OfficialBaseFixture.url, sha256: OfficialBaseFixture.sha256,
-                                                          sizeMB: OfficialBaseFixture.sizeMB)
-        return BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: inSheet, runtimeRequested: runtimeRequested,
-                             preview: facts, otherSourcesOpen: otherSourcesOpen)
+    private func setupView(_ model: AppModel, _ facts: BaseSetupView.Facts, inSheet: Bool = false) -> BaseSetupView {
+        BaseSetupView(setup: model.baseSetup, inSheet: inSheet, preview: facts)
     }
 
-    // The states docs/ux/README.md §2 starts from (progress details in the 已下载 / 总量 MB · 速度 MB/s form).
     private let freshDownloading = BaseSetupView.Facts(
-        baseAvailable: false, baseOutdated: false,
-        base: .working(title: "正在下载运行环境", detail: DownloadProgress.detail(received: 312_400_000, total: 820_000_000, bytesPerSecond: 6_300_000), fraction: 0.38), phase: .downloading)
-    /// Old runtime environment and no Claude Code yet: the update comes first.
-    private let outdated = BaseSetupView.Facts(baseAvailable: true, baseOutdated: true, baseVersion: "2026.10.1")
-    private let claudeDownloading = BaseSetupView.Facts(
-        baseAvailable: true, baseOutdated: false,
-        claude: .working(title: "正在下载 Claude Code", detail: DownloadProgress.detail(received: 58_600_000, total: 140_000_000, bytesPerSecond: 4_200_000), fraction: 0.42))
-    /// Issue #24/#52: the first download stopped with 「取消」 (no resume point in the fixture).
-    private let freshPaused = BaseSetupView.Facts(baseAvailable: false, baseOutdated: false, downloadPaused: true)
-
-    private func spec(_ facts: BaseSetupView.Facts, _ surface: Surface = .page) -> SetupScreenSpec {
-        SetupScreenSpec.derive(facts.snapshot(surface))
-    }
-
-    // MARK: what the snapshot states show (BaseSetupView → SetupScreenSpec)
-
-    func testOldRuntimeIsUpdatedBeforeClaudeCode() {
-        XCTAssertFalse(AppModel.claudeNeedsSetup(baseAvailable: true, baseOutdated: true, claudeInstalled: false, claudeDeferred: false))
-        XCTAssertFalse(AppModel.claudeNeedsSetup(baseAvailable: false, baseOutdated: false, claudeInstalled: false, claudeDeferred: false))
-        XCTAssertFalse(AppModel.claudeNeedsSetup(baseAvailable: true, baseOutdated: false, claudeInstalled: false, claudeDeferred: true))
-        XCTAssertTrue(AppModel.claudeNeedsSetup(baseAvailable: true, baseOutdated: false, claudeInstalled: false, claudeDeferred: false))
-
-        for surface in Surface.allCases {
-            XCTAssertFalse(spec(outdated, surface).claudeStep, "\(surface)")
-            XCTAssertEqual(spec(outdated, surface).title, "需要更新运行环境", "\(surface)")
-        }
-        // One title for the whole first setup: the runtime environment, then Claude Code.
-        XCTAssertEqual(spec(freshDownloading).title, "正在准备 cchouse")
-        // Issue #24/#52: the paused first screen names the pause, does not restart, keeps 新建账号 closed.
-        XCTAssertEqual(spec(freshPaused).title, "运行环境下载已暂停")
-        XCTAssertFalse(spec(freshPaused).newAccountEnabled)
-        XCTAssertEqual(spec(freshPaused).autoAction, .none)
-        XCTAssertEqual(spec(freshPaused).primaryTitle(resumable: false, failed: false), "重新下载")
-        XCTAssertEqual(spec(freshPaused).primaryTitle(resumable: true, failed: false), "继续下载")
-        XCTAssertEqual(spec(claudeDownloading).title, "正在准备 cchouse")
-        var installing = claudeDownloading
-        installing.base = .working(title: "正在安装…", detail: nil, fraction: 1)
-        installing.phase = .installing
-        XCTAssertFalse(spec(installing).claudeStep, "the runtime install finishes before step 2 shows")
-    }
-
-    func testOfficialCloneDoesNotOfferUpgradeButOlderCloneDoes() throws {
-        let (model, root) = try makeModel(readyBase: true)
-        defer { dispose(model, root) }
-        let shipped: Set<GuestCapability> = [.shareBind, .displayScale, .netmodeDHCP]
-        let officialVersion = "13.20261202.1208"
-        let manifest: [String: Any] = [
-            "version": officialVersion, "capabilities": shipped.map(\.rawValue),
-            "disk": ["sha256": "30dedee72b04796535041801c1b71ad3a34eadcdb1ed22f4a5aec2cc69c8bc1d"],
-            "efi": ["sha256": String(repeating: "a", count: 64)],
-        ]
-        let store = AccountStore(paths: CCHPaths(root: root))
-        try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
-        model.refreshBase()
-        XCTAssertThrowsError(try ReleaseBaseSmoke.requireOutdatedSource(store), "a compatible official source cannot pass as outdated")
-        var config = fixtureAccount()
-        config.baseVersion = officialVersion
-        config.guestCapabilities = shipped
-        try store.save(config)
-        XCTAssertFalse(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
-        config.baseDiskSHA256 = (manifest["disk"] as? [String: String])?["sha256"]
-        XCTAssertFalse(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
-        config.baseDiskSHA256 = String(repeating: "a", count: 64)
-        XCTAssertTrue(model.upgradeAvailable(AccountRuntime(config: config, store: store)),
-                      "a recorded unfamiliar hash must override the legacy version fallback")
-        config.baseDiskSHA256 = nil
-        config.baseVersion = "13.20261130.0800"
-        XCTAssertTrue(model.upgradeAvailable(AccountRuntime(config: config, store: store)))
-    }
-
-    func testFailedOptionalRuntimeUpdateKeepsItsOwnRetry() {
-        var facts = BaseSetupView.Facts(baseAvailable: true, baseOutdated: false, baseUpdateAvailable: true)
-        facts.base = .failed("运行环境下载失败", detail: nil)
-        let sheet = SetupScreenSpec.derive(facts.snapshot(.sheet, runtimeRequested: true))
-        XCTAssertFalse(sheet.claudeStep)
-        XCTAssertEqual(sheet.title, "更新运行环境")
-        XCTAssertEqual(sheet.primaryTitle(resumable: false, failed: true), "重试")
-        XCTAssertTrue(spec(facts, .page).claudeStep)
-        facts.claude = .working(title: "正在下载 Claude Code", detail: nil, fraction: nil)
-        XCTAssertFalse(SetupScreenSpec.derive(facts.snapshot(.sheet, runtimeRequested: true)).claudeStep)
-    }
+        state: .working(title: "正在下载运行环境…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
+    private let freshInstalling = BaseSetupView.Facts(
+        state: .working(title: "正在安装运行环境…", detail: nil, fraction: 0.6))
+    private let freshPaused = BaseSetupView.Facts(downloadPaused: true, hasPartial: true)
+    private let failedUpdate = BaseSetupView.Facts(updating: true,
+        state: .failed("下载未完成，请稍后重试。已下载的部分已保留。", detail: "snapshot.debian.org（HTTP 503）"))
 
     func testBindingConfirmationReflectsSourceAndStoppedVM() throws {
         let (model, root) = try makeModel(readyBase: true)
@@ -242,23 +180,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: outsideRun.path), target.path)
     }
 
-    func testSmokeFixturesExerciseRealSparseAndExistingAccountFiles() throws {
-        let (model, root) = try makeModel()
-        defer { dispose(model, root) }
-        let store = AccountStore(paths: CCHPaths(root: root))
-        try ReleaseBaseSmoke.seedOutdatedBase(store)
-        XCTAssertNoThrow(try ReleaseBaseSmoke.requireOutdatedSource(store))
-        var statBuffer = stat()
-        XCTAssertEqual(stat(store.paths.baseDisk.path, &statBuffer), 0)
-        XCTAssertEqual(statBuffer.st_size, 64 << 20)
-        XCTAssertLessThan(statBuffer.st_blocks * 512, statBuffer.st_size)
-        // Temporarily supply the new capability for the format/hash verifier, then check it accepts
-        // the fixture by size and digest through the same production verification path.
-        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: store.paths.baseManifest)) as? [String: Any])
-        manifest["capabilities"] = BaseManifest.required.map(\.rawValue)
-        try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
-        XCTAssertEqual(try BaseInstaller(store: store).verify(store.paths.baseDir) { _ in }.diskSize, 64 << 20)
-    }
+
 
     func testDownloadProgressHasIdleAndCompletionReports() throws {
         var stalled = DownloadProgress(at: 0)
@@ -287,42 +209,20 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), before)
     }
 
-    func testClaudeDownloadRequiresCurrentBaseInWorkspace() throws {
-        let config = fixtureAccount()
-        let (workspace, root) = try makeModel(outdatedBase: true, account: config)
-        defer { dispose(workspace, root) }
-        let account = try XCTUnwrap(workspace.selected)
-        workspace.openRuntimeMenuAction(for: account)
-        XCTAssertEqual(workspace.runtimeMenuTitle, "更新运行环境")
-        XCTAssertEqual(workspace.sheet?.id, AppModel.Sheet.baseSetup.id)
-        XCTAssertNil(workspace.dialog)
-        let live = BaseSetupView.liveFacts(workspace)
-        XCTAssertEqual(SetupScreenSpec.derive(live.snapshot(.sheet, runtimeRequested: true)).title, "需要更新运行环境")
-        XCTAssertThrowsError(try ReleaseBaseSmoke.requireOutdatedSource(AccountStore(paths: CCHPaths(root: root)))) {
-            // The UI's tiny fixture carries capability metadata but has no disk identity.
-            XCTAssertTrue(String(describing: $0).contains("outdated source"))
-        }
-        workspace.deferClaudeCode()
-        workspace.downloadClaudeCode()
-        XCTAssertTrue(workspace.claudeSetupDeferred)
-        XCTAssertEqual(workspace.claudeCache.state, .idle)
-    }
 
-    func testNoAccountCreationWhilePreparing() throws {
-        XCTAssertTrue(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: false, claudeWorking: false))
-        XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: true, claudeWorking: false), "runtime downloading")
-        XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: false, claudeWorking: true), "Claude Code downloading")
-        XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: true, baseWorking: false, claudeWorking: false))
-        for facts in [freshDownloading, outdated, claudeDownloading] {
-            XCTAssertFalse(spec(facts).newAccountEnabled)
-        }
+
+    func testNoAccountCreationWhilePreparing() {
+        XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: true))
+        XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: false, baseWorking: true))
+        XCTAssertFalse(AppModel.canCreateAccount(baseNeedsSetup: false, claudeWorking: true))
+        XCTAssertTrue(AppModel.canCreateAccount(baseNeedsSetup: false))
     }
 
     func testNewAccountUsesTheLiveSetupGate() throws {
-        let (outdated, oldRoot) = try makeModel(outdatedBase: true)
-        defer { dispose(outdated, oldRoot) }
-        outdated.newAccount()
-        XCTAssertEqual(outdated.sheet?.id, AppModel.Sheet.baseSetup.id)
+        let (fresh, freshRoot) = try makeModel()
+        defer { dispose(fresh, freshRoot) }
+        fresh.newAccount()
+        XCTAssertNil(fresh.sheet)
         let (ready, readyRoot) = try makeModel(readyBase: true)
         defer { dispose(ready, readyRoot) }
         ready.newAccount()
@@ -347,9 +247,10 @@ final class UXSnapshotTests: XCTestCase {
                      "SHA-256（可选）", "恢复默认", "NodeField("] {
             XCTAssertFalse(src.contains(gone), gone)
         }
-        for kept in ["其他来源", "重新下载", "从文件导入…"] {
-            XCTAssertTrue(src.contains(kept), kept)
+        for removed in ["其他来源", "从文件导入…", "需要更新运行环境"] {
+            XCTAssertFalse(src.contains(removed), removed)
         }
+        XCTAssertTrue(src.contains("丢弃断点"))
     }
 
     /// 新建账号: no preview box, no cch line, no mode notes, no footer slogans, no timer; two warnings only.
@@ -385,11 +286,10 @@ final class UXSnapshotTests: XCTestCase {
     /// Alerts: one consequence each; the data-loss and safety sentences stay.
     func testAlertsKeepOnlyTheConsequence() {
         XCTAssertTrue(DialogsModifier.resetMessage.contains("清空客机内所有文件"))
-        XCTAssertTrue(DialogsModifier.upgradeMessage.contains("清除未迁移文件与浏览器登录态"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("不可恢复"))
         XCTAssertTrue(FolderPolicy.Warning.homeDirectory.message.contains("家目录"))
         XCTAssertTrue(FolderPolicy.Warning.sensitive("~/.ssh").message.contains("密钥"))
-        for m in [DialogsModifier.shutdownMessage, DialogsModifier.resetMessage, DialogsModifier.upgradeMessage, DialogsModifier.deleteMessage] {
+        for m in [DialogsModifier.shutdownMessage, DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
             XCTAssertLessThanOrEqual(m.count, 24, m)
         }
     }
@@ -431,13 +331,13 @@ final class UXSnapshotTests: XCTestCase {
     func testSetupPageFitsTheMainArea() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
-        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("outdated", outdated), ("claude", claudeDownloading)] {
+        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
             let size = fitting(setupView(model, facts), model: model)
             XCTAssertGreaterThan(size.height, 160, "\(name): icon, title and progress / form")
             XCTAssertLessThanOrEqual(size.height, Self.pageCanvas.height, "\(name): \(size.height)pt")
             XCTAssertLessThanOrEqual(size.width, Self.pageCanvas.width, "\(name): \(size.width)pt")
         }
-        let sheet = fitting(setupView(model, claudeDownloading, inSheet: true), model: model)
+        let sheet = fitting(setupView(model, freshInstalling, inSheet: true), model: model)
         XCTAssertEqual(sheet.width, 460, accuracy: 0.5)
         XCTAssertLessThanOrEqual(sheet.height, Self.sheetLimit)
     }
@@ -480,19 +380,8 @@ final class UXSnapshotTests: XCTestCase {
         try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
         try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
-        // 「其他来源」 with a resume point of the official archive: 重新下载 and the official file import, no link field.
-        let runDir = model.store.paths.runDir
-        try BaseResume(url: OfficialBaseFixture.url, expectedSHA256: OfficialBaseFixture.sha256, resumeData: Data("resume".utf8),
-                       receivedBytes: 200 << 20).save(runDir: runDir)
-        XCTAssertNotNil(model.baseSetup.resumable)
-        try shot("setup-sheet-other-sources", setupView(model, freshPaused, inSheet: true, otherSourcesOpen: true), model: model)
-        BaseResume.clear(runDir: runDir)
-        try shot("setup-page-outdated", setupView(model, outdated), model: model, canvas: Self.pageCanvas)
-        try shot("setup-page-claude", setupView(model, claudeDownloading), model: model, canvas: Self.pageCanvas)
-        try shot("setup-sheet-claude", setupView(model, claudeDownloading, inSheet: true), model: model)
-        var failedUpdate = BaseSetupView.Facts(baseAvailable: true, baseOutdated: false, baseUpdateAvailable: true)
-        failedUpdate.base = .failed("运行环境下载失败", detail: nil)
-        try shot("setup-sheet-base-failed", setupView(model, failedUpdate, inSheet: true, runtimeRequested: true), model: model)
+        try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
+        try shot("setup-sheet-base-failed", setupView(model, failedUpdate, inSheet: true), model: model)
         let (ready, readyRoot) = try makeModel(readyBase: true)
         defer { dispose(ready, readyRoot) }
         XCTAssertTrue(ready.canCreateAccount, "fixture: 新建账号 shows its enabled state")
@@ -513,33 +402,29 @@ final class UXSnapshotTests: XCTestCase {
         }
 
         let config = fixtureAccount()
-        let (workspace, workspaceRoot) = try makeModel(outdatedBase: true, account: config)
+        let (workspace, workspaceRoot) = try makeModel(readyBase: true, account: config, runtimeUpdate: true)
         defer { dispose(workspace, workspaceRoot) }
         let account = try XCTUnwrap(workspace.selected)
-        try shot("overview-outdated", OverviewView(rt: account), model: workspace, canvas: Self.pageCanvas)
-        try shot("preferences-outdated", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache),
+        try shot("preferences-runtime", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache),
                  model: workspace)
-        XCTAssertFalse(workspace.canCreateAccount)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
         let busy = account
         let busyPermit = try XCTUnwrap(busy.beginOperation(.restart))
         try shot("account-menu-restarting", MoreMenu(rt: busy, previewOpen: true), model: ready)
         busy.finishOperation(busyPermit)
-        try shot("account-menu-outdated", MoreMenu(rt: account, previewOpen: true), model: workspace)
-        try shot("welcome-disabled", WelcomeView(), model: workspace, canvas: Self.pageCanvas)
+        try shot("welcome-disabled", WelcomeView(), model: model, canvas: Self.pageCanvas)
     }
 
-    func testRenderWorkspaceUpgradeLocked() throws {
-        let (upgradeModel, upgradeRoot) = try makeModel(readyBase: true, account: fixtureAccount())
-        defer { dispose(upgradeModel, upgradeRoot) }
-        let upgrading = try XCTUnwrap(upgradeModel.selected)
-        let permit = try XCTUnwrap(upgrading.beginOperation(.upgrade))
-        upgrading.upgrading = .backingUp
-        defer { upgrading.upgrading = nil; upgrading.finishOperation(permit) }
-        upgradeModel.setTab(.browser)
-        XCTAssertEqual(upgradeModel.tab, .overview)
-        try shot("workspace-upgrade-locked", WorkspaceView(rt: upgrading), model: upgradeModel,
-                 canvas: Self.pageCanvas, comparePixels: true)
+    func testRenderWorkspaceResetLocked() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        let permit = try XCTUnwrap(runtime.beginOperation(.reset))
+        defer { runtime.finishOperation(permit) }
+        model.setTab(.browser)
+        XCTAssertEqual(model.tab, .overview)
+        try shot("workspace-reset-locked", WorkspaceView(rt: runtime), model: model,
+                 canvas: Self.pageCanvas)
     }
 
     /// Renders at the display's backing scale in the light (aqua) appearance.

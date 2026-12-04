@@ -11,7 +11,7 @@ export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
 cd "$ROOT"
 swift package --package-path app clean
 swift package --package-path cli clean
-unset CCH_OFFICIAL_BASE_ARCHIVE CCH_OFFICIAL_BASE_SHA256 CCH_GATE_NODES CCH_GATE_DMG CCH_GATE_BASE
+unset CCH_GATE_NODES CCH_GATE_DMG CCH_GATE_BASE CCH_GATE_DL_CACHE
 bash "$ROOT/scripts/with-case-sensitive-apfs.sh" \
   swift test --package-path app --force-resolved-versions -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings
 swift test --package-path cli --force-resolved-versions -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings

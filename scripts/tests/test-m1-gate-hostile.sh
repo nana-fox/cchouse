@@ -92,10 +92,9 @@ grep -q '^BLOCKED .*不可比' <<<"$result"
 ! grep -q '^FAIL' <<<"$result"
 
 if [ "${CCH_HOSTILE:-0}" = 1 ]; then
-  # The normal read-only output guard must refuse the system Data volume before extraction.
-  # Give base-unpack an absent archive so this test cannot create or extract anything there.
-  if CCHOUSE_HOME="$work_area/home" bash "$ROOT/scripts/base-unpack.sh" "$work_area/absent.tar.zst" \
-       --out /System/Volumes/Data >"$work_area/system.out" 2>&1 ||
+  # Invoke the developer image's output guard directly. It must not write to this volume.
+  if ( . "$ROOT/guest-image/scripts/data-root-guard.sh"; guard_out_dir /System/Volumes/Data ) \
+       >"$work_area/system.out" 2>&1 ||
      ! grep -q 'refusing --out /System/Volumes/Data' "$work_area/system.out"; then
     echo 'hostile: system Data volume was not refused by the output guard' >&2
     exit 1

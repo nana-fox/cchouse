@@ -317,25 +317,7 @@ final class NodeWizard: ObservableObject {
     /// 先用本机网络: no node, no secret; boots right away, then the same 「已就绪」 page as a fixed node.
     func createWithoutNode() {
         guard createsWithoutNode, nameError == nil, let id = accountID, model.canCreateAccount else { return }
-        let display = displayName
-        buildingName = display
-        phase = .building(0.35, "")
-        do {
-            let config = try model.store.create(id: id, displayName: display, tier: model.global.defaultTier,
-                                                network: netMode, node: nil, secret: nil, probe: nil)
-            let rt = model.added(config)
-            model.tab = .overview
-            phase = .building(0.72, "")
-            rt.start { [weak self] r in
-                guard let self else { return }
-                switch r {
-                case .success: self.phase = .ready(id)
-                case .failure(let e): self.phase = .failed("已创建，但启动失败：\(e)")
-                }
-            }
-        } catch {
-            phase = .failed("\(error)")
-        }
+        create(id: id, network: netMode, node: nil, secret: nil, probe: nil)
     }
 
     func apply() {
@@ -357,24 +339,37 @@ final class NodeWizard: ObservableObject {
             }
         case .new:
             guard let id = accountID, nameError == nil, model.canCreateAccount else { return }
-            let display = displayName
-            buildingName = display
-            phase = .building(0.3, "")
             let probe = result.map { AccountConfig.Probe(ip: $0.ip, location: $0.location, isp: $0.isp, latencyMs: $0.latencyMs, checkedAt: Date()) }
-            do {
-                let config = try model.store.create(id: id, displayName: display, tier: model.global.defaultTier,
-                                                    network: .fixedNode, node: node, secret: secret, probe: probe)
+            create(id: id, network: .fixedNode, node: node, secret: secret, probe: probe)
+        }
+    }
+
+    private func create(id: AccountID, network: NetworkMode, node: NodeSpec?,
+                        secret: ProxySecret?, probe: AccountConfig.Probe?) {
+        if case .building = phase { return }
+        let display = displayName
+        let tier = model.global.defaultTier
+        let store = model.store
+        buildingName = display
+        phase = .building(0.35, "")
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try store.create(id: id, displayName: display, tier: tier,
+                                          network: network, node: node, secret: secret, probe: probe) }
+            }.value
+            guard !model.isQuitting else { return }
+            switch result {
+            case .failure(let error): phase = .failed("\(error)")
+            case .success(let config):
                 let rt = model.added(config)
+                model.tab = .overview
                 phase = .building(0.72, "")
-                rt.start { [weak self] r in
-                    guard let self else { return }
-                    switch r {
+                rt.start { [self] result in
+                    switch result {
                     case .success: self.phase = .ready(id)
-                    case .failure(let e): self.phase = .failed("已创建，但启动失败：\(e)")
+                    case .failure(let error): self.phase = .failed("已创建，但启动失败：\(error)")
                     }
                 }
-            } catch {
-                phase = .failed("\(error)")
             }
         }
     }
@@ -715,27 +710,12 @@ struct PreferencesSheet: View {
             .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
             VStack(spacing: 16) {
                 TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
-                row("运行环境", baseSubtitle, mono: model.baseAvailable && !setup.phase.isDownload) {
-                    HStack(spacing: 8) {
-                        if let status = setup.phase.statusText {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.mini)
-                                Text(status)
-                            }
-                            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                        } else if model.baseAvailable {
-                            HStack(spacing: 5) {
-                                StatusDot(color: model.baseOutdated || model.baseUpdateAvailable ? Palette.amber : Palette.green)
-                                Text(model.baseOutdated ? "版本过旧" : (model.baseUpdateAvailable ? "有新版" : "已就绪"))
-                            }
-                            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                        }
-                        if model.baseUpdateAvailable && !model.baseNeedsSetup && !setup.isWorking {
-                            Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
-                        } else if let action = BaseSetup.settingsButtonTitle(phase: setup.phase, baseAvailable: model.baseAvailable,
-                                                                             baseNeedsSetup: model.baseNeedsSetup) {
-                            Button(action) { model.sheet = .baseSetup }.buttonStyle(.ccPrimary)
-                        }
+                row("运行环境", baseSubtitle, mono: false) {
+                    if setup.isWorking || setup.needsAttention || model.showsSetupPage {
+                        Button(setup.isWorking ? "查看进度" : "准备…") { model.sheet = .baseSetup }.buttonStyle(.cc)
+                    } else if model.baseUpdateAvailable {
+                        Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
+                            .disabled(model.claudeCache.isWorking)
                     }
                 }
                 if !model.baseNeedsSetup { claudeRow }
@@ -756,8 +736,10 @@ struct PreferencesSheet: View {
     }
 
     private var baseSubtitle: String {
-        if setup.phase.isDownload, case .working(_, let detail?, _) = setup.state { return detail }
-        return BaseSetup.settingsSubtitle(phase: setup.phase, baseAvailable: model.baseAvailable, baseVersion: model.baseVersion)
+        let version = model.baseVersion ?? "未安装"
+        let cache = model.maintenance.usage.map { DiskUsage.format($0.downloads) } ?? "正在计算…"
+        let update = model.baseUpdateAvailable ? " · 有新版运行环境" : ""
+        return "清单 \(version) · 下载缓存 \(cache)\(update)"
     }
 
     static let width: CGFloat = 428
@@ -801,10 +783,10 @@ struct PreferencesSheet: View {
             if claudeCache.isWorking {
                 Button("取消") { model.cancelClaudeCode() }.buttonStyle(.cc)
             } else if claudeCache.isInstalled {
-                Button("更新") { model.downloadClaudeCode() }.buttonStyle(.cc)
+                Button("检查更新") { model.downloadClaudeCode() }.buttonStyle(.cc).disabled(setup.isWorking)
             } else {
                 Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
-                    .help(ClaudeCodeText.size)
+                    .help(ClaudeCodeText.size).disabled(setup.isWorking)
             }
         }
     }
@@ -838,7 +820,7 @@ struct PreferencesSheet: View {
     }
 
     static func usageBreakdown(_ u: MaintenanceCenter.DiskReport) -> String {
-        ([("运行环境", u.base)] + u.accounts.map { ($0.name, $0.bytes) })
+        ([("运行环境", u.base), ("下载缓存", u.downloads)] + u.accounts.map { ($0.name, $0.bytes) })
             .map { "\($0.0)  \(DiskUsage.format($0.1))" }.joined(separator: "\n")
     }
 
@@ -995,9 +977,6 @@ struct DialogsModifier: ViewModifier {
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
-            case .upgrade(let rt, let target):
-                Button("取消", role: .cancel) {}
-                Button("升级") { model.upgrade(rt, confirmedTarget: target) }
             case .delete(let rt):
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { model.delete(rt) }
@@ -1014,7 +993,6 @@ struct DialogsModifier: ViewModifier {
             switch d {
             case .shutdown: Text(Self.shutdownMessage)
             case .reset: Text(Self.resetMessage)
-            case .upgrade: Text(Self.upgradeMessage)
             case .delete: Text(Self.deleteMessage)
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m), .recoveryError(let m): Text(m)
@@ -1027,14 +1005,12 @@ struct DialogsModifier: ViewModifier {
     /// One sentence per alert. Keep the scope of data loss explicit.
     static let shutdownMessage = "会结束正在运行的任务。"
     static let resetMessage = "将清空客机内所有文件，节点与共享文件夹保留。"
-    static let upgradeMessage = "将清除未迁移文件与浏览器登录态。"
     static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
 
     private var title: String {
         switch model.dialog {
         case .shutdown(let rt)?: return "关闭 \(rt.config.displayName)？"
         case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
-        case .upgrade(let rt, let target)?: return "升级 \(rt.config.displayName) 的环境至 \(target.version)？"
         case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return "出错了"

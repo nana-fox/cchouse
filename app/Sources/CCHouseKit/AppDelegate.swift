@@ -203,7 +203,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // A menu action can present its own sheet immediately after showing the window.
-        DispatchQueue.main.async { [weak model] in model?.prepareClaudeCacheOnFirstWindow() }
+        DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -363,14 +363,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 /// Entry point used by the `cchouse` executable.
 @MainActor
 public func runCCHouse() {
-    if CommandLine.arguments.dropFirst().first == "--release-base-smoke" {
-        do { try ReleaseBaseSmoke.run(arguments: Array(CommandLine.arguments.dropFirst(2))) }
-        catch {
-            FileHandle.standardError.write(Data("release-base-smoke: \(error)\n".utf8))
-            exit(EXIT_FAILURE)
-        }
-        return
-    }
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate

@@ -28,7 +28,7 @@ final class DataLayoutTests: XCTestCase {
     func testMissingRootIsCreatedWithMarker() throws {
         let root = base.appendingPathComponent("cchouse")
         try DataLayout.prepare(root)
-        XCTAssertEqual(marker(root), "2\n")
+        XCTAssertEqual(marker(root), "3\n")
         var st = stat(); stat(root.path, &st)
         XCTAssertEqual(st.st_mode & 0o777, 0o700)
         stat(DataLayout.marker(in: root).path, &st)
@@ -91,9 +91,14 @@ final class DataLayoutTests: XCTestCase {
     func testUnknownVersionAndFileRootAreRefused() throws {
         let root = base.appendingPathComponent("cchouse")
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data("3\n".utf8).write(to: DataLayout.marker(in: root))
-        XCTAssertThrowsError(try DataLayout.prepare(root)) {
-            guard case .unsupportedVersion(_, "3")? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+        let marker = DataLayout.marker(in: root)
+        for version in ["1", "2", "", "4"] {
+            let bytes = Data((version + "\n").utf8)
+            try bytes.write(to: marker)
+            XCTAssertThrowsError(try DataLayout.prepare(root)) {
+                guard case .unsupportedVersion? = $0 as? DataLayout.Refusal else { return XCTFail("\($0)") }
+            }
+            XCTAssertEqual(try Data(contentsOf: marker), bytes)
         }
         let file = base.appendingPathComponent("plain")
         try Data("x".utf8).write(to: file)

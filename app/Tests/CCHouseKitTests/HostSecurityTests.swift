@@ -176,8 +176,7 @@ final class VMShareTests: XCTestCase {
         let config = AccountConfig(
             id: id, displayName: "StaleShare", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
             network: .offline, proxy: nil, lastProbe: nil, sharedFolders: [stale], clipboardSync: true,
-            createdAt: Date(timeIntervalSince1970: 0), machineIdB64: "AAAA",
-            guestCapabilities: BaseManifest.required
+            createdAt: Date(timeIntervalSince1970: 0), machineIdB64: "AAAA"
         )
         try store.save(config)
 
@@ -305,7 +304,8 @@ final class DataRootGuardTests: XCTestCase {
         let model = try String(contentsOf: dir.appendingPathComponent("AppModel.swift"), encoding: .utf8)
         XCTAssertFalse(model.contains("try? store.prepareDirectories"))
         XCTAssertTrue(model.contains("init(paths: CCHPaths = .resolve()) throws"))
-        XCTAssertTrue(model.contains("store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }"))
+        XCTAssertTrue(model.contains("store.onLayoutRefusal = { [weak self] r in"))
+        XCTAssertTrue(model.contains("DispatchQueue.main.async { self?.layoutRefused(r) }"))
         let delegate = try String(contentsOf: dir.appendingPathComponent("AppDelegate.swift"), encoding: .utf8)
         XCTAssertTrue(delegate.contains("model = try AppModel(paths: paths)"))
         XCTAssertEqual(delegate.components(separatedBy: "refuseDataRoot(paths, error)").count - 1, 2)

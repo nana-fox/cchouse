@@ -134,7 +134,6 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public var machineIdB64: String
     /// What the account's *cloned disk* supports (copied from the base manifest at create / reset).
     /// Empty for accounts cloned from a pre-M2a base: legacy `/mnt/share/<name>` paths, no host_direct.
-    public var guestCapabilities: Set<GuestCapability>
     /// `manifest.json` version of the base the disk was cloned from (create / reset / upgrade since v0.1.1);
     /// nil for older accounts (BaseUpgradePolicy then falls back to the base's build time).
     public var baseVersion: String?
@@ -145,18 +144,17 @@ public struct AccountConfig: Codable, Equatable, Sendable {
 
     /// Where shared folders appear in this account's guest: `~/share` with `share_bind`, else `/mnt/share`.
     public var shareRoot: String {
-        guestCapabilities.contains(.shareBind) ? FolderPolicy.guestShareRoot : FolderPolicy.guestRoot
+        FolderPolicy.guestShareRoot
     }
 
     public init(id: AccountID, displayName: String, macAddress: String, cpus: Int, memoryMiB: Int,
                 network: NetworkMode = .fixedNode, proxy: Proxy?, lastProbe: Probe? = nil, sharedFolders: [SharedFolder] = [],
                 clipboardSync: Bool = true, createdAt: Date = Date(), machineIdB64: String,
-                guestCapabilities: Set<GuestCapability> = [], baseVersion: String? = nil, baseDiskSHA256: String? = nil) {
+                baseVersion: String? = nil, baseDiskSHA256: String? = nil) {
         self.id = id; self.displayName = displayName; self.macAddress = macAddress; self.cpus = cpus
         self.memoryMiB = memoryMiB; self.network = network; self.proxy = proxy; self.lastProbe = lastProbe
         self.sharedFolders = sharedFolders; self.clipboardSync = clipboardSync
         self.createdAt = createdAt; self.machineIdB64 = machineIdB64
-        self.guestCapabilities = guestCapabilities
         self.baseVersion = baseVersion
         self.baseDiskSHA256 = baseDiskSHA256
         self.sharedFolders = sharedFolders.map { $0.rooted(at: shareRoot) }
@@ -165,7 +163,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, displayName = "display_name", macAddress = "mac_address", cpus, memoryMiB = "memory_mib"
         case network, proxy, lastProbe = "last_probe", sharedFolders = "shared_folders", clipboardSync = "clipboard_sync"
-        case createdAt = "created_at", machineIdB64 = "machine_id_b64", guestCapabilities = "guest_capabilities"
+        case createdAt = "created_at", machineIdB64 = "machine_id_b64"
         case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", generation
     }
 
@@ -189,7 +187,6 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         // Generated on first boot when absent (the storage-layout.md §2 example omits it).
         machineIdB64 = try c.decodeIfPresent(String.self, forKey: .machineIdB64) ?? ""
         // Unknown capability names (a newer app wrote them) are ignored, never fatal.
-        guestCapabilities = Set((try c.decodeIfPresent([String].self, forKey: .guestCapabilities) ?? []).compactMap(GuestCapability.init))
         baseVersion = try? c.decodeIfPresent(String.self, forKey: .baseVersion)
         baseDiskSHA256 = try? c.decodeIfPresent(String.self, forKey: .baseDiskSHA256)
         generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
@@ -213,7 +210,6 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encode(clipboardSync, forKey: .clipboardSync)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(machineIdB64, forKey: .machineIdB64)
-        if !guestCapabilities.isEmpty { try c.encode(guestCapabilities.map(\.rawValue).sorted(), forKey: .guestCapabilities) }
         try c.encodeIfPresent(baseVersion, forKey: .baseVersion)
         try c.encodeIfPresent(baseDiskSHA256, forKey: .baseDiskSHA256)
         if generation != 0 { try c.encode(generation, forKey: .generation) }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Report sensitive data locations without echoing matched values."""
 import argparse
+import gzip
 import hashlib
 import ipaddress
 import mmap
@@ -80,9 +81,9 @@ APPROVED_FIXTURES = {
         31: ("non-example-ipv4", "2b87af09b23b95f0eee9fb1ab81e0b26d7115511724f74eb22afb4901c7180c4"),
     },
     b"app/Tests/CCHouseKitTests/V011Tests.swift": {
-        152: ("credential", "80f72abbaef08aca496446b7cb9392b6ae67ceefad1edce84376dd6f239bd411"),
-        157: ("uri-credential", "84f85301eb63374273edd30c8a831b92c18e9c62b819c4f0c464f910e7e47789"),
-        158: ("uri-credential", "245e8b17299ae20f14ae8b3e174c65076afdc0a91e0c0497faa308092a1026c4"),
+        117: ("credential", "80f72abbaef08aca496446b7cb9392b6ae67ceefad1edce84376dd6f239bd411"),
+        122: ("uri-credential", "84f85301eb63374273edd30c8a831b92c18e9c62b819c4f0c464f910e7e47789"),
+        123: ("uri-credential", "245e8b17299ae20f14ae8b3e174c65076afdc0a91e0c0497faa308092a1026c4"),
     },
     b"rust/cch-gateway/src/policy.rs": {
         81: ("non-example-ipv4", "f107b9824291d3cc084655720a0a76f49190852697cb45bdd6781503cf023d5b"),
@@ -171,6 +172,14 @@ def has_uri_credentials(line):
         if uri.scheme in {"vmess", "ss"} and uri.username is None and re.fullmatch(r"[A-Za-z0-9_+/=-]{24,}", uri.netloc + uri.path):
             return True
     return False
+
+
+def debian_index_lines(stream):
+    # An APT dependency version with an epoch or Debian revision can resemble an IPv4 address.
+    relationship = re.compile(rb"^(?:Pre-Depends|Depends|Recommends|Suggests|Breaks|Conflicts|Provides|Replaces):")
+    version = re.compile(rb"\((?:<<|<=|=|>=|>>) (?:[0-9]+:[0-9][A-Za-z0-9.+~:-]*|[0-9][A-Za-z0-9.+~]*-[0-9][A-Za-z0-9.+~]*)\)")
+    for line in stream:
+        yield version.sub(b"(version)", line) if relationship.match(line) else line
 
 
 def categories(line, executable=False, guest_resource=False):
@@ -305,6 +314,9 @@ def scan_bundle(root):
                             strings = (match[0] for match in EXECUTABLE_STRINGS.finditer(data))
                             failures += report(hits(strings, executable=True, guest_resource=guest_resource),
                                                path, "bundle strings:")
+                    elif path == b"Contents/Resources/Packages.gz":
+                        with gzip.GzipFile(fileobj=stream) as index:
+                            failures += report(hits(debian_index_lines(index)), path, "bundle:")
                     elif header.startswith((b"\xff\xfe", b"\xfe\xff")):
                         text = stream.read().decode("utf-16").encode("utf-8")
                         failures += report(hits(text.split(b"\n")), path, "bundle:")

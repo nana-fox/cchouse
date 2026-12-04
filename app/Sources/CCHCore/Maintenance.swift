@@ -38,63 +38,10 @@ public struct ReleaseVersion: Comparable, Sendable, CustomStringConvertible {
     public static func == (a: ReleaseVersion, b: ReleaseVersion) -> Bool { !(a < b) && !(b < a) }
 }
 
-/// When an existing account should be offered 「升级环境（保留登录态）」.
-public enum BaseUpgradePolicy {
-    /// The installed base's identity (`manifest.json`: `version` `13.YYYYMMDD.HHMM`, `built_at`).
-    public struct Base: Equatable, Sendable {
-        public var version: String?
-        public var builtAt: Date?
-        public var capabilities: Set<GuestCapability>
-        public var diskSHA256: String?
-        public var efiSHA256: String?
-
-        public init(version: String?, builtAt: Date?, capabilities: Set<GuestCapability>,
-                    diskSHA256: String? = nil, efiSHA256: String? = nil) {
-            self.version = version; self.builtAt = builtAt; self.capabilities = capabilities
-            self.diskSHA256 = diskSHA256
-            self.efiSHA256 = efiSHA256
-        }
-
-        public init(manifest data: Data?) {
-            let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            version = obj?["version"] as? String
-            builtAt = (obj?["built_at"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
-            capabilities = BaseManifest.capabilities(data)
-            diskSHA256 = BaseManifest.diskSHA256(in: obj)
-            let efi = obj?["efi"] as? [String: Any]
-            efiSHA256 = (efi?["sha256"] as? String).flatMap(BaseManifest.normalizeSHA256)
-        }
-    }
-
-    /// The base is newer than the account's disk:
-    /// - it declares capabilities the account's disk lacks; or
-    /// - both base versions are known and the installed one is greater; or
-    /// - the account predates `base_version` tracking and the base was built after the account was created.
-    public static func isAvailable(account: AccountConfig, base: Base) -> Bool {
-        if let disk = account.baseDiskSHA256.flatMap(BaseManifest.normalizeSHA256), disk == base.diskSHA256 { return false }
-        let capabilities = BaseManifest.clonedCapabilities(account.guestCapabilities, diskHash: account.baseDiskSHA256,
-                                                          version: account.baseVersion)
-        if !base.capabilities.isSubset(of: capabilities) { return true }
-        guard let current = base.version else { return false }
-        if let mine = account.baseVersion { return current.compare(mine, options: .numeric) == .orderedDescending }
-        if let built = base.builtAt { return built > account.createdAt }
-        return false
-    }
-}
-
-/// Decides whether the app should offer to download a newer official runtime environment.
-public enum BaseFreshness {
-    /// A matching archive digest establishes identity. Otherwise, compare the numeric manifest versions.
-    /// Folder imports and older installations can lack `base/.archive-sha256`.
-    public static func officialUpdateAvailable(officialSHA256: String?, officialVersion: String?,
-                                               installedArchiveSHA256: String?, installedVersion: String?) -> Bool {
-        guard let official = officialSHA256.flatMap(BaseManifest.normalizeSHA256),
-              official != installedArchiveSHA256.flatMap(BaseManifest.normalizeSHA256) else { return false }
-        let versionPattern = #/[0-9]+(?:\.[0-9]+)*/#
-        guard let officialVersion, let installedVersion,
-              officialVersion.wholeMatch(of: versionPattern) != nil,
-              installedVersion.wholeMatch(of: versionPattern) != nil else { return false }
-        return officialVersion.compare(installedVersion, options: .numeric) == .orderedDescending
+public enum RuntimeFreshness {
+    public static func updateAvailable(installedDiskID: String?, bundledDiskID: String?) -> Bool {
+        guard let installedDiskID, let bundledDiskID else { return false }
+        return installedDiskID != bundledDiskID
     }
 }
 
@@ -193,7 +140,6 @@ public enum DiagnosticFields {
             ("gateway_probe_failed", ["探测", "probe"]),
             ("xray_failed", ["xray"]),
             ("folder_rejected", ["文件夹", "folder"]),
-            ("upgrade_failed", ["升级"]),
             ("timeout", ["超时", "timeout", "timed out"]),
             ("tls", ["tls", "证书", "certificate"]),
             ("dns", ["dns", "解析"]),
@@ -216,25 +162,14 @@ public enum DiagnosticFields {
         s.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// Only `name`, `version`, `built_at`, `capabilities` and boolean `release_policy` flags, each
-    /// checked against a strict shape (anything else, or an odd value, is dropped).
+    /// Exports only strictly shaped public runtime identity fields.
     public static func manifest(_ data: Data?) -> [String: Any] {
         guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ["present": false] }
         var out: [String: Any] = ["present": true]
-        if let v = obj["name"] as? String, matches(v, "^[A-Za-z0-9._-]{1,64}$") { out["name"] = v }
+        if let id = obj["disk_id"] as? String, id == BaseManifest.normalizeSHA256(id) { out["disk_id"] = id }
         if let v = obj["version"] as? String, matches(v, "^[A-Za-z0-9.+-]{1,40}$") { out["version"] = v }
         if let v = obj["built_at"] as? String, let d = ISO8601DateFormatter().date(from: v) {
             out["built_at"] = ISO8601DateFormatter().string(from: d)
-        }
-        if let caps = obj["capabilities"] as? [String] {
-            out["capabilities"] = Array(caps.filter { matches($0, "^[a-z0-9_]{1,40}$") }.prefix(32)).sorted()
-        }
-        if let rp = obj["release_policy"] as? [String: Any] {
-            var flags: [String: Bool] = [:]
-            for (k, v) in rp where matches(k, "^[a-z0-9_]{1,40}$") {
-                if let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { flags[k] = n.boolValue }
-            }
-            out["release_policy"] = flags
         }
         return out
     }

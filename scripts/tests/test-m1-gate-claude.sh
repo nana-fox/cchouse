@@ -10,7 +10,7 @@ done > "$work/gate-functions"
 . "$work/gate-functions"
 declare -F run_l2_claude >/dev/null || { echo 'RED: L2 has no host cache contract'; exit 1; }
 
-# Exercise the gate's actual parser and seed the same capabilities as AccountStore.create.
+# Exercise the gate's actual parser and seed the same share root and media metadata as AccountStore.create.
 swiftc -warnings-as-errors "$ROOT/app/Sources/CCHCore/BaseManifest.swift" "$ROOT/scripts/m1-gate-manifest.swift" -o "$work/manifest"
 mkdir -p "$work/home/accounts/acct" "$work/share"
 cat > "$work/official.json" <<'JSON'
@@ -18,7 +18,8 @@ cat > "$work/official.json" <<'JSON'
   "version": "13.20261202.1208",
   "disk": {"sha256":"30dedee72b04796535041801c1b71ad3a34eadcdb1ed22f4a5aec2cc69c8bc1d","size_bytes":128},
   "efi": {"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-  "capabilities": ["share_bind", "netmode_dhcp", "display_scale", "future_test_capability"]
+  "built_at": "2026-12-04T00:00:00Z",
+  "disk_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 }
 JSON
 "$work/manifest" "$work/official.json" > "$work/metadata"
@@ -28,14 +29,14 @@ import json
 import sys
 with open(sys.argv[1]) as stream:
     config = json.load(stream)
-assert config["guest_capabilities"] == ["claude_cache", "display_scale", "netmode_dhcp", "share_bind"]
+assert config["shared_folders"][0]["guest_mount"] == "/home/claude/share/share"
 assert config["base_version"] == "13.20261202.1208" and config["base_disk_sha256"].startswith("30dedee7")
 PY
-sed 's/30dedee72b04796535041801c1b71ad3a34eadcdb1ed22f4a5aec2cc69c8bc1d/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/' \
+sed 's/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/invalid/' \
   "$work/official.json" > "$work/unknown.json"
 # The Swift helper reports invalid manifests with a nonzero exit.
 if "$work/manifest" "$work/unknown.json" > /dev/null 2>&1; then
-  echo 'gate accepted a base missing claude_cache' >&2
+  echo 'gate accepted a malformed disk identity' >&2
   exit 1
 fi
 

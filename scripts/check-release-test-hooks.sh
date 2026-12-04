@@ -20,7 +20,7 @@ nm -m "$bin" > "$work/symbols" 2> "$work/nm.err" || die "nm could not read $bin:
 swift demangle < "$work/symbols" > "$work/demangled" 2> "$work/demangle.err" \
   || die "swift demangle failed: $(head -3 "$work/demangle.err")"
 [ -s "$work/demangled" ] || die "swift demangle produced nothing for $bin"
-# A real cchouse binary always names this type; its absence means the table is not what we think it is.
+# The production onboarding type anchors the demangled table to the cchouse executable.
 grep -q 'CCHouseKit\.BaseSetup' "$work/demangled" || die "$bin does not look like the cchouse executable"
 rc=0
 hits="$(grep -E '(CCHouseKit|CCHCore|cchouse)\.[^ ]*ForTesting' "$work/demangled")" || rc=$?

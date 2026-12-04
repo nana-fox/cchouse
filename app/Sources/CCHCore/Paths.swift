@@ -59,14 +59,12 @@ public struct CCHPaths: Sendable, Equatable {
 /// The default root `~/Library/Application Support/cchouse/` used to belong to the shell-based
 /// cchouse-cli (`<id>/instance.env`, `front.env`, …). This app must never read, migrate or overwrite
 /// that data, so before anything is created under the root (including an explicit `CCHOUSE_HOME`):
-/// - missing or empty root → initialized with `layout-version` = `2`;
-/// - version `1` is admitted for migration under the application's instance lock;
+/// - missing or empty root → initialized with `layout-version` = `3`;
 /// - old CLI traces (`*/instance.env`, `front.env`) or any non-empty root without the marker → refused,
 ///   and nothing under it is written.
 public enum DataLayout {
     public static let markerName = "layout-version"
-    public static let currentVersion = "2"
-    private static let previousVersion = "1"
+    public static let currentVersion = "3"
     /// Finder litter that doesn't make a directory "used".
     static let ignorable: Set<String> = [".DS_Store", ".localized"]
 
@@ -97,7 +95,7 @@ public enum DataLayout {
 
     /// Read-only verdict for `root`: nil = usable as is (marker present, no legacy traces) or empty/missing.
     /// Never writes anything.
-    public static func check(_ root: URL, allowPrevious: Bool = true) -> Refusal? {
+    public static func check(_ root: URL) -> Refusal? {
         let fm = FileManager.default
         let path = root.path
         var isDir: ObjCBool = false
@@ -108,23 +106,10 @@ public enum DataLayout {
         if let evidence = legacyEvidence(root: root, names: names) { return .legacyCLI(root: path, evidence: evidence) }
         if names.contains(markerName) {
             let v = (try? String(contentsOf: marker(in: root), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if v == currentVersion || (allowPrevious && v == previousVersion) { return nil }
+            if v == currentVersion { return nil }
             return .unsupportedVersion(root: path, version: v.isEmpty ? "空" : String(v.prefix(16)))
         }
         return names.allSatisfy(ignorable.contains) ? nil : .unmarked(root: path)
-    }
-
-    /// Call while holding the existing data-root instance lock, before any account recovery or write.
-    public static func migrateAfterLock(_ root: URL) throws {
-        if let refusal = check(root) { throw refusal }
-        let file = marker(in: root)
-        do {
-            let version = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            if version == currentVersion { return }
-            guard version == previousVersion else { throw Refusal.unsupportedVersion(root: root.path, version: version) }
-            try FileOps.writeAtomically(Data((currentVersion + "\n").utf8), to: file, mode: 0o600)
-        } catch let refusal as Refusal { throw refusal }
-        catch { throw Refusal.io(root: root.path, reason: error.localizedDescription) }
     }
 
     /// Checks `root`, then creates it (0700) and writes the marker if it was missing or empty.

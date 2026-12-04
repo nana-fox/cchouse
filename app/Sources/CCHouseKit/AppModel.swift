@@ -24,8 +24,6 @@ final class AppModel: ObservableObject {
     enum Dialog: Identifiable {
         case shutdown(AccountRuntime)
         case reset(AccountRuntime)
-        /// 升级环境（保留登录态）.
-        case upgrade(AccountRuntime, AccountStore.UpgradeTarget)
         case delete(AccountRuntime)
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
         case error(String)
@@ -35,7 +33,6 @@ final class AppModel: ObservableObject {
             switch self {
             case .shutdown(let r): return "shutdown-\(r.id)"
             case .reset(let r): return "reset-\(r.id)"
-            case .upgrade(let r, _): return "upgrade-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
             case .error(let m): return "error-\(m)"
@@ -51,14 +48,12 @@ final class AppModel: ObservableObject {
         case preferences
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
-        case claudeSetup
         var id: String {
             switch self {
             case .newAccount: return "new"
             case .replaceNode(let r): return "replace-\(r.id)"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
-            case .claudeSetup: return "claude-setup"
             }
         }
     }
@@ -71,43 +66,31 @@ final class AppModel: ObservableObject {
     @Published private(set) var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
     @Published var toast: Toast?
-    @Published var dialog: Dialog? {
-        didSet { if dialog == nil { resumeClaudeStartupAfterDismissal() } }
-    }
+    @Published var dialog: Dialog?
     @Published var sheet: Sheet? {
         didSet {
             // Changing the node restarts / re-arms the VM: not while 升级环境 owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
-            if sheet == nil { resumeClaudeStartupAfterDismissal() }
         }
     }
     @Published var global: GlobalState
-    @Published private(set) var baseAvailable: Bool
-    /// Base present but missing a capability this app needs (pre-M2a image): offer an update.
-    @Published private(set) var baseOutdated: Bool
-    /// `manifest.json` version of the installed base (nil when absent / unreadable).
-    @Published private(set) var baseVersion: String?
-    /// The runtime environment built into this app (Info.plist) is newer than the installed one (P0-8).
-    @Published private(set) var baseUpdateAvailable = false
-    /// 获取系统底包 (download / import) — shared by the main onboarding page and the sheet.
+    @Published private(set) var baseInfo: BaseManifest?
+    var baseAvailable: Bool { baseInfo != nil }
+    var baseVersion: String? { baseInfo?.version }
+    var baseUpdateAvailable: Bool {
+        RuntimeFreshness.updateAvailable(installedDiskID: baseInfo?.diskID, bundledDiskID: baseSetup.manifest?.diskID)
+    }
     private(set) var baseSetup: BaseSetup!
-    /// Installed base identity, for 「升级环境」 offers (BaseUpgradePolicy).
-    @Published private(set) var baseInfo: BaseUpgradePolicy.Base
     /// 检查更新 / 诊断包 / 磁盘占用.
     let maintenance: MaintenanceCenter
-    private var didCheckClaudeAtFirstWindow = false
-    private var claudeStartupPending = false
-    private var startupRecoveryToastPending = false
+    private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
-    /// 「稍后在偏好设置中下载」: the main page stops asking for Claude Code until the next launch.
-    @Published private(set) var claudeSetupDeferred = false
     private lazy var netWatcher = HostNetworkWatcher(pathActions: .init(
         invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
         restored: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkRestored(path) } },
         recover: { [weak self] _ in self?.runtimes.forEach { $0.hostNetworkRecovered() } }
     ))
-    private var upgrades: [AccountID: UpgradeMigration] = [:]
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
@@ -134,28 +117,22 @@ final class AppModel: ObservableObject {
         try self.init(paths: paths, secrets: nil)
     }
 
-    init(paths: CCHPaths, secrets: SecretStore?,
+    init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main,
          makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil) throws {
         store = AccountStore(paths: paths, secrets: secrets)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
         // instance's Xray children (it throws InstanceLock.Busy and AppDelegate quits).
         instanceLock = try InstanceLock.acquire(paths.runDir.appendingPathComponent("app.lock"))
-        try DataLayout.migrateAfterLock(paths.root)
+        try store.ensureLayout()
         // Before any account starts: kill Xray children orphaned by a crashed previous instance.
         XraySupervisor.reapOrphans(runDir: paths.runDir)
-        // Same lock: half-finished base installs / downloads of a killed instance are dropped, never adopted.
-        BaseInstaller.cleanLeftovers(runDir: paths.runDir)
-        // An upgrade cut short (crash, force quit) goes back to the old disk, which still has the login.
-        let recovery = store.recoverInterruptedUpgrades()
+        BaseSetup.cleanStaging(in: paths)
+        let recovery = store.recoverInterruptedTransactions()
         global = store.loadState()
         maintenance = MaintenanceCenter(paths: paths)
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
-        baseAvailable = store.baseAvailable
-        baseOutdated = Self.outdated(store)
-        baseVersion = Self.version(store)
-        baseUpdateAvailable = Self.officialUpdate(store)
         var loaded = store.loadAllReporting()
         var clipboardMigrationError: Error?
         do { global = try store.migrateClipboardOptOut(global, accounts: &loaded) }
@@ -165,11 +142,14 @@ final class AppModel: ObservableObject {
         runtimes.forEach(wire)
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
-        baseSetup = BaseSetup(store: store) { [weak self] release in self?.baseInstalled(release) }
+        baseSetup = BaseSetup(store: store, claudeCache: claudeCache, bundle: runtimeBundle) { [weak self] ok in self?.setupFinished(ok) }
         // 「+ 新建账号」 and the menu follow the download / install state (canCreateAccount).
         baseSetupSink = baseSetup.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         normalizeDefault()
-        store.onLayoutRefusal = { [weak self] r in self?.layoutRefused(r) }
+        store.onLayoutRefusal = { [weak self] r in
+            if Thread.isMainThread { MainActor.assumeIsolated { self?.layoutRefused(r) } }
+            else { DispatchQueue.main.async { self?.layoutRefused(r) } }
+        }
         var recovered: [String] = []
         if !recovery.bindingRecovered.isEmpty {
             recovered.append("已处理上次中断的节点绑定："
@@ -187,16 +167,8 @@ final class AppModel: ObservableObject {
             recovered.append("以下账号的重置恢复失败，暂不加载：\n"
                              + recovery.resetFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
         }
-        if !recovery.rolledBack.isEmpty {
-            recovered.append("上次「升级环境」没有完成，已自动恢复到升级前："
-                             + recovery.rolledBack.map(\.rawValue).joined(separator: "、"))
-        }
-        if !recovery.completed.isEmpty {
-            recovered.append("上次「升级环境」已完成收尾：" + recovery.completed.map(\.rawValue).joined(separator: "、"))
-        }
         if !recovery.failed.isEmpty {
-            // These accounts stay marked and are not loaded (a half-swapped disk is never booted).
-            recovered.append("以下账号的升级回滚需要处理，暂不加载：\n"
+            recovered.append("以下账号的事务恢复需要处理，暂不加载：\n"
                              + recovery.failed.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
         }
         // Only what still needs the user (an account that could not be loaded) is a dialog; an
@@ -218,15 +190,10 @@ final class AppModel: ObservableObject {
                 ? .recoveryError(message) : .error(message)
         }
         if !informational.isEmpty {
-            startupRecoveryToastPending = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 guard let self else { return }
                 let duration: TimeInterval = 6
                 self.showToast(informational.joined(separator: "；"), duration: duration)
-                DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-                    self?.startupRecoveryToastPending = false
-                    self?.resumeClaudeStartup()
-                }
             }
         }
         NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
@@ -261,6 +228,7 @@ final class AppModel: ObservableObject {
     func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
 
     private func wire(_ rt: AccountRuntime) {
+        rt.preparationBlocksStart = { [weak self] in self?.baseSetup?.isWorking == true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         bag[rt.id] = rt.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.anyChange.send() }
@@ -275,116 +243,61 @@ final class AppModel: ObservableObject {
         anyChange.send()
     }
 
-    func refreshBase() {
-        baseInfo = store.baseInfo
-        baseAvailable = store.baseAvailable
-        baseOutdated = Self.outdated(store)
-        baseVersion = Self.version(store)
-        baseUpdateAvailable = Self.officialUpdate(store)
-    }
+    var baseNeedsSetup: Bool { !baseAvailable }
 
-    /// The main window shows 「准备运行环境」 instead of the welcome card.
-    var baseNeedsSetup: Bool { !baseAvailable || baseOutdated }
+    var showsSetupPage: Bool { baseNeedsSetup || !claudeCache.isInstalled }
 
-    /// The main page asks for Claude Code (step 2): only once the runtime environment is usable — an old one
-    /// is updated first, never skipped — and not after 「稍后在偏好设置中下载」 (docs/ux/README.md §2).
-    var claudeNeedsSetup: Bool { Self.claudeNeedsSetup(baseAvailable: baseAvailable, baseOutdated: baseOutdated,
-                                                       claudeInstalled: claudeCache.isInstalled,
-                                                       claudeDeferred: claudeSetupDeferred) }
-    nonisolated static func claudeNeedsSetup(baseAvailable: Bool, baseOutdated: Bool, claudeInstalled: Bool,
-                                             claudeDeferred: Bool) -> Bool {
-        baseAvailable && !baseOutdated && !claudeInstalled && !claudeDeferred
-    }
-
-    /// The main page (no account selected) is the setup screen: runtime first, then Claude Code.
-    var showsSetupPage: Bool { baseNeedsSetup || claudeNeedsSetup }
-
-    /// 「+ 新建账号」 / 菜单 / ⌘N: a new account clones the runtime environment, so it needs a usable one (P0-2),
-    /// and nothing is created while the runtime environment or Claude Code is being prepared (docs/ux/README.md §3.3).
     var canCreateAccount: Bool {
-        !isQuitting && Self.canCreateAccount(baseNeedsSetup: baseNeedsSetup, baseWorking: baseSetup?.isWorking ?? false,
-                              claudeWorking: claudeCache.isWorking)
+        !isQuitting && Self.canCreateAccount(baseNeedsSetup: showsSetupPage, baseWorking: baseSetup.isWorking,
+                                            claudeWorking: claudeCache.isWorking)
     }
+
     nonisolated static func canCreateAccount(baseNeedsSetup: Bool, baseWorking: Bool = false, claudeWorking: Bool = false) -> Bool {
         !baseNeedsSetup && !baseWorking && !claudeWorking
     }
 
-    /// Opens the new-account wizard, or (no usable runtime environment yet) the runtime setup instead.
     func newAccount(prefill: String? = nil) {
-        guard !isQuitting else { return }
-        guard canCreateAccount else {
-            AppDelegate.shared?.showMainWindow()
-            sheet = baseAvailable ? .baseSetup : nil // first run: the main page itself is the setup screen
-            return
-        }
+        guard canCreateAccount else { return }
         sheet = .newAccount(prefill: prefill)
     }
 
-    /// 「有新版运行环境」 → 下载更新: the runtime sheet, download started right away (official URL).
-    func updateBase() {
-        sheet = .baseSetup
-        baseSetup.startDownload(resume: true)
-    }
-
-    private static func officialUpdate(_ store: AccountStore) -> Bool {
-        store.baseAvailable && BaseFreshness.officialUpdateAvailable(
-            officialSHA256: BaseSetup.officialSHA256, officialVersion: BaseSetup.officialVersion,
-            installedArchiveSHA256: store.baseArchiveSHA256, installedVersion: version(store))
-    }
-
-    private static func outdated(_ store: AccountStore) -> Bool {
-        store.baseAvailable && !store.baseCapabilities.isSuperset(of: BaseManifest.required)
-    }
-
-    private static func version(_ store: AccountStore) -> String? {
-        guard store.baseAvailable, let d = try? Data(contentsOf: store.paths.baseManifest),
-              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
-        return obj["version"] as? String
-    }
-
-    private func baseInstalled(_ release: BaseManifest.Release) {
-        refreshBase()
-        guard !claudeCache.isInstalled else {
-            if sheet?.id == Sheet.baseSetup.id { sheet = nil }
-            showToast("运行环境已就绪（\(release.version)）")
-            return
+    func prepareRuntimeOnFirstWindow() {
+        guard !didCheckRuntimeAtFirstWindow else { return }
+        didCheckRuntimeAtFirstWindow = true
+        let spec = SetupScreenSpec.derive(.init(surface: .page, needsSetup: showsSetupPage,
+                                               paused: baseSetup.downloadPaused))
+        if spec.autoStart && runtimes.isEmpty {
+            startRuntimePreparation()
         }
-        // Second step of the same setup: the sheet / main page stays and shows the Claude Code progress;
-        // a failure stays there with a retry that never downloads the runtime environment again.
-        if sheet?.id == Sheet.baseSetup.id { sheet = .claudeSetup }
-        showToast("运行环境已就绪，正在下载 Claude Code…")
-        downloadClaudeCode()
     }
 
-    // MARK: Claude Code (shared, host network)
-
-    /// Existing accounts get one check when the first window is shown. The empty window uses its setup page.
-    func prepareClaudeCacheOnFirstWindow() {
-        guard !didCheckClaudeAtFirstWindow else { return }
-        didCheckClaudeAtFirstWindow = true
-        claudeStartupPending = selected != nil && claudeNeedsSetup
-        resumeClaudeStartup()
+    var accountsPreventRuntimeUpdate: Bool {
+        runtimes.contains { $0.vmState != .stopped || $0.operation != nil }
     }
 
-    private func resumeClaudeStartupAfterDismissal() {
-        guard claudeStartupPending else { return }
-        // Let SwiftUI dismiss the previous presentation before presenting setup.
-        DispatchQueue.main.async { [weak self] in self?.resumeClaudeStartup() }
+    func startRuntimePreparation() {
+        guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
+        guard !accountsPreventRuntimeUpdate else { showToast("请先停止所有账号，再准备运行环境"); return }
+        baseSetup.start()
     }
 
-    private func resumeClaudeStartup() {
-        guard claudeStartupPending, sheet == nil, dialog == nil, !startupRecoveryToastPending else { return }
-        claudeStartupPending = false
-        guard !isQuitting, selected != nil, claudeNeedsSetup, !baseSetup.isWorking, !claudeCache.isWorking else { return }
-        sheet = .claudeSetup
-        downloadClaudeCode()
+    func updateBase() {
+        guard !accountsPreventRuntimeUpdate else { showToast("请先停止所有账号，再更新运行环境"); return }
+        sheet = .baseSetup
+        startRuntimePreparation()
+    }
+
+    private func setupFinished(_ ok: Bool) {
+        baseInfo = store.baseInfo
+        refreshDiskUsage()
+        guard ok, !isQuitting else { return }
+        if sheet?.id == Sheet.baseSetup.id { sheet = nil }
+        showToast("运行环境已就绪")
     }
 
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
     func downloadClaudeCode() {
-        guard !baseNeedsSetup, !claudeCache.isWorking else { return }
-        claudeStartupPending = false
-        claudeSetupDeferred = false
+        guard !baseNeedsSetup, !baseSetup.isWorking, !claudeCache.isWorking else { return }
         claudeCache.clearError()
         let before = claudeCache.installedVersion
         claudeCache.ensureLatest(forceCheck: true) { [weak self] ok in
@@ -394,15 +307,8 @@ final class AppModel: ObservableObject {
 
     func cancelClaudeCode() { claudeCache.cancel() }
 
-    /// 「稍后在偏好设置中下载」.
-    func deferClaudeCode() {
-        claudeSetupDeferred = true
-        if sheet?.id == Sheet.claudeSetup.id { sheet = nil }
-    }
-
     private func claudeCodeFinished(_ ok: Bool, before: String?) {
         guard ok, let version = claudeCache.installedVersion else { return } // failed / cancelled: the UI shows the state
-        if sheet?.id == Sheet.claudeSetup.id, !baseNeedsSetup { sheet = nil }
         if before == nil {
             showToast("Claude Code 已就绪（\(version)），所有账号共用")
         } else if before != version {
@@ -598,83 +504,32 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var runtimeMenuTitle: String { baseNeedsSetup ? "更新运行环境" : "重置…" }
-
-    func openRuntimeMenuAction(for account: AccountRuntime) {
-        if baseNeedsSetup {
-            sheet = .baseSetup
-        } else if lifecycleAllowed(account) {
-            dialog = .reset(account)
-        }
-    }
-
     func reset(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt), requireCurrentCloneBase() else { return }
-        rt.runStoppedOperation(.reset, onFailure: { [weak self] error in
+        guard lifecycleAllowed(rt), baseAvailable, !baseSetup.isWorking else { return }
+        let reportFailure: (Error) -> Void = { [weak self] error in
             self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
-        }) { [weak self, weak rt] owner in
+        }
+        rt.runStoppedOperation(.reset, onFailure: reportFailure) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
-            try rt.resetDisks(owner: owner)
-            self.tab = .overview
-            rt.start(owner: owner) { [weak self, weak rt] result in
-                guard let rt, rt.operation == owner else { return }
-                rt.finishOperation(owner)
-                switch result {
-                case .success, .failure(is AccountRuntime.GuestStartupTimeout):
-                    self?.showToast("\(rt.config.displayName) 已重置")
-                case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
+            Task {
+                do { try await rt.resetDisks(owner: owner) }
+                catch {
+                    guard rt.operation == owner else { return }
+                    rt.finishOperation(owner)
+                    reportFailure(error)
+                    return
                 }
-            }
-        }
-    }
-
-    // MARK: 升级环境（保留登录态）
-
-    func upgradeAvailable(_ rt: AccountRuntime) -> Bool {
-        baseAvailable && !baseOutdated && AccountStore.UpgradeTarget(base: baseInfo) != nil
-            && rt.lifecycleRefusal == nil && BaseUpgradePolicy.isAvailable(account: rt.config, base: baseInfo)
-    }
-
-    func presentUpgradeConfirmation(_ rt: AccountRuntime) {
-        if let refusal = rt.upgradeAdmissionRefusal { showToast(refusal); return }
-        guard requireCurrentCloneBase() else { return }
-        do {
-            dialog = .upgrade(rt, try store.upgradeTarget(for: rt.id))
-        } catch {
-            dialog = .error("升级环境失败：\(error)")
-        }
-    }
-
-    func upgrade(_ rt: AccountRuntime, confirmedTarget: AccountStore.UpgradeTarget) {
-        if let refusal = rt.upgradeAdmissionRefusal { showToast(refusal); return }
-        do {
-            _ = try store.upgradeTarget(for: rt.id, matching: confirmedTarget)
-        } catch {
-            dialog = .error("升级环境失败：\(error)")
-            return
-        }
-        guard let owner = rt.beginOperation(.upgrade) else { return }
-        let migration = UpgradeMigration(store: store, host: rt, id: rt.id, confirmedTarget: confirmedTarget, owner: owner,
-                                         stillOwnsAccount: { [weak self, weak rt] in self?.isQuitting == false && rt?.operation == owner }) { [weak rt] phase in
-            rt?.upgrading = phase
-        }
-        upgrades[rt.id] = migration
-        rt.upgrading = .backingUp
-        rt.vmView?.setGuestMachine(nil)
-        if selectedID == rt.id { tab = .overview }
-        migration.run { [weak self, weak rt] r in
-            guard let self, let rt, self.upgrades[rt.id] === migration else { return }
-            self.upgrades[rt.id] = nil
-            rt.upgrading = nil
-            guard rt.operation == owner else { return }
-            rt.finishOperation(owner)
-            switch r {
-            case .success:
-                self.showToast(migration.hadLoginState ? "\(rt.config.displayName) 已升级环境，Claude Code 登录态已保留（内置浏览器需重新登录）"
-                                                       : "\(rt.config.displayName) 已升级环境")
-                rt.refreshClaudeStatus()
-            case .failure(let error):
-                self.showAccountRecoveryError(rt.id, message: "升级环境失败：\(error)")
+                guard !self.isQuitting, rt.operation == owner else { return }
+                self.tab = .overview
+                rt.start(owner: owner) { [weak self = self, weak rt = rt] result in
+                    guard let rt, rt.operation == owner else { return }
+                    rt.finishOperation(owner)
+                    switch result {
+                    case .success, .failure(is AccountRuntime.GuestStartupTimeout):
+                        self?.showToast("\(rt.config.displayName) 已重置")
+                    case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
+                    }
+                }
             }
         }
     }
@@ -692,24 +547,12 @@ final class AppModel: ObservableObject {
         } else { dialog = .error(message) }
     }
 
-    private func requireCurrentCloneBase() -> Bool {
-        do {
-            try store.requireCloneBase()
-            return true
-        } catch {
-            sheet = .baseSetup
-            showToast("\(error)")
-            return false
-        }
-    }
-
     // MARK: diagnostics
 
     func exportDiagnostics() {
         let states = runtimes.map { rt in
             DiagnosticsExporter.AccountState(config: rt.config, vmState: "\(rt.vmState)", netConnected: rt.netConnected,
-                                             lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan,
-                                             upgradeAvailable: BaseUpgradePolicy.isAvailable(account: rt.config, base: baseInfo))
+                                             lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan)
         }
         maintenance.exportDiagnostics(accounts: states, secretStore: store.secrets.kind, window: AppDelegate.shared?.window)
     }
@@ -976,6 +819,8 @@ final class AppModel: ObservableObject {
         guard !isQuitting else { return }
         store.closeAccountWrites()
         isQuitting = true
+        baseSetup.stop()
+        claudeCache.cancel()
         netWatcher.stop()
         tab = .overview
         runtimes.forEach { $0.closeAdmission() }
@@ -999,9 +844,11 @@ final class AppModel: ObservableObject {
     }
 
     private func finishQuit() {
-        // Issue #24: a 「取消」 right before quitting still gets its resume point onto disk (at most 1 s).
-        guard let baseSetup else { return completeQuit() }
-        baseSetup.whenCancelledTransfersSettle(timeout: 1) { [self] in completeQuit() }
+        guard baseSetup.isWorking else { completeQuit(); return }
+        Task {
+            await baseSetup.waitUntilStopped()
+            completeQuit()
+        }
     }
 
     private func completeQuit() {

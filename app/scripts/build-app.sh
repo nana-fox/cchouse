@@ -78,8 +78,6 @@ git_commit="$(git -C "$ROOT" rev-parse --verify HEAD)"
 cd "$APP_DIR"
 "${swift_build[@]}"
 BIN="$("${swift_build[@]}" --show-bin-path)"
-# Test-only switches (#if DEBUG) must not reach the shipped binary.
-bash "$ROOT/scripts/check-release-test-hooks.sh" "$BIN/cchouse"
 
 OUT="$APP_DIR/build/cchouse.app"
 rm -rf "$OUT"
@@ -94,10 +92,20 @@ fi
 /usr/bin/plutil -replace CCHXraySHA256 -string "$XRAY_SHA256" "$OUT/Contents/Info.plist"
 cp "$APP_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 for resource in runtime-manifest.json Packages.gz; do
-  if [ -f "$APP_DIR/Resources/$resource" ]; then
-    cp "$APP_DIR/Resources/$resource" "$OUT/Contents/Resources/"
-  fi
+  [ -f "$APP_DIR/Resources/$resource" ] || die "missing runtime resource: $resource"
+  install -m 0644 "$APP_DIR/Resources/$resource" "$OUT/Contents/Resources/$resource"
 done
+cp -R "$ROOT/guest-image/files" "$OUT/Contents/Resources/guest-files"
+guest_commit="$(python3 -I -c '
+from pathlib import Path
+import sys
+path, commit = sys.argv[1:]
+print(commit if commit.encode() in Path(path).read_bytes() else "")
+' "$GUEST_DIR/cch-guestd" "$git_commit")"
+if [ "${1:-}" = --release ] && [ "$guest_commit" != "$git_commit" ]; then
+  die 'guestd was not compiled with the release commit'
+fi
+/usr/bin/plutil -replace CCHGuestdCommit -string "${guest_commit:-dev}" "$OUT/Contents/Info.plist"
 plist="$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHGuestBinChecksums -xml '<dict/>' "$plist"
 for guest_bin in "${guest_bins[@]}"; do
@@ -120,8 +128,14 @@ cp "$XRAY_DIR/xray" "$OUT/Contents/Resources/bin/xray"
 # Strip the generated copies before signing so the finished bundle passes the artifact privacy gate.
 for f in "$OUT/Contents/MacOS/cchouse" "$OUT/Contents/Resources/bin/cch" "$OUT/Contents/Resources/bin/cch-nethelper"; do
   if codesign --display "$f" >/dev/null 2>&1; then codesign --remove-signature "$f"; fi
-  /usr/bin/strip -S -x "$f"
+  if [ "$f" = "$OUT/Contents/MacOS/cchouse" ]; then
+    # Keep local Swift symbols so the test-hook check can inspect the shipped executable.
+    /usr/bin/strip -S "$f"
+  else
+    /usr/bin/strip -S -x "$f"
+  fi
 done
+bash "$ROOT/scripts/check-release-test-hooks.sh" "$OUT/Contents/MacOS/cchouse"
 for f in "$OUT/Contents/Resources/bin/"*; do
   codesign --force --sign - --options runtime "$f"
 done

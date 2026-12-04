@@ -9,16 +9,6 @@ private func tempStore() throws -> AccountStore {
     return store
 }
 
-/// Tiny stand-in golden image (clonefile works on any file) with an optional manifest.
-private func installBase(_ store: AccountStore, capabilities: [String]?) throws {
-    try Data("disk".utf8).write(to: store.paths.baseDisk)
-    try Data("efi".utf8).write(to: store.paths.baseEFI)
-    try? FileManager.default.removeItem(at: store.paths.baseManifest)
-    if let capabilities {
-        try JSONSerialization.data(withJSONObject: ["name": "debian13-arm64", "capabilities": capabilities]).write(to: store.paths.baseManifest)
-    }
-}
-
 final class NetworkLockTests: XCTestCase {
     private let id = AccountID("cc01")!
 
@@ -93,82 +83,6 @@ final class NetworkLockTests: XCTestCase {
                                               node: nil, secret: nil, probe: nil)) { error in
             guard case AccountStore.StoreError.missingNode = error else { return XCTFail("\(error)") }
         }
-    }
-}
-
-final class BaseCapabilityTests: XCTestCase {
-    func testAllCloneOperationsRejectOutdatedRuntimeBeforeWriting() throws {
-        let store = try tempStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let id = AccountID("existing")!
-        let new = AccountID("new")!
-        try installBase(store, capabilities: BaseManifest.required.map(\.rawValue))
-        _ = try store.create(id: id, displayName: "existing", tier: .light, network: .offline,
-                             node: nil, secret: nil, probe: nil)
-        let config = try Data(contentsOf: store.paths.configFile(id))
-        let before = Data("account files".utf8)
-        try before.write(to: store.paths.disk(id))
-        try installBase(store, capabilities: ["share_bind", "display_scale", "netmode_dhcp"])
-        for clone in [
-            { try store.create(id: new, displayName: "new", tier: .light, network: .offline, node: nil, secret: nil, probe: nil) },
-            { try store.reset(id) },
-        ] {
-            XCTAssertThrowsError(try clone()) { error in
-                guard case AccountStore.StoreError.baseTooOld = error else { return XCTFail("\(error)") }
-                XCTAssertTrue(String(describing: error).contains("更新运行环境"))
-            }
-        }
-        let hash = String(repeating: "a", count: 64)
-        let target = try XCTUnwrap(AccountStore.UpgradeTarget(base: .init(version: "test", builtAt: nil,
-                                      capabilities: BaseManifest.required, diskSHA256: hash, efiSHA256: hash)))
-        XCTAssertThrowsError(try store.beginUpgrade(id, confirmedTarget: target)) { error in
-            guard case AccountStore.StoreError.upgradeTargetChanged = error else { return XCTFail("\(error)") }
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(new).path))
-        XCTAssertNil(store.upgradeState(id))
-        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), before)
-        XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), config)
-    }
-
-    func testHostDirectNeedsNetmodeDHCPBase() throws {
-        let store = try tempStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        for old in [nil, ["share_bind"]] as [[String]?] {
-            try installBase(store, capabilities: old)
-            XCTAssertThrowsError(try store.create(id: AccountID("nat")!, displayName: "n", tier: .light, network: .hostDirect,
-                                                  node: nil, secret: nil, probe: nil)) { error in
-                guard case AccountStore.StoreError.baseTooOld = error else { return XCTFail("\(error)") }
-                XCTAssertTrue(String(describing: error).contains("更新运行环境"))
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(AccountID("nat")!).path))
-        }
-        try installBase(store, capabilities: BaseManifest.required.map(\.rawValue))
-        let nat = try store.create(id: AccountID("nat")!, displayName: "n", tier: .light, network: .hostDirect,
-                                   node: nil, secret: nil, probe: nil)
-        XCTAssertEqual(nat.guestCapabilities, BaseManifest.required)
-        XCTAssertEqual(try store.load(nat.id).shareRoot, FolderPolicy.guestShareRoot)
-    }
-
-    /// A clone of an old base keeps /mnt/share/<alias>; 重置环境 onto a new base moves it to ~/share/<alias>.
-    func testResetAdoptsNewBaseCapabilities() throws {
-        let store = try tempStore()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let id = AccountID("old")!
-        // Seed an existing pre-capability clone directly, since creating a new one is now prohibited.
-        var c = AccountConfig(id: id, displayName: "o", macAddress: "02:11:22:33:44:55", cpus: 2, memoryMiB: 2048,
-                              network: .offline, proxy: nil, machineIdB64: "AAAA")
-        try store.save(c)
-        try Data("old disk".utf8).write(to: store.paths.disk(id))
-        try Data("old EFI".utf8).write(to: store.paths.efi(id))
-        c.sharedFolders = [.init(id: "proj-1", hostPath: "/Users/x/app", guestMount: "\(c.shareRoot)/app")]
-        try store.save(c)
-        XCTAssertEqual(try store.load(c.id).sharedFolders.map(\.guestMount), ["/mnt/share/app"])
-
-        try installBase(store, capabilities: BaseManifest.required.map(\.rawValue))
-        let fresh = try store.reset(c.id)
-        XCTAssertEqual(fresh.guestCapabilities, BaseManifest.required)
-        XCTAssertEqual(fresh.sharedFolders.map(\.guestMount), ["/home/claude/share/app"])
-        XCTAssertEqual(try store.load(c.id), fresh)
     }
 }
 

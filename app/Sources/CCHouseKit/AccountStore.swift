@@ -22,15 +22,13 @@ final class AccountStore {
     enum StoreError: Error, CustomStringConvertible {
         case baseMissing, exists(AccountID), notFound(AccountID)
         case illegalTransition(from: NetworkMode, to: NetworkMode), missingNode
-        case lockViolation(AccountID, NetworkMode), baseTooOld, upgradePending(AccountID)
+        case lockViolation(AccountID, NetworkMode)
         case resetPending(AccountID), bindingPending(AccountID), bindingRequired
         case accountDirectoryAlias(String, AccountID)
         case accountDirectoryConflict(String, AccountID)
-        case upgradeTargetChanged, noUpgradeTarget, uncertainLegacyRollback(AccountID), ambiguousUpgrade(AccountID)
         case deleteCleanup(AccountID, String)
         case mediaBackupPermissionDenied(AccountID, committed: Bool)
         case transactionPending(AccountID), staleConfig(AccountID), quitting
-        case rollbackFailed(AccountID, cause: String, rollback: String, oldDisk: OldDisk)
         case idMismatch(dir: AccountID, config: AccountID)
         var description: String {
             switch self {
@@ -44,42 +42,19 @@ final class AccountStore {
                 return "账号目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
             case .accountDirectoryConflict(let name, let id):
                 return "账号目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
-            case .upgradeTargetChanged: return "运行环境在备份期间已更换或与弹框时不同，请重新打开升级确认"
-            case .uncertainLegacyRollback(let id):
-                return "无法确认账号 \(id) 当前磁盘属于升级前的环境。请先复制整个账号目录保留原件，再从升级前的备份恢复或联系支持。"
-            case .ambiguousUpgrade(let id):
-                return "账号 \(id) 的升级记录缺失或无法读取。请复制整个账号目录保留原件，再从升级前的备份恢复或联系支持。"
-            case .noUpgradeTarget: return "当前运行环境不能作为这个账号的升级目标"
-            case .baseTooOld: return "当前运行环境版本过旧，请先选择「更新运行环境」"
             case .illegalTransition(let a, let b): return "不允许从 \(a.rawValue) 切换到 \(b.rawValue)（固定节点为单向锁定）"
             case .missingNode: return "固定节点模式必须提供节点"
             case .baseMissing: return "未找到运行环境，请先在 cchouse 中获取运行环境（首页或偏好设置 → 运行环境）"
             case .exists(let id): return "账号 \(id) 已存在"
-            case .upgradePending(let id): return "账号 \(id) 有一次未完成的环境升级，暂不可用"
             case .transactionPending(let id): return "账号 \(id) 有未完成的事务，暂无法操作"
             case .staleConfig(let id): return "账号 \(id) 配置已更新，请按当前配置重试"
             case .quitting: return "cchouse 正在退出"
-            case .rollbackFailed(let id, let cause, let rb, let oldDisk):
-                return "账号 \(id) 升级失败（\(cause)），且回滚失败（\(rb)）。\(oldDisk.message)账号已停用，请在访达中查看原件。"
             case .deleteCleanup(let id, let reason):
                 return "账号 \(id) 已移出列表，清理失败：\(reason)。重启 cchouse 将重试。"
             case .mediaBackupPermissionDenied(let id, let committed):
                 let settlement = committed ? "新环境已提交" : "已恢复到事务前的环境"
                 return "账号 \(id) 的当前环境已核实，\(settlement)。清理已确认的旧备份时权限不足。请在访达中查看备份目录，解除阻碍后重启 cchouse 重试。账号暂不可用。"
             case .notFound(let id): return "账号 \(id) 不存在"
-            }
-        }
-    }
-
-    enum OldDisk {
-        case backup, inPlace, missing, uncertain
-
-        var message: String {
-            switch self {
-            case .backup: return "升级前的磁盘保留在事务备份目录中。"
-            case .inPlace: return "已确认升级前的磁盘仍在原处。"
-            case .missing: return "当前无法回滚，事务目录可能只有部分文件。"
-            case .uncertain: return "当前无法回滚，尚不能确认原盘位置。"
             }
         }
     }
@@ -130,7 +105,7 @@ final class AccountStore {
     /// Re-checked before every write: the root must still be ours (marker present, no cchouse-cli traces).
     /// A refusal is reported each time (never swallowed) and the write does not happen.
     func ensureLayout() throws {
-        var refusal = DataLayout.check(paths.root, allowPrevious: false)
+        var refusal = DataLayout.check(paths.root)
         if refusal == nil, !FileManager.default.fileExists(atPath: DataLayout.marker(in: paths.root).path) {
             refusal = .unmarked(root: paths.root.path)
         }
@@ -141,7 +116,7 @@ final class AccountStore {
     }
 
     var baseAvailable: Bool {
-        FileManager.default.fileExists(atPath: paths.baseDisk.path) && FileManager.default.fileExists(atPath: paths.baseEFI.path)
+        baseInfo != nil
     }
 
     func loadAll() -> [AccountConfig] { loadAllReporting().configs }
@@ -195,26 +170,12 @@ final class AccountStore {
     }
 
     @discardableResult
-    func requireCloneBase(matching confirmed: UpgradeTarget? = nil) throws -> BaseUpgradePolicy.Base {
-        let base = baseInfo
-        if let confirmed, !baseAvailable || UpgradeTarget(base: base) != confirmed {
-            throw StoreError.upgradeTargetChanged
-        }
-        guard baseAvailable else { throw StoreError.baseMissing }
-        guard base.capabilities.isSuperset(of: BaseManifest.required) else { throw StoreError.baseTooOld }
-        return base
+    func requireCloneBase() throws -> BaseManifest {
+        guard let base = try LocalBaseSnapshot.read(paths.baseDir) else { throw StoreError.baseMissing }
+        return base.checksums
     }
 
-    var baseCapabilities: Set<GuestCapability> { BaseManifest.capabilities(at: paths.baseManifest) }
-
-    /// Installed base identity (version, build time, capabilities) for BaseUpgradePolicy.
-    var baseInfo: BaseUpgradePolicy.Base { .init(manifest: try? Data(contentsOf: paths.baseManifest)) }
-
-    /// SHA-256 of the published archive the installed base came from (written by `BaseInstaller`).
-    var baseArchiveSHA256: String? {
-        (try? String(contentsOf: paths.baseDir.appendingPathComponent(BaseInstaller.archiveSHAName), encoding: .utf8))
-            .flatMap(BaseManifest.normalizeSHA256)
-    }
+    var baseInfo: BaseManifest? { (try? LocalBaseSnapshot.read(paths.baseDir))?.checksums }
 
     /// Publish only a complete local base. Hash outside both locks, then confirm the same files at
     /// the cutover. The caller still owns unsuccessful staging and may remove it after this returns.
@@ -224,7 +185,7 @@ final class AccountStore {
         guard paths.isBaseStagingDirectory(stagingDir) else { throw ProvisioningError.invalidStaging }
         try requirePrivateDirectory(stagingDir)
         let files = Set(try FileManager.default.contentsOfDirectory(atPath: stagingDir.path))
-        guard files == Set([BaseInstaller.diskName, BaseInstaller.efiName, BaseInstaller.manifestName]),
+        guard files == Set([BaseManifest.diskName, BaseManifest.efiName, BaseManifest.manifestName]),
               let candidate = try LocalBaseSnapshot.read(stagingDir), candidate.diskID == expectedDiskID else {
             throw ProvisioningError.invalidStaging
         }
@@ -262,14 +223,14 @@ final class AccountStore {
     }
 
     private struct LocalBaseSnapshot: Equatable {
-        let diskID: String
-        let checksums: BaseManifest.Release
+        var diskID: String { checksums.diskID }
+        let checksums: BaseManifest
         let manifest: ProvisioningMedia.Fingerprint
         let disk: ProvisioningMedia.Fingerprint
         let efi: ProvisioningMedia.Fingerprint
 
         static func read(_ directory: URL) throws -> Self? {
-            let manifestURL = directory.appendingPathComponent(BaseInstaller.manifestName)
+            let manifestURL = directory.appendingPathComponent(BaseManifest.manifestName)
             var status = stat()
             if lstat(manifestURL.path, &status) != 0, errno == ENOENT { return nil }
             let before = try ProvisioningMedia.fingerprint(manifestURL)
@@ -283,27 +244,19 @@ final class AccountStore {
                   try ProvisioningMedia.fingerprint(manifestURL) == before else {
                 throw ProvisioningError.invalidComponents
             }
-            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let diskID = obj["disk_id"] else { return nil } // legacy archive base
-            guard let id = diskID as? String, id == BaseManifest.normalizeSHA256(id),
-                  id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  let version = obj["version"] as? String, !version.isEmpty,
-                  let builtAt = obj["built_at"] as? String, !builtAt.isEmpty else {
-                throw ProvisioningError.invalidComponents
-            }
-            let release = try BaseManifest.release(data)
-            let disk = try ProvisioningMedia.fingerprint(directory.appendingPathComponent(BaseInstaller.diskName))
-            let efi = try ProvisioningMedia.fingerprint(directory.appendingPathComponent(BaseInstaller.efiName))
+            let release = try BaseManifest.decode(data)
+            let disk = try ProvisioningMedia.fingerprint(directory.appendingPathComponent(BaseManifest.diskName))
+            let efi = try ProvisioningMedia.fingerprint(directory.appendingPathComponent(BaseManifest.efiName))
             guard before.links == 1, disk.links == 1, efi.links == 1,
-                  disk.size == release.diskSize, efi.size > 0 else { throw ProvisioningError.invalidComponents }
-            return .init(diskID: id, checksums: release, manifest: before, disk: disk, efi: efi)
+                  disk.size == release.disk.sizeBytes, efi.size > 0 else { throw ProvisioningError.invalidComponents }
+            return .init(checksums: release, manifest: before, disk: disk, efi: efi)
         }
 
         func verify(in directory: URL, isCancelled: () -> Bool = { false }) throws {
-            let diskURL = directory.appendingPathComponent(BaseInstaller.diskName)
-            let efiURL = directory.appendingPathComponent(BaseInstaller.efiName)
-            guard try ProvisioningMedia.sha256(diskURL, isCancelled: isCancelled) == checksums.diskSHA256,
-                  try ProvisioningMedia.sha256(efiURL, isCancelled: isCancelled) == checksums.efiSHA256 else {
+            let diskURL = directory.appendingPathComponent(BaseManifest.diskName)
+            let efiURL = directory.appendingPathComponent(BaseManifest.efiName)
+            guard try ProvisioningMedia.sha256(diskURL, isCancelled: isCancelled) == checksums.disk.sha256,
+                  try ProvisioningMedia.sha256(efiURL, isCancelled: isCancelled) == checksums.efi.sha256 else {
                 throw ProvisioningError.invalidComponents
             }
         }
@@ -325,7 +278,7 @@ final class AccountStore {
 
     /// Recheck immediately before the existing clone transaction, while baseLock prevents a swap.
     private func requireVerifiedLocalBase() throws {
-        if let current = try LocalBaseSnapshot.read(paths.baseDir), current != verifiedLocalBase {
+        guard let current = try LocalBaseSnapshot.read(paths.baseDir), current == verifiedLocalBase else {
             throw ProvisioningError.invalidComponents
         }
     }
@@ -335,13 +288,10 @@ final class AccountStore {
     /// config.json is user-editable, so the one-way lock is *not* proven by it: a separate lock file,
     /// written whenever the account is saved as `fixed_node` and never removed (except by delete, or when
     /// the very save that created it fails), wins.
-    /// An account with an unfinished upgrade (`.upgrade-old/` mark) is refused unless `allowPendingUpgrade`
-    /// (the upgrade itself): a half-swapped disk is never booted by a normal load.
-    func load(_ id: AccountID, allowPendingUpgrade: Bool = false, allowPendingReset: Bool = false) throws -> AccountConfig {
+    func load(_ id: AccountID, allowPendingReset: Bool = false) throws -> AccountConfig {
         if bindingPending(id) { throw StoreError.bindingPending(id) }
         if !allowPendingReset, resetPending(id) { throw StoreError.resetPending(id) }
-        if !allowPendingUpgrade, upgradeState(id) != nil { throw StoreError.upgradePending(id) }
-        if transactionPending(id), !(allowPendingUpgrade && transactionKind(id) == .upgrade),
+        if transactionPending(id),
            !(allowPendingReset && transactionKind(id) == .reset) { throw StoreError.transactionPending(id) }
         return try readConfig(id, healLock: true)
     }
@@ -446,13 +396,10 @@ final class AccountStore {
             if let permit, permit != owner { return .operating(permit) }
             if transactionPending(id) {
                 let record = try? journal(id)
-                if let permit, permit.kind == .upgrade, record?.id == permit.id,
-                   record?.kind == .upgrade, !legacyPending(id) { return .operating(permit) }
                 return .blocked(record?.kind)
             }
             if legacyBindingPending(id) { return .blocked(.bind) }
             if resetPending(id) { return .blocked(.reset) }
-            if legacyUpgradeState(id) != nil { return .blocked(.upgrade) }
             if let permit { return .operating(permit) }
             guard let aliases = try? accountAliases(), aliases[id] == nil else { return .blocked(nil) }
             if (try? isDefinitelyAbsent(paths.accountDir(id))) == true { return .absent }
@@ -605,7 +552,7 @@ final class AccountStore {
     }
 
     private func legacyPending(_ id: AccountID) -> Bool {
-        [bindingIntentURL(id), legacyResetJournal(id), legacyReset(id), legacyUpgradeOld(id)].contains {
+        [bindingIntentURL(id), legacyResetJournal(id), legacyReset(id)].contains {
             (try? isDefinitelyAbsent($0)) != true
         }
     }
@@ -745,7 +692,7 @@ final class AccountStore {
 
     private func recoverBinding(_ id: AccountID) throws {
         try ensureLayout()
-        guard !resetPending(id), upgradeState(id) == nil else { throw StoreError.bindingPending(id) }
+        guard !resetPending(id) else { throw StoreError.bindingPending(id) }
         let intent = try JSONDecoder().decode(BindingIntent.self, from: Data(contentsOf: bindingIntentURL(id)))
         try finishBinding(intent, id: id)
     }
@@ -857,7 +804,7 @@ final class AccountStore {
                 network: network, proxy: proxy,
                 lastProbe: network == .fixedNode ? probe : nil, sharedFolders: [], clipboardSync: true, createdAt: Date(),
                 machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
-                guestCapabilities: base.capabilities, baseVersion: base.version, baseDiskSHA256: base.diskSHA256)
+                baseVersion: base.version, baseDiskSHA256: base.disk.sha256)
             var record = try beginJournal(.create, id: id, owner: nil, before: nil, target: config)
             diskCheckpoint("create.intent")
             let dir = transactionDirectory(id).appendingPathComponent("new-account", isDirectory: true)
@@ -1006,11 +953,10 @@ final class AccountStore {
         } }
     }
 
-    private func updatedMediaConfig(_ config: AccountConfig, base: BaseUpgradePolicy.Base) throws -> AccountConfig {
+    private func updatedMediaConfig(_ config: AccountConfig, base: BaseManifest) throws -> AccountConfig {
         var target = try nextGeneration(config)
-        target.guestCapabilities = base.capabilities
         target.baseVersion = base.version
-        target.baseDiskSHA256 = base.diskSHA256
+        target.baseDiskSHA256 = base.disk.sha256
         target.sharedFolders = target.sharedFolders.map { $0.rooted(at: target.shareRoot) }
         return target
     }
@@ -1125,7 +1071,6 @@ final class AccountStore {
             }
             throw error
         }
-        if record.kind == .upgrade { try scrubUpgradeStaging(paths.accountDir(id)) }
         try retireTxn(record)
         return current
     }
@@ -1215,7 +1160,7 @@ final class AccountStore {
         let legacy = legacyReset(id)
         let hasJournal = fm.fileExists(atPath: journal.path)
         let hasLegacy = fm.fileExists(atPath: legacy.path)
-        guard !(hasJournal && hasLegacy), upgradeState(id) == nil else { throw StoreError.resetPending(id) }
+        guard !(hasJournal && hasLegacy) else { throw StoreError.resetPending(id) }
         if hasLegacy {
             // Previous builds could leave the only original disk in this stash.
             let disk = legacy.appendingPathComponent("disk.raw")
@@ -1271,225 +1216,6 @@ final class AccountStore {
         diskCheckpoint("journal.cleaned")
     }
 
-    // MARK: 升级环境（保留登录态）
-
-    /// Host side of the guest's login-state backup (`claude-home.tgz`), shared into the VM while it runs.
-    func upgradeStaging(_ id: AccountID) -> URL { paths.accountDir(id).appendingPathComponent(".upgrade", isDirectory: true) }
-    /// The pre-upgrade disk, EFI store and config, kept until the restored login is confirmed.
-    func upgradeOld(_ id: AccountID) -> URL {
-        if transactionKind(id) == .upgrade, let record = try? journal(id) { return recoveryDirectory(record) }
-        return legacyUpgradeOld(id)
-    }
-
-    private func legacyUpgradeOld(_ id: AccountID) -> URL {
-        paths.accountDir(id).appendingPathComponent(".upgrade-old", isDirectory: true)
-    }
-
-    /// Fresh 0700 staging directory (any earlier leftover removed).
-    @discardableResult
-    func prepareUpgradeStaging(_ id: AccountID, owner: AccountTxn.Permit? = nil) throws -> URL {
-        try accountLock.withLock {
-            try requireOwner(id, owner, kind: .upgrade)
-            try ensureLayout()
-            guard !transactionPending(id), !legacyPending(id) else { throw StoreError.transactionPending(id) }
-            let dir = upgradeStaging(id)
-            try scrubUpgradeStaging(paths.accountDir(id))
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            diskCheckpoint("upgrade.createStaging")
-            return dir
-        }
-    }
-
-    /// Persisted phase of an upgrade (`.upgrade-old/state`): what a crash recovery must do.
-    enum UpgradeState: String {
-        /// Old disk being moved aside / new one cloned: roll back.
-        case swapping
-        /// New disk in place, login not yet confirmed: roll back.
-        case swapped
-        /// Restored login verified, old disk being deleted: finish the delete, never roll back.
-        case committing
-        case ambiguous // recovery-only. Never written to disk.
-    }
-
-    private func upgradeStateFile(_ id: AccountID) -> URL { legacyUpgradeOld(id).appendingPathComponent("state") }
-
-    func upgradeState(_ id: AccountID) -> UpgradeState? {
-        if transactionKind(id) == .upgrade, let record = try? journal(id) {
-            if record.phase == .commit || record.settlement?.committed == true { return .committing }
-            let current = try? readConfig(id)
-            return current != nil && (try? current?.encoded()) == record.target ? .swapped : .swapping
-        }
-        return legacyUpgradeState(id)
-    }
-
-    private func legacyUpgradeState(_ id: AccountID) -> UpgradeState? {
-        guard (try? isDefinitelyAbsent(legacyUpgradeOld(id))) != true else { return nil }
-        let raw = (try? String(contentsOf: upgradeStateFile(id), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(UpgradeState.init) ?? .ambiguous
-    }
-
-    /// Swaps in a fresh clone of the current base (VM must be stopped). The old disk / EFI / config stay
-    /// in `.upgrade-old/` (with a persisted `state`) until `commitUpgrade` or `rollbackUpgrade`; node,
-    /// folders, MAC and identity are kept. A failed swap is rolled back here; if that fails too, both
-    /// errors are reported and the account stays marked (it is not loaded again until recovered).
-    struct UpgradeTarget: Equatable {
-        let diskSHA256: String
-        let efiSHA256: String
-        let version: String
-
-        init?(base: BaseUpgradePolicy.Base) {
-            guard let disk = base.diskSHA256, let efi = base.efiSHA256, let version = base.version,
-                  !version.isEmpty else { return nil }
-            self.diskSHA256 = disk
-            self.efiSHA256 = efi
-            self.version = version
-        }
-    }
-
-    func upgradeTarget(for id: AccountID, matching confirmed: UpgradeTarget? = nil) throws -> UpgradeTarget {
-        try baseLock.withLock {
-            let base = try requireCloneBase(matching: confirmed)
-            let config = try load(id)
-            return try checkedUpgradeTarget(base, account: config)
-        }
-    }
-
-    private func checkedUpgradeTarget(_ base: BaseUpgradePolicy.Base, account: AccountConfig) throws -> UpgradeTarget {
-        guard let current = UpgradeTarget(base: base), BaseUpgradePolicy.isAvailable(account: account, base: base) else {
-            throw StoreError.noUpgradeTarget
-        }
-        return current
-    }
-
-    @discardableResult
-    func beginUpgrade(_ id: AccountID, confirmedTarget: UpgradeTarget, owner: AccountTxn.Permit? = nil) throws -> AccountConfig {
-        try ensureLayout()
-        try verifyLocalBaseForClone()
-        return try accountLock.withLock { try baseLock.withLock {
-            let base = try requireCloneBase(matching: confirmedTarget)
-            try requireVerifiedLocalBase()
-            let original = try load(id)
-            _ = try checkedUpgradeTarget(base, account: original)
-            let target = try updatedMediaConfig(original, base: base)
-            let hadEFI = try !isDefinitelyAbsent(paths.efi(id))
-            var record = try beginJournal(.upgrade, id: id, owner: owner, before: original, target: target, hadEFI: hadEFI)
-            let directory = transactionDirectory(id)
-            diskCheckpoint("upgrade.publish")
-            do {
-                try backupMedia(record, disk: "disk.raw", efi: "efi.nvram", hadEFI: hadEFI)
-                let disk = directory.appendingPathComponent("next-disk.raw")
-                let efi = directory.appendingPathComponent("next-efi.nvram")
-                try FileOps.clone(paths.baseDisk, to: disk)
-                diskCheckpoint("upgrade.cloneDisk")
-                try FileOps.clone(paths.baseEFI, to: efi)
-                try requireVerifiedLocalBase()
-                diskCheckpoint("upgrade.cloneEFI")
-                try mark(.prepared, in: &record)
-                diskCheckpoint("upgrade.prepared")
-                try replaceWithClone(disk, at: paths.disk(id), journal: directory)
-                diskCheckpoint("upgrade.installDisk")
-                try replaceWithClone(efi, at: paths.efi(id), journal: directory)
-                diskCheckpoint("upgrade.installEFI")
-                try writeSnapshot(target)
-                diskCheckpoint("upgrade.config")
-                diskCheckpoint("upgrade.swapped")
-                return target
-            } catch {
-                do {
-                    try scrubUpgradeStaging(paths.accountDir(id))
-                    _ = try settleUpgrade(journal(id))
-                } catch let recovery {
-                    throw StoreError.rollbackFailed(id, cause: String(describing: error),
-                                                    rollback: String(describing: recovery), oldDisk: upgradeDiskFact(id))
-                }
-                throw error
-            }
-        } }
-    }
-
-    /// The new environment has been verified. This marker makes the decision durable even if
-    /// the cleanup cannot finish immediately.
-    func commitUpgrade(_ id: AccountID, owner: AccountTxn.Permit? = nil) throws {
-        try accountLock.withLock {
-            try requireOwner(id, owner, kind: .upgrade)
-            try ensureLayout()
-            var record = try journal(id)
-            guard !legacyPending(id), record.kind == .upgrade, record.phase == .prepared,
-                  try readConfig(id) == snapshot(record.target, id: id),
-                  regularFile(paths.disk(id)), regularFile(paths.efi(id)) else { throw StoreError.transactionPending(id) }
-            try mark(.commit, in: &record)
-            diskCheckpoint("upgrade.committing")
-            _ = try settleUpgrade(record)
-        }
-    }
-
-    @discardableResult
-    func rollbackUpgrade(_ id: AccountID, owner: AccountTxn.Permit? = nil) throws -> AccountConfig? {
-        try accountLock.withLock {
-            try requireOwner(id, owner, kind: .upgrade)
-            try ensureLayout()
-            try scrubUpgradeStaging(paths.accountDir(id))
-            if transactionPending(id) {
-                guard !legacyPending(id) else { throw StoreError.transactionPending(id) }
-                let record = try journal(id)
-                guard record.kind == .upgrade else { throw StoreError.transactionPending(id) }
-                return try settleUpgrade(record)
-            }
-            return try rollbackLegacyUpgrade(id)
-        }
-    }
-
-    private func settleUpgrade(_ initial: AccountTxn.Journal) throws -> AccountConfig {
-        var record = initial
-        if record.phase == .cleanup { return try settleMediaCleanup(record) }
-        let id = record.account
-        let original = try snapshot(record.before, id: id)
-        let target = try snapshot(record.target, id: id)
-        let directory = transactionDirectory(id)
-        let result: AccountConfig
-        switch record.phase {
-        case .preparing:
-            guard regularFile(paths.disk(id)) else { throw StoreError.transactionPending(id) }
-            let (current, restored) = try rollbackPlan(original, target: target, record: &record)
-            if restored != current { try writeSnapshot(restored) }
-            result = restored
-        case .commit:
-            guard try readConfig(id) == target, regularFile(paths.disk(id)), regularFile(paths.efi(id)) else {
-                throw StoreError.transactionPending(id)
-            }
-            result = target
-        case .prepared, .rollback:
-            let recovery = try verifiedRecovery(record)
-            let disk = recovery.appendingPathComponent("disk.raw")
-            let efi = recovery.appendingPathComponent("efi.nvram")
-            guard let hadEFI = record.artifacts.hadEFI,
-                  privateRegularFile(disk), !hadEFI || privateRegularFile(efi) else {
-                throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的磁盘或 EFI",
-                                                oldDisk: upgradeDiskFact(id))
-            }
-            let (current, restored) = try rollbackPlan(original, target: target, record: &record)
-            if record.phase != .rollback {
-                try mark(.rollback, in: &record)
-                diskCheckpoint("upgrade.rollback")
-            }
-            try replaceWithClone(disk, at: paths.disk(id), journal: directory)
-            diskCheckpoint("upgrade.rollbackDisk")
-            if hadEFI {
-                try replaceWithClone(efi, at: paths.efi(id), journal: directory)
-                diskCheckpoint("upgrade.rollbackEFI")
-            } else if try !isDefinitelyAbsent(paths.efi(id)) {
-                try FileManager.default.removeItem(at: paths.efi(id))
-                diskCheckpoint("upgrade.rollbackRemoveEFI")
-            }
-            result = restored
-            if result != current { try writeSnapshot(result) }
-            diskCheckpoint("upgrade.rollbackConfig")
-        case .cleanup:
-            throw StoreError.transactionPending(id)
-        }
-        return try finishMedia(record, config: result, committed: record.phase == .commit)
-    }
-
     private func rollbackPlan(_ original: AccountConfig, target: AccountConfig,
                               record: inout AccountTxn.Journal) throws -> (AccountConfig?, AccountConfig) {
         let id = original.id
@@ -1514,148 +1240,22 @@ final class AccountStore {
         return (current, restored)
     }
 
-    func upgradeDiskFact(_ id: AccountID) -> OldDisk {
-        let directory = upgradeOld(id)
-        if let record = try? journal(id), record.kind == .upgrade {
-            if let verified = try? verifiedRecovery(record), privateRegularFile(verified.appendingPathComponent("disk.raw")) { return .backup }
-        } else if (try? requirePrivateDirectory(directory, allowGroupAndOther: true)) != nil,
-                  regularFile(directory.appendingPathComponent("disk.raw")) { return .backup }
-        if !regularFile(paths.disk(id)) {
-            if (try? isDefinitelyAbsent(paths.disk(id))) == true,
-               (try? isDefinitelyAbsent(directory.appendingPathComponent("disk.raw"))) == true { return .missing }
-            return .uncertain
-        }
-        if transactionKind(id) == .upgrade, (try? journal(id).phase) == .preparing { return .inPlace }
-        if (try? baselineUpgradePreparation(id)) != nil { return .inPlace }
-        return .uncertain
-    }
-
     func recoveryLocation(for id: AccountID) -> URL {
-        if let record = try? journal(id), record.kind == .reset || record.kind == .upgrade {
+        if let record = try? journal(id), record.kind == .reset {
             if record.phase == .cleanup {
                 if let directory = verifiedCleanupLocation(record) { return directory }
             } else if let directory = try? verifiedRecovery(record),
-                      privateRegularFile(directory.appendingPathComponent(record.kind == .reset ? "old-disk.raw" : "disk.raw")) {
+                      privateRegularFile(directory.appendingPathComponent("old-disk.raw")) {
                 return directory
             }
         }
-        for (directory, disk) in [(legacyUpgradeOld(id), "disk.raw"), (legacyResetJournal(id), "old-disk.raw"), (legacyReset(id), "disk.raw")] {
+        for (directory, disk) in [(legacyResetJournal(id), "old-disk.raw"), (legacyReset(id), "disk.raw")] {
             if (try? requirePrivateDirectory(paths.accountDir(id), allowGroupAndOther: true)) != nil,
                (try? requirePrivateDirectory(directory, allowGroupAndOther: true)) != nil,
                regularFile(directory.appendingPathComponent(disk)) { return directory }
         }
         let account = paths.accountDir(id)
         return (try? requirePrivateDirectory(account, allowGroupAndOther: true)) != nil ? account : paths.accountsDir
-    }
-
-    /// Puts the pre-upgrade disk / EFI back and restores the disk-related config fields (capabilities,
-    /// base version, share root). Node, folders and other settings changed meanwhile are kept.
-    /// Throws (and keeps `.upgrade-old/` and its mark) when the account cannot be put back as it was.
-    private func rollbackLegacyUpgrade(_ id: AccountID) throws -> AccountConfig? {
-        let fm = FileManager.default
-        let old = legacyUpgradeOld(id)
-        guard let state = legacyUpgradeState(id) else { return nil }
-        if state == .ambiguous {
-            guard let original = try? baselineUpgradePreparation(id) else { throw StoreError.ambiguousUpgrade(id) }
-            try retireJournal(old)
-            cleanupUpgradeStaging(id)
-            return original
-        }
-        guard state != .committing else {
-            // The new disk was already verified: finishing the commit is the only consistent outcome.
-            try retireJournal(old)
-            cleanupUpgradeStaging(id)
-            return try load(id)
-        }
-        let oldDisk = old.appendingPathComponent("disk.raw"), oldEFI = old.appendingPathComponent("efi.nvram")
-        let beforeData = try? Data(contentsOf: old.appendingPathComponent("config.json"))
-        let hasOldDisk = regularFile(oldDisk)
-        let diskFact = upgradeDiskFact(id)
-        if !hasOldDisk && !regularFile(paths.disk(id)) {
-            throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的磁盘", oldDisk: diskFact)
-        }
-        if state == .swapped, !hasOldDisk {
-            guard let beforeData, let snapshot = try? AccountConfig.decode(beforeData),
-                  let current = try? load(id, allowPendingUpgrade: true),
-                  legacyRollbackAlreadyRestored(id, original: snapshot, current: current) else {
-                throw StoreError.uncertainLegacyRollback(id)
-            }
-            try retireJournal(old)
-            cleanupUpgradeStaging(id)
-            return current
-        }
-        guard let beforeData, let before = try? snapshot(beforeData, id: id) else {
-            throw StoreError.rollbackFailed(id, cause: "升级中断", rollback: "找不到升级前的配置", oldDisk: diskFact)
-        }
-        var config = try load(id, allowPendingUpgrade: true)
-        if !hasOldDisk, config != before { throw StoreError.uncertainLegacyRollback(id) }
-        // Restoring via clones leaves the original backups in place across failure or force quit.
-        if hasOldDisk {
-            try replaceWithClone(oldDisk, at: paths.disk(id), journal: old)
-            diskCheckpoint("upgrade.rollbackDisk")
-        }
-        if fm.fileExists(atPath: oldEFI.path) {
-            try replaceWithClone(oldEFI, at: paths.efi(id), journal: old)
-            diskCheckpoint("upgrade.rollbackEFI")
-        } else if fm.fileExists(atPath: old.appendingPathComponent("no-efi").path),
-                  fm.fileExists(atPath: paths.efi(id).path) {
-            try fm.removeItem(at: paths.efi(id))
-            diskCheckpoint("upgrade.rollbackRemoveEFI")
-        }
-        config.guestCapabilities = before.guestCapabilities
-        config.baseVersion = before.baseVersion
-        config.baseDiskSHA256 = before.baseDiskSHA256
-        config.sharedFolders = config.sharedFolders.map { $0.rooted(at: config.shareRoot) }
-        try writeSnapshot(config)
-        diskCheckpoint("upgrade.rollbackConfig")
-        try retireJournal(old)
-        cleanupUpgradeStaging(id)
-        return config
-    }
-
-    /// The baseline wrote retains-backups before publishing the first phase and retired its
-    /// entire journal before cleanup. This exact footprint proves that no live media moved.
-    private func baselineUpgradePreparation(_ id: AccountID) throws -> AccountConfig? {
-        let journal = upgradeOld(id)
-        func regularSize(_ url: URL) -> Int64? {
-            var info = stat()
-            guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-            return info.st_size
-        }
-        var directory = stat()
-        guard lstat(journal.path, &directory) == 0, (directory.st_mode & S_IFMT) == S_IFDIR,
-              try isDefinitelyAbsent(upgradeStateFile(id)),
-              regularSize(journal.appendingPathComponent("retains-backups")) == 0,
-              try isDefinitelyAbsent(journal.appendingPathComponent("disk.raw")),
-              try isDefinitelyAbsent(journal.appendingPathComponent("efi.nvram")),
-              try isDefinitelyAbsent(journal.appendingPathComponent("replacement.tmp")),
-              (regularSize(paths.disk(id)) ?? 0) > 0 else { return nil }
-        let noEFI = journal.appendingPathComponent("no-efi")
-        if try isDefinitelyAbsent(noEFI) {
-            guard (regularSize(paths.efi(id)) ?? 0) > 0 else { return nil }
-        } else {
-            guard regularSize(noEFI) == 0, try isDefinitelyAbsent(paths.efi(id)) else { return nil }
-        }
-        let saved = journal.appendingPathComponent("config.json")
-        guard (regularSize(saved) ?? 0) > 0, (regularSize(paths.configFile(id)) ?? 0) > 0 else { return nil }
-        let original = try AccountConfig.decode(Data(contentsOf: saved))
-        let current = try AccountConfig.decode(Data(contentsOf: paths.configFile(id)))
-        return original.id == id && original == current ? current : nil
-    }
-
-    private func cleanupUpgradeStaging(_ id: AccountID) {
-        try? scrubUpgradeStaging(paths.accountDir(id))
-    }
-
-    private func scrubUpgradeStaging(_ account: URL) throws {
-        try requireWritesOpen()
-        guard try !isDefinitelyAbsent(account) else { return }
-        try requirePrivateDirectory(account, allowGroupAndOther: true)
-        let staging = account.appendingPathComponent(".upgrade")
-        if try !isDefinitelyAbsent(staging) {
-            try FileManager.default.removeItem(at: staging)
-            diskCheckpoint("upgrade.cleanupStaging")
-        }
     }
 
     private func recoverOrphanBackups(_ id: AccountID) throws {
@@ -1675,65 +1275,30 @@ final class AccountStore {
         _ = rmdir(root.path)
     }
 
-    /// Legacy rollback moved both backups home, then atomically wrote the old source metadata.
-    /// A matching config alone cannot prove restoration: it must postdate the swapped marker,
-    /// describe a distinguishable source, and have both live media as real, non-empty files.
-    private func legacyRollbackAlreadyRestored(_ id: AccountID, original: AccountConfig, current: AccountConfig) -> Bool {
-        let old = legacyUpgradeOld(id)
-        func exists(_ url: URL) -> Bool {
-            var st = stat()
-            return lstat(url.path, &st) == 0 || errno != ENOENT
-        }
-        func metadata(_ url: URL) -> stat? {
-            var st = stat()
-            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { return nil }
-            return st
-        }
-        guard original.id == id, original.guestCapabilities == current.guestCapabilities,
-              original.baseVersion == current.baseVersion, original.baseDiskSHA256 == current.baseDiskSHA256,
-              original.baseDiskSHA256 != nil || original.baseVersion != nil,
-              BaseUpgradePolicy.isAvailable(account: original, base: baseInfo),
-              !exists(old.appendingPathComponent("retains-backups")), !exists(old.appendingPathComponent("disk.raw")),
-              !exists(old.appendingPathComponent("efi.nvram")), !exists(old.appendingPathComponent("no-efi")),
-              metadata(paths.disk(id)) != nil, metadata(paths.efi(id)) != nil,
-              let saved = metadata(paths.configFile(id))?.st_mtimespec,
-              let swapped = metadata(upgradeStateFile(id))?.st_mtimespec else { return false }
-        return (saved.tv_sec, saved.tv_nsec) > (swapped.tv_sec, swapped.tv_nsec)
-    }
-
-    struct UpgradeRecovery {
-        var rolledBack: [AccountID] = []
-        var completed: [AccountID] = []
+    struct Recovery {
         var bindingRecovered: [AccountID] = []
         var bindingFailed: [(AccountID, Error)] = []
         var resetRecovered: [AccountID] = []
         var resetFailed: [(AccountID, Error)] = []
-        /// Still marked: these accounts are not loaded (load throws `upgradePending`) until fixed.
         var failed: [(AccountID, Error)] = []
         var cleanupFailures: [Error] = []
     }
 
-    /// At launch: an upgrade cut short goes back to the old disk (it still has the login), or — when the
-    /// restored login had already been verified — finishes its commit.
-    func recoverInterruptedUpgrades() -> UpgradeRecovery {
+    func recoverInterruptedTransactions() -> Recovery {
         accountLock.withLock { recoverAtLaunch() }
     }
 
-    private func recoverAtLaunch() -> UpgradeRecovery {
-        var out = UpgradeRecovery()
-        guard writesOpen, DataLayout.check(paths.root, allowPrevious: false) == nil,
+    private func recoverAtLaunch() -> Recovery {
+        var out = Recovery()
+        guard writesOpen, DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) else { return out }
         let aliases = caseAliases(in: names)
-        for name in names where AccountID(name.lowercased()) != nil {
-            do { try scrubUpgradeStaging(paths.accountsDir.appendingPathComponent(name)) }
-            catch { out.cleanupFailures.append(error) }
-        }
         recoverTransactions(aliases: aliases, report: &out)
         // Re-enumerate after replay: published and removed account directories may have changed.
         let currentNames = (try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)) ?? names
         recoverAccountDirectories(currentNames, aliases: aliases, failures: &out.cleanupFailures)
         for id in currentNames.compactMap(AccountID.init) where aliases[id] == nil && owners[id] == nil && !transactionPending(id) {
-            let count = [legacyBindingPending(id), resetPending(id), legacyUpgradeState(id) != nil].filter { $0 }.count
+            let count = [legacyBindingPending(id), resetPending(id)].filter { $0 }.count
             if count > 1 { out.failed.append((id, StoreError.transactionPending(id))); continue }
             if bindingPending(id) {
                 do {
@@ -1744,7 +1309,7 @@ final class AccountStore {
                     continue
                 }
             }
-            let journals = [resetJournal(id), legacyReset(id)] + (upgradeState(id) == .ambiguous ? [] : [upgradeOld(id)])
+            let journals = [resetJournal(id), legacyReset(id)]
             for journal in journals {
                 if (try? FileManager.default.removeItem(at: retiredJournal(journal))) != nil {
                     diskCheckpoint("recovery.cleanedRetired")
@@ -1759,16 +1324,6 @@ final class AccountStore {
                     continue
                 }
             }
-            if let state = upgradeState(id) {
-                do {
-                    try rollbackUpgrade(id)
-                    if state == .committing { out.completed.append(id) } else { out.rolledBack.append(id) }
-                } catch {
-                    NSLog("cchouse: account \(id.rawValue) upgrade recovery failed: \(error)")
-                    out.failed.append((id, error))
-                    continue
-                }
-            }
             if let data = try? Data(contentsOf: paths.configFile(id)),
                let config = try? AccountConfig.decode(data), config.id == id, config.network != .hostDirect {
                 cleanupStaleNATMarker(id)
@@ -1779,7 +1334,7 @@ final class AccountStore {
         return out
     }
 
-    private func recoverTransactions(aliases: [AccountID: [AccountAlias]], report: inout UpgradeRecovery) {
+    private func recoverTransactions(aliases: [AccountID: [AccountAlias]], report: inout Recovery) {
         let names: [String]
         do {
             if try isDefinitelyAbsent(transactionsDir) { return }
@@ -1798,9 +1353,6 @@ final class AccountStore {
                     switch record.kind {
                     case .bind: report.bindingRecovered.append(id)
                     case .reset: report.resetRecovered.append(id)
-                    case .upgrade:
-                        if record.phase == .commit || record.settlement?.committed == true { report.completed.append(id) }
-                        else { report.rolledBack.append(id) }
                     default: break
                     }
                 } catch {
@@ -1852,7 +1404,6 @@ final class AccountStore {
         switch record.kind {
         case .bind: return try settleBinding(record)
         case .reset: return try settleReset(record)
-        case .upgrade: return try settleUpgrade(record)
         case .create: return try settleCreate(record)
         case .delete: return try settleDelete(record)
         case .restart: throw StoreError.transactionPending(record.account)

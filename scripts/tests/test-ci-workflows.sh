@@ -29,6 +29,42 @@ require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch],
 require_check(scheduled.fetch('jobs').fetch('latest-xcode')['runs-on'] == 'xcode-27', 'latest job is not on the Xcode runner')
 scheduled_commands = scheduled.fetch('jobs').values.flat_map { |job| job.fetch('steps') }.map { |step| step['run'] }.compact.join("\n")
 require_check(scheduled_commands.include?('scripts/select-latest-xcode.sh') && scheduled_commands.include?('scripts/ci-native.sh build'), 'latest Xcode compile job is missing')
-require_check(scheduled_commands.include?('scripts/verify-release-base.sh --test-app'), 'official base verification must exercise the App installer')
-puts 'ci-workflows: macOS arm64 push checks, per-package caches, latest Xcode and weekly base verification passed'
+require_check(scheduled_commands.include?('scripts/check-runtime-sources.py app/Resources/runtime-manifest.json'), 'runtime source verification is missing')
+puts 'ci-workflows: macOS arm64 push checks, per-package caches, latest Xcode and weekly runtime verification passed'
 RUBY
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+cat >"$work/manifest.json" <<'JSON'
+{
+  "debian_image": {"relative_path": "disk"},
+  "mirrors": {
+    "debian_cloud": [{"base_url": "https://cloud.test/", "allowed_hosts": ["cloud.test"]}],
+    "debian_main": [{"base_url": "https://mirror.test/", "allowed_hosts": ["mirror.test"]}],
+    "snapshot": {"base_url": "https://snapshot.test/archive", "timestamp": "20261204T000000Z",
+                 "allowed_hosts": ["snapshot.test"]}
+  },
+  "deb_packages": [{"archive": "debian_main", "filename": "test.deb", "pool_path": "pool/test.deb"}],
+  "claude_code": {"zst_url": "https://claude.test/compressed", "raw_url": "https://claude.test/raw",
+                  "allowed_hosts": ["claude.test"]}
+}
+JSON
+cat >"$work/curl" <<'SH'
+#!/usr/bin/env bash
+case "${@: -1}" in
+  https://cloud.test/disk|https://claude.test/raw) printf '200\n' ;;
+  https://mirror.test/pool/test.deb|https://claude.test/compressed) printf '404\n' ;;
+  https://snapshot.test/archive/debian/20261204T000000Z/pool/test.deb)
+    printf '%s\n' "${CCH_SNAPSHOT_CODE:-200}" ;;
+  *) exit 99 ;;
+esac
+SH
+chmod +x "$work/curl"
+probe=(python3 -I "$ROOT/scripts/check-runtime-sources.py" "$work/manifest.json")
+PATH="$work:$PATH" "${probe[@]}" >"$work/warning"
+grep -q 'WARNING test.deb: mirror.test HTTP 404' "$work/warning"
+if PATH="$work:$PATH" CCH_SNAPSHOT_CODE=404 "${probe[@]}" >"$work/error"; then
+  echo 'runtime source verifier accepted an exhausted component' >&2
+  exit 1
+fi
+grep -q 'ERROR test.deb: mirror.test HTTP 404; snapshot.test HTTP 404' "$work/error"
+echo 'runtime sources: snapshot fallback warns and exhausted component fails'

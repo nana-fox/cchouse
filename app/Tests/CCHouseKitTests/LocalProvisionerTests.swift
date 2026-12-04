@@ -199,7 +199,7 @@ final class LocalProvisionerTests: XCTestCase {
         let initial = try staging(paths, disk: "old", efi: "efi")
         try store.commitBaseStaging(initial, expectedDiskID: diskID) { false }
         let current = try staging(paths, disk: "raw", efi: "new")
-        let raw = current.appendingPathComponent(BaseInstaller.diskName), efi = current.appendingPathComponent(BaseInstaller.efiName)
+        let raw = current.appendingPathComponent(BaseManifest.diskName), efi = current.appendingPathComponent(BaseManifest.efiName)
         try Data("bad".utf8).write(to: raw)
         XCTAssertThrowsError(try store.commitBaseStaging(current, expectedDiskID: diskID) { false })
         try Data("raw".utf8).write(to: raw)
@@ -257,18 +257,17 @@ final class LocalProvisionerTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                  attributes: [.posixPermissions: 0o700])
         let raw = Data(disk.utf8), nvram = Data(efi.utf8)
-        try raw.write(to: directory.appendingPathComponent(BaseInstaller.diskName))
-        try nvram.write(to: directory.appendingPathComponent(BaseInstaller.efiName))
+        try raw.write(to: directory.appendingPathComponent(BaseManifest.diskName))
+        try nvram.write(to: directory.appendingPathComponent(BaseManifest.efiName))
         let manifest: [String: Any] = [
             "version": "fixture",
             "built_at": "2026-12-04T00:00:00Z",
-            "capabilities": BaseManifest.required.map(\.rawValue),
             "disk_id": diskID,
             "disk": ["sha256": digest(raw), "size_bytes": raw.count],
             "efi": ["sha256": digest(nvram)],
         ]
         try JSONSerialization.data(withJSONObject: manifest)
-            .write(to: directory.appendingPathComponent(BaseInstaller.manifestName))
+            .write(to: directory.appendingPathComponent(BaseManifest.manifestName))
         return directory
     }
 

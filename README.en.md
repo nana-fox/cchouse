@@ -34,8 +34,8 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 
 ## Get Started in 3 Steps
 
-### Step 1 — Prepare the runtime environment (one-time, ~578 MB as displayed in the app)
-On first launch, **Preparing cchouse** automatically downloads and verifies the Linux + Chromium runtime (~578 MB as displayed in the app), then prepares Claude Code over your Mac’s network. All accounts share the runtime image and the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
+### Step 1 — Prepare the runtime environment (one-time)
+On first launch, **Preparing cchouse** automatically downloads and verifies the locked components, then provisions the system disk offline. Claude Code is prepared in parallel. Each account clones the shared system disk and uses the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
 
 ### Step 2 — Create your first account
 Give your account a name (supports English or Chinese) and choose how it connects:
@@ -72,7 +72,7 @@ cch claude       # Run Claude Code in the current project folder
 
 ## Disk Usage & Clean Uninstall
 
-- **Disk usage**: The shared base image is ~578 MB as displayed in the app when downloaded (~1.5–2 GB unpacked). Each additional account uses Apple APFS copy-on-write cloning, so it only takes space for files you actually change inside that account. You can check disk usage anytime in **Preferences (`⌘,`)**.
+- **Disk usage**: Setup shows the combined download size. Preferences show the disk and cache usage. Each additional account uses Apple APFS copy-on-write cloning, so it only takes space for files you actually change inside that account. You can check disk usage anytime in **Preferences (`⌘,`)**.
 - **Clean uninstall**:
   1. Quit **cchouse** (`⌘Q`).
   2. Drag `/Applications/cchouse.app` (or `~/Applications/cchouse.app`) to the Trash.
@@ -103,24 +103,15 @@ cch claude       # Run Claude Code in the current project folder
 - **Writable Shared Folders** let the guest change files on the Mac. Files written by the guest, such as `.git/hooks`, `.envrc`, and `.vscode/tasks.json`, may run on the host when you use Git, load the directory environment, or run IDE tasks there.
 - **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.
 - **SSH Access**: The public base image ships with no build-host SSH public keys. Add your own public key to `~/.ssh/authorized_keys` inside the guest before using `cch ssh-proxy`.
-- **Data Directory Guard**: `~/Library/Application Support/cchouse/` is guarded by a `layout-version` marker; unmarked non-empty directories or legacy `cchouse-cli` layouts are refused rather than overwritten.
+- **Data Directory Guard**: `~/Library/Application Support/cchouse/` uses `layout-version=3`. Layout 1, layout 2, unmarked non-empty directories and legacy `cchouse-cli` data are refused and preserved.
 
 ### Building from Source
 
 Requires Apple Silicon **macOS 14+**, **Xcode 15+ / Swift 5.9+**, and **Rust (stable)**.
 
 ```bash
-# 1. Build the Rust gateway static library and nethelper
-cd rust && cargo build --release && cd ..
-
-# 2. Run Swift unit tests
-cd app && swift test && cd ..
-
-# 3. Build and sign app/build/cchouse.app
-./app/scripts/build-app.sh
-
-# 4. (Optional) Build and export a local guest base image (.tar.zst)
-./guest-image/build.sh && ./guest-image/export-release.sh
+bash scripts/ci-native.sh test
+bash app/scripts/build-app.sh
 ```
 
 ### Release Acceptance

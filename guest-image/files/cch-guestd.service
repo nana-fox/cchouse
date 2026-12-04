@@ -1,6 +1,6 @@
 [Unit]
 Description=cchouse guest daemon (vsock 1024 control, 1025 PTY, 1026 SSH)
-Requires=cch-ssh-hostkeys.service
+Wants=cch-ssh-hostkeys.service
 After=systemd-user-sessions.service cch-ssh-hostkeys.service
 # Development hosts can omit the share. Wait for the mount attempt before choosing the binary.
 WantsMountsFor=/mnt/cchbin
