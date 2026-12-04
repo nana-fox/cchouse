@@ -49,6 +49,12 @@
 
 账号 ID 满足 `^[a-z0-9][a-z0-9-]{0,31}$`。正常名称按 `accounts/` 的目录项占用，未能加载的账号也占用 ID。只有真实默认根目录的非测试运行可创建 `~/.cchouse/run` 便捷链接，现有外部项不覆盖。
 
+### #89 预留路径
+
+- `downloads/sha256/<hash>` 按 SHA-256 存放已校验的公共组件，`downloads/part/` 存放大于 20 MB 的组件续传文件。
+- `guest-bin/<sha>/` 存放从 App 资源提取并校验的客机程序，供客机只读挂载。
+- `run/base-staging-<uuid>/` 是未来本机装盘的暂存目录，位于 `base/` 外并与其同卷，以支持原子发布。
+
 ### 账号提交点与恢复
 
 布局 2 的发布、回放和隔离规则见账号事务契约。新建暂存在事务目录的 `new-account`，删除把正式目录移到独立删除记录的 `removed-account`。重置和升级在 `recovery/<uuid>/` 保留原介质，通过 `replacement.tmp` 原子替换活动文件。升级登录态经 `.upgrade/claude-home.tgz.part` 原子发布为 `claude-home.tgz`。 [账号事务契约](account-txn.md)

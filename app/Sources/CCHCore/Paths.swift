@@ -23,12 +23,21 @@ public struct CCHPaths: Sendable, Equatable {
     public var baseDisk: URL { baseDir.appendingPathComponent("debian13-arm64.raw") }
     public var baseEFI: URL { baseDir.appendingPathComponent("debian13-arm64.efi") }
     public var baseManifest: URL { baseDir.appendingPathComponent("manifest.json") }
+    public var downloadsDir: URL { root.appendingPathComponent("downloads", isDirectory: true) }
+    public var downloadsSHA256Dir: URL { downloadsDir.appendingPathComponent("sha256", isDirectory: true) }
+    public var downloadsPartDir: URL { downloadsDir.appendingPathComponent("part", isDirectory: true) }
+    public var guestBinDir: URL { root.appendingPathComponent("guest-bin", isDirectory: true) }
     public var claudeCacheDir: URL { root.appendingPathComponent("claude-bin", isDirectory: true) }
     public var claudeVersionsDir: URL { claudeCacheDir.appendingPathComponent("versions", isDirectory: true) }
     public var claudeCurrentFile: URL { claudeCacheDir.appendingPathComponent("current") }
     public var accountsDir: URL { root.appendingPathComponent("accounts", isDirectory: true) }
     public var runDir: URL { root.appendingPathComponent("run", isDirectory: true) }
     public var controlSocket: URL { runDir.appendingPathComponent("control.sock") }
+
+    /// Keep staging outside base/ and on its volume for atomic publication.
+    public func baseStagingDir(_ id: UUID) -> URL {
+        runDir.appendingPathComponent("base-staging-\(id.uuidString)", isDirectory: true)
+    }
 
     public func accountDir(_ id: AccountID) -> URL { accountsDir.appendingPathComponent(id.rawValue, isDirectory: true) }
     public func configFile(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("config.json") }
