@@ -6,16 +6,43 @@ public struct CCHPaths: Sendable, Equatable {
 
     public init(root: URL) { self.root = root.standardizedFileURL }
 
-    /// `CCHOUSE_HOME` overrides `~/Library/Application Support/cchouse/`.
-    public static func resolve(environment: [String: String] = ProcessInfo.processInfo.environment) -> CCHPaths {
+    /// `CCHOUSE_HOME` overrides `~/Library/Application Support/cchouse/`. The dev bundle (and its `cch`)
+    /// defaults to `cchouse-dev/` instead and never falls back to the release root.
+    public static func resolve(environment: [String: String] = ProcessInfo.processInfo.environment,
+                               devBuild: Bool = DevBuild.current) -> CCHPaths {
         if let home = environment["CCHOUSE_HOME"], !home.isEmpty {
             return CCHPaths(root: URL(fileURLWithPath: (home as NSString).expandingTildeInPath, isDirectory: true))
         }
-        return CCHPaths(root: defaultRoot())
+        return CCHPaths(root: devBuild ? devRoot() : defaultRoot())
     }
 
+    /// The release default root.
     public static func defaultRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         home.appendingPathComponent("Library/Application Support/cchouse", isDirectory: true)
+    }
+
+    /// The dev bundle's default root (scripts/dev-run.sh uses the same one).
+    public static func devRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        home.appendingPathComponent("Library/Application Support/cchouse-dev", isDirectory: true)
+    }
+
+    /// Why the dev bundle must not use its default root, checked before anything under it is opened: it is a
+    /// symlink (live or dangling, wherever it points) or the release root itself. nil for the release build,
+    /// an explicit CCHOUSE_HOME, a missing dev root or a real directory of its own.
+    public static func devRootRefusal(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                      devBuild: Bool = DevBuild.current,
+                                      home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        guard devBuild, (environment["CCHOUSE_HOME"] ?? "").isEmpty else { return nil }
+        let dev = devRoot(home: home).path
+        var st = stat()
+        guard lstat(dev, &st) == 0 else { return nil }
+        let message = "开发版数据目录「\(dev)」是符号链接或指向正式数据目录，已拒绝使用。请移走它，或用 CCHOUSE_HOME 指定独立目录。"
+        if (st.st_mode & S_IFMT) == S_IFLNK { return message }
+        var release = stat()
+        if stat(defaultRoot(home: home).path, &release) == 0, release.st_dev == st.st_dev, release.st_ino == st.st_ino {
+            return message
+        }
+        return nil
     }
 
     public var stateFile: URL { root.appendingPathComponent("state.json") }
@@ -48,7 +75,7 @@ public struct CCHPaths: Sendable, Equatable {
     public func logsDir(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("logs", isDirectory: true) }
     public func accountSocket(_ id: AccountID) -> URL { runDir.appendingPathComponent("\(id.rawValue).sock") }
 
-    /// Convenience link `~/.cchouse/run` → `run/` (only for the default root).
+    /// Convenience link `~/.cchouse/run` → `run/` (only for the release default root).
     public static var convenienceRunLink: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cchouse/run")
     }
@@ -136,5 +163,34 @@ public enum DataLayout {
             if fm.fileExists(atPath: child.appendingPathComponent("instance.env").path) { return "\(name)/instance.env" }
         }
         return nil
+    }
+}
+
+/// `app/scripts/build-app.sh --dev` builds `cchouse-dev.app` with this bundle identifier. The App knows it from
+/// its own bundle; a `cch` from `X.app/Contents/Resources/bin` reads X.app's Info.plist (the name does not count).
+public enum DevBuild {
+    public static let bundleID = "com.cchouse.app.dev"
+
+    public static let current: Bool = detect(bundleID: Bundle.main.bundleIdentifier,
+                                             executablePath: Bundle.main.executableURL?.resolvingSymlinksInPath().path)
+
+    public static func detect(bundleID: String?, executablePath: String?) -> Bool {
+        if bundleID == Self.bundleID { return true }
+        guard let app = executablePath.flatMap(hostApp(ofExecutable:)),
+              let data = FileManager.default.contents(atPath: app + "/Contents/Info.plist"),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return false
+        }
+        return plist["CFBundleIdentifier"] as? String == Self.bundleID
+    }
+
+    /// `/…/X.app` for `/…/X.app/Contents/Resources/bin/cch`; nil anywhere else.
+    public static func hostApp(ofExecutable path: String) -> String? {
+        guard path.hasPrefix("/") else { return nil }
+        var parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 5, parts.suffix(4) == ["Contents", "Resources", "bin", "cch"] else { return nil }
+        parts.removeLast(4)
+        guard let app = parts.last, app.count > 4, app.hasSuffix(".app") else { return nil }
+        return "/" + parts.joined(separator: "/")
     }
 }

@@ -21,6 +21,8 @@ if command == .help { print(Command.usage); exit(0) }
 /// Connects, launching cchouse.app once (up to ~15 s) when it is not running. `list` never launches it.
 func connect() -> ControlConnection {
     let environment = ProcessInfo.processInfo.environment
+    // A dev cch whose default root is a link (perhaps to the release root) touches nothing under it.
+    if let refusal = CCHPaths.devRootRefusal(environment: environment) { fail(refusal) }
     let paths = SocketLocator.candidates(environment: environment)
     let candidatePID = environment["CCH_EXPECT_APP_PID"]
     let expectedPeer = candidatePID.flatMap(pid_t.init)
@@ -32,7 +34,9 @@ func connect() -> ControlConnection {
         FileHandle.standardError.write(Data("cch: 正在启动 cchouse…\n".utf8))
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = AppLauncher.openArguments(environment: ProcessInfo.processInfo.environment)
+        // Through the symlink 偏好设置 installs, to the bundle that holds this executable.
+        let me = Bundle.main.executableURL?.resolvingSymlinksInPath().path
+        p.arguments = AppLauncher.openArguments(environment: ProcessInfo.processInfo.environment, executablePath: me)
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         try? p.run(); p.waitUntilExit()
         for _ in 0..<60 {

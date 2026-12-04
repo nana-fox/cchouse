@@ -26,6 +26,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         environment[launchedByCLIKey] != "1"
     }
 
+    /// `app/scripts/build-app.sh --dev` (scripts/dev-run.sh) renames the bundle; only the Dock badge and
+    /// the menu bar title tell it apart from the release.
+    nonisolated static func isDevBuild(bundleID: String? = Bundle.main.bundleIdentifier) -> Bool {
+        bundleID == DevBuild.bundleID
+    }
+    nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
+
     public override init() {
         super.init()
         AppDelegate.shared = self
@@ -36,6 +43,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         signal(SIGPIPE, SIG_IGN)
         // Old cchouse-cli data (or any unmarked, non-empty root) is never read or written: refuse to start.
         let paths = CCHPaths.resolve()
+        if let refusal = CCHPaths.devRootRefusal() {
+            refuseDataRoot(paths, DevRootRefusal(description: refusal))
+            return
+        }
         do {
             try DataLayout.prepare(paths.root)
         } catch {
@@ -72,6 +83,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     func launchUI(for model: AppModel, environment: [String: String]) {
         self.model = model
         NSApp.mainMenu = buildMainMenu()
+        if Self.isDevBuild() { NSApp.dockTile.badgeLabel = "DEV" }
         buildWindow()
         buildStatusItem()
         model.anyChange
@@ -81,6 +93,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         refreshStatusItem()
         if Self.showsWindowAtLaunch(environment: environment) { showMainWindow() }
     }
+
+    private struct DevRootRefusal: Error, CustomStringConvertible { let description: String }
 
     private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
         NSLog("cchouse: refusing data root \(paths.root.path): \(error)")
@@ -313,7 +327,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             text = "\(n) 个账号在线"; color = n > 0 ? Palette.greenNS : Palette.grayNS
         }
         let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 9)])
-        s.append(NSAttributedString(string: text, attributes: [.font: NSFont.menuBarFont(ofSize: 0)]))
+        s.append(NSAttributedString(string: Self.statusTitle(text, dev: Self.isDevBuild()),
+                                    attributes: [.font: NSFont.menuBarFont(ofSize: 0)]))
         button.attributedTitle = s
     }
 

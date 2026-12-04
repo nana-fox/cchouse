@@ -107,10 +107,12 @@ public enum Command: Equatable {
 }
 
 /// `CCHOUSE_HOME/run/control.sock` → `~/Library/Application Support/cchouse/run/control.sock` → `~/.cchouse/run/control.sock`.
+/// A dev `cch` only ever tries its own root (`cchouse-dev/`): `~/.cchouse/run` belongs to the release.
 public enum SocketLocator {
-    public static func candidates(environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
-        var out = [CCHPaths.resolve(environment: environment).controlSocket.path]
-        if environment["CCHOUSE_HOME"] == nil {
+    public static func candidates(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                  devBuild: Bool = DevBuild.current) -> [String] {
+        var out = [CCHPaths.resolve(environment: environment, devBuild: devBuild).controlSocket.path]
+        if environment["CCHOUSE_HOME"] == nil && !devBuild {
             out.append(CCHPaths.convenienceRunLink.appendingPathComponent("control.sock").path)
         }
         var seen = Set<String>()
@@ -166,11 +168,15 @@ public enum AppLauncher {
 
     /// `open` arguments (`-g`: don't bring it forward). A custom `CCHOUSE_HOME` is passed through
     /// (`--env`), and `-n` starts a separate instance for it: without `-n`, `open` would just activate
-    /// an instance serving another HOME.
-    public static func openArguments(environment env: [String: String]) -> [String] {
-        guard let home = env["CCHOUSE_HOME"], !home.isEmpty else { return ["-g", "--env", backgroundFlag, "-b", bundleID] }
-        return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "--env", backgroundFlag, "-b", bundleID]
+    /// an instance serving another HOME. A `cch` inside an app bundle launches that very bundle
+    /// (`-a`), so a dev build's `cch` never starts the installed release (or the other way round).
+    public static func openArguments(environment env: [String: String], executablePath: String? = nil) -> [String] {
+        let target = executablePath.flatMap(hostApp(ofExecutable:)).map { ["-a", $0] } ?? ["-b", bundleID]
+        guard let home = env["CCHOUSE_HOME"], !home.isEmpty else { return ["-g", "--env", backgroundFlag] + target }
+        return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "--env", backgroundFlag] + target
     }
+
+    public static func hostApp(ofExecutable path: String) -> String? { DevBuild.hostApp(ofExecutable: path) }
 }
 
 /// Printed while an attach request is pending (the account is booting).

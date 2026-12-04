@@ -20,8 +20,12 @@ final class MaintenanceCenter: ObservableObject {
 
     // MARK: 检查更新 (manual only)
 
-    func checkForUpdates() {
+    /// A dev build is not a release: comparing its `X.Y.Z-dev` with GitHub would be wrong either way.
+    nonisolated static let devUpdateNotice = "开发版不检查更新"
+
+    func checkForUpdates(dev: Bool = DevBuild.current) {
         guard update != .checking else { return }
+        if dev { update = .failed(Self.devUpdateNotice); return }
         update = .checking
         let current = Self.appVersion
         UpdateChecker.fetchLatest(current: current) { [weak self] state in

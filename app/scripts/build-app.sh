@@ -5,6 +5,10 @@
 # com.apple.security.virtualization and verifies. Every missing or mismatched input is a hard error.
 #   Gateway lib + nethelper: $CCH_GATEWAY_LIB_DIR, default ../rust/target/release (cargo build --release in rust/).
 #   Xray: downloaded once into app/.cache/xray/ (or CCH_XRAY_ZIP=/path/to/the/pinned.zip), checked against XRAY_SHA256.
+# --dev (scripts/dev-run.sh): a debug build (CCH_DEV_CONFIGURATION=release for release) at build/cchouse-dev.app,
+# bundle id com.cchouse.app.dev, signed with a stable local identity so rebuilds keep their macOS privacy grants.
+# No strip and no test-hook check (a debug build keeps both); never published.
+#   Identity: $CCH_DEV_CODESIGN_IDENTITY, else a keychain "cchouse Local Dev" or "Apple Development" one, else ad hoc.
 set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$APP_DIR/.." && pwd)"
@@ -44,8 +48,13 @@ if [ "${1:-}" = --release ]; then
     artifact="$GUEST_DIR/$guest_bin"
     [ ! -L "$artifact" ] && [ "$artifact" -nt "$marker" ] || die "stale Rust release artifact: $artifact"
   done
+elif [ "${1:-}" = --dev ]; then
+  [ "$#" -eq 1 ] || die 'usage: build-app.sh [--release|--dev]'
+  dev_configuration="${CCH_DEV_CONFIGURATION:-debug}"
+  case "$dev_configuration" in debug|release) ;; *) die 'CCH_DEV_CONFIGURATION must be debug or release' ;; esac
+  swift_build=(swift build -c "$dev_configuration" --arch arm64)
 elif [ "$#" -ne 0 ]; then
-  die 'usage: build-app.sh [--release]'
+  die 'usage: build-app.sh [--release|--dev]'
 fi
 for guest_bin in "${guest_bins[@]}"; do
   artifact="$GUEST_DIR/$guest_bin"
@@ -80,12 +89,21 @@ cd "$APP_DIR"
 BIN="$("${swift_build[@]}" --show-bin-path)"
 
 OUT="$APP_DIR/build/cchouse.app"
+if [ "${1:-}" = --dev ]; then OUT="$APP_DIR/build/cchouse-dev.app"; fi
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin" "$OUT/Contents/Resources/guest"
 cp "$BIN/cchouse" "$OUT/Contents/MacOS/cchouse"
 cp "$APP_DIR/Resources/Info.plist" "$OUT/Contents/Info.plist"
 if [ "${1:-}" = --release ] && [ -n "${CCH_RELEASE_VERSION:-}" ]; then
   /usr/bin/plutil -replace CFBundleShortVersionString -string "$CCH_RELEASE_VERSION" "$OUT/Contents/Info.plist"
+fi
+if [ "${1:-}" = --dev ]; then
+  dev_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$OUT/Contents/Info.plist")-dev"
+  /usr/bin/plutil -replace CFBundleIdentifier -string com.cchouse.app.dev "$OUT/Contents/Info.plist"
+  /usr/bin/plutil -replace CFBundleName -string 'cchouse Dev' "$OUT/Contents/Info.plist"
+  /usr/bin/plutil -replace CFBundleDisplayName -string 'cchouse Dev' "$OUT/Contents/Info.plist"
+  /usr/bin/plutil -replace CFBundleShortVersionString -string "$dev_version" "$OUT/Contents/Info.plist"
+  /usr/bin/plutil -replace CCHDevBuild -bool true "$OUT/Contents/Info.plist"
 fi
 /usr/bin/plutil -replace CCHGitCommit -string "$git_commit" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXrayVersion -string "$XRAY_VERSION" "$OUT/Contents/Info.plist"
@@ -133,22 +151,38 @@ cp "$(cd "$ROOT/cli" && "${swift_build[@]}" --show-bin-path)/cch" "$OUT/Contents
 cp "$LIB_DIR/cch-nethelper" "$OUT/Contents/Resources/bin/cch-nethelper"
 cp "$XRAY_DIR/xray" "$OUT/Contents/Resources/bin/xray"
 
-# Swift and Rust linkers can leave the build machine's absolute paths in their symbol/debug maps.
-# Strip the generated copies before signing so the finished bundle passes the artifact privacy gate.
-for f in "$OUT/Contents/MacOS/cchouse" "$OUT/Contents/Resources/bin/cch" "$OUT/Contents/Resources/bin/cch-nethelper"; do
-  if codesign --display "$f" >/dev/null 2>&1; then codesign --remove-signature "$f"; fi
-  if [ "$f" = "$OUT/Contents/MacOS/cchouse" ]; then
-    # Keep local Swift symbols so the test-hook check can inspect the shipped executable.
-    /usr/bin/strip -S "$f"
-  else
-    /usr/bin/strip -S -x "$f"
+sign_identity=-
+if [ "${1:-}" = --dev ]; then
+  # A stable certificate keeps the designated requirement (and so TCC grants) across rebuilds; ad hoc does not.
+  # Only valid identities, by SHA-1: an expired or untrusted certificate with the same name never wins.
+  valid="$( { security find-identity -v -p codesigning 2>/dev/null || true; } )"
+  pick() { printf '%s\n' "$valid" | awk -v name="$1" 'index($0, name) && $2 ~ /^[0-9A-F]{40}$/ {print $2; exit}'; }
+  sign_identity="${CCH_DEV_CODESIGN_IDENTITY:-}"
+  [ -n "$sign_identity" ] || sign_identity="$(pick '"cchouse Local Dev"')"
+  [ -n "$sign_identity" ] || sign_identity="$(pick '"Apple Development: ')"
+  if [ -z "$sign_identity" ]; then
+    sign_identity=-
+    echo 'build-app: no stable dev signing identity; signing ad hoc, so macOS asks for folder/clipboard/network access again after each rebuild.' >&2
+    echo 'build-app: fix once: Keychain Access > Certificate Assistant > Create a Certificate, name "cchouse Local Dev", type Code Signing, then set it to Always Trust for code signing (or set CCH_DEV_CODESIGN_IDENTITY).' >&2
   fi
-done
-bash "$ROOT/scripts/check-release-test-hooks.sh" "$OUT/Contents/MacOS/cchouse"
+else
+  # Swift and Rust linkers can leave the build machine's absolute paths in their symbol/debug maps.
+  # Strip the generated copies before signing so the finished bundle passes the artifact privacy gate.
+  for f in "$OUT/Contents/MacOS/cchouse" "$OUT/Contents/Resources/bin/cch" "$OUT/Contents/Resources/bin/cch-nethelper"; do
+    if codesign --display "$f" >/dev/null 2>&1; then codesign --remove-signature "$f"; fi
+    if [ "$f" = "$OUT/Contents/MacOS/cchouse" ]; then
+      # Keep local Swift symbols so the test-hook check can inspect the shipped executable.
+      /usr/bin/strip -S "$f"
+    else
+      /usr/bin/strip -S -x "$f"
+    fi
+  done
+  bash "$ROOT/scripts/check-release-test-hooks.sh" "$OUT/Contents/MacOS/cchouse"
+fi
 for f in "$OUT/Contents/Resources/bin/"*; do
-  codesign --force --sign - --options runtime "$f"
+  codesign --force --sign "$sign_identity" --options runtime "$f"
 done
-codesign --force --sign - --options runtime --entitlements "$APP_DIR/Resources/cchouse.entitlements" "$OUT"
+codesign --force --sign "$sign_identity" --options runtime --entitlements "$APP_DIR/Resources/cchouse.entitlements" "$OUT"
 codesign --verify --strict --verbose=2 "$OUT"
 codesign -d --entitlements - "$OUT" 2>/dev/null | grep -q com.apple.security.virtualization \
   || die "virtualization entitlement missing"

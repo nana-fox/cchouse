@@ -1,8 +1,41 @@
+import CCHCore
 import Foundation
 import XCTest
 @testable import CCHouseKit
 
 final class V014MaintenanceTests: XCTestCase {
+    /// A dev build never checks (no request, no "已是最新" for an older or newer release): it says so.
+    @MainActor
+    func testDevBuildSkipsUpdateChecks() throws {
+        let center = MaintenanceCenter(paths: CCHPaths(root: URL(fileURLWithPath: NSTemporaryDirectory())))
+        center.checkForUpdates(dev: true)
+        XCTAssertEqual(center.update, .failed(MaintenanceCenter.devUpdateNotice))
+        XCTAssertEqual(MaintenanceCenter.devUpdateNotice, "开发版不检查更新")
+        XCTAssertFalse(DevBuild.current)
+    }
+
+    /// The dev bundle never links, repairs or removes the global `cch` (that belongs to the release).
+    func testDevBuildNeverTouchesTheGlobalCch() {
+        let dev = CLIInstaller.make(bundled: "/x/cchouse-dev.app/Contents/Resources/bin/cch", devBuild: true)
+        XCTAssertNil(dev.bundled)
+        XCTAssertEqual(dev.status, .unavailable)
+        XCTAssertThrowsError(try dev.install())
+        XCTAssertEqual(dev.uninstall(), [])
+        let release = CLIInstaller.make(bundled: "/x/cchouse.app/Contents/Resources/bin/cch", devBuild: false)
+        XCTAssertEqual(release.bundled, "/x/cchouse.app/Contents/Resources/bin/cch")
+        XCTAssertEqual(release.links, [CLIInstaller.systemLink, CLIInstaller.userLink])
+    }
+
+    func testDevBuildIsRecognisedByBundleID() throws {
+        XCTAssertTrue(AppDelegate.isDevBuild(bundleID: "com.cchouse.app.dev"))
+        for id in ["com.cchouse.app", "com.cchouse.app.dev2", "", nil] as [String?] {
+            XCTAssertFalse(AppDelegate.isDevBuild(bundleID: id), "\(String(describing: id))")
+        }
+        XCTAssertFalse(AppDelegate.isDevBuild(), "the test host is not the dev bundle")
+        XCTAssertEqual(AppDelegate.statusTitle("2 个账号在线", dev: true), "DEV 2 个账号在线")
+        XCTAssertEqual(AppDelegate.statusTitle("2 个账号在线", dev: false), "2 个账号在线")
+    }
+
     func testGitHubLimitOpensOfficialReleasesPage() throws {
         let releases = try XCTUnwrap(URL(string: "https://github.com/nana-fox/cchouse/releases/latest"))
         for field in ["x-ratelimit-remaining", "X-RaTeLiMiT-ReMaInInG"] {

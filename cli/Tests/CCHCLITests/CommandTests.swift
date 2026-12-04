@@ -64,6 +64,17 @@ final class CommandTests: XCTestCase {
         XCTAssertNil(Command.help.request(cols: 80, rows: 24, cwd: nil))
     }
 
+    func testDevSocketLocatorNeverReachesTheReleaseRoot() {
+        let dev = SocketLocator.candidates(environment: [:], devBuild: true)
+        XCTAssertEqual(dev, [CCHPaths.resolve(environment: [:], devBuild: true).controlSocket.path])
+        XCTAssertTrue(dev[0].hasSuffix("/Library/Application Support/cchouse-dev/run/control.sock"), dev[0])
+        XCTAssertEqual(SocketLocator.candidates(environment: ["CCHOUSE_HOME": "/tmp/d"], devBuild: true), ["/tmp/d/run/control.sock"])
+        let release = SocketLocator.candidates(environment: [:], devBuild: false)
+        XCTAssertEqual(release, SocketLocator.candidates(environment: [:]))
+        XCTAssertTrue(release[0].hasSuffix("/Library/Application Support/cchouse/run/control.sock"), release[0])
+        XCTAssertTrue(release.contains { $0.hasSuffix("/.cchouse/run/control.sock") })
+    }
+
     func testSocketLocator() {
         XCTAssertEqual(SocketLocator.candidates(environment: ["CCHOUSE_HOME": "/tmp/cch-test"]), ["/tmp/cch-test/run/control.sock"])
         let def = SocketLocator.candidates(environment: ["HOME": NSHomeDirectory()])
@@ -130,6 +141,27 @@ final class CommandTests: XCTestCase {
         // A custom HOME gets its own instance (-n) and the variable via --env (open does not inherit env).
         XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": "/tmp/x y"]),
                        ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/x y"] + flag + ["-b", "com.cchouse.app"])
+    }
+
+    func testAutoLaunchFromInsideABundleOpensThatBundle() {
+        let flag = ["--env", "CCH_LAUNCHED_BY_CLI=1"]
+        let dev = "/Users/me/src/app/build/cchouse-dev.app/Contents/Resources/bin/cch"
+        XCTAssertEqual(AppLauncher.openArguments(environment: [:], executablePath: dev),
+                       ["-g"] + flag + ["-a", "/Users/me/src/app/build/cchouse-dev.app"])
+        XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": "/tmp/d"], executablePath: dev),
+                       ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/d"] + flag + ["-a", "/Users/me/src/app/build/cchouse-dev.app"])
+        XCTAssertEqual(AppLauncher.openArguments(environment: [:],
+                                                 executablePath: "/Applications/cchouse.app/Contents/Resources/bin/cch"),
+                       ["-g"] + flag + ["-a", "/Applications/cchouse.app"])
+        // Outside a bundle (swift build, a copied binary, odd layouts): the registered release app, as before.
+        for path in ["/Users/me/src/cli/.build/debug/cch", "/usr/local/bin/cch", "cch",
+                     "/Contents/Resources/bin/cch", "/x/.app/Contents/Resources/bin/cch",
+                     "/x/cchouse.app/Contents/Resources/bin/cch-nethelper", "/x/cchouse.app/Contents/MacOS/cch",
+                     "/x/cchouse/Contents/Resources/bin/cch"] {
+            XCTAssertNil(AppLauncher.hostApp(ofExecutable: path), path)
+            XCTAssertEqual(AppLauncher.openArguments(environment: [:], executablePath: path),
+                           ["-g"] + flag + ["-b", "com.cchouse.app"], path)
+        }
     }
 
     func testOfflineAccountListedAsOffline() {

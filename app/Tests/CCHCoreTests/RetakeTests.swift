@@ -120,6 +120,62 @@ final class DataLayoutTests: XCTestCase {
     func testDefaultRootIsCanonical() {
         let p = CCHPaths.resolve(environment: [:])
         XCTAssertTrue(p.root.path.hasSuffix("/Library/Application Support/cchouse"), p.root.path)
+        XCTAssertEqual(CCHPaths.resolve(environment: [:], devBuild: false).root, p.root)
+    }
+
+    /// The dev bundle (and its `cch`) never falls back to the release root; an explicit CCHOUSE_HOME still wins.
+    func testDevBuildDefaultsToItsOwnRoot() {
+        let dev = CCHPaths.resolve(environment: [:], devBuild: true)
+        XCTAssertTrue(dev.root.path.hasSuffix("/Library/Application Support/cchouse-dev"), dev.root.path)
+        XCTAssertNotEqual(dev.root, CCHPaths.defaultRoot().standardizedFileURL)
+        XCTAssertEqual(CCHPaths.resolve(environment: ["CCHOUSE_HOME": ""], devBuild: true).root, dev.root)
+        XCTAssertEqual(CCHPaths.resolve(environment: ["CCHOUSE_HOME": "/tmp/x"], devBuild: true).root.path, "/tmp/x")
+        XCTAssertFalse(DevBuild.current, "the test runner is not the dev bundle")
+    }
+
+    /// A default dev root that is a symlink (live or dangling) or the release root itself is refused before use.
+    func testDevRootThatLeadsToTheReleaseRootIsRefused() throws {
+        let home = base.appendingPathComponent("home")
+        let support = home.appendingPathComponent("Library/Application Support")
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        let release = CCHPaths.defaultRoot(home: home), dev = CCHPaths.devRoot(home: home)
+        func refusal(_ env: [String: String] = [:], dev isDev: Bool = true) -> String? {
+            CCHPaths.devRootRefusal(environment: env, devBuild: isDev, home: home)
+        }
+        XCTAssertNil(refusal(), "a missing dev root is created later")
+        try fm.createSymbolicLink(at: dev, withDestinationURL: release)
+        XCTAssertNotNil(refusal(), "dangling link to the missing release root")
+        try fm.createDirectory(at: release, withIntermediateDirectories: true)
+        XCTAssertNotNil(refusal(), "link to the release root")
+        XCTAssertNil(refusal(dev: false), "the release build never looks at the dev root")
+        XCTAssertNil(refusal(["CCHOUSE_HOME": "/tmp/x"]), "an explicit CCHOUSE_HOME is the user's choice")
+        try fm.removeItem(at: dev)
+        try fm.createSymbolicLink(at: dev, withDestinationURL: base.appendingPathComponent("elsewhere"))
+        XCTAssertNotNil(refusal(), "any symlink: the dev root must be a real directory")
+        try fm.removeItem(at: dev)
+        try fm.createDirectory(at: dev, withIntermediateDirectories: true)
+        XCTAssertNil(refusal())
+    }
+
+    func testDevBuildDetection() throws {
+        XCTAssertTrue(DevBuild.detect(bundleID: "com.cchouse.app.dev", executablePath: nil))
+        XCTAssertFalse(DevBuild.detect(bundleID: "com.cchouse.app", executablePath: nil))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: nil))
+        // A `cch` inside a bundle takes that bundle's identifier, not its folder name.
+        func app(_ name: String, id: String?) throws -> String {
+            let contents = base.appendingPathComponent("\(name)/Contents")
+            try fm.createDirectory(at: contents.appendingPathComponent("Resources/bin"), withIntermediateDirectories: true)
+            if let id {
+                let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id], format: .xml, options: 0)
+                try plist.write(to: contents.appendingPathComponent("Info.plist"))
+            }
+            return contents.appendingPathComponent("Resources/bin/cch").path
+        }
+        XCTAssertTrue(DevBuild.detect(bundleID: nil, executablePath: try app("cchouse-dev.app", id: "com.cchouse.app.dev")))
+        XCTAssertTrue(DevBuild.detect(bundleID: nil, executablePath: try app("renamed.app", id: "com.cchouse.app.dev")))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: try app("cchouse.app", id: "com.cchouse.app")))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: try app("noplist.app", id: nil)))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: base.appendingPathComponent("cli/.build/debug/cch").path))
     }
 }
 
