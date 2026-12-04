@@ -96,6 +96,28 @@ with tempfile.TemporaryDirectory() as directory:
     assert audit.returncode == 1 and f'git:{previous}:fixture.txt:2: personal-email' in audit.stdout
     assert all(value not in audit.stdout + audit.stderr for value in values)
 
+    # A cached path whose ancestor became a symlink or a file must not be followed out of the worktree.
+    nested = root / 'nested'
+    nested.mkdir()
+    (nested / 'inner.txt').write_text('benign\n')
+    git('add', 'nested/inner.txt')
+    commit(b'nested fixture\n', git('rev-parse', 'HEAD'))
+    with tempfile.TemporaryDirectory() as outside:
+        (Path(outside) / 'inner.txt').write_text(values[1])
+        (nested / 'inner.txt').unlink()
+        nested.rmdir()
+        nested.symlink_to(outside, target_is_directory=True)
+        result = run()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert 'inner.txt' not in result.stdout and values[1] not in result.stdout + result.stderr
+    nested.unlink()
+    nested.write_text('benign\n')
+    result = run()
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    nested.unlink()
+    nested.mkdir()
+    (nested / 'inner.txt').write_text('benign\n')
+
     private_uri = f'socks5://literal:literal{at}gateway.demo.dev:1080'
     sample.write_text('\n'.join([
         f'vless://literal{at}node.demo.dev:443#…',

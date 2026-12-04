@@ -233,8 +233,12 @@ def scan_worktree(root):
     for path in sorted(set(filter(None, listed))):
         if EXCLUDED_DIRS.intersection(os.fsdecode(path).split("/")):
             continue
-        full = root / os.fsdecode(path)
+        parts = os.fsdecode(path).split("/")
         try:
+            # Never follow a cached path through an ancestor that is now a symlink or a file.
+            if not all(stat.S_ISDIR(root.joinpath(*parts[:depth]).lstat().st_mode) for depth in range(1, len(parts))):
+                continue
+            full = root.joinpath(*parts)
             mode = full.lstat().st_mode
         except FileNotFoundError:
             continue  # tracked but deleted in the worktree
