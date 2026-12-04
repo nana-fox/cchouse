@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -220,6 +221,60 @@ class DispatchTests(unittest.TestCase):
             ).encode())
         self.assertEqual(reply, {"id": "1", "ok": True})
         self.assertEqual(glib.removed, [])
+
+    def test_started_commit_does_not_fail_when_settle_exceeds_grace_window(self):
+        settled_done = threading.Event()
+
+        class DelayedSettleGLib(FakeGLib):
+            def idle_add(self, callback):
+                self.idle_callback = callback
+                callback()
+                return 1
+
+            def timeout_add(self, delay_ms, callback):
+                self.timer = (delay_ms, callback)
+
+                def run():
+                    time.sleep(0.35)
+                    callback()
+                    settled_done.set()
+
+                threading.Thread(target=run, daemon=True).start()
+                return 2
+
+        glib = DelayedSettleGLib()
+        engine = FakeEngine()
+        stop_event = threading.Event()
+        controller = bridge.BridgeController(
+            dispatch=lambda command, *, settle_ms: bridge.dispatch_on_main(
+                glib, command, settle_ms=settle_ms, start_timeout=0, stop_event=stop_event
+            ),
+            commit_settle_ms=25,
+        )
+        controller.on_focus_in(engine)
+        generation = controller.snapshot().generation
+        reply = controller.handle_line(json.dumps(
+            {"id": "1", "op": "ime_commit", "text": "ni", "generation": generation}
+        ).encode())
+        self.assertTrue(settled_done.is_set())
+        self.assertEqual(reply, {"id": "1", "ok": True})
+        self.assertEqual(engine.calls, [("commit", "ni")])
+        self.assertEqual(glib.removed, [])
+
+    def test_started_commit_aborts_on_shutdown_stop_event(self):
+        class NeverSettlingGLib(FakeGLib):
+            def idle_add(self, callback):
+                self.idle_callback = callback
+                callback()
+                return 1
+
+        glib = NeverSettlingGLib()
+        stop_event = threading.Event()
+        threading.Timer(0.05, stop_event.set).start()
+        with self.assertRaisesRegex(bridge.ProtocolError, "IME bridge shutting down"):
+            bridge.dispatch_on_main(
+                glib, lambda: True, settle_ms=25, start_timeout=0, stop_event=stop_event
+            )
 
 
 class SocketTests(unittest.TestCase):

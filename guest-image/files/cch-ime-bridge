@@ -50,7 +50,12 @@ def dispatch_now(command: Any, *, settle_ms: int = 0) -> Any:
 
 
 def dispatch_on_main(
-    glib: Any, command: Any, *, settle_ms: int = 0, start_timeout: float = 1.5
+    glib: Any,
+    command: Any,
+    *,
+    settle_ms: int = 0,
+    start_timeout: float = 1.5,
+    stop_event: threading.Event | None = None,
 ) -> Any:
     result = Future()
     lock = threading.Lock()
@@ -86,9 +91,16 @@ def dispatch_on_main(
                 result.cancel()
                 glib.source_remove(source)
                 raise ProtocolError("IBus request timed out") from None
-        # A commit may already have reached IBus. Give execution and its
-        # settle callback a short grace period for the actual result.
-        return result.result(timeout=0.25 + settle_ms / 1000)
+        # Wait for an already-started IBus operation and its settle callback
+        # so the host does not release queued HID keys ahead of commit.
+        if stop_event is None:
+            return result.result(timeout=None)
+        while True:
+            try:
+                return result.result(timeout=0.05)
+            except TimeoutError:
+                if stop_event.is_set():
+                    raise ProtocolError("IME bridge shutting down") from None
 
 
 @dataclass(frozen=True)
@@ -581,8 +593,9 @@ def run_ibus_bridge() -> int:
         commit_settle_ms = max(0, int(os.getenv("CCH_IME_COMMIT_SETTLE_MS", str(DEFAULT_COMMIT_SETTLE_MS))))
     except ValueError:
         commit_settle_ms = DEFAULT_COMMIT_SETTLE_MS
+    stop_event = threading.Event()
     controller = BridgeController(
-        dispatch=partial(dispatch_on_main, GLib), commit_settle_ms=commit_settle_ms
+        dispatch=partial(dispatch_on_main, GLib, stop_event=stop_event), commit_settle_ms=commit_settle_ms
     )
     connection = bus.get_connection()
     focused_engine = None
@@ -717,6 +730,7 @@ def run_ibus_bridge() -> int:
     try:
         loop.run()
     finally:
+        stop_event.set()
         if server_thread is None:
             server.close()
         else:

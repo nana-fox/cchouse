@@ -475,6 +475,13 @@ extension GuestDisplayView: NSTextInputClient {
             }
             return
         }
+        guard !text.contains("\0"), text.utf8.count <= GuestProtocol.pasteMax else {
+            // guestd/IBus cannot take this preedit: discard host and guest marked state so neither diverges.
+            clearMarkedState()
+            textInputContext.discardMarkedText()
+            if wasMarked { sendIMEReset() }
+            return
+        }
         if !wasMarked { activeCompositionGeneration = rt.imeState.generation }
         markedText = NSMutableAttributedString(attributedString: attributed)
         let length = (text as NSString).length

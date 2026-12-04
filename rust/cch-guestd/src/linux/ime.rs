@@ -209,18 +209,17 @@ async fn serve_connection(
                 if pending
                     .as_ref()
                     .is_some_and(|(id, _)| value["id"].as_str() == Some(id))
+                    && let Some((_, ack)) = pending.take()
                 {
-                    if let Some((_, ack)) = pending.take() {
-                        // Only the known focus error may cross the bridge.
-                        let reply = if value["ok"].as_bool() == Some(true) {
-                            Ok(())
-                        } else if value["error"].as_str() == Some(IME_FOCUS_CHANGED) {
-                            Err(io::Error::other(IME_FOCUS_CHANGED))
-                        } else {
-                            Err(io::Error::other("IME bridge request failed"))
-                        };
-                        let _ = ack.send(reply);
-                    }
+                    // Only the known focus error may cross the bridge.
+                    let reply = if value["ok"].as_bool() == Some(true) {
+                        Ok(())
+                    } else if value["error"].as_str() == Some(IME_FOCUS_CHANGED) {
+                        Err(io::Error::other(IME_FOCUS_CHANGED))
+                    } else {
+                        Err(io::Error::other("IME bridge request failed"))
+                    };
+                    let _ = ack.send(reply);
                 }
             }
         }
@@ -621,7 +620,7 @@ mod tests {
 
         let (rd, mut wr) = s2.split();
         let mut reader = BufReader::new(rd);
-        let (commit_res, server_res) = tokio::join!(bridge.commit("恢复", 39), async {
+        let (commit_res, ()) = tokio::join!(bridge.commit("恢复", 39), async {
             let mut buf = Vec::new();
             assert!(read_line(&mut reader, &mut buf, MAX_LINE).await.unwrap());
             let req: Value = serde_json::from_slice(&buf).unwrap();
@@ -634,7 +633,6 @@ mod tests {
             wr.flush().await.unwrap();
         });
         commit_res.unwrap();
-        let _ = server_res;
     }
 
     #[tokio::test]

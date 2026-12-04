@@ -444,6 +444,39 @@ final class GuestDisplayViewIMETests: XCTestCase {
         h.answer(try XCTUnwrap(reset.first))
         XCTAssertTrue(h.guestd.noMoreIMERequests(), "no ime_commit with a NUL")
     }
+
+    func testMarkedTextWithNULClearsLocalAndGuestPreedit() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni\0hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        XCTAssertTrue(h.guestd.noMoreIMERequests())
+
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.setMarkedText("ni\0hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 1)
+        h.answer(try XCTUnwrap(reset.first))
+        XCTAssertTrue(h.guestd.noMoreIMERequests(), "no ime_preedit with a NUL")
+    }
+
+    func testOversizedMarkedTextClearsLocalAndGuestPreedit() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.setMarkedText(String(repeating: "a", count: GuestProtocol.pasteMax + 1),
+                               selectedRange: NSRange(location: 0, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 1)
+        h.answer(try XCTUnwrap(reset.first))
+        XCTAssertTrue(h.guestd.noMoreIMERequests(), "no oversized ime_preedit")
+    }
 }
 
 /// HID events the view emitted (reference type so the sink closure and the harness share it).
