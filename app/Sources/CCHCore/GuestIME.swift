@@ -14,11 +14,17 @@ public enum GuestIME {
         return hasControl && !hasMarkedText
     }
 
-    /// The macOS input method only runs for an editable, non-password guest field behind the IBus bridge
-    /// (or to finish a composition already in progress); everything else is plain HID.
+    /// The macOS input method only runs for an editable, non-password guest field behind the IBus bridge with a
+    /// known focus generation (or to finish a composition already in progress); everything else is plain HID.
     public static func shouldUseIMEForCurrentState(imeState: GuestIMEState, hasMarkedText: Bool) -> Bool {
         if hasMarkedText { return true }
-        return imeState.available && imeState.active && !imeState.password
+        return imeState.available && imeState.active && !imeState.password && imeState.generation > 0
+    }
+
+    /// A composition started for `compositionGeneration` cannot survive this state: the focus moved to another
+    /// field (new generation), left editable input, or became a password field.
+    public static func shouldCancelComposition(compositionGeneration: UInt64, newState: GuestIMEState) -> Bool {
+        !newState.available || !newState.active || newState.password || newState.generation != compositionGeneration
     }
 
     public static func shouldForwardDirectASCII(commit: String, eventCharacters: String?, hasOptionModifier: Bool) -> Bool {
@@ -115,39 +121,68 @@ public enum GuestIME {
         return CGRect(x: lx, y: ly, width: lw, height: lh)
     }
 
-    /// Toast for a failed `ime_commit`; nil while input is paused or the guest is not ready (nothing to tell the user).
+    /// Toast for a failed `ime_commit`; nil while input is paused, the guest is not ready, or guestd refused a request
+    /// for a focus that has already moved on (an ordinary race, nothing to tell the user).
     public static func commitErrorToast(for errorMessage: String) -> String? {
-        if errorMessage == "账号操作期间暂停发送输入" || errorMessage == "账号环境尚未就绪" { return nil }
+        if errorMessage == "账号操作期间暂停发送输入" || errorMessage == "账号环境尚未就绪" || errorMessage == "IME focus changed" {
+            return nil
+        }
         return "输入失败：\(errorMessage)"
     }
 }
 
-/// Preserves causal order between async text commits (`ime_commit`) and HID key events.
+/// Serializes `ime_*` requests and HID key events: an IME request holds the queue until guestd answers, so a preedit,
+/// commit, reset and the keys typed after them reach the guest in the order they happened.
 public struct GuestInputQueue<Event> {
     public enum Action {
-        case commit(String)
+        case preedit(text: String, cursorBegin: Int, cursorEnd: Int, generation: UInt64)
+        case commit(text: String, generation: UInt64)
+        case reset(generation: UInt64)
         case hidKeyDown(Event)
         case hidKeyUp(Event)
+
+        var isIMERequest: Bool {
+            switch self {
+            case .preedit, .commit, .reset: return true
+            case .hidKeyDown, .hidKeyUp: return false
+            }
+        }
     }
 
     public let maxPasteBytes: Int
-    private var inFlightCommit = false
+    private var inFlight = false
     private var pending: [Action] = []
 
     public init(maxPasteBytes: Int = GuestProtocol.pasteMax) {
         self.maxPasteBytes = max(1, maxPasteBytes)
     }
 
-    public mutating func enqueueCommit(_ text: String) -> [Action] {
+    public mutating func enqueueCommit(_ text: String, generation: UInt64) -> [Action] {
         guard !text.isEmpty else { return [] }
         for chunk in splitUTF8(text, maxBytes: maxPasteBytes) {
-            if case .commit(let existing)? = pending.last,
+            if case .commit(let existing, generation)? = pending.last,
                existing.utf8.count + chunk.utf8.count <= maxPasteBytes {
-                pending[pending.count - 1] = .commit(existing + chunk)
+                pending[pending.count - 1] = .commit(text: existing + chunk, generation: generation)
             } else {
-                pending.append(.commit(chunk))
+                pending.append(.commit(text: chunk, generation: generation))
             }
         }
+        return drainReady()
+    }
+
+    /// Only the newest of consecutive waiting preedits for one focus matters: fast typing never piles up requests.
+    public mutating func enqueuePreedit(text: String, cursorBegin: Int, cursorEnd: Int, generation: UInt64) -> [Action] {
+        let action = Action.preedit(text: text, cursorBegin: cursorBegin, cursorEnd: cursorEnd, generation: generation)
+        if case .preedit(_, _, _, generation)? = pending.last {
+            pending[pending.count - 1] = action
+        } else {
+            pending.append(action)
+        }
+        return drainReady()
+    }
+
+    public mutating func enqueueReset(generation: UInt64) -> [Action] {
+        pending.append(.reset(generation: generation))
         return drainReady()
     }
 
@@ -161,24 +196,25 @@ public struct GuestInputQueue<Event> {
         return drainReady()
     }
 
-    public mutating func commitDidFinish() -> [Action] {
-        inFlightCommit = false
+    /// The in-flight `ime_*` request was answered (or failed): release what waited behind it.
+    public mutating func requestDidFinish() -> [Action] {
+        inFlight = false
         return drainReady()
     }
 
     public mutating func reset() {
-        inFlightCommit = false
+        inFlight = false
         pending.removeAll()
     }
 
     private mutating func drainReady() -> [Action] {
-        guard !inFlightCommit else { return [] }
+        guard !inFlight else { return [] }
         var ready: [Action] = []
         while !pending.isEmpty {
             let next = pending.removeFirst()
             ready.append(next)
-            if case .commit = next {
-                inFlightCommit = true
+            if next.isIMERequest {
+                inFlight = true
                 break
             }
         }

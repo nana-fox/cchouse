@@ -109,6 +109,8 @@ final class GuestChannel {
 
     var onEvent: ((GuestProtocol.Event) -> Void)?
     var onConnected: (() -> Void)?
+    /// A live connection went away (guestd EOF, reconnect, close): whatever it reported is stale now.
+    var onDisconnected: (() -> Void)?
     private(set) var isConnected = false
 
     init(writer: SerialFDWriter? = nil) {
@@ -177,7 +179,8 @@ final class GuestChannel {
         onConnected?()
     }
 
-    private func handle(_ line: Data) {
+    /// One NDJSON line from guestd (internal so tests can play guestd's replies).
+    func handle(_ line: Data) {
         switch GuestProtocol.decode(line: line) {
         case .response(let id, let ok, let body)?:
             guard let cb = pending.removeValue(forKey: id) else { return }
@@ -191,7 +194,8 @@ final class GuestChannel {
 
     /// Order matters: stop reading, cancel + drain this connection's writes, then release the fd.
     /// After this returns nothing queued for the old connection can reach a reused fd number.
-    private func dropConnection() {
+    func dropConnection() {
+        let hadConnection = connection != nil || writer != nil
         readHandle?.readabilityHandler = nil
         readHandle = nil
         writer?.cancelAndDrain()
@@ -202,6 +206,7 @@ final class GuestChannel {
         let waiting = pending
         pending.removeAll()
         for cb in waiting.values { cb(.failure(GuestError(message: "账号环境连接已断开"))) }
+        if hadConnection { onDisconnected?() }
     }
 
     func close() {

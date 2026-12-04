@@ -189,6 +189,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             if case .imeState(let state) = e { self.applyIMEState(state) }
             self.onGuestEvent?(self, e)
         }
+        guest.onDisconnected = { [weak self] in
+            // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.applyIMEState(.inactive)
+        }
         guest.onConnected = { [weak self] in
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.guestScroll = .unknown

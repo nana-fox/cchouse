@@ -13,10 +13,11 @@ final class GuestIMETests: XCTestCase {
         XCTAssertEqual(state.y, 0)
         XCTAssertEqual(state.width, 0)
         XCTAssertEqual(state.height, 0)
+        XCTAssertEqual(state.generation, 0)
     }
 
     func testIMEProtocolEncodingAndValidation() throws {
-        let preedit = GuestProtocol.Request.imePreedit(text: "你好😀", cursorBegin: 0, cursorEnd: 3)
+        let preedit = GuestProtocol.Request.imePreedit(text: "你好😀", cursorBegin: 0, cursorEnd: 3, generation: 7)
         XCTAssertEqual(preedit.op, "ime_preedit")
         XCTAssertNil(preedit.validate())
         let preeditLine = try preedit.line(id: "11")
@@ -27,15 +28,16 @@ final class GuestIMETests: XCTestCase {
         XCTAssertEqual(preeditObj["text"] as? String, "你好😀")
         XCTAssertEqual(preeditObj["cursor_begin"] as? Int, 0)
         XCTAssertEqual(preeditObj["cursor_end"] as? Int, 3)
+        XCTAssertEqual((preeditObj["generation"] as? NSNumber)?.uint64Value, 7)
 
-        XCTAssertNil(GuestProtocol.Request.imePreedit(text: "", cursorBegin: 0, cursorEnd: 0).validate())
-        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "你好😀", cursorBegin: 0, cursorEnd: 4).validate())
-        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "abc", cursorBegin: -1, cursorEnd: 1).validate())
-        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "abc", cursorBegin: 2, cursorEnd: 1).validate())
+        XCTAssertNil(GuestProtocol.Request.imePreedit(text: "", cursorBegin: 0, cursorEnd: 0, generation: 1).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "你好😀", cursorBegin: 0, cursorEnd: 4, generation: 1).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "abc", cursorBegin: -1, cursorEnd: 1, generation: 1).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "abc", cursorBegin: 2, cursorEnd: 1, generation: 1).validate())
         XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: String(repeating: "a", count: GuestProtocol.pasteMax + 1),
-                                                         cursorBegin: 0, cursorEnd: 0).validate())
+                                                         cursorBegin: 0, cursorEnd: 0, generation: 1).validate())
 
-        let commit = GuestProtocol.Request.imeCommit("中文上屏")
+        let commit = GuestProtocol.Request.imeCommit("中文上屏", generation: UInt64.max)
         XCTAssertEqual(commit.op, "ime_commit")
         XCTAssertNil(commit.validate())
         let commitLine = try commit.line(id: "12")
@@ -44,11 +46,12 @@ final class GuestIMETests: XCTestCase {
         XCTAssertEqual(commitObj["id"] as? String, "12")
         XCTAssertEqual(commitObj["op"] as? String, "ime_commit")
         XCTAssertEqual(commitObj["text"] as? String, "中文上屏")
+        XCTAssertEqual((commitObj["generation"] as? NSNumber)?.uint64Value, UInt64.max)
 
-        XCTAssertNotNil(GuestProtocol.Request.imeCommit("").validate())
-        XCTAssertNotNil(GuestProtocol.Request.imeCommit(String(repeating: "中", count: 22_000)).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imeCommit("", generation: 1).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imeCommit(String(repeating: "中", count: 22_000), generation: 1).validate())
 
-        let reset = GuestProtocol.Request.imeReset
+        let reset = GuestProtocol.Request.imeReset(generation: 3)
         XCTAssertEqual(reset.op, "ime_reset")
         XCTAssertNil(reset.validate())
         let resetLine = try reset.line(id: "13")
@@ -56,12 +59,29 @@ final class GuestIMETests: XCTestCase {
         let resetObj = try XCTUnwrap(JSONSerialization.jsonObject(with: resetLine.dropLast()) as? [String: Any])
         XCTAssertEqual(resetObj["id"] as? String, "13")
         XCTAssertEqual(resetObj["op"] as? String, "ime_reset")
+        XCTAssertEqual((resetObj["generation"] as? NSNumber)?.uint64Value, 3)
+    }
+
+    func testIMERequestsRequireAFocusGeneration() {
+        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "ni", cursorBegin: 2, cursorEnd: 2, generation: 0).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "", cursorBegin: 0, cursorEnd: 0, generation: 0).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imeCommit("你", generation: 0).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imeReset(generation: 0).validate())
+        XCTAssertNil(GuestProtocol.Request.imeReset(generation: 1).validate())
+    }
+
+    func testIMERequestsRejectEmbeddedNUL() {
+        XCTAssertNotNil(GuestProtocol.Request.imeCommit("a\0b", generation: 1).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imeCommit("\0", generation: 1).validate())
+        XCTAssertNotNil(GuestProtocol.Request.imePreedit(text: "ni\0", cursorBegin: 0, cursorEnd: 0, generation: 1).validate())
+        XCTAssertNil(GuestProtocol.Request.imeCommit("a b", generation: 1).validate())
     }
 
     func testDecodeIMEStateEvent() {
-        let full = #"{"event":"ime_state","available":true,"active":true,"password":false,"x":420,"y":680,"width":2,"height":20}"#
+        let full = #"{"event":"ime_state","available":true,"active":true,"password":false,"x":420,"y":680,"width":2,"height":20,"generation":42}"#
         if case .event(.imeState(let state))? = GuestProtocol.decode(line: Data(full.utf8)) {
-            XCTAssertEqual(state, GuestIMEState(available: true, active: true, password: false, x: 420, y: 680, width: 2, height: 20))
+            XCTAssertEqual(state, GuestIMEState(available: true, active: true, password: false, x: 420, y: 680, width: 2, height: 20,
+                                                generation: 42))
         } else {
             XCTFail("Expected ime_state event")
         }
@@ -71,6 +91,22 @@ final class GuestIMETests: XCTestCase {
             XCTAssertEqual(state, .inactive)
         } else {
             XCTFail("Expected minimal ime_state event")
+        }
+
+        // Only a non-negative whole number is a generation; anything else means "no focus" (0).
+        for bad in [#"true"#, #""7""#, #"-3"#, #"1.5"#, #"null"#] {
+            let line = #"{"event":"ime_state","available":true,"active":true,"generation":"# + bad + "}"
+            if case .event(.imeState(let state))? = GuestProtocol.decode(line: Data(line.utf8)) {
+                XCTAssertEqual(state.generation, 0, bad)
+            } else {
+                XCTFail("Expected ime_state event for \(bad)")
+            }
+        }
+        let big = #"{"event":"ime_state","generation":9007199254740993}"#
+        if case .event(.imeState(let state))? = GuestProtocol.decode(line: Data(big.utf8)) {
+            XCTAssertEqual(state.generation, 9_007_199_254_740_993)
+        } else {
+            XCTFail("Expected ime_state event")
         }
     }
 
@@ -86,16 +122,38 @@ final class GuestIMETests: XCTestCase {
         // No bridge (inactive / older guestd): keys stay HID unless a composition is still open.
         XCTAssertFalse(GuestIME.shouldUseIMEForCurrentState(imeState: .inactive, hasMarkedText: false))
         XCTAssertTrue(GuestIME.shouldUseIMEForCurrentState(imeState: .inactive, hasMarkedText: true))
-        let noBridge = GuestIMEState(available: false, active: true, password: false, x: 10, y: 20, width: 2, height: 18)
+        let noBridge = GuestIMEState(available: false, active: true, password: false, x: 10, y: 20, width: 2, height: 18, generation: 1)
         XCTAssertFalse(GuestIME.shouldUseIMEForCurrentState(imeState: noBridge, hasMarkedText: false))
-        let nonInput = GuestIMEState(available: true, active: false, password: false, x: 0, y: 0, width: 0, height: 0)
+        let nonInput = GuestIMEState(available: true, active: false, password: false, x: 0, y: 0, width: 0, height: 0, generation: 1)
         XCTAssertFalse(GuestIME.shouldUseIMEForCurrentState(imeState: nonInput, hasMarkedText: false))
         XCTAssertTrue(GuestIME.shouldUseIMEForCurrentState(imeState: nonInput, hasMarkedText: true))
-        let password = GuestIMEState(available: true, active: true, password: true, x: 10, y: 20, width: 2, height: 18)
+        let password = GuestIMEState(available: true, active: true, password: true, x: 10, y: 20, width: 2, height: 18, generation: 1)
         XCTAssertFalse(GuestIME.shouldUseIMEForCurrentState(imeState: password, hasMarkedText: false))
         XCTAssertTrue(GuestIME.shouldUseIMEForCurrentState(imeState: password, hasMarkedText: true))
-        let normalInput = GuestIMEState(available: true, active: true, password: false, x: 10, y: 20, width: 2, height: 18)
+        let normalInput = GuestIMEState(available: true, active: true, password: false, x: 10, y: 20, width: 2, height: 18, generation: 1)
         XCTAssertTrue(GuestIME.shouldUseIMEForCurrentState(imeState: normalInput, hasMarkedText: false))
+        // An editable field without a focus generation (bridge just announced by ping) cannot take ime_* yet.
+        var noGeneration = normalInput
+        noGeneration.generation = 0
+        XCTAssertFalse(GuestIME.shouldUseIMEForCurrentState(imeState: noGeneration, hasMarkedText: false))
+    }
+
+    func testFocusChangeCancelsComposition() {
+        let field = GuestIMEState(available: true, active: true, password: false, x: 10, y: 20, width: 2, height: 18, generation: 5)
+        XCTAssertFalse(GuestIME.shouldCancelComposition(compositionGeneration: 5, newState: field))
+        var moved = field
+        moved.x += 40
+        XCTAssertFalse(GuestIME.shouldCancelComposition(compositionGeneration: 5, newState: moved))
+        var otherField = field
+        otherField.generation = 6
+        XCTAssertTrue(GuestIME.shouldCancelComposition(compositionGeneration: 5, newState: otherField))
+        var password = field
+        password.password = true
+        XCTAssertTrue(GuestIME.shouldCancelComposition(compositionGeneration: 5, newState: password))
+        var inactive = field
+        inactive.active = false
+        XCTAssertTrue(GuestIME.shouldCancelComposition(compositionGeneration: 5, newState: inactive))
+        XCTAssertTrue(GuestIME.shouldCancelComposition(compositionGeneration: 5, newState: .inactive))
     }
 
     func testShouldForwardDirectASCII() {
@@ -246,6 +304,7 @@ final class GuestIMETests: XCTestCase {
     func testCommitErrorToastMapping() {
         XCTAssertNil(GuestIME.commitErrorToast(for: "账号操作期间暂停发送输入"))
         XCTAssertNil(GuestIME.commitErrorToast(for: "账号环境尚未就绪"))
+        XCTAssertNil(GuestIME.commitErrorToast(for: "IME focus changed"))
         XCTAssertEqual(GuestIME.commitErrorToast(for: "账号环境响应超时"), "输入失败：账号环境响应超时")
         XCTAssertEqual(GuestIME.commitErrorToast(for: "ibus bridge unavailable"), "输入失败：ibus bridge unavailable")
     }
@@ -254,30 +313,79 @@ final class GuestIMETests: XCTestCase {
         var queue = GuestInputQueue<String>(maxPasteBytes: 6)
 
         // Commit starts in-flight; subsequent HID and commits queue behind it.
-        XCTAssertEqual(queue.enqueueCommit("hi"), [.commit("hi")])
+        XCTAssertEqual(queue.enqueueCommit("hi", generation: 1), [.commit(text: "hi", generation: 1)])
         XCTAssertEqual(queue.enqueueHIDKeyDown("RetDown"), [])
         XCTAssertEqual(queue.enqueueHIDKeyUp("RetUp"), [])
-        XCTAssertEqual(queue.enqueueCommit("ab"), [])
-        XCTAssertEqual(queue.enqueueCommit("cd"), []) // coalesced into "abcd" (4 <= 6 bytes)
-        XCTAssertEqual(queue.enqueueCommit("efg"), []) // "abcdefg" > 6, stays separate
+        XCTAssertEqual(queue.enqueueCommit("ab", generation: 1), [])
+        XCTAssertEqual(queue.enqueueCommit("cd", generation: 1), []) // coalesced into "abcd" (4 <= 6 bytes)
+        XCTAssertEqual(queue.enqueueCommit("efg", generation: 1), []) // "abcdefg" > 6, stays separate
 
         // First commit finishes: drains HID events and starts next commit.
-        XCTAssertEqual(queue.commitDidFinish(), [.hidKeyDown("RetDown"), .hidKeyUp("RetUp"), .commit("abcd")])
-        XCTAssertEqual(queue.commitDidFinish(), [.commit("efg")])
-        XCTAssertEqual(queue.commitDidFinish(), [])
+        XCTAssertEqual(queue.requestDidFinish(), [.hidKeyDown("RetDown"), .hidKeyUp("RetUp"), .commit(text: "abcd", generation: 1)])
+        XCTAssertEqual(queue.requestDidFinish(), [.commit(text: "efg", generation: 1)])
+        XCTAssertEqual(queue.requestDidFinish(), [])
+
+        // Commits for different focus generations never merge.
+        XCTAssertEqual(queue.enqueueCommit("x", generation: 1), [.commit(text: "x", generation: 1)])
+        XCTAssertEqual(queue.enqueueCommit("y", generation: 1), [])
+        XCTAssertEqual(queue.enqueueCommit("z", generation: 2), [])
+        XCTAssertEqual(queue.requestDidFinish(), [.commit(text: "y", generation: 1)])
+        XCTAssertEqual(queue.requestDidFinish(), [.commit(text: "z", generation: 2)])
+        XCTAssertEqual(queue.requestDidFinish(), [])
 
         // Multi-byte UTF-8 chunking never splits inside a character.
         var utf8Queue = GuestInputQueue<Int>(maxPasteBytes: 5)
         // "你好" is 6 bytes (3+3), so max 5 bytes splits into "你" and "好".
-        XCTAssertEqual(utf8Queue.enqueueCommit("你好"), [.commit("你")])
-        XCTAssertEqual(utf8Queue.commitDidFinish(), [.commit("好")])
-        XCTAssertEqual(utf8Queue.commitDidFinish(), [])
+        XCTAssertEqual(utf8Queue.enqueueCommit("你好", generation: 1), [.commit(text: "你", generation: 1)])
+        XCTAssertEqual(utf8Queue.requestDidFinish(), [.commit(text: "好", generation: 1)])
+        XCTAssertEqual(utf8Queue.requestDidFinish(), [])
 
         // Reset clears in-flight and queued actions.
-        XCTAssertEqual(utf8Queue.enqueueCommit("ab"), [.commit("ab")])
+        XCTAssertEqual(utf8Queue.enqueueCommit("ab", generation: 1), [.commit(text: "ab", generation: 1)])
         XCTAssertEqual(utf8Queue.enqueueHIDKeyDown(1), [])
         utf8Queue.reset()
-        XCTAssertEqual(utf8Queue.commitDidFinish(), [])
+        XCTAssertEqual(utf8Queue.requestDidFinish(), [])
         XCTAssertEqual(utf8Queue.enqueueHIDKeyDown(2), [.hidKeyDown(2)])
+    }
+
+    func testGuestInputQueueSerializesEveryIMERequestWithHIDKeys() {
+        var queue = GuestInputQueue<String>()
+
+        // A preedit holds the queue like a commit: nothing overtakes it.
+        XCTAssertEqual(queue.enqueuePreedit(text: "n", cursorBegin: 1, cursorEnd: 1, generation: 4),
+                       [.preedit(text: "n", cursorBegin: 1, cursorEnd: 1, generation: 4)])
+        XCTAssertEqual(queue.enqueueCommit("你", generation: 4), [])
+        XCTAssertEqual(queue.enqueuePreedit(text: "h", cursorBegin: 1, cursorEnd: 1, generation: 4), [])
+        XCTAssertEqual(queue.enqueueReset(generation: 4), [])
+        XCTAssertEqual(queue.enqueueHIDKeyDown("EnterDown"), [])
+        XCTAssertEqual(queue.enqueueHIDKeyUp("EnterUp"), [])
+
+        // commit → preedit → reset → HID, one IME request at a time, never reordered.
+        XCTAssertEqual(queue.requestDidFinish(), [.commit(text: "你", generation: 4)])
+        XCTAssertEqual(queue.requestDidFinish(), [.preedit(text: "h", cursorBegin: 1, cursorEnd: 1, generation: 4)])
+        XCTAssertEqual(queue.requestDidFinish(), [.reset(generation: 4)])
+        XCTAssertEqual(queue.requestDidFinish(), [.hidKeyDown("EnterDown"), .hidKeyUp("EnterUp")])
+        XCTAssertEqual(queue.requestDidFinish(), [])
+    }
+
+    func testGuestInputQueueCoalescesWaitingPreeditsPerGeneration() {
+        var queue = GuestInputQueue<String>()
+        XCTAssertEqual(queue.enqueuePreedit(text: "n", cursorBegin: 1, cursorEnd: 1, generation: 4),
+                       [.preedit(text: "n", cursorBegin: 1, cursorEnd: 1, generation: 4)])
+        // Fast typing while "n" is in flight: only the newest waiting preedit survives.
+        XCTAssertEqual(queue.enqueuePreedit(text: "ni", cursorBegin: 2, cursorEnd: 2, generation: 4), [])
+        XCTAssertEqual(queue.enqueuePreedit(text: "nih", cursorBegin: 3, cursorEnd: 3, generation: 4), [])
+        XCTAssertEqual(queue.enqueuePreedit(text: "niha", cursorBegin: 4, cursorEnd: 4, generation: 4), [])
+        // A commit in between is a barrier: the preedit after it is not merged into the one before.
+        XCTAssertEqual(queue.enqueueCommit("你", generation: 4), [])
+        XCTAssertEqual(queue.enqueuePreedit(text: "h", cursorBegin: 1, cursorEnd: 1, generation: 4), [])
+        // Another focus generation is never merged either.
+        XCTAssertEqual(queue.enqueuePreedit(text: "a", cursorBegin: 1, cursorEnd: 1, generation: 5), [])
+
+        XCTAssertEqual(queue.requestDidFinish(), [.preedit(text: "niha", cursorBegin: 4, cursorEnd: 4, generation: 4)])
+        XCTAssertEqual(queue.requestDidFinish(), [.commit(text: "你", generation: 4)])
+        XCTAssertEqual(queue.requestDidFinish(), [.preedit(text: "h", cursorBegin: 1, cursorEnd: 1, generation: 4)])
+        XCTAssertEqual(queue.requestDidFinish(), [.preedit(text: "a", cursorBegin: 1, cursorEnd: 1, generation: 5)])
+        XCTAssertEqual(queue.requestDidFinish(), [])
     }
 }
