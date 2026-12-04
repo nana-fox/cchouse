@@ -78,8 +78,10 @@ public enum LogicalStateScripts {
           python3 - "$1" "$2" <<'PY'
         import os, sys, tarfile
         src_dir, out_tgz = sys.argv[1], sys.argv[2]
+        def _fail(_err):
+            sys.exit(\(verifyFailed))
         with tarfile.open(out_tgz, "w:gz") as tf:
-            for root, dirs, files in os.walk(src_dir, followlinks=False):
+            for root, dirs, files in os.walk(src_dir, followlinks=False, onerror=_fail):
                 dirs.sort()
                 files.sort()
                 dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
@@ -117,7 +119,9 @@ public enum LogicalStateScripts {
               python3 - "$HOME/.claude" "$CLAUDE_STAGE/.claude" <<'PY'
         import os, shutil, sys
         src, dst = sys.argv[1], sys.argv[2]
-        for root, dirs, files in os.walk(src, followlinks=False):
+        def _fail(_err):
+            sys.exit(\(verifyFailed))
+        for root, dirs, files in os.walk(src, followlinks=False, onerror=_fail):
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             rel = os.path.relpath(root, src)
             target_dir = dst if rel == "." else os.path.join(dst, rel)
@@ -217,6 +221,8 @@ public enum LogicalStateScripts {
             "Default/Extensions",
         ]
         copied = False
+        def _fail(_err):
+            sys.exit(\(verifyFailed))
         for rel in plain_files:
             sp = os.path.join(src_root, rel)
             if os.path.islink(sp):
@@ -232,7 +238,7 @@ public enum LogicalStateScripts {
                 sys.exit(\(unsafeSource))
             if os.path.isdir(sp):
                 dp = os.path.join(dst_root, rel)
-                for root, dirs, files in os.walk(sp, followlinks=False):
+                for root, dirs, files in os.walk(sp, followlinks=False, onerror=_fail):
                     dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
                     r = os.path.relpath(root, sp)
                     td = dp if r == "." else os.path.join(dp, r)
@@ -277,6 +283,8 @@ public enum LogicalStateScripts {
         DO_BROWSER=\(restoreBrowserFlag)
         CLAUDE_TGZ="$SRC/\(claudeArchiveName)"
         BROWSER_TGZ="$SRC/\(browserArchiveName)"
+        RSTAGE=$(mktemp -d)
+        trap 'rm -rf "$RSTAGE"' EXIT
 
         inspect_and_extract() {
           python3 - "$1" "$2" "$3" "\(maxBytes)" "\(maxEntries)" <<'PY'
@@ -288,7 +296,6 @@ public enum LogicalStateScripts {
         if os.path.islink(archive_path) or not os.path.isfile(archive_path):
             sys.exit(\(unsafeArchive))
 
-        claude_prefixes = (".claude.json", ".claude")
         browser_file_exact = {
             "Local State",
             "Default/Preferences",
@@ -340,59 +347,120 @@ public enum LogicalStateScripts {
             return any(rel.startswith(p + "/") for p in browser_dir_prefixes[2:])
 
         try:
-            tf = tarfile.open(archive_path, "r:gz")
+            tf = tarfile.open(archive_path, "r|gz")
         except Exception:
             sys.exit(\(unsafeArchive))
 
         total_bytes = 0
         count = 0
-        with tf:
-            members = tf.getmembers()
-            for m in members:
-                if not (m.isreg() or m.isdir()):
-                    sys.exit(\(unsafeArchive))
-                rel = norm_rel(m.name)
-                if rel is None:
-                    sys.exit(\(unsafeArchive))
-                ok = allowed_claude(rel, m.isdir()) if mode == "claude" else allowed_browser(rel, m.isdir())
-                if not ok:
-                    sys.exit(\(unsafeArchive))
-                count += 1
-                if count > max_entries:
-                    sys.exit(\(archiveTooLarge))
-                if m.isreg():
-                    total_bytes += max(0, int(m.size))
-                    if total_bytes > max_bytes:
-                        sys.exit(\(archiveTooLarge))
-
-            os.makedirs(target_dir, mode=0o700, exist_ok=True)
-            for m in members:
-                rel = norm_rel(m.name)
-                if rel == ".":
-                    continue
-                out_path = os.path.join(target_dir, rel)
-                if m.isdir():
-                    os.makedirs(out_path, mode=0o700, exist_ok=True)
-                else:
-                    os.makedirs(os.path.dirname(out_path), mode=0o700, exist_ok=True)
-                    src_f = tf.extractfile(m)
-                    if src_f is None:
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+        try:
+            with tf:
+                for m in tf:
+                    if not (m.isreg() or m.isdir()):
                         sys.exit(\(unsafeArchive))
-                    with src_f, open(out_path, "wb") as dst_f:
+                    rel = norm_rel(m.name)
+                    if rel is None:
+                        sys.exit(\(unsafeArchive))
+                    ok = allowed_claude(rel, m.isdir()) if mode == "claude" else allowed_browser(rel, m.isdir())
+                    if not ok:
+                        sys.exit(\(unsafeArchive))
+                    count += 1
+                    if count > max_entries:
+                        sys.exit(\(archiveTooLarge))
+                    if m.isreg():
+                        declared = int(m.size)
+                        if declared < 0 or total_bytes + declared > max_bytes:
+                            sys.exit(\(archiveTooLarge))
+                    if rel == ".":
+                        continue
+                    out_path = os.path.join(target_dir, rel)
+                    if m.isdir():
+                        os.makedirs(out_path, mode=0o700, exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(out_path), mode=0o700, exist_ok=True)
+                        src_f = tf.extractfile(m)
+                        if src_f is None:
+                            sys.exit(\(unsafeArchive))
+                        with src_f, open(out_path, "wb") as dst_f:
+                            while True:
+                                buf = src_f.read(131072)
+                                if not buf:
+                                    break
+                                total_bytes += len(buf)
+                                if total_bytes > max_bytes:
+                                    sys.exit(\(archiveTooLarge))
+                                dst_f.write(buf)
+                        os.chmod(out_path, 0o700 if (m.mode & 0o111) else 0o600)
+        except SystemExit:
+            raise
+        except Exception:
+            sys.exit(\(unsafeArchive))
+        PY
+        }
+
+        install_staged_claude() {
+          python3 - "$1" "$2" <<'PY'
+        import os, shutil, stat, sys
+        src_root, dst_root = sys.argv[1], sys.argv[2]
+
+        def check_dest_no_symlink(rel):
+            cur = dst_root
+            if os.path.islink(cur):
+                sys.exit(\(unsafeSource))
+            parts = [p for p in rel.split("/") if p]
+            for idx, part in enumerate(parts):
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    sys.exit(\(unsafeSource))
+                if idx < len(parts) - 1 and os.path.exists(cur) and not os.path.isdir(cur):
+                    sys.exit(\(unsafeSource))
+
+        for root, dirs, files in os.walk(src_root, followlinks=False):
+            rel_dir = os.path.relpath(root, src_root)
+            if rel_dir != ".":
+                check_dest_no_symlink(rel_dir)
+                target_dir = os.path.join(dst_root, rel_dir)
+                if os.path.exists(target_dir) and not os.path.isdir(target_dir):
+                    sys.exit(\(unsafeSource))
+            for name in files:
+                rel_file = name if rel_dir == "." else os.path.join(rel_dir, name)
+                check_dest_no_symlink(rel_file)
+                target_file = os.path.join(dst_root, rel_file)
+                if os.path.isdir(target_file):
+                    sys.exit(\(unsafeSource))
+
+        for root, dirs, files in os.walk(src_root, followlinks=False):
+            rel_dir = os.path.relpath(root, src_root)
+            target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+            os.makedirs(target_dir, mode=0o700, exist_ok=True)
+            for name in files:
+                sp = os.path.join(root, name)
+                dp = os.path.join(target_dir, name)
+                mode = 0o700 if (os.stat(sp).st_mode & 0o111) else 0o600
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(dp, flags, mode)
+                try:
+                    os.fchmod(fd, mode)
+                    with open(sp, "rb") as sf:
                         while True:
-                            buf = src_f.read(131072)
+                            buf = sf.read(131072)
                             if not buf:
                                 break
-                            dst_f.write(buf)
-                    os.chmod(out_path, 0o700 if (m.mode & 0o111) else 0o600)
+                            os.write(fd, buf)
+                finally:
+                    os.close(fd)
         PY
         }
 
         DID_WORK=0
         if [ -e "$CLAUDE_TGZ" ]; then
           DID_WORK=1
-          inspect_and_extract "$CLAUDE_TGZ" "$HOME" "claude"
-          for cf in "$HOME/.claude.json" "$HOME/.claude/.credentials.json"; do
+          CLAUDE_STAGE="$RSTAGE/claude"
+          inspect_and_extract "$CLAUDE_TGZ" "$CLAUDE_STAGE" "claude"
+          for cf in "$CLAUDE_STAGE/.claude.json" "$CLAUDE_STAGE/.claude/.credentials.json"; do
             if [ -e "$cf" ]; then
               if [ -L "$cf" ] || [ ! -f "$cf" ] || [ ! -s "$cf" ] || [ ! -r "$cf" ]; then
                 exit \(verifyFailed)
@@ -400,19 +468,18 @@ public enum LogicalStateScripts {
               python3 -m json.tool "$cf" >/dev/null 2>&1 || exit \(verifyFailed)
             fi
           done
+          install_staged_claude "$CLAUDE_STAGE" "$HOME"
         fi
 
         if [ "$DO_BROWSER" = "1" ] && [ -e "$BROWSER_TGZ" ]; then
           DID_WORK=1
           PROF="$HOME/.config/chromium"
-          if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeArchive); fi
-          rm -rf "$PROF"
-          mkdir -p "$PROF"
-          chmod 0700 "$PROF"
-          inspect_and_extract "$BROWSER_TGZ" "$PROF" "browser"
-          rm -f "$PROF/SingletonLock" "$PROF/SingletonSocket" "$PROF/SingletonCookie" "$PROF/RunningChromeVersion" "$PROF/lockfile"
+          if [ -L "$HOME/.config" ] || [ -L "$PROF" ]; then exit \(unsafeSource); fi
+          BROWSER_STAGE="$RSTAGE/chromium"
+          inspect_and_extract "$BROWSER_TGZ" "$BROWSER_STAGE" "browser"
+          rm -f "$BROWSER_STAGE/SingletonLock" "$BROWSER_STAGE/SingletonSocket" "$BROWSER_STAGE/SingletonCookie" "$BROWSER_STAGE/RunningChromeVersion" "$BROWSER_STAGE/lockfile"
           for rel in "Default/Network/Cookies" "Default/Cookies" "Default/Login Data" "Default/Login Data For Account" "Default/Web Data"; do
-            db="$PROF/$rel"
+            db="$BROWSER_STAGE/$rel"
             if [ -e "$db" ]; then
               if [ -L "$db" ] || [ ! -f "$db" ] || [ ! -s "$db" ] || [ ! -r "$db" ]; then
                 exit \(verifyFailed)
@@ -421,6 +488,13 @@ public enum LogicalStateScripts {
               [ "$qc" = "ok" ] || exit \(verifyFailed)
             fi
           done
+          mkdir -p "$HOME/.config"
+          chmod 0700 "$HOME/.config"
+          if [ -e "$PROF" ]; then
+            mv "$PROF" "$RSTAGE/old-chromium"
+          fi
+          mv "$BROWSER_STAGE" "$PROF"
+          chmod 0700 "$PROF"
         fi
 
         [ "$DID_WORK" = "1" ] || exit \(unsafeArchive)

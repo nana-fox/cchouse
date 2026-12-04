@@ -310,4 +310,21 @@ final class BackupContainerTests: XCTestCase {
             to: tmpRoot.appendingPathComponent("bad-manifest.cchbackup")
         ))
     }
+
+    func testSealEnforcesPerEntrySizeLimit() throws {
+        let oversized = try makeFile("oversized.tgz", data: Data(repeating: 0x5A, count: 12_000))
+        let outURL = tmpRoot.appendingPathComponent("rejected.cchbackup")
+        XCTAssertThrowsError(try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: oversized,
+            browserArchiveURL: nil,
+            passphrase: "valid-passphrase-1",
+            to: outURL,
+            limits: .init(maxPlaintextBytes: 1_000_000, maxEntryBytes: 10_000)
+        )) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .sizeLimitExceeded)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outURL.path))
+    }
 }

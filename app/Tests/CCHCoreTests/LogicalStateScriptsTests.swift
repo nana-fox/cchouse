@@ -234,6 +234,91 @@ final class LogicalStateScriptsTests: XCTestCase {
         XCTAssertEqual(r5.code, LogicalStateScripts.archiveTooLarge)
     }
 
+    func testExistingDestinationSymlinksAreRejectedBeforeExtractingClaudeState() throws {
+        let outside = tmpRoot.appendingPathComponent("outside-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        // Valid claude-home.tgz containing .claude/settings.json
+        let validTgz = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'{"ok":true}'
+            ti = tarfile.TarInfo(".claude/settings.json")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [validTgz.path])
+
+        let destHome = tmpRoot.appendingPathComponent("symlinked-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: destHome, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: destHome.appendingPathComponent(".claude"),
+            withDestinationURL: outside
+        )
+
+        let res = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false), home: destHome)
+        XCTAssertEqual(res.code, LogicalStateScripts.unsafeSource)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("settings.json").path))
+    }
+
+    func testInvalidBrowserArchivePreservesExistingChromiumProfile() throws {
+        let existingHome = tmpRoot.appendingPathComponent("existing-browser-home", isDirectory: true)
+        let existingProf = existingHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingProf, withIntermediateDirectories: true)
+        let existingLocalState = Data("{\"existing\":true}".utf8)
+        try existingLocalState.write(to: existingProf.appendingPathComponent("Local State"))
+
+        // Malformed browser archive containing traversal entry "../bad"
+        let badBrowserTgz = shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'evil'
+            ti = tarfile.TarInfo("../bad")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [badBrowserTgz.path])
+
+        let res = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: true), home: existingHome)
+        XCTAssertEqual(res.code, LogicalStateScripts.unsafeArchive)
+        XCTAssertEqual(try Data(contentsOf: existingProf.appendingPathComponent("Local State")), existingLocalState)
+    }
+
+    func testStreamingEntryLimitRejectsExcessiveEntries() throws {
+        let manyTgz = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        try runPython("""
+        import tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            for i in range(200):
+                ti = tarfile.TarInfo(f".claude/dir_{i}")
+                ti.type = tarfile.DIRTYPE
+                tf.addfile(ti)
+        """, args: [manyTgz.path])
+
+        let destHome = tmpRoot.appendingPathComponent("streaming-cap-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: destHome, withIntermediateDirectories: true)
+        let res = try runShell(
+            LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false, maxBytes: 1_000_000, maxEntries: 50),
+            home: destHome
+        )
+        XCTAssertEqual(res.code, LogicalStateScripts.archiveTooLarge)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destHome.appendingPathComponent(".claude").path))
+    }
+
+    func testUnreadableSourceDirectoryFailsBackupInsteadOfSilentlyOmitting() throws {
+        let claudeDir = guestHome.appendingPathComponent(".claude", isDirectory: true)
+        let lockedSubdir = claudeDir.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedSubdir, withIntermediateDirectories: true)
+        try Data("{\"ok\":true}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
+        try Data("{\"secret\":false}".utf8).write(to: lockedSubdir.appendingPathComponent("state.json"))
+        XCTAssertEqual(chmod(lockedSubdir.path, 0o000), 0)
+        defer { _ = chmod(lockedSubdir.path, 0o700) }
+
+        let res = try runShell(LogicalStateScripts.backup(dir: shareDir.path, includeBrowser: false))
+        XCTAssertEqual(res.code, LogicalStateScripts.verifyFailed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName).path))
+    }
+
     func testParseChromiumMajor() {
         XCTAssertEqual(LogicalStateScripts.parseChromiumMajor("131.0.6778.204-1~deb13u1\n"), 131)
         XCTAssertEqual(LogicalStateScripts.parseChromiumMajor("1:135.0.7049.52-1"), 135)

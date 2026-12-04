@@ -338,6 +338,7 @@ public enum BackupContainer {
         to destinationURL: URL,
         chunkSize: Int = defaultChunkSize,
         iterations: UInt32 = defaultIterations,
+        limits: Limits = Limits(),
         onProgress: ((UInt64, UInt64) -> Void)? = nil
     ) throws {
         let passphrase = normalizePassphrase(rawPassphrase)
@@ -372,6 +373,13 @@ public enum BackupContainer {
 
         let manifestData = try jsonEncoder().encode(manifest)
         let secretData = try secret.map { try jsonEncoder().encode($0) }
+        guard manifestData.count <= maxJSONMemberBytes,
+              (secretData?.count ?? 0) <= maxJSONMemberBytes,
+              (claudeInput?.size ?? 0) <= limits.maxEntryBytes,
+              (browserInput?.size ?? 0) <= limits.maxEntryBytes
+        else {
+            throw Error.sizeLimitExceeded
+        }
 
         var tlvSegments: [TLVInputSegment] = [
             .memory(tag: .manifest, data: manifestData),
@@ -387,7 +395,7 @@ public enum BackupContainer {
         }
 
         let totalPlaintextBytes = tlvSegments.reduce(UInt64(0)) { $0 + 5 + $1.byteCount }
-        guard totalPlaintextBytes <= defaultMaxPlaintextBytes else {
+        guard totalPlaintextBytes <= limits.maxPlaintextBytes else {
             throw Error.sizeLimitExceeded
         }
 
