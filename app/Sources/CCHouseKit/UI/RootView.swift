@@ -337,6 +337,7 @@ struct MoreMenu: View {
     @ObservedObject var rt: AccountRuntime
     @State private var open = false
     var previewOpen = false
+    var previewCLIInstalled: Bool?
 
     var body: some View {
         if previewOpen {
@@ -356,17 +357,20 @@ struct MoreMenu: View {
     }
 
     private var menuContent: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        let cliInstalled = previewCLIInstalled ?? model.cliInstalled
+        return VStack(alignment: .leading, spacing: 1) {
             if let operation = rt.operation {
                 Text(operation.kind.status)
                     .font(.system(size: 12)).foregroundStyle(Palette.ink3)
                     .padding(.horizontal, 8).padding(.vertical, 6)
             }
-            if model.cliInstalled {
-                MoreMenuRow(title: "复制命令", code: "cch \(rt.id.rawValue)") {
+            if cliInstalled {
+                let command = "cch attach \(rt.id.rawValue)"
+                MoreMenuRow(title: "复制命令", code: command) {
                     open = false
-                    copy("cch \(rt.id)")
+                    copy(command)
                 }
+                .help(command)
                 Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
             }
             if model.showsDefaultControls, !model.isDefault(rt) {
@@ -402,7 +406,7 @@ struct MoreMenu: View {
             }
         }
         .padding(5)
-        .frame(width: 200)
+        .frame(width: cliInstalled ? 240 : 200)
         .environment(\.colorScheme, .light)
     }
 

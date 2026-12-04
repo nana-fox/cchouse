@@ -91,6 +91,10 @@ GitHub Actions 的渲染环境标识变化时，记录标识并继续精确比�
 
 主内置终端已连接或正在连接时，「登录」切回终端并提示手动输入 `claude`。首次登录仍在新终端打开后输入一次 `claude`。取消浏览器授权后，若主终端仍在等待授权码，提示先按 Ctrl+C，再输入 `claude` 重试。[终端登录矩阵](matrix/terminal-login.md)
 
+### 复制账号命令
+
+启用 CLI 后，账号菜单的「复制命令」显示并复制 `cch attach <账号 ID>`。账号 ID 与子命令重名时，命令也会打开当前账号的终端。[CLI 启用态快照](shots/account-menu-copy-command.png)
+
 ## 4. 冻结默认项（`testFrozenDefaults` 机械锁定）
 
 以下项目由作者拍板冻结，**AI 不得擅自修改**；如需变更必须经作者明确批准并同步更新本表与 `testFrozenDefaults`：

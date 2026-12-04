@@ -444,6 +444,17 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
+    func testRenderAccountMenuCopyCommand() throws {
+        var config = fixtureAccount()
+        config.id = AccountID("claude")!
+        config.displayName = "Claude"
+        let (model, root) = try makeModel(readyBase: true, account: config)
+        defer { dispose(model, root) }
+        let account = try XCTUnwrap(model.selected)
+        try shot("account-menu-copy-command", MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: true),
+                 model: model)
+    }
+
     func testRenderWorkspaceStartupUnconfirmed() throws {
         let (model, root) = try makeModel(account: fixtureAccount())
         defer { dispose(model, root) }

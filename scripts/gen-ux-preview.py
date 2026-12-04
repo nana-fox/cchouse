@@ -102,6 +102,8 @@ SHOTS = [
      "check": ["旧环境停机确认前显示切换中"]},
     {"shot": "account-menu-restarting", "label": "账号菜单 · 重启中", "group": "已有账号",
      "check": ["显示重启状态，当前账号不可发起重置或升级"]},
+    {"shot": "account-menu-copy-command", "label": "账号菜单 · CLI 已启用", "group": "已有账号",
+     "check": ["「复制命令」显示 cch attach claude"]},
     {"shot": "workspace-startup-unconfirmed", "label": "工作区 · 启动未确认", "group": "已有账号",
      "matrix": "workspace-startup", "match": {"id": "timeout"},
      "check": ["侧栏和工具栏显示灰点与「启动未确认」", "超时横幅显示且桌面遮罩结束"]},

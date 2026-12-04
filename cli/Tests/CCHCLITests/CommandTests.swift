@@ -25,6 +25,12 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Command.parse(["list", "x"]), .failure(.unexpected("x")))
     }
 
+    func testExplicitAttachAcceptsSubcommandAccountIDs() {
+        for raw in ["claude", "list", "ls", "start", "stop", "ssh-proxy", "attach", "use", "help"] {
+            XCTAssertEqual(Command.parse(["attach", raw]), .success(.attach(id(raw), exec: [])), raw)
+        }
+    }
+
     func testDefaultAccountCommands() throws {
         XCTAssertEqual(try Command.parse(["use"]).get(), .use(nil))
         XCTAssertEqual(try Command.parse(["use", "cc01"]).get(), .use(id("cc01")))
