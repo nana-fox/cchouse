@@ -218,8 +218,6 @@ final class SerialFDWriterTests: XCTestCase {
     func pair() -> (Int32, Int32) {
         var fds: [Int32] = [0, 0]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
-        var one: Int32 = 1
-        for f in fds { setsockopt(f, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) }
         return (fds[0], fds[1])
     }
 
@@ -265,15 +263,47 @@ final class SerialFDWriterTests: XCTestCase {
 
     func testFailureCallbackOnlyWhileLive() {
         let (a, b) = pair()
+        defer { close(a) }
         close(b)
         let w = SerialFDWriter(fd: a, generation: 3)
-        let failed = expectation(description: "onFailure")
-        w.write(Data("x".utf8)) { failed.fulfill() }
-        wait(for: [failed], timeout: 2)
+        assertWritesFail(w)
         w.cancelAndDrain()
         w.write(Data("y".utf8)) { XCTFail("callback after cancel") }
         w.cancelAndDrain()
-        close(a)
+        XCTAssertTrue(w.isCancelled)
+    }
+
+    func testWritesFailAfterSocketShutdown() {
+        let (a, b) = pair(); defer { close(a); close(b) }
+        let w = SerialFDWriter(fd: a, generation: 1)
+        // Model shutdown landing after the writer's cancellation check, before Darwin.write.
+        XCTAssertEqual(shutdown(a, SHUT_RDWR), 0)
+        assertWritesFail(w)
+        w.cancelAndDrain()
+    }
+
+    private func assertWritesFail(_ writer: SerialFDWriter) {
+        let failures = (0..<3).map { expectation(description: "write \($0) failed") }
+        for failure in failures {
+            writer.write(Data("x".utf8)) { failure.fulfill() }
+        }
+        wait(for: failures, timeout: 2)
+    }
+
+    func testWritesToPipe() {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return XCTFail("pipe failed") }
+        defer { close(fds[0]); close(fds[1]) }
+        let writer = SerialFDWriter(fd: fds[1], generation: 1)
+        writer.write(Data([42])) { XCTFail("pipe write failed") }
+        let finished = expectation(description: "write completed")
+        writer.afterPendingWrites { finished.fulfill() }
+        wait(for: [finished], timeout: 2)
+        writer.cancelAndDrain()
+        XCTAssertEqual(fcntl(fds[0], F_SETFL, O_NONBLOCK), 0)
+        var byte: UInt8 = 0
+        XCTAssertEqual(read(fds[0], &byte, 1), 1)
+        XCTAssertEqual(byte, 42)
     }
 
     func testCancelIsIdempotent() {

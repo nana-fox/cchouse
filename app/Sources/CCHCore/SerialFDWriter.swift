@@ -12,6 +12,7 @@ public final class SerialFDWriter: @unchecked Sendable {
     public let fd: Int32
     public let generation: Int
     private let queue: DispatchQueue
+    private let useNoSignalSend: Bool
     private let lock = NSLock()
     private var dead = false
     private var interactionGeneration = 0
@@ -20,6 +21,12 @@ public final class SerialFDWriter: @unchecked Sendable {
         self.fd = fd
         self.generation = generation
         queue = DispatchQueue(label: "\(label).\(generation)")
+        // A socket shutdown can race with the cancellation check. If the socket is already
+        // disconnected, setsockopt can fail, so suppress SIGPIPE per send in that case.
+        // Non-socket fds return ENOTSOCK and continue to use write.
+        var one: Int32 = 1
+        useNoSignalSend = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) != 0
+            && errno != ENOTSOCK
     }
 
     public var isCancelled: Bool { lock.withLock { dead } }
@@ -39,7 +46,9 @@ public final class SerialFDWriter: @unchecked Sendable {
                 while off < raw.count {
                     // Re-check per chunk: cancellation may happen mid-payload.
                     if isCancelled { return true }
-                    let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
+                    let start = raw.baseAddress! + off
+                    let n = useNoSignalSend ? Darwin.send(fd, start, raw.count - off, MSG_NOSIGNAL)
+                                            : Darwin.write(fd, start, raw.count - off)
                     if n < 0 && errno == EINTR { continue }
                     if n <= 0 { return false }
                     off += n

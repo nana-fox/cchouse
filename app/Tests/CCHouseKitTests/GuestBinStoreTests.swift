@@ -23,6 +23,12 @@ final class GuestBinStoreTests: XCTestCase {
         return GuestBinStore(paths: paths, resources: resources, checksums: sums)
     }
 
+    private func mode(of url: URL) throws -> mode_t {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        return info.st_mode & 0o7777
+    }
+
     func testExtractsVerifiesAndRetainsVersions() async throws {
         let (paths, resources) = try fixture()
         let files = ["cch-guestd": Data("guest daemon".utf8), "cch-open-url": Data("url".utf8),
@@ -35,16 +41,27 @@ final class GuestBinStoreTests: XCTestCase {
         XCTAssertEqual(dir, other)
         XCTAssertEqual(dir.deletingLastPathComponent(), paths.guestBinDir)
         XCTAssertEqual(dir.lastPathComponent.count, 64)
-        XCTAssertEqual(try fm.attributesOfItem(atPath: paths.guestBinDir.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(try mode(of: paths.guestBinDir), 0o700)
+        XCTAssertEqual(try mode(of: dir), 0o755)
         for (name, data) in files {
             let binary = dir.appendingPathComponent(name)
             XCTAssertEqual(try Data(contentsOf: binary), data)
-            XCTAssertEqual(try fm.attributesOfItem(atPath: binary.path)[.posixPermissions] as? Int, 0o755)
+            XCTAssertEqual(try mode(of: binary), 0o755)
         }
         XCTAssertEqual(try store.prepareGuestBin(), dir)
         let next = try install(["cch-guestd": Data("next guest daemon".utf8)], paths: paths, resources: resources)
         XCTAssertNotEqual(try next.prepareGuestBin(), dir)
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("cch-guestd")), files["cch-guestd"])
+    }
+
+    func testRepairsLegacyLeafPermissionsOnCacheHit() throws {
+        let (paths, resources) = try fixture()
+        let store = try install(["cch-guestd": Data("guest daemon".utf8)], paths: paths, resources: resources)
+        let dir = try store.prepareGuestBin()
+        XCTAssertEqual(chmod(dir.path, 0o700), 0)
+        XCTAssertEqual(try store.prepareGuestBin(), dir)
+        XCTAssertEqual(try mode(of: dir), 0o755)
+        XCTAssertEqual(try mode(of: paths.guestBinDir), 0o700)
     }
 
     func testRejectsTamperedCacheAndSymlinks() throws {
@@ -54,10 +71,21 @@ final class GuestBinStoreTests: XCTestCase {
         let dir = try store.prepareGuestBin()
         let binary = dir.appendingPathComponent("cch-guestd")
         let source = resources.appendingPathComponent("cch-guestd")
+        XCTAssertEqual(chmod(paths.guestBinDir.path, 0o755), 0)
+        XCTAssertThrowsError(try store.prepareGuestBin()) {
+            XCTAssertEqual($0 as? GuestBinStore.Failure, .invalidDirectory)
+        }
+        XCTAssertEqual(chmod(paths.guestBinDir.path, 0o700), 0)
+        XCTAssertEqual(chmod(dir.path, 0o775), 0)
+        XCTAssertThrowsError(try store.prepareGuestBin()) {
+            XCTAssertEqual($0 as? GuestBinStore.Failure, .invalidDirectory)
+        }
+        XCTAssertEqual(chmod(dir.path, 0o700), 0)
         try Data("tampered".utf8).write(to: binary)
         XCTAssertThrowsError(try store.prepareGuestBin()) {
             XCTAssertEqual($0 as? GuestBinStore.Failure, .checksumMismatch("cch-guestd"))
         }
+        XCTAssertEqual(try mode(of: dir), 0o700)
         try fm.removeItem(at: binary)
         try fm.createSymbolicLink(at: binary, withDestinationURL: source)
         XCTAssertThrowsError(try store.prepareGuestBin()) {
@@ -122,7 +150,8 @@ final class GuestBinStoreTests: XCTestCase {
 
     @MainActor func testReadOnlyGuestShareInEveryNetworkMode() async throws {
         let (paths, resources) = try fixture()
-        try DataLayout.prepare(paths.root)
+        let store = try install(["cch-guestd": Data("guest daemon".utf8)], paths: paths, resources: resources)
+        let guestBin = try store.prepareGuestBin()
         let id = AccountID("test-vm")!
         try fm.createDirectory(at: paths.accountDir(id), withIntermediateDirectories: true)
         try Data(count: 4096).write(to: paths.disk(id))
@@ -133,7 +162,7 @@ final class GuestBinStoreTests: XCTestCase {
 
         for mode in NetworkMode.allCases {
             let config = account(id, mode: mode)
-            for dir in [nil, resources] {
+            for dir in [nil, guestBin] {
                 let built = try VMFactory.buildConfiguration(.init(config: config, paths: paths, network: mode,
                     gatewayFD: mode == .hostDirect ? nil : sockets[1], displayPixels: CGSize(width: 1280, height: 800),
                     consoleLog: paths.root.appendingPathComponent("console.log"), guestBinDir: dir))

@@ -72,13 +72,19 @@ struct GuestBinStore: GuestBinProviding {
             }
         }
 
-        let target = try Self.openDirectory(destination, privateDirectory: true)
+        let target = try Self.openDirectory(destination)
         defer { close(target) }
+        var info = stat()
+        guard fstat(target, &info) == 0, info.st_uid == geteuid() else { throw Failure.invalidDirectory }
+        let mode = info.st_mode & 0o7777
+        guard mode == 0o700 || mode == 0o755 else { throw Failure.invalidDirectory }
         let names = try FileManager.default.contentsOfDirectory(atPath: destination.path)
         guard Set(names) == Set(checksums.keys) else { throw Failure.invalidDirectory }
         for file in files {
             _ = try Self.readVerified(file.name, in: target, checksum: file.checksum, cachedSize: file.bytes.count)
         }
+        // Only the verified leaf is shared. Let unprivileged guest users traverse its read-only mount.
+        if mode == 0o700, fchmod(target, 0o755) != 0 { throw Failure.invalidDirectory }
         return destination
     }
 
