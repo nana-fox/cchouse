@@ -43,7 +43,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(Set(folder.keys), ["id", "host_path", "guest_mount", "read_only"])
         // M1b extension (pending contract sign-off): identity + sensitive ack, emitted only when set.
         var c = sample()
-        c.sharedFolders[0] = .init(id: "proj-1", hostPath: "/Users/x/demo", guestMount: "/mnt/share/demo",
+        c.sharedFolders[0] = .init(id: "proj-1", hostPath: "/Users/x/demo", guestMount: "/home/claude/share/demo",
                                    identity: FolderIdentity(dev: 16777230, ino: 42), sensitiveAck: true)
         let ext = (try JSONSerialization.jsonObject(with: c.encoded()) as! [String: Any])["shared_folders"] as! [[String: Any]]
         XCTAssertEqual(Set(ext[0].keys), ["id", "host_path", "guest_mount", "read_only", "host_dev", "host_ino", "sensitive_ack"])

@@ -7,7 +7,14 @@
       {
         "base_url": "https://cloud.debian.org/images/cloud/trixie/",
         "allowed_hosts": [
-          "cloud.debian.org"
+          "cloud.debian.org",
+          "laotzu.ftp.acc.umu.se"
+        ]
+      },
+      {
+        "base_url": "https://laotzu.ftp.acc.umu.se/images/cloud/trixie/",
+        "allowed_hosts": [
+          "laotzu.ftp.acc.umu.se"
         ]
       }
     ],

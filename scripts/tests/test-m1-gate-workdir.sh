@@ -112,12 +112,15 @@ BASE="$T/input-base"
 mkdir -p "$BASE" "$REPO/app/build/cchouse.app/Contents/"{MacOS,Resources/bin} "$T/clone-shim"
 printf 'original\n' >"$BASE/debian13-arm64.raw"
 printf 'original EFI\n' >"$BASE/debian13-arm64.efi"
-cat >"$BASE/manifest.json" <<'JSON'
+disk_sha="$(shasum -a 256 <"$BASE/debian13-arm64.raw" | cut -d' ' -f1)"
+efi_sha="$(shasum -a 256 <"$BASE/debian13-arm64.efi" | cut -d' ' -f1)"
+cat >"$BASE/manifest.json" <<JSON
 {
   "version": "fixture",
-  "disk": {"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size_bytes":9},
-  "efi": {"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-  "capabilities": ["share_bind", "netmode_dhcp", "display_scale", "claude_cache"]
+  "disk_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "built_at": "2026-12-04T00:00:00Z",
+  "disk": {"sha256":"$disk_sha","size_bytes":9},
+  "efi": {"sha256":"$efi_sha"}
 }
 JSON
 for binary in MacOS/cchouse Resources/bin/cch; do

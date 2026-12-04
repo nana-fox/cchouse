@@ -16,20 +16,14 @@ CCHOUSE_HOME=/tmp/x guest-image/build.sh
 |---|---|
 | `debian13-arm64.raw` | 12 GiB 稀疏盘 |
 | `debian13-arm64.efi` | EFI 变量盘 |
-| `manifest.json` | 镜像版本、校验和、`capabilities`、首次安装的 Claude Code 版本及 `release_policy`。公开底包的 `claude_code_version` 为 `null`，两项开发者预置标记均为 `false` |
+| `manifest.json` | 镜像版本、本地磁盘 ID、介质校验和及开发构建选项 |
 
-## 发布和导入
+## App 内置运行环境
 
-构建默认使用公开配置。`CCH_INCLUDE_HOST_SSH_KEY=1` 会授权构建机公钥，`CCH_BAKE_CLAUDE=1` 会预装 Claude Code。两项都只用于本地开发，公开导出会拒绝这类底包和未声明发布策略的旧底包。
+App 按 `app/Resources/runtime-manifest.json` 下载和校验组件，使用本目录 `files/` 制作种子盘，在无网卡的临时客机安装。App 与 guestd 一同发布。维护者更新清单使用 `scripts/generate-manifest.py`，候选验收见 [发布手册](../docs/releases/README.md)。
 
-```bash
-guest-image/export-release.sh --base /path/to/base --out dist --version v0.1.0-beta
-scripts/base-unpack.sh dist/cchouse-base-v0.1.0-beta-arm64.tar.zst --out /path/to/empty/base
-scripts/build-dmg.sh v0.1.0-beta --out dist
-scripts/privacy-audit.sh --git-history
-```
+本目录的 `build.sh` 用于单独调试客机。指定隔离的 `--out`。构建脚本的 SSH 公钥与 Claude Code 预置开关只用于本地调试。
 
-底包导出和命令行导入需要 `zstd` 和 Python 3.9 或更高版本。导入会读取归档旁的 `SHA256SUMS`，或使用 `--sha256` 指定文件。省略 `--out` 时安装到当前 cchouse 数据根的 `base/`。校验通过后一次性发布到新建或空目录。DMG 默认 ad-hoc 签名。发布者可指定 `CODESIGN_IDENTITY` 和 `NOTARY_PROFILE` 走 Developer ID 公证。
 
 ## 镜像内容
 
@@ -40,7 +34,7 @@ scripts/privacy-audit.sh --git-history
 - **浏览器跳转**：`BROWSER=/usr/local/bin/cch-open-url`（`/etc/profile.d/cch.sh`、`/etc/environment`）。Claude Code 登录链接经 guestd 送到宿主，界面自动切到浏览器页。
 - **Claude Code CLI**：第一次在客机执行 `claude` 或从宿主执行 `cch claude` 时，包装器在客机联网后调用官方安装器，把固定版本安装到 `~claude/.local/bin/claude` 并透传参数。离线时显示联网提示。guestd 的状态轮询不会启动安装。`~/.claude/settings.json` 的 statusLine 指向 `cch-statusline`，供 guestd 被动读取额度。
 - **共享目录**：`/etc/fstab` 中为 `cchshare /mnt/share virtiofs rw,nofail`，对应 cchouse 的单个 `VZMultipleDirectoryShare`；`/mnt/share` 再 bind 到 `/home/claude/share`，每个共享文件夹在客机内为 `~/share/<别名>`（M2a），终端默认工作目录即 `~/share`。
-- **网络模式（M2a）**：`cch-netmode.service` 在 `systemd-networkd` 之前运行。只有 host_direct 账号（VZNAT 网卡）会附带只读 virtiofs 标记 `cchnat`；检测到标记时写入 `/run/systemd/network/05-cch-nat.network` 走 DHCP，否则沿用上面的静态网关配置。fixed_node / offline 不受影响。旧底包没有该单元，host_direct 需要重建底包。
+- **网络模式（M2a）**：`cch-netmode.service` 在 `systemd-networkd` 之前运行。只有 host_direct 账号（VZNAT 网卡）会附带只读 virtiofs 标记 `cchnat`；检测到标记时写入 `/run/systemd/network/05-cch-nat.network` 走 DHCP，否则沿用上面的静态网关配置。fixed_node / offline 不受影响。
 - **浏览器滚动**：`cch-chromium` 带 `--enable-smooth-scrolling`；宿主触控板精确滚动经 guestd `{"op":"scroll"}` 注入高精度滚轮事件。
 - **SSH**：sshd 只监听 `127.0.0.1`，仅允许 `claude` 用密钥登录，经 vsock 1026 由 `cch ssh-proxy` 接入。公开底包没有预授权公钥，需在账号客机内自行授权公钥。
 - **每个克隆的身份**：导出前删除 SSH host key（首次启动由 `cch-ssh-hostkeys.service` 重新生成）并清空 `/etc/machine-id`。MAC 与 `VZGenericMachineIdentifier` 由 cchouse 为每个账号随机生成。

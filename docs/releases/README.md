@@ -4,14 +4,14 @@
 
 | 档位 | 验收 | 预计耗时 |
 | --- | --- | --- |
-| light | 从最终 DMG 运行真实官方底包安装器和模型 smoke，验证空数据根以及上一版底包的保留或替换 | 12–25 分钟 |
-| heavy | 最终 DMG 实体 Mac L2，附桌面首装与上一版旧账号升级各自的回执及截图 | 30–65 分钟 |
+| light | 从最终 DMG 启动真实 App，验证空目录冷启与布局 2 拒启 | 取决于组件下载速度 |
+| heavy | 运行上述实测，加实体 Mac 的三网络模式 L2，以及两份桌面场景回执 | 30–65 分钟 |
 
-light 的专用入口在正常 App 启动前执行，覆盖归档安装和模型状态。双击首启、旧版真实账号迁移、VM 启动与登录态由 heavy 演练验证。heavy 的跨模型盲审只读代码，陌生人演练只从最终 DMG 和 [用户 README](../../README.md) 起步。网络或节点改动另跑真实节点 L1。
+验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。heavy 的跨模型盲审只读代码，陌生人演练从最终 DMG 和 [用户 README](../../README.md) 起步。网络或节点改动另跑真实节点 L1。
 
 ## 启动与提交证据
 
-配置 Developer ID `CODESIGN_IDENTITY` 和钥匙串 `NOTARY_PROFILE`，准备版本 `VERSION`、发布说明 `NOTES` 和新的输出目录 `OUT`。heavy 先更新源码 plist 版本。开发演练用 `--dry-run`。
+配置 Developer ID `CODESIGN_IDENTITY` 和钥匙串 `NOTARY_PROFILE`，准备版本 `VERSION`、发布说明 `NOTES` 和新的输出目录 `OUT`。heavy 先更新源码 plist 版本。开发演练用 `--dry-run`。构建需要当前 Rust 工具链装有 `aarch64-unknown-linux-musl` target 与 `rust-lld`。
 
 ```bash
 evidence="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-release-evidence.XXXXXX")"
@@ -21,14 +21,16 @@ scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence" 
 light 在发布机的私有工作目录运行并生成 `release-smoke.json`。heavy 以脚本打印的候选 `DMG` 和证据子目录 `ROUND` 为准。在同提交的 Apple Silicon Mac 上，用隔离数据目录跑 L2 和两个桌面场景。若跨机器，先将本轮 `round.json` 放入权限为 0700 的证据目录。保留回执、报告及截图的修改时间再传回发布机。
 
 ```bash
-CCH_GATE_DMG="$DMG" CCH_GATE_BASE_ARCHIVE="$ARCHIVE" CCH_GATE_NODES="$NODES" \
+CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \
   CCH_GATE_REPORT_DIR="$ROUND" scripts/m1-gate.sh L2
 
 python3 -I scripts/release-acceptance.py scene "$ROUND" fresh-install "$DMG"
-python3 -I scripts/release-acceptance.py scene "$ROUND" previous-base-upgrade "$DMG"
+python3 -I scripts/release-acceptance.py scene "$ROUND" layout-2-refusal "$DMG"
 ```
 
-`ARCHIVE` 是候选锁定的官方底包，`NODES` 是私有节点文件。升级演练使用分档日志中上一公开 App tag 固定的底包，其版本与 SHA-256 写在 `round.json`。每个桌面场景通过后执行对应的 `scene` 命令，选择候选 App 窗口截图。命令在本轮的 `fresh-install/` 或 `previous-base-upgrade/` 中生成图片与回执。发布机自动续跑，默认等 3600 秒，可用 `--evidence-timeout` 调整。公开附件只有 DMG 和 SHA256SUMS。其余验收材料留在私有目录。
+`NODES` 是私有节点文件。L2 从隔离数据目录验证固定节点、离线、本机网络的出口和隔离。可通过 `CCH_GATE_DL_CACHE` 给出已下载完成的 `downloads/` 目录，用 APFS 克隆临时缓存后实测装盘。可用 `CCH_GATE_BASE` 指定来自同一清单的公共盘目录，直接克隆验证账号、网络与 CLI。
+
+桌面验收使用最终 DMG 的 App。先以全新的私有 `CCHOUSE_HOME` 启动，确认下载、离线安装、欢迎页和布局 3，再以另一个私有目录写入 `layout-version=2` 和哨兵文件，确认 App 显示拒启且目录内容、标记与哨兵未变化。每次通过后执行对应的 `scene` 命令选择候选 App 窗口截图。发布机自动续跑，默认等 3600 秒，可用 `--evidence-timeout` 调整。公开附件只有 DMG 和 SHA256SUMS。其余材料留在私有目录。
 
 ## 中断恢复
 

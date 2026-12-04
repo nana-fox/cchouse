@@ -247,45 +247,13 @@ final class AttachCwdTests: XCTestCase {
     }
 }
 
-final class BaseFreshnessTests: XCTestCase {
-    let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64)
-
-    func testMatchingArchiveDigestSuppressesUpdate() {
-        XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "9", installedArchiveSHA256: a.uppercased(), installedVersion: "1"))
-    }
-
-    func testVersionsWhenNoHashRecorded() {
-        XCTAssertTrue(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "0.1.10", installedArchiveSHA256: nil, installedVersion: "0.1.9"))
-        XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "0.1.1", installedArchiveSHA256: nil, installedVersion: "0.1.1"))
-        XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: "0.1.0", installedArchiveSHA256: nil, installedVersion: "0.1.1"))
-    }
-
-    func testDifferentArchiveRequiresNewerOfficialVersion() {
-        let installed = "13.20261202.1208"
-        XCTAssertFalse(updates(from: installed, to: installed, installedDigest: b), "same version")
-        XCTAssertFalse(updates(from: installed, to: "13.20261201.1208", installedDigest: b), "older official version")
-        XCTAssertTrue(updates(from: installed, to: "13.20261203.1208", installedDigest: b), "newer official version")
-    }
-
-    func testUnknownVersionDoesNotOfferUpdate() {
-        let version = "13.20261202.1208"
-        let unknownVersions: [String?] = [nil, "", "未知版本", "13..1208"]
-        for digest in [nil, b] as [String?] {
-            for unknown in unknownVersions {
-                XCTAssertFalse(updates(from: version, to: unknown, installedDigest: digest), "unknown official version: \(String(describing: unknown))")
-                XCTAssertFalse(updates(from: unknown, to: version, installedDigest: digest), "unknown installed version: \(String(describing: unknown))")
-            }
-        }
-    }
-
-    func testNoValidOfficialHashMeansNoUpdate() {
-        for bad in [nil, "", "xyz", String(repeating: "g", count: 64)] as [String?] {
-            XCTAssertFalse(BaseFreshness.officialUpdateAvailable(officialSHA256: bad, officialVersion: "9", installedArchiveSHA256: b, installedVersion: "1"))
-        }
-    }
-
-    private func updates(from installedVersion: String?, to officialVersion: String?, installedDigest: String?) -> Bool {
-        BaseFreshness.officialUpdateAvailable(officialSHA256: a, officialVersion: officialVersion,
-                                              installedArchiveSHA256: installedDigest, installedVersion: installedVersion)
+final class RuntimeFreshnessTests: XCTestCase {
+    func testOnlyDifferentDiskIdentityOffersUpdate() {
+        let first = String(repeating: "a", count: 64)
+        let second = String(repeating: "b", count: 64)
+        XCTAssertTrue(RuntimeFreshness.updateAvailable(installedDiskID: first, bundledDiskID: second))
+        XCTAssertFalse(RuntimeFreshness.updateAvailable(installedDiskID: first, bundledDiskID: first))
+        XCTAssertFalse(RuntimeFreshness.updateAvailable(installedDiskID: nil, bundledDiskID: first))
+        XCTAssertFalse(RuntimeFreshness.updateAvailable(installedDiskID: first, bundledDiskID: nil))
     }
 }

@@ -313,6 +313,12 @@ final class ComponentDownloaderTests: XCTestCase {
         assertProgress(events.withLock { $0 }, total: UInt64(Self.raw.count))
         XCTAssertTrue(events.withLock { $0.contains(where: \.isSwitchingSource) })
 
+        let cacheOrigin = try server { _ in .init(status: 500) }
+        let reused = try await fixture.downloader(cacheOrigin).prepareClaudeCode(manifest) { _ in }
+        XCTAssertEqual(reused, prepared)
+        XCTAssertTrue(cacheOrigin.requests.isEmpty)
+        try FileManager.default.removeItem(at: fixture.cache(Self.raw))
+
         let dirty = try server { _ in .init(body: Data(repeating: 0, count: Self.compressed.count)) }
         do {
             _ = try await fixture.downloader(dirty).prepareClaudeCode(manifest) { _ in }

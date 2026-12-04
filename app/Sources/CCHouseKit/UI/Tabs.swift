@@ -12,18 +12,8 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                if model.baseOutdated {
-                    UpgradeBanner(text: "运行环境版本过旧", working: false, button: "更新运行环境") {
-                        model.sheet = .baseSetup
-                    }
-                } else if model.baseAvailable, !model.claudeCache.isInstalled {
+                if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseSetup.isWorking {
                     ClaudeCodeBanner(cache: model.claudeCache)
-                }
-                // A newer runtime environment to download is app-wide: it lives in 偏好设置, not on every account.
-                if rt.upgrading != nil {
-                    UpgradeBanner(text: "正在升级…", working: true) {}
-                } else if model.upgradeAvailable(rt) {
-                    UpgradeBanner(text: "有新版环境", working: false) { model.presentUpgradeConfirmation(rt) }
                 }
                 ClaudeCard(rt: rt)
                 NodeCard(rt: rt)
@@ -90,30 +80,6 @@ struct ClaudeCodeBanner: View {
     private var failedDetail: String? { if case .failed(let msg, _) = cache.state { return msg }; return nil }
 }
 
-/// 概览 top banner: this account's 升级 offer, or its progress.
-struct UpgradeBanner: View {
-    var text: String
-    var working: Bool
-    var button = "升级…"
-    var action: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: working ? "arrow.triangle.2.circlepath" : "sparkles").font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Palette.accent)
-            Text(text).font(.system(size: 12.5)).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            if working {
-                ProgressView().controlSize(.small)
-            } else {
-                Button(button, action: action).buttonStyle(.ccPrimary)
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0xEEF5FF)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.accent.opacity(0.22), lineWidth: 0.5))
-    }
-}
 
 struct Card<Content: View, Actions: View>: View {
     var label: String

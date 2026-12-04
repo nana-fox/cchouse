@@ -325,7 +325,7 @@ def cmd_seed(args):
         sys.exit("seed: unknown network mode")
     # stdin contains metadata emitted by the production Swift parser, never a proxy link.
     metadata = json.load(sys.stdin)
-    root = "/home/claude/share" if "share_bind" in metadata["guest_capabilities"] else "/mnt/share"
+    root = "/home/claude/share"
     st = os.stat(share)
     mac = "02:" + ":".join("%02x" % b for b in secrets.token_bytes(5))
     import datetime
@@ -338,7 +338,7 @@ def cmd_seed(args):
         "clipboard_sync": True,
         "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    cfg.update(metadata)
+    cfg.update({key: metadata[key] for key in ("base_version", "base_disk_sha256")})
     n = read_nodes() if mode == "fixed_node" else {}
     exit_link = n.get("exit") or "socks5://gate:gate@192.0.2.1:1080"  # unreachable placeholder
     front = n.get("front")
@@ -449,14 +449,14 @@ def cmd_leak_scan(args):
 
 
 def cmd_write_result(args):
-    report, digest, commit, levels, verdict, passes, fails, blocked, base_archive, base_version, base_disk = args
+    report, digest, commit, levels, verdict, passes, fails, blocked, disk_id, base_version, base_disk, guestd_commit = args
     directory = os.path.dirname(report)
     with open(report, "rb") as stream:
         report_hash = hashlib.sha256(stream.read()).hexdigest()
     result = {
         "dmg_sha256": digest, "app_commit": commit, "levels": levels, "verdict": verdict,
         "passes": int(passes), "fails": int(fails), "blocked": int(blocked), "report_sha256": report_hash,
-        "base_archive_sha256": base_archive, "base_version": base_version, "base_disk_sha256": base_disk,
+        "disk_id": disk_id, "base_version": base_version, "base_disk_sha256": base_disk, "guestd_commit": guestd_commit,
     }
     round_path = Path(directory) / "round.json"
     if round_path.exists() or round_path.is_symlink():
@@ -465,7 +465,9 @@ def cmd_write_result(args):
         round_info = json.loads(round_path.read_bytes())
         identifier = round_info["round"]
         if (not re.fullmatch(r"[a-f0-9]{32}", identifier) or round_info["dmg_sha256"] != digest
-                or round_info["app_commit"] != commit):
+                or round_info["app_commit"] != commit
+                or (verdict == "PASS" and round_info["runtime"] != {
+                    "disk_id": disk_id, "version": base_version, "guestd_commit": guestd_commit})):
             sys.exit("m1-gate: round does not match the candidate DMG and App commit")
         result["round"] = identifier
     # Publish a complete 0600 receipt without replacing another run's evidence.

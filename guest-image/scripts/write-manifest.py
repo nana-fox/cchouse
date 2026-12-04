@@ -16,10 +16,6 @@ import sys
 HEX = {"sha512": re.compile(r"\A[0-9a-f]{128}\Z"), "sha256": re.compile(r"\A[0-9a-f]{64}\Z")}
 NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # `claude --version` prints e.g. "2.1.333 (Claude Code)".
-# Features of this image the app gates on (app/Sources/CCHCore/BaseManifest.swift). Fixed here, never from argv:
-#   share_bind   — /mnt/share bound to /home/claude/share (fstab + cch-guestd), folders at ~/share/<alias>
-#   netmode_dhcp — cch-netmode.service: DHCP on the VZNAT NIC of a host_direct account
-CAPABILITIES = ["netmode_dhcp", "share_bind"]
 CLAUDE_VER = re.compile(r"\A[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(?:-[0-9A-Za-z.]{1,32})?(?: \(Claude Code\))?\Z")
 CLAUDE_PIN = re.compile(r"\A[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}\Z")
 
@@ -45,7 +41,7 @@ def main(argv):
     need(image_sha, HEX["sha512"], "image sha512")
     for v, what in ((raw_sha, "disk sha256"), (efi_sha, "efi sha256"), (guestd_sha, "cch-guestd sha256")):
         need(v, HEX["sha256"], what)
-    if not re.match(r"\A[0-9]{1,15}\Z", raw_size):
+    if not re.match(r"\A[0-9]{1,15}\Z", raw_size) or int(raw_size) == 0:
         fail("invalid disk size")
     need(pin, CLAUDE_PIN, "claude install version")
     baked = claude_ver != "on_first_use"
@@ -60,15 +56,15 @@ def main(argv):
         "name": name,
         "version": now.strftime("13.%Y%m%d.%H%M"),
         "built_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "disk_id": raw_sha,
         "debian_image": {"name": image, "sha512": image_sha},
         "disk": {"file": name + ".raw", "sha256": raw_sha, "size_bytes": int(raw_size)},
         "efi": {"file": name + ".efi", "sha256": efi_sha},
         "cch_guestd_sha256": guestd_sha,
         "claude_code_version": claude_ver if baked else None,
         "claude_code_install_version": pin,
-        "release_policy": {"host_ssh_keys_included": include_keys == "1", "claude_code_baked": baked},
+        "build_options": {"host_ssh_keys_included": include_keys == "1", "claude_code_baked": baked},
         "network": {"address": "10.98.0.2/24", "gateway": "10.98.0.1", "dns": "10.98.0.1", "ipv6": False},
-        "capabilities": CAPABILITIES,
     }
     tmp = out + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

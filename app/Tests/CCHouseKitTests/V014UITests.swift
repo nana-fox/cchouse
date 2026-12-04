@@ -39,18 +39,14 @@ final class V014UITests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    // MARK: #8 the reason a download is disabled stays beside the button
-
-    func testDisabledDownloadReasonStaysOnFirstScreen() throws {
+    func testMissingBundledManifestShowsAReadableSetupFailure() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-v014-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: root))) { _ in }
-        XCTAssertNotNil(setup.downloadProblem)
-
-        let src = try source("UI/BaseSetupView.swift")
-        let form = try XCTUnwrap(src.components(separatedBy: "@ViewBuilder private var form").last?
-            .components(separatedBy: "DisclosureGroup(").first)
-        XCTAssertTrue(form.contains("if let p = setup.downloadProblem"), "reason rendered next to the disabled primary button")
+        let paths = CCHPaths(root: root)
+        let setup = BaseSetup(store: AccountStore(paths: paths), claudeCache: ClaudeCache(paths: paths)) { _ in }
+        setup.start()
+        guard case .failed(let message, _) = setup.state else { return XCTFail("Missing manifest was accepted") }
+        XCTAssertTrue(message.contains("请重新安装 cchouse"))
     }
 
     // MARK: #9 GitHub rate limit

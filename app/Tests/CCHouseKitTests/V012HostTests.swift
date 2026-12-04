@@ -79,41 +79,6 @@ final class V012HostTests: XCTestCase {
 
     // MARK: download errors in plain words
 
-    private func message(_ s: BaseSetup.State) -> (String, String?) {
-        guard case .failed(let m, let d) = s else { XCTFail("\(s)"); return ("", nil) }
-        return (m, d)
-    }
-
-    func testDownloadFailuresAreExplained() {
-        let offline = message(BaseSetup.failure(BaseDownload.Failure.download(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)), resumable: true))
-        XCTAssertTrue(offline.0.contains("没有联网") && offline.0.contains("继续下载"), offline.0)
-        XCTAssertNotNil(offline.1, "technical reason kept under 详细原因")
-        for code in [NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed] {
-            let blocked = message(BaseSetup.failure(BaseDownload.Failure.download(NSError(domain: NSURLErrorDomain, code: code)), resumable: false))
-            XCTAssertTrue(blocked.0.contains("其他来源"), blocked.0)
-            XCTAssertTrue(blocked.0.contains("从文件导入…"), blocked.0)
-            XCTAssertFalse(blocked.0.contains("高级选项"), blocked.0)
-        }
-        for code in [404, 410] {
-            let gone = message(BaseSetup.failure(BaseDownload.Failure.http(code), resumable: true)).0
-            XCTAssertTrue(gone.contains("下载地址已失效"), gone)
-            XCTAssertTrue(gone.contains("其他来源"), gone)
-            XCTAssertTrue(gone.contains("从文件导入…"), gone)
-            XCTAssertFalse(gone.contains("高级选项"), gone)
-        }
-        XCTAssertTrue(message(BaseSetup.failure(BaseDownload.Failure.http(503), resumable: false)).0.contains("请重试"))
-    }
-
-    func testChecksumAndFormatFailuresChangeNothing() {
-        struct E: Error, CustomStringConvertible { let description: String }
-        XCTAssertTrue(message(BaseSetup.failure(E(description: "运行环境 SHA-256 不匹配：a ≠ b"), resumable: true)).0.contains("没有做任何改动"))
-        XCTAssertTrue(message(BaseSetup.failure(E(description: "这不是运行环境：缺少 manifest"), resumable: false)).0.contains("不是可用的 cchouse 运行环境"))
-        XCTAssertTrue(message(BaseSetup.failure(E(description: "磁盘空间不足"), resumable: false)).0.contains("3 GB"))
-    }
-
-    // MARK: vocabulary
-
-    /// The reset warning names exactly which files will be erased. General UI uses everyday terminology.
     func testSourceLintUserFacingVocabulary() throws {
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
         for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".swift") {

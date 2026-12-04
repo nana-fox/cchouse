@@ -38,7 +38,13 @@ package_dmg() {
   codesign --verify --deep --strict "$app"
   mkdir "$payload"
   ditto "$app" "$stage_app"
-  # The staged guest ELF files are audited here and sealed as resources by the outer App signature.
+  # The App signature seals the guest media and the runtime download pins.
+  local resource
+  for resource in runtime-manifest.json Packages.gz guest-files/cch-provision.sh guest-files/cch-packages \
+                  guest-files/cch-guestd-launch guest-files/cch-guestd.service; do
+    [ -f "$stage_app/Contents/Resources/$resource" ] && [ ! -L "$stage_app/Contents/Resources/$resource" ] ||
+      die "staged App missing runtime resource: $resource"
+  done
   "$ROOT/scripts/privacy-audit.sh" --bundle "$stage_app" || die 'staged App privacy audit failed; packaging stopped'
   ln -s /Applications "$payload/Applications"
   cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$payload/"

@@ -165,12 +165,15 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         let budget = max(compressed.size, raw.size)
         guard budget <= UInt64(Int64.max) else { throw Failure.invalidSize }
         return try await withCache([compressed.hash, raw.hash]) {
-            let cached = try await cached(compressed)
+            let compressedFile = try await cached(compressed)
+            let rawFile = compressedFile == nil ? try await cached(raw) : nil
+            let cached = compressedFile ?? rawFile
             let tracker = PreparationProgress(total: budget, budgets: [budget],
                                               cached: [cached != nil], pendingResume: [cached == nil && hasPartial(compressed)],
                                               callback: progress)
             return try await tracker.run {
-                if let cached { return .zst(cached) }
+                if let compressedFile { return .zst(compressedFile) }
+                if let rawFile { return .raw(rawFile) }
                 let zstSource = Source(url: pinned.zstURL, allowedHosts: pinned.allowedHosts)
                 var failures: [SourceFailure] = []
                 do {
@@ -192,10 +195,27 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
     }
 
     func garbageCollect(retaining manifest: RuntimeManifest) async throws {
-        try preflight(manifest)
+        try manifest.validate()
         let retained = [manifest.debianImage.sha256, manifest.packagesIndex.sha256,
                         manifest.claudeCode.zstSHA256, manifest.claudeCode.rawSHA256] + manifest.debPackages.map(\.sha256)
         try await Self.coordination.collect(in: paths, retaining: Set(retained))
+    }
+
+    static func hasPartials(in paths: CCHPaths) -> Bool {
+        ((try? partialFiles(in: paths)) ?? []).contains { (try? ComponentFiles.size(of: $0)) ?? 0 > 0 }
+    }
+
+    static func discardPartials(in paths: CCHPaths) throws {
+        for file in try partialFiles(in: paths) {
+            try ComponentFiles.remove(file, ignoringDirectories: true)
+        }
+    }
+
+    private static func partialFiles(in paths: CCHPaths) throws -> [URL] {
+        guard try ComponentFiles.isDirectory(paths.downloadsDir),
+              try ComponentFiles.isDirectory(paths.downloadsPartDir) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: paths.downloadsPartDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.wholeMatch(of: #/[a-f0-9]{64}\.part/#) != nil }
     }
 
     private func preflight(_ manifest: RuntimeManifest) throws {

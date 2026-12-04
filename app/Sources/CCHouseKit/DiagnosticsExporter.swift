@@ -15,7 +15,6 @@ struct DiagnosticsExporter {
         var lastError: String?
         var claudeLoggedIn: Bool?
         var claudePlan: String?
-        var upgradeAvailable: Bool
     }
 
     let paths: CCHPaths
@@ -51,7 +50,7 @@ struct DiagnosticsExporter {
         p.standardError = FileHandle.nullDevice
         try p.run()
         p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw UpgradeMigration.Failure("压缩失败（ditto \(p.terminationStatus)）") }
+        guard p.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
         try? fm.removeItem(at: dest)
         try fm.moveItem(at: tmpZip, to: dest)
     }
@@ -100,8 +99,7 @@ struct DiagnosticsExporter {
             let c = a.config
             var o: [String: Any] = [
                 "label": labels[i], "network_mode": c.network.rawValue, "cpus": c.cpus, "memory_mib": c.memoryMiB,
-                "guest_capabilities": c.guestCapabilities.map(\.rawValue).sorted(),
-                "base_version": c.baseVersion ?? NSNull(), "upgrade_available": a.upgradeAvailable,
+                "base_version": c.baseVersion ?? NSNull(),
                 "shared_folders": c.sharedFolders.count, "shared_folders_read_only": c.sharedFolders.filter(\.readOnly).count,
                 "clipboard_sync": c.clipboardSync, "created_at": ISO8601DateFormatter().string(from: c.createdAt),
                 "vm_state": a.vmState, "net_connected": a.netConnected,

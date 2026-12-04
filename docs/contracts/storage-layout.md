@@ -6,13 +6,16 @@
 
 ```text
 <CCHOUSE_HOME>/
-├── layout-version               # 当前为 2。启动持有实例锁后将合法布局 1 升为 2
+├── layout-version               # 当前为 3。布局 1、2 及其他未知版本保持原件并拒启
 ├── state.json                   # 选中账号、默认账号、窗口和全局偏好
 ├── base/
 │   ├── debian13-arm64.raw        # 黄金盘，APFS clonefile 源
 │   ├── debian13-arm64.efi        # 黄金 EFI 模板
-│   ├── manifest.json            # 版本、构建时间、能力与介质 SHA-256
-│   └── .archive-sha256          # 通过校验的底包归档 SHA-256（目录导入可以没有）
+│   └── manifest.json            # 清单版本、disk_id 和介质 SHA-256
+├── downloads/
+│   ├── sha256/<hash>            # 已校验组件
+│   └── part/<hash>.part         # 大于 20 MB 的组件断点
+├── guest-bin/<hash>/            # 校验后的随 App 客机程序，只读挂载
 ├── claude-bin/
 │   ├── current                  # 当前验证通过的版本
 │   ├── versions/<version>/      # claude、manifest.json
@@ -32,8 +35,7 @@
 │       ├── logs/                # gateway.log、xray.log、console.log
 │       ├── nat-marker/          # 本机网络模式的只读挂载标记
 │       ├── .fixed-node-locked   # 固定节点的永久单向锁
-│       ├── recovery/<uuid>/    # 私有原盘及 EFI 备份，可在访达中定位
-│       └── .upgrade/            # 短期迁移共享区，可包含登录态
+│       └── recovery/<uuid>/     # 重置事务的私有原盘及 EFI 备份
 ├── secrets/
 │   ├── <account-id>.json        # 活动代理凭据
 │   └── .<account-id>.replacement # 换节点待提交凭据
@@ -42,24 +44,15 @@
     ├── control.sock             # 本机同 UID 控制入口（0600）
     ├── <account-id>.sock        # 预留
     ├── xray-<owner>.pid         # 清理本实例遗留代理进程
-    ├── base-resume.plist        # 底包续传状态（0600）
-    ├── base-download-*         # 下载中的底包归档
-    └── base-staging-<uuid>/     # 底包解包、校验、原子交换工作区
+    ├── base-paused              # 用户主动暂停准备的标记（0600）
+    └── base-staging-<uuid>/     # 离线装盘、校验和原子交换工作区
 ```
 
 账号 ID 满足 `^[a-z0-9][a-z0-9-]{0,31}$`。正常名称按 `accounts/` 的目录项占用，未能加载的账号也占用 ID。只有真实默认根目录的非测试运行可创建 `~/.cchouse/run` 便捷链接，现有外部项不覆盖。
 
-### #89 预留路径
+### 公共盘和账号提交
 
-- `downloads/sha256/<hash>` 按 SHA-256 存放已校验的公共组件，`downloads/part/` 存放大于 20 MB 的组件续传文件。
-- `guest-bin/<sha>/` 存放从 App 资源提取并校验的客机程序，供客机只读挂载。
-- `run/base-staging-<uuid>/` 是未来本机装盘的暂存目录，位于 `base/` 外并与其同卷，以支持原子发布。
-
-### 账号提交点与恢复
-
-布局 2 的发布、回放和隔离规则见账号事务契约。新建暂存在事务目录的 `new-account`，删除把正式目录移到独立删除记录的 `removed-account`。重置和升级在 `recovery/<uuid>/` 保留原介质，通过 `replacement.tmp` 原子替换活动文件。升级登录态经 `.upgrade/claude-home.tgz.part` 原子发布为 `claude-home.tgz`。 [账号事务契约](account-txn.md)
-
-启动能读取并结算布局 1 遗留的 `.creating-*`、`.deleting-*`、`.fixed-node-binding.json`、`.reset-new`、`.reset-old`、`.upgrade-old` 及相应退役目录。证据不足时保留原件。待提交凭据在事务记录或归属无法确认时保留。凭据与暂存凭据均在宿主的 `secrets/`，禁止进入诊断包或共享。
+App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 后原子发布。已有账号保留自己的系统盘。新建暂存在事务目录的 `new-account`，删除将正式目录移到删除记录的 `removed-account`。重置在 `recovery/<uuid>/` 保留原介质，通过 `replacement.tmp` 原子替换。凭据及暂存凭据位于宿主的 `secrets/`。参见 [账号事务契约](account-txn.md)。
 
 本机网络账号的旧 VM 确认停止且固定节点绑定提交后，删除空的 `nat-marker/`。启动恢复完成后也清理固定节点和离线账号的空标记目录。清理失败只写日志，已提交的配置仍然有效。
 
@@ -90,7 +83,7 @@
     {
       "id": "proj-1",
       "host_path": "/Users/example/projects/demo",
-      "guest_mount": "/mnt/share/demo",
+      "guest_mount": "/home/claude/share/demo",
       "read_only": false,
       "host_dev": 16777234,
       "host_ino": 12345678,
@@ -112,7 +105,7 @@
   - Chromium Profile：`/home/claude/.config/chromium/`
   - Claude Code 数据与会话：`/home/claude/.claude/` 与 `/home/claude/.claude.json`
 - **VirtioFS 共享目录仅放项目源码**：
-  - 统一挂载在 `/mnt/share/<folder-name>`（单 VirtioFS `VZMultipleDirectoryShare` tag `cchshare`，在客机 `/etc/fstab` 自动挂载至 `/mnt/share`）。
+  - 统一挂载在 `/mnt/share/<folder-name>`（单 VirtioFS `VZMultipleDirectoryShare` tag `cchshare`，在客机 `/etc/fstab` 自动挂载至 `/mnt/share`，绑定到 `/home/claude/share`）。
   - 禁止将整个 `$HOME`、`~/.ssh`、`~/.aws` 等敏感目录默认挂载；UI 添加目录时如用户选择家目录或 `~/.ssh` 需弹窗警示。
 
 ## 4. `cch` CLI ↔ 宿主 App 本地控制协议（`run/control.sock`）
@@ -124,10 +117,8 @@
   - `{"cmd":"ssh_proxy","account":"work"}` → 成功后同 socket 裸字节透传至客机 `127.0.0.1:22`。
 
 
-升级期间，只有持有当前升级许可的迁移流程可访问客机。已接收或连接中的 CLI PTY/SSH 和内置终端会话会阻止开始升级。升级接管后公开的终端、浏览器、共享修改与启动请求均被拒绝。App 退出时先封闭操作准入，再结束已接收的控制请求和转发会话，最后停 VM。普通开机发现磁盘存在未决升级记录时拒绝启动。
-
-升级流程持有许可期间，CLI 返回「正在升级环境，请等待完成后再操作」，包括磁盘已交换、升级尚未提交的阶段。
+App 退出时先封闭操作准入，再结束已接收的控制请求和转发会话，等待账号 VM、准备运行环境的临时 VM 及宿主子进程退出。
 
 更换节点会先关闭旧网络代次并撤流，凭据及配置提交且运行时采用新配置后再开启网络代次。首次写换绑意图失败后，只有手动重试确认意图缺失、原配置和原凭据一致，才为原节点开启新代次。
 
-浏览器解绑时清除排队输入，浏览器、内置终端和 IME 在发送输入前复查账号操作准入。升级或退出接管时取消控制连接中排队且尚未开始写入的交互帧。升级访问客机前等待已经开始写入的帧完整送出。
+浏览器解绑时清除排队输入，浏览器、内置终端和 IME 在发送输入前复查账号操作准入。退出接管时取消控制连接中排队且尚未开始写入的交互帧。

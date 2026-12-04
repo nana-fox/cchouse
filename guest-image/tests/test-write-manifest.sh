@@ -14,11 +14,11 @@ run() { (cd "$T" && python3 -I "$W" "$T/m.json" debian13-arm64 debian-13-generic
 
 # 1. A normal version is written verbatim as a JSON string; file is 0600.
 rm -f "$T/m.json"
-if run "2.1.333 (Claude Code)" && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["claude_code_version"]=="2.1.333 (Claude Code)" and m["network"]["ipv6"] is False and m["capabilities"]==["netmode_dhcp","share_bind"]' "$T/m.json"; then ok; else bad "valid version"; fi
+if run "2.1.333 (Claude Code)" && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["claude_code_version"]=="2.1.333 (Claude Code)" and m["network"]["ipv6"] is False and m["disk_id"] == m["disk"]["sha256"]' "$T/m.json"; then ok; else bad "valid version"; fi
 [ "$(stat -f %Lp "$T/m.json")" = 600 ] && ok || bad "manifest mode"
-if run on_first_use && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["claude_code_version"] is None and m["claude_code_install_version"] == "2.1.333" and m["release_policy"] == {"host_ssh_keys_included": False, "claude_code_baked": False}' "$T/m.json"; then ok; else bad "public defaults"; fi
-if run '2.1.333' 1 && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert all(m["release_policy"].values())' "$T/m.json"; then ok; else bad "local opt-ins"; fi
-if run '2.1.334' || run on_first_use 2; then bad "invalid release policy accepted"; else ok; fi
+if run on_first_use && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["claude_code_version"] is None and m["claude_code_install_version"] == "2.1.333" and m["build_options"] == {"host_ssh_keys_included": False, "claude_code_baked": False}' "$T/m.json"; then ok; else bad "public defaults"; fi
+if run '2.1.333' 1 && python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert all(m["build_options"].values())' "$T/m.json"; then ok; else bad "local opt-ins"; fi
+if run '2.1.334' || run on_first_use 2; then bad "invalid build options accepted"; else ok; fi
 
 # 2. Injection attempts: rejected, no manifest, no side effects, payload never echoed.
 payloads=(

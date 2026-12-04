@@ -10,21 +10,20 @@ import tempfile
 
 verify = runpy.run_path(sys.argv[1])["verify_smoke_evidence"]
 commit, digest, pin = "a" * 40, "b" * 64, "c" * 64
-info = {"CCHBaseSHA256": pin, "CCHBaseVersion": "13.1.2"}
-base = {"archive_sha256": pin, "version": "13.1.2"}
-payload = {"app_commit": commit, "dmg_sha256": digest, "base": base, "previous_base": base,
-           "kind": "official-base-installer-model-smoke",
-           "scenarios": {"fresh_base_install": "pass", "previous_official_base": "retained"}}
+info = {"disk_id": pin, "version": "13.1.2", "guestd_commit": commit}
+payload = {"app_commit": commit, "dmg_sha256": digest, "runtime": info,
+           "kind": "packaged-runtime-smoke",
+           "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}
 with tempfile.TemporaryDirectory() as work:
     directory = Path(work)
     receipt = directory / "release-smoke.json"
     valid = json.dumps(payload)
     receipt.write_text(valid)
     receipt.chmod(0o600)
-    assert verify(directory, commit, digest, info, info)[0] == payload
+    assert verify(directory, commit, digest, info)[0] == payload
     receipt.write_text('{"app_commit":"synthetic private data",' + valid[1:])
     try:
-        verify(directory, commit, digest, info, info)
+        verify(directory, commit, digest, info)
     except ValueError as error:
         assert "duplicate" in str(error), error
     else:

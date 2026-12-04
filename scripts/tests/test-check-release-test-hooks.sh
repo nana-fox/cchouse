@@ -26,7 +26,7 @@ cat
 SH
 chmod +x "$work/bin/nm" "$work/bin/swift"
 
-clean='0000 (__TEXT,__text) non-external CCHouseKit.BaseSetup.downloadProblem.getter : Swift.String?'
+clean='0000 (__TEXT,__text) non-external CCHouseKit.BaseSetup.isWorking.getter : Swift.Bool'
 hook='0001 (__DATA,__common) non-external direct field offset for CCHouseKit.BaseSetup.allowsLoopbackHTTPForTesting : Swift.Bool'
 third='0002 (__TEXT,__constg_swiftt) non-external method descriptor for SwiftTerm.Terminal.resetParserForTesting() -> ()'
 
@@ -59,6 +59,32 @@ if [ "$real_got" -ne 0 ]; then
 else
   echo "FAIL real nm rejects non-Mach-O executable: want non-zero, got 0"
   sed 's/^/     /' "$work/out"
+  failures=$((failures + 1))
+fi
+
+# Verify real Swift symbols survive the same debug-only stripping used by build-app.sh.
+cat >"$work/main.swift" <<'SWIFT'
+final class BaseSetup {
+    func start() { print("fixture") }
+#if WITH_TEST_HOOK
+    func installForTesting() { print("fixture hook") }
+#endif
+}
+let setup = BaseSetup()
+setup.start()
+#if WITH_TEST_HOOK
+setup.installForTesting()
+#endif
+SWIFT
+swiftc -module-name CCHouseKit "$work/main.swift" -o "$work/clean"
+swiftc -module-name CCHouseKit -D WITH_TEST_HOOK "$work/main.swift" -o "$work/hooked"
+for executable in "$work/clean" "$work/hooked"; do
+  codesign --remove-signature "$executable"
+  /usr/bin/strip -S "$executable"
+done
+bash "$CHECK" "$work/clean"
+if bash "$CHECK" "$work/hooked" >"$work/out" 2>&1 || ! grep -q 'contains test-only symbols' "$work/out"; then
+  echo 'FAIL real Swift test hook survived stripped-binary verification' >&2
   failures=$((failures + 1))
 fi
 

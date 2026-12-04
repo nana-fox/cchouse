@@ -262,10 +262,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    var preparationBlocksStart: () -> Bool = { false }
+
     /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                owner: OperationPermit? = nil, completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
+        if preparationBlocksStart() {
+            completion?(.failure(RuntimeError("正在准备运行环境，请等待完成")))
+            return
+        }
         if let refusal = lifecycleRefusal(for: owner) {
             completion?(.failure(RuntimeError(refusal)))
             return
@@ -282,7 +288,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         lastError = nil
         do {
-            config = try store.load(id, allowPendingUpgrade: owner?.kind == .upgrade)
+            config = try store.load(id)
             let guestBinDir = try GuestBinStore.bundled(in: paths)?.prepareGuestBin()
             let mode = config.network
             var secret: ProxySecret?
@@ -348,8 +354,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Graceful ACPI shutdown, then hard stop after a grace period.
     /// `completion` fires once the VM is really torn down (also when called again while already stopping).
-    /// Refused (false, `completion` never fires) while 升级环境 owns the VM, unless `force` (app quit:
-    /// the persisted upgrade mark rolls the account back at next launch).
+    /// An active account operation owns the stop unless App quit forces it.
     @discardableResult
     func stop(force: Bool = false, immediate: Bool = false, owner: OperationPermit? = nil,
               completion: (() -> Void)? = nil) -> Bool {
@@ -435,15 +440,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         vmView?.setGuestMachine(nil)
     }
 
-    var upgradeAdmissionRefusal: String? {
-        lifecycleRefusal ?? (hasActiveTerminal ? "请先退出终端和 SSH 会话，再升级环境" : nil)
-    }
     var isResetting: Bool { operation?.kind == .reset }
 
     func beginOperation(_ kind: OperationKind) -> OperationPermit? {
-        guard (kind == .upgrade ? upgradeAdmissionRefusal : lifecycleRefusal) == nil else { return nil }
+        guard lifecycleRefusal == nil else { return nil }
         guard let permit = store.reserve(kind, for: id) else { return nil }
-        if kind == .upgrade { guest.setInteractionsAllowed(false) }
         operation = permit
         return permit
     }
@@ -451,7 +452,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func finishOperation(_ permit: OperationPermit) {
         guard operation == permit else { return }
         store.release(permit)
-        if permit.kind == .upgrade, !admissionClosed { guest.setInteractionsAllowed(true) }
         operation = nil
     }
 
@@ -490,21 +490,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if admissionClosed { return "cchouse 正在退出" }
-        if let lifecycleBlock { return lifecycleBlock }
         switch store.state(of: id, owner: owner) {
         case .absent: return "账号不存在"
         case .idle: return owner == nil ? nil : "账号操作已取消"
         case .operating(let permit): return owner == permit ? nil : permit.kind.status
         case .recovering: return "正在恢复账号环境"
-        case .blocked(.upgrade): return "账号有未完成的升级，请重启 cchouse 恢复"
         case .blocked(.bind): return "节点绑定尚未恢复，请重启 cchouse"
         case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
         case .blocked: return "账号有未完成的事务，暂不可用"
         }
     }
 
-    /// Set when an upgrade rollback failed (the disk under the account is not trustworthy).
-    private(set) var lifecycleBlock: String?
 
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         let which = ObjectIdentifier(virtualMachine)
@@ -1016,7 +1012,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     private func recordProbe(_ p: ProxyProbe.Result) {
-        guard !admissionClosed, operation?.kind != .upgrade else { return }
+        guard !admissionClosed else { return }
         var updated = config
         updated.lastProbe = .init(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
         if let saved = try? store.save(updated, owner: operation) { config = saved }
@@ -1131,7 +1127,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard let vm, let dev = vm.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
             .first(where: { $0.tag == VMFactory.shareTag }) else { return }
         let s = VMFactory.share(for: folders, dataRoot: paths.root.path)
-        dev.share = withMigrationShare(s.share)
+        dev.share = s.share
         folderPins = s.pins
         noteFolderRejections(s.rejected)
         if folderPins.contains(where: { !$0.isStillShareable(dataRoot: paths.root.path) }) {
@@ -1143,21 +1139,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guest.send(.dropCaches)
     }
 
-    /// Temporary `.cchouse-migrate` entry (accounts/<id>/.upgrade/, inside our own data root) while an
-    /// upgrade moves the login state; never a user folder.
-    private var migrationShare: URL?
-    /// The restore phase only reads the backup: the guest gets the entry read-only.
-    private var migrationShareReadOnly = false
-
-    private func withMigrationShare(_ share: VZMultipleDirectoryShare) -> VZMultipleDirectoryShare {
-        guard let dir = migrationShare else { return share }
-        var dirs = share.directories
-        dirs[UpgradeScripts.shareName] = VZSharedDirectory(url: dir, readOnly: migrationShareReadOnly)
-        return VZMultipleDirectoryShare(directories: dirs)
-    }
-
-    /// If any pinned folder was renamed or replaced between verification and VZ attaching, rebuild the
-    /// share without it (the rebuild re-pins and reports the folder as needing re-authorization).
     private func recheckMountedFolders() {
         guard folderPins.contains(where: { !$0.isStillShareable(dataRoot: paths.root.path) }) else { return }
         remount(config.sharedFolders)
@@ -1184,8 +1165,6 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var vmView: GuestDisplayView?
 
-    /// Set by AppModel while 升级环境 runs (UI shows progress, other actions wait).
-    @Published var upgrading: UpgradeMigration.Phase?
 
     func displayView() -> GuestDisplayView {
         let visibleVM = lifecycleRefusal == nil ? vm : nil
@@ -1205,83 +1184,26 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var hasActiveTerminal: Bool { terminal.isLive || terminal.connecting || externalSessions > 0 }
 }
 
-extension AccountRuntime: UpgradeHost {
-    var upgradeIsActive: Bool { !admissionClosed && operation?.kind == .upgrade }
-    var upgradeCanChangeDisks: Bool { upgradeIsActive && vm == nil && vmState == .stopped }
-
-    func upgradeEnsureRunning(_ done: @escaping (Error?) -> Void) {
-        guard let permit = operation, permit.kind == .upgrade else { return done(RuntimeError("升级已取消")) }
-        // GuestExec opens a separate socket. Wait on the control writer before migration can access
-        // the guest, so a partially written interaction can finish its full frame first.
-        guest.afterPendingWrites { [weak self] in
-            guard let self, self.upgradeIsActive, self.operation == permit else {
-                return done(RuntimeError("升级已取消"))
-            }
-            self.ensureRunningForUpgrade(permit, done)
-        }
-    }
-
-    private func ensureRunningForUpgrade(_ permit: OperationPermit, _ done: @escaping (Error?) -> Void) {
-        if vmState == .running && guest.isConnected { return confirmUpgradeGuest(permit, done) }
-        if vmState == .stopping {
-            stop(owner: permit) { [weak self] in self?.upgradeEnsureRunning(done) }
-            return
-        }
-        start(bootText: "正在启动 \(config.displayName)…", owner: permit) { r in
-            switch r {
-            case .failure(let error): done(error)
-            case .success: self.confirmUpgradeGuest(permit, done)
-            }
-        }
-    }
-
-    private func confirmUpgradeGuest(_ permit: OperationPermit, _ done: @escaping (Error?) -> Void) {
-        guard let instance = readyVM, acceptsReadyVM(instance), upgradeIsActive, operation == permit, guest.isConnected else {
-            return done(RuntimeError("账号环境服务尚未就绪"))
-        }
-        guest.send(.ping) { [weak self] result in
-            guard let self, self.acceptsReadyVM(instance), self.upgradeIsActive, self.operation == permit else {
-                return done(RuntimeError("升级已取消"))
-            }
-            if case .failure(let error) = result { done(error) }
-            else { done(nil) }
-        }
-    }
-
-    func upgradeAttach(_ dir: URL?, readOnly: Bool) {
-        migrationShare = dir
-        migrationShareReadOnly = readOnly
-        remount(config.sharedFolders)
-    }
-
-    func upgradeExec(_ cmd: [String], timeout: TimeInterval, _ done: @escaping (Result<Int, Error>) -> Void) {
-        guard let vm, vmState == .running, upgradeIsActive else { return done(.failure(RuntimeError("账号环境未运行"))) }
-        GuestExec.run(vm, cmd: cmd, timeout: timeout, done)
-    }
-
-    func upgradeStop(_ done: @escaping () -> Void) {
-        guard let permit = operation, permit.kind == .upgrade else { done(); return }
-        stop(owner: permit, completion: done)
-    }
-
-    func upgradeAdopt(_ c: AccountConfig) { config = c }
-
-    func resetDisks(owner: OperationPermit) throws {
+extension AccountRuntime {
+    func resetDisks(owner: OperationPermit) async throws {
         try requireStopped(owner)
-        do { config = try store.reset(id, owner: owner) }
-        catch {
-            let generation = config.generation
-            if let recovered = try store.recoverAccount(id, owner: owner) {
-                config = recovered
-                if recovered.generation > generation { return }
+        let store = self.store, id = self.id
+        let generation = config.generation
+        let result: (AccountConfig?, Error?) = await Task.detached(priority: .userInitiated) {
+            do {
+                return (try store.reset(id, owner: owner), nil)
+            } catch let resetError {
+                do {
+                    let recovered = try store.recoverAccount(id, owner: owner)
+                    return (recovered, recovered.map { $0.generation > generation } == true ? nil : resetError)
+                } catch {
+                    return (nil, error)
+                }
             }
-            throw error
-        }
-    }
-
-    func upgradeBlock(_ reason: String) {
-        lifecycleBlock = "该账号升级回滚失败，已停用"
-        lastError = reason
+        }.value
+        try requireStopped(owner)
+        if let updated = result.0 { config = updated }
+        if let error = result.1 { throw error }
     }
 }
 

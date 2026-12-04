@@ -62,6 +62,12 @@ with tempfile.TemporaryDirectory() as directory:
         binary = app / path
         binary.parent.mkdir(parents=True, exist_ok=True)
         binary.write_bytes(b'fixture')
+    resources = app / "Contents/Resources"
+    (resources / "runtime-manifest.json").write_text("{}")
+    shutil.copy2(source / "app/Resources/Packages.gz", resources)
+    (resources / "guest-files").mkdir()
+    for resource in ("cch-provision.sh", "cch-packages", "cch-guestd-launch", "cch-guestd.service"):
+        (resources / "guest-files" / resource).touch()
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '0.1.1'}))
     base_line = f"{'a' * 64}  cchouse-base-v0.1.1-arm64.tar.zst\n"
 

@@ -4,7 +4,7 @@ import Foundation
 /// A permit spans asynchronous VM work. The journal spans app instances and contains no credentials.
 enum AccountTxn {
     enum Kind: String, Codable {
-        case create, delete, bind, reset, upgrade, restart
+        case create, delete, bind, reset, restart
 
         var status: String {
             switch self {
@@ -12,7 +12,6 @@ enum AccountTxn {
             case .delete: return "正在删除账号"
             case .bind: return "正在切换到固定节点…"
             case .reset: return "正在重置账号环境"
-            case .upgrade: return "正在升级环境，请等待完成后再操作"
             case .restart: return "正在重启账号环境"
             }
         }
