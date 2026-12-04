@@ -100,6 +100,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Whether this guestd accepts `scroll` (uinput hi-res wheel); `.fallback` maps to wheel lines.
     enum ScrollSupport { case unknown, uinput, fallback }
     var guestScroll: ScrollSupport = .unknown
+    /// Guest IBus bridge state (`ping.ime_bridge` + `ime_state` events); `.inactive` until this guestd says otherwise.
+    private(set) var imeState: GuestIMEState = .inactive
+
+    func applyIMEState(_ state: GuestIMEState) {
+        imeState = state
+        vmView?.updateGuestIMEState(state)
+    }
 
     nonisolated let id: AccountID
     var mode: NetworkMode { config.network }
@@ -179,11 +186,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 self.confirmGuestStartup(for: readyVM, desktopReady: true)
             }
             if case .clipboardChanged(let t) = e { self.flushClipboardWaiters(t) }
+            if case .imeState(let state) = e { self.applyIMEState(state) }
             self.onGuestEvent?(self, e)
         }
         guest.onConnected = { [weak self] in
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.guestScroll = .unknown
+            // A reconnected guestd may be another build: wait for its own ping/ime_state.
+            self.applyIMEState(.inactive)
             self.claudeRetry = 0
             self.syncGuestClock()
             self.sendDisplayScale()
@@ -199,6 +209,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard acceptsReadyVM(instance) else { return }
         guestBuild = body["build"]?.string
         confirmGuestStartup(for: instance, desktopReady: body["gui_ready"]?.bool == true)
+        if body["ime_bridge"]?.bool == true, !imeState.available {
+            var state = imeState
+            state.available = true
+            applyIMEState(state)
+        }
     }
 
     /// A guestd reply confirms startup even while the desktop is still loading.
@@ -236,6 +251,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guiReady = false
         claude = nil
         claudeStatusError = nil
+        applyIMEState(.inactive)
         bootText = bootLabel ?? "正在启动 \(config.displayName)…"
         resetReconnectBackoff()
         return instance
@@ -437,6 +453,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pauseNetwork()
         guest.setInteractionsAllowed(false)
         terminal.close()
+        applyIMEState(.inactive)
         vmView?.setGuestMachine(nil)
     }
 
@@ -535,6 +552,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         bindingRetry = nil
         vm = nil
         folderPins = []
+        applyIMEState(.inactive)
         vmView?.setGuestMachine(nil)
         let gw = gateway, x = xray
         gateway = nil

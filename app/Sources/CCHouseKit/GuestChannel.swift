@@ -227,7 +227,7 @@ final class GuestChannel {
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
         let interaction: Bool
         switch req {
-        case .clipboardSet, .pasteText, .openURL, .scroll: interaction = true
+        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset: interaction = true
         case .ping, .dropCaches, .claudeStatus, .syncTime, .displayScale: interaction = false
         }
         guard !interaction || interactionsAllowed else {

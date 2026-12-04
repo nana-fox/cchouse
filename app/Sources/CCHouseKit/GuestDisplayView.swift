@@ -4,6 +4,9 @@ import Virtualization
 
 /// The embedded guest Chromium: scanout in the screen's real pixels (1x or 2x), live resize, ⌘ shortcuts go to the guest
 /// (guest maps Super→Ctrl), ⌘⇧I opens the native IME bar, ⌘V pushes the host clipboard first.
+/// Typing in an editable guest field goes through the macOS input method (NSTextInputClient): preedit / commit / reset
+/// travel as `ime_*` ops to the guest IBus bridge, which draws the composition. Plain ASCII, password fields and every
+/// key outside an editable field stay HID.
 final class GuestDisplayView: VZVirtualMachineView {
     weak var runtime: AccountRuntime?
     /// Host-reserved shortcuts that stay with the app menu.
@@ -12,7 +15,8 @@ final class GuestDisplayView: VZVirtualMachineView {
     init(runtime: AccountRuntime) {
         self.runtime = runtime
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
-        capturesSystemKeys = true
+        // ⌘Space / Ctrl+Space must reach macOS to switch the input source.
+        capturesSystemKeys = false
         automaticallyReconfiguresDisplay = true
     }
 
@@ -22,7 +26,10 @@ final class GuestDisplayView: VZVirtualMachineView {
     // 1x ↔ 2x: tell the guest when the window lands on a screen with another backing scale.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { discardQueuedInput() }
+        if window == nil {
+            discardComposition()
+            discardQueuedInput()
+        }
         runtime?.screenChanged(window?.screen)
     }
 
@@ -46,6 +53,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     /// inherit a scheduled wheel batch or a delayed shortcut from the previous attachment.
     func setGuestMachine(_ machine: VZVirtualMachine?) {
         guard virtualMachine !== machine else { return }
+        discardComposition()
         discardQueuedInput()
         virtualMachine = machine
     }
@@ -54,15 +62,193 @@ final class GuestDisplayView: VZVirtualMachineView {
         inputEpoch = UUID()
         flushScheduled = false
         scroll.reset()
+        inputQueue.reset()
+        suppressedKeyCodes.removeAll()
+        heldHIDKeys.removeAll()
     }
 
     // Real input in this view is the user gesture that re-enables host→guest clipboard sync after a
     // programmatic focus (AppModel.noteUserGesture). Focus changes alone never count.
     private func noteGesture() { if let runtime { AppModel.shared?.noteUserGesture(runtime) } }
 
-    override func mouseDown(with event: NSEvent) { if inputRuntime != nil { noteGesture(); super.mouseDown(with: event) } }
+    override func mouseDown(with event: NSEvent) { if inputRuntime != nil { noteGesture(); noteClick(event); super.mouseDown(with: event) } }
     override func rightMouseDown(with event: NSEvent) { if inputRuntime != nil { noteGesture(); super.rightMouseDown(with: event) } }
-    override func keyDown(with event: NSEvent) { if inputRuntime != nil { noteGesture(); super.keyDown(with: event) } }
+
+    // MARK: keyboard & input method
+
+    private lazy var textInputContext = NSTextInputContext(client: self)
+    override var inputContext: NSTextInputContext? { textInputContext }
+
+    private var inputQueue = GuestInputQueue<NSEvent>()
+    /// keyDowns the input method consumed: their keyUp must not reach the guest either.
+    private var suppressedKeyCodes: Set<UInt16> = []
+    /// keyDowns already sent as HID whose keyUp has not been sent yet.
+    private var heldHIDKeys: [UInt16: NSEvent] = [:]
+    private var lastCapsLockOn = false
+    private var lastIMEState = GuestIMEState.inactive
+
+    private var markedText = NSMutableAttributedString()
+    private var markedSelection = NSRange(location: 0, length: 0)
+    /// Text the input method committed while handling the current keyDown (nil outside keyDown).
+    private var keyDownCommitted: String?
+    private var keyDownDidCommand = false
+
+    /// Where the candidate window goes without a guest caret: the last click, or the address bar after ⌘L.
+    private(set) var caretAnchor: NSRect?
+
+    private func noteClick(_ event: NSEvent) {
+        if hasMarkedText() { discardComposition() }
+        let p = convert(event.locationInWindow, from: nil)
+        caretAnchor = NSRect(x: p.x, y: p.y - 10, width: 2, height: 20)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let rt = inputRuntime else { return }
+        noteGesture()
+        let flags = event.modifierFlags
+        let wasMarked = hasMarkedText()
+        if GuestIME.shouldBypassIME(hasMarkedText: wasMarked, hasCommand: flags.contains(.command), hasControl: flags.contains(.control))
+            || !GuestIME.shouldUseIMEForCurrentState(imeState: rt.imeState, hasMarkedText: wasMarked) {
+            suppressedKeyCodes.remove(event.keyCode)
+            runQueuedActions(inputQueue.enqueueHIDKeyDown(event))
+            return
+        }
+        keyDownCommitted = ""
+        keyDownDidCommand = false
+        let handled = inputContext?.handleEvent(event) ?? false
+        let committed = keyDownCommitted ?? ""
+        keyDownCommitted = nil
+        let decision = GuestIME.decideKeyDown(wasMarked: wasMarked, isMarkedNow: hasMarkedText(), committedText: committed,
+                                              didCommand: keyDownDidCommand, handledByIME: handled,
+                                              eventCharacters: event.characters, hasOptionModifier: flags.contains(.option))
+        switch decision {
+        case .forwardHID:
+            suppressedKeyCodes.remove(event.keyCode)
+            runQueuedActions(inputQueue.enqueueHIDKeyDown(event))
+        case .commit(let text):
+            suppressedKeyCodes.insert(event.keyCode)
+            runQueuedActions(inputQueue.enqueueCommit(text))
+        case .consume:
+            suppressedKeyCodes.insert(event.keyCode)
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        guard inputRuntime != nil else { return }
+        if suppressedKeyCodes.remove(event.keyCode) != nil { return }
+        runQueuedActions(inputQueue.enqueueHIDKeyUp(event))
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        guard inputRuntime != nil else { return }
+        // Lets Sogou / WeChat / Squirrel toggle 中/英 on a lone Shift.
+        _ = inputContext?.handleEvent(event)
+        // A short Caps Lock press that macOS spent on switching the input source leaves capsLock unchanged.
+        if GuestIME.shouldSuppressCapsLockFlagsChanged(keyCode: event.keyCode, capsLockOn: event.modifierFlags.contains(.capsLock),
+                                                       lastCapsLockOn: &lastCapsLockOn) { return }
+        // Queued like a key so a modifier never overtakes keys still waiting behind a commit.
+        runQueuedActions(inputQueue.enqueueHIDKeyDown(event))
+    }
+
+    private final class SyncSendState {
+        var sending = true
+        var finishedSynchronously = false
+    }
+
+    /// Runs queue output in order. A commit holds the queue until guestd answers; GuestChannel may answer
+    /// synchronously (validation, not connected), which is handled by looping here, never by recursion.
+    private func runQueuedActions(_ actions: [GuestInputQueue<NSEvent>.Action]) {
+        var batch = actions
+        while !batch.isEmpty {
+            guard let rt = inputRuntime else {
+                inputQueue.reset()
+                return
+            }
+            var next: [GuestInputQueue<NSEvent>.Action] = []
+            for action in batch {
+                switch action {
+                case .hidKeyDown(let e):
+                    if e.type == .flagsChanged {
+                        super.flagsChanged(with: e)
+                    } else {
+                        heldHIDKeys[e.keyCode] = e
+                        super.keyDown(with: e)
+                    }
+                case .hidKeyUp(let e):
+                    heldHIDKeys.removeValue(forKey: e.keyCode)
+                    super.keyUp(with: e)
+                case .commit(let text):
+                    let state = SyncSendState()
+                    let epoch = inputEpoch
+                    rt.guest.send(.imeCommit(text)) { [weak self] r in
+                        guard let self, self.inputEpoch == epoch else { return }
+                        if case .failure(let e) = r, let message = GuestIME.commitErrorToast(for: "\(e)") {
+                            AppModel.shared?.showToast(message)
+                        }
+                        if state.sending {
+                            state.finishedSynchronously = true
+                        } else {
+                            self.runQueuedActions(self.inputQueue.commitDidFinish())
+                        }
+                    }
+                    state.sending = false
+                    // The queue stops after a commit, so this is the last action of the batch.
+                    if state.finishedSynchronously, inputEpoch == epoch { next = inputQueue.commitDidFinish() }
+                }
+            }
+            batch = next
+        }
+    }
+
+    /// Focus leaves the view: release HID keys whose keyUp would otherwise be dropped with the queue.
+    private func releaseHeldKeys() {
+        let held = heldHIDKeys.values
+        heldHIDKeys.removeAll()
+        guard inputRuntime != nil else { return }
+        for e in held {
+            guard let up = NSEvent.keyEvent(with: .keyUp, location: e.locationInWindow, modifierFlags: [],
+                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: e.windowNumber,
+                                            context: nil, characters: e.characters ?? "",
+                                            charactersIgnoringModifiers: e.charactersIgnoringModifiers ?? "",
+                                            isARepeat: false, keyCode: e.keyCode) else { continue }
+            super.keyUp(with: up)
+        }
+    }
+
+    // MARK: composition
+
+    /// Ends the composition without committing it (guest preedit cleared via `ime_reset`).
+    func discardComposition() {
+        guard hasMarkedText() else { return }
+        clearMarkedState()
+        textInputContext.discardMarkedText()
+        sendIMEReset()
+    }
+
+    private func clearMarkedState() {
+        markedText = NSMutableAttributedString()
+        markedSelection = NSRange(location: 0, length: 0)
+    }
+
+    private func sendIMEReset() {
+        guard let rt = inputRuntime, rt.imeState.available else { return }
+        rt.guest.send(.imeReset)
+    }
+
+    /// Called by AccountRuntime on `ping.ime_bridge` / `ime_state` and when the guest goes away.
+    func updateGuestIMEState(_ state: GuestIMEState) {
+        let old = lastIMEState
+        lastIMEState = state
+        if hasMarkedText() && (!state.active || state.password || !state.available) {
+            clearMarkedState()
+            textInputContext.discardMarkedText()
+            if state.available, let rt = inputRuntime { rt.guest.send(.imeReset) }
+        }
+        if (old.x, old.y, old.width, old.height) != (state.x, state.y, state.width, state.height) {
+            textInputContext.invalidateCharacterCoordinates()
+        }
+    }
+
 
     // MARK: scrolling
 
@@ -138,6 +324,11 @@ final class GuestDisplayView: VZVirtualMachineView {
         }
         guard let runtime = inputRuntime else { return false }
         noteGesture()
+        if hasMarkedText() { discardComposition() }
+        if key == "l" && !shift {
+            // Chromium focuses the address bar; the candidate window follows it until the guest reports a caret.
+            caretAnchor = NSRect(x: min(160, bounds.width / 4), y: max(0, bounds.height - 48), width: 2, height: 20)
+        }
         if shift && key == "i" {
             AppModel.shared?.toggleIME()
             return true
@@ -156,7 +347,101 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
+        if ok { lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock) }
         if ok, let runtime = inputRuntime { AppModel.shared?.pushHostClipboard(to: runtime, completion: nil) }
         return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        discardComposition()
+        releaseHeldKeys()
+        discardQueuedInput()
+        return super.resignFirstResponder()
+    }
+}
+
+extension GuestDisplayView: NSTextInputClient {
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let text = Self.plainString(string)
+        clearMarkedState()
+        guard !text.isEmpty else { return }
+        if keyDownCommitted != nil {
+            keyDownCommitted? += text
+        } else if inputRuntime != nil {
+            // Candidate clicked with the mouse, Emoji & Symbols panel, dictation.
+            runQueuedActions(inputQueue.enqueueCommit(text))
+        }
+    }
+
+    override func doCommand(by selector: Selector) {
+        // Never super: NSResponder beeps for every unhandled Return / Delete. The key itself goes out as HID.
+        keyDownDidCommand = true
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let attributed = (string as? NSAttributedString) ?? NSAttributedString(string: Self.plainString(string))
+        let text = attributed.string
+        guard !text.isEmpty else {
+            let wasMarked = hasMarkedText()
+            clearMarkedState()
+            if wasMarked, let rt = inputRuntime, rt.imeState.available {
+                rt.guest.send(.imePreedit(text: "", cursorBegin: 0, cursorEnd: 0))
+            }
+            return
+        }
+        markedText = NSMutableAttributedString(attributedString: attributed)
+        let length = (text as NSString).length
+        let loc = selectedRange.location == NSNotFound ? length : min(selectedRange.location, length)
+        markedSelection = NSRange(location: loc, length: min(selectedRange.length, length - loc))
+        guard let rt = inputRuntime, rt.imeState.available else { return }
+        let (begin, end) = GuestIME.scalarOffsets(forUTF16Range: markedSelection, in: text)
+        rt.guest.send(.imePreedit(text: text, cursorBegin: begin, cursorEnd: end))
+    }
+
+    func unmarkText() {
+        guard hasMarkedText() else { return }
+        clearMarkedState()
+        sendIMEReset()
+    }
+
+    func selectedRange() -> NSRange {
+        hasMarkedText() ? markedSelection : NSRange(location: 0, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        hasMarkedText() ? NSRange(location: 0, length: markedText.length) : NSRange(location: NSNotFound, length: 0)
+    }
+
+    func hasMarkedText() -> Bool { markedText.length > 0 }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard hasMarkedText(), range.location != NSNotFound, range.location <= markedText.length else { return nil }
+        let clamped = NSRange(location: range.location, length: min(range.length, markedText.length - range.location))
+        actualRange?.pointee = clamped
+        return markedText.attributedSubstring(from: clamped)
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        [.underlineStyle, .markedClauseSegment]
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        // Never hand NSNotFound back before a composition: the Emoji panel and candidate window then lose the caret.
+        actualRange?.pointee = hasMarkedText() ? markedRange() : range
+        let fallback = caretAnchor ?? NSRect(x: 16, y: bounds.height / 2, width: 2, height: 20)
+        let st = runtime?.imeState ?? .inactive
+        let caret = st.available ? GuestIME.viewCaretRect(fromGuestPixelRect: (x: st.x, y: st.y, width: st.width, height: st.height),
+                                                          scale: window?.backingScaleFactor ?? 1, viewSize: bounds.size) : nil
+        let local = caret ?? fallback
+        guard let window else { return local }
+        return window.convertToScreen(convert(local, to: nil))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int { 0 }
+
+    private static func plainString(_ string: Any) -> String {
+        if let s = string as? String { return s }
+        if let a = string as? NSAttributedString { return a.string }
+        return ""
     }
 }

@@ -453,7 +453,7 @@ struct BrowserView: View {
                     }
                     .buttonStyle(.ccGhost)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("中文输入（⌘⇧I）")
+                    .help("页面内可直接输入中文；⌘⇧I 可打开独立输入条")
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 12).padding(.vertical, 5)
@@ -516,9 +516,9 @@ struct IMEBar: View {
                 .onSubmit {
                     let t = text.trimmingCharacters(in: .newlines)
                     text = ""
-                    model.sendIME(t)
+                    if t.isEmpty { model.closeIME() } else { model.sendIME(t) }
                 }
-                .onExitCommand { model.imeVisible = false }
+                .onExitCommand { model.closeIME() }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(width: 480)
