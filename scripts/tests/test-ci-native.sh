@@ -39,14 +39,24 @@ from pathlib import Path
 tool = Path(sys.argv[0]).name
 if tool == 'uname':
     print(os.environ.get('TEST_ARCH', 'arm64'))
-elif tool == 'cargo' or tool == 'swift':
+elif tool in ('cargo', 'rustup', 'swift'):
     with open(os.environ['TEST_CALLS'], 'a') as stream:
         stream.write(json.dumps([tool, *sys.argv[1:]]) + '\\n')
     if tool == 'cargo':
         assert os.environ.get('RUSTFLAGS') == '-D warnings'
         assert os.environ.get('CARGO_PROFILE_RELEASE_STRIP') == 'none'
-        assert 'CARGO_ENCODED_RUSTFLAGS' not in os.environ
-    else:
+        if 'aarch64-unknown-linux-musl' in sys.argv:
+            flags = os.environ['CARGO_ENCODED_RUSTFLAGS'].split(chr(31))
+            assert '-Dwarnings' in flags and '-Clinker=rust-lld' in flags
+            assert '--remap-path-prefix=' + os.environ['HOME'] + '=/build' in flags
+            assert '--remap-path-prefix=' + str(Path.cwd()) + '=/src' in flags
+            assert any(flag.endswith('/registry=/deps') for flag in flags)
+            assert os.environ['CCH_GUESTD_BUILD'] == os.environ['TEST_COMMIT']
+            assert sys.argv[sys.argv.index('--target-dir') + 1] == 'rust/target/linux'
+            assert sys.argv[sys.argv.index('-p') + 1] == 'cch-guestd'
+        else:
+            assert 'CARGO_ENCODED_RUSTFLAGS' not in os.environ
+    elif tool == 'swift':
         if sys.argv[1] == 'test' and sys.argv[sys.argv.index('--package-path') + 1] == 'app' and '--filter' not in sys.argv:
             path = Path(os.environ['CCH_CASE_SENSITIVE_ROOT'])
             (path / 'alias').write_text('lower')
@@ -62,10 +72,11 @@ elif tool == 'cargo' or tool == 'swift':
             print("Test Case '-[CCHouseKitTests.BaseInstallerTests testOfficialArchiveInstallsSparse]' passed (1.0 seconds).")
 ''')
     stub.chmod(0o755)
-    for tool in ('uname', 'cargo', 'swift'):
+    for tool in ('uname', 'cargo', 'rustup', 'swift'):
         (tools / tool).symlink_to(stub.name)
     env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', TEST_CALLS=str(log), TEST_MOUNTS=str(mounts),
-               CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='')
+               CARGO_ENCODED_RUSTFLAGS='ignored', CCH_APP_CACHE_HIT='', CCH_CLI_CACHE_HIT='',
+               TEST_COMMIT=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip())
     env.pop('CCH_GATEWAY_LIB_DIR', None)
     env.pop('CCH_NETHELPER', None)
     env.pop('CCH_CASE_SENSITIVE_ROOT', None)
@@ -87,16 +98,23 @@ elif tool == 'cargo' or tool == 'swift':
         assert '-warnings-as-errors' in call and '-fatal_warnings' in call
 
     cold = run('test')
-    assert [call[:2] for call in cold] == [['cargo', 'build'], ['cargo', 'test'], ['swift', 'test'], ['swift', 'test']]
-    assert all('--locked' in call and '--release' in call for call in cold[:2])
-    assert_swift(cold[2], 'app')
-    assert_swift(cold[3], 'cli')
+    rustup = [['rustup', 'component', 'add', 'clippy'], ['rustup', 'target', 'add', 'aarch64-unknown-linux-musl']]
+    assert cold[:2] == rustup
+    assert [call[:2] for call in cold[2:]] == [['cargo', 'build'], ['cargo', 'clippy'], ['cargo', 'test'],
+                                             ['cargo', 'clippy'], ['cargo', 'build'], ['swift', 'test'], ['swift', 'test']]
+    assert all('--locked' in call for call in cold[2:7])
+    assert all('--release' in cold[index] for index in (2, 4, 6))
+    assert all('--all-targets' in cold[index] and cold[index][-2:] == ['-D', 'warnings'] for index in (3, 5))
+    assert_swift(cold[-2], 'app')
+    assert_swift(cold[-1], 'cli')
     assert all('--skip-build' not in call for call in cold)
     warm = run('test', CCH_APP_CACHE_HIT='true', CCH_CLI_CACHE_HIT='false')
-    assert '--skip-build' in warm[2] and '--skip-build' not in warm[3]
+    assert '--skip-build' in warm[-2] and '--skip-build' not in warm[-1]
     latest = run('build', CCH_APP_CACHE_HIT='true')
-    assert [call[:2] for call in latest] == [['cargo', 'build'], ['swift', 'build'], ['swift', 'build']]
-    assert all('--configuration' in call and 'release' in call and '--skip-build' not in call for call in latest[1:])
+    assert latest[:2] == rustup
+    assert [call[:2] for call in latest[2:]] == [['cargo', 'build'], ['cargo', 'clippy'], ['cargo', 'build'],
+                                               ['swift', 'build'], ['swift', 'build']]
+    assert all('--configuration' in call and 'release' in call and '--skip-build' not in call for call in latest[-2:])
     archive = work / 'official.tar.zst'
     archive.touch()
     base_env = dict(CCH_OFFICIAL_BASE_ARCHIVE=str(archive), CCH_OFFICIAL_BASE_SHA256='d' * 64)
@@ -117,6 +135,6 @@ elif tool == 'cargo' or tool == 'swift':
     helper.chmod(0o600)
     assert run('app-base', expected=1, CCH_GATEWAY_LIB_DIR=str(rust), **base_env) == []
     assert run('test', expected=1, TEST_ARCH='x86_64') == []
-    assert len(run('test', expected=9, TEST_SWIFT_FAIL='1')) == 3
+    assert run('test', expected=9, TEST_SWIFT_FAIL='1') == cold[:-1]
 print('ci-native: lockfiles, strict warnings, exact cache hit, release builds, failures and numeric Xcode selection passed')
 PY

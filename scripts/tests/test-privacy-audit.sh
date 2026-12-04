@@ -167,5 +167,26 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'worktree:docs/BoundaryTests.swift:1: non-example-ipv4' in locations
     assert f'git:{shared_blob_commit}:docs/BoundaryTests.swift:1: non-example-ipv4' in locations
     assert 'app/Tests/BoundaryTests.swift:1: non-example-ipv4' not in locations
-print('privacy-audit: URI placeholders, exact test fixture exceptions, worktree scope, MIT, and history passed')
+    # The DMG staging tree contains the same guest resources, including non-executable ELF files.
+    app = root / 'payload/cchouse.app'
+    guest = app / 'Contents/Resources/guest'
+    guest.mkdir(parents=True)
+    elf = guest / 'cch-guestd'
+    build_paths = [values[0].encode(), b'/home/' + b'build-user/project',
+                   b'/build/' + b'.cargo/registry/src/dependency/lib.rs',
+                   b'/tmp/' + b'private-build/source.rs', b'/private/var/folders/' + b'xy/temp/source.rs']
+    for build_path in build_paths:
+        elf.write_bytes(b'\x7fELF\0' + build_path + b'\0')
+        result = run('--bundle', app)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert 'bundle strings:Contents/Resources/guest/cch-guestd:' in result.stdout
+        assert build_path.decode() not in result.stdout + result.stderr
+    elf.write_bytes(b'\x7fELF\0/src/cch-guestd/src/lib.rs\0/deps/dependency/lib.rs\0')
+    assert run('--bundle', app).returncode == 0
+    custom_home = '/Volumes/' + 'fixture-home'
+    elf.write_bytes(b'\x7fELF\0' + os.fsencode(custom_home) + b'/source.rs\0')
+    result = subprocess.run([scan, '--bundle', app], env=dict(env, HOME=custom_home), capture_output=True, text=True)
+    assert result.returncode == 1 and 'build-machine-path' in result.stdout, result
+    assert custom_home not in result.stdout + result.stderr
+print('privacy-audit: URI placeholders, exact test fixture exceptions, worktree scope, MIT, history, and guest ELF passed')
 PY

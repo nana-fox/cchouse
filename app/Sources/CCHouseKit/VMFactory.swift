@@ -21,6 +21,7 @@ enum VMFactory {
         var gatewayFD: Int32?
         var displayPixels: CGSize
         var consoleLog: URL
+        var guestBinDir: URL? = nil
     }
 
     struct IsolationError: Error, CustomStringConvertible {
@@ -108,6 +109,11 @@ enum VMFactory {
         let claude = VZVirtioFileSystemDeviceConfiguration(tag: claudeCacheTag)
         claude.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: i.paths.claudeCacheDir, readOnly: true))
         c.directorySharingDevices = [fs, claude]
+        if let guestBinDir = i.guestBinDir {
+            let guestBin = VZVirtioFileSystemDeviceConfiguration(tag: "cchbin")
+            guestBin.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: guestBinDir, readOnly: true))
+            c.directorySharingDevices.append(guestBin)
+        }
         if i.network == .hostDirect {
             let marker = i.paths.accountDir(id).appendingPathComponent(natMarkerDirectoryName, isDirectory: true)
             try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o500])

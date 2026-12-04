@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds build/cchouse.app (release, arm64): links the official Rust gateway, bundles the cch CLI,
-# cch-nethelper and a pinned, SHA-256-verified Xray into Contents/Resources/bin, ad-hoc signs with
+# cch-nethelper and a pinned, SHA-256-verified Xray into Contents/Resources/bin, puts the guest ELF
+# binaries in Contents/Resources/guest, ad-hoc signs with
 # com.apple.security.virtualization and verifies. Every missing or mismatched input is a hard error.
 #   Gateway lib + nethelper: $CCH_GATEWAY_LIB_DIR, default ../rust/target/release (cargo build --release in rust/).
 #   Xray: downloaded once into app/.cache/xray/ (or CCH_XRAY_ZIP=/path/to/the/pinned.zip), checked against XRAY_SHA256.
@@ -9,6 +10,9 @@ APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$APP_DIR/.." && pwd)"
 LIB_DIR="${CCH_GATEWAY_LIB_DIR:-$ROOT/rust/target/release}"
 case "$LIB_DIR" in /*) ;; *) LIB_DIR="$APP_DIR/$LIB_DIR" ;; esac
+GUEST_DIR="${CCH_GUESTD_DIR:-$ROOT/rust/target/linux/aarch64-unknown-linux-musl/release}"
+case "$GUEST_DIR" in /*) ;; *) GUEST_DIR="$APP_DIR/$GUEST_DIR" ;; esac
+guest_bins=(cch-guestd cch-open-url)
 
 XRAY_VERSION="v26.11.9"
 XRAY_ASSET="Xray-macos-arm64-v8a.zip"
@@ -35,9 +39,20 @@ if [ "${1:-}" = --release ]; then
   for artifact in "$LIB_DIR/libcch_gateway.a" "$LIB_DIR/cch-nethelper"; do
     [ ! -L "$artifact" ] && [ "$artifact" -nt "$marker" ] || die "stale Rust release artifact: $artifact"
   done
+  [ -n "${CCH_GUESTD_DIR:-}" ] || die 'release build requires an explicit musl guest artifact directory'
+  for guest_bin in "${guest_bins[@]}"; do
+    artifact="$GUEST_DIR/$guest_bin"
+    [ ! -L "$artifact" ] && [ "$artifact" -nt "$marker" ] || die "stale Rust release artifact: $artifact"
+  done
 elif [ "$#" -ne 0 ]; then
   die 'usage: build-app.sh [--release]'
 fi
+for guest_bin in "${guest_bins[@]}"; do
+  artifact="$GUEST_DIR/$guest_bin"
+  [ -f "$artifact" ] && [ ! -L "$artifact" ] && [ -x "$artifact" ] || die "missing guest executable: $artifact (run scripts/ci-native.sh build)"
+  kind="$(LC_ALL=C /usr/bin/file -b "$artifact")"
+  [[ "$kind" = 'ELF 64-bit'*'ARM aarch64'* && "$kind" = *'statically linked'* ]] || die "expected static ARM64 ELF: $artifact"
+done
 cmp -s "$CRATE_HDR" "$APP_DIR/Sources/CCHGatewayC/include/cch_gateway.h" \
   || die "Sources/CCHGatewayC/include/cch_gateway.h differs from rust/cch-gateway/include/cch_gateway.h — re-vendor it"
 
@@ -68,7 +83,7 @@ bash "$ROOT/scripts/check-release-test-hooks.sh" "$BIN/cchouse"
 
 OUT="$APP_DIR/build/cchouse.app"
 rm -rf "$OUT"
-mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin"
+mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin" "$OUT/Contents/Resources/guest"
 cp "$BIN/cchouse" "$OUT/Contents/MacOS/cchouse"
 cp "$APP_DIR/Resources/Info.plist" "$OUT/Contents/Info.plist"
 if [ "${1:-}" = --release ] && [ -n "${CCH_RELEASE_VERSION:-}" ]; then
@@ -78,6 +93,20 @@ fi
 /usr/bin/plutil -replace CCHXrayVersion -string "$XRAY_VERSION" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXraySHA256 -string "$XRAY_SHA256" "$OUT/Contents/Info.plist"
 cp "$APP_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
+for resource in runtime-manifest.json Packages.gz; do
+  if [ -f "$APP_DIR/Resources/$resource" ]; then
+    cp "$APP_DIR/Resources/$resource" "$OUT/Contents/Resources/"
+  fi
+done
+plist="$OUT/Contents/Info.plist"
+/usr/bin/plutil -replace CCHGuestBinChecksums -xml '<dict/>' "$plist"
+for guest_bin in "${guest_bins[@]}"; do
+  guest_out="$OUT/Contents/Resources/guest/$guest_bin"
+  install -m 0755 "$GUEST_DIR/$guest_bin" "$guest_out"
+  checksum="$(shasum -a 256 "$guest_out" | awk '{print $1}')"
+  /usr/bin/plutil -insert "CCHGuestBinChecksums.$guest_bin" -string "$checksum" "$plist"
+done
+/usr/bin/plutil -lint "$plist"
 # SwiftPM resource bundles (SwiftTerm) live next to the binary.
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$OUT/Contents/Resources/"; done
 

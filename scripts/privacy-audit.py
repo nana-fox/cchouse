@@ -55,6 +55,8 @@ SECRET_QUERY_FIELDS = {"token", "access_token", "api_key", "apikey", "client_sec
 SYMBOLIC_AUTHORITY = re.compile(r"(?:\\\([A-Za-z_]\w*\)@\\\(|\{[A-Za-z_]\w*\}@\{[A-Za-z_]\w*\})")
 FIXTURE_CATEGORIES = {"non-example-ipv4", "credential", "uri-credential"}
 EXECUTABLE_STRINGS = re.compile(rb"[\x20-\x7e\x80-\xff]{4,}")
+GUEST_BUILD_PATH = re.compile(rb"/(?:home|root|tmp|var/folders)/|/\.cargo/registry")
+HOST_HOME_PREFIX = os.fsencode(Path.home()).rstrip(b"/") + b"/"
 MACHO_MAGICS = {
     bytes.fromhex(magic) for magic in (
         "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca",
@@ -171,9 +173,13 @@ def has_uri_credentials(line):
     return False
 
 
-def categories(line, executable=False):
-    if any(user.lower() not in EXAMPLE_USERS for user in MAC_HOME.findall(line)):
+def categories(line, executable=False, guest_resource=False):
+    homes = MAC_HOME.findall(line)
+    if homes and (guest_resource or any(user.lower() not in EXAMPLE_USERS for user in homes)):
         yield "personal-home-path"
+    if guest_resource and (GUEST_BUILD_PATH.search(line)
+                           or (HOST_HOME_PREFIX != b"/" and HOST_HOME_PREFIX in line)):
+        yield "build-machine-path"
     if not executable and has_personal_email(line):
         yield "personal-email"
     if PRIVATE_KEY.search(line):
@@ -192,7 +198,7 @@ def git(*args, cwd=None):
     return subprocess.check_output(["git", *args], cwd=cwd)
 
 
-def hits(stream, fixture_path=None, *, executable=False):
+def hits(stream, fixture_path=None, *, executable=False, guest_resource=False):
     approvals = APPROVED_FIXTURES.get(fixture_path, {})
     for number, line in enumerate(stream, 1):
         approval = approvals.get(number)
@@ -201,7 +207,7 @@ def hits(stream, fixture_path=None, *, executable=False):
             kind, digest = approval
             if kind in FIXTURE_CATEGORIES and hashlib.sha256(line.rstrip(b"\r\n")).hexdigest() == digest:
                 allowed = kind
-        for category in categories(line, executable=executable):
+        for category in categories(line, executable=executable, guest_resource=guest_resource):
             if category != allowed:
                 yield number, category
 
@@ -274,25 +280,31 @@ def scan_bundle(root):
     for directory, dirs, files in os.walk(root, onerror=unreadable):
         for name in sorted(dirs + files):
             full = Path(directory) / name
-            path = os.fsencode(full.relative_to(root))
+            relative = full.relative_to(root)
+            path = os.fsencode(relative)
             mode = full.lstat().st_mode
             failures += report(((1, kind) for kind in categories(path)), path, "bundle path:")
+            guest_resource = any(parent.parts[-3:] == ("Contents", "Resources", "guest")
+                                 for parent in (*relative.parents, relative))
             if stat.S_ISLNK(mode):
                 failures += report(hits([os.fsencode(os.readlink(full))]), path, "bundle:")
-                if not full.resolve().is_relative_to(root):
+                if guest_resource:
+                    failures += report(((1, "guest-resource-symlink"),), path, "bundle:")
+                elif not full.resolve().is_relative_to(root):
                     failures += report(((1, "external-symlink"),), path, "bundle:")
             elif stat.S_ISREG(mode):
                 with full.open("rb") as stream:
                     header = stream.read(8192)
                     stream.seek(0)
-                    if full.suffix.lower() == ".plist" or header.startswith(b"bplist00"):
+                    if not guest_resource and (full.suffix.lower() == ".plist" or header.startswith(b"bplist00")):
                         failures += report(hits(plist_fields(plistlib.load(stream))), path, "bundle:")
-                    elif header and (header[:4] in MACHO_MAGICS or (mode & 0o111 and b"\0" in header)):
+                    elif header and (guest_resource or header[:4] in MACHO_MAGICS or (mode & 0o111 and b"\0" in header)):
                         # Scan literal host paths and credentials in executable strings. Embedded
                         # library contacts and service addresses are not bundle text resources.
                         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
                             strings = (match[0] for match in EXECUTABLE_STRINGS.finditer(data))
-                            failures += report(hits(strings, executable=True), path, "bundle strings:")
+                            failures += report(hits(strings, executable=True, guest_resource=guest_resource),
+                                               path, "bundle strings:")
                     elif header.startswith((b"\xff\xfe", b"\xfe\xff")):
                         text = stream.read().decode("utf-16").encode("utf-8")
                         failures += report(hits(text.split(b"\n")), path, "bundle:")

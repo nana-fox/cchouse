@@ -65,6 +65,8 @@ jobs:
           test -x "$DEVELOPER_DIR/usr/bin/xcodebuild"
           rustup toolchain install 1.93.1 --profile minimal
           rustup default 1.93.1
+          rustup component add clippy
+          rustup target add aarch64-unknown-linux-musl
           xcodebuild -version
           swift --version
           rustc --version

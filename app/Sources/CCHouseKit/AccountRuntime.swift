@@ -82,6 +82,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var isBindingFixedNode = false
     @Published private(set) var guiReady = false
     @Published private var guestStartup: GuestStartup = .waiting
+    @Published private(set) var guestBuild: String?
     @Published private(set) var claude: ClaudeStatus?
     @Published var lastError: String?
     @Published private(set) var externalSessions = 0
@@ -189,9 +190,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self.refreshClaudeStatus()
             self.guest.send(.ping) { [weak self] r in
                 guard case .success(let body) = r else { return }
-                self?.confirmGuestStartup(for: readyVM, desktopReady: body["gui_ready"]?.bool == true)
+                self?.confirmGuestPing(for: readyVM, body: body)
             }
         }
+    }
+
+    func confirmGuestPing(for instance: UUID, body: GuestChannel.Body) {
+        guard acceptsReadyVM(instance) else { return }
+        guestBuild = body["build"]?.string
+        confirmGuestStartup(for: instance, desktopReady: body["gui_ready"]?.bool == true)
     }
 
     /// A guestd reply confirms startup even while the desktop is still loading.
@@ -222,6 +229,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         if let completion { startWaiters[instance, default: []].append(completion) }
         bootedMode = mode
         guestStartup = .waiting
+        guestBuild = nil
         vmState = .starting
         pendingHostPath = nil
         netGate.open()
@@ -275,6 +283,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         lastError = nil
         do {
             config = try store.load(id, allowPendingUpgrade: owner?.kind == .upgrade)
+            let guestBinDir = try GuestBinStore.bundled(in: paths)?.prepareGuestBin()
             let mode = config.network
             var secret: ProxySecret?
             if mode == .fixedNode {
@@ -295,7 +304,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
-                                                 consoleLog: paths.logsDir(id).appendingPathComponent("console.log")))
+                                                 consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
+                                                 guestBinDir: guestBinDir))
             noteFolderRejections(built.rejected)
             folderPins = built.pins
             let machine = VZVirtualMachine(configuration: built.config)
@@ -546,6 +556,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         bootText = nil
         guiReady = false
         guestStartup = .waiting
+        guestBuild = nil
         // Per-boot network decisions never carry over: a new boot reconnects and re-checks the exit IP.
         holdForUser = false
         acceptIPChange = false
