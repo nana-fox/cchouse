@@ -2,6 +2,8 @@
 
 > 唯一真相层级：**L1 意图与冻结项（本文件）** > **L2 状态矩阵（`docs/ux/matrix/*.md|json`，由测试生成）** > **L3 真实渲染快照（`docs/ux/shots/*.png` 与 `docs/ux/preview.html`，由测试生成）**。
 > 原 `docs/design-demo.html` 已归档为历史概念稿，不再作为开发依据。
+>
+> **刷新节奏**：日常改动只维护 L2——改了规格就用 `CCH_UPDATE_GOLDEN=1 swift test --package-path app --filter UXMatrixTests` 更新 `matrix` golden，并随 PR 提交；普通 `swift test --package-path app` 会比对 golden，并做离屏布局检查。L3 的 PNG 快照与 `preview.html` 不必每个 PR 都更新，只在发版前或大交互改版时按需刷新（`CCH_UPDATE_SHOTS=1 swift test --package-path app --filter UXSnapshotTests`，再跑 `python3 scripts/gen-ux-preview.py`）。
 
 ---
 
@@ -79,9 +81,9 @@ flowchart TD
 
 检查遇到 GitHub 限流时，用户可以直接打开发布页。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
 
-## 4. 冻结默认项（`testFrozenDefaults` 机械锁定）
+## 4. 冻结默认项
 
-以下项目由作者拍板冻结，**AI 不得擅自修改**；如需变更必须经作者明确批准并同步更新本表与 `testFrozenDefaults`：
+以下项目由作者拍板冻结，**AI 不得擅自修改**；如需变更必须经作者明确批准并同步更新本表。`testFrozenDefaults` 机械锁定其中的安全与状态行为：默认 `fixedNode`、模式顺序、准备期间禁用新建，以及暂停后不自动续传。标题和按钮文案由 L2 `matrix` golden 锁定：
 
 | 冻结项 | 锁定值 |
 |---|---|
