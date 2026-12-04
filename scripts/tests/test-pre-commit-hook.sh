@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Test the local pre-commit hook guard against direct commits on main.
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HOOK_DIR="$ROOT/scripts/githooks"
@@ -12,6 +13,7 @@ REPO="$TMP/repo"
 git init -q -b main "$REPO"
 git -C "$REPO" config user.name "Test User"
 git -C "$REPO" config user.email "test@example.com"
+git -C "$REPO" config commit.gpgsign false
 git -C "$REPO" config core.hooksPath "$HOOK_DIR"
 
 echo "initial" > "$REPO/file.txt"
