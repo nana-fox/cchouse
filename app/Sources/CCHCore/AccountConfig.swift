@@ -33,6 +33,12 @@ public struct AccountConfig: Codable, Equatable, Sendable {
             self.mode = mode; self.proto = proto; self.endpointLabel = endpointLabel; self.keychainRef = keychainRef
         }
 
+        public static func pendingBinding(for id: AccountID) -> Proxy {
+            Proxy(mode: "pending", proto: "unconfigured", endpointLabel: "待配置节点", keychainRef: AccountConfig.keychainRef(for: id))
+        }
+
+        public var isPendingBinding: Bool { mode == "pending" }
+
         enum CodingKeys: String, CodingKey {
             case mode, proto = "protocol", endpointLabel = "endpoint_label", keychainRef = "keychain_ref"
         }

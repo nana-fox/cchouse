@@ -67,6 +67,10 @@ public enum GuestProtocol {
         case imePreedit(text: String, cursorBegin: Int, cursorEnd: Int, generation: UInt64)
         case imeCommit(String, generation: UInt64)
         case imeReset(generation: UInt64)
+        /// Quiesces Chromium (`cch-chromium` wrapper SIGSTOP + Chromium terminate) and returns a TTL lease.
+        case chromiumPause(ttlSecs: Int)
+        /// Releases a pause lease (`lease_token`) and resumes the `cch-chromium` wrapper via SIGCONT.
+        case chromiumResume(leaseToken: String)
 
         /// Per-request clamp: a burst larger than this is split by the sender.
         public static let scrollMax = 120 * 64
@@ -85,6 +89,8 @@ public enum GuestProtocol {
             case .imePreedit: return "ime_preedit"
             case .imeCommit: return "ime_commit"
             case .imeReset: return "ime_reset"
+            case .chromiumPause: return "chromium_pause"
+            case .chromiumResume: return "chromium_resume"
             }
         }
 
@@ -111,6 +117,8 @@ public enum GuestProtocol {
                 if t.contains("\0") { return "输入含有空字符" }
                 return nil
             case .imeReset(let g) where g == 0: return "输入焦点无效"
+            case .chromiumPause(let ttl) where ttl < 10 || ttl > 600: return "浏览器暂停租约时间必须在 10 到 600 秒之间"
+            case .chromiumResume(let token) where token.isEmpty || token.utf8.count > 128: return "浏览器恢复令牌无效"
             default: return nil
             }
         }
@@ -119,10 +127,6 @@ public enum GuestProtocol {
             var obj: [String: Any] = ["id": id, "op": op]
             switch self {
             case .clipboardSet(let t), .pasteText(let t): obj["text"] = t
-            case .imeCommit(let t, let g):
-                obj["text"] = t
-                obj["generation"] = g
-            case .imeReset(let g): obj["generation"] = g
             case .openURL(let u): obj["url"] = u
             case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
             case .syncTime(let t): obj["unix_secs"] = t
@@ -132,6 +136,12 @@ public enum GuestProtocol {
                 obj["cursor_begin"] = b
                 obj["cursor_end"] = e
                 obj["generation"] = g
+            case .imeCommit(let t, let g):
+                obj["text"] = t
+                obj["generation"] = g
+            case .imeReset(let g): obj["generation"] = g
+            case .chromiumPause(let ttl): obj["ttl_secs"] = ttl
+            case .chromiumResume(let token): obj["lease_token"] = token
             default: break
             }
             var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])

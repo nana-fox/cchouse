@@ -15,6 +15,7 @@ use tokio::{
 };
 
 use super::{
+    chromium_pause::DEFAULT_PAUSE_TTL_SECS,
     desktop::{Desktop, Geometry},
     ime::{ImeBridge, ImeState},
     scroll::ScrollDevice,
@@ -171,6 +172,16 @@ impl Control {
             }
             Operation::ImeReset { generation } => {
                 self.ime.reset(generation).await?;
+            }
+            Operation::ChromiumPause { ttl_secs } => {
+                return self
+                    .desktop
+                    .chromium_pause
+                    .pause(ttl_secs.unwrap_or(DEFAULT_PAUSE_TTL_SECS))
+                    .await;
+            }
+            Operation::ChromiumResume { lease_token } => {
+                self.desktop.chromium_pause.resume(&lease_token).await?;
             }
         }
         Ok(json!({}))

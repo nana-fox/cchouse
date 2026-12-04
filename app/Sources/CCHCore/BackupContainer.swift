@@ -339,6 +339,7 @@ public enum BackupContainer {
         chunkSize: Int = defaultChunkSize,
         iterations: UInt32 = defaultIterations,
         limits: Limits = Limits(),
+        isCancelled: (() -> Bool)? = nil,
         onProgress: ((UInt64, UInt64) -> Void)? = nil
     ) throws {
         let passphrase = normalizePassphrase(rawPassphrase)
@@ -424,6 +425,7 @@ public enum BackupContainer {
         let headerPrefix = makeHeaderPrefix(headerData: headerData)
         let headerHash = Data(SHA256.hash(data: headerPrefix))
         let masterKey = try deriveMasterKey(passphrase: passphrase, salt: salt, iterations: iterations)
+        if isCancelled?() == true { throw CancellationError() }
         let contentKey = deriveContentKey(masterKey: masterKey, headerHash: headerHash)
 
         // Write to an atomic 0600 sibling file, fsync, then rename over destinationURL.
@@ -452,6 +454,7 @@ public enum BackupContainer {
 
         func flushFullChunks() throws {
             while pending.count >= chunkSize {
+                if isCancelled?() == true { throw CancellationError() }
                 let slice = Data(pending.prefix(chunkSize))
                 pending.removeFirst(chunkSize)
                 let frame = try sealChunk(
@@ -488,6 +491,7 @@ public enum BackupContainer {
                 var segmentHasher = SHA256()
                 var ioBuf = [UInt8](repeating: 0, count: min(chunkSize, 262_144))
                 while remaining > 0 {
+                    if isCancelled?() == true { throw CancellationError() }
                     let want = Int(min(UInt64(ioBuf.count), remaining))
                     let n = ioBuf.withUnsafeMutableBytes { raw in
                         Darwin.read(fd, raw.baseAddress!, want)
@@ -509,6 +513,7 @@ public enum BackupContainer {
         }
 
         // Emit the final authenticated chunk (0 bytes if total was an exact multiple of chunkSize).
+        if isCancelled?() == true { throw CancellationError() }
         assert(pending.count < chunkSize)
         let finalFrame = try sealChunk(
             pending,
@@ -537,6 +542,7 @@ public enum BackupContainer {
         passphrase rawPassphrase: String,
         stagingDirectory: URL,
         limits: Limits = Limits(),
+        isCancelled: (() -> Bool)? = nil,
         onProgress: ((UInt64, UInt64) -> Void)? = nil
     ) throws -> Opened {
         let passphrase = normalizePassphrase(rawPassphrase)
@@ -593,6 +599,7 @@ public enum BackupContainer {
         let headerPrefix = makeHeaderPrefix(headerData: headerData)
         let headerHash = Data(SHA256.hash(data: headerPrefix))
         let masterKey = try deriveMasterKey(passphrase: passphrase, salt: salt, iterations: header.kdf.iterations)
+        if isCancelled?() == true { throw CancellationError() }
         let contentKey = deriveContentKey(masterKey: masterKey, headerHash: headerHash)
 
         try preparePrivateStagingDirectory(stagingDirectory)
@@ -615,6 +622,7 @@ public enum BackupContainer {
         }
 
         while let firstByte = lookahead {
+            if isCancelled?() == true { throw CancellationError() }
             var frameLenBytes = Data([firstByte])
             frameLenBytes.append(try readExact(3, from: inFD))
             let plainLen = Int(readBigEndianUInt32(frameLenBytes))

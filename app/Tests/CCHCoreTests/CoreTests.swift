@@ -201,6 +201,24 @@ final class GuestProtocolTests: XCTestCase {
         XCTAssertNotNil(GuestProtocol.Request.openURL("file:///etc/passwd").validate())
         XCTAssertNotNil(GuestProtocol.Request.openURL("javascript:alert(1)").validate())
         XCTAssertNil(GuestProtocol.Request.openURL("https://claude.ai/oauth/authorize?x=1").validate())
+        XCTAssertNil(GuestProtocol.Request.chromiumPause(ttlSecs: 120).validate())
+        XCTAssertNotNil(GuestProtocol.Request.chromiumPause(ttlSecs: 9).validate())
+        XCTAssertNotNil(GuestProtocol.Request.chromiumPause(ttlSecs: 601).validate())
+        XCTAssertNil(GuestProtocol.Request.chromiumResume(leaseToken: "abc123").validate())
+        XCTAssertNotNil(GuestProtocol.Request.chromiumResume(leaseToken: "").validate())
+        XCTAssertNotNil(GuestProtocol.Request.chromiumResume(leaseToken: String(repeating: "a", count: 129)).validate())
+    }
+
+    func testChromiumLeaseRequestLines() throws {
+        let pauseLine = try GuestProtocol.Request.chromiumPause(ttlSecs: 180).line(id: "p1")
+        let pauseObj = try XCTUnwrap(JSONSerialization.jsonObject(with: pauseLine.dropLast()) as? [String: Any])
+        XCTAssertEqual(pauseObj["op"] as? String, "chromium_pause")
+        XCTAssertEqual(pauseObj["ttl_secs"] as? Int, 180)
+
+        let resumeLine = try GuestProtocol.Request.chromiumResume(leaseToken: "deadbeef").line(id: "r1")
+        let resumeObj = try XCTUnwrap(JSONSerialization.jsonObject(with: resumeLine.dropLast()) as? [String: Any])
+        XCTAssertEqual(resumeObj["op"] as? String, "chromium_resume")
+        XCTAssertEqual(resumeObj["lease_token"] as? String, "deadbeef")
     }
 
     func testDecode() {

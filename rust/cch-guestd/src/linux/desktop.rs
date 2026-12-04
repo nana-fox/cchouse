@@ -7,6 +7,7 @@ use tokio::{
 };
 
 use super::{
+    chromium_pause::ChromiumPauseController,
     user::{GuestUser, Spawn, bounded_output},
     x11::Clipboard,
 };
@@ -21,6 +22,7 @@ pub(crate) use super::x11::Geometry;
 
 pub(crate) struct Desktop {
     pub(crate) user: Arc<GuestUser>,
+    pub(crate) chromium_pause: Arc<ChromiumPauseController>,
     clipboard: Clipboard,
     operation: Mutex<()>,
     pub(crate) events: broadcast::Sender<Value>,
@@ -29,11 +31,13 @@ pub(crate) struct Desktop {
 
 impl Desktop {
     pub(crate) fn new(user: Arc<GuestUser>) -> io::Result<Arc<Self>> {
+        let chromium_pause = ChromiumPauseController::new(Arc::clone(&user));
         let clipboard = Clipboard::new(user.display.clone(), user.xauthority.clone(), user.uid())?;
         let (events, _) = broadcast::channel(16);
         let (ready, _) = watch::channel(None);
         let desktop = Arc::new(Self {
             user,
+            chromium_pause,
             clipboard,
             operation: Mutex::new(()),
             events,
@@ -102,6 +106,9 @@ impl Desktop {
     }
 
     pub(crate) fn open_url(&self, url: &str) -> io::Result<()> {
+        if self.chromium_pause.is_paused() {
+            return Err(io::Error::other("browser_paused"));
+        }
         validate_url(url)?;
         let mut browser = self.user.command("/usr/bin/chromium", Spawn::default())?;
         let mut child = browser.arg(url).spawn()?;
