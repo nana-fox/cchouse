@@ -151,7 +151,15 @@ final class BaseSetup: ObservableObject {
                 succeeded = true
                 state = .idle
             } catch {
-                state = Task.isCancelled ? .idle : Self.failure(error)
+                if Task.isCancelled {
+                    state = .idle
+                } else {
+                    let failure = Self.failure(error)
+                    state = failure
+                    if case .failed(let message, let detail) = failure {
+                        NSLog("cchouse: runtime preparation failed: \(message) \(detail ?? "")")
+                    }
+                }
             }
             work = nil
             cancelling = false

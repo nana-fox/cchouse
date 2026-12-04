@@ -49,6 +49,10 @@ if home.name == "old":
     print("refusing data root", flush=True)
 else:
     assert not list(home.iterdir())
+    if os.getenv("FAIL_SETUP"):
+        print("cchouse: runtime preparation failed: fixture source unreachable", flush=True)
+        while True:
+            time.sleep(0.1)
     (home / "layout-version").write_text("3\n")
     base = home / "base"
     base.mkdir()
@@ -86,6 +90,7 @@ assert data["kind"] == "packaged-runtime-smoke"
 assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"}
 PY
 ! CHANGE_OLD=1 smoke evidence/changed-old.json
+! FAIL_SETUP=1 smoke evidence/setup-failed.json
 ! WRONG_CLAUDE=1 smoke evidence/wrong-claude.json
 ! CHANGE_IMAGE=1 smoke evidence/changed-image.json
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd

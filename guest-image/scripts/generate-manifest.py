@@ -171,8 +171,8 @@ def claude_code(version):
     return result
 
 
-def mirror(url):
-    return {"base_url": url, "allowed_hosts": [urlsplit(url).hostname]}
+def mirror(url, *redirect_hosts):
+    return {"base_url": url, "allowed_hosts": [urlsplit(url).hostname, *redirect_hosts]}
 
 
 def generate(args):
@@ -189,7 +189,10 @@ def generate(args):
         "manifest_version": args.manifest_version,
         "required_free_bytes": args.required_free_bytes,
         "mirrors": {
-            "debian_cloud": [mirror("https://cloud.debian.org/images/cloud/trixie/")],
+            "debian_cloud": [
+                mirror("https://cloud.debian.org/images/cloud/trixie/", "laotzu.ftp.acc.umu.se"),
+                mirror("https://laotzu.ftp.acc.umu.se/images/cloud/trixie/"),
+            ],
             "debian_main": [
                 mirror("https://mirrors.tuna.tsinghua.edu.cn/debian/"),
                 mirror("https://deb.debian.org/debian/"),

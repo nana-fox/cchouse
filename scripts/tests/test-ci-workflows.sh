@@ -38,7 +38,7 @@ cat >"$work/manifest.json" <<'JSON'
 {
   "debian_image": {"relative_path": "disk"},
   "mirrors": {
-    "debian_cloud": [{"base_url": "https://cloud.test/", "allowed_hosts": ["cloud.test"]}],
+    "debian_cloud": [{"base_url": "https://cloud.test/", "allowed_hosts": ["cloud.test", "cdn.test"]}],
     "debian_main": [{"base_url": "https://mirror.test/", "allowed_hosts": ["mirror.test"]}],
     "snapshot": {"base_url": "https://snapshot.test/archive", "timestamp": "20261204T000000Z",
                  "allowed_hosts": ["snapshot.test"]}
@@ -51,7 +51,8 @@ JSON
 cat >"$work/curl" <<'SH'
 #!/usr/bin/env bash
 case "${@: -1}" in
-  https://cloud.test/disk|https://claude.test/raw) printf '200\n' ;;
+  https://cloud.test/disk) printf '302\nhttps://cdn.test/disk' ;;
+  https://cdn.test/disk|https://claude.test/raw) printf '200\n' ;;
   https://mirror.test/pool/test.deb|https://claude.test/compressed) printf '404\n' ;;
   https://snapshot.test/archive/debian/20261204T000000Z/pool/test.deb)
     printf '%s\n' "${CCH_SNAPSHOT_CODE:-200}" ;;

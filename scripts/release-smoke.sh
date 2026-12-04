@@ -61,6 +61,10 @@ def await_launch(home, name, check, timeout):
         try:
             deadline = time.monotonic() + timeout
             while not check(log):
+                if name == "fresh":
+                    for line in log.read_text(errors="replace").splitlines():
+                        if "cchouse: runtime preparation failed:" in line:
+                            sys.exit(line.partition("cchouse: ")[2])
                 if process.poll() is not None or time.monotonic() >= deadline:
                     sys.exit(f"release-smoke: {name} did not reach its expected state")
                 time.sleep(0.25)

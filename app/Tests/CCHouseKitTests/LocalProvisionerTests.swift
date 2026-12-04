@@ -31,6 +31,10 @@ final class LocalProvisionerTests: XCTestCase {
         let packages = try Data(contentsOf: resources.appendingPathComponent(manifest.packagesIndex.resource))
         XCTAssertEqual(digest(packages), manifest.packagesIndex.sha256)
         XCTAssertEqual(manifest.mirrors.snapshot.maxConcurrency, 2)
+        let cloud = try XCTUnwrap(manifest.mirrors.debianCloud.first { $0.baseURL.host == "cloud.debian.org" })
+        let direct = try XCTUnwrap(manifest.mirrors.debianCloud.first { $0.baseURL.host == "laotzu.ftp.acc.umu.se" })
+        XCTAssertTrue(cloud.allowedHosts.contains("laotzu.ftp.acc.umu.se"))
+        XCTAssertEqual(direct.baseURL.path, cloud.baseURL.path)
         XCTAssertTrue(Set(manifest.debPackages.map(\.name)).isSuperset(of: [
             "ibus", "ibus-gtk3", "gir1.2-ibus-1.0", "python3-gi", "dbus",
         ]))
