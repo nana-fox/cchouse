@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 装完怎么用？（3 步上手）
 
 ### 第 1 步：准备运行环境（仅第一次）
-第一次打开 **cchouse**，主页面显示 **正在准备 cchouse**，自动下载并校验运行环境（约 577 MB），然后通过 Mac 的网络准备 Claude Code。所有账号共用已准备的底包和宿主 Claude Code 只读缓存。准备期间等进度完成即可。如果下载中断，可在同一页面重试。
+第一次打开 **cchouse**，主页面显示 **正在准备 cchouse**，自动下载并校验运行环境（约 578 MiB / 606 MB），然后通过 Mac 的网络准备 Claude Code。所有账号共用已准备的底包和宿主 Claude Code 只读缓存。准备期间等进度完成即可。如果下载中断，可在同一页面重试。
 
 ### 第 2 步：新建账号
 给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
@@ -73,7 +73,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 常见疑问
 
 **Q：占多少硬盘空间？**
-- 共享运行环境下载约 **577 MB**（解压后约 1.5–2 GB）。
+- 共享运行环境下载约 **578 MiB（约 606 MB）**（解压后约 1.5–2 GB）。
 - 每多建一个账号采用 Mac 原生克隆技术，不会重复占满几 GB，只占该账号新增文件的空间。随时可在 **偏好设置（`⌘,`）** 里查看空间占用。
 
 **Q：以后升级新版本，旧账号会丢吗？**

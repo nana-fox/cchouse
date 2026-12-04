@@ -141,12 +141,12 @@ final class OfficialBaseTrustTests: XCTestCase {
         XCTAssertEqual(st.st_ino, diskInode, "existing base disk inode changed", file: file, line: line)
     }
 
-    // MARK: 0. The shipped pin (official v0.1.5) is what a release build downloads
+    // MARK: 0. The shipped pin (official v0.1.8-base) is what a release build downloads
 
-    func testShippedOfficialPinIsV015AndReadyToDownload() throws {
+    func testShippedOfficialPinIsReadyToDownload() throws {
         XCTAssertEqual(OfficialBaseFixture.url,
-                       "https://github.com/nana-fox/cchouse/releases/download/v0.1.5/cchouse-base-v0.1.5-arm64.tar.zst")
-        XCTAssertEqual(OfficialBaseFixture.sha256, "5f12a66aa70fc897784c6f69d591bfc92be597633129554a3068b34046a227c9")
+                       "https://github.com/nana-fox/cchouse/releases/download/v0.1.8-base/cchouse-base-v0.1.8-base-arm64.tar.zst")
+        XCTAssertEqual(OfficialBaseFixture.sha256, "8bf8a2b6ea2ca3d6e32414d7c0a386315be9a0c0ed9fe27233fc411e4ba10175")
         let setup = BaseSetup(store: AccountStore(paths: CCHPaths(root: makeRoot("shipped"))),
                               officialURL: OfficialBaseFixture.url, officialSHA256: OfficialBaseFixture.sha256,
                               officialSizeMB: OfficialBaseFixture.sizeMB) { _ in }
