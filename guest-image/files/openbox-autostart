@@ -4,4 +4,15 @@ xset s off -dpms
 setxkbmap -option altwin:ctrl_win
 /usr/local/bin/cch-resize-watch >/tmp/cch-resize.log 2>&1 &
 /usr/local/bin/cch-set-display-scale --serve &
-/usr/local/bin/cch-chromium >/tmp/cch-chromium.log 2>&1 &
+ime_session=/mnt/cchbin/cch-ime-session
+if [ ! -x "$ime_session" ]; then
+  ime_session=$(command -v cch-ime-session || true)
+fi
+if [ ! -x "$ime_session" ]; then
+  ime_session=/usr/local/bin/cch-ime-session
+fi
+if [ -x "$ime_session" ]; then
+  "$ime_session" /usr/local/bin/cch-chromium >/tmp/cch-chromium.log 2>&1 &
+else
+  /usr/local/bin/cch-chromium >/tmp/cch-chromium.log 2>&1 &
+fi

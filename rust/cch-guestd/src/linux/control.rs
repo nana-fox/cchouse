@@ -16,6 +16,7 @@ use tokio::{
 
 use super::{
     desktop::{Desktop, Geometry},
+    ime::{ImeBridge, ImeState},
     scroll::ScrollDevice,
     user::{GuestUser, Spawn, bounded_output},
 };
@@ -28,14 +29,20 @@ use crate::{
 
 pub(crate) struct Control {
     desktop: Arc<Desktop>,
+    ime: Arc<ImeBridge>,
     started: Instant,
     scroll: Mutex<Option<ScrollDevice>>,
 }
 
 impl Control {
     pub(crate) fn new(user: Arc<GuestUser>) -> io::Result<Self> {
+        let ime = Arc::new(ImeBridge::new(
+            user.home.join(".cache/cchouse-ime/ime.sock"),
+            user.uid(),
+        ));
         Ok(Self {
             desktop: Desktop::new(user)?,
+            ime,
             started: Instant::now(),
             scroll: Mutex::new(ScrollDevice::open().ok()),
         })
@@ -52,6 +59,7 @@ impl Control {
             rx,
             self.desktop.events.subscribe(),
             self.desktop.ready.subscribe(),
+            self.ime.state(),
         ));
         tokio::select! {
             result = self.requests(BufReader::new(reader), responses) => {
@@ -100,10 +108,12 @@ impl Control {
     }
 
     async fn operation(&self, operation: Operation) -> io::Result<Value> {
+        operation.validate()?;
         match operation {
             Operation::Ping => {
                 return Ok(ping(
                     self.desktop.ready.borrow().is_some(),
+                    self.ime.is_available(),
                     self.started.elapsed().as_millis() as u64,
                 ));
             }
@@ -146,6 +156,19 @@ impl Control {
                 .map_err(io::Error::other)??;
             }
             Operation::ClaudeStatus => return Ok(claude_status(&self.desktop.user).await),
+            Operation::ImePreedit {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                self.ime.preedit(&text, cursor_begin, cursor_end).await?;
+            }
+            Operation::ImeCommit { text } => {
+                self.ime.commit(&text).await?;
+            }
+            Operation::ImeReset => {
+                self.ime.reset().await?;
+            }
         }
         Ok(json!({}))
     }
@@ -198,10 +221,15 @@ async fn write_output<W: AsyncWrite + Unpin>(
     mut responses: mpsc::Receiver<Vec<u8>>,
     mut events: broadcast::Receiver<Value>,
     mut ready: watch::Receiver<Option<Geometry>>,
+    mut ime_state: watch::Receiver<ImeState>,
 ) -> io::Result<()> {
     let initial = *ready.borrow_and_update();
     if let Some(geometry) = initial {
         write_geometry(&mut writer, geometry).await?;
+    }
+    let initial_ime = *ime_state.borrow_and_update();
+    if initial_ime.available {
+        write_ime_state(&mut writer, initial_ime).await?;
     }
     loop {
         tokio::select! {
@@ -216,6 +244,11 @@ async fn write_output<W: AsyncWrite + Unpin>(
                 if let Some(geometry) = geometry {
                     write_geometry(&mut writer, geometry).await?;
                 }
+            }
+            change = ime_state.changed() => {
+                if change.is_err() { return Ok(()); }
+                let state = *ime_state.borrow_and_update();
+                write_ime_state(&mut writer, state).await?;
             }
             event = events.recv() => match event {
                 Ok(value) => writer.write_all(&line(&value, MAX_LINE)?).await?,
@@ -236,6 +269,15 @@ async fn write_geometry(
             MAX_LINE,
         )?)
         .await
+}
+
+async fn write_ime_state(
+    writer: &mut (impl AsyncWrite + Unpin),
+    state: ImeState,
+) -> io::Result<()> {
+    let mut event = json!(state);
+    event["event"] = json!("ime_state");
+    writer.write_all(&line(&event, MAX_LINE)?).await
 }
 
 pub(crate) fn bind_open_url(user: &GuestUser) -> io::Result<UnixListener> {
@@ -318,11 +360,12 @@ async fn read_auth_command(user: &GuestUser) -> Option<Value> {
     serde_json::from_slice(&text).ok()
 }
 
-fn ping(gui_ready: bool, uptime_ms: u64) -> Value {
+fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": option_env!("CCH_GUESTD_BUILD").unwrap_or("dev"),
         "gui_ready": gui_ready,
+        "ime_bridge": ime_bridge,
         "uptime_ms": uptime_ms,
     })
 }
@@ -346,13 +389,63 @@ mod tests {
 
     #[test]
     fn ping_reports_the_compile_time_build_or_dev() {
-        let response = ping(true, 42);
+        let response = ping(true, true, 42);
         assert_eq!(
             response["build"],
             option_env!("CCH_GUESTD_BUILD").unwrap_or("dev")
         );
         assert_eq!(response["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(response["gui_ready"], true);
+        assert_eq!(response["ime_bridge"], true);
         assert_eq!(response["uptime_ms"], 42);
+    }
+
+    #[tokio::test]
+    async fn control_output_sends_initial_ime_state_and_disconnect() {
+        let (writer, reader) = tokio::io::duplex(512);
+        let (responses, response_rx) = mpsc::channel(1);
+        let (_events, event_rx) = broadcast::channel(1);
+        let (_ready, ready_rx) = watch::channel(None);
+        let initial = ImeState {
+            available: true,
+            active: true,
+            x: 420,
+            y: 680,
+            width: 2,
+            height: 20,
+            ..ImeState::default()
+        };
+        let (ime, ime_rx) = watch::channel(initial);
+        let output = tokio::spawn(write_output(
+            writer,
+            response_rx,
+            event_rx,
+            ready_rx,
+            ime_rx,
+        ));
+        let mut reader = BufReader::new(reader);
+        let mut buffer = Vec::new();
+
+        timeout(Duration::from_secs(2), async {
+            assert!(read_line(&mut reader, &mut buffer, MAX_LINE).await.unwrap());
+            let event: Value = serde_json::from_slice(&buffer).unwrap();
+            assert_eq!(event["event"], "ime_state");
+            assert!(event.get("id").is_none());
+            assert_eq!(serde_json::from_value::<ImeState>(event).unwrap(), initial);
+
+            ime.send_replace(ImeState::default());
+            assert!(read_line(&mut reader, &mut buffer, MAX_LINE).await.unwrap());
+            let event: Value = serde_json::from_slice(&buffer).unwrap();
+            assert_eq!(event["event"], "ime_state");
+            assert_eq!(
+                serde_json::from_value::<ImeState>(event).unwrap(),
+                ImeState::default()
+            );
+
+            drop(responses);
+            output.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 }
