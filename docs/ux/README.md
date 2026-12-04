@@ -95,6 +95,10 @@ GitHub Actions 的渲染环境标识变化时，记录标识并继续精确比�
 
 启用 CLI 后，账号菜单的「复制命令」显示并复制 `cch attach <账号 ID>`。账号 ID 与子命令重名时，命令也会打开当前账号的终端。[CLI 启用态快照](shots/account-menu-copy-command.png)
 
+### 检查 App 更新
+
+检查遇到 GitHub 限流时，用户可以直接打开发布页。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
+
 ## 4. 冻结默认项（`testFrozenDefaults` 机械锁定）
 
 以下项目由作者拍板冻结，**AI 不得擅自修改**；如需变更必须经作者明确批准并同步更新本表与 `testFrozenDefaults`：

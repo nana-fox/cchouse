@@ -444,6 +444,15 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
+    func testRenderPreferencesUpdateRateLimited() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        try shot("preferences-update-rate-limited",
+                 PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
+                                  previewUpdate: .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60)),
+                 model: model)
+    }
+
     func testRenderAccountMenuCopyCommand() throws {
         var config = fixtureAccount()
         config.id = AccountID("claude")!

@@ -14,11 +14,63 @@ final class V014MaintenanceTests: XCTestCase {
     }
 
     func testOtherForbiddenResponsesStillFail() throws {
-        for headers in [[:], ["X-RateLimit-Remaining": "1"], ["X-RateLimit-Remaining": "00"]] {
-            let state = UpdateChecker.evaluateResponse(nil, response: try response(403, headers: headers),
+        for headers in [[:], ["X-RateLimit-Remaining": "1"], ["X-RateLimit-Remaining": "00"],
+                        ["Retry-After": "invalid"], ["Retry-After": "-60"], ["Retry-After": "+60"],
+                        ["X-RateLimit-Reset": "1796342460"]] {
+            let body = Data(#"{"message":"Resource not accessible"}"#.utf8)
+            let state = UpdateChecker.evaluateResponse(body, response: try response(403, headers: headers),
                                                        error: nil, current: "0.1.4")
             XCTAssertEqual(state, .failed("检查失败：GitHub 返回 HTTP 403"))
         }
+    }
+
+    func testTooManyRequestsIsRateLimitedRegardlessOfHeaders() throws {
+        let fixtures: [([String: String], Int?)] = [
+            (["X-RateLimit-Remaining": "0"], nil), (["Retry-After": "60"], 60), ([:], nil)
+        ]
+        for (headers, seconds) in fixtures {
+            let state = UpdateChecker.evaluateResponse(nil, response: try response(429, headers: headers),
+                                                       error: nil, current: "0.1.4")
+            XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers)")
+        }
+    }
+
+    func testForbiddenWithRetryAfterOrExplicitBodyIsRateLimited() throws {
+        let secondary = #"{"message":"You have exceeded a secondary rate limit."}"#
+        let fixtures: [([String: String], String, Int?)] = [
+            (["Retry-After": "60"], "Forbidden", 60),
+            (["Retry-After": "0"], "Forbidden", nil),
+            (["X-RateLimit-Remaining": "59"], secondary, nil),
+            ([:], #"{"message":"You have triggered an Abuse Detection mechanism."}"#, nil),
+            (["Retry-After": "60"], secondary, 60)
+        ]
+        for (headers, body, seconds) in fixtures {
+            let state = UpdateChecker.evaluateResponse(Data(body.utf8), response: try response(403, headers: headers),
+                                                       error: nil, current: "0.1.4")
+            XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers) \(body)")
+        }
+    }
+
+    func testRetryAfterHTTPDateAndResetPrecedence() throws {
+        let now = Date(timeIntervalSince1970: 1_796_342_400.5) // 2026-12-04 00:00:00.5 UTC
+        let fixtures: [([String: String], Int?)] = [
+            (["Retry-After": "Fri, 04 Dec 2026 00:01:30 GMT", "X-RateLimit-Reset": "1796342460"], 90),
+            (["Retry-After": "Fri, 04 Dec 2026 00:00:00 GMT"], nil),
+            (["Retry-After": "Fri, 04 Dec 2026 00:01:30 GMT invalid"], nil),
+            (["Retry-After": "invalid", "X-RateLimit-Reset": "1796342460"], nil),
+            (["X-RateLimit-Reset": "1796342460"], 60),
+            (["X-RateLimit-Reset": "1796342400"], nil),
+            (["X-RateLimit-Reset": "invalid"], nil),
+            (["X-RateLimit-Reset": "9999999999"], nil)
+        ]
+        for (headers, seconds) in fixtures {
+            let state = UpdateChecker.evaluateResponse(nil, response: try response(429, headers: headers),
+                                                       error: nil, current: "0.1.4", now: now)
+            XCTAssertEqual(state, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: seconds), "\(headers)")
+        }
+        let dated = try response(403, headers: ["Retry-After": "Fri, 04 Dec 2026 00:01:30 GMT"])
+        XCTAssertEqual(UpdateChecker.evaluateResponse(nil, response: dated, error: nil, current: "0.1.4", now: now),
+                       .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 90))
     }
 
     func testDecodesOfficialIssueURLWithVersionFieldsAndZIPInstructions() throws {

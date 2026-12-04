@@ -702,6 +702,7 @@ struct PreferencesSheet: View {
     @ObservedObject var setup: BaseSetup
     /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
     @ObservedObject var claudeCache: ClaudeCache
+    var previewUpdate: UpdateChecker.State? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -769,7 +770,10 @@ struct PreferencesSheet: View {
         case .available(let v, _): return "新版本 \(v)"
         case .checking: return "正在检查…"
         case .upToDate: return "\(current) · 已是最新"
-        case .rateLimited: return "检查次数用完"
+        case .rateLimited(_, let seconds):
+            guard let seconds, seconds > 0 else { return "检查次数用完" }
+            let wait = seconds < 60 ? "\(seconds) 秒" : "\((seconds - 1) / 60 + 1) 分钟"
+            return "检查受限，请约 \(wait)后再试"
         case .failed(let msg): return msg
         case .idle: return "当前 \(current)"
         }
@@ -810,7 +814,7 @@ struct PreferencesSheet: View {
     }
 
     @ViewBuilder private var updateRow: some View {
-        let state = model.maintenance.update
+        let state = previewUpdate ?? model.maintenance.update
         row("检查更新", Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
             switch state {
             case .available(_, let page):
@@ -819,8 +823,7 @@ struct PreferencesSheet: View {
                 ProgressView().controlSize(.small)
             case .upToDate:
                 Button("检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            case .rateLimited(let page):
-                // Issue #9: GitHub's anonymous API quota is used up; the release page needs no quota.
+            case .rateLimited(let page, _):
                 Button("发布页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
             case .failed:
                 Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)

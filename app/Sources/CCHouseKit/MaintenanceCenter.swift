@@ -133,7 +133,7 @@ enum UpdateChecker {
         case idle, checking
         case upToDate(String)
         case available(version: String, page: URL)
-        case rateLimited(URL)
+        case rateLimited(URL, retryAfterSeconds: Int? = nil)
         case failed(String)
     }
 
@@ -153,11 +153,18 @@ enum UpdateChecker {
         }.resume()
     }
 
-    static func evaluateResponse(_ data: Data?, response: URLResponse?, error: Error?, current: String) -> State {
+    static func evaluateResponse(_ data: Data?, response: URLResponse?, error: Error?, current: String,
+                                 now: Date = Date()) -> State {
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
-        if code == 403, http?.value(forHTTPHeaderField: "x-ratelimit-remaining") == "0" {
-            return .rateLimited(Self.releasesPageURL)
+        if let http, code == 429 || code == 403 {
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+            let delay = retryAfter.flatMap { retryDelay($0, now: now) }
+            if code == 429 || http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
+                || delay != nil || reportsSecondaryLimit(data) {
+                let wait = retryAfter == nil ? resetDelay(http, now: now) : delay
+                return .rateLimited(releasesPageURL, retryAfterSeconds: wait.flatMap { $0 > 0 ? $0 : nil })
+            }
         }
         if let error { return .failed("检查失败：\(error.localizedDescription)") }
         guard code == 200, let data else {
@@ -165,6 +172,31 @@ enum UpdateChecker {
             return .failed("检查失败：\(reason)")
         }
         return evaluate(data, current: current)
+    }
+
+    private static func reportsSecondaryLimit(_ data: Data?) -> Bool {
+        guard let data, let body = String(data: data, encoding: .utf8)?.lowercased() else { return false }
+        return body.contains("secondary rate limit") || body.contains("abuse detection")
+    }
+
+    private static func retryDelay(_ header: String, now: Date) -> Int? {
+        let value = header.trimmingCharacters(in: .whitespaces)
+        if value.utf8.allSatisfy({ (48...57).contains($0) }) { return Int(value) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        guard let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
+        return Int(exactly: max(0, date.timeIntervalSince(now).rounded(.up)))
+    }
+
+    private static func resetDelay(_ response: HTTPURLResponse, now: Date) -> Int? {
+        guard let value = response.value(forHTTPHeaderField: "X-RateLimit-Reset")?.trimmingCharacters(in: .whitespaces),
+              let timestamp = Int(value), timestamp > 0 else { return nil }
+        let seconds = (Double(timestamp) - now.timeIntervalSince1970).rounded(.up)
+        // GitHub's regular quota resets hourly. Discard implausible reset timestamps.
+        guard seconds > 0, seconds <= 24 * 60 * 60 else { return nil }
+        return Int(seconds)
     }
 
     /// `tag_name` vs the running version; the page link is only ever this repository's release page.
