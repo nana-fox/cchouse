@@ -1,0 +1,313 @@
+import CryptoKit
+import Darwin
+import Foundation
+import XCTest
+@testable import CCHCore
+
+final class BackupContainerTests: XCTestCase {
+    private var tmpRoot: URL!
+
+    override func setUpWithError() throws {
+        tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cch-backup-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tmpRoot {
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
+    }
+
+    private func sampleManifest(
+        network: NetworkMode = .fixedNode,
+        fixedLocked: Bool = true
+    ) -> BackupManifest {
+        BackupManifest(
+            source: .init(appVersion: "0.1.9", chromiumVersion: "131.0.6778.204", chromiumMajor: 131),
+            account: .init(
+                suggestedID: AccountID("work-01")!,
+                displayName: "Work Account",
+                cpus: 4,
+                memoryMiB: 4096,
+                network: network,
+                fixedNodeLocked: fixedLocked,
+                clipboardSync: true,
+                sharedFolderNames: ["demo-repo"]
+            ),
+            contents: .init(hasProxySecret: false, hasClaudeState: false, hasBrowserState: false)
+        )
+    }
+
+    private func makeFile(_ name: String, data: Data) throws -> URL {
+        let url = tmpRoot.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    private func posixMode(_ url: URL) throws -> mode_t {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return st.st_mode & 0o7777
+    }
+
+    func testRoundTripWithSecretAndArchives() throws {
+        let claudeBytes = Data((0..<90_000).map { UInt8($0 & 0xFF) })
+        let browserBytes = Data((0..<110_000).map { UInt8(($0 * 7) & 0xFF) })
+        let claudeURL = try makeFile("claude-in.tgz", data: claudeBytes)
+        let browserURL = try makeFile("browser-in.tgz", data: browserBytes)
+        // Use RFC 5737 documentation IP and placeholder label so privacy-audit passes cleanly.
+        let secret = ProxySecret(exit: "socks5://192.0.2.10:1080#placeholder-exit")
+        let backupURL = tmpRoot.appendingPathComponent("account.cchbackup")
+        let stagingDir = tmpRoot.appendingPathComponent("staging", isDirectory: true)
+
+        var sealUpdates: [(UInt64, UInt64)] = []
+        try BackupContainer.seal(
+            manifest: sampleManifest(),
+            secret: secret,
+            claudeArchiveURL: claudeURL,
+            browserArchiveURL: browserURL,
+            passphrase: "correct-horse-battery",
+            to: backupURL,
+            chunkSize: BackupContainer.minChunkSize,
+            onProgress: { done, total in sealUpdates.append((done, total)) }
+        )
+
+        XCTAssertEqual(try posixMode(backupURL), 0o600)
+        XCTAssertFalse(sealUpdates.isEmpty)
+        XCTAssertEqual(sealUpdates.last?.0, sealUpdates.last?.1)
+
+        var openUpdates: [(UInt64, UInt64)] = []
+        let opened = try BackupContainer.open(
+            at: backupURL,
+            passphrase: "correct-horse-battery",
+            stagingDirectory: stagingDir,
+            onProgress: { done, total in openUpdates.append((done, total)) }
+        )
+
+        XCTAssertEqual(try posixMode(stagingDir), 0o700)
+        let resourceValues = try stagingDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
+
+        XCTAssertEqual(opened.secret, secret)
+        XCTAssertEqual(opened.manifest.account.suggestedID, AccountID("work-01")!)
+        XCTAssertEqual(opened.manifest.account.sharedFolderNames, ["demo-repo"])
+        XCTAssertTrue(opened.manifest.contents.hasProxySecret)
+        XCTAssertTrue(opened.manifest.contents.hasClaudeState)
+        XCTAssertTrue(opened.manifest.contents.hasBrowserState)
+
+        let outClaude = try XCTUnwrap(opened.claudeArchiveURL)
+        let outBrowser = try XCTUnwrap(opened.browserArchiveURL)
+        XCTAssertEqual(try posixMode(outClaude), 0o600)
+        XCTAssertEqual(try posixMode(outBrowser), 0o600)
+        XCTAssertEqual(try Data(contentsOf: outClaude), claudeBytes)
+        XCTAssertEqual(try Data(contentsOf: outBrowser), browserBytes)
+
+        // Ensure manifest.json and secret.json are never materialized in stagingDir.
+        let stagingFiles = try FileManager.default.contentsOfDirectory(atPath: stagingDir.path)
+        XCTAssertEqual(Set(stagingFiles), ["claude-home.tgz", "chromium-profile.tgz"])
+        XCTAssertFalse(openUpdates.isEmpty)
+        XCTAssertEqual(openUpdates.last?.0, openUpdates.last?.1)
+    }
+
+    func testPassphraseNormalizationAndValidation() throws {
+        let backupURL = tmpRoot.appendingPathComponent("nfc.cchbackup")
+        let stagingDir = tmpRoot.appendingPathComponent("staging-nfc", isDirectory: true)
+        let nfdPass = "cafe\u{0301}-pass-123"
+        let nfcPass = "caf\u{00E9}-pass-123"
+
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: nil,
+            browserArchiveURL: nil,
+            passphrase: nfdPass,
+            to: backupURL,
+            chunkSize: BackupContainer.minChunkSize
+        )
+
+        let opened = try BackupContainer.open(
+            at: backupURL,
+            passphrase: nfcPass,
+            stagingDirectory: stagingDir
+        )
+        XCTAssertNil(opened.secret)
+        XCTAssertEqual(opened.manifest.account.network, .offline)
+
+        XCTAssertThrowsError(try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: nil,
+            browserArchiveURL: nil,
+            passphrase: "short",
+            to: tmpRoot.appendingPathComponent("short.cchbackup")
+        )) { err in
+            XCTAssertEqual(err as? BackupContainer.Error, .passphraseTooShort(minimum: 8))
+        }
+
+        let g1 = try BackupContainer.generateRecoveryPassphrase()
+        let g2 = try BackupContainer.generateRecoveryPassphrase()
+        XCTAssertNotEqual(g1, g2)
+        XCTAssertEqual(g1.split(separator: "-").count, 6)
+        XCTAssertEqual(g1.count, 29)
+    }
+
+    func testExactChunkMultipleUsesEmptyFinalChunkAndRoundTrips() throws {
+        // Construct an archive whose TLV payload ends on an exact chunkSize boundary.
+        let chunkSize = BackupContainer.minChunkSize // 65536
+        let claudeProbeURL = try makeFile("probe.tgz", data: Data(repeating: 0xAA, count: 1))
+        let probeBackup = tmpRoot.appendingPathComponent("probe.cchbackup")
+        let probeStage = tmpRoot.appendingPathComponent("probe-stage", isDirectory: true)
+
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: claudeProbeURL,
+            browserArchiveURL: nil,
+            passphrase: "exact-boundary-pass",
+            to: probeBackup,
+            chunkSize: chunkSize
+        )
+        let probeOpen = try BackupContainer.open(at: probeBackup, passphrase: "exact-boundary-pass", stagingDirectory: probeStage)
+        let manifestBytes = try JSONEncoder().encode(probeOpen.manifest)
+        // TLV overhead = (5 + manifestBytes.count) + (5 + archiveLen) -> pick archiveLen so sum == 2 * chunkSize
+        // Wait: encoded manifest has fixed sha256 string length (64 hex chars), so length is identical for any data!
+        let overhead = 5 + manifestBytes.count + 5
+        let exactArchiveLen = (2 * chunkSize) - overhead
+        XCTAssertGreaterThan(exactArchiveLen, 0)
+
+        let exactPayload = Data((0..<exactArchiveLen).map { UInt8($0 & 0xFF) })
+        let exactURL = try makeFile("exact.tgz", data: exactPayload)
+        let exactBackup = tmpRoot.appendingPathComponent("exact.cchbackup")
+        let exactStage = tmpRoot.appendingPathComponent("exact-stage", isDirectory: true)
+
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: exactURL,
+            browserArchiveURL: nil,
+            passphrase: "exact-boundary-pass",
+            to: exactBackup,
+            chunkSize: chunkSize
+        )
+        let exactOpened = try BackupContainer.open(
+            at: exactBackup,
+            passphrase: "exact-boundary-pass",
+            stagingDirectory: exactStage
+        )
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(exactOpened.claudeArchiveURL)), exactPayload)
+    }
+
+    func testAdversarialTamperingTruncationReorderingAndLimits() throws {
+        let claudeBytes = Data((0..<150_000).map { UInt8($0 & 0xFF) }) // spans >= 3 chunks at 65536
+        let claudeURL = try makeFile("multi.tgz", data: claudeBytes)
+        let backupURL = tmpRoot.appendingPathComponent("valid.cchbackup")
+        let pass = "adversarial-pass-99"
+
+        try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: nil,
+            claudeArchiveURL: claudeURL,
+            browserArchiveURL: nil,
+            passphrase: pass,
+            to: backupURL,
+            chunkSize: BackupContainer.minChunkSize
+        )
+        let validData = try Data(contentsOf: backupURL)
+
+        // Parse header length to locate chunks cleanly.
+        let headerLen = validData.subdata(in: 8..<12).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+        let streamStart = 12 + Int(headerLen)
+
+        // 1. Wrong passphrase
+        let s1 = tmpRoot.appendingPathComponent("s1", isDirectory: true)
+        XCTAssertThrowsError(try BackupContainer.open(at: backupURL, passphrase: "wrong-passphrase", stagingDirectory: s1)) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .corruptOrWrongPassphrase)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s1.path), [])
+
+        // 2. Tampered header byte (inside JSON) -> AAD mismatch
+        var tamperedHeader = validData
+        tamperedHeader[14] ^= 0x01
+        let badHeaderURL = try makeFile("bad-header.cchbackup", data: tamperedHeader)
+        XCTAssertThrowsError(try BackupContainer.open(at: badHeaderURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s2")))
+
+        // 3. Tampered ciphertext byte
+        var tamperedCipher = validData
+        tamperedCipher[streamStart + 10] ^= 0xFF
+        let badCipherURL = try makeFile("bad-cipher.cchbackup", data: tamperedCipher)
+        XCTAssertThrowsError(try BackupContainer.open(at: badCipherURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s3"))) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .corruptOrWrongPassphrase)
+        }
+
+        // 4. Swapped chunk 0 and chunk 1
+        let chunkFrameSize = 4 + BackupContainer.minChunkSize + 16
+        XCTAssertGreaterThan(validData.count, streamStart + 2 * chunkFrameSize)
+        var swapped = validData
+        let c0 = validData.subdata(in: streamStart..<(streamStart + chunkFrameSize))
+        let c1 = validData.subdata(in: (streamStart + chunkFrameSize)..<(streamStart + 2 * chunkFrameSize))
+        swapped.replaceSubrange(streamStart..<(streamStart + chunkFrameSize), with: c1)
+        swapped.replaceSubrange((streamStart + chunkFrameSize)..<(streamStart + 2 * chunkFrameSize), with: c0)
+        let swappedURL = try makeFile("swapped.cchbackup", data: swapped)
+        XCTAssertThrowsError(try BackupContainer.open(at: swappedURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s4"))) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .corruptOrWrongPassphrase)
+        }
+
+        // 5. Truncated before final chunk (missing isFinal=1)
+        let truncated = validData.prefix(streamStart + chunkFrameSize)
+        let truncatedURL = try makeFile("truncated.cchbackup", data: truncated)
+        XCTAssertThrowsError(try BackupContainer.open(at: truncatedURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s5"))) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .invalidFormat("末块长度异常"))
+        }
+
+        // 6. Trailing garbage byte after final chunk
+        var trailing = validData
+        trailing.append(0x00)
+        let trailingURL = try makeFile("trailing.cchbackup", data: trailing)
+        XCTAssertThrowsError(try BackupContainer.open(at: trailingURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s6")))
+
+        // 7. Plaintext size limit exceeded (anti-bomb check)
+        let s7 = tmpRoot.appendingPathComponent("s7", isDirectory: true)
+        XCTAssertThrowsError(try BackupContainer.open(
+            at: backupURL,
+            passphrase: pass,
+            stagingDirectory: s7,
+            limits: .init(maxPlaintextBytes: 100_000, maxEntryBytes: 100_000)
+        )) {
+            XCTAssertEqual($0 as? BackupContainer.Error, .sizeLimitExceeded)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s7.path), [])
+
+        // 8. Forged weak KDF iterations (< 600,000)
+        var forgedHeaderObj = try JSONSerialization.jsonObject(with: validData.subdata(in: 12..<streamStart)) as! [String: Any]
+        var kdfObj = forgedHeaderObj["kdf"] as! [String: Any]
+        kdfObj["iterations"] = 100_000
+        forgedHeaderObj["kdf"] = kdfObj
+        let forgedHeaderData = try JSONSerialization.data(withJSONObject: forgedHeaderObj, options: [.sortedKeys])
+        var forged = Data(BackupContainer.magic)
+        var lenBE = UInt32(forgedHeaderData.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { forged.append(contentsOf: $0) }
+        forged.append(forgedHeaderData)
+        forged.append(validData.suffix(from: streamStart))
+        let forgedURL = try makeFile("weak-kdf.cchbackup", data: forged)
+        XCTAssertThrowsError(try BackupContainer.open(at: forgedURL, passphrase: pass, stagingDirectory: tmpRoot.appendingPathComponent("s8")))
+    }
+
+    func testManifestInvariants() throws {
+        // fixedNodeLocked without .fixedNode must fail
+        XCTAssertThrowsError(try sampleManifest(network: .hostDirect, fixedLocked: true).validate(
+            hasSecretEntry: false, hasClaudeEntry: false, hasBrowserEntry: false
+        ))
+        // secret present without .fixedNode must fail
+        XCTAssertThrowsError(try BackupContainer.seal(
+            manifest: sampleManifest(network: .offline, fixedLocked: false),
+            secret: ProxySecret(exit: "socks5://192.0.2.10:1080#placeholder"),
+            claudeArchiveURL: nil,
+            browserArchiveURL: nil,
+            passphrase: "valid-passphrase-1",
+            to: tmpRoot.appendingPathComponent("bad-manifest.cchbackup")
+        ))
+    }
+}

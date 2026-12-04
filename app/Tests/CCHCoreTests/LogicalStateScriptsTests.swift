@@ -1,0 +1,244 @@
+import Foundation
+import XCTest
+@testable import CCHCore
+
+final class LogicalStateScriptsTests: XCTestCase {
+    private var tmpRoot: URL!
+    private var guestHome: URL!
+    private var shareDir: URL!
+
+    override func setUpWithError() throws {
+        tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cch-state-tests-\(UUID().uuidString)", isDirectory: true)
+        guestHome = tmpRoot.appendingPathComponent("home", isDirectory: true)
+        shareDir = tmpRoot.appendingPathComponent("share", isDirectory: true)
+        try FileManager.default.createDirectory(at: guestHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tmpRoot {
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
+    }
+
+    @discardableResult
+    private func runShell(_ cmd: [String], home: URL? = nil) throws -> (code: Int32, stdout: String, stderr: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: cmd[0])
+        p.arguments = Array(cmd.dropFirst())
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = (home ?? guestHome).path
+        p.environment = env
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        try p.run()
+        p.waitUntilExit()
+        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return (p.terminationStatus, out, err)
+    }
+
+    private func runPython(_ script: String, args: [String] = []) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["python3", "-c", script] + args
+        let errPipe = Pipe()
+        p.standardError = errPipe
+        try p.run()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            XCTFail("python helper failed (\(p.terminationStatus)): \(err)")
+        }
+    }
+
+    private func tarEntries(at archive: URL) throws -> [String] {
+        let res = try runShell(["/usr/bin/tar", "-tzf", archive.path])
+        XCTAssertEqual(res.code, 0, res.stderr)
+        return res.stdout.split(separator: "\n").map(String.init)
+    }
+
+    func testRoundTripWithWALSQLiteAndClaudeState() throws {
+        let claudeDir = guestHome.appendingPathComponent(".claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let claudeJSON = Data(#"{"oauthAccount":{"accountUuid":"00000000-0000-4000-8000-000000000001"}}"#.utf8)
+        let credsJSON = Data(#"{"claudeAiOauth":{"accessToken":"placeholder-token-value"}}"#.utf8)
+        try claudeJSON.write(to: guestHome.appendingPathComponent(".claude.json"))
+        try credsJSON.write(to: claudeDir.appendingPathComponent(".credentials.json"))
+
+        let prof = guestHome.appendingPathComponent(".config/chromium", isDirectory: true)
+        let netDir = prof.appendingPathComponent("Default/Network", isDirectory: true)
+        let storageDir = prof.appendingPathComponent("Default/Local Storage/leveldb", isDirectory: true)
+        let cacheDir = prof.appendingPathComponent("Default/Cache/Cache_Data", isDirectory: true)
+        try FileManager.default.createDirectory(at: netDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        try Data("{\"os_crypt\":{}}".utf8).write(to: prof.appendingPathComponent("Local State"))
+        try Data("leveldb-bytes".utf8).write(to: storageDir.appendingPathComponent("000001.ldb"))
+        try Data("throwaway-cache".utf8).write(to: cacheDir.appendingPathComponent("blob"))
+        try Data("stale-lock".utf8).write(to: prof.appendingPathComponent("SingletonLock"))
+
+        let cookiesDB = netDir.appendingPathComponent("Cookies")
+        try runPython("""
+        import sqlite3, sys
+        con = sqlite3.connect(sys.argv[1])
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB)")
+        con.execute("INSERT INTO cookies VALUES ('.example.com', 'sid', ?)", (b'v10cipherbytes',))
+        con.commit()
+        # Keep a WAL transaction checkpointed/uncheckpointed alongside the DB file.
+        con.execute("INSERT INTO cookies VALUES ('.example.org', 'auth', ?)", (b'v10morebytes',))
+        con.commit()
+        con.close()
+        """, args: [cookiesDB.path])
+
+        let bRes = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(bRes.code, 0, bRes.stderr)
+
+        let claudeArchive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        let browserArchive = shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claudeArchive.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: browserArchive.path))
+
+        let entries = try tarEntries(at: browserArchive)
+        XCTAssertFalse(entries.contains { $0.contains("Cookies-wal") || $0.contains("Cookies-shm") || $0.contains("Cookies-journal") })
+        XCTAssertFalse(entries.contains { $0.contains("Singleton") || $0.contains("Cache") })
+        XCTAssertTrue(entries.contains { $0.hasSuffix("Default/Network/Cookies") })
+        XCTAssertTrue(entries.contains { $0.hasSuffix("Default/Local Storage/leveldb/000001.ldb") })
+
+        // Restore into a completely fresh home directory.
+        let newHome = tmpRoot.appendingPathComponent("restored-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: newHome, withIntermediateDirectories: true)
+        let rRes = try runShell(LogicalStateScripts.restore(dir: shareDir.path), home: newHome)
+        XCTAssertEqual(rRes.code, 0, rRes.stderr)
+
+        XCTAssertEqual(try Data(contentsOf: newHome.appendingPathComponent(".claude.json")), claudeJSON)
+        XCTAssertEqual(try Data(contentsOf: newHome.appendingPathComponent(".claude/.credentials.json")), credsJSON)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newHome.appendingPathComponent(".config/chromium/Default/Network/Cookies").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newHome.appendingPathComponent(".config/chromium/SingletonLock").path))
+
+        let restoredCookies = newHome.appendingPathComponent(".config/chromium/Default/Network/Cookies")
+        try runPython("""
+        import sqlite3, sys
+        con = sqlite3.connect(sys.argv[1])
+        rows = sorted(con.execute("SELECT host_key, name, encrypted_value FROM cookies").fetchall())
+        assert len(rows) == 2, rows
+        assert rows[0][0] == '.example.com' and rows[1][0] == '.example.org'
+        con.close()
+        """, args: [restoredCookies.path])
+    }
+
+    func testUnportableV11KeyringRowIsRejected() throws {
+        let netDir = guestHome.appendingPathComponent(".config/chromium/Default/Network", isDirectory: true)
+        try FileManager.default.createDirectory(at: netDir, withIntermediateDirectories: true)
+        let cookiesDB = netDir.appendingPathComponent("Cookies")
+        try runPython("""
+        import sqlite3, sys
+        con = sqlite3.connect(sys.argv[1])
+        con.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB)")
+        con.execute("INSERT INTO cookies VALUES ('.example.com', 'sid', ?)", (b'v11keyringlocked',))
+        con.commit()
+        con.close()
+        """, args: [cookiesDB.path])
+
+        let res = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(res.code, LogicalStateScripts.unportableKeyring)
+    }
+
+    func testUnsafeSymlinkAndCorruptSQLiteRejected() throws {
+        // Symlink .claude.json -> unsafeSource
+        let target = tmpRoot.appendingPathComponent("outside.json")
+        try Data("{}".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(
+            at: guestHome.appendingPathComponent(".claude.json"),
+            withDestinationURL: target
+        )
+        let symRes = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(symRes.code, LogicalStateScripts.unsafeSource)
+
+        // Corrupt Cookies SQLite -> verifyFailed
+        try FileManager.default.removeItem(at: guestHome.appendingPathComponent(".claude.json"))
+        let netDir = guestHome.appendingPathComponent(".config/chromium/Default/Network", isDirectory: true)
+        try FileManager.default.createDirectory(at: netDir, withIntermediateDirectories: true)
+        try Data("not-a-sqlite-database".utf8).write(to: netDir.appendingPathComponent("Cookies"))
+        let badDBRes = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
+        XCTAssertEqual(badDBRes.code, LogicalStateScripts.verifyFailed)
+    }
+
+    func testMaliciousTarArchivesAreRejectedBeforeExtraction() throws {
+        let maliciousTargets = tmpRoot.appendingPathComponent("malicious-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: maliciousTargets, withIntermediateDirectories: true)
+
+        // 1. Symlink entry
+        let symTgz = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            ti = tarfile.TarInfo(".claude.json")
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = "/etc/passwd"
+            tf.addfile(ti)
+        """, args: [symTgz.path])
+        let r1 = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false), home: maliciousTargets)
+        XCTAssertEqual(r1.code, LogicalStateScripts.unsafeArchive)
+
+        // 2. Traversal ".." entry
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'{"x":1}'
+            ti = tarfile.TarInfo("../pwned")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [symTgz.path])
+        let r2 = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false), home: maliciousTargets)
+        XCTAssertEqual(r2.code, LogicalStateScripts.unsafeArchive)
+
+        // 3. Unauthorized path (.ssh/authorized_keys)
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'placeholder'
+            ti = tarfile.TarInfo(".ssh/authorized_keys")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [symTgz.path])
+        let r3 = try runShell(LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false), home: maliciousTargets)
+        XCTAssertEqual(r3.code, LogicalStateScripts.unsafeArchive)
+
+        // 4. Uncompressed bomb cap
+        try runPython("""
+        import io, tarfile, sys
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            data = b'{}' + b' ' * 4096
+            ti = tarfile.TarInfo(".claude.json")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        """, args: [symTgz.path])
+        let r4 = try runShell(
+            LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false, maxBytes: 1024, maxEntries: 100),
+            home: maliciousTargets
+        )
+        XCTAssertEqual(r4.code, LogicalStateScripts.archiveTooLarge)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: maliciousTargets.appendingPathComponent(".claude.json").path))
+
+        // 5. Entry count cap
+        let r5 = try runShell(
+            LogicalStateScripts.restore(dir: shareDir.path, restoreBrowser: false, maxBytes: 1_000_000, maxEntries: 0),
+            home: maliciousTargets
+        )
+        XCTAssertEqual(r5.code, LogicalStateScripts.archiveTooLarge)
+    }
+
+    func testParseChromiumMajor() {
+        XCTAssertEqual(LogicalStateScripts.parseChromiumMajor("131.0.6778.204-1~deb13u1\n"), 131)
+        XCTAssertEqual(LogicalStateScripts.parseChromiumMajor("1:135.0.7049.52-1"), 135)
+        XCTAssertNil(LogicalStateScripts.parseChromiumMajor(""))
+        XCTAssertNil(LogicalStateScripts.parseChromiumMajor("invalid"))
+        XCTAssertNil(LogicalStateScripts.parseChromiumMajor("0.1.0"))
+    }
+}
