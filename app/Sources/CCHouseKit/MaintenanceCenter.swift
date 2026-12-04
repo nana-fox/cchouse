@@ -24,11 +24,19 @@ final class MaintenanceCenter: ObservableObject {
         guard update != .checking else { return }
         update = .checking
         let current = Self.appVersion
+        let dev = AppDelegate.isDevBuild()
         UpdateChecker.fetchLatest(current: current) { [weak self] state in
             DispatchQueue.main.async {
-                self?.update = state
+                self?.update = Self.forBuild(state, dev: dev)
             }
         }
+    }
+
+    /// A dev build's `X.Y.Z-dev` sorts below the `X.Y.Z` release it is built from: never offer that
+    /// release (or any other) as an update to it.
+    nonisolated static func forBuild(_ state: UpdateChecker.State, dev: Bool) -> UpdateChecker.State {
+        guard dev, case .available(let version, _) = state else { return state }
+        return .upToDate(version)
     }
 
     func openReleasePage(_ url: URL) {

@@ -132,6 +132,27 @@ final class CommandTests: XCTestCase {
                        ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/x y"] + flag + ["-b", "com.cchouse.app"])
     }
 
+    func testAutoLaunchFromInsideABundleOpensThatBundle() {
+        let flag = ["--env", "CCH_LAUNCHED_BY_CLI=1"]
+        let dev = "/Users/me/src/app/build/cchouse-dev.app/Contents/Resources/bin/cch"
+        XCTAssertEqual(AppLauncher.openArguments(environment: [:], executablePath: dev),
+                       ["-g"] + flag + ["-a", "/Users/me/src/app/build/cchouse-dev.app"])
+        XCTAssertEqual(AppLauncher.openArguments(environment: ["CCHOUSE_HOME": "/tmp/d"], executablePath: dev),
+                       ["-n", "-g", "--env", "CCHOUSE_HOME=/tmp/d"] + flag + ["-a", "/Users/me/src/app/build/cchouse-dev.app"])
+        XCTAssertEqual(AppLauncher.openArguments(environment: [:],
+                                                 executablePath: "/Applications/cchouse.app/Contents/Resources/bin/cch"),
+                       ["-g"] + flag + ["-a", "/Applications/cchouse.app"])
+        // Outside a bundle (swift build, a copied binary, odd layouts): the registered release app, as before.
+        for path in ["/Users/me/src/cli/.build/debug/cch", "/usr/local/bin/cch", "cch",
+                     "/Contents/Resources/bin/cch", "/x/.app/Contents/Resources/bin/cch",
+                     "/x/cchouse.app/Contents/Resources/bin/cch-nethelper", "/x/cchouse.app/Contents/MacOS/cch",
+                     "/x/cchouse/Contents/Resources/bin/cch"] {
+            XCTAssertNil(AppLauncher.hostApp(ofExecutable: path), path)
+            XCTAssertEqual(AppLauncher.openArguments(environment: [:], executablePath: path),
+                           ["-g"] + flag + ["-b", "com.cchouse.app"], path)
+        }
+    }
+
     func testOfflineAccountListedAsOffline() {
         let s = ListFormat.render([AccountSummary(id: "lab", displayName: "lab", state: .offline)])
         XCTAssertTrue(s.contains("离线"), s)

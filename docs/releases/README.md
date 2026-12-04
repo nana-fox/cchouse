@@ -1,5 +1,11 @@
 # cchouse 发布手册
 
+## 日常自测与正式发版分工
+
+日常本机自测跑 `scripts/dev-run.sh`。它把 debug 增量编译成 `app/build/cchouse-dev.app`，bundle id 为 `com.cchouse.app.dev`，Dock 和菜单栏标 `DEV`，然后直接拉起。只改 Swift 时增量编译加拉起约 10 秒。Rust 产物放在独立的 `rust/target/dev`。数据目录默认 `~/Library/Application Support/cchouse-dev`，脚本拒绝指向正式目录。首次运行时，若正式目录的 `base/` 与内置 `disk_id` 一致，就用 APFS 克隆它和 `claude-bin/`，不读账号、密钥和 `state.json`。签名优先用 `CCH_DEV_CODESIGN_IDENTITY`，其次钥匙串中的 `cchouse Local Dev` 或 Apple Development 证书，以免每次重建都重新触发隐私授权。都没有时回退 ad hoc 并给出提示。网络或性能改动可加 `--release`，即 Swift release 增量编译。`--no-launch` 只编译不拉起。Dev 包只留在本机，不打 DMG，不公证，也不上传 GitHub。
+
+正式发版要攒够一批改动，在独立的 `release/vX.Y.Z` worktree 里后台跑下文的 `scripts/release.sh`，不占用日常开发的工作区。门禁与验收一项不减。
+
 `scripts/release-tier.sh` 比较最近一次交付 arm64 App 的公开 Release 与候选提交。白名单上已有的纯文档、展示资源或静态文案可走 light。可用 `--tier heavy` 升档。
 
 | 档位 | 验收 | 预计耗时 |

@@ -3,6 +3,25 @@ import XCTest
 @testable import CCHouseKit
 
 final class V014MaintenanceTests: XCTestCase {
+    func testDevBuildIsNeverOfferedTheReleaseItWasBuiltFrom() throws {
+        let page = UpdateChecker.releasesPageURL
+        let body = Data(#"{"tag_name":"v0.1.9","html_url":"https://github.com/nana-fox/cchouse/releases/tag/v0.1.9"}"#.utf8)
+        let raw = UpdateChecker.evaluate(body, current: "0.1.9-dev")
+        guard case .available("0.1.9", _) = raw else { return XCTFail("\(raw)") }
+        XCTAssertEqual(MaintenanceCenter.forBuild(raw, dev: true), .upToDate("0.1.9"))
+        XCTAssertEqual(MaintenanceCenter.forBuild(raw, dev: false), raw)
+        for other: UpdateChecker.State in [.idle, .checking, .upToDate("0.1.9"), .failed("x"), .rateLimited(page)] {
+            XCTAssertEqual(MaintenanceCenter.forBuild(other, dev: true), other)
+        }
+        XCTAssertTrue(AppDelegate.isDevBuild(bundleID: "com.cchouse.app.dev"))
+        for id in ["com.cchouse.app", "com.cchouse.app.dev2", "", nil] as [String?] {
+            XCTAssertFalse(AppDelegate.isDevBuild(bundleID: id), "\(String(describing: id))")
+        }
+        XCTAssertFalse(AppDelegate.isDevBuild(), "the test host is not the dev bundle")
+        XCTAssertEqual(AppDelegate.statusTitle("2 个账号在线", dev: true), "DEV 2 个账号在线")
+        XCTAssertEqual(AppDelegate.statusTitle("2 个账号在线", dev: false), "2 个账号在线")
+    }
+
     func testGitHubLimitOpensOfficialReleasesPage() throws {
         let releases = try XCTUnwrap(URL(string: "https://github.com/nana-fox/cchouse/releases/latest"))
         for field in ["x-ratelimit-remaining", "X-RaTeLiMiT-ReMaInInG"] {

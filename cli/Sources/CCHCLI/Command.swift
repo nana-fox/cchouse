@@ -166,10 +166,22 @@ public enum AppLauncher {
 
     /// `open` arguments (`-g`: don't bring it forward). A custom `CCHOUSE_HOME` is passed through
     /// (`--env`), and `-n` starts a separate instance for it: without `-n`, `open` would just activate
-    /// an instance serving another HOME.
-    public static func openArguments(environment env: [String: String]) -> [String] {
-        guard let home = env["CCHOUSE_HOME"], !home.isEmpty else { return ["-g", "--env", backgroundFlag, "-b", bundleID] }
-        return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "--env", backgroundFlag, "-b", bundleID]
+    /// an instance serving another HOME. A `cch` inside an app bundle launches that very bundle
+    /// (`-a`), so a dev build's `cch` never starts the installed release (or the other way round).
+    public static func openArguments(environment env: [String: String], executablePath: String? = nil) -> [String] {
+        let target = executablePath.flatMap(hostApp(ofExecutable:)).map { ["-a", $0] } ?? ["-b", bundleID]
+        guard let home = env["CCHOUSE_HOME"], !home.isEmpty else { return ["-g", "--env", backgroundFlag] + target }
+        return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "--env", backgroundFlag] + target
+    }
+
+    /// `/…/X.app` for `/…/X.app/Contents/Resources/bin/cch`; nil anywhere else.
+    public static func hostApp(ofExecutable path: String) -> String? {
+        guard path.hasPrefix("/") else { return nil }
+        var parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 5, parts.suffix(4) == ["Contents", "Resources", "bin", "cch"] else { return nil }
+        parts.removeLast(4)
+        guard let app = parts.last, app.count > 4, app.hasSuffix(".app") else { return nil }
+        return "/" + parts.joined(separator: "/")
     }
 }
 
