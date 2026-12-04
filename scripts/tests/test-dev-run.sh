@@ -140,6 +140,8 @@ refuses 'a trailing newline' "$official"$'\n'
 refuses 'a trailing newline after a new child' "$official/new"$'\n\n'
 refuses 'a carriage return' "$official"$'\r'
 refuses 'a newline inside the path' "$fake/x"$'\n'"y"
+ln -s "$official"$'\n' "$work/links/to-newline"
+refuses 'a symlink whose target ends in a newline' "$work/links/to-newline"
 [ "$(cd "$official" && find . | sort)" = "$before_aliases" ] && ok 'alias refusals leave the release root as it was' ||
   bad 'an alias refusal changed the release root'
 

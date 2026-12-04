@@ -64,11 +64,17 @@ def within(inner, outer):
     return i_id == o_id and i_rest[: len(o_rest)] == o_rest
 
 
+def has_control(path):
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in path)
+
+
 def guard(home, release):
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in home):
-        print(f"dev-run: refusing a data root with control characters: {home!r}", file=sys.stderr)
+    # Both the given and the resolved spelling: ~ or a symlink target can bring in a newline too.
+    resolved = canonical(home)
+    if has_control(home) or has_control(resolved):
+        print(f"dev-run: refusing a data root with control characters: {home!r} -> {resolved!r}", file=sys.stderr)
         return 3
-    home = canonical(home)
+    home = resolved
     h, r = split(home), split(release)
     if within(h, r):
         print(f"dev-run: refusing the release data root: {home}", file=sys.stderr)
