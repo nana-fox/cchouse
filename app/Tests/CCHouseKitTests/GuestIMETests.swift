@@ -86,7 +86,7 @@ final class GuestDisplayViewIMETests: XCTestCase {
         try store.prepareDirectories()
         let config = AccountConfig(id: AccountID("ime")!, displayName: "输入法", macAddress: "02:11:22:33:44:66", cpus: 2,
                                    memoryMiB: 2048, network: .offline, proxy: nil, createdAt: Date(timeIntervalSince1970: 0),
-                                   machineIdB64: "AAAA", guestCapabilities: BaseManifest.required, baseVersion: nil)
+                                   machineIdB64: "AAAA", baseVersion: nil)
         let rt = AccountRuntime(config: config, store: store, guest: guest)
         return (rt.displayView(), rt)
     }
