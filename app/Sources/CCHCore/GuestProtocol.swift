@@ -1,5 +1,34 @@
 import Foundation
 
+/// Guest IBus / input-box focus state pushed by `cch-guestd` over vsock 1024 (`ime_state`).
+public struct GuestIMEState: Equatable, Sendable {
+    public var available: Bool
+    public var active: Bool
+    public var password: Bool
+    public var x: Int
+    public var y: Int
+    public var width: Int
+    public var height: Int
+    /// Guest focus generation: every `ime_*` request carries the generation it was composed for, and guestd
+    /// rejects one whose focus has moved on ("IME focus changed"). 0 = no focus to type into.
+    public var generation: UInt64
+
+    public init(available: Bool, active: Bool, password: Bool, x: Int = 0, y: Int = 0, width: Int = 0, height: Int = 0,
+                generation: UInt64 = 0) {
+        self.available = available
+        self.active = active
+        self.password = password
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.generation = generation
+    }
+
+    public static let inactive = GuestIMEState(available: false, active: false, password: false, x: 0, y: 0, width: 0, height: 0,
+                                               generation: 0)
+}
+
 /// vsock 1024 NDJSON control channel (guest-vsock.md §2).
 public enum GuestProtocol {
     public static let maxLine = 2 * 1024 * 1024
@@ -35,6 +64,9 @@ public enum GuestProtocol {
         /// Sent after connect and whenever the window moves to a screen with another scale; an older
         /// guestd ignores unknown ops.
         case displayScale(Int)
+        case imePreedit(text: String, cursorBegin: Int, cursorEnd: Int, generation: UInt64)
+        case imeCommit(String, generation: UInt64)
+        case imeReset(generation: UInt64)
 
         /// Per-request clamp: a burst larger than this is split by the sender.
         public static let scrollMax = 120 * 64
@@ -50,6 +82,9 @@ public enum GuestProtocol {
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
             case .displayScale: return "display_scale"
+            case .imePreedit: return "ime_preedit"
+            case .imeCommit: return "ime_commit"
+            case .imeReset: return "ime_reset"
             }
         }
 
@@ -63,6 +98,19 @@ public enum GuestProtocol {
                 return "滚动量无效"
             case .syncTime(let t) where t <= 0: return "时间无效"
             case .displayScale(let s) where s != 1 && s != 2: return "缩放比例只能是 1 或 2"
+            case .imePreedit(let t, let b, let e, let g):
+                if g == 0 { return "输入焦点无效" }
+                if t.utf8.count > GuestProtocol.pasteMax { return "输入超过 64 KiB" }
+                if t.contains("\0") { return "输入含有空字符" }
+                if b < 0 || e < b || e > t.unicodeScalars.count { return "光标位置无效" }
+                return nil
+            case .imeCommit(let t, let g):
+                if g == 0 { return "输入焦点无效" }
+                if t.isEmpty { return "输入不能为空" }
+                if t.utf8.count > GuestProtocol.pasteMax { return "输入超过 64 KiB" }
+                if t.contains("\0") { return "输入含有空字符" }
+                return nil
+            case .imeReset(let g) where g == 0: return "输入焦点无效"
             default: return nil
             }
         }
@@ -71,10 +119,19 @@ public enum GuestProtocol {
             var obj: [String: Any] = ["id": id, "op": op]
             switch self {
             case .clipboardSet(let t), .pasteText(let t): obj["text"] = t
+            case .imeCommit(let t, let g):
+                obj["text"] = t
+                obj["generation"] = g
+            case .imeReset(let g): obj["generation"] = g
             case .openURL(let u): obj["url"] = u
             case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
             case .syncTime(let t): obj["unix_secs"] = t
             case .displayScale(let s): obj["scale"] = s
+            case .imePreedit(let t, let b, let e, let g):
+                obj["text"] = t
+                obj["cursor_begin"] = b
+                obj["cursor_end"] = e
+                obj["generation"] = g
             default: break
             }
             var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
@@ -87,6 +144,7 @@ public enum GuestProtocol {
         case guiReady(width: Int, height: Int)
         case clipboardChanged(String)
         case oauthURL(String)
+        case imeState(GuestIMEState)
         case unknown(String)
     }
 
@@ -110,6 +168,30 @@ public enum GuestProtocol {
         case "oauth_url":
             guard let u = obj["url"] as? String, URLPolicy.isWebURL(u) else { return nil }
             return .event(.oauthURL(u))
+        case "ime_state":
+            func boolVal(_ key: String) -> Bool {
+                guard let n = obj[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }
+                return n.boolValue
+            }
+            func intVal(_ key: String) -> Int {
+                guard let n = obj[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return 0 }
+                return n.intValue
+            }
+            func generationVal() -> UInt64 {
+                guard let n = obj["generation"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                      n.doubleValue >= 0, n.doubleValue < 0x1p64, n.doubleValue == n.doubleValue.rounded() else { return 0 }
+                return n.uint64Value
+            }
+            return .event(.imeState(GuestIMEState(
+                available: boolVal("available"),
+                active: boolVal("active"),
+                password: boolVal("password"),
+                x: intVal("x"),
+                y: intVal("y"),
+                width: intVal("width"),
+                height: intVal("height"),
+                generation: generationVal()
+            )))
         default:
             return .event(.unknown(name))
         }

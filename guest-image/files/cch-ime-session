@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Give the browser its own IBus and D-Bus activation environment.
+set -euo pipefail
+
+bridge="$(dirname -- "$0")/cch-ime-bridge"
+if [ ! -x "$bridge" ]; then
+  bridge=/mnt/cchbin/cch-ime-bridge
+fi
+if [ ! -x "$bridge" ]; then
+  bridge=$(command -v cch-ime-bridge || true)
+fi
+if [ ! -x "$bridge" ]; then
+  bridge=/usr/local/bin/cch-ime-bridge
+fi
+if ! command -v ibus-daemon >/dev/null 2>&1 \
+  || ! command -v dbus-daemon >/dev/null 2>&1 \
+  || [ ! -x "$bridge" ] \
+  || ! /usr/bin/python3 -c 'import gi; gi.require_version("IBus", "1.0"); from gi.repository import IBus' >/dev/null 2>&1; then
+  exec "$@"
+fi
+
+umask 077
+ime_dir="${CCH_IME_DIR:-$HOME/.cache/cchouse-ime}"
+if ! mkdir -p -- "$ime_dir" || [ -L "$ime_dir" ] || [ ! -O "$ime_dir" ] \
+  || [ "$(stat -c %a -- "$ime_dir")" != 700 ]; then
+  exec "$@"
+fi
+
+# Avoid replacing the sockets of another live browser session.
+if ! { exec 9>"$ime_dir/session.lock"; } || ! flock -n 9; then
+  exec "$@"
+fi
+
+dbus_socket="$ime_dir/dbus.sock"
+ibus_socket="$ime_dir/ibus.sock"
+ime_socket="$ime_dir/ime.sock"
+ready_file="$ime_dir/ready"
+dbus_pid=""
+ibus_pid=""
+bridge_pid=""
+app_pid=""
+session_config=""
+
+cleanup() {
+  local pid
+  for pid in "$app_pid" "$bridge_pid" "$ibus_pid" "$dbus_pid"; do
+    if [ -n "$pid" ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$app_pid" "$bridge_pid" "$ibus_pid" "$dbus_pid"; do
+    if [ -n "$pid" ]; then
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -f -- "$ready_file" "$ime_socket" "$ibus_socket" "$dbus_socket"
+  if [ -n "$session_config" ]; then
+    rm -f -- "$session_config/bus.conf" "$session_config/org.freedesktop.portal.IBus.service"
+    rmdir -- "$session_config"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fallback() {
+  cleanup
+  trap - EXIT INT TERM
+  exec 9>&-
+  exec "$@"
+}
+
+wait_for_path() {
+  local test_flag="$1" path="$2" pid="$3" attempt
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ "$test_flag" "$path" ]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+rm -f -- "$dbus_socket" "$ibus_socket" "$ime_socket" "$ready_file" || fallback "$@"
+session_config=$(mktemp -d "$ime_dir/dbus.XXXXXXXX") || fallback "$@"
+cp /usr/share/dbus-1/services/org.freedesktop.portal.IBus.service "$session_config/" || fallback "$@"
+
+dbus_address=$(/usr/bin/python3 -c 'from urllib.parse import quote; import sys; print("unix:path=" + quote(sys.argv[1]))' "$dbus_socket")
+ibus_address=$(/usr/bin/python3 -c 'from urllib.parse import quote; import sys; print("unix:path=" + quote(sys.argv[1]))' "$ibus_socket")
+service_dir=$(/usr/bin/python3 -c 'from xml.sax.saxutils import escape; import sys; print(escape(sys.argv[1]))' "$session_config")
+
+# The single service directory contains only the IBus portal descriptor.
+printf '%s\n' \
+  '<busconfig>' \
+  '  <type>session</type>' \
+  "  <listen>$dbus_address</listen>" \
+  '  <auth>EXTERNAL</auth>' \
+  "  <servicedir>$service_dir</servicedir>" \
+  '  <policy context="default">' \
+  '    <allow send_destination="*"/>' \
+  '    <allow receive_sender="*"/>' \
+  '    <allow own="*"/>' \
+  '  </policy>' \
+  '</busconfig>' >"$session_config/bus.conf" || fallback "$@"
+
+env -u G_DBUS_DEBUG dbus-daemon --nofork \
+  --config-file="$session_config/bus.conf" 9>&- >/dev/null 2>&1 &
+dbus_pid=$!
+wait_for_path -S "$dbus_socket" "$dbus_pid" || fallback "$@"
+
+env -u G_DBUS_DEBUG DBUS_SESSION_BUS_ADDRESS="$dbus_address" \
+  ibus-daemon --single --panel=disable --config=disable --emoji-extension=disable \
+  --cache=none --address="$ibus_address" 9>&- >/dev/null 2>&1 &
+ibus_pid=$!
+wait_for_path -S "$ibus_socket" "$ibus_pid" || fallback "$@"
+
+env -u G_DBUS_DEBUG DBUS_SESSION_BUS_ADDRESS="$dbus_address" IBUS_ADDRESS="$ibus_address" \
+  CCH_IME_DIR="$ime_dir" "$bridge" 9>&- >/dev/null 2>&1 &
+bridge_pid=$!
+wait_for_path -f "$ready_file" "$bridge_pid" || fallback "$@"
+
+export DBUS_SESSION_BUS_ADDRESS="$dbus_address" IBUS_ADDRESS="$ibus_address"
+export GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus
+unset G_DBUS_DEBUG
+
+"$@" 9>&- &
+app_pid=$!
+status=0
+wait "$app_pid" || status=$?
+app_pid=""
+exit "$status"

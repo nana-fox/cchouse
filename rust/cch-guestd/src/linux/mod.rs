@@ -1,5 +1,6 @@
 mod control;
 mod desktop;
+mod ime;
 mod pty;
 mod scroll;
 mod share;

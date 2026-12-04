@@ -1,0 +1,485 @@
+import AppKit
+import CCHCore
+import Darwin
+import XCTest
+@testable import CCHouseKit
+
+/// GuestDisplayView as an NSTextInputClient (Issue #90). No VM is attached: the view's input runtime is overridden and
+/// the guest channel writes into a socketpair, so the tests see every `ime_*` request and HID event the view emits.
+@MainActor
+final class GuestDisplayViewIMETests: XCTestCase {
+    /// The guestd end of the control channel.
+    private final class FakeGuestd {
+        let fd: Int32
+        private var buffer = Data()
+        init(fd: Int32) { self.fd = fd }
+
+        /// Next `count` `ime_*` requests (other ops such as clipboard pushes are skipped).
+        func imeRequests(_ count: Int, timeout: TimeInterval = 2) -> [[String: Any]] {
+            var out: [[String: Any]] = []
+            let deadline = Date().addingTimeInterval(timeout)
+            while out.count < count, Date() < deadline {
+                out += takeLines()
+                if out.count >= count { break }
+                var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                if poll(&ready, 1, 50) == 1 {
+                    var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+                    let n = read(fd, &chunk, chunk.count)
+                    if n > 0 { buffer.append(contentsOf: chunk[0..<n]) }
+                }
+            }
+            return out
+        }
+
+        func noMoreIMERequests() -> Bool { imeRequests(1, timeout: 0.2).isEmpty }
+
+        private func takeLines() -> [[String: Any]] {
+            var out: [[String: Any]] = []
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = buffer[buffer.startIndex..<nl]
+                buffer.removeSubrange(buffer.startIndex...nl)
+                if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                   (obj["op"] as? String)?.hasPrefix("ime_") == true {
+                    out.append(obj)
+                }
+            }
+            return out
+        }
+    }
+
+    private struct Harness {
+        let view: GuestDisplayView
+        let rt: AccountRuntime
+        let guestd: FakeGuestd
+        let log: HIDLog
+        var hid: [(NSEvent.EventType, UInt16)] { log.events }
+
+        /// Answers the next `ime_*` request (fails the test if none arrives).
+        @MainActor func answerNext(file: StaticString = #filePath, line: UInt = #line) throws {
+            answer(try XCTUnwrap(guestd.imeRequests(1).first, "expected an ime_* request", file: file, line: line))
+        }
+
+        @MainActor func answer(_ request: [String: Any], error: String? = nil) {
+            var reply: [String: Any] = ["id": request["id"] as? String ?? "", "ok": error == nil]
+            if let error { reply["error"] = error }
+            rt.guest.handle(try! JSONSerialization.data(withJSONObject: reply))
+        }
+    }
+
+    private func makeHarness() throws -> Harness {
+        var fds: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw XCTSkip("socketpair failed") }
+        let writer = SerialFDWriter(fd: fds[0], generation: 1)
+        addTeardownBlock { writer.cancelAndDrain(); close(fds[0]); close(fds[1]) }
+        let (view, rt) = try makeView(guest: GuestChannel(writer: writer))
+        view.inputRuntimeOverride = rt
+        let log = HIDLog()
+        view.hidEventSink = { log.events.append(($0.type, $0.keyCode)) }
+        return Harness(view: view, rt: rt, guestd: FakeGuestd(fd: fds[1]), log: log)
+    }
+
+    private func makeView(guest: GuestChannel? = nil) throws -> (GuestDisplayView, AccountRuntime) {
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-ime-\(UUID().uuidString.prefix(8))")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths, secrets: FileSecretStore(root: root))
+        try store.prepareDirectories()
+        let config = AccountConfig(id: AccountID("ime")!, displayName: "输入法", macAddress: "02:11:22:33:44:66", cpus: 2,
+                                   memoryMiB: 2048, network: .offline, proxy: nil, createdAt: Date(timeIntervalSince1970: 0),
+                                   machineIdB64: "AAAA", baseVersion: nil)
+        let rt = AccountRuntime(config: config, store: store, guest: guest)
+        return (rt.displayView(), rt)
+    }
+
+    private let editable = GuestIMEState(available: true, active: true, password: false, x: 420, y: 680, width: 2, height: 20,
+                                         generation: 1)
+    private let none = NSRange(location: NSNotFound, length: 0)
+
+    private func key(_ type: NSEvent.EventType, _ keyCode: UInt16, _ chars: String = "a", repeat isARepeat: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                         characters: chars, charactersIgnoringModifiers: chars, isARepeat: isARepeat, keyCode: keyCode)!
+    }
+
+    func testViewIsTextInputClientAndLeavesSystemKeysToMacOS() throws {
+        let (view, rt) = try makeView()
+        XCTAssertFalse(view.capturesSystemKeys)
+        XCTAssertTrue(view.conforms(to: NSTextInputClient.self))
+        XCTAssertNotNil(view.inputContext)
+        XCTAssertEqual(rt.imeState, .inactive)
+        XCTAssertEqual(view.validAttributesForMarkedText(), [.underlineStyle, .markedClauseSegment])
+    }
+
+    func testMarkedTextLifecycle() throws {
+        let h = try makeHarness()
+        let (view, rt) = (h.view, h.rt)
+        rt.applyIMEState(editable)
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertEqual(view.markedRange().location, NSNotFound)
+        XCTAssertNil(view.attributedSubstring(forProposedRange: NSRange(location: 0, length: 1), actualRange: nil))
+
+        view.setMarkedText("ni😀", selectedRange: NSRange(location: 4, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(view.hasMarkedText())
+        XCTAssertEqual(view.markedRange(), NSRange(location: 0, length: 4))
+        XCTAssertEqual(view.selectedRange(), NSRange(location: 4, length: 0))
+        var actual = NSRange(location: 0, length: 0)
+        XCTAssertEqual(view.attributedSubstring(forProposedRange: NSRange(location: 1, length: 10), actualRange: &actual)?.string, "i😀")
+        XCTAssertEqual(actual, NSRange(location: 1, length: 3))
+
+        // An emptied composition (Backspace over the last letter, Esc) ends it.
+        view.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(view.hasMarkedText())
+
+        view.setMarkedText(NSAttributedString(string: "hao"), selectedRange: NSRange(location: 3, length: 0),
+                           replacementRange: NSRange(location: NSNotFound, length: 0))
+        view.insertText("好", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(view.hasMarkedText())
+
+        view.setMarkedText("a", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        view.unmarkText()
+        XCTAssertFalse(view.hasMarkedText())
+    }
+
+    func testFirstRectBeforeCompositionKeepsTheRequestedRange() throws {
+        let h = try makeHarness()
+        let (view, rt) = (h.view, h.rt)
+        rt.applyIMEState(editable)
+        var actual = NSRange(location: 7, length: 0)
+        _ = view.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actual)
+        XCTAssertEqual(actual, NSRange(location: 0, length: 0))
+
+        view.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        _ = view.firstRect(forCharacterRange: NSRange(location: 5, length: 0), actualRange: &actual)
+        XCTAssertEqual(actual, NSRange(location: 0, length: 5))
+    }
+
+    func testFirstRectFollowsGuestCaretAndFallsBackWithoutOne() throws {
+        let (view, rt) = try makeView()
+        // No window: 1x and view-local coordinates. X11 (420, 680)+20 in an 800 pt tall view → y = 100.
+        rt.applyIMEState(editable)
+        XCTAssertEqual(view.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil),
+                       NSRect(x: 420, y: 100, width: 2, height: 20))
+
+        var unknown = editable
+        unknown.height = 0
+        rt.applyIMEState(unknown)
+        XCTAssertEqual(view.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil),
+                       NSRect(x: 16, y: 400, width: 2, height: 20))
+    }
+
+    func testLeavingTheEditableFieldCancelsComposition() throws {
+        let h = try makeHarness()
+        let (view, rt) = (h.view, h.rt)
+        rt.applyIMEState(editable)
+        view.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        var password = editable
+        password.password = true
+        rt.applyIMEState(password)
+        XCTAssertFalse(view.hasMarkedText())
+
+        rt.applyIMEState(editable)
+        view.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        var inactive = editable
+        inactive.active = false
+        rt.applyIMEState(inactive)
+        XCTAssertFalse(view.hasMarkedText())
+
+        // The bridge going away (guestd reconnect, stop) cancels too.
+        rt.applyIMEState(editable)
+        view.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        rt.applyIMEState(.inactive)
+        XCTAssertFalse(view.hasMarkedText())
+
+        // Caret moves inside the same field keep the composition.
+        rt.applyIMEState(editable)
+        view.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        var moved = editable
+        moved.x += 30
+        rt.applyIMEState(moved)
+        XCTAssertTrue(view.hasMarkedText())
+    }
+
+    func testResignAndWindowRemovalClearComposition() throws {
+        let h = try makeHarness()
+        let (view, rt) = (h.view, h.rt)
+        rt.applyIMEState(editable)
+        view.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        _ = view.resignFirstResponder()
+        XCTAssertFalse(view.hasMarkedText())
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(view)
+        view.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        view.removeFromSuperview()
+        XCTAssertFalse(view.hasMarkedText())
+    }
+
+    // MARK: P1-1 focus generation
+
+    func testEveryIMERequestCarriesTheFocusGenerationItWasComposedFor() throws {
+        let h = try makeHarness()
+        var field = editable
+        field.generation = 9
+        h.rt.applyIMEState(field)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        let preedit = h.guestd.imeRequests(1)
+        XCTAssertEqual(preedit.first?["op"] as? String, "ime_preedit")
+        XCTAssertEqual((preedit.first?["generation"] as? NSNumber)?.uint64Value, 9)
+        h.answer(try XCTUnwrap(preedit.first))
+
+        h.view.insertText("你", replacementRange: none)
+        let commit = h.guestd.imeRequests(1)
+        XCTAssertEqual(commit.first?["op"] as? String, "ime_commit")
+        XCTAssertEqual(commit.first?["text"] as? String, "你")
+        XCTAssertEqual((commit.first?["generation"] as? NSNumber)?.uint64Value, 9)
+        h.answer(try XCTUnwrap(commit.first))
+
+        h.view.setMarkedText("a", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.unmarkText()
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 9)
+    }
+
+    func testNoIMEWithoutAFocusGeneration() throws {
+        let h = try makeHarness()
+        var bridgeOnly = editable
+        bridgeOnly.generation = 0 // ping.ime_bridge before the first ime_state
+        h.rt.applyIMEState(bridgeOnly)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        h.view.insertText("你", replacementRange: none)
+        XCTAssertTrue(h.guestd.noMoreIMERequests())
+    }
+
+    func testFocusMovingToAnotherFieldDropsTheCompositionWithoutResettingTheNewField() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: none)
+        try h.answerNext()
+
+        var other = editable
+        other.generation = 2
+        other.x += 200
+        h.rt.applyIMEState(other)
+        XCTAssertFalse(h.view.hasMarkedText())
+        XCTAssertTrue(h.guestd.noMoreIMERequests(), "the new focus must not get the old field's ime_reset")
+
+        // The same field turning into a password field still clears its own preedit.
+        h.view.setMarkedText("mi", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        var password = other
+        password.password = true
+        h.rt.applyIMEState(password)
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 2)
+    }
+
+    func testStaleFocusRefusalNeitherToastsNorStallsTheQueue() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.insertText("你", replacementRange: none)
+        h.rt.applyIMEState(.inactive) // Return outside a field: plain HID, queued behind the commit
+        h.view.keyDown(with: key(.keyDown, 36, "\r"))
+        let commit = h.guestd.imeRequests(1)
+        XCTAssertEqual(commit.first?["op"] as? String, "ime_commit")
+        XCTAssertTrue(h.hid.isEmpty)
+        h.answer(try XCTUnwrap(commit.first), error: "IME focus changed")
+        XCTAssertEqual(h.hid.map(\.1), [36])
+        XCTAssertNil(GuestIME.commitErrorToast(for: "IME focus changed"))
+    }
+
+    // MARK: P2-1 vsock EOF
+
+    func testGuestChannelDisconnectResetsIMEStateImmediately() throws {
+        let h = try makeHarness()
+        let instance = h.rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        h.rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: none)
+        XCTAssertTrue(h.view.hasMarkedText())
+
+        h.rt.guest.dropConnection() // guestd EOF on vsock 1024
+        XCTAssertEqual(h.rt.imeState, .inactive)
+        XCTAssertFalse(h.view.hasMarkedText())
+        XCTAssertFalse(h.rt.guest.isConnected)
+    }
+
+    // MARK: P2-2 key held across the HID → IME switch
+
+    func testKeyPressedAsHIDIsReleasedAsHIDAfterTheInputMethodTookItsRepeats() throws {
+        let h = try makeHarness()
+        h.view.keyDown(with: key(.keyDown, 0)) // no editable field: HID
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown])
+
+        // The page focuses an input while the key is still held; the repeats now go to the input method.
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("a", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        h.view.keyDown(with: key(.keyDown, 0, repeat: true))
+        XCTAssertEqual(h.hid.count, 1, "the repeat was the input method's")
+        if let preedit = h.guestd.imeRequests(1).first { h.answer(preedit) }
+        while let more = h.guestd.imeRequests(1, timeout: 0.2).first { h.answer(more) }
+
+        h.view.keyUp(with: key(.keyUp, 0))
+        XCTAssertEqual(h.hid.last?.0, .keyUp)
+        XCTAssertEqual(h.hid.last?.1, 0)
+
+        // A key the input method had from its first keyDown keeps its keyUp away from the guest.
+        h.view.setMarkedText("b", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        h.view.keyDown(with: key(.keyDown, 11, "b"))
+        while let more = h.guestd.imeRequests(1, timeout: 0.2).first { h.answer(more) }
+        let before = h.hid.count
+        h.view.keyUp(with: key(.keyUp, 11, "b"))
+        XCTAssertEqual(h.hid.count, before)
+    }
+
+    // MARK: P2-3 text from outside keyDown
+
+    func testMouseEmojiAndDictationTextNeedAnEditableNonPasswordField() throws {
+        let h = try makeHarness()
+        var password = editable
+        password.password = true
+        h.rt.applyIMEState(password)
+        h.view.insertText("密", replacementRange: none)
+        h.view.setMarkedText("mi", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+
+        var inactive = editable
+        inactive.active = false
+        h.rt.applyIMEState(inactive)
+        h.view.insertText("😀", replacementRange: none)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        XCTAssertTrue(h.guestd.noMoreIMERequests())
+
+        h.rt.applyIMEState(editable)
+        h.view.insertText("😀", replacementRange: none)
+        let commit = h.guestd.imeRequests(1)
+        XCTAssertEqual(commit.first?["op"] as? String, "ime_commit")
+        XCTAssertEqual(commit.first?["text"] as? String, "😀")
+    }
+
+    // MARK: P2-4 one queue for ime_* and HID
+
+    func testNewPreeditNeverOvertakesAQueuedCommit() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        h.view.setMarkedText("nih", selectedRange: NSRange(location: 3, length: 0), replacementRange: none)
+        h.view.insertText("你", replacementRange: none)
+        h.view.setMarkedText("h", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        h.view.unmarkText()
+
+        var seen: [String] = []
+        while let r = h.guestd.imeRequests(1, timeout: 0.5).first {
+            seen.append("\(r["op"] as? String ?? "?"):\(r["text"] as? String ?? "")")
+            XCTAssertTrue(h.guestd.noMoreIMERequests(), "one ime_* request in flight at a time")
+            h.answer(r)
+            if seen.count > 8 { break }
+        }
+        XCTAssertEqual(seen, ["ime_preedit:n", "ime_preedit:nih", "ime_commit:你", "ime_preedit:h", "ime_reset:"])
+    }
+
+    func testDisconnectFailsTheInFlightRequestAndReleasesTheQueue() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.insertText("你", replacementRange: none)
+        h.rt.applyIMEState(.inactive)
+        h.view.keyDown(with: key(.keyDown, 36, "\r"))
+        XCTAssertEqual(h.guestd.imeRequests(1).count, 1)
+        XCTAssertTrue(h.hid.isEmpty)
+        h.rt.guest.dropConnection()
+        XCTAssertEqual(h.hid.map(\.1), [36])
+    }
+
+    // MARK: P2-5 caret coordinates
+
+    func testBackingScaleAndAnchorChangesInvalidateCaretCoordinates() throws {
+        let h = try makeHarness()
+        let start = h.view.caretInvalidations
+        h.view.viewDidChangeBackingProperties()
+        XCTAssertEqual(h.view.caretInvalidations, start + 1)
+
+        var moved = editable
+        h.rt.applyIMEState(moved)
+        let afterCaret = h.view.caretInvalidations
+        XCTAssertGreaterThan(afterCaret, start + 1)
+        h.rt.applyIMEState(moved) // same caret: nothing to invalidate
+        XCTAssertEqual(h.view.caretInvalidations, afterCaret)
+        moved.y += 10
+        h.rt.applyIMEState(moved)
+        XCTAssertEqual(h.view.caretInvalidations, afterCaret + 1)
+
+        // ⌘L moves the fallback anchor to the address bar.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+        let before = h.view.caretInvalidations
+        let cmdL = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                                    windowNumber: window.windowNumber, context: nil, characters: "l",
+                                    charactersIgnoringModifiers: "l", isARepeat: false, keyCode: 37)!
+        XCTAssertTrue(h.view.performKeyEquivalent(with: cmdL))
+        XCTAssertNotNil(h.view.caretAnchor)
+        XCTAssertGreaterThan(h.view.caretInvalidations, before)
+    }
+
+    // MARK: P2-6 NUL
+
+    func testCommitWithNULEndsTheGuestPreeditInstead() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.insertText("你\0好", replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 1)
+        h.answer(try XCTUnwrap(reset.first))
+        XCTAssertTrue(h.guestd.noMoreIMERequests(), "no ime_commit with a NUL")
+    }
+
+    func testMarkedTextWithNULClearsLocalAndGuestPreedit() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni\0hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        XCTAssertTrue(h.guestd.noMoreIMERequests())
+
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.setMarkedText("ni\0hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 1)
+        h.answer(try XCTUnwrap(reset.first))
+        XCTAssertTrue(h.guestd.noMoreIMERequests(), "no ime_preedit with a NUL")
+    }
+
+    func testOversizedMarkedTextClearsLocalAndGuestPreedit() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.setMarkedText(String(repeating: "a", count: GuestProtocol.pasteMax + 1),
+                               selectedRange: NSRange(location: 0, length: 0), replacementRange: none)
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertEqual((reset.first?["generation"] as? NSNumber)?.uint64Value, 1)
+        h.answer(try XCTUnwrap(reset.first))
+        XCTAssertTrue(h.guestd.noMoreIMERequests(), "no oversized ime_preedit")
+    }
+}
+
+/// HID events the view emitted (reference type so the sink closure and the harness share it).
+final class HIDLog {
+    var events: [(NSEvent.EventType, UInt16)] = []
+}

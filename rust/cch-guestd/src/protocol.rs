@@ -16,15 +16,16 @@ pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 pub const MAX_PASTE: usize = 64 * 1024;
 pub const MAX_URL: usize = 16 * 1024;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+pub(crate) const IME_FOCUS_CHANGED: &str = "IME focus changed";
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct Request {
     pub id: String,
     #[serde(flatten)]
     pub operation: Operation,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
     Ping,
@@ -50,6 +51,66 @@ pub enum Operation {
     },
     DropCaches,
     ClaudeStatus,
+    ImePreedit {
+        text: String,
+        cursor_begin: u32,
+        cursor_end: u32,
+        generation: u64,
+    },
+    ImeCommit {
+        text: String,
+        generation: u64,
+    },
+    ImeReset {
+        generation: u64,
+    },
+}
+
+impl Operation {
+    pub fn validate(&self) -> io::Result<()> {
+        match self {
+            Operation::ImePreedit { generation: 0, .. }
+            | Operation::ImeCommit { generation: 0, .. }
+            | Operation::ImeReset { generation: 0 } => Err(invalid(IME_FOCUS_CHANGED)),
+            Operation::ImePreedit {
+                text,
+                cursor_begin,
+                cursor_end,
+                ..
+            } => validate_ime_preedit(text, *cursor_begin, *cursor_end),
+            Operation::ImeCommit { text, .. } => validate_ime_commit(text),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn validate_ime_preedit(text: &str, cursor_begin: u32, cursor_end: u32) -> io::Result<()> {
+    if text.len() > MAX_PASTE {
+        return Err(invalid("IME preedit text exceeds 64 KiB"));
+    }
+    if text.contains('\0') {
+        return Err(invalid("IBus cannot represent NUL in text"));
+    }
+    if cursor_begin > cursor_end {
+        return Err(invalid("IME cursor range is inverted"));
+    }
+    if (cursor_end as usize) > text.chars().count() {
+        return Err(invalid("IME cursor exceeds text length"));
+    }
+    Ok(())
+}
+
+fn validate_ime_commit(text: &str) -> io::Result<()> {
+    if text.is_empty() {
+        return Err(invalid("IME commit text must be non-empty"));
+    }
+    if text.len() > MAX_PASTE {
+        return Err(invalid("IME commit text exceeds 64 KiB"));
+    }
+    if text.contains('\0') {
+        return Err(invalid("IBus cannot represent NUL in text"));
+    }
+    Ok(())
 }
 
 fn display_scale<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
@@ -281,5 +342,126 @@ mod tests {
         }
         assert!(validate_url("https://example.com/oauth?code=a%20b").is_ok());
         assert!(validate_url("http://127.0.0.1:3123/callback").is_ok());
+    }
+
+    #[test]
+    fn ime_preedit_validates_utf8_size_and_scalar_cursor_bounds() {
+        let empty: Request = serde_json::from_str(
+            r#"{"id":"p0","op":"ime_preedit","text":"","cursor_begin":0,"cursor_end":0,"generation":1}"#,
+        )
+        .unwrap();
+        assert!(empty.operation.validate().is_ok());
+
+        let cjk: Request = serde_json::from_str(
+            r#"{"id":"p1","op":"ime_preedit","text":"你好世界","cursor_begin":1,"cursor_end":4,"generation":1}"#,
+        )
+        .unwrap();
+        assert!(cjk.operation.validate().is_ok());
+
+        // Emoji scalar counts: "😀👍" is 2 scalars (8 UTF-8 bytes), "👨‍👩‍👧‍👦" is 7 scalars (25 UTF-8 bytes, 11 UTF-16 units).
+        let emoji: Request = serde_json::from_str(
+            r#"{"id":"p2","op":"ime_preedit","text":"😀👍","cursor_begin":0,"cursor_end":2,"generation":1}"#,
+        )
+        .unwrap();
+        assert!(emoji.operation.validate().is_ok());
+
+        let zwj: Request = serde_json::from_str(
+            r#"{"id":"p3","op":"ime_preedit","text":"👨‍👩‍👧‍👦","cursor_begin":2,"cursor_end":7,"generation":1}"#,
+        )
+        .unwrap();
+        assert!(zwj.operation.validate().is_ok());
+
+        let max_text = "a".repeat(MAX_PASTE);
+        assert!(validate_ime_preedit(&max_text, 0, MAX_PASTE as u32).is_ok());
+
+        let oversized = "a".repeat(MAX_PASTE + 1);
+        assert!(validate_ime_preedit(&oversized, 0, 0).is_err());
+
+        // Inverted cursor range.
+        assert!(validate_ime_preedit("你好", 2, 1).is_err());
+        // Byte count (8) or UTF-16 code unit count (4) > scalar count (2).
+        assert!(validate_ime_preedit("😀👍", 0, 3).is_err());
+        assert!(validate_ime_preedit("😀👍", 0, 4).is_err());
+        assert!(validate_ime_preedit("", 0, 1).is_err());
+
+        for wire in [
+            r#"{"id":"p","op":"ime_preedit","text":"abc","cursor_begin":-1,"cursor_end":1,"generation":1}"#,
+            r#"{"id":"p","op":"ime_preedit","text":"abc","cursor_begin":0,"cursor_end":1.5,"generation":1}"#,
+            r#"{"id":"p","op":"ime_preedit","text":"abc","cursor_begin":"0","cursor_end":1,"generation":1}"#,
+            r#"{"id":"p","op":"ime_preedit","text":"abc","cursor_begin":0,"generation":1}"#,
+            r#"{"id":"p","op":"ime_preedit","cursor_begin":0,"cursor_end":0,"generation":1}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(wire).is_err(), "{wire}");
+        }
+    }
+
+    #[test]
+    fn ime_commit_and_reset_validate_bounds() {
+        let commit: Request = serde_json::from_str(
+            r#"{"id":"c1","op":"ime_commit","text":"中文输入😀","generation":1}"#,
+        )
+        .unwrap();
+        assert!(commit.operation.validate().is_ok());
+
+        let max_text = "a".repeat(MAX_PASTE);
+        assert!(validate_ime_commit(&max_text).is_ok());
+        assert!(validate_ime_commit("").is_err());
+        let oversized = "a".repeat(MAX_PASTE + 1);
+        assert!(validate_ime_commit(&oversized).is_err());
+
+        let empty_wire: Request =
+            serde_json::from_str(r#"{"id":"c2","op":"ime_commit","text":"","generation":1}"#)
+                .unwrap();
+        assert!(empty_wire.operation.validate().is_err());
+        assert!(
+            serde_json::from_str::<Request>(r#"{"id":"c3","op":"ime_commit","generation":1}"#)
+                .is_err()
+        );
+
+        let reset: Request =
+            serde_json::from_str(r#"{"id":"r1","op":"ime_reset","generation":1}"#).unwrap();
+        assert!(matches!(
+            reset.operation,
+            Operation::ImeReset { generation: 1 }
+        ));
+        assert!(reset.operation.validate().is_ok());
+    }
+
+    #[test]
+    fn ime_rejects_zero_generation_and_embedded_nul() {
+        for wire in [
+            r#"{"id":"p","op":"ime_preedit","text":"ni","cursor_begin":0,"cursor_end":2,"generation":0}"#,
+            r#"{"id":"c","op":"ime_commit","text":"ni","generation":0}"#,
+            r#"{"id":"r","op":"ime_reset","generation":0}"#,
+            r#"{"id":"p","op":"ime_preedit","text":"n\u0000i","cursor_begin":0,"cursor_end":3,"generation":1}"#,
+            r#"{"id":"c","op":"ime_commit","text":"n\u0000i","generation":1}"#,
+        ] {
+            let request: Request = serde_json::from_str(wire).unwrap();
+            assert!(request.operation.validate().is_err(), "{wire}");
+        }
+    }
+
+    #[test]
+    fn ime_requires_unsigned_integral_generation() {
+        let maximum: Request = serde_json::from_str(
+            r#"{"id":"r","op":"ime_reset","generation":18446744073709551615}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            maximum.operation,
+            Operation::ImeReset {
+                generation: u64::MAX
+            }
+        ));
+        assert!(maximum.operation.validate().is_ok());
+
+        for wire in [
+            r#"{"id":"p","op":"ime_preedit","text":"ni","cursor_begin":0,"cursor_end":2}"#,
+            r#"{"id":"c","op":"ime_commit","text":"ni","generation":-1}"#,
+            r#"{"id":"r","op":"ime_reset","generation":1.0}"#,
+            r#"{"id":"r","op":"ime_reset","generation":18446744073709551616}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(wire).is_err(), "{wire}");
+        }
     }
 }

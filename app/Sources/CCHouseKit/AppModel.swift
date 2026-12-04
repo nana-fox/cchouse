@@ -722,7 +722,7 @@ final class AppModel: ObservableObject {
             oauthPending = rt.id
             setTab(.browser, byUser: false)
             watchOAuth(rt)
-        case .guiReady, .unknown:
+        case .guiReady, .imeState, .unknown:
             break
         }
     }
@@ -796,7 +796,18 @@ final class AppModel: ObservableObject {
 
     func toggleIME() {
         guard tab == .browser, selected?.vmState == .running else { return }
-        imeVisible.toggle()
+        if imeVisible {
+            closeIME()
+        } else {
+            imeVisible = true
+        }
+    }
+
+    func closeIME() {
+        imeVisible = false
+        if tab == .browser, let v = selected?.vmView {
+            v.window?.makeFirstResponder(v)
+        }
     }
 
     func sendIME(_ text: String) {

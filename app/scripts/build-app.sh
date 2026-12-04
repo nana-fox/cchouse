@@ -114,6 +114,15 @@ for guest_bin in "${guest_bins[@]}"; do
   checksum="$(shasum -a 256 "$guest_out" | awk '{print $1}')"
   /usr/bin/plutil -insert "CCHGuestBinChecksums.$guest_bin" -string "$checksum" "$plist"
 done
+guest_scripts=(cch-ime-bridge cch-ime-session)
+for guest_script in "${guest_scripts[@]}"; do
+  script_src="$ROOT/guest-image/files/$guest_script"
+  [ -f "$script_src" ] && [ ! -L "$script_src" ] || die "missing guest script: $script_src"
+  guest_out="$OUT/Contents/Resources/guest/$guest_script"
+  install -m 0755 "$script_src" "$guest_out"
+  checksum="$(shasum -a 256 "$guest_out" | awk '{print $1}')"
+  /usr/bin/plutil -insert "CCHGuestBinChecksums.$guest_script" -string "$checksum" "$plist"
+done
 /usr/bin/plutil -lint "$plist"
 # SwiftPM resource bundles (SwiftTerm) live next to the binary.
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$OUT/Contents/Resources/"; done

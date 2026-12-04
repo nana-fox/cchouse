@@ -1,0 +1,757 @@
+#!/usr/bin/python3
+"""Private IBus engine and NDJSON Unix socket bridge for cchouse guest IME."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, TimeoutError
+from dataclasses import dataclass, field
+import errno
+from functools import partial
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import socket
+import stat
+import sys
+import threading
+import time
+import tempfile
+from typing import Any, Protocol
+
+
+ENGINE_NAME = "cch-host-input"
+BUS_NAME = "org.freedesktop.IBus.CCHostInput"
+MAX_TEXT_BYTES = 64 * 1024
+MAX_LINE_BYTES = 2 * 1024 * 1024
+PASSWORD_PURPOSES = frozenset((8, 9))
+DEBOUNCE_SECONDS = 0.015
+MAX_CLIENTS = 4
+MAX_GENERATION = (1 << 64) - 1
+FOCUS_CHANGED = "IME focus changed"
+DEFAULT_COMMIT_SETTLE_MS = 25
+MAX_COMMIT_SETTLE_MS = 250
+
+
+class ProtocolError(Exception):
+    """Static, text-free protocol or bridge error."""
+
+
+class ImeEngineAdapter(Protocol):
+    def update_preedit(self, text: str, cursor_begin: int, cursor_end: int) -> None: ...
+
+    def commit(self, text: str) -> None: ...
+
+    def reset(self) -> None: ...
+
+
+def dispatch_now(command: Any, *, settle_ms: int = 0) -> Any:
+    return command()
+
+
+def dispatch_on_main(
+    glib: Any,
+    command: Any,
+    *,
+    settle_ms: int = 0,
+    start_timeout: float = 1.5,
+    stop_event: threading.Event | None = None,
+) -> Any:
+    result = Future()
+    lock = threading.Lock()
+    started = False
+
+    def apply() -> bool:
+        nonlocal started
+        with lock:
+            if result.cancelled():
+                return False
+            started = True
+        try:
+            applied = command()
+            if applied and settle_ms:
+                # Keep the main loop free to handle IBus events while waiting.
+                def settled() -> bool:
+                    result.set_result(applied)
+                    return False
+
+                glib.timeout_add(settle_ms, settled)
+            else:
+                result.set_result(applied)
+        except Exception as error:
+            result.set_exception(error)
+        return False
+
+    source = glib.idle_add(apply)
+    try:
+        return result.result(timeout=start_timeout)
+    except TimeoutError:
+        if result.done():
+            return result.result(timeout=0)
+        with lock:
+            if not started:
+                result.cancel()
+                glib.source_remove(source)
+                raise ProtocolError("IBus request timed out") from None
+        # Wait for an already-started IBus operation and its settle callback
+        # so the host does not release queued HID keys ahead of commit.
+        if stop_event is None:
+            return result.result(timeout=None)
+        while True:
+            try:
+                return result.result(timeout=0.05)
+            except TimeoutError:
+                if result.done():
+                    return result.result(timeout=0)
+                if stop_event.is_set():
+                    raise ProtocolError("IME bridge shutting down") from None
+
+
+@dataclass(frozen=True)
+class ImeState:
+    available: bool = True
+    active: bool = False
+    password: bool = False
+    generation: int = 0
+    x: int = 0
+    y: int = 0
+    width: int = 0
+    height: int = 0
+
+    def to_event(self) -> dict[str, Any]:
+        return {
+            "event": "ime_state",
+            "available": self.available,
+            "active": self.active,
+            "password": self.password,
+            "generation": self.generation if self.available and self.active and not self.password else 0,
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+def is_password_purpose(purpose: Any) -> bool:
+    return isinstance(purpose, int) and not isinstance(purpose, bool) and purpose in PASSWORD_PURPOSES
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_preedit_args(text: Any, cursor_begin: Any, cursor_end: Any) -> tuple[str, int, int]:
+    if not isinstance(text, str):
+        raise ProtocolError("IME preedit text must be a string")
+    if "\x00" in text:
+        raise ProtocolError("IBus cannot represent NUL in text")
+    try:
+        encoded = text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ProtocolError("IME preedit text must be valid UTF-8") from None
+    if len(encoded) > MAX_TEXT_BYTES:
+        raise ProtocolError("IME preedit text exceeds 64 KiB")
+    if not _is_int(cursor_begin) or not _is_int(cursor_end):
+        raise ProtocolError("IME cursor indices must be integers")
+    if cursor_begin < 0 or cursor_end < 0:
+        raise ProtocolError("IME cursor indices must be non-negative")
+    if cursor_begin > cursor_end:
+        raise ProtocolError("IME cursor range is inverted")
+    if cursor_end > len(text):
+        raise ProtocolError("IME cursor exceeds text length")
+    return text, cursor_begin, cursor_end
+
+
+def validate_commit_args(text: Any) -> str:
+    if not isinstance(text, str):
+        raise ProtocolError("IME commit text must be a string")
+    if not text:
+        raise ProtocolError("IME commit text must be non-empty")
+    if "\x00" in text:
+        raise ProtocolError("IBus cannot represent NUL in text")
+    try:
+        encoded = text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ProtocolError("IME commit text must be valid UTF-8") from None
+    if len(encoded) > MAX_TEXT_BYTES:
+        raise ProtocolError("IME commit text exceeds 64 KiB")
+    return text
+
+
+class BridgeController:
+    """Thread-safe IME state tracker and NDJSON request dispatcher."""
+
+    def __init__(self, dispatch: Any = dispatch_now, *, commit_settle_ms: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._focused = False
+        self._password = False
+        self._next_generation = 1
+        self._active_generation = 0
+        self._x = 0
+        self._y = 0
+        self._width = 0
+        self._height = 0
+        self._engine: ImeEngineAdapter | None = None
+        self._on_state_change = None
+        self._dispatch = dispatch
+        self._commit_settle_ms = min(MAX_COMMIT_SETTLE_MS, max(0, commit_settle_ms))
+
+    def set_on_state_change(self, callback: Any) -> None:
+        with self._lock:
+            self._on_state_change = callback
+
+    def _activate_generation(self) -> None:
+        # A restarted bridge within the same guest boot must not reuse an old
+        # focus identifier still held by the host.
+        self._active_generation = max(self._next_generation, time.monotonic_ns())
+        self._next_generation = self._active_generation + 1
+
+    def on_focus_in(self, engine: ImeEngineAdapter, purpose: int = 0) -> None:
+        with self._lock:
+            self._engine = engine
+            self._focused = True
+            self._password = is_password_purpose(purpose)
+            if self._password:
+                self._active_generation = 0
+            else:
+                self._activate_generation()
+            self._x = 0
+            self._y = 0
+            self._width = 0
+            self._height = 0
+            cb = self._on_state_change
+        if cb is not None:
+            cb()
+
+    def on_focus_out(self) -> None:
+        with self._lock:
+            self._focused = False
+            self._password = False
+            self._active_generation = 0
+            self._engine = None
+            self._x = 0
+            self._y = 0
+            self._width = 0
+            self._height = 0
+            cb = self._on_state_change
+        if cb is not None:
+            cb()
+
+    def on_content_type(self, purpose: int, _hints: int = 0) -> None:
+        with self._lock:
+            password = is_password_purpose(purpose)
+            engine_to_reset = self._engine if self._focused and password and not self._password else None
+            if password:
+                self._active_generation = 0
+            elif self._focused and self._password:
+                self._activate_generation()
+            self._password = password
+            cb = self._on_state_change
+        if cb is not None:
+            cb()
+        if engine_to_reset is not None:
+            engine_to_reset.reset()
+
+    def on_cursor_location(self, x: int, y: int, width: int, height: int) -> None:
+        with self._lock:
+            self._x = int(x)
+            self._y = int(y)
+            self._width = int(width)
+            self._height = int(height)
+            cb = self._on_state_change
+        if cb is not None:
+            cb()
+
+    def on_engine_reset(self) -> None:
+        with self._lock:
+            engine = self._engine if self._focused else None
+        if engine is not None:
+            engine.reset()
+
+    def snapshot(self) -> ImeState:
+        with self._lock:
+            if not self._focused:
+                return ImeState()
+            active = not self._password
+            return ImeState(
+                available=True,
+                active=active,
+                password=self._password,
+                generation=self._active_generation,
+                x=self._x,
+                y=self._y,
+                width=self._width,
+                height=self._height,
+            )
+
+    def handle_line(self, raw_line: bytes) -> dict[str, Any]:
+        try:
+            message = json.loads(raw_line.decode("utf-8", errors="strict"))
+        except (ValueError, RecursionError):
+            return {"id": "", "ok": False, "error": "invalid request JSON"}
+        if not isinstance(message, dict):
+            return {"id": "", "ok": False, "error": "invalid request JSON"}
+
+        req_id = message.get("id")
+        # guestd generates decimal ASCII IDs. Never reflect arbitrary strings
+        # from a local client into replies.
+        if (
+            not isinstance(req_id, str)
+            or not 1 <= len(req_id) <= 20
+            or not req_id.isascii()
+            or not req_id.isdecimal()
+        ):
+            return {"id": "", "ok": False, "error": "missing request id"}
+
+        op = message.get("op")
+        generation = message.get("generation")
+        try:
+            if not _is_int(generation) or not 1 <= generation <= MAX_GENERATION:
+                raise ProtocolError(FOCUS_CHANGED)
+            if op == "ime_preedit":
+                args = validate_preedit_args(
+                    message.get("text"),
+                    message.get("cursor_begin"),
+                    message.get("cursor_end"),
+                )
+            elif op == "ime_commit":
+                args = (validate_commit_args(message.get("text")),)
+            elif op == "ime_reset":
+                args = ()
+            else:
+                raise ProtocolError("unknown IME operation")
+        except ProtocolError as error:
+            return {"id": req_id, "ok": False, "error": str(error)}
+
+        try:
+            # Perform the focus check and the IBus call on the same main-loop
+            # turn. A queued commit must respect focus changes while waiting.
+            settle_ms = self._commit_settle_ms if op == "ime_commit" else 0
+            if not self._dispatch(lambda: self._apply(op, args, generation), settle_ms=settle_ms):
+                return {"id": req_id, "ok": False, "error": FOCUS_CHANGED}
+        except Exception:
+            return {"id": req_id, "ok": False, "error": "IME bridge operation failed"}
+
+        return {"id": req_id, "ok": True}
+
+    def _apply(self, op: str, args: tuple, generation: int) -> bool:
+        with self._lock:
+            engine = self._engine if generation == self._active_generation else None
+        if engine is None:
+            return False
+        if op == "ime_reset" or (op == "ime_preedit" and not args[0]):
+            engine.reset()
+        elif op == "ime_preedit":
+            engine.update_preedit(*args)
+        else:
+            engine.commit(*args)
+        return True
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("unsafe IME directory")
+
+
+def _encode_json_line(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+@dataclass
+class Client:
+    buffer: bytearray = field(default_factory=bytearray)
+    state: ImeState | None = None
+
+
+class UnixBridgeServer:
+    """Single-loop selector NDJSON Unix socket server with debounced ime_state push."""
+
+    def __init__(
+        self,
+        ime_dir: Path,
+        controller: BridgeController,
+        debounce_seconds: float = DEBOUNCE_SECONDS,
+    ) -> None:
+        self.ime_dir = Path(ime_dir)
+        self.socket_path = self.ime_dir / "ime.sock"
+        self.ready_path = self.ime_dir / "ready"
+        self.controller = controller
+        self.debounce_seconds = debounce_seconds
+        self._selector = selectors.DefaultSelector()
+        self._listen_sock: socket.socket | None = None
+        self._clients: dict[socket.socket, Client] = {}
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._stop_event = threading.Event()
+        self._pending_deadline: float | None = None
+        self._ready = False
+
+    def bind(self) -> None:
+        _ensure_private_dir(self.ime_dir)
+        for stale in (self.ready_path, self.socket_path):
+            stale.unlink(missing_ok=True)
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            sock.bind(str(self.socket_path))
+        except OSError:
+            sock.close()
+            raise
+        finally:
+            os.umask(old_umask)
+        self._listen_sock = sock
+        sock.listen(8)
+        sock.setblocking(False)
+        self._selector.register(sock, selectors.EVENT_READ, data="accept")
+        self._selector.register(self._wake_r, selectors.EVENT_READ, data="wake")
+        self.controller.set_on_state_change(self.notify_state_change)
+
+    def mark_ready(self) -> None:
+        fd, tmp_path = tempfile.mkstemp(prefix=".ready.", dir=self.ime_dir)
+        try:
+            os.close(fd)
+            os.replace(tmp_path, self.ready_path)
+            self._ready = True
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+
+    def notify_state_change(self) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            os.write(self._wake_w, b"1")
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EBADF):
+                raise
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            os.write(self._wake_w, b"q")
+        except OSError:
+            pass
+
+    def serve_forever(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                timeout: float | None = None
+                if self._pending_deadline is not None:
+                    timeout = max(0.0, self._pending_deadline - time.monotonic())
+                events = self._selector.select(timeout=timeout)
+                for key, _ in events:
+                    if key.data == "accept":
+                        self._accept_client()
+                    elif key.data == "wake":
+                        self._drain_wake()
+                        if self.debounce_seconds <= 0:
+                            self._flush_state_change()
+                        elif self._pending_deadline is None:
+                            self._pending_deadline = time.monotonic() + self.debounce_seconds
+                    elif key.data == "client":
+                        self._read_client(key.fileobj)
+
+                if self._pending_deadline is not None and time.monotonic() >= self._pending_deadline:
+                    self._pending_deadline = None
+                    self._flush_state_change()
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.controller.set_on_state_change(None)
+        for client in list(self._clients):
+            self._drop_client(client)
+        if self._listen_sock is not None:
+            try:
+                self._selector.unregister(self._listen_sock)
+            except Exception:
+                pass
+            self._listen_sock.close()
+            self._listen_sock = None
+            self.socket_path.unlink(missing_ok=True)
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                self._selector.unregister(fd)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._selector.close()
+        if self._ready:
+            self.ready_path.unlink(missing_ok=True)
+            self._ready = False
+
+    def _drain_wake(self) -> None:
+        while True:
+            try:
+                chunk = os.read(self._wake_r, 256)
+                if not chunk:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _accept_client(self) -> None:
+        assert self._listen_sock is not None
+        try:
+            conn, _ = self._listen_sock.accept()
+        except BlockingIOError:
+            return
+        if len(self._clients) >= MAX_CLIENTS:
+            conn.close()
+            return
+        conn.setblocking(False)
+        self._clients[conn] = Client()
+        self._selector.register(conn, selectors.EVENT_READ, data="client")
+        self._send_state(conn, self.controller.snapshot())
+
+    def _read_client(self, conn: socket.socket) -> None:
+        client = self._clients.get(conn)
+        if client is None:
+            return
+        buf = client.buffer
+        try:
+            chunk = conn.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop_client(conn)
+            return
+
+        if not chunk:
+            self._drop_client(conn)
+            return
+
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                if len(buf) > MAX_LINE_BYTES:
+                    self._drop_client(conn)
+                return
+            if nl > MAX_LINE_BYTES:
+                self._drop_client(conn)
+                return
+            raw_line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            reply = self.controller.handle_line(raw_line)
+            if not self._send_to_client(conn, _encode_json_line(reply)):
+                return
+
+    def _flush_state_change(self) -> None:
+        snapshot = self.controller.snapshot()
+        for conn in list(self._clients):
+            self._send_state(conn, snapshot)
+
+    def _send_state(self, conn: socket.socket, state: ImeState) -> None:
+        client = self._clients[conn]
+        if client.state != state and self._send_to_client(conn, _encode_json_line(state.to_event())):
+            client.state = state
+
+    def _send_to_client(self, conn: socket.socket, payload: bytes) -> bool:
+        try:
+            conn.sendall(payload)
+            return True
+        except OSError:
+            self._drop_client(conn)
+            return False
+
+    def _drop_client(self, conn: socket.socket) -> None:
+        self._clients.pop(conn, None)
+        try:
+            self._selector.unregister(conn)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def default_ime_dir() -> Path:
+    configured = os.environ.get("CCH_IME_DIR")
+    if configured:
+        return Path(configured)
+    return Path.home() / ".cache" / "cchouse-ime"
+
+
+def run_ibus_bridge() -> int:
+    import gi
+
+    gi.require_version("IBus", "1.0")
+    from gi.repository import GLib, IBus
+
+    IBus.init()
+    bus = IBus.Bus()
+    if not bus.is_connected():
+        return 1
+    loop = GLib.MainLoop()
+
+    try:
+        commit_settle_ms = min(
+            MAX_COMMIT_SETTLE_MS,
+            max(0, int(os.getenv("CCH_IME_COMMIT_SETTLE_MS", str(DEFAULT_COMMIT_SETTLE_MS)))),
+        )
+    except ValueError:
+        commit_settle_ms = DEFAULT_COMMIT_SETTLE_MS
+    stop_event = threading.Event()
+    controller = BridgeController(
+        dispatch=partial(dispatch_on_main, GLib, stop_event=stop_event), commit_settle_ms=commit_settle_ms
+    )
+    connection = bus.get_connection()
+    focused_engine = None
+
+    class CCHHostInputEngine(IBus.Engine):
+        __gtype_name__ = "CCHHostInputEngine"
+        context = None
+        purpose = 0
+
+        def update_preedit(self, text: str, cursor_begin: int, cursor_end: int) -> None:
+            preedit = IBus.Text.new_from_string(text)
+            if text:
+                preedit.append_attribute(IBus.AttrType.UNDERLINE, IBus.AttrUnderline.SINGLE, 0, len(text))
+                if cursor_end > cursor_begin:
+                    preedit.append_attribute(
+                        IBus.AttrType.UNDERLINE, IBus.AttrUnderline.DOUBLE, cursor_begin, cursor_end
+                    )
+            self.update_preedit_text_with_mode(
+                preedit, cursor_end, bool(text), IBus.PreeditFocusMode.CLEAR
+            )
+
+        def commit(self, text: str) -> None:
+            self.reset()
+            self.commit_text(IBus.Text.new_from_string(text))
+            flush = getattr(connection, "flush_sync", None)
+            if callable(flush):
+                flush(None)
+
+        def reset(self) -> None:
+            self.update_preedit("", 0, 0)
+
+        def do_focus_in(self) -> None:
+            self.do_focus_in_id("", "")
+
+        def do_focus_in_id(self, object_path: str, client: str) -> None:
+            nonlocal focused_engine
+            if client == "fake":
+                if focused_engine is not None:
+                    focused_engine.do_focus_out()
+                return
+            if focused_engine is not None and (focused_engine is not self or self.context != object_path):
+                focused_engine.do_focus_out()
+            self.context = object_path
+            focused_engine = self
+            controller.on_focus_in(self, self.purpose)
+
+        def do_focus_out(self) -> None:
+            nonlocal focused_engine
+            self.context = None
+            self.purpose = 0
+            if focused_engine is self:
+                focused_engine = None
+                controller.on_focus_out()
+                self.reset()
+
+        def do_focus_out_id(self, object_path: str) -> None:
+            if self.context == object_path:
+                self.do_focus_out()
+
+        def do_disable(self) -> None:
+            self.do_focus_out()
+
+        def do_destroy(self) -> None:
+            self.do_focus_out()
+            IBus.Engine.do_destroy(self)
+
+        def do_reset(self) -> None:
+            if focused_engine is self:
+                controller.on_engine_reset()
+
+        def do_set_cursor_location(self, x: int, y: int, width: int, height: int) -> None:
+            if focused_engine is self:
+                controller.on_cursor_location(x, y, width, height)
+
+        def do_set_content_type(self, purpose: int, hints: int) -> None:
+            self.purpose = purpose
+            if focused_engine is self:
+                controller.on_content_type(purpose, hints)
+
+        def do_process_key_event(self, _keyval: int, _keycode: int, _state: int) -> bool:
+            return False
+
+    class Factory(IBus.Factory):
+        next_engine = 0
+
+        def do_create_engine(self, name: str) -> Any:
+            if name != ENGINE_NAME:
+                return None
+            self.next_engine += 1
+            return CCHHostInputEngine(
+                engine_name=ENGINE_NAME,
+                object_path=f"/org/freedesktop/IBus/CCHostInput/{self.next_engine}",
+                connection=self.get_connection(),
+                has_focus_id=True,
+            )
+
+    factory = Factory(connection=connection, object_path=IBus.PATH_FACTORY)
+    component = IBus.Component(
+        name=BUS_NAME, description="cchouse host input bridge", version="1", license="MIT",
+        author="cchouse", homepage="", command_line="", textdomain="",
+    )
+    component.add_engine(IBus.EngineDesc(
+        name=ENGINE_NAME, longname="cchouse Host Input", description="Host input transport",
+        language="other", license="MIT", author="cchouse", icon="", layout="us",
+    ))
+    if not bus.register_component(component):
+        return 1
+
+    server = UnixBridgeServer(default_ime_dir(), controller)
+    server_thread = None
+
+    def on_engine_set(bus_obj: Any, result: Any, _user_data: Any) -> None:
+        nonlocal server_thread
+        try:
+            if bus_obj.set_global_engine_async_finish(result):
+                server.bind()
+                server.mark_ready()
+                server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                server_thread.start()
+                return
+        except Exception:
+            pass
+        loop.quit()
+
+    def shutdown(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(loop.quit)
+
+    bus.connect("disconnected", lambda _bus: loop.quit())
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    bus.set_global_engine_async(ENGINE_NAME, 3000, None, on_engine_set, None)
+    try:
+        loop.run()
+    finally:
+        stop_event.set()
+        if server_thread is None:
+            server.close()
+        else:
+            server.stop()
+            server_thread.join()
+    return int(server_thread is None)
+
+
+if __name__ == "__main__":
+    try:
+        status = run_ibus_bridge()
+    except Exception:
+        status = 1
+    if status:
+        print("cch-ime-bridge: initialization failed", file=sys.stderr)
+    sys.exit(status)
