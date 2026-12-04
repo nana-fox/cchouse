@@ -47,7 +47,7 @@ struct GuestBinStore: GuestBinProviding {
         let entries = checksums.sorted { $0.key < $1.key }.map { ($0.key, $0.value.lowercased()) }
         let manifest = entries.map { "\($0.0) \($0.1)\n" }.joined()
         let version = Self.digest(Data(manifest.utf8))
-        let source = try Self.openDirectory(resources)
+        let (source, _) = try Self.openDirectory(resources)
         defer { close(source) }
         let files = try entries.map { name, checksum in
             (name: name, checksum: checksum, bytes: try Self.readVerified(name, in: source, checksum: checksum))
@@ -56,7 +56,7 @@ struct GuestBinStore: GuestBinProviding {
         try Self.layoutLock.withLock { try DataLayout.prepare(paths.root) }
         let root = paths.guestBinDir
         if mkdir(root.path, 0o700) != 0, errno != EEXIST { throw Failure.invalidDirectory }
-        let rootFD = try Self.openDirectory(root, expectedMode: 0o700)
+        let (rootFD, _) = try Self.openDirectory(root, allowedModes: [0o700])
         defer { close(rootFD) }
         let destination = root.appendingPathComponent(version, isDirectory: true)
         if !Self.exists(destination) {
@@ -74,12 +74,20 @@ struct GuestBinStore: GuestBinProviding {
             }
         }
 
-        let target = try Self.openDirectory(destination, expectedMode: 0o755, upgradeFrom: 0o700)
+        let (target, targetMode) = try Self.openDirectory(destination, allowedModes: [0o755, 0o700])
         defer { close(target) }
         let names = try FileManager.default.contentsOfDirectory(atPath: destination.path)
         guard Set(names) == Set(checksums.keys) else { throw Failure.invalidDirectory }
         for file in files {
             _ = try Self.readVerified(file.name, in: target, checksum: file.checksum, cachedSize: file.bytes.count)
+        }
+        // Only expose a legacy private cache directory after every filename and SHA-256 passes.
+        if targetMode == 0o700 {
+            var info = stat()
+            guard fchmod(target, 0o755) == 0, fstat(target, &info) == 0,
+                  info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o755 else {
+                throw Failure.invalidDirectory
+            }
         }
         return destination
     }
@@ -89,28 +97,18 @@ struct GuestBinStore: GuestBinProviding {
         return lstat(url.path, &info) == 0 || errno != ENOENT
     }
 
-    private static func openDirectory(_ url: URL, expectedMode: mode_t? = nil,
-                                      upgradeFrom: mode_t? = nil) throws -> Int32 {
+    private static func openDirectory(_ url: URL, allowedModes: Set<mode_t>? = nil) throws -> (fd: Int32, mode: mode_t) {
         let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Failure.invalidDirectory }
-        if let expectedMode {
-            var info = stat()
-            guard fstat(fd, &info) == 0, info.st_uid == geteuid() else {
-                close(fd)
-                throw Failure.invalidDirectory
-            }
-            if let upgradeFrom, info.st_mode & 0o7777 == upgradeFrom {
-                guard fchmod(fd, expectedMode) == 0, fstat(fd, &info) == 0 else {
-                    close(fd)
-                    throw Failure.invalidDirectory
-                }
-            }
-            guard info.st_mode & 0o7777 == expectedMode else {
+        var info = stat()
+        if let allowedModes {
+            guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+                  allowedModes.contains(info.st_mode & 0o7777) else {
                 close(fd)
                 throw Failure.invalidDirectory
             }
         }
-        return fd
+        return (fd, info.st_mode & 0o7777)
     }
 
     private static func readVerified(_ name: String, in directory: Int32, checksum: String,

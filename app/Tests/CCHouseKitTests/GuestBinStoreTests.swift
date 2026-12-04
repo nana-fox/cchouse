@@ -136,6 +136,18 @@ final class GuestBinStoreTests: XCTestCase {
         }
     }
 
+    func testCorruptedLegacyPrivateDirectoryStaysPrivate() throws {
+        let (paths, resources) = try fixture()
+        let store = try install(["cch-guestd": Data("guest daemon".utf8)], paths: paths, resources: resources)
+        let dir = try store.prepareGuestBin()
+        XCTAssertEqual(chmod(dir.path, 0o700), 0)
+        try Data("tampered".utf8).write(to: dir.appendingPathComponent("cch-guestd"))
+        XCTAssertThrowsError(try store.prepareGuestBin()) {
+            XCTAssertEqual($0 as? GuestBinStore.Failure, .checksumMismatch("cch-guestd"))
+        }
+        XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o700)
+    }
+
     @MainActor func testReadOnlyGuestShareInEveryNetworkMode() async throws {
         let (paths, resources) = try fixture()
         try DataLayout.prepare(paths.root)
