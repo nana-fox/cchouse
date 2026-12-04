@@ -450,13 +450,39 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         XCTAssertFalse(runtime.netConnected)
         XCTAssertNil(runtime.lastError, "credential read happened in invalidation")
         XCTAssertNotEqual(gate.current, armed)
-        XCTAssertThrowsError(try gate.arm(armed) {})
+        XCTAssertThrowsError(try gate.admit(armed))
         let revoked = gate.current
         runtime.hostNetworkInvalidated(switched)
         XCTAssertEqual(gate.current, revoked)
         runtime.hostNetworkRecovered()
         XCTAssertTrue(runtime.lastError?.contains("没有找到该账号的节点信息") == true)
         XCTAssertFalse(runtime.netConnected)
+    }
+
+    func testSameInterfaceRouteUpdateRevokesRuntime() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { clean(runtime, store) }
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        let armed = gate.current
+        runtime.gatewayDidArm(4, generation: armed)
+        runtime.gatewayStateChanged(.connected, epoch: 4, instance: instance)
+        let watcher = HostNetworkWatcher(pathActions: .init(
+            invalidate: { runtime.hostNetworkInvalidated($0) },
+            recover: { _ in runtime.hostNetworkRecovered() }
+        ))
+        defer { watcher.stop() }
+
+        let first = NetworkChangeFilter.Signature(satisfied: true, interfaces: ["en0"],
+                                                  gateways: [.hostPort(host: "192.0.2.1", port: .any)])
+        let second = NetworkChangeFilter.Signature(satisfied: true, interfaces: ["en0"],
+                                                   gateways: [.hostPort(host: "192.0.2.2", port: .any)])
+        watcher.observe(first)
+        XCTAssertTrue(runtime.netConnected, "The first observation only establishes the baseline")
+        watcher.observe(first)
+        XCTAssertTrue(runtime.netConnected, "An unrelated path update must keep the original gateway armed")
+        watcher.observe(second)
+        XCTAssertFalse(runtime.netConnected, "A same-interface route update must revoke immediately")
+        XCTAssertNotEqual(gate.current, armed, "The old arming generation must be revoked")
     }
 
     func testHostRecoveryRespectsExitConfirmationAndShutdown() throws {

@@ -372,7 +372,7 @@ final class AccountSafetyTests: XCTestCase {
 
         XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
         XCTAssertFalse(gate.acceptsTraffic)
-        XCTAssertThrowsError(try gate.arm(previous) { XCTFail("Revoked probe must not arm") })
+        XCTAssertThrowsError(try gate.admit(previous))
     }
 
     func testOnlyTheStillRunningLockedVMCanReuseBindingRetryProof() {
@@ -391,8 +391,6 @@ final class AccountSafetyTests: XCTestCase {
         let old = gate.open()
         let rt = AccountRuntime(config: try store.load(id), store: store, netGate: gate)
         let configPath = store.paths.configFile(id).path
-        var attemptedOldProxy = false
-        let completeOldProbe = { try gate.arm(old) { attemptedOldProxy = true } }
         store.diskCheckpoint = { point in
             if point == "node.intent" { XCTAssertFalse(gate.acceptsTraffic, "must revoke before writing the intent") }
             if point == "node.promoted" { XCTAssertEqual(chflags(configPath, UInt32(UF_IMMUTABLE)), 0) }
@@ -404,8 +402,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(try store.secrets.load(id), replacement, "failure injected after ready and promotion")
         XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
         XCTAssertFalse(gate.acceptsTraffic)
-        XCTAssertThrowsError(try completeOldProbe())
-        XCTAssertFalse(attemptedOldProxy)
+        XCTAssertThrowsError(try gate.admit(old))
         XCTAssertEqual(chflags(configPath, 0), 0)
         store.diskCheckpoint = { _ in }
         XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])

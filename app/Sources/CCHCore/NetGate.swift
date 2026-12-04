@@ -1,13 +1,8 @@
 import Foundation
 
-/// Serializes "may this upstream be armed?" against shutdown (Codex P1: a probe that finished during
-/// the stop grace period re-armed the gateway).
-///
-/// Every connect attempt takes a generation from `advance()`. `close()` (entering `.stopping`) bumps
-/// the generation and shuts the gate *under the same lock* that `arm` holds while it calls `setProxy`.
-/// So either the arm finished before `close()` returned — and the caller's subsequent `pause()` revokes
-/// it — or it sees the gate closed and refuses. There is no interleaving that leaves a stopping
-/// account connected.
+/// Checks whether an upstream can still be armed. Callers check on the same queue that orders
+/// setProxy and pause. Closing or advancing invalidates queued attempts; a subsequent pause
+/// revokes any command already admitted. The lock covers only the generation and open flag.
 public final class NetGate: @unchecked Sendable {
     public struct Revoked: Error, Equatable, CustomStringConvertible {
         public let generation: Int
@@ -33,12 +28,9 @@ public final class NetGate: @unchecked Sendable {
     public var current: Int { lock.withLock { generation } }
     public var acceptsTraffic: Bool { lock.withLock { isOpen } }
 
-    /// Runs `body` (the `setProxy` call) only while the gate is open and `generation` is still current.
-    /// Holds the lock for the duration, so `close()` cannot slip in between the check and the call.
-    public func arm<T>(_ generation: Int, _ body: () throws -> T) throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        guard isOpen, generation == self.generation else { throw Revoked(generation: generation) }
-        return try body()
+    public func admit(_ generation: Int) throws {
+        try lock.withLock {
+            guard isOpen, generation == self.generation else { throw Revoked(generation: generation) }
+        }
     }
 }
