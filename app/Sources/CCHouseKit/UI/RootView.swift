@@ -12,7 +12,7 @@ struct RootView: View {
                 if let rt = model.selected {
                     WorkspaceView(rt: rt).id(rt.id)
                 } else if model.showsSetupPage {
-                    BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache)
+                    BaseSetupView(setup: model.baseSetup)
                 } else {
                     WelcomeView()
                 }
@@ -26,8 +26,7 @@ struct RootView: View {
             case .newAccount(let prefill): NodeSheet(wizard: NodeWizard(model: model, kind: .new, prefill: prefill))
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
-            case .baseSetup: BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: true, runtimeRequested: true)
-            case .claudeSetup: BaseSetupView(setup: model.baseSetup, claudeCache: model.claudeCache, inSheet: true)
+            case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
             }
         }
         .modifier(DialogsModifier())
@@ -385,16 +384,10 @@ struct MoreMenu: View {
                     model.restart(rt)
                 }
             }
-            if model.upgradeAvailable(rt) {
-                MoreMenuRow(title: "升级环境…") {
+            if rt.lifecycleRefusal == nil && model.baseAvailable && !model.baseSetup.isWorking {
+                MoreMenuRow(title: "重置…") {
                     open = false
-                    model.presentUpgradeConfirmation(rt)
-                }
-            }
-            if rt.lifecycleRefusal == nil || model.baseNeedsSetup {
-                MoreMenuRow(title: model.runtimeMenuTitle) {
-                    open = false
-                    model.openRuntimeMenuAction(for: rt)
+                    model.dialog = .reset(rt)
                 }
             }
             Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)

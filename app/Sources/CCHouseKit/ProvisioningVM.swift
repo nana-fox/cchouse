@@ -100,8 +100,9 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
         try cfg.validate()
         let vm = VZVirtualMachine(configuration: cfg)
         vm.delegate = self
+        let drain = SerialDrain()
         let serial = Task.detached {
-            try await Self.readSerial(pipe.fileHandleForReading, onStep: onStep)
+            try await Self.readSerial(pipe.fileHandleForReading, drain: drain, onStep: onStep)
         }
 
         let outcome: Result<Void, Error>
@@ -129,13 +130,23 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
             }
         }
         try? pipe.fileHandleForWriting.close()
+        drain.begin()
         let events = await serial.result
         try Task.checkCancellation()
         try outcome.get()
-        return try events.get().result(didShutDownCleanly: true)
+        let cleanShutdown = if case .success? = stopped { true } else { false }
+        return try events.get().result(didShutDownCleanly: cleanShutdown)
     }
 
-    private nonisolated static func readSerial(_ handle: FileHandle,
+    private final class SerialDrain: @unchecked Sendable {
+        private let lock = NSLock()
+        private var deadline: ContinuousClock.Instant?
+
+        func begin() { lock.withLock { deadline = .now + .seconds(5) } }
+        var expired: Bool { lock.withLock { deadline.map { ContinuousClock.now >= $0 } ?? false } }
+    }
+
+    private nonisolated static func readSerial(_ handle: FileHandle, drain: SerialDrain,
                                                onStep: @escaping @Sendable (String) -> Void) async throws -> ProvisioningSerialEvents {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -144,7 +155,18 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
                 var buffer = [UInt8](repeating: 0, count: 16 << 10)
                 var line = [UInt8]()
                 var overlong = false
+                var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
                 while true {
+                    if drain.expired {
+                        continuation.resume(throwing: ProvisioningError.timedOut)
+                        return
+                    }
+                    let ready = poll(&descriptor, 1, 100)
+                    if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+                    guard ready > 0 else {
+                        continuation.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                        return
+                    }
                     let count = read(handle.fileDescriptor, &buffer, buffer.count)
                     if count < 0 && errno == EINTR { continue }
                     guard count >= 0 else {

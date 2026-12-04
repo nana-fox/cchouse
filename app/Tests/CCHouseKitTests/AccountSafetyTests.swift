@@ -23,7 +23,7 @@ final class AccountSafetyTests: XCTestCase {
                       network: network,
                       proxy: network == .fixedNode ? .init(mode: "single", proto: "socks5", endpointLabel: "fixture", keychainRef: "fixture") : nil,
                       createdAt: Date(timeIntervalSince1970: 0), machineIdB64: "AAAA",
-                      guestCapabilities: BaseManifest.required, baseVersion: version)
+                      baseVersion: version)
     }
 
     private func digest(_ data: Data) -> String {
@@ -34,11 +34,8 @@ final class AccountSafetyTests: XCTestCase {
         let diskBytes = Data(disk.utf8), efiBytes = Data(efi.utf8)
         try diskBytes.write(to: store.paths.baseDisk)
         try efiBytes.write(to: store.paths.baseEFI)
-        let manifest: [String: Any] = [
-            "version": version, "capabilities": BaseManifest.required.map(\.rawValue),
-            "disk": ["sha256": digest(diskBytes)], "efi": ["sha256": digest(efiBytes)],
-        ]
-        try JSONSerialization.data(withJSONObject: manifest).write(to: store.paths.baseManifest)
+        try BaseManifest(version: version, diskID: digest(Data(version.utf8)), diskSHA256: digest(diskBytes),
+                         diskSize: UInt64(diskBytes.count), efiSHA256: digest(efiBytes)).encoded().write(to: store.paths.baseManifest)
     }
 
     func testStaleConfigCannotOverwriteANewerSave() throws {
@@ -69,7 +66,7 @@ final class AccountSafetyTests: XCTestCase {
         try FileManager.default.moveItem(at: original, to: hidden)
         let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
         try store.secrets.save(secret, for: id)
-        XCTAssertFalse(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertFalse(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(try store.secrets.load(id), secret)
         XCTAssertTrue(FileManager.default.fileExists(atPath: hidden.path))
     }
@@ -81,24 +78,6 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(store.state(of: id), .blocked(nil))
         XCTAssertTrue(store.takenAccountIDs.contains(id.rawValue))
         XCTAssertNil(store.reserve(.restart, for: id))
-    }
-
-    func testQuitLeavesDurableUpgradeForNextInstance() throws {
-        let store = try fixture()
-        try store.save(config(.offline, version: "13.20260101.1200"))
-        try Data("original".utf8).write(to: store.paths.disk(id))
-        try installBase(store, disk: "replacement", efi: "EFI", version: "13.20260102.1200")
-        let model = try AppModel(paths: store.paths)
-        defer { model.shutdownControl() }
-        let rt = try XCTUnwrap(model.selected)
-        let owner = try XCTUnwrap(rt.beginOperation(.upgrade))
-        try model.store.beginUpgrade(id, confirmedTarget: try model.store.upgradeTarget(for: id), owner: owner)
-        let before = try Data(contentsOf: store.paths.accountsDir.appendingPathComponent(".txn/safety/op.json"))
-        model.stopAll {}
-        XCTAssertThrowsError(try model.store.rollbackUpgrade(id))
-        XCTAssertThrowsError(try model.store.commitUpgrade(id))
-        XCTAssertEqual(try Data(contentsOf: store.paths.accountsDir.appendingPathComponent(".txn/safety/op.json")), before)
-        XCTAssertEqual(try String(contentsOf: store.paths.disk(id), encoding: .utf8), "replacement")
     }
 
     func testDeletedIDCanBeRecreatedBeforeOldCredentialCleanup() throws {
@@ -122,33 +101,26 @@ final class AccountSafetyTests: XCTestCase {
         let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
         let node = try NodeURI.parse(replacement.exit).get()
         _ = try store.create(id: id, displayName: "重建", tier: .light, node: node, secret: replacement, probe: nil)
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(try files.load(id), replacement)
         XCTAssertEqual(try store.load(id).displayName, "重建")
     }
 
-    func testAppMigratesLayoutOnlyWithInstanceLockAndThenLeavesMarkerUntouched() throws {
+    func testAppRefusesPreviousLayoutsBeforeWriting() throws {
         let store = try fixture()
         let marker = DataLayout.marker(in: store.paths.root)
-        try Data("1\n".utf8).write(to: marker)
-        let lockURL = store.paths.runDir.appendingPathComponent("app.lock")
-        try withExtendedLifetime(InstanceLock.acquire(lockURL)) {
-            XCTAssertThrowsError(try AppModel(paths: store.paths)) { XCTAssertTrue($0 is InstanceLock.Busy) }
-            XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "1\n")
+        let names = try FileManager.default.contentsOfDirectory(atPath: store.paths.root.path).sorted()
+        let lock = store.paths.runDir.appendingPathComponent("app.lock")
+        for value in ["1", "2", ""] {
+            let bytes = Data((value + "\n").utf8)
+            try bytes.write(to: marker)
+            XCTAssertThrowsError(try AppModel(paths: store.paths)) {
+                guard case DataLayout.Refusal.unsupportedVersion = $0 else { return XCTFail("\($0)") }
+            }
+            XCTAssertEqual(try Data(contentsOf: marker), bytes)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.paths.root.path).sorted(), names)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: lock.path))
         }
-        func launch() throws {
-            let model = try AppModel(paths: store.paths)
-            model.shutdownControl()
-        }
-        try launch()
-        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "2\n")
-        var first = stat(), second = stat()
-        XCTAssertEqual(lstat(marker.path, &first), 0)
-        try launch()
-        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "2\n")
-        XCTAssertEqual(lstat(marker.path, &second), 0)
-        XCTAssertEqual(first.st_ino, second.st_ino)
-        XCTAssertEqual(second.st_mode & 0o777, 0o600)
     }
 
     func testBindingPublishesTheUnifiedJournalBeforeStagingCredentials() throws {
@@ -167,7 +139,7 @@ final class AccountSafetyTests: XCTestCase {
                 throw RuntimeError("simulated cut")
             }
         }) { XCTAssertEqual(String(describing: $0), "simulated cut") }
-        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        XCTAssertEqual(store.recoverInterruptedTransactions().bindingRecovered, [id])
         XCTAssertEqual(try store.load(id).network, .offline)
     }
 
@@ -186,12 +158,12 @@ final class AccountSafetyTests: XCTestCase {
         let staged = FileSecretStore(root: store.paths.root).directory.appendingPathComponent(".safety.replacement")
         XCTAssertEqual(chmod(directory.path, 0o600), 0)
         defer { chmod(directory.path, 0o700) }
-        let first = store.recoverInterruptedUpgrades()
+        let first = store.recoverInterruptedTransactions()
         XCTAssertEqual(first.bindingFailed.map { $0.0 }, [id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
         XCTAssertEqual(try store.secrets.load(id), old)
         XCTAssertEqual(chmod(directory.path, 0o700), 0)
-        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        XCTAssertEqual(store.recoverInterruptedTransactions().bindingRecovered, [id])
         target.generation = 1
         XCTAssertEqual(try store.load(id), target)
         XCTAssertEqual(try store.secrets.load(id), incoming)
@@ -208,7 +180,7 @@ final class AccountSafetyTests: XCTestCase {
             if $0 == .readyWritten { throw RuntimeError("simulated cut") }
         })
         try store.secrets.discardReplacement(id)
-        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingFailed.map { $0.0 }, [id])
+        XCTAssertEqual(store.recoverInterruptedTransactions().bindingFailed.map { $0.0 }, [id])
         XCTAssertEqual(try store.secrets.load(id), old)
         XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), try config(.fixedNode).encoded())
         XCTAssertThrowsError(try store.load(id))
@@ -289,14 +261,14 @@ final class AccountSafetyTests: XCTestCase {
 
         XCTAssertEqual(chmod(aliasConfig.path, 0), 0)
         defer { chmod(aliasConfig.path, 0o600) }
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertTrue(try files.load(id) == secret)
         XCTAssertTrue(fm.fileExists(atPath: staged.path))
         XCTAssertTrue(store.takenAccountIDs.contains(id.rawValue))
         XCTAssertTrue(store.loadAllReporting().failures.first.map { "\($0.1)".contains("改为 safety") } == true)
 
         XCTAssertEqual(chmod(aliasConfig.path, 0o600), 0)
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertTrue(try files.load(id) == secret)
         XCTAssertFalse(fm.fileExists(atPath: staged.path), "Verified owner has no replacement intent")
 
@@ -304,39 +276,10 @@ final class AccountSafetyTests: XCTestCase {
         unrelated.id = try XCTUnwrap(AccountID("unrelated"))
         try FileOps.writeAtomically(unrelated.encoded(), to: aliasConfig, mode: 0o600)
         try files.stageReplacement(secret, for: id, transaction: UUID())
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertNil(try files.load(id))
         XCTAssertFalse(fm.fileExists(atPath: staged.path))
         XCTAssertFalse(store.takenAccountIDs.contains(id.rawValue))
-    }
-
-    func testBaselinePreparationBeforeStatePublishedRecoversOriginalMedia() throws {
-        let store = try fixture()
-        let before = config(.offline, version: "13.20260101.1200")
-        try store.save(before)
-        let disk = Data("original vm disk".utf8), efi = Data("original vm efi".utf8)
-        try disk.write(to: store.paths.disk(id))
-        try efi.write(to: store.paths.efi(id))
-        let journal = store.upgradeOld(id)
-        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-        try before.encoded().write(to: journal.appendingPathComponent("config.json"))
-        try Data().write(to: journal.appendingPathComponent("retains-backups"))
-        XCTAssertEqual(store.recoverInterruptedUpgrades().rolledBack, [id])
-        XCTAssertEqual(try store.load(id), before)
-        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), disk)
-        XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), efi)
-
-        // The same disk and config identities do not make a recorded but unreadable phase safe.
-        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-        try before.encoded().write(to: journal.appendingPathComponent("config.json"))
-        try Data().write(to: journal.appendingPathComponent("retains-backups"))
-        let state = journal.appendingPathComponent("state")
-        try Data("swapping".utf8).write(to: state)
-        XCTAssertEqual(chmod(state.path, 0), 0)
-        defer { chmod(state.path, 0o600) }
-        XCTAssertEqual(store.recoverInterruptedUpgrades().failed.map { $0.0 }, [id])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
-        XCTAssertThrowsError(try store.load(id))
     }
 
     func testFailedIntentOnStoppedVMNeverReopensTheGate() throws {
@@ -405,7 +348,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertThrowsError(try gate.admit(old))
         XCTAssertEqual(chflags(configPath, 0), 0)
         store.diskCheckpoint = { _ in }
-        XCTAssertEqual(store.recoverInterruptedUpgrades().bindingRecovered, [id])
+        XCTAssertEqual(store.recoverInterruptedTransactions().bindingRecovered, [id])
         XCTAssertEqual(try store.secrets.load(id), replacement, "already-promoted UUID authenticates replay")
     }
 
@@ -431,20 +374,6 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertNil(rt.lifecycleRefusal)
     }
 
-    func testDelayedIMEInputDoesNotSendDuringUpgrade() throws {
-        let store = try fixture()
-        try store.save(config(.offline))
-        let model = try AppModel(paths: store.paths)
-        defer { model.shutdownControl() }
-        let rt = try XCTUnwrap(model.selected)
-        _ = try XCTUnwrap(rt.beginOperation(.upgrade))
-        model.imeVisible = true
-        // Disconnected GuestChannel fails immediately and displays a toast if the input reaches it.
-        model.sendIME("late input")
-        XCTAssertTrue(model.imeVisible)
-        XCTAssertNil(model.toast)
-    }
-
     func testInterruptedFixedNodeBindingRecoversBeforeNormalLoad() throws {
         let store = try fixture()
         try store.save(config(.hostDirect))
@@ -457,7 +386,7 @@ final class AccountSafetyTests: XCTestCase {
         try Data("fixed_node\n".utf8).write(to: store.paths.fixedNodeLock(id))
 
         let relaunched = AccountStore(paths: store.paths, secrets: FileSecretStore(root: store.paths.root))
-        _ = relaunched.recoverInterruptedUpgrades()
+        _ = relaunched.recoverInterruptedTransactions()
         XCTAssertEqual(try relaunched.load(id).network, .fixedNode)
         XCTAssertTrue(relaunched.isFixedNodeLocked(id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
@@ -518,7 +447,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(try store.secrets.load(id), secret)
         XCTAssertEqual(try Data(contentsOf: unexpectedFile), bytes)
 
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(try Data(contentsOf: unexpectedFile), bytes)
         try fm.removeItem(at: unexpectedFile)
         let model = try AppModel(paths: store.paths)
@@ -541,14 +470,14 @@ final class AccountSafetyTests: XCTestCase {
                 })
                 let relaunched = AccountStore(paths: store.paths, secrets: FileSecretStore(root: store.paths.root))
                 XCTAssertThrowsError(try relaunched.load(id), "pending binding must never boot")
-                XCTAssertEqual(relaunched.recoverInterruptedUpgrades().bindingRecovered, [id])
+                XCTAssertEqual(relaunched.recoverInterruptedTransactions().bindingRecovered, [id])
                 let loaded = try relaunched.load(id)
                 let rollsForward = checkpoint != .intentWritten && checkpoint != .secretWritten
                 XCTAssertEqual(loaded.network, rollsForward ? .fixedNode : previous)
                 XCTAssertEqual(relaunched.isFixedNodeLocked(id), rollsForward)
                 XCTAssertEqual(try relaunched.secrets.load(id) != nil, rollsForward)
                 XCTAssertFalse(relaunched.bindingPending(id))
-                XCTAssertTrue(relaunched.recoverInterruptedUpgrades().bindingRecovered.isEmpty)
+                XCTAssertTrue(relaunched.recoverInterruptedTransactions().bindingRecovered.isEmpty)
             }
         }
     }
@@ -567,7 +496,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertFalse(rt.runStoppedOperation(.reset, requestStop: { _ in
             XCTFail("reset must not queue a second stop callback")
         }, onFailure: { XCTFail("\($0)") }) { _ in XCTFail("reset must not touch the disk") })
-        XCTAssertNil(rt.beginOperation(.upgrade))
+        XCTAssertNil(rt.beginOperation(.reset))
         XCTAssertNil(rt.beginOperation(.bind))
         let oldStop = try XCTUnwrap(waiting)
         oldStop()
@@ -584,30 +513,6 @@ final class AccountSafetyTests: XCTestCase {
         rt.finishOperation(restart)
         XCTAssertEqual(rt.operation, reset)
         XCTAssertEqual(steps, ["old VM stopping", "restart VM starting"])
-    }
-
-    func testUpgradeBlocksNewSharesAndRejectsAnExistingWriteSession() throws {
-        let store = try fixture()
-        try store.save(config(.offline))
-        let rt = AccountRuntime(config: try store.load(id), store: store)
-        rt.externalSessionOpened()
-        let duringSession = rt.beginOperation(.upgrade)
-        XCTAssertNil(duringSession, "An accepted CLI PTY or SSH request is already a writer")
-        if let duringSession { rt.finishOperation(duringSession) }
-        rt.externalSessionClosed()
-        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
-        XCTAssertThrowsError(try rt.setFolders([]), "A public share must not write while migration owns the VM")
-        let model = try AppModel(paths: store.paths)
-        defer { model.shutdownControl() }
-        let selected = try XCTUnwrap(model.selected)
-        let modelPermit = try XCTUnwrap(selected.beginOperation(.upgrade))
-        model.setTab(.browser)
-        XCTAssertEqual(model.tab, .overview)
-        model.setTab(.terminal)
-        XCTAssertEqual(model.tab, .overview)
-        selected.finishOperation(modelPermit)
-        rt.finishOperation(permit)
-        XCTAssertNoThrow(try rt.setFolders([]))
     }
 
     func testShutdownClosesAdmissionForAlreadyStoppedAccounts() throws {
@@ -780,15 +685,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertTrue(runtime.guiReady)
         XCTAssertEqual(completions, 1)
 
-        // The current upgrade path checks that the guest control channel is connected.
-        let permit = try XCTUnwrap(runtime.beginOperation(.upgrade))
-        defer { runtime.finishOperation(permit) }
-        var upgradeReplies = 0
-        runtime.upgradeEnsureRunning { error in
-            XCTAssertEqual(error?.localizedDescription, "账号环境服务尚未就绪")
-            upgradeReplies += 1
-        }
-        XCTAssertEqual(upgradeReplies, 1)
+
     }
 
     func testGuestStartupIgnoresLateCallbacksFromStoppedInstance() throws {
@@ -867,7 +764,7 @@ final class AccountSafetyTests: XCTestCase {
         throw RuntimeError("cch start did not exit")
     }
 
-    func testControlSocketRefusesPTYSSHAndAnApprovedShareDuringUpgrade() async throws {
+    func testControlSocketRefusesPTYSSHAndAnApprovedShareDuringReset() async throws {
         _ = NSApplication.shared
         let store = try fixture()
         try store.save(config(.offline, version: "13.20260101.1200"))
@@ -887,36 +784,25 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(challenge.code, "folder_unshared")
         XCTAssertEqual(challenge.shareToken, AttachShare.token(folder.identity))
 
-        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
         let attach = ControlRequest.attach(id, cols: 80, rows: 24, cwd: nil, exec: [], share: .skip)
         let share = ControlRequest.attach(id, cols: 80, rows: 24, cwd: project.path, exec: [], share: .allow(folder.identity))
         let requests = [ControlRequest.start(id), .sshProxy(id), attach, share]
-        for phase in ["before swap", "swapped"] {
-            if phase == "swapped" {
-                rt.upgradeAdopt(try model.store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id), owner: permit))
-                XCTAssertEqual(store.upgradeState(id), .swapped)
-            }
+        for phase in ["before reset", "after reset"] {
+            if phase == "after reset" { try await rt.resetDisks(owner: permit) }
             let configAtPhase = try Data(contentsOf: store.paths.configFile(id))
+            if phase == "before reset" { XCTAssertEqual(configAtPhase, configBefore) }
             for request in requests {
                 let response = try await Self.control(request, socket: socket)
                 XCTAssertFalse(response.ok)
                 XCTAssertEqual(response.code, "busy", "\(phase): \(request.cmd)")
-                XCTAssertEqual(response.error, "正在升级环境，请等待完成后再操作", "\(phase): \(request.cmd)")
+                XCTAssertEqual(response.error, "正在重置账号环境", "\(phase): \(request.cmd)")
             }
             XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configAtPhase)
             XCTAssertEqual(rt.vmState, .stopped)
         }
-        rt.upgradeBlock("模拟升级回滚失败")
         rt.finishOperation(permit)
-        for request in requests {
-            let response = try await Self.control(request, socket: socket)
-            XCTAssertEqual(response.code, "busy", request.cmd)
-            XCTAssertEqual(response.error, "该账号升级回滚失败，已停用", request.cmd)
-        }
-        try store.rollbackUpgrade(id)
-        var restored = try AccountConfig.decode(configBefore)
-        restored.generation += 2
-        XCTAssertEqual(try store.load(id), restored)
+        XCTAssertEqual(try store.load(id).baseVersion, "13.20260102.1200")
     }
 
     private nonisolated static func control(_ request: ControlRequest, socket path: String) async throws -> ControlResponse.Parsed {
@@ -972,43 +858,47 @@ final class AccountSafetyTests: XCTestCase {
         }
         XCTAssertTrue(store.loadAll().isEmpty)
         XCTAssertNotNil(try files.load(id))
-        XCTAssertFalse(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertFalse(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(chflags(file.path, 0), 0)
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertNil(try files.load(id))
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: store.paths.accountsDir.path).isEmpty)
     }
 
-    func testUpgradeBackupUnlinkFailurePreservesOwnershipForStartupReplay() throws {
+    func testResetBackupUnlinkFailurePreservesOwnershipForStartupReplay() throws {
         let store = try fixture()
         let paths = store.paths
         try store.save(config(.offline, version: "13.20260101.1200"))
         let original = Data("original".utf8)
         try original.write(to: paths.disk(id))
         try installBase(store, disk: "replacement", efi: "EFI", version: "13.20260102.1200")
-        let target = try store.beginUpgrade(id, confirmedTarget: store.upgradeTarget(for: id))
+        enum Interrupted: Error { case beforeDisk }
+        XCTAssertThrowsError(try store.reset(id) { checkpoint in
+            if checkpoint == .afterConfig { throw Interrupted.beforeDisk }
+        })
+        let target = try AccountConfig.decode(Data(contentsOf: paths.configFile(id)))
 
         let journal = paths.accountsDir.appendingPathComponent(".txn/\(id.rawValue)/op.json")
         let operation = try JSONDecoder().decode(AccountTxn.Journal.self, from: Data(contentsOf: journal)).id.uuidString
         let recovery = paths.accountDir(id).appendingPathComponent("recovery", isDirectory: true)
         let backup = recovery.appendingPathComponent(operation, isDirectory: true)
         let hidden = recovery.appendingPathComponent(".cleanup-\(operation)", isDirectory: true)
-        let oldDisk = backup.appendingPathComponent("disk.raw")
-        let hiddenDisk = hidden.appendingPathComponent("disk.raw")
+        let oldDisk = backup.appendingPathComponent("old-disk.raw")
+        let hiddenDisk = hidden.appendingPathComponent("old-disk.raw")
         let owner = try Data(contentsOf: backup.appendingPathComponent("owner.json"))
-        let activeDisk = try Data(contentsOf: paths.disk(id))
+        let activeDisk = Data("replacement".utf8)
         XCTAssertEqual(chflags(oldDisk.path, UInt32(UF_IMMUTABLE)), 0)
         defer {
             _ = chflags(oldDisk.path, 0)
             _ = chflags(hiddenDisk.path, 0)
         }
 
-        XCTAssertThrowsError(try store.commitUpgrade(id))
+        XCTAssertFalse(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         let cleanup = try Data(contentsOf: journal)
         XCTAssertEqual(try JSONDecoder().decode(AccountTxn.Journal.self, from: cleanup).phase, .cleanup)
 
         let blocked = AccountStore(paths: paths, secrets: FileSecretStore(root: paths.root))
-        XCTAssertFalse(blocked.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertFalse(blocked.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(try? Data(contentsOf: hidden.appendingPathComponent("owner.json")), owner)
         XCTAssertEqual(blocked.recoveryLocation(for: id).path, hidden.path)
         XCTAssertEqual(try Data(contentsOf: hiddenDisk), original)
@@ -1018,7 +908,7 @@ final class AccountSafetyTests: XCTestCase {
 
         XCTAssertEqual(chflags(hiddenDisk.path, 0), 0)
         let reopened = AccountStore(paths: paths, secrets: FileSecretStore(root: paths.root))
-        XCTAssertTrue(reopened.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(reopened.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertFalse(reopened.transactionPending(id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: hidden.path))
         XCTAssertEqual(try reopened.load(id), target)
@@ -1038,7 +928,7 @@ final class AccountSafetyTests: XCTestCase {
         for name in scratch { try Data().write(to: files.directory.appendingPathComponent(name)) }
         let unknown = files.directory.appendingPathComponent(".manual-copy.tmp")
         try Data().write(to: unknown)
-        XCTAssertTrue(store.recoverInterruptedUpgrades().cleanupFailures.isEmpty)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
         XCTAssertEqual(try files.load(id), credential)
         XCTAssertNil(try files.load(orphan))
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: files.directory.path)),
@@ -1057,125 +947,4 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(wizard.accountID?.rawValue, "work-2")
     }
 
-    func testStartChecksAnUpgradeJournalCreatedAfterRuntimeLoaded() throws {
-        let store = try fixture()
-        try store.save(config(.offline))
-        let rt = AccountRuntime(config: try store.load(id), store: store)
-        let journal = store.upgradeOld(id)
-        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-        try Data("swapped".utf8).write(to: journal.appendingPathComponent("state"))
-        XCTAssertNotNil(rt.lifecycleRefusal)
-        XCTAssertNil(rt.beginOperation(.restart))
-        var error: Error?
-        rt.start { result in if case .failure(let failure) = result { error = failure } }
-        XCTAssertTrue(String(describing: error).contains("未完成的升级"))
-        XCTAssertNil(rt.vm)
-    }
-
-    func testUnknownLegacyUpgradePhaseKeepsFilesAndPresentsFinderRecovery() throws {
-        for phase in [nil, Data([0xff]), Data("unsupported".utf8)] {
-            let store = try fixture()
-            let old = config(.offline, version: "13.20260101.1200")
-            let current = config(.offline, version: "13.20260201.1200")
-            try store.save(current)
-            try Data("possibly upgraded disk".utf8).write(to: store.paths.disk(id))
-            try Data("possibly upgraded EFI".utf8).write(to: store.paths.efi(id))
-            let journal = store.upgradeOld(id)
-            let snapshot = journal.appendingPathComponent("config.json")
-            try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-            try old.encoded().write(to: snapshot)
-            if let phase { try phase.write(to: journal.appendingPathComponent("state")) }
-            let model = try AppModel(paths: store.paths)
-            defer { model.shutdownControl() }
-            XCTAssertNil(model.selected)
-            guard case .recoveryError? = model.dialog else { XCTFail("Provide the Finder recovery dialog"); continue }
-            XCTAssertEqual(try Data(contentsOf: snapshot), try old.encoded())
-            XCTAssertEqual(try AccountConfig.decode(Data(contentsOf: store.paths.configFile(id))), current)
-            XCTAssertEqual(try String(contentsOf: store.paths.disk(id), encoding: .utf8), "possibly upgraded disk")
-            XCTAssertEqual(try String(contentsOf: store.paths.efi(id), encoding: .utf8), "possibly upgraded EFI")
-        }
-    }
-
-    func testChangedEFIWithSameDiskDoesNotUseTheApprovedTarget() throws {
-        let store = try fixture()
-        try store.save(config(.offline, version: "13.20260101.1200"))
-        try Data("original account disk".utf8).write(to: store.paths.disk(id))
-        try installBase(store, disk: "new disk", efi: "efi A", version: "13.20260102.1200")
-        let approved = try store.upgradeTarget(for: id)
-        for (efi, version) in [("efi B", "13.20260102.1200"), ("efi A", "13.20260103.1200")] {
-            try installBase(store, disk: "new disk", efi: efi, version: version)
-            XCTAssertThrowsError(try store.beginUpgrade(id, confirmedTarget: approved)) {
-                guard case AccountStore.StoreError.upgradeTargetChanged = $0 else { return XCTFail("\($0)") }
-            }
-        }
-        XCTAssertEqual(try String(contentsOf: store.paths.disk(id), encoding: .utf8), "original account disk")
-        XCTAssertNil(store.upgradeState(id))
-    }
-
-    func testUpgradeDialogReusesTheTargetItShowedBeforeBackgroundInstall() throws {
-        let store = try fixture()
-        try store.save(config(.offline, version: "13.20260101.1200"))
-        try Data("account disk".utf8).write(to: store.paths.disk(id))
-        try installBase(store, disk: "base A", efi: "efi A", version: "13.20260102.1200")
-        let model = try AppModel(paths: store.paths)
-        defer { model.shutdownControl() }
-        let rt = try XCTUnwrap(model.selected)
-        model.presentUpgradeConfirmation(rt)
-        guard case .upgrade(_, let displayed)? = model.dialog else { return XCTFail("missing confirmation target") }
-        try installBase(store, disk: "base B", efi: "efi B", version: "13.20260103.1200")
-        model.refreshBase()
-        model.upgrade(rt, confirmedTarget: displayed)
-        guard case .error(let message)? = model.dialog else { return XCTFail("obsolete confirmation should be refused") }
-        XCTAssertTrue(message.contains("重新打开升级确认"))
-        XCTAssertNil(rt.operation)
-        XCTAssertEqual(try String(contentsOf: store.paths.disk(id), encoding: .utf8), "account disk")
-    }
-
-    func testLegacyRollbackWithoutEvidencePreservesFilesAndOffersRecovery() throws {
-        let store = try fixture()
-        let original = config(.offline, version: "13.20260101.1200")
-        try store.save(original)
-        try Data("unknown live disk".utf8).write(to: store.paths.disk(id))
-        try Data("live EFI".utf8).write(to: store.paths.efi(id))
-        try installBase(store, disk: "new disk", efi: "new EFI", version: "13.20260102.1200")
-        let journal = store.upgradeOld(id)
-        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-        try original.encoded().write(to: journal.appendingPathComponent("config.json"))
-        let marker = journal.appendingPathComponent("state")
-        try Data("swapped\n".utf8).write(to: marker)
-        // The current config predates the swapped mark: equality cannot show it was restored.
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -20)],
-                                             ofItemAtPath: store.paths.configFile(id).path)
-        let before = try Data(contentsOf: store.paths.disk(id))
-        let model = try AppModel(paths: store.paths)
-        defer { model.shutdownControl() }
-        XCTAssertNil(model.selected)
-        guard case .recoveryError(let message)? = model.dialog else { return XCTFail("missing recovery action") }
-        XCTAssertTrue(message.contains("复制整个账号目录"))
-        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), before)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
-    }
-
-    func testLegacyRollbackWithDurableOldConfigOnlyNeedsCleanup() throws {
-        let store = try fixture()
-        let original = config(.offline, version: "13.20260101.1200")
-        try store.save(original)
-        try Data("restored writable account disk".utf8).write(to: store.paths.disk(id))
-        try Data("restored EFI".utf8).write(to: store.paths.efi(id))
-        try installBase(store, disk: "new disk", efi: "new EFI", version: "13.20260102.1200")
-
-        let journal = store.upgradeOld(id)
-        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-        try original.encoded().write(to: journal.appendingPathComponent("config.json"))
-        let marker = journal.appendingPathComponent("state")
-        try Data("swapped\n".utf8).write(to: marker)
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -20)], ofItemAtPath: marker.path)
-
-        let before = try Data(contentsOf: store.paths.disk(id))
-        let relaunched = AccountStore(paths: store.paths)
-        XCTAssertEqual(relaunched.recoverInterruptedUpgrades().rolledBack, [id])
-        XCTAssertEqual(try relaunched.load(id).baseVersion, original.baseVersion)
-        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), before)
-        XCTAssertNil(relaunched.upgradeState(id))
-    }
 }

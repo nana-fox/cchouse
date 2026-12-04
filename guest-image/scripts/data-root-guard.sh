@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Sourced by guest-image/build.sh (and its test). Data-root guard, same rules as cchouse.app
 # (CCHCore DataLayout): never write into an old cchouse-cli tree or an unmarked non-empty
-# directory; a missing/empty root is created 0700 with layout-version=1 (0600).
+# directory; a missing/empty root is created 0700 with layout-version=3 (0600).
 guard_data_root() {
   check_data_root "$1"
   [ -f "$1/layout-version" ] && return 0
   mkdir -p "$1" && chmod 700 "$1"
-  ( umask 077; printf '1\n' > "$1/layout-version" )
+  ( umask 077; printf '3\n' > "$1/layout-version" )
 }
 
-# Read-only half of guard_data_root: exit 1 unless ROOT is missing, empty, or marked layout-version=1 or 2
+# Read-only half of guard_data_root: exit 1 unless ROOT is missing, empty, or marked layout-version=3
 # without cchouse-cli traces. Never writes.
 check_data_root() {
   local root="$1" n
@@ -19,8 +19,8 @@ check_data_root() {
       echo "refusing $root: old cchouse-cli data (front.env / */instance.env). Back it up or move it away first, or set CCHOUSE_HOME to a new empty directory." >&2; exit 1
     fi
     if [ -f "$root/layout-version" ]; then
-      case "$(tr -d '[:space:]' < "$root/layout-version")" in
-        1|2) ;;
+      case "$(awk '{data = data $0 "\n"} END {sub(/^[[:space:]]+/, "", data); sub(/[[:space:]]+$/, "", data); printf "%s", data}' "$root/layout-version")" in
+        3) ;;
         *) echo "refusing $root: unsupported layout-version" >&2; exit 1 ;;
       esac
       return 0

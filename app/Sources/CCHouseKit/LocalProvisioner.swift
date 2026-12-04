@@ -33,7 +33,7 @@ struct LocalProvisioner: LocalProvisionerProtocol {
         try Task.checkCancellation()
         try manifest.validate()
         guard paths.isBaseStagingDirectory(stagingDir) else { throw ProvisioningError.invalidStaging }
-        if let refusal = DataLayout.check(paths.root, allowPrevious: false) { throw refusal }
+        if let refusal = DataLayout.check(paths.root) { throw refusal }
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: false,
                                                  attributes: [.posixPermissions: 0o700])
 
@@ -83,19 +83,13 @@ struct LocalProvisioner: LocalProvisionerProtocol {
 
         let diskHash = try ProvisioningMedia.sha256(disk)
         let efiHash = try ProvisioningMedia.sha256(efi)
-        let data = try JSONSerialization.data(withJSONObject: [
-            "version": manifest.manifestVersion,
-            "built_at": ISO8601DateFormatter().string(from: Date()),
-            "disk": ["sha256": diskHash, "size_bytes": Self.targetDiskSize],
-            "efi": ["sha256": efiHash],
-            "capabilities": BaseManifest.required.map(\.rawValue).sorted(),
-            "disk_id": manifest.diskID,
-        ], options: [.prettyPrinted, .sortedKeys])
         try Task.checkCancellation()
-        try fm.moveItem(at: disk, to: stagingDir.appendingPathComponent(BaseInstaller.diskName))
-        try fm.moveItem(at: efi, to: stagingDir.appendingPathComponent(BaseInstaller.efiName))
+        let data = try BaseManifest(version: manifest.manifestVersion, diskID: manifest.diskID,
+                                    diskSHA256: diskHash, diskSize: Self.targetDiskSize, efiSHA256: efiHash).encoded()
+        try fm.moveItem(at: disk, to: stagingDir.appendingPathComponent(BaseManifest.diskName))
+        try fm.moveItem(at: efi, to: stagingDir.appendingPathComponent(BaseManifest.efiName))
         try fm.removeItem(at: scratch)
-        try FileOps.writeAtomically(data, to: stagingDir.appendingPathComponent(BaseInstaller.manifestName))
+        try FileOps.writeAtomically(data, to: stagingDir.appendingPathComponent(BaseManifest.manifestName))
         try Task.checkCancellation()
         progress(.init(stage: .shuttingDown, fractionCompleted: 1))
         return result
@@ -299,8 +293,8 @@ extension CCHPaths {
         let dir = directory.standardizedFileURL
         let name = dir.lastPathComponent
         return directory.path == dir.path
-            && name.hasPrefix(BaseInstaller.stagingPrefix)
-            && UUID(uuidString: String(name.dropFirst(BaseInstaller.stagingPrefix.count))) != nil
+            && name.hasPrefix(BaseManifest.stagingPrefix)
+            && UUID(uuidString: String(name.dropFirst(BaseManifest.stagingPrefix.count))) != nil
             && dir.deletingLastPathComponent().path == runDir.path
             && dir.deletingLastPathComponent().resolvingSymlinksInPath().path
                 == root.resolvingSymlinksInPath().appendingPathComponent("run").path

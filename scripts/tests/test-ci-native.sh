@@ -43,19 +43,20 @@ elif tool in ('cargo', 'rustup', 'swift'):
     with open(os.environ['TEST_CALLS'], 'a') as stream:
         stream.write(json.dumps([tool, *sys.argv[1:]]) + '\\n')
     if tool == 'cargo':
-        assert os.environ.get('RUSTFLAGS') == '-D warnings'
+        assert 'RUSTFLAGS' not in os.environ
         assert os.environ.get('CARGO_PROFILE_RELEASE_STRIP') == 'none'
+        flags = os.environ['CARGO_ENCODED_RUSTFLAGS'].split(chr(31))
+        assert '-Dwarnings' in flags
+        assert '--remap-path-prefix=' + os.environ['HOME'] + '=/build' in flags
+        assert '--remap-path-prefix=' + str(Path.cwd()) + '=/src' in flags
+        assert any(flag.endswith('/registry=/deps') for flag in flags)
         if 'aarch64-unknown-linux-musl' in sys.argv:
-            flags = os.environ['CARGO_ENCODED_RUSTFLAGS'].split(chr(31))
-            assert '-Dwarnings' in flags and '-Clinker=rust-lld' in flags
-            assert '--remap-path-prefix=' + os.environ['HOME'] + '=/build' in flags
-            assert '--remap-path-prefix=' + str(Path.cwd()) + '=/src' in flags
-            assert any(flag.endswith('/registry=/deps') for flag in flags)
+            assert '-Clinker=rust-lld' in flags
             assert os.environ['CCH_GUESTD_BUILD'] == os.environ['TEST_COMMIT']
             assert sys.argv[sys.argv.index('--target-dir') + 1] == 'rust/target/linux'
             assert sys.argv[sys.argv.index('-p') + 1] == 'cch-guestd'
         else:
-            assert 'CARGO_ENCODED_RUSTFLAGS' not in os.environ
+            assert '-Clinker=rust-lld' not in flags
     elif tool == 'swift':
         if sys.argv[1] == 'test' and sys.argv[sys.argv.index('--package-path') + 1] == 'app' and '--filter' not in sys.argv:
             path = Path(os.environ['CCH_CASE_SENSITIVE_ROOT'])
@@ -66,10 +67,6 @@ elif tool in ('cargo', 'rustup', 'swift'):
                 stream.write(str(path) + '\\n')
         if os.environ.get('TEST_SWIFT_FAIL') == '1':
             sys.exit(9)
-        if '--filter' in sys.argv and os.environ.get('TEST_SKIP_APP_BASE') != '1':
-            assert Path(os.environ['CCH_OFFICIAL_BASE_ARCHIVE']).is_file()
-            assert len(os.environ['CCH_OFFICIAL_BASE_SHA256']) == 64
-            print("Test Case '-[CCHouseKitTests.BaseInstallerTests testOfficialArchiveInstallsSparse]' passed (1.0 seconds).")
 ''')
     stub.chmod(0o755)
     for tool in ('uname', 'cargo', 'rustup', 'swift'):
@@ -115,25 +112,7 @@ elif tool in ('cargo', 'rustup', 'swift'):
     assert [call[:2] for call in latest[2:]] == [['cargo', 'build'], ['cargo', 'clippy'], ['cargo', 'build'],
                                                ['swift', 'build'], ['swift', 'build']]
     assert all('--configuration' in call and 'release' in call and '--skip-build' not in call for call in latest[-2:])
-    archive = work / 'official.tar.zst'
-    archive.touch()
-    base_env = dict(CCH_OFFICIAL_BASE_ARCHIVE=str(archive), CCH_OFFICIAL_BASE_SHA256='d' * 64)
-    base = run('app-base', **base_env)
-    assert [call[:2] for call in base] == [['cargo', 'build'], ['swift', 'test']]
-    assert_swift(base[1], 'app')
-    assert 'testOfficialArchiveInstallsSparse' in base[1]
-    assert run('app-base', expected=1, TEST_SKIP_APP_BASE='1', **base_env)
-    rust = work / 'prebuilt'
-    rust.mkdir()
-    (rust / 'libcch_gateway.a').touch()
-    helper = rust / 'cch-nethelper'
-    helper.touch()
-    helper.chmod(0o755)
-    reused = run('app-base', CCH_GATEWAY_LIB_DIR=str(rust), **base_env)
-    assert [call[:2] for call in reused] == [['swift', 'test']]
-    assert_swift(reused[0], 'app')
-    helper.chmod(0o600)
-    assert run('app-base', expected=1, CCH_GATEWAY_LIB_DIR=str(rust), **base_env) == []
+    assert run('app-base', expected=2) == []
     assert run('test', expected=1, TEST_ARCH='x86_64') == []
     assert run('test', expected=9, TEST_SWIFT_FAIL='1') == cold[:-1]
 print('ci-native: lockfiles, strict warnings, exact cache hit, release builds, failures and numeric Xcode selection passed')

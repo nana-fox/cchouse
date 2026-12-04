@@ -21,8 +21,8 @@ for name, phrases in {
     for phrase in (*phrases, ".git/hooks", ".envrc", ".vscode/tasks.json", "docs/releases/README.md", "23", "⌘Q"):
         assert phrase in content, (name, phrase)
 release = (root / "docs/releases/README.md").read_text()
-for phrase in ("CCH_GATE_BASE_ARCHIVE=", "--notes-file", "--tier heavy", "--evidence-timeout",
-               "release-smoke.json", "fresh-install/", "previous-base-upgrade/", "耗时.md"):
+for phrase in ("CCH_GATE_DL_CACHE", "CCH_GATE_BASE", "--notes-file", "--tier heavy", "--evidence-timeout",
+               "release-smoke.json", "fresh-install", "layout-2-refusal", "耗时.md"):
     assert phrase in release, phrase
 print("PASS first-launch/security guides and the linked release runbook")
 PY

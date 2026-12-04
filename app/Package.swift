@@ -30,7 +30,7 @@ let package = Package(
     dependencies: [
         // Exact: 1.99.x is the 2.0 preview line. 1.99.5 builds with Swift 6.2 / Xcode 26 (upstream #876; 1.99.4 did not, issue #2).
         .package(url: "https://github.com/migueldeicaza/SwiftTerm", exact: "1.99.5"),
-        // Streaming decoder for the system base archive (.tar.zst); macOS's own tar has no zstd.
+        // Streaming decoder for the pinned Claude Code binary.
         .package(url: "https://github.com/facebook/zstd", exact: "1.5.7"),
     ],
     targets: [

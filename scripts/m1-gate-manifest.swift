@@ -14,11 +14,12 @@ struct GateManifest {
 
     private static func parse() throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
-        let release = try BaseManifest.release(Data(contentsOf: path))
+        let release = try BaseManifest.decode(Data(contentsOf: path))
         let metadata: [String: Any] = [
-            "guest_capabilities": release.capabilities.map(\.rawValue).sorted(),
+            "disk_id": release.diskID,
+            "base_efi_sha256": release.efi.sha256,
             "base_version": release.version,
-            "base_disk_sha256": release.diskSHA256,
+            "base_disk_sha256": release.disk.sha256,
         ]
         let data = try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys])
         FileHandle.standardOutput.write(data)

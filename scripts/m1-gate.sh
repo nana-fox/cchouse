@@ -14,8 +14,7 @@
 #       VirtioFS both ways, clipboard over vsock both ways (control.sock guest_clipboard_set /
 #       guest_clipboard_wait → guestd clipboard_set / clipboard_changed), egress strictly via the node.
 #       The host NSPasteboard side of the bridge is focus-gated by design and stays an L3 manual check.
-#       M2a: base-manifest capabilities copied into the clone, the fixed_node lock file, shared folders at
-#       ~/share/<name> (share_bind) with cwd mapping, `cch use` / `cch claude` (default account, unshared-cwd
+#       The fixed_node lock file, shared folders at ~/share/<name> with cwd mapping, `cch use` / `cch claude` (default account, unshared-cwd
 #       hint), an offline account (「离线」, no egress, no DNS, no secrets file) and a host_direct account
 #       (DHCP address instead of the gateway's 10.98.0.2, egress via the Mac).
 #       A separate first-launch window prepares the official Claude cache over the host network.
@@ -25,9 +24,9 @@
 #   CCH_GATE_NODES  file with `exit=<link>`, optional `front=<link>` and optional `expect_ip=<IPv4>` (the
 #                   node's known exit; otherwise L1's probe-exit result is the expectation). Required for
 #                   L1 positive / L2 egress (missing → BLOCKED, non-zero exit).
-#   CCH_GATE_BASE   golden image dir (debian13-arm64.raw/.efi/manifest.json); default: the newest
-#                   guest-image build output. Cloned with APFS clonefile, never modified.
-#   CCH_GATE_BASE_ARCHIVE  official .tar.zst required with CCH_GATE_DMG.
+#   CCH_GATE_BASE   optional layout 3 public disk directory (raw, EFI and manifest), APFS cloned.
+#   CCH_GATE_DL_CACHE  optional layout 3 downloads/ directory. Verified files are APFS cloned before cold setup.
+#   Without either seed, the isolated App downloads and installs the runtime normally.
 #   CCH_GATE_DMG    final candidate DMG to mount read-only (L2 only, no local App build).
 #                   Writes m1-result.md and a 0600 m1-result.json in a private report directory.
 #   CCH_GATE_LABEL  free text put in the report (e.g. "clash-tun-on").
@@ -86,7 +85,7 @@ APP_PID=""
 DMG_MOUNT=""
 DMG_SHA=""
 APP_COMMIT=""
-BASE_ARCHIVE_SHA="" BASE_VERSION="" BASE_DISK_SHA=""
+DISK_ID="" BASE_VERSION="" BASE_DISK_SHA="" GUESTD_COMMIT=""
 FAILS=0 BLOCKED=0 PASSES=0
 SENSITIVE=()   # exit IPs; given to the kit on fd 3 for scrubbing / leak scans (never as arguments)
 GATE_EXIT_IP=""
@@ -105,7 +104,7 @@ stop_gate_app() {
   [ -n "$APP_PID" ] || return 0
   # The app handles TERM by stopping its VMs. The private process group also covers its helpers.
   kill -TERM "$APP_PID" 2>/dev/null
-  for _ in $(seq 1 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
+  for _ in $(seq 1 110); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
   kill -KILL -- "-$APP_PID" 2>/dev/null || kill -KILL "$APP_PID" 2>/dev/null
   wait "$APP_PID" 2>/dev/null
   APP_PID=""
@@ -236,22 +235,9 @@ if ! (
 fi
 
 # ---------------------------------------------------------------- L0
-rust_release() (
-  cd "$ROOT/rust" || exit
-  # Cargo's encoded form preserves paths containing spaces as one argument.
-  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"$'\x1f'"--remap-path-prefix=$PWD=/src"
-  export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none
-  cargo "$@" --locked --release
-)
-
 run_l0() {
   section "L0 · 构建与全量单测"
-  step "rust: cargo build --release" rust_release build
-  step "rust: cargo test --release" rust_release test
-  step "app: swift build" bash -c "cd '$ROOT/app' && swift build"
-  step "app: swift test" env CCH_NETHELPER="$ROOT/rust/target/release/cch-nethelper" \
-    bash "$ROOT/scripts/with-case-sensitive-apfs.sh" swift test --package-path "$ROOT/app"
-  step "cli: swift test" bash -c "cd '$ROOT/cli' && swift test"
+  step "锁定的 Rust、musl guestd、App 与 CLI" bash "$ROOT/scripts/ci-native.sh" test
   # Only the hermetic test-*.sh (soak-disk.sh boots VMs from a data root and is not a unit test).
   for t in "$ROOT"/guest-image/tests/test-*.sh "$ROOT"/scripts/tests/test-*.sh; do
     [ -f "$t" ] && step "$(basename "$(dirname "$(dirname "$t")")"): $(basename "$t")" bash "$t"
@@ -387,12 +373,12 @@ seed_base() {
   local base="$1" home="$2" f
   mkdir -p "$home"/{base,run,secrets,accounts} || return 1
   chmod 700 "$home" "$home/secrets" || return 1
-  printf '1\n' >"$home/layout-version" || return 1
+  printf '3\n' >"$home/layout-version" || return 1
   for f in debian13-arm64.raw debian13-arm64.efi manifest.json; do
     cp -c "$base/$f" "$home/base/$f" || return 1
   done
 }
-seed_account() { # seed_account ACCT MODE (clone of the temporary base; capabilities from its manifest)
+seed_account() { # seed_account ACCT MODE (clone of the temporary base)
   local acct="$1" mode="$2" dir="$CCHOUSE_HOME/accounts/$1"
   mkdir -p "$dir/logs" || return 1
   cp -c "$CCHOUSE_HOME/base/debian13-arm64.raw" "$dir/disk.raw" || return 1
@@ -404,14 +390,24 @@ seed_account() { # seed_account ACCT MODE (clone of the temporary base; capabili
 
 prepare_host_claude() {
   local base="$1" prep_home="$WORK/cache-prep-home" version started="$SECONDS"
-  seed_base "$base" "$prep_home" || return 1
-  # With a usable base and zero accounts, the App's normal setup page downloads the host
-  # Claude cache. Use an independent root so the L2 VM can still test the missing-cache path.
+  if [ -n "$base" ]; then seed_base "$base" "$prep_home" || return 1; fi
+  if [ -n "${CCH_GATE_DL_CACHE:-}" ]; then
+    local cache file
+    cache="$(cd "$CCH_GATE_DL_CACHE" && pwd -P)" || return 1
+    case "$cache" in *"Application Support/cchouse"*|*cchouse-cli*) return 1 ;; esac
+    [ -d "$cache/sha256" ] && [ ! -L "$cache/sha256" ] || return 1
+    mkdir -p "$prep_home/downloads/sha256" || return 1
+    printf '3\n' >"$prep_home/layout-version" || return 1
+    for file in "$cache"/sha256/*; do
+      [[ "${file##*/}" =~ ^[a-f0-9]{64}$ ]] && [ -f "$file" ] && [ ! -L "$file" ] || continue
+      cp -c "$file" "$prep_home/downloads/sha256/" || return 1
+    done
+  fi
   env -u CCH_LAUNCHED_BY_CLI CCHOUSE_HOME="$prep_home" \
     python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
   APP_PID=$!
-  while [ ! -s "$prep_home/claude-bin/current" ]; do
+  while [ ! -s "$prep_home/claude-bin/current" ] || [ ! -s "$prep_home/base/manifest.json" ]; do
     if ! kill -0 "$APP_PID" 2>/dev/null || (( SECONDS - started >= 1800 )); then
       stop_gate_app
       return 1
@@ -479,18 +475,9 @@ host_exit_ip() {
   printf '%s' "$ip"
 }
 
-unpack_candidate_base() {
-  local archive="$1" out="$2" pin="$3" sums="$WORK/base-SHA256SUMS"
-  # base-unpack takes a private snapshot, compares its SHA-256 with this pin before
-  # decoding it, then verifies public archive policy and the raw/EFI hashes.
-  [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || return 1
-  printf '%s  %s\n' "$pin" "${archive##*/}" >"$sums" || return 1
-  CCHOUSE_HOME="$CCHOUSE_HOME" bash "$ROOT/scripts/base-unpack.sh" "$archive" --sha256 "$sums" --out "$out"
-}
-
 run_l2() {
   section "L2 · 真 gateway + VM + guestd + cch + VirtioFS + 剪贴板（无头）"
-  local base="${CCH_GATE_BASE:-}" pin="" pinned_version=""
+  local base="${CCH_GATE_BASE:-}" pinned="" claude_version
   if [ -n "${CCH_GATE_DMG:-}" ]; then
     [ "$LEVELS" = L2 ] && [ -f "$CCH_GATE_DMG" ] || { fail "CCH_GATE_DMG 只用于 L2 且必须是镜像文件"; return; }
     DMG_SHA="$(shasum -a 256 <"$CCH_GATE_DMG" | awk '{print $1}')" || { fail "无法计算候选镜像 SHA-256"; return; }
@@ -510,76 +497,79 @@ run_l2() {
     fi
     log "- 候选 App 提交：$APP_COMMIT"
     log "- 候选 DMG SHA-256：$DMG_SHA"
-    local archive="${CCH_GATE_BASE_ARCHIVE:-}"
-    if [ -z "$archive" ]; then
-      blocked '候选 L2 必须通过 CCH_GATE_BASE_ARCHIVE 提供官方底包归档'
+    pinned="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$APP")" ||
+      { fail "候选 App 的运行环境清单或 guestd 校验失败"; return; }
+  fi
+  [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 App（先跑 L0）"; return; }
+  if [ -n "$base" ]; then
+    base="$(cd "$base" && pwd -P)" || { fail "CCH_GATE_BASE 目录不存在"; return; }
+    case "$base" in *"Application Support/cchouse"*|*cchouse-cli*) fail "CCH_GATE_BASE 不能指向 cchouse 数据目录或其备份"; return ;; esac
+  else
+    if ! prepare_host_claude "" >"$WORK/claude-version"; then
+      fail "App 未通过宿主首启流程准备运行环境与 Claude Code"
       return
     fi
-    if [ ! -f "$archive" ]; then fail '候选 L2 的官方底包归档文件不存在'; return; fi
-    pin="$(/usr/libexec/PlistBuddy -c 'Print :CCHBaseSHA256' "$APP/Contents/Info.plist" | tr '[:upper:]' '[:lower:]')"
-    pinned_version="$(/usr/libexec/PlistBuddy -c 'Print :CCHBaseVersion' "$APP/Contents/Info.plist")"
-    base="$WORK/pinned-base"
-    if [ -z "$pinned_version" ] || ! unpack_candidate_base "$archive" "$base" "$pin" >"$WORK/base-unpack.out" 2>&1; then
-      fail '官方底包归档或 raw/EFI 摘要校验失败'
-      return
-    fi
-  fi
-  [ -x "$APP/Contents/MacOS/cchouse" ] && [ -x "$BIN/cch" ] || { fail "缺少 ${APP}（先跑 L0）"; return; }
-  if [ -z "$base" ]; then
-    base="$(ls -dt "$ROOT"/guest-image/out* "$CALLER_TMP"/claude-*/cch-smoke/base /tmp/claude-*/cch-smoke/base 2>/dev/null |
-      while read -r d; do [ -f "$d/debian13-arm64.raw" ] && echo "$d" && break; done)"
-  fi
-  case "$base" in *"Application Support/cchouse"*|*cchouse-cli*) fail "CCH_GATE_BASE 不能指向 cchouse 数据目录或其备份"; return ;; esac
-  if [ -z "$base" ] || [ ! -f "$base/debian13-arm64.raw" ]; then
-    blocked "找不到底包（设置 CCH_GATE_BASE=含 debian13-arm64.raw/.efi/manifest.json 的目录）"; return
+    base="$WORK/cache-prep-home/base"
+    claude_version="$(cat "$WORK/claude-version")"
+    pass "App 通过宿主首启流程准备运行环境与 Claude Code"
   fi
   export CCHOUSE_HOME
   if ! swiftc -warnings-as-errors "$ROOT/app/Sources/CCHCore/BaseManifest.swift" "$ROOT/scripts/m1-gate-manifest.swift" \
        -o "$WORK/gate-manifest" >"$WORK/manifest-build.out" 2>&1; then
-    fail "无法编译正式底包解析器"
+    fail "无法编译公共盘清单解析器"
     return
   fi
   if ! "$WORK/gate-manifest" "$base/manifest.json" >"$WORK/base-metadata.json" 2>"$WORK/manifest.out"; then
-    blocked "底包未满足 App 的正式能力或 manifest 校验，请使用当前运行环境"
+    fail "公共盘 manifest 无效，请使用当前 App 生成的运行环境"
     return
   fi
-  local version
-  version="$(jget base_version <"$WORK/base-metadata.json")"
-  if [ -n "${CCH_GATE_DMG:-}" ]; then
-    if [ "$version" != "$pinned_version" ]; then fail '底包版本与候选 App 固定的官方版本不符'; return; fi
-    BASE_ARCHIVE_SHA="$pin"
-    BASE_VERSION="$version"
-    BASE_DISK_SHA="$(jget base_disk_sha256 <"$WORK/base-metadata.json")"
-    log "- 官方底包归档 SHA-256：$BASE_ARCHIVE_SHA"
-    log "- 底包磁盘 SHA-256：$BASE_DISK_SHA"
+  for media in debian13-arm64.raw debian13-arm64.efi; do
+    [ -f "$base/$media" ] && [ ! -L "$base/$media" ] || { fail "缺少公共盘文件"; return; }
+  done
+  local efi_sha
+  BASE_VERSION="$(jget base_version <"$WORK/base-metadata.json")"
+  BASE_DISK_SHA="$(jget base_disk_sha256 <"$WORK/base-metadata.json")"
+  DISK_ID="$(jget disk_id <"$WORK/base-metadata.json")"
+  efi_sha="$(jget base_efi_sha256 <"$WORK/base-metadata.json")"
+  if [ "$(shasum -a 256 <"$base/debian13-arm64.raw" | awk '{print $1}')" != "$BASE_DISK_SHA" ] ||
+     [ "$(shasum -a 256 <"$base/debian13-arm64.efi" | awk '{print $1}')" != "$efi_sha" ]; then
+    fail "公共盘 raw 或 EFI SHA-256 不匹配"; return
   fi
-  log "- 底包：$version"
-  pass "底包通过正式 manifest 解析并包含全部必需能力"
-  run_l2_vm "$base"
+  if [ -n "$pinned" ]; then
+    if [ "$DISK_ID" != "$(jget disk_id <<<"$pinned")" ] || [ "$BASE_VERSION" != "$(jget version <<<"$pinned")" ]; then
+      fail "公共盘与候选 App 的运行环境清单不符"; return
+    fi
+    GUESTD_COMMIT="$(jget guestd_commit <<<"$pinned")"
+    log "- guestd 提交：$GUESTD_COMMIT"
+  fi
+  log "- 运行环境 disk_id：$DISK_ID"
+  log "- 公共盘 SHA-256：$BASE_DISK_SHA"
+  log "- 运行环境清单：$BASE_VERSION"
+  pass "公共盘通过正式清单解析及 raw / EFI 校验"
+  run_l2_vm "$base" "${claude_version:-}"
 }
 
 run_l2_vm() {
-  local base="$1" claude_version
+  local base="$1" claude_version="$2"
   # Without a real node the VM still boots (gateway fails closed); egress is then BLOCKED.
   SHARE="$WORK/share-gate"; mkdir -p "$SHARE"
   { seed_base "$base" "$CCHOUSE_HOME" && seed_account "$ACCT" fixed_node &&
     seed_account "$ACCT_OFF" offline && seed_account "$ACCT_NAT" host_direct; } ||
     { fail "无法在临时 CCHOUSE_HOME 建立测试账号"; return; }
-  pass "临时 CCHOUSE_HOME 已建立（layout-version=1，账号由底包 clone，节点经 kit 写入 0600 secrets）"
+  pass "临时 CCHOUSE_HOME 已建立（layout-version=3，账号从公共盘克隆，节点写入 0600 secrets）"
   local share_root="/home/claude/share"
-  if [ "$(jget guest_capabilities <"$CCHOUSE_HOME/accounts/$ACCT/config.json")" = "$(jget guest_capabilities <"$WORK/base-metadata.json")" ]; then
-    pass "账号 guest_capabilities 取自底包 manifest 的生产解析结果"
-  else fail "账号 guest_capabilities 与底包 manifest 不一致"; fi
   if [ ! -e "$CCHOUSE_HOME/secrets/$ACCT_OFF.json" ] && [ -z "$(jget proxy <"$CCHOUSE_HOME/accounts/$ACCT_OFF/config.json")" ]; then
     pass "offline 账号无节点、无 secrets 文件"
   else fail "offline 账号带有节点或 secrets 文件"; fi
 
-  if ! prepare_host_claude "$base" >"$WORK/claude-version"; then
-    fail "App 未通过宿主首启流程准备 Claude Code"
-    return
+  if [ -z "$claude_version" ]; then
+    if ! prepare_host_claude "$base" >"$WORK/claude-version"; then
+      fail "App 未通过宿主首启流程准备 Claude Code"
+      return
+    fi
+    claude_version="$(cat "$WORK/claude-version")"
+    pass "App 通过宿主首启流程准备 Claude Code"
   fi
-  claude_version="$(cat "$WORK/claude-version")"
-  pass "App 通过宿主首启流程准备 Claude Code"
 
   python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/app.out" 2>&1 &
@@ -622,7 +612,7 @@ run_l2_vm() {
 
   if guest systemctl is-active --quiet cch-guestd; then pass "客机 cch-guestd active"; else fail "客机 cch-guestd 非 active"; fi
 
-  # VirtioFS both ways, at ~/share/<name> on a share_bind base (/mnt/share/<name> on an older one).
+  # VirtioFS both ways at ~/share/<name>.
   local mount="$share_root/$(basename "$SHARE")" token; token="$(openssl rand -hex 8)"
   if [ "$(guest pwd 2>/dev/null | tr -d '\r\n')" = "$mount" ]; then pass "宿主共享目录 cwd → 客机 $mount"
   else fail "宿主共享目录 cwd 未映射到客机 $mount"; fi
@@ -836,7 +826,7 @@ if [ -n "${CCH_GATE_DMG:-}" ]; then
   trap - EXIT
   cleanup_work || exit 1
   kit write-result "$REPORT" "$DMG_SHA" "$APP_COMMIT" "$LEVELS" "$VERDICT" "$PASSES" "$FAILS" "$BLOCKED" \
-    "$BASE_ARCHIVE_SHA" "$BASE_VERSION" "$BASE_DISK_SHA" || exit 3
+    "$DISK_ID" "$BASE_VERSION" "$BASE_DISK_SHA" "$GUESTD_COMMIT" || exit 3
 fi
 echo "m1-gate: $VERDICT — report: $REPORT" >&2
 exit "$RC"

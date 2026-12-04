@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 装完怎么用？（3 步上手）
 
 ### 第 1 步：准备运行环境（仅第一次）
-第一次打开 **cchouse**，主页面显示 **正在准备 cchouse**，自动下载并校验运行环境（约 578 MB），然后通过 Mac 的网络准备 Claude Code。所有账号共用已准备的底包和宿主 Claude Code 只读缓存。准备期间等进度完成即可。如果下载中断，可在同一页面重试。
+第一次打开 **cchouse**，主页面显示 **正在准备 cchouse**，自动下载并校验清单内的组件，在本机离线装盘，并行准备 Claude Code。所有账号从公共盘克隆，使用宿主 Claude Code 只读缓存。准备期间等进度完成即可。如果下载中断，可在同一页面重试。
 
 ### 第 2 步：新建账号
 给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
@@ -73,7 +73,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 常见疑问
 
 **Q：占多少硬盘空间？**
-- 共享运行环境下载约 **578 MB**（解压后约 1.5–2 GB）。
+- 首次准备时，App 显示组件下载总量。偏好设置可查看公共盘和下载缓存占用。
 - 每多建一个账号采用 Mac 原生克隆技术，不会重复占满几 GB，只占该账号新增文件的空间。随时可在 **偏好设置（`⌘,`）** 里查看空间占用。
 
 **Q：以后升级新版本，旧账号会丢吗？**
@@ -97,7 +97,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 | **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | 单窗口一体化界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
 | **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、受控撤流 |
 | **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
-| **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公开底包不含任何专有软件或凭据 |
+| **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公共运行环境不含任何专有软件或凭据 |
 | **宿主机 CLI** | Swift `cch` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`） |
 
 ### 安全与隔离边界
@@ -108,25 +108,16 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
   - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
 - **读写共享目录**允许客机改动宿主文件。客机写入的 `.git/hooks`、`.envrc` 或 `.vscode/tasks.json` 等文件，可能在宿主运行 Git、加载目录环境或运行 IDE 任务时被执行。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
-- **SSH 登录**：公开底包不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
-- **老数据目录守卫**：`~/Library/Application Support/cchouse/` 带 `layout-version` 标记；遇到无标记非空目录或老 `cchouse-cli` 布局会直接拒绝启动，绝不覆盖数据。
+- **SSH 登录**：公共运行环境不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
+- **老数据目录守卫**：`~/Library/Application Support/cchouse/` 使用 `layout-version=3`。布局 1、2、无标记非空目录及老 `cchouse-cli` 数据保持原件并拒启。
 
 ### 从源码编译
 
 需要 Apple Silicon Mac（**macOS 14+**）、**Xcode 15+ / Swift 5.9+** 与 **Rust（stable）**。
 
 ```bash
-# 1. 编译 Rust 零直连网关静态库与探测工具
-cd rust && cargo build --release && cd ..
-
-# 2. 运行 Swift 单元测试
-cd app && swift test && cd ..
-
-# 3. 打包并签名 app/build/cchouse.app
-./app/scripts/build-app.sh
-
-# 4. （可选）本地构建并导出 .tar.zst 系统底包
-./guest-image/build.sh && ./guest-image/export-release.sh
+bash scripts/ci-native.sh test
+bash app/scripts/build-app.sh
 ```
 
 ### 发布验收

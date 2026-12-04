@@ -8,7 +8,7 @@ import XCTest
 final class AccountCrashTests: XCTestCase {
     private enum Operation: String, CaseIterable {
         case create, createOffline, delete, deleteOffline, replace, reset
-        case upgrade, rollback, bind, bindOffline, upgradeWithoutEFI, rollbackWithoutEFI, legacyReset
+        case bind, bindOffline, resetWithoutEFI, legacyReset
     }
 
     private func expectedBoundaries(_ operation: Operation) -> Set<String> {
@@ -17,15 +17,10 @@ final class AccountCrashTests: XCTestCase {
         case .delete, .deleteOffline: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.directory"]
         case .replace, .bind, .bindOffline:
             return ["node.intent", "node.secret", "node.prepared", "node.ready", "node.promoted", "node.lock", "node.config", "node.cleanup"]
-        case .reset:
+        case .reset, .resetWithoutEFI:
             return ["reset.backupDisk", "reset.prepared", "reset.config", "reset.installing", "reset.installDisk", "reset.installEFI",
                     "media.cleanupReady", "media.backupHidden", "media.backupRemoved"]
-        case .upgrade, .upgradeWithoutEFI:
-            return ["upgrade.publish", "upgrade.prepared", "upgrade.installDisk", "upgrade.installEFI", "upgrade.config", "upgrade.swapped", "upgrade.committing"]
-        case .rollback, .rollbackWithoutEFI:
-            return ["media.rollbackGeneration", "upgrade.rollbackDisk", "upgrade.rollbackConfig", "media.cleanupReady", "media.backupRemoved",
-                    "journal.retired", "journal.cleaned"]
-        case .legacyReset: return ["legacy.layout", "legacy.resetMoved"]
+        case .legacyReset: return ["legacy.resetMoved"]
         }
     }
 
@@ -40,8 +35,7 @@ final class AccountCrashTests: XCTestCase {
                 XCTAssertTrue(expectedBoundaries(operation).isSubset(of: steps), operation.rawValue)
                 var recoveryCuts = 0
                 for (index, step) in steps.enumerated() {
-                    let point = step == "upgrade.cleanupStaging" && steps.prefix(index).contains("upgrade.committing")
-                        ? "upgrade.committedCleanup" : step
+                    let point = step
                     try withRoot { cut in
                         try seed(cut, for: operation)
                         let crashed = try child(cut, operation, mode: "operate", step: index + 1)
@@ -100,32 +94,6 @@ final class AccountCrashTests: XCTestCase {
         return try body(copy)
     }
 
-    func testRecoveryAtSwappedPublishesItsOwnCheckpoints() throws {
-        try withRoot { root in
-            try seed(root, for: .rollback)
-            XCTAssertEqual(try child(root, .upgrade, mode: "recover", point: "upgrade.swapped").terminationStatus, 0)
-            let steps = try String(contentsOf: root.appendingPathComponent("recovery-checkpoints"), encoding: .utf8)
-            XCTAssertTrue(steps.contains("upgrade.rollbackDisk"))
-        }
-    }
-
-    func testRecoveryOracleRejectsMatchingWrongGenerationAndMissingLock() throws {
-        try withRoot { root in
-            try seed(root, for: .rollback)
-            try makeStore(root).commitUpgrade(id)
-            let falselyCommitted = try child(root, .upgrade, mode: "recover", point: "upgrade.swapped")
-            XCTAssertNotEqual(falselyCommitted.terminationStatus, 0,
-                              "Matching new media and config cannot satisfy an uncommitted phase")
-        }
-        try withRoot { root in
-            try seed(root, for: .replace)
-            try FileManager.default.removeItem(at: makeStore(root).paths.fixedNodeLock(id))
-            let missingLock = try child(root, .replace, mode: "recover", point: "node.intent")
-            XCTAssertNotEqual(missingLock.terminationStatus, 0,
-                              "A normal load must not silently heal a missing fixed-node lock on behalf of validation")
-        }
-    }
-
     /// The normal test runner calls this without worker arguments.
     func testCrashWorker() throws {
         let env = ProcessInfo.processInfo.environment
@@ -144,7 +112,7 @@ final class AccountCrashTests: XCTestCase {
             let expected = try expectedState(store, operation: operation, point: point)
             var firstReplay: [String] = []
             try withExtendedLifetime(InstanceLock.acquire(store.paths.runDir.appendingPathComponent("app.lock"))) {
-                try DataLayout.migrateAfterLock(root)
+                try store.ensureLayout()
                 if operation == .legacyReset { store.diskCheckpoint("legacy.layoutValidated") }
                 try recover(store, expected: expected)
                 firstReplay = steps
@@ -165,15 +133,8 @@ final class AccountCrashTests: XCTestCase {
             config.network = .fixedNode
             config.proxy = AccountStore.proxyBlock(id: id, node: try NodeURI.parse(secret.exit).get(), secret: secret)
             try store.bindFixedNode(config, secret: secret)
-        case .reset: try store.reset(id)
-        case .upgrade, .upgradeWithoutEFI:
-            try store.prepareUpgradeStaging(id)
-            try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
-            try store.commitUpgrade(id)
-        case .rollback, .rollbackWithoutEFI: try store.rollbackUpgrade(id)
+        case .reset, .resetWithoutEFI: try store.reset(id)
         case .legacyReset:
-            try FileOps.writeAtomically(Data("1\n".utf8), to: DataLayout.marker(in: root), mode: 0o600)
-            store.diskCheckpoint("legacy.layout")
             let old = store.paths.accountDir(id).appendingPathComponent(".reset-old")
             try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
             try FileManager.default.moveItem(at: store.paths.disk(id), to: old.appendingPathComponent("disk.raw"))
@@ -229,7 +190,7 @@ final class AccountCrashTests: XCTestCase {
         }
         try Data(contentsOf: store.paths.configFile(id)).write(to: root.appendingPathComponent("fixture-original.json"))
         try installMedia(store, version: "13.20261130.0800")
-        if operation == .upgradeWithoutEFI || operation == .rollbackWithoutEFI {
+        if operation == .resetWithoutEFI {
             try FileManager.default.removeItem(at: store.paths.efi(id))
         }
         let fm = FileManager.default
@@ -237,20 +198,10 @@ final class AccountCrashTests: XCTestCase {
             let marker = store.paths.accountDir(id).appendingPathComponent("nat-marker")
             try fm.createDirectory(at: marker, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
         }
-        if operation == .upgrade {
-            try store.prepareUpgradeStaging(id) // exercise discarding an earlier backup workspace
-        }
         if operation == .reset {
             try fm.createDirectory(at: store.resetJournal(id).appendingPathExtension("retired"), withIntermediateDirectories: false)
         }
-        if operation == .upgrade || operation == .rollback {
-            try fm.createDirectory(at: store.upgradeOld(id).appendingPathExtension("retired"), withIntermediateDirectories: false)
-        }
-        if operation == .rollback || operation == .rollbackWithoutEFI {
-            try store.prepareUpgradeStaging(id)
-            try store.beginUpgrade(id, confirmedTarget: try store.upgradeTarget(for: id))
-            try Data().write(to: store.paths.accountsDir.appendingPathComponent(".txn/\(id.rawValue)/replacement.tmp"))
-        }
+
     }
 
     private func installMedia(_ store: AccountStore, version: String) throws {
@@ -258,12 +209,8 @@ final class AccountCrashTests: XCTestCase {
         let efi = Data(("efi-" + version).utf8)
         try disk.write(to: store.paths.baseDisk)
         try efi.write(to: store.paths.baseEFI)
-        try JSONSerialization.data(withJSONObject: [
-            "version": version,
-            "capabilities": BaseManifest.required.map(\.rawValue),
-            "disk": ["sha256": digest(disk)],
-            "efi": ["sha256": digest(efi)]
-        ]).write(to: store.paths.baseManifest)
+        try BaseManifest(version: version, diskID: digest(Data(version.utf8)), diskSHA256: digest(disk),
+                         diskSize: UInt64(disk.count), efiSHA256: digest(efi)).encoded().write(to: store.paths.baseManifest)
     }
 
     private func digest(_ data: Data) -> String {
@@ -309,22 +256,15 @@ final class AccountCrashTests: XCTestCase {
 
         // All established accounts come from a snapshot captured before performing the operation.
         var before = try AccountConfig.decode(Data(contentsOf: store.paths.root.appendingPathComponent("fixture-original.json")))
-        let resetCommitted = operation == .reset && [
+        let resetCommitted = (operation == .reset || operation == .resetWithoutEFI) && [
             "reset.installing", "reset.config", "journal.cloneReplacement.disk.raw", "journal.replacementMode", "reset.installDisk",
             "journal.cloneReplacement.efi.nvram", "reset.installEFI", "journal.clearRetired", "journal.retired", "journal.cleaned",
             "media.cleanupReady", "media.backupHidden", "media.backupRemoved"
         ].contains(point)
-        let upgrading = operation == .upgrade || operation == .upgradeWithoutEFI
-        // Only a durable committing marker (or later retirement) authorizes keeping the new disk.
-        let upgradeCommitted = upgrading && ["upgrade.committing", "journal.retired", "journal.cleaned", "upgrade.committedCleanup",
-                                            "media.cleanupReady", "media.backupHidden", "media.backupRemoved"].contains(point)
-        if resetCommitted || upgradeCommitted {
+        if resetCommitted {
             before.baseVersion = newVersion
             before.baseDiskSHA256 = digest(Data(("disk-" + newVersion).utf8))
             before.generation += 1
-        }
-        if operation == .rollback || operation == .rollbackWithoutEFI || (upgrading && ["upgrade.config", "upgrade.swapped"].contains(point)) {
-            before.generation += 2
         }
 
         let alreadyFixed = before.network == .fixedNode
@@ -337,10 +277,10 @@ final class AccountCrashTests: XCTestCase {
             before.proxy = AccountStore.proxyBlock(id: id, node: try NodeURI.parse(secret.exit).get(), secret: secret)
             before.generation += 1
         }
-        let noOriginalEFI = operation == .upgradeWithoutEFI || operation == .rollbackWithoutEFI
+        let noOriginalEFI = operation == .resetWithoutEFI
         return ExpectedState(present: true, config: before, version: try XCTUnwrap(before.baseVersion),
                              network: before.network, secret: before.network == .fixedNode ? credential(replacement: nodeCommitted) : nil,
-                             hasEFI: !noOriginalEFI || upgradeCommitted,
+                             hasEFI: !noOriginalEFI || resetCommitted,
                              mustAlreadyBeLocked: alreadyFixed || (firstBind && ["node.lock", "node.config", "node.cleanup"].contains(point)))
     }
 
@@ -351,7 +291,7 @@ final class AccountCrashTests: XCTestCase {
         if store.isFixedNodeLocked(id), store.bindingPending(id) {
             XCTAssertThrowsError(try store.load(id), "I3 a pending binding cannot expose the old host_direct config")
         }
-        let result = store.recoverInterruptedUpgrades()
+        let result = store.recoverInterruptedTransactions()
         XCTAssertTrue(result.failed.isEmpty && result.bindingFailed.isEmpty && result.resetFailed.isEmpty && result.cleanupFailures.isEmpty)
 
         let fm = FileManager.default
@@ -393,7 +333,7 @@ final class AccountCrashTests: XCTestCase {
                            "I4 configuration and secret describe the same node")
         }
         XCTAssertEqual(secretNames, secret == nil ? [] : ["\(id.rawValue).json"], "I5 no orphan secrets")
-        XCTAssertFalse(try fm.contentsOfDirectory(atPath: account.path).contains { $0.hasSuffix(".retired") || $0 == ".upgrade" || $0 == ".upgrade-old"
+        XCTAssertFalse(try fm.contentsOfDirectory(atPath: account.path).contains { $0.hasSuffix(".retired")
             || $0 == ".reset-new" || $0 == ".fixed-node-binding.json" }, "I5 lifecycle journals removed")
     }
 }

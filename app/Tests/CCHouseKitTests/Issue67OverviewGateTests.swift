@@ -38,11 +38,10 @@ final class Issue67OverviewGateTests: XCTestCase {
         if let root { try? FileManager.default.removeItem(at: root) }
     }
 
-    func testUpgradePermitDisablesOverviewWritesAndKeepsReadsUntilItFinishes() throws {
+    func testResetPermitDisablesOverviewWritesAndKeepsReadsUntilItFinishes() throws {
         try prepareModel(mode: .offline)
         let rt = try XCTUnwrap(model.selected)
-        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
-        rt.upgrading = .backingUp
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
         let refusal = try XCTUnwrap(rt.lifecycleRefusal)
         let host = show(WorkspaceView(rt: rt))
 
@@ -58,7 +57,6 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertNil(model.sheet)
         XCTAssertTrue(try button("复制路径", in: host).isEnabled, "read-only copy path must stay usable")
 
-        rt.upgrading = nil
         rt.finishOperation(permit)
         XCTAssertNil(rt.lifecycleRefusal)
         settle(host)
@@ -73,11 +71,10 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertTrue(target === rt)
     }
 
-    func testUpgradePermitDisablesFixedNodeProbeControl() throws {
+    func testResetPermitDisablesFixedNodeProbeControl() throws {
         try prepareModel(mode: .fixedNode)
         let rt = try XCTUnwrap(model.selected)
-        let permit = try XCTUnwrap(rt.beginOperation(.upgrade))
-        rt.upgrading = .backingUp
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
         let refusal = try XCTUnwrap(rt.lifecycleRefusal)
         // Mount the control used by the online fixed-node card without starting a VM or probing a node.
         let host = show(NodeProbeButton(rt: rt))
@@ -88,7 +85,6 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertNil(model.toast, "a disabled probe reached the runtime action")
         XCTAssertFalse(rt.checking)
 
-        rt.upgrading = nil
         rt.finishOperation(permit)
         settle(host)
         let availableProbe = try button("检测", in: host)

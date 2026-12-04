@@ -389,11 +389,7 @@ if [ "$publish" = yes ]; then
   if [ "$recovery" = yes ]; then verify_tier_baseline; fi
 fi
 bash "$ROOT/scripts/privacy-audit.sh" || die 'worktree privacy audit failed'
-if [ "$tier" = light ] || [ "$publish" = yes ]; then
-  previous_commit="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["previous_commit"])' <<<"$classification")"
-  [[ "$previous_commit" =~ ^[a-f0-9]{40}$ ]] || die 'publication requires a verified previous public App release'
-  git show "$previous_commit:app/Resources/Info.plist" >"$work/previous.plist"
-fi
+
 
 if [ "$recovery" = no ]; then
   draft_notes="$work/release-notes.md"
@@ -420,6 +416,14 @@ dmg="$artifacts/$name"
 build_work="$(mktemp -d /tmp/cch-release-build.XXXXXX)"
 
 if [ "$recovery" = no ]; then
+  begin_phase rust-preflight
+  command -v rustup >/dev/null || die 'rustup is required'
+  rustup target list --installed | grep -Fxq aarch64-unknown-linux-musl ||
+    die 'install the aarch64-unknown-linux-musl target in the active Rust toolchain'
+  rust_sysroot="$(rustc --print sysroot)"
+  rust_host="$(rustc -vV | awk '/^host: / {print $2}')"
+  [ -x "$rust_sysroot/lib/rustlib/$rust_host/bin/rust-lld" ] ||
+    die 'rust-lld is missing from the active Rust toolchain'
   begin_phase rust-build
   echo '== Clean Rust build'
   rust_target="$build_work/target"
@@ -491,10 +495,12 @@ if [ "$publish" = yes ]; then
   spctl --assess --type open --context context:primary-signature "$dmg"
 fi
 if [ "$tier" = heavy ] && [ "$recovery" = no ]; then
-  begin_phase base-smoke
+  begin_phase runtime-smoke
   bash "$ROOT/scripts/release-smoke.sh" "$bundled_app" 2>&1 | tee "$artifacts/release-smoke.log"
 fi
 cp "$dmg_plist" "$work/bundle.plist"
+cp "$bundled_app/Contents/Resources/runtime-manifest.json" "$work/runtime-manifest.json"
+python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$bundled_app" >/dev/null
 hdiutil detach "$mnt" -quiet
 mnt=""
 
@@ -504,7 +510,7 @@ if [ "$publish" = yes ] && [ "$recovery" = no ]; then
     evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
     [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
     python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
-      "$work/bundle.plist" "$work/previous.plist"
+      "$work/runtime-manifest.json" "$work/bundle.plist"
     cp "$out/round.json" "$evidence/round.json"
   else
     evidence=""
@@ -519,14 +525,14 @@ if [ "$publish" = yes ]; then
   acceptance+=(--team "$release_team_id" --ci-run "$ci_run" --wait-timeout "$evidence_timeout")
 fi
 if [ "$tier" = light ]; then
-  begin_phase base-smoke
+  begin_phase runtime-smoke
   smoke_dir="$work/smoke"
   mkdir "$smoke_dir"
-  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" --previous-plist "$work/previous.plist" \
+  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
     --receipt "$smoke_dir/release-smoke.json" 2>&1 | tee "$artifacts/release-smoke.log"
-  acceptance+=(--evidence "$smoke_dir" --previous-plist "$work/previous.plist" --report-out "$work/light-receipt.json")
+  acceptance+=(--evidence "$smoke_dir" --report-out "$work/light-receipt.json")
 elif [ "$publish" = yes ]; then
-  acceptance+=(--evidence "$evidence" --previous-plist "$work/previous.plist" \
+  acceptance+=(--evidence "$evidence" \
     --round-file "$out/round.json" --report-out "$work/m1-gate.md")
 fi
 begin_phase acceptance
@@ -534,7 +540,7 @@ if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
   printf 'Waiting for heavy evidence in %s (timeout %ss).\n' "$evidence" "$evidence_timeout" >&2
 fi
 [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
-python3 -I "$ROOT/scripts/release-acceptance.py" --plist "$work/bundle.plist" --commit "$commit" \
+python3 -I "$ROOT/scripts/release-acceptance.py" --plist "$work/bundle.plist" --runtime-manifest "$work/runtime-manifest.json" --commit "$commit" \
   --dmg "$name" --digest "$digest" --rust "$rust_version" --cargo-lock "$cargo_pin" \
   "${acceptance[@]}" >"$work/release-acceptance.json"
 [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'

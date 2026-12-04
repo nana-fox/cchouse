@@ -46,7 +46,7 @@ final class MaintenanceCenter: ObservableObject {
         let app = appVersion == "开发版" ? "开发版" : validated(appVersion, pattern: #"\Av?\#(releaseVersion)\z"#)
         let build = validated(appBuild, pattern: #"\A[0-9]{1,4}(?:\.[0-9]{1,2}){0,2}\z"#)
         let runtime = runtimeVersion.map {
-            validated($0, pattern: #"\A(?:[0-9]{1,3}\.[0-9]{8}\.[0-9]{4}|v?\#(releaseVersion))\z"#)
+            validated($0, pattern: #"\A(?:[0-9]{1,3}\.[0-9]{8}\.[0-9]{1,4}|v?\#(releaseVersion))\z"#)
         } ?? "未安装"
         let os = ProcessInfo.processInfo.operatingSystemVersion
         #if arch(arm64)
@@ -75,10 +75,11 @@ final class MaintenanceCenter: ObservableObject {
 
     struct DiskReport: Equatable {
         var base: Int64
+        var downloads: Int64
         var accounts: [(name: String, bytes: Int64)]
-        var total: Int64 { base + accounts.reduce(0) { $0 + $1.bytes } }
+        var total: Int64 { base + downloads + accounts.reduce(0) { $0 + $1.bytes } }
         static func == (a: DiskReport, b: DiskReport) -> Bool {
-            a.base == b.base && a.accounts.map(\.name) == b.accounts.map(\.name) && a.accounts.map(\.bytes) == b.accounts.map(\.bytes)
+            a.base == b.base && a.downloads == b.downloads && a.accounts.map(\.name) == b.accounts.map(\.name) && a.accounts.map(\.bytes) == b.accounts.map(\.bytes)
         }
     }
 
@@ -86,6 +87,7 @@ final class MaintenanceCenter: ObservableObject {
         let paths = self.paths
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let report = DiskReport(base: DiskUsage.allocatedBytes(paths.baseDir),
+                                    downloads: DiskUsage.allocatedBytes(paths.downloadsDir),
                                     accounts: accounts.map { ($0.name, DiskUsage.allocatedBytes(paths.accountDir($0.id))) })
             DispatchQueue.main.async { self?.usage = report }
         }
