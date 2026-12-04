@@ -10,6 +10,107 @@ import os
 @testable import CCHouseKit
 
 final class ClaudeCacheTests: XCTestCase {
+    @MainActor
+    func testPinnedZstdAndRawInstallVerifyTheLockedBinary() async throws {
+        let paths = paths()
+        try DataLayout.prepare(paths.root)
+        let raw = Data("locked Claude Code fixture".utf8)
+        let compressed = zstd(raw)
+        let pin = try pinned(version, raw: raw, compressed: compressed)
+        let zstFile = paths.root.appendingPathComponent("payload.zst")
+        let rawFile = paths.root.appendingPathComponent("payload.raw")
+        try compressed.write(to: zstFile)
+        try raw.write(to: rawFile)
+
+        let cache = makeCache(paths)
+        try await cache.installPinned(.zst(zstFile), manifest: pin)
+        XCTAssertEqual(cache.installedVersion, version)
+        XCTAssertEqual(try Data(contentsOf: binary(version, in: paths)), raw)
+
+        // A valid raw fallback repairs the same version if its installed binary was damaged.
+        try Data(repeating: 0, count: raw.count).write(to: binary(version, in: paths))
+        try await cache.installPinned(.raw(rawFile), manifest: pin)
+        XCTAssertEqual(try Data(contentsOf: binary(version, in: paths)), raw)
+        let before = try fm.attributesOfItem(atPath: binary(version, in: paths).path)[.systemFileNumber] as? NSNumber
+        try await cache.installPinned(.raw(rawFile), manifest: pin)
+        let after = try fm.attributesOfItem(atPath: binary(version, in: paths).path)[.systemFileNumber] as? NSNumber
+        XCTAssertEqual(before, after)
+        try assertNoStaging(in: paths)
+    }
+
+    @MainActor
+    func testPinnedInstallRejectsTamperedArtifacts() async throws {
+        let paths = paths()
+        try DataLayout.prepare(paths.root)
+        let body = Data("correct pinned fixture".utf8)
+        let compressed = zstd(body)
+        let pin = try pinned(version, raw: body, compressed: compressed)
+        let file = paths.root.appendingPathComponent("payload")
+        let cache = makeCache(paths)
+        let wrongRaw = Data(repeating: 0, count: body.count)
+        let wrongPin = try pinned(version, raw: wrongRaw, compressed: compressed)
+        for (artifact, input, manifest) in [
+            (PreparedClaudeComponent.raw(file), wrongRaw, pin),
+            (.raw(file), Data(body.dropLast()), pin),
+            (.zst(file), compressed, wrongPin),
+            (.zst(file), Data(compressed.dropLast()), pin),
+        ] {
+            try input.write(to: file)
+            do {
+                try await cache.installPinned(artifact, manifest: manifest)
+                XCTFail("Unverified artifact was installed")
+            } catch {
+                XCTAssertNil(cache.installedVersion)
+                XCTAssertFalse(fm.fileExists(atPath: binary(version, in: paths).path))
+            }
+        }
+        try Data(repeating: 0, count: compressed.count).write(to: file)
+        do {
+            try await cache.installPinned(.zst(file), manifest: pin)
+            XCTFail("Unverified compressed bytes reached the installer")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("SHA-256"))
+            XCTAssertNil(cache.installedVersion)
+        }
+        try assertNoStaging(in: paths)
+    }
+
+    @MainActor
+    func testPinnedInstallKeepsNumericallyNewerManualUpdate() async throws {
+        let paths = paths()
+        let newer = "2.10.1"
+        let manualBody = Data("newer manual update".utf8)
+        serve([
+            "/latest": Reply(body: Data(newer.utf8)),
+            "/\(newer)/manifest.json": try manifest(newer, data: manualBody),
+            "/\(newer)/linux-arm64/claude": Reply(body: manualBody),
+        ])
+        let cache = makeCache(paths)
+        let installed = await ensure(cache)
+        XCTAssertTrue(installed)
+        XCTAssertEqual(cache.installedVersion, newer)
+        let raw = Data("older pinned update".utf8)
+        let file = paths.root.appendingPathComponent("payload.raw")
+        try raw.write(to: file)
+        try await cache.installPinned(.raw(file), manifest: pinned("2.9.9999", raw: raw, compressed: zstd(raw)))
+        XCTAssertEqual(cache.installedVersion, newer)
+        XCTAssertEqual(try Data(contentsOf: binary(newer, in: paths)), manualBody)
+        XCTAssertFalse(fm.fileExists(atPath: binary("2.9.9999", in: paths).path))
+        try assertNoStaging(in: paths)
+    }
+
+    private func pinned(_ version: String, raw: Data, compressed: Data) throws -> ClaudeCodePinned {
+        func hash(_ bytes: Data) -> String {
+            SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        return try JSONDecoder().decode(ClaudeCodePinned.self, from: JSONSerialization.data(withJSONObject: [
+            "version": version, "allowed_hosts": ["downloads.claude.ai"],
+            "zst_url": "https://downloads.claude.ai/claude.zst", "zst_size_bytes": compressed.count,
+            "zst_sha256": hash(compressed),
+            "raw_url": "https://downloads.claude.ai/claude", "raw_size_bytes": raw.count, "raw_sha256": hash(raw),
+        ]))
+    }
+
     private struct Reply {
         var status = 200
         var body = Data()
