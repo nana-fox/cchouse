@@ -8,8 +8,8 @@
 	<key>CFBundleExecutable</key><string>cchouse</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.7</string>
-	<key>CFBundleVersion</key><string>8</string>
+	<key>CFBundleShortVersionString</key><string>0.1.8</string>
+	<key>CFBundleVersion</key><string>9</string>
 	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -19,16 +19,16 @@
 	<key>NSSupportsSuddenTermination</key><false/>
 	<!-- Default 「获取系统底包」 download URL (release asset .tar.zst). -->
 	<key>CCHBaseURL</key>
-	<string>https://github.com/nana-fox/cchouse/releases/download/v0.1.5/cchouse-base-v0.1.5-arm64.tar.zst</string>
+	<string>https://github.com/nana-fox/cchouse/releases/download/v0.1.8-base/cchouse-base-v0.1.8-base-arm64.tar.zst</string>
 	<!-- SHA-256 of that archive (64 hex). With CCHBaseURL set, downloads from it must match this hash. -->
 	<key>CCHBaseSHA256</key>
-	<string>5f12a66aa70fc897784c6f69d591bfc92be597633129554a3068b34046a227c9</string>
+	<string>8bf8a2b6ea2ca3d6e32414d7c0a386315be9a0c0ed9fe27233fc411e4ba10175</string>
 	<!-- Approximate download size of that archive in MB (「开始下载（约 N MB）」). Release pipeline keeps it in step. -->
 	<key>CCHBaseSizeMB</key>
-	<string>576</string>
+	<string>578</string>
 	<!-- Optional manifest version of that archive: bases installed before v0.1.2 (no recorded archive hash)
 	     are offered 「有新版运行环境」 only when this is newer than their manifest version. -->
 	<key>CCHBaseVersion</key>
-	<string>13.20261202.1208</string>
+	<string>13.20261203.1344</string>
 </dict>
 </plist>
