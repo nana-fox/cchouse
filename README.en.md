@@ -34,8 +34,8 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 
 ## Get Started in 3 Steps
 
-### Step 1 — Prepare the runtime environment (one-time, ~578 MiB / ~606 MB)
-On first launch, **Preparing cchouse** automatically downloads and verifies the Linux + Chromium runtime (~578 MiB / ~606 MB), then prepares Claude Code over your Mac’s network. All accounts share the runtime image and the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
+### Step 1 — Prepare the runtime environment (one-time, ~578 MB as displayed in the app)
+On first launch, **Preparing cchouse** automatically downloads and verifies the Linux + Chromium runtime (~578 MB as displayed in the app), then prepares Claude Code over your Mac’s network. All accounts share the runtime image and the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
 
 ### Step 2 — Create your first account
 Give your account a name (supports English or Chinese) and choose how it connects:
@@ -72,7 +72,7 @@ cch claude       # Run Claude Code in the current project folder
 
 ## Disk Usage & Clean Uninstall
 
-- **Disk usage**: The shared base image is a ~578 MiB (~606 MB) download (~1.5–2 GB unpacked). Each additional account uses Apple APFS copy-on-write cloning, so it only takes space for files you actually change inside that account. You can check disk usage anytime in **Preferences (`⌘,`)**.
+- **Disk usage**: The shared base image is ~578 MB as displayed in the app when downloaded (~1.5–2 GB unpacked). Each additional account uses Apple APFS copy-on-write cloning, so it only takes space for files you actually change inside that account. You can check disk usage anytime in **Preferences (`⌘,`)**.
 - **Clean uninstall**:
   1. Quit **cchouse** (`⌘Q`).
   2. Drag `/Applications/cchouse.app` (or `~/Applications/cchouse.app`) to the Trash.
