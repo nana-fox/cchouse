@@ -1,18 +1,32 @@
+import CCHCore
 import Foundation
 import XCTest
 @testable import CCHouseKit
 
 final class V014MaintenanceTests: XCTestCase {
-    func testDevBuildIsNeverOfferedTheReleaseItWasBuiltFrom() throws {
-        let page = UpdateChecker.releasesPageURL
-        let body = Data(#"{"tag_name":"v0.1.9","html_url":"https://github.com/nana-fox/cchouse/releases/tag/v0.1.9"}"#.utf8)
-        let raw = UpdateChecker.evaluate(body, current: "0.1.9-dev")
-        guard case .available("0.1.9", _) = raw else { return XCTFail("\(raw)") }
-        XCTAssertEqual(MaintenanceCenter.forBuild(raw, dev: true), .upToDate("0.1.9"))
-        XCTAssertEqual(MaintenanceCenter.forBuild(raw, dev: false), raw)
-        for other: UpdateChecker.State in [.idle, .checking, .upToDate("0.1.9"), .failed("x"), .rateLimited(page)] {
-            XCTAssertEqual(MaintenanceCenter.forBuild(other, dev: true), other)
-        }
+    /// A dev build never checks (no request, no "已是最新" for an older or newer release): it says so.
+    @MainActor
+    func testDevBuildSkipsUpdateChecks() throws {
+        let center = MaintenanceCenter(paths: CCHPaths(root: URL(fileURLWithPath: NSTemporaryDirectory())))
+        center.checkForUpdates(dev: true)
+        XCTAssertEqual(center.update, .failed(MaintenanceCenter.devUpdateNotice))
+        XCTAssertEqual(MaintenanceCenter.devUpdateNotice, "开发版不检查更新")
+        XCTAssertFalse(DevBuild.current)
+    }
+
+    /// The dev bundle never links, repairs or removes the global `cch` (that belongs to the release).
+    func testDevBuildNeverTouchesTheGlobalCch() {
+        let dev = CLIInstaller.make(bundled: "/x/cchouse-dev.app/Contents/Resources/bin/cch", devBuild: true)
+        XCTAssertNil(dev.bundled)
+        XCTAssertEqual(dev.status, .unavailable)
+        XCTAssertThrowsError(try dev.install())
+        XCTAssertEqual(dev.uninstall(), [])
+        let release = CLIInstaller.make(bundled: "/x/cchouse.app/Contents/Resources/bin/cch", devBuild: false)
+        XCTAssertEqual(release.bundled, "/x/cchouse.app/Contents/Resources/bin/cch")
+        XCTAssertEqual(release.links, [CLIInstaller.systemLink, CLIInstaller.userLink])
+    }
+
+    func testDevBuildIsRecognisedByBundleID() throws {
         XCTAssertTrue(AppDelegate.isDevBuild(bundleID: "com.cchouse.app.dev"))
         for id in ["com.cchouse.app", "com.cchouse.app.dev2", "", nil] as [String?] {
             XCTAssertFalse(AppDelegate.isDevBuild(bundleID: id), "\(String(describing: id))")

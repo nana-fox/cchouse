@@ -1,0 +1,122 @@
+"""Path checks for scripts/dev-run.sh (run with python3 -I).
+
+guard HOME RELEASE   print HOME's real path, or exit 3 when HOME is, is inside, or contains RELEASE.
+                     Existing parts compare by (st_dev, st_ino), so firmlink (/System/Volumes/Data/...),
+                     symlink, case and Unicode spellings of one directory are the same directory; parts
+                     not created yet compare NFD-normalized and case-folded, as APFS looks them up.
+tree DIR [FILE...]   exit 1 unless DIR and everything under it are real directories or regular files with
+                     one link (no symlink anywhere, nothing followed) and each FILE is such a file in DIR.
+disk-id MANIFEST     print the manifest's disk_id ("" when it is missing, unreadable or not a regular file).
+"""
+import json
+import os
+import stat
+import sys
+import unicodedata
+
+
+def fold(name):
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def split(path):
+    """(identity of the nearest existing ancestor, its real path, folded names of the missing rest)."""
+    path = os.path.abspath(os.path.expanduser(path))
+    rest = []
+    while not os.path.exists(path):
+        parent, name = os.path.split(path)
+        if parent == path:
+            break
+        if name:
+            rest.insert(0, fold(name))
+        path = parent
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    return (st.st_dev, st.st_ino), real, rest
+
+
+def ancestors(real):
+    """Identities of an existing real path and every directory above it."""
+    out = []
+    while True:
+        st = os.stat(real)
+        out.append((st.st_dev, st.st_ino))
+        parent = os.path.dirname(real)
+        if parent == real:
+            return out
+        real = parent
+
+
+def within(inner, outer):
+    """True when path `inner` is `outer` or below it."""
+    i_id, i_real, i_rest = inner
+    o_id, _, o_rest = outer
+    if not o_rest:
+        return o_id in ancestors(i_real)
+    return i_id == o_id and i_rest[: len(o_rest)] == o_rest
+
+
+def guard(home, release):
+    h, r = split(home), split(release)
+    if within(h, r):
+        print(f"dev-run: refusing the release data root: {home}", file=sys.stderr)
+        return 3
+    if within(r, h):
+        print(f"dev-run: refusing a data root that contains the release data root: {home}", file=sys.stderr)
+        return 3
+    print(os.path.realpath(os.path.abspath(os.path.expanduser(home))))
+    return 0
+
+
+def plain_file(path):
+    st = os.lstat(path)
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def tree(top, files):
+    try:
+        if not stat.S_ISDIR(os.lstat(top).st_mode):
+            raise ValueError(f"{top} is not a real directory")
+        for name in files:
+            if not plain_file(os.path.join(top, name)):
+                raise ValueError(f"{name} is not a plain file")
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            for name in dirnames + filenames:
+                path = os.path.join(dirpath, name)
+                mode = os.lstat(path).st_mode
+                if stat.S_ISDIR(mode):
+                    continue
+                if not plain_file(path):
+                    raise ValueError(f"{os.path.relpath(path, top)} is a symlink, special or hard-linked file")
+    except (OSError, ValueError) as error:
+        print(f"dev-run: not seeding {os.path.basename(top)}/: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def disk_id(manifest):
+    try:
+        fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError
+            value = json.loads(stream.read(1 << 20)).get("disk_id", "")
+        print(value if isinstance(value, str) else "")
+    except (OSError, ValueError, AttributeError):
+        print("")
+    return 0
+
+
+def main(argv):
+    if len(argv) == 3 and argv[0] == "guard":
+        return guard(argv[1], argv[2])
+    if len(argv) >= 2 and argv[0] == "tree":
+        return tree(argv[1], argv[2:])
+    if len(argv) == 2 and argv[0] == "disk-id":
+        return disk_id(argv[1])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

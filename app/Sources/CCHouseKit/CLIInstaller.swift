@@ -1,4 +1,5 @@
 import AppKit
+import CCHCore
 import Foundation
 
 /// 偏好设置 → 「安装 cch 命令行工具」: a symlink to the `cch` inside this app bundle, in
@@ -29,8 +30,12 @@ struct CLIInstaller {
 
     static var current: CLIInstaller {
         let b = Bundle.main.resourceURL?.appendingPathComponent("bin/cch").path
-        return CLIInstaller(bundled: b.flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil },
-                            links: [systemLink, userLink])
+        return make(bundled: b.flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil })
+    }
+
+    /// The dev bundle never links, repairs or removes the global `cch`: those links belong to the release.
+    static func make(bundled: String?, devBuild: Bool = DevBuild.current) -> CLIInstaller {
+        CLIInstaller(bundled: devBuild ? nil : bundled, links: [systemLink, userLink])
     }
 
     var status: Status {

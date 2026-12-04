@@ -28,9 +28,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// `app/scripts/build-app.sh --dev` (scripts/dev-run.sh) renames the bundle; only the Dock badge and
     /// the menu bar title tell it apart from the release.
-    nonisolated static let devBundleID = "com.cchouse.app.dev"
     nonisolated static func isDevBuild(bundleID: String? = Bundle.main.bundleIdentifier) -> Bool {
-        bundleID == devBundleID
+        bundleID == DevBuild.bundleID
     }
     nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
 

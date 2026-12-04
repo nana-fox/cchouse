@@ -120,6 +120,38 @@ final class DataLayoutTests: XCTestCase {
     func testDefaultRootIsCanonical() {
         let p = CCHPaths.resolve(environment: [:])
         XCTAssertTrue(p.root.path.hasSuffix("/Library/Application Support/cchouse"), p.root.path)
+        XCTAssertEqual(CCHPaths.resolve(environment: [:], devBuild: false).root, p.root)
+    }
+
+    /// The dev bundle (and its `cch`) never falls back to the release root; an explicit CCHOUSE_HOME still wins.
+    func testDevBuildDefaultsToItsOwnRoot() {
+        let dev = CCHPaths.resolve(environment: [:], devBuild: true)
+        XCTAssertTrue(dev.root.path.hasSuffix("/Library/Application Support/cchouse-dev"), dev.root.path)
+        XCTAssertNotEqual(dev.root, CCHPaths.defaultRoot().standardizedFileURL)
+        XCTAssertEqual(CCHPaths.resolve(environment: ["CCHOUSE_HOME": ""], devBuild: true).root, dev.root)
+        XCTAssertEqual(CCHPaths.resolve(environment: ["CCHOUSE_HOME": "/tmp/x"], devBuild: true).root.path, "/tmp/x")
+        XCTAssertFalse(DevBuild.current, "the test runner is not the dev bundle")
+    }
+
+    func testDevBuildDetection() throws {
+        XCTAssertTrue(DevBuild.detect(bundleID: "com.cchouse.app.dev", executablePath: nil))
+        XCTAssertFalse(DevBuild.detect(bundleID: "com.cchouse.app", executablePath: nil))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: nil))
+        // A `cch` inside a bundle takes that bundle's identifier, not its folder name.
+        func app(_ name: String, id: String?) throws -> String {
+            let contents = base.appendingPathComponent("\(name)/Contents")
+            try fm.createDirectory(at: contents.appendingPathComponent("Resources/bin"), withIntermediateDirectories: true)
+            if let id {
+                let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id], format: .xml, options: 0)
+                try plist.write(to: contents.appendingPathComponent("Info.plist"))
+            }
+            return contents.appendingPathComponent("Resources/bin/cch").path
+        }
+        XCTAssertTrue(DevBuild.detect(bundleID: nil, executablePath: try app("cchouse-dev.app", id: "com.cchouse.app.dev")))
+        XCTAssertTrue(DevBuild.detect(bundleID: nil, executablePath: try app("renamed.app", id: "com.cchouse.app.dev")))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: try app("cchouse.app", id: "com.cchouse.app")))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: try app("noplist.app", id: nil)))
+        XCTAssertFalse(DevBuild.detect(bundleID: nil, executablePath: base.appendingPathComponent("cli/.build/debug/cch").path))
     }
 }
 

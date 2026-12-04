@@ -154,17 +154,16 @@ cp "$XRAY_DIR/xray" "$OUT/Contents/Resources/bin/xray"
 sign_identity=-
 if [ "${1:-}" = --dev ]; then
   # A stable certificate keeps the designated requirement (and so TCC grants) across rebuilds; ad hoc does not.
+  # Only valid identities, by SHA-1: an expired or untrusted certificate with the same name never wins.
+  valid="$( { security find-identity -v -p codesigning 2>/dev/null || true; } )"
+  pick() { printf '%s\n' "$valid" | awk -v name="$1" 'index($0, name) && $2 ~ /^[0-9A-F]{40}$/ {print $2; exit}'; }
   sign_identity="${CCH_DEV_CODESIGN_IDENTITY:-}"
-  if [ -z "$sign_identity" ]; then
-    sign_identity="$( { security find-identity -p codesigning 2>/dev/null | awk '/"cchouse Local Dev"/ {print $2; exit}'; } || true)"
-  fi
-  if [ -z "$sign_identity" ]; then
-    sign_identity="$( { security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: / {print $2; exit}'; } || true)"
-  fi
+  [ -n "$sign_identity" ] || sign_identity="$(pick '"cchouse Local Dev"')"
+  [ -n "$sign_identity" ] || sign_identity="$(pick '"Apple Development: ')"
   if [ -z "$sign_identity" ]; then
     sign_identity=-
     echo 'build-app: no stable dev signing identity; signing ad hoc, so macOS asks for folder/clipboard/network access again after each rebuild.' >&2
-    echo 'build-app: fix once: Keychain Access > Certificate Assistant > Create a Certificate, name "cchouse Local Dev", type Code Signing (or set CCH_DEV_CODESIGN_IDENTITY).' >&2
+    echo 'build-app: fix once: Keychain Access > Certificate Assistant > Create a Certificate, name "cchouse Local Dev", type Code Signing, then set it to Always Trust for code signing (or set CCH_DEV_CODESIGN_IDENTITY).' >&2
   fi
 else
   # Swift and Rust linkers can leave the build machine's absolute paths in their symbol/debug maps.

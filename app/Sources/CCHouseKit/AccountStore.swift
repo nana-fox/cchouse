@@ -84,7 +84,7 @@ final class AccountStore {
     private func linkConvenienceRun() {
         guard !SecretStorePolicy.isUnderTest,
               ProcessInfo.processInfo.environment["CCHOUSE_HOME"] == nil,
-              paths.root.path == CCHPaths.resolve(environment: [:]).root.path else { return }
+              paths.root.path == CCHPaths.resolve(environment: [:], devBuild: false).root.path else { return }
         Self.installConvenienceRunLink(at: convenienceRunLink(), target: paths.runDir)
     }
 

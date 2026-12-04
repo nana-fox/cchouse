@@ -107,10 +107,12 @@ public enum Command: Equatable {
 }
 
 /// `CCHOUSE_HOME/run/control.sock` → `~/Library/Application Support/cchouse/run/control.sock` → `~/.cchouse/run/control.sock`.
+/// A dev `cch` only ever tries its own root (`cchouse-dev/`): `~/.cchouse/run` belongs to the release.
 public enum SocketLocator {
-    public static func candidates(environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
-        var out = [CCHPaths.resolve(environment: environment).controlSocket.path]
-        if environment["CCHOUSE_HOME"] == nil {
+    public static func candidates(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                  devBuild: Bool = DevBuild.current) -> [String] {
+        var out = [CCHPaths.resolve(environment: environment, devBuild: devBuild).controlSocket.path]
+        if environment["CCHOUSE_HOME"] == nil && !devBuild {
             out.append(CCHPaths.convenienceRunLink.appendingPathComponent("control.sock").path)
         }
         var seen = Set<String>()
@@ -174,15 +176,7 @@ public enum AppLauncher {
         return ["-n", "-g", "--env", "CCHOUSE_HOME=\(home)", "--env", backgroundFlag] + target
     }
 
-    /// `/…/X.app` for `/…/X.app/Contents/Resources/bin/cch`; nil anywhere else.
-    public static func hostApp(ofExecutable path: String) -> String? {
-        guard path.hasPrefix("/") else { return nil }
-        var parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard parts.count >= 5, parts.suffix(4) == ["Contents", "Resources", "bin", "cch"] else { return nil }
-        parts.removeLast(4)
-        guard let app = parts.last, app.count > 4, app.hasSuffix(".app") else { return nil }
-        return "/" + parts.joined(separator: "/")
-    }
+    public static func hostApp(ofExecutable path: String) -> String? { DevBuild.hostApp(ofExecutable: path) }
 }
 
 /// Printed while an attach request is pending (the account is booting).

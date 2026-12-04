@@ -20,23 +20,19 @@ final class MaintenanceCenter: ObservableObject {
 
     // MARK: 检查更新 (manual only)
 
-    func checkForUpdates() {
+    /// A dev build is not a release: comparing its `X.Y.Z-dev` with GitHub would be wrong either way.
+    nonisolated static let devUpdateNotice = "开发版不检查更新"
+
+    func checkForUpdates(dev: Bool = DevBuild.current) {
         guard update != .checking else { return }
+        if dev { update = .failed(Self.devUpdateNotice); return }
         update = .checking
         let current = Self.appVersion
-        let dev = AppDelegate.isDevBuild()
         UpdateChecker.fetchLatest(current: current) { [weak self] state in
             DispatchQueue.main.async {
-                self?.update = Self.forBuild(state, dev: dev)
+                self?.update = state
             }
         }
-    }
-
-    /// A dev build's `X.Y.Z-dev` sorts below the `X.Y.Z` release it is built from: never offer that
-    /// release (or any other) as an update to it.
-    nonisolated static func forBuild(_ state: UpdateChecker.State, dev: Bool) -> UpdateChecker.State {
-        guard dev, case .available(let version, _) = state else { return state }
-        return .upToDate(version)
     }
 
     func openReleasePage(_ url: URL) {

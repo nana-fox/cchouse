@@ -8,7 +8,9 @@ RUN="$ROOT/scripts/dev-run.sh"
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo "skip dev-run (Apple Silicon only)"; exit 0; }
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
-fake="$work/home"
+# A non-ASCII (NFC) component, so its NFD spelling names the same directory with different bytes.
+fake="$work/$(python3 -I -c 'print("h\u00f6me")')"
+nfd() { python3 -I -c 'import sys, unicodedata; print(unicodedata.normalize("NFD", sys.argv[1]))' "$1"; }
 official="$fake/Library/Application Support/cchouse"
 dev="$fake/Library/Application Support/cchouse-dev"
 disk_id="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["disk_id"])' "$ROOT/app/Resources/runtime-manifest.json")"
@@ -87,6 +89,66 @@ run > "$work/out" 2>&1 || bad "empty-root run failed: $(cat "$work/out")"
 rm -rf "$official" "$dev"
 run > "$work/out" 2>&1 || bad "no-release run failed: $(cat "$work/out")"
 [ ! -e "$dev" ] && ok 'nothing to seed creates nothing' || bad 'created a root with nothing to seed'
+
+# Aliases of the same directory: the Data-volume firmlink path, NFD spelling, case, with and without a
+# not-yet-created suffix, and with the release root missing (only its parent exists).
+refuses() { # refuses <label> <home>
+  if run --home "$2" > "$work/out" 2>&1; then
+    bad "accepted $1"
+  elif grep -q 'refusing' "$work/out"; then
+    ok "refuses $1"
+  else
+    bad "wrong error for $1: $(cat "$work/out")"
+  fi
+}
+make_official "$disk_id"
+real_official="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$official")"
+if [ -d "/System/Volumes/Data$real_official" ]; then
+  refuses 'the Data-volume path' "/System/Volumes/Data$real_official"
+  refuses 'a new child under the Data-volume path' "/System/Volumes/Data$real_official/new/child"
+  refuses 'a Data-volume parent' "/System/Volumes/Data$(dirname "$real_official")"
+else
+  echo "skip Data-volume aliases (no /System/Volumes/Data$real_official)"
+fi
+refuses 'an NFD spelling' "$(nfd "$official")"
+refuses 'a new child under an NFD spelling' "$(nfd "$official")/new"
+refuses 'an NFD, upper-case spelling' "$(nfd "$fake")/Library/Application Support/CCHouse"
+rm -rf "$official"
+refuses 'a missing release root in NFD' "$(nfd "$official")"
+refuses 'a missing release root, case-folded' "$fake/library/application support/CCHOUSE/x"
+[ ! -e "$official" ] && ok 'refusals create no release root' || bad 'a refusal created the release root'
+
+# Seeding never follows or copies a symlink (or a hard-linked file) out of the release root.
+leaked() { grep -rqs 'secret' "$dev" || [ -n "$(find "$dev" -type l 2>/dev/null)" ]; }
+seed_case() { # seed_case <label> <part that must stay unseeded: base|claude-bin> <setup...>
+  local label="$1" part="$2"; shift 2
+  make_official "$disk_id"
+  "$@"
+  run > "$work/out" 2>&1 || { bad "$label: run failed: $(cat "$work/out")"; return; }
+  if leaked; then
+    bad "$label: secret or symlink copied"
+  elif [ -e "$dev/$part" ]; then
+    bad "$label: seeded $part"
+  else
+    ok "$label"
+  fi
+}
+seed_case 'a symlinked disk image is not cloned' base \
+  ln -sf "$official/secrets/a.json" "$official/base/debian13-arm64.raw"
+seed_case 'a symlinked manifest is not read' base \
+  ln -sf "$official/secrets/a.json" "$official/base/manifest.json"
+seed_case 'a symlinked base/ is not cloned' base \
+  sh -c 'rm -rf "$1/base" && mkdir "$1/decoy" && ln -s "$1/decoy" "$1/base"' _ "$official"
+seed_case 'a hard-linked disk image is not cloned' base \
+  ln -f "$official/secrets/a.json" "$official/base/debian13-arm64.raw"
+seed_case 'a symlink inside claude-bin/ is not cloned' claude-bin \
+  ln -sf "$official/secrets/a.json" "$official/claude-bin/versions/2.1.0/claude"
+seed_case 'a symlinked claude-bin/current is not cloned' claude-bin \
+  ln -sf "$official/secrets/a.json" "$official/claude-bin/current"
+seed_case 'a symlinked claude-bin/versions is not cloned' claude-bin \
+  sh -c 'rm -rf "$1/claude-bin/versions" && ln -s "$1/secrets" "$1/claude-bin/versions"' _ "$official"
+seed_case 'a symlinked claude-bin/ is not cloned' claude-bin \
+  sh -c 'mv "$1/claude-bin" "$1/cb" && ln -s "$1/cb" "$1/claude-bin"' _ "$official"
 
 if HOME="$fake" bash "$RUN" --bogus > "$work/out" 2>&1; then bad 'accepted --bogus'; else ok 'rejects unknown options'; fi
 

@@ -64,6 +64,17 @@ final class CommandTests: XCTestCase {
         XCTAssertNil(Command.help.request(cols: 80, rows: 24, cwd: nil))
     }
 
+    func testDevSocketLocatorNeverReachesTheReleaseRoot() {
+        let dev = SocketLocator.candidates(environment: [:], devBuild: true)
+        XCTAssertEqual(dev, [CCHPaths.resolve(environment: [:], devBuild: true).controlSocket.path])
+        XCTAssertTrue(dev[0].hasSuffix("/Library/Application Support/cchouse-dev/run/control.sock"), dev[0])
+        XCTAssertEqual(SocketLocator.candidates(environment: ["CCHOUSE_HOME": "/tmp/d"], devBuild: true), ["/tmp/d/run/control.sock"])
+        let release = SocketLocator.candidates(environment: [:], devBuild: false)
+        XCTAssertEqual(release, SocketLocator.candidates(environment: [:]))
+        XCTAssertTrue(release[0].hasSuffix("/Library/Application Support/cchouse/run/control.sock"), release[0])
+        XCTAssertTrue(release.contains { $0.hasSuffix("/.cchouse/run/control.sock") })
+    }
+
     func testSocketLocator() {
         XCTAssertEqual(SocketLocator.candidates(environment: ["CCHOUSE_HOME": "/tmp/cch-test"]), ["/tmp/cch-test/run/control.sock"])
         let def = SocketLocator.candidates(environment: ["HOME": NSHomeDirectory()])

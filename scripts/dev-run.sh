@@ -28,17 +28,14 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$(uname -m)" = arm64 ] || die 'an Apple Silicon Mac is required'
 
-# The release data root, its children and anything resolving into it are refused (and so is a root that holds it).
+# The release data root, anything inside it and any root that holds it are refused, under every spelling
+# (symlink, /System/Volumes/Data firmlink, case, Unicode normalization).
 official="$HOME/Library/Application Support/cchouse"
-real() { python3 -I -c 'import os, sys; print(os.path.realpath(os.path.abspath(os.path.expanduser(sys.argv[1]))))' "$1"; }
-home="$(real "$home")"
-official_real="$(real "$official")"
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; } # APFS is case-insensitive by default
-h="$(lower "$home")" o="$(lower "$official_real")"
-case "$h/" in "$o/"*) die "refusing the release data root: $home" ;; esac
-case "$o/" in "$h/"*) die "refusing a data root that contains the release data root: $home" ;; esac
+paths() { python3 -I "$ROOT/scripts/dev-run-guard.py" "$@"; }
+home="$(paths guard "$home" "$official")" || exit 1 # the guard has said why
 
-# Seeds a new or empty data root. The release root is only read; every copy is a clone into a staging directory.
+# Seeds a new or empty data root. The release root is only read; every copy is a clone into a staging directory,
+# and only of trees holding nothing but real directories and single-link regular files (no symlink is followed or copied).
 seed_home() {
   if [ -e "$home" ] || [ -L "$home" ]; then
     [ -d "$home" ] && [ ! -L "$home" ] || return 0
@@ -47,20 +44,18 @@ seed_home() {
   [ -d "$official" ] || return 0
   local want have stage parent seeded=()
   want="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["disk_id"])' "$ROOT/app/Resources/runtime-manifest.json")"
-  have="$(python3 -I -c '
-import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get("disk_id", ""))
-except Exception:
-    print("")
-' "$official/base/manifest.json" 2>/dev/null || true)"
+  have=
+  if { [ -e "$official/base" ] || [ -L "$official/base" ]; } &&
+     paths tree "$official/base" debian13-arm64.raw debian13-arm64.efi manifest.json; then
+    have="$(paths disk-id "$official/base/manifest.json")"
+  fi
   parent="$(dirname "$home")"
   mkdir -p "$parent"
   stage="$(mktemp -d "$parent/.cchouse-dev-seed.XXXXXX")"
   chmod 0700 "$stage"
   if [ -n "$have" ] && [ "$have" = "$want" ]; then
     mkdir -m 0700 "$stage/base"
-    if cp -c "$official/base/debian13-arm64.raw" "$official/base/debian13-arm64.efi" \
+    if cp -P -c "$official/base/debian13-arm64.raw" "$official/base/debian13-arm64.efi" \
          "$official/base/manifest.json" "$stage/base/" 2>/dev/null; then
       seeded+=(base)
     else
@@ -70,10 +65,11 @@ except Exception:
   else
     echo 'dev-run: release base/ does not match the bundled runtime; the App will download it' >&2
   fi
-  if [ -f "$official/claude-bin/current" ] && [ -d "$official/claude-bin/versions" ]; then
+  if { [ -e "$official/claude-bin" ] || [ -L "$official/claude-bin" ]; } &&
+     paths tree "$official/claude-bin" current && paths tree "$official/claude-bin/versions"; then
     mkdir "$stage/claude-bin"
-    if cp -c "$official/claude-bin/current" "$stage/claude-bin/" 2>/dev/null &&
-       cp -cR "$official/claude-bin/versions" "$stage/claude-bin/" 2>/dev/null; then
+    if cp -P -c "$official/claude-bin/current" "$stage/claude-bin/" 2>/dev/null &&
+       cp -P -c -R "$official/claude-bin/versions" "$stage/claude-bin/" 2>/dev/null; then
       seeded+=(claude-bin)
     else
       rm -rf "$stage/claude-bin"
