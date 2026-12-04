@@ -97,13 +97,11 @@ final class NetGateTests: XCTestCase {
     func testClosedGateRefusesSetProxy() throws {
         let g = NetGate()
         XCTAssertFalse(g.acceptsTraffic)
-        XCTAssertThrowsError(try g.arm(g.current) { XCTFail("ran while closed") })
+        XCTAssertThrowsError(try g.admit(g.current))
         let gen = g.open()
-        XCTAssertEqual(try g.arm(gen) { 7 }, 7)
+        XCTAssertNoThrow(try g.admit(gen))
         g.close() // entering .stopping
-        var ran = false
-        XCTAssertThrowsError(try g.arm(gen) { ran = true }) { XCTAssertEqual($0 as? NetGate.Revoked, .init(generation: gen)) }
-        XCTAssertFalse(ran)
+        XCTAssertThrowsError(try g.admit(gen)) { XCTAssertEqual($0 as? NetGate.Revoked, .init(generation: gen)) }
     }
 
     func testStaleGenerationIsRefused() throws {
@@ -111,33 +109,13 @@ final class NetGateTests: XCTestCase {
         let first = g.open()
         let second = g.advance()
         XCTAssertNotEqual(first, second)
-        XCTAssertThrowsError(try g.arm(first) {})
-        XCTAssertNoThrow(try g.arm(second) {})
+        XCTAssertThrowsError(try g.admit(first))
+        XCTAssertNoThrow(try g.admit(second))
         // Reopening after a stop never revives an old probe's generation.
         g.close()
         let third = g.open()
-        XCTAssertThrowsError(try g.arm(second) {})
-        XCTAssertNoThrow(try g.arm(third) {})
-    }
-
-    /// close() must wait for an in-flight armed body, so no setProxy can land after it returns.
-    func testCloseWaitsForInFlightArm() throws {
-        let g = NetGate()
-        let gen = g.open()
-        let entered = DispatchSemaphore(value: 0)
-        let finished = NSLock()
-        var bodyDone = false
-        DispatchQueue.global().async {
-            try? g.arm(gen) {
-                entered.signal()
-                usleep(200_000)
-                finished.withLock { bodyDone = true }
-            }
-        }
-        entered.wait()
-        g.close()
-        XCTAssertTrue(finished.withLock { bodyDone })
-        XCTAssertFalse(g.acceptsTraffic)
+        XCTAssertThrowsError(try g.admit(second))
+        XCTAssertNoThrow(try g.admit(third))
     }
 }
 
@@ -185,7 +163,7 @@ final class XrayDiagnosticsTests: XCTestCase {
         // Routine Info lines at the child's level stay unclassified.
         XCTAssertNil(XrayDiagnostics.category(of: "2026/12/02 00:04:35.328880 [Info] [214719718] transport/internet/tcp: dialing TCP to tcp:192.0.2.7:443"))
         XCTAssertNil(XrayDiagnostics.category(of: "2026/12/02 00:04:35.328853 [Info] [214719718] app/dispatcher: taking detour [exit] for [tcp:ipwho.is:443]"))
-        XCTAssertEqual(XrayDiagnostics.category(of: "[Error] failed to dial 1.2.3.4: i/o timeout"), "连接上游失败")
+        XCTAssertEqual(XrayDiagnostics.category(of: "[Error] failed to dial 192.0.2.4: i/o timeout"), "连接上游失败")
         XCTAssertEqual(XrayDiagnostics.category(of: "[Warning] something"), "警告")
         XCTAssertEqual(XrayDiagnostics.category(of: "[Error] \(nasty)"), "其他错误")
     }

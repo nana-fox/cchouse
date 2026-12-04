@@ -720,7 +720,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let expectedIP = config.lastProbe?.ip
         x.onUnexpectedExit = { [weak self] code in
             commands.async { [weak self] in
-                do { try gate.arm(gen) {} } catch { return }
+                do { try gate.admit(gen) } catch { return }
                 gw.pause()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.netGeneration == gen else { return }
@@ -763,7 +763,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                         do {
                             // Validation is ordered with pause/stop. A command already admitted here
                             // finishes before the corresponding pause. The gate lock never spans FFI.
-                            try gate.arm(gen) {}
+                            try gate.admit(gen)
                             let epoch = try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
                             DispatchQueue.main.async {
                                 // Waits for the gateway's first probe: `.connected` clears the error, a

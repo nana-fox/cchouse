@@ -184,7 +184,7 @@ enum UpdateChecker {
     }
 }
 
-/// Watches the Mac's network path (Wi-Fi ↔ wired, interface up/down).
+/// Watches the Mac's network path (interface or gateway changes and loss of connectivity).
 @MainActor
 final class HostNetworkWatcher {
     struct PathActions {
@@ -210,7 +210,8 @@ final class HostNetworkWatcher {
         guard !stopped else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             let sig = NetworkChangeFilter.Signature(satisfied: path.status == .satisfied,
-                                                    interfaces: path.availableInterfaces.map(\.name))
+                                                    interfaces: path.availableInterfaces.map(\.name),
+                                                    gateways: path.gateways)
             DispatchQueue.main.async { self?.observe(sig) }
         }
         monitor.start(queue: DispatchQueue(label: "cchouse.netwatch"))
@@ -262,10 +263,12 @@ struct NetworkChangeFilter {
     struct Signature: Equatable {
         var satisfied: Bool
         let interfaces: [String]
+        let gateways: Set<NWEndpoint>
 
-        init(satisfied: Bool, interfaces: [String]) {
+        init(satisfied: Bool, interfaces: [String], gateways: [NWEndpoint] = []) {
             self.satisfied = satisfied
             self.interfaces = Array(Set(interfaces)).sorted()
+            self.gateways = Set(gateways)
         }
     }
 
@@ -278,6 +281,6 @@ struct NetworkChangeFilter {
         guard let last else { return .unchanged }
         if !sig.satisfied { return last.satisfied ? .lost : .unchanged }
         if !last.satisfied { return .restored }
-        return last.interfaces == sig.interfaces ? .unchanged : .switched
+        return last == sig ? .unchanged : .switched
     }
 }
