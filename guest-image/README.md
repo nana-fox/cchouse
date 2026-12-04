@@ -63,3 +63,81 @@ guest-image/tests/soak-disk.sh -n 4 -r 10 -w 180 -k 60
 
 
 > 安全：客机内 `serial-getty@hvc0` 已 mask，串口控制台不提供登录。
+
+## #89 Phase 0 离线装盘
+
+`runtime-manifest.json` 和 APT 静态索引 `Packages.gz` 锁定 Debian ARM64 云镜像上安装
+`files/cch-packages` 所需的增量包。生成器使用该原始镜像的 dpkg 状态和
+`--no-install-recommends --download-only`，使已满足的依赖留在云镜像里。它对照 APT
+验签后的索引校验每个文件的大小和 SHA-256，保留 main/security 来源和 `arm64`/`all`
+架构。两个 Claude Code 哈希和大小分别来自同一版本的原始及 zstd 官方清单。
+`disk_id` 是其余 manifest 字段按键名排序、紧凑序列化后计算的 SHA-256。
+`gzip -dc guest-image/Packages.gz` 可查看索引文本。索引保留 APT 解依赖所需字段和
+软件包哈希，其余上游说明字段由正式 Debian 源提供。
+
+以下命令使用 Apple Silicon 的 VZ 和 APFS。先准备 `archive` 为本地的锁定 Debian 归档，
+`guest_bins` 为交叉编译的两支 Linux ARM64 ELF 所在目录。所有工作磁盘及二进制缓存
+都保留在独立临时目录。以下步骤从仓库根执行。
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d /tmp/cch-spike-89-XXXXXX)
+archive=/path/to/debian-13-generic-arm64-20261130-2678.tar.xz
+guest_bins=/path/to/linux-arm64-release
+snapshot=20261203T000000Z
+expected_sha=$(sed -n 's/^DEBIAN_SHA512="\([0-9a-f]*\)"$/\1/p' guest-image/build.sh)
+test "$(shasum -a 512 "$archive" | cut -d' ' -f1)" = "$expected_sha"
+cp -c "$archive" "$work/"
+/usr/bin/tar -xJf "$work/$(basename "$archive")" -C "$work"
+truncate -s 12G "$work/disk.raw"
+cp -c "$work/disk.raw" "$work/resolve.raw"
+
+swift build --package-path guest-image/tool --scratch-path "$work/swift" -c release --arch arm64
+tool="$(swift build --package-path guest-image/tool --scratch-path "$work/swift" -c release --arch arm64 --show-bin-path)/cchimg"
+codesign --force --sign - --entitlements guest-image/tool/cchimg.entitlements "$tool"
+
+mkdir "$work/resolved"
+guest-image/scripts/make-spike-seed.sh resolve "$work/resolve.iso" \
+  "$(stat -f %z "$work/$(basename "$archive")")" "$snapshot"
+"$tool" resolve --disk "$work/resolve.raw" --efi "$work/resolve.efi" \
+  --seed "$work/resolve.iso" --manifest-output "$work/resolved" --serial-log "$work/resolve.serial"
+cmp "$work/resolved/repo/runtime-manifest.json" guest-image/runtime-manifest.json
+cmp "$work/resolved/repo/Packages.gz" guest-image/Packages.gz
+
+guest-image/scripts/make-spike-seed.sh offline "$work/seed.iso" "$guest_bins"
+"$tool" provision --disk "$work/disk.raw" --efi "$work/disk.efi" \
+  --seed "$work/seed.iso" --offline-repo "$work/resolved/repo" \
+  --kernel "$work/resolved/boot/vmlinuz" --initrd "$work/resolved/boot/initrd.img" \
+  --root-partuuid "$(cat "$work/resolved/boot/root-partuuid")" --serial-log "$work/provision.serial"
+
+mkdir -m 755 "$work/cchbin"
+install -m 0755 "$guest_bins/cch-guestd" "$guest_bins/cch-open-url" "$work/cchbin/"
+for clone in a b; do
+  cp -c "$work/disk.raw" "$work/$clone.raw"
+  cp -c "$work/disk.efi" "$work/$clone.efi"
+done
+"$tool" verify-clone --disk "$work/a.raw" --efi "$work/a.efi" \
+  --serial-log "$work/a.serial" --guest-bin "$work/cchbin" | tee "$work/a.log"
+"$tool" verify-clone --disk "$work/b.raw" --efi "$work/b.efi" \
+  --serial-log "$work/b.serial" | tee "$work/b.log"
+for field in machine-id ssh-rsa ssh-ecdsa ssh-ed25519; do
+  a=$(sed -n "s/^CCH-CLONE $field=//p" "$work/a.log")
+  b=$(sed -n "s/^CCH-CLONE $field=//p" "$work/b.log")
+  test -n "$a" && test -n "$b" && test "$a" != "$b" || exit 1
+done
+```
+
+生成器的联网 VM 向固定 Debian snapshot 请求签名索引和软件包，并向官方 Claude Code
+发布服务获取锁定版本的两个清单。历史有效期校验由各 snapshot 源独立关闭。
+它把同一云镜像的内核与 initrd 复制到独立目录供本次
+spike 使用。Debian 的 `cloud-init-network.service` 排在 `wait-online` 之后。
+离线构建时用 VZ Linux boot loader 的 `systemd.mask` 参数提前屏蔽等待单元，
+随后 seed 的 `bootcmd` 写入磁盘上的 mask。验证克隆继续使用普通 EFI 启动。
+
+装盘 VM 只有可写系统盘、只读 NoCloud seed、只读 `cchdeb` 和只输出的
+`hvc0`。APT 将临时 sources、索引和包缓存放在 `/run`，装完校验 Debian
+原始 sources 的 SHA-256。宿主确认串口出现 `CCH-PROVISIONED`、脚本退出码
+为 0、VM 正常关机才返回成功。验证克隆使用真实 guestd 的 vsock PTY 检查
+`/proc/<pid>/exe`、SSH host key、X11、Openbox、Chromium 和 Debian sources。
+记录数据后删除本次专用临时目录中的 VM 磁盘、EFI、seed 和下载缓存。
