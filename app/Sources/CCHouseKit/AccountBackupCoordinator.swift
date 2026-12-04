@@ -1,0 +1,711 @@
+import CCHCore
+import Darwin
+import Foundation
+
+struct ChromiumPauseLease: Equatable, Sendable {
+    var token: String
+    var chromiumVersion: String?
+    var chromiumMajor: Int?
+}
+
+@MainActor
+protocol BackupAccountHost: AnyObject {
+    var id: AccountID { get }
+    var config: AccountConfig { get }
+    var vmState: AccountRuntime.VMState { get }
+    var lifecycleRefusal: String? { get }
+
+    func beginOperation(_ kind: AccountTxn.Kind) -> AccountTxn.Permit?
+    func finishOperation(_ permit: AccountTxn.Permit)
+    func registerOperationCancel(_ cancel: (() -> Void)?)
+    func refreshRestoreMarkers()
+    func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws
+    func stopForBackup(owner: AccountTxn.Permit) async
+    func ensureGuestBuild() async throws -> String?
+    func attachTransferShare(_ dir: URL?, readOnly: Bool)
+    func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease
+    func chromiumResume(leaseToken: String) async throws
+    func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32
+}
+
+enum AccountBackupCoordinator {
+    static let transferShareName = ".cchouse-transfer"
+    static var guestTransferDir: String { FolderPolicy.guestRoot + "/" + transferShareName }
+
+    struct ExportProgress: Equatable, Sendable {
+        enum Stage: Equatable, Sendable {
+            case preparingVM
+            case quiescingBrowser
+            case extractingState
+            case resumingBrowser
+            case stoppingTempVM
+            case encrypting(completedBytes: UInt64, totalBytes: UInt64)
+        }
+
+        var stage: Stage
+
+        var label: String {
+            switch stage {
+            case .preparingVM: return "正在准备账号环境…"
+            case .quiescingBrowser: return "正在暂停内置浏览器以保证数据一致性…"
+            case .extractingState: return "正在读取 Claude 与浏览器登录态…"
+            case .resumingBrowser: return "正在恢复内置浏览器…"
+            case .stoppingTempVM: return "正在关闭临时离线环境…"
+            case .encrypting(let done, let total):
+                if total > 0 {
+                    return String(format: "正在加密备份… %.1f / %.1f MB", Double(done) / 1_048_576, Double(total) / 1_048_576)
+                }
+                return "正在加密备份…"
+            }
+        }
+
+        var fraction: Double {
+            switch stage {
+            case .preparingVM: return 0.12
+            case .quiescingBrowser: return 0.25
+            case .extractingState: return 0.45
+            case .resumingBrowser: return 0.60
+            case .stoppingTempVM: return 0.68
+            case .encrypting(let done, let total):
+                guard total > 0 else { return 0.85 }
+                return 0.70 + 0.30 * min(1, Double(done) / Double(total))
+            }
+        }
+    }
+
+    struct RestoreProgress: Equatable, Sendable {
+        enum Stage: Equatable, Sendable {
+            case decrypting(completedBytes: UInt64, totalBytes: UInt64)
+            case creatingAccount
+            case bootingOffline
+            case installingState
+            case stoppingTempVM
+        }
+
+        var stage: Stage
+
+        var label: String {
+            switch stage {
+            case .decrypting(let done, let total):
+                if total > 0 {
+                    return String(format: "正在解密并校验备份… %.1f / %.1f MB", Double(done) / 1_048_576, Double(total) / 1_048_576)
+                }
+                return "正在解密并校验备份…"
+            case .creatingAccount: return "正在创建隔离账号磁盘…"
+            case .bootingOffline: return "正在离线启动新账号环境…"
+            case .installingState: return "正在写入登录态并校验完整性…"
+            case .stoppingTempVM: return "正在关闭临时离线环境…"
+            }
+        }
+
+        var fraction: Double {
+            switch stage {
+            case .decrypting(let done, let total):
+                guard total > 0 else { return 0.25 }
+                return 0.05 + 0.25 * min(1, Double(done) / Double(total))
+            case .creatingAccount: return 0.40
+            case .bootingOffline: return 0.60
+            case .installingState: return 0.80
+            case .stoppingTempVM: return 0.94
+            }
+        }
+    }
+
+    struct InspectedBackup: Sendable {
+        let manifest: BackupManifest
+        let secret: ProxySecret?
+        let stagingDir: URL
+        let claudeArchiveURL: URL?
+        let browserArchiveURL: URL?
+
+        func cleanup() {
+            try? FileManager.default.removeItem(at: stagingDir)
+        }
+    }
+
+    struct RestoreOptions: Equatable, Sendable {
+        var displayName: String
+        var targetID: AccountID
+        var allowHostDirect: Bool
+        var restoreBrowserState: Bool
+    }
+
+    enum BackupError: Error, LocalizedError, Equatable, CustomStringConvertible {
+        case passphraseTooShort
+        case busy(String)
+        case staleGuestService
+        case leaseInvalidated
+        case chromiumDowngrade(sourceMajor: Int, targetMajor: Int)
+        case invalidAccountID
+        case duplicateAccountID(AccountID)
+        case corruptSecret(String)
+        case guestFailed(String)
+
+        var description: String {
+            switch self {
+            case .passphraseTooShort:
+                return "备份口令至少需要 \(BackupContainer.minPassphraseLength) 个字符"
+            case .busy(let reason):
+                return reason
+            case .staleGuestService:
+                return "账号环境内的服务版本已过期，请先重启该账号后再导出备份。"
+            case .leaseInvalidated:
+                return "内置浏览器暂停租约已失效或客机服务曾重启，导出已中止，未生成备份文件。"
+            case .chromiumDowngrade(let sourceMajor, let targetMajor):
+                return "当前运行环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），无法直接恢复浏览器登录态；可改选仅恢复 Claude 登录态与配置，或先更新运行环境。"
+            case .invalidAccountID:
+                return "账号 ID 格式无效，只能包含小写字母、数字和连字符。"
+            case .duplicateAccountID(let id):
+                return "账号 ID「\(id.rawValue)」已被占用，请修改后重试。"
+            case .corruptSecret(let reason):
+                return "读取或解析代理凭据失败：\(reason)"
+            case .guestFailed(let reason):
+                return reason
+            }
+        }
+
+        var errorDescription: String? { description }
+    }
+
+    static func expectedGuestBuild(bundle: Bundle = .main) -> String? {
+        guard let commit = bundle.object(forInfoDictionaryKey: "CCHGuestdCommit") as? String else {
+            return nil
+        }
+        let trimmed = commit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "dev" else { return nil }
+        return trimmed
+    }
+
+    @MainActor
+    static func exportAccount(
+        host: any BackupAccountHost,
+        store: AccountStore,
+        passphrase rawPassphrase: String,
+        includeProxySecret: Bool,
+        destinationURL: URL,
+        appVersion: String? = nil,
+        expectedGuestBuild: String? = expectedGuestBuild(),
+        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in }
+    ) async throws {
+        let passphrase = BackupContainer.normalizePassphrase(rawPassphrase)
+        guard passphrase.count >= BackupContainer.minPassphraseLength else {
+            throw BackupError.passphraseTooShort
+        }
+        guard let permit = host.beginOperation(.exportBackup) else {
+            throw BackupError.busy(host.lifecycleRefusal ?? "账号正在执行其他操作，暂无法导出备份")
+        }
+
+        let work = Task { @MainActor in
+            let wasStopped = host.vmState == .stopped
+            let opID = permit.id
+            var stagingDir: URL?
+            var activeLeaseToken: String?
+            var bootStarted = false
+            var shareAttached = false
+
+            @MainActor func cleanupResources() async {
+                if shareAttached {
+                    host.attachTransferShare(nil, readOnly: false)
+                    shareAttached = false
+                }
+                if let token = activeLeaseToken {
+                    activeLeaseToken = nil
+                    try? await host.chromiumResume(leaseToken: token)
+                }
+                if bootStarted {
+                    await host.stopForBackup(owner: permit)
+                    bootStarted = false
+                }
+                if let dir = stagingDir {
+                    try? FileManager.default.removeItem(at: dir)
+                    stagingDir = nil
+                }
+                host.finishOperation(permit)
+            }
+
+            do {
+                try Task.checkCancellation()
+
+                let configSnapshot = host.config
+                let exportedSecret: ProxySecret?
+                if includeProxySecret,
+                   configSnapshot.network == .fixedNode,
+                   configSnapshot.proxy?.isPendingBinding != true {
+                    guard let loaded = try store.secrets.load(host.id) else {
+                        throw BackupError.corruptSecret("未找到当前账号的代理凭据，无法连同节点导出")
+                    }
+                    exportedSecret = loaded
+                } else {
+                    exportedSecret = nil
+                }
+
+                let createdStaging = try store.prepareBackupStaging(prefix: "export", opID: opID)
+                stagingDir = createdStaging
+
+                if wasStopped {
+                    onProgress(.init(stage: .preparingVM))
+                    bootStarted = true
+                    try await withTaskCancellationHandler {
+                        try await host.ensureRunningForBackup(
+                            owner: permit,
+                            bootNetworkOverride: .offline,
+                            bootText: "正在离线启动以导出备份…"
+                        )
+                    } onCancel: {
+                        Task { @MainActor in
+                            await host.stopForBackup(owner: permit)
+                        }
+                    }
+                } else {
+                    onProgress(.init(stage: .preparingVM))
+                    try await host.ensureRunningForBackup(owner: permit, bootNetworkOverride: nil, bootText: nil)
+                }
+
+                try Task.checkCancellation()
+
+                if let expectedGuestBuild {
+                    let actualBuild = try await host.ensureGuestBuild()
+                    guard actualBuild == expectedGuestBuild else {
+                        throw BackupError.staleGuestService
+                    }
+                }
+
+                onProgress(.init(stage: .quiescingBrowser))
+                let lease = try await host.chromiumPause(ttlSecs: 300)
+                activeLeaseToken = lease.token
+
+                try Task.checkCancellation()
+
+                onProgress(.init(stage: .extractingState))
+                host.attachTransferShare(createdStaging, readOnly: false)
+                shareAttached = true
+
+                let exitCode = try await host.execGuest(
+                    LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
+                    timeout: 600
+                )
+                host.attachTransferShare(nil, readOnly: false)
+                shareAttached = false
+
+                switch exitCode {
+                case 0, LogicalStateScripts.nothingToKeep:
+                    break
+                case LogicalStateScripts.unsafeSource:
+                    throw BackupError.guestFailed("检测到登录态路径包含符号链接或异常文件类型，已拒绝导出。")
+                case LogicalStateScripts.verifyFailed:
+                    throw BackupError.guestFailed("登录态一致性校验失败，请重试导出。")
+                case LogicalStateScripts.unportableKeyring:
+                    throw BackupError.guestFailed("浏览器凭证使用了不可迁移的系统密钥环加密，无法跨机恢复。")
+                default:
+                    throw BackupError.guestFailed("客机导出登录态失败（退出码 \(exitCode)）。")
+                }
+
+                try Task.checkCancellation()
+
+                onProgress(.init(stage: .resumingBrowser))
+                let tokenToResume = lease.token
+                activeLeaseToken = nil
+                do {
+                    try await host.chromiumResume(leaseToken: tokenToResume)
+                } catch {
+                    throw BackupError.leaseInvalidated
+                }
+
+                if bootStarted {
+                    onProgress(.init(stage: .stoppingTempVM))
+                    await host.stopForBackup(owner: permit)
+                    bootStarted = false
+                }
+
+                let claudeURL = usableRegularFile(createdStaging.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+                let browserURL = usableRegularFile(createdStaging.appendingPathComponent(LogicalStateScripts.browserArchiveName))
+                if exitCode == 0 && claudeURL == nil && browserURL == nil {
+                    throw BackupError.guestFailed("未生成有效的登录态归档文件。")
+                }
+
+                let manifest = BackupManifest(
+                    source: .init(
+                        appVersion: appVersion ?? MaintenanceCenter.appVersion,
+                        chromiumVersion: lease.chromiumVersion,
+                        chromiumMajor: lease.chromiumMajor
+                    ),
+                    account: .init(
+                        suggestedID: configSnapshot.id,
+                        displayName: configSnapshot.displayName,
+                        cpus: configSnapshot.cpus,
+                        memoryMiB: configSnapshot.memoryMiB,
+                        network: configSnapshot.network,
+                        fixedNodeLocked: store.isFixedNodeLocked(host.id) || configSnapshot.network == .fixedNode,
+                        clipboardSync: configSnapshot.clipboardSync,
+                        sharedFolderNames: configSnapshot.sharedFolders.map(\.shareName)
+                    ),
+                    contents: .init(
+                        hasProxySecret: exportedSecret != nil,
+                        hasClaudeState: claudeURL != nil,
+                        hasBrowserState: browserURL != nil
+                    )
+                )
+
+                try Task.checkCancellation()
+
+                let progressHandler = onProgress
+                let sealTask = Task.detached(priority: .userInitiated) {
+                    try BackupContainer.seal(
+                        manifest: manifest,
+                        secret: exportedSecret,
+                        claudeArchiveURL: claudeURL,
+                        browserArchiveURL: browserURL,
+                        passphrase: passphrase,
+                        to: destinationURL,
+                        isCancelled: { Task.isCancelled },
+                        onProgress: { done, total in
+                            Task { @MainActor in
+                                progressHandler(.init(stage: .encrypting(completedBytes: done, totalBytes: total)))
+                            }
+                        }
+                    )
+                }
+                try await withTaskCancellationHandler {
+                    try await sealTask.value
+                } onCancel: {
+                    sealTask.cancel()
+                }
+
+                await cleanupResources()
+            } catch {
+                await cleanupResources()
+                throw error
+            }
+        }
+        host.registerOperationCancel { work.cancel() }
+        try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    @MainActor
+    static func inspectBackup(
+        archiveURL: URL,
+        passphrase rawPassphrase: String,
+        store: AccountStore,
+        onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
+    ) async throws -> InspectedBackup {
+        let staging = try store.prepareBackupStaging(prefix: "restore", opID: UUID())
+        let openTask = Task.detached(priority: .userInitiated) {
+            try BackupContainer.open(
+                at: archiveURL,
+                passphrase: rawPassphrase,
+                stagingDirectory: staging,
+                isCancelled: { Task.isCancelled },
+                onProgress: { done, total in
+                    Task { @MainActor in
+                        onProgress(.init(stage: .decrypting(completedBytes: done, totalBytes: total)))
+                    }
+                }
+            )
+        }
+        do {
+            let opened = try await withTaskCancellationHandler {
+                try await openTask.value
+            } onCancel: {
+                openTask.cancel()
+            }
+            return InspectedBackup(
+                manifest: opened.manifest,
+                secret: opened.secret,
+                stagingDir: staging,
+                claudeArchiveURL: opened.claudeArchiveURL,
+                browserArchiveURL: opened.browserArchiveURL
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
+        }
+    }
+
+    static func resolveRestoreNetwork(manifest: BackupManifest, allowHostDirect: Bool) -> NetworkMode {
+        if manifest.account.network == .fixedNode || manifest.account.fixedNodeLocked {
+            return .fixedNode
+        }
+        if manifest.account.network == .hostDirect {
+            return allowHostDirect ? .hostDirect : .offline
+        }
+        return .offline
+    }
+
+    static func suggestedRestoreID(from suggestedID: AccountID, taken: Set<String>) -> AccountID {
+        if !taken.contains(suggestedID.rawValue) { return suggestedID }
+        for n in 2...999 {
+            let suffix = "-\(n)"
+            var head = String(suggestedID.rawValue.prefix(32 - suffix.count))
+            while head.hasSuffix("-") { head.removeLast() }
+            if let id = AccountID(head + suffix), !taken.contains(id.rawValue) { return id }
+        }
+        return AccountID.fallback(taken: taken)
+    }
+
+    static func suggestedDisplayName(from base: String, existing: [String]) -> String {
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.isEmpty ? "已恢复账号" : trimmed
+        let conflict = { (s: String) in existing.contains { $0.caseInsensitiveCompare(s) == .orderedSame } }
+        if !conflict(candidate) { return String(candidate.prefix(40)) }
+        let suffix = "（恢复）"
+        let first = String(candidate.prefix(40 - suffix.count)) + suffix
+        if !conflict(first) { return first }
+        for n in 2...99 {
+            let numberedSuffix = "（恢复 \(n)）"
+            let next = String(candidate.prefix(40 - numberedSuffix.count)) + numberedSuffix
+            if !conflict(next) { return next }
+        }
+        return first
+    }
+
+    @MainActor
+    static func restoreAccount(
+        inspected: InspectedBackup,
+        options: RestoreOptions,
+        store: AccountStore,
+        targetBaseChromiumMajor: Int? = nil,
+        expectedGuestBuild: String? = expectedGuestBuild(),
+        makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
+        onProgress: @escaping @MainActor (RestoreProgress) -> Void = { _ in }
+    ) async throws -> AccountConfig {
+        let displayName = options.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !displayName.isEmpty else {
+            throw BackupError.guestFailed("账号名称不能为空")
+        }
+        guard AccountID(options.targetID.rawValue) != nil else {
+            throw BackupError.invalidAccountID
+        }
+        guard !store.takenAccountIDs.contains(options.targetID.rawValue) else {
+            throw BackupError.duplicateAccountID(options.targetID)
+        }
+
+        let targetNetwork = resolveRestoreNetwork(manifest: inspected.manifest, allowHostDirect: options.allowHostDirect)
+        let restoreBrowser = options.restoreBrowserState && inspected.browserArchiveURL != nil
+        let restoreClaude = inspected.claudeArchiveURL != nil
+
+        if restoreBrowser,
+           let srcMajor = inspected.manifest.source.chromiumMajor,
+           let baseMajor = targetBaseChromiumMajor,
+           baseMajor < srcMajor {
+            throw BackupError.chromiumDowngrade(sourceMajor: srcMajor, targetMajor: baseMajor)
+        }
+
+        let parsedNode: NodeSpec?
+        let restoredSecret: ProxySecret?
+        if targetNetwork == .fixedNode, let secret = inspected.secret {
+            switch NodeURI.parse(secret.exit) {
+            case .failure(let err):
+                throw BackupError.corruptSecret(err.description)
+            case .success(let node):
+                if let unsupported = node.unsupportedReason {
+                    throw BackupError.corruptSecret(unsupported)
+                }
+                parsedNode = node
+                restoredSecret = secret
+            }
+        } else {
+            parsedNode = nil
+            restoredSecret = nil
+        }
+
+        let needsGuestRestore = restoreClaude || restoreBrowser
+        let tier: SizeTier = inspected.manifest.account.cpus >= SizeTier.standard.cpus ? .standard : .light
+
+        onProgress(.init(stage: .creatingAccount))
+        let config = try await Task.detached(priority: .userInitiated) {
+            try store.create(
+                id: options.targetID,
+                displayName: displayName,
+                tier: tier,
+                network: targetNetwork,
+                node: parsedNode,
+                secret: restoredSecret,
+                probe: nil,
+                cpus: inspected.manifest.account.cpus,
+                memoryMiB: inspected.manifest.account.memoryMiB,
+                clipboardSync: inspected.manifest.account.clipboardSync,
+                allowPendingFixedNode: targetNetwork == .fixedNode && restoredSecret == nil,
+                markRestorePending: needsGuestRestore,
+                restoredFolderNames: inspected.manifest.account.sharedFolderNames
+            )
+        }.value
+
+        let host = makeRuntime(config)
+        guard needsGuestRestore else {
+            inspected.cleanup()
+            return config
+        }
+
+        guard let permit = host.beginOperation(.restore) else {
+            throw BackupError.busy(host.lifecycleRefusal ?? "无法获取账号恢复操作权限")
+        }
+
+        let work = Task { @MainActor in
+            var activeLeaseToken: String?
+            var bootStarted = false
+            var shareAttached = false
+
+            @MainActor func cleanupGuestPhase() async {
+                if shareAttached {
+                    host.attachTransferShare(nil, readOnly: true)
+                    shareAttached = false
+                }
+                if let token = activeLeaseToken {
+                    activeLeaseToken = nil
+                    try? await host.chromiumResume(leaseToken: token)
+                }
+                if bootStarted {
+                    onProgress(.init(stage: .stoppingTempVM))
+                    await host.stopForBackup(owner: permit)
+                    bootStarted = false
+                }
+                host.finishOperation(permit)
+                host.refreshRestoreMarkers()
+            }
+
+            do {
+                try Task.checkCancellation()
+
+                onProgress(.init(stage: .bootingOffline))
+                bootStarted = true
+                try await withTaskCancellationHandler {
+                    try await host.ensureRunningForBackup(
+                        owner: permit,
+                        bootNetworkOverride: .offline,
+                        bootText: "正在离线启动以恢复登录态…"
+                    )
+                } onCancel: {
+                    Task { @MainActor in
+                        await host.stopForBackup(owner: permit)
+                    }
+                }
+
+                try Task.checkCancellation()
+
+                if let expectedGuestBuild {
+                    let actualBuild = try await host.ensureGuestBuild()
+                    guard actualBuild == expectedGuestBuild else {
+                        throw BackupError.staleGuestService
+                    }
+                }
+
+                let lease = try await host.chromiumPause(ttlSecs: 300)
+                activeLeaseToken = lease.token
+
+                if restoreBrowser,
+                   let srcMajor = inspected.manifest.source.chromiumMajor,
+                   let dstMajor = lease.chromiumMajor,
+                   dstMajor < srcMajor {
+                    throw BackupError.chromiumDowngrade(sourceMajor: srcMajor, targetMajor: dstMajor)
+                }
+
+                try Task.checkCancellation()
+
+                onProgress(.init(stage: .installingState))
+                host.attachTransferShare(inspected.stagingDir, readOnly: true)
+                shareAttached = true
+
+                let exitCode = try await host.execGuest(
+                    LogicalStateScripts.restore(dir: guestTransferDir, restoreBrowser: restoreBrowser),
+                    timeout: 600
+                )
+                host.attachTransferShare(nil, readOnly: true)
+                shareAttached = false
+
+                switch exitCode {
+                case 0:
+                    break
+                case LogicalStateScripts.unsafeArchive:
+                    throw BackupError.guestFailed("备份归档路径或文件类型校验未通过，已拒绝写入。")
+                case LogicalStateScripts.archiveTooLarge:
+                    throw BackupError.guestFailed("备份归档超出安全大小或文件数量上限。")
+                case LogicalStateScripts.verifyFailed:
+                    throw BackupError.guestFailed("恢复后登录态完整性校验失败。")
+                default:
+                    throw BackupError.guestFailed("客机恢复登录态失败（退出码 \(exitCode)）。")
+                }
+
+                try Task.checkCancellation()
+
+                let tokenToResume = lease.token
+                activeLeaseToken = nil
+                do {
+                    try await host.chromiumResume(leaseToken: tokenToResume)
+                } catch {
+                    throw BackupError.leaseInvalidated
+                }
+
+                try store.clearRestorePending(config.id)
+                await cleanupGuestPhase()
+                inspected.cleanup()
+                return config
+            } catch {
+                await cleanupGuestPhase()
+                inspected.cleanup()
+                throw error
+            }
+        }
+        host.registerOperationCancel { work.cancel() }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    private static func usableRegularFile(_ url: URL) -> URL? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
+            return nil
+        }
+        return url
+    }
+}
+
+extension AccountRuntime: BackupAccountHost {
+    func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            start(bootText: bootText, owner: owner, bootNetworkOverride: bootNetworkOverride) { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    func stopForBackup(owner: AccountTxn.Permit) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let accepted = stop(owner: owner) {
+                continuation.resume()
+            }
+            if !accepted {
+                continuation.resume()
+            }
+        }
+    }
+
+    func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
+        let body = try await guest.sendAsync(.chromiumPause(ttlSecs: ttlSecs), timeout: 30)
+        guard let token = body["lease_token"]?.string, !token.isEmpty else {
+            throw AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
+        }
+        let version = body["chromium_version"]?.string
+        let major = body["chromium_major"]?.double.flatMap { $0 > 0 ? Int($0) : nil }
+            ?? version.flatMap(LogicalStateScripts.parseChromiumMajor)
+        return ChromiumPauseLease(token: token, chromiumVersion: version, chromiumMajor: major)
+    }
+
+    func chromiumResume(leaseToken: String) async throws {
+        _ = try await guest.sendAsync(.chromiumResume(leaseToken: leaseToken), timeout: 15)
+    }
+
+    func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
+        guard let vm else {
+            throw AccountBackupCoordinator.BackupError.guestFailed("账号环境未在运行，无法执行命令")
+        }
+        let code = try await GuestExec.run(vm, cmd: cmd, timeout: timeout)
+        return Int32(code)
+    }
+}
