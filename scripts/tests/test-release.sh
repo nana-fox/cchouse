@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -258,6 +259,11 @@ with tempfile.TemporaryDirectory() as temp:
         (root / notice).touch()
     lock = root / "rust/Cargo.lock"
     lock.write_text("fixture locked Rust")
+    # Minimal static ARM64 ELF headers. These fixtures are only read by file and the packager.
+    ident = b"\x7fELF\x02\x01\x01".ljust(16, b"\0")
+    arm64_elf = struct.pack("<16sHHIQQQIHHHHHH", ident, 2, 183, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    arm64_elf += struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 120, 120, 4096)
+    (root / "fixture-aarch64-elf").write_bytes(arm64_elf)
     info = {
         "CFBundleIdentifier": "com.cchouse.app", "CFBundleShortVersionString": tag[1:],
         "CCHGitCommit": commit, "CCHXrayVersion": "v1.2.3", "CCHXraySHA256": "a" * 64,
@@ -298,14 +304,30 @@ else
 fi
 ''')
     script("tools/cargo", '''
-[[ "$*" == *"build --manifest-path "* && "$*" == *"--locked --release --target aarch64-apple-darwin"* ]]
+[[ "$*" == *"build --manifest-path "* && "$*" == *"--locked --release --target "* ]] || exit 1
+case "$*" in
+  *"--target aarch64-apple-darwin "*) platform=aarch64-apple-darwin ;;
+  *"--target aarch64-unknown-linux-musl "*) platform=aarch64-unknown-linux-musl ;;
+  *) exit 1 ;;
+esac
 while [ "$1" != --target-dir ]; do shift; done
 target="$2"
 [ ! -e "$target" ]
-mkdir -p "$target/aarch64-apple-darwin/release"
-touch "$target/aarch64-apple-darwin/release/libcch_gateway.a" "$target/aarch64-apple-darwin/release/cch-nethelper"
-chmod +x "$target/aarch64-apple-darwin/release/cch-nethelper"
-echo built-rust
+artifacts="$target/$platform/release"
+mkdir -p "$artifacts"
+if [ "$platform" = aarch64-apple-darwin ]; then
+  touch "$artifacts/libcch_gateway.a" "$artifacts/cch-nethelper"
+  chmod +x "$artifacts/cch-nethelper"
+  echo built-rust
+else
+  [ "$CCH_GUESTD_BUILD" = "$EXPECTED_GUEST_BUILD" ]
+  [[ "$CARGO_ENCODED_RUSTFLAGS" == *"-Clinker=rust-lld"* && "$CARGO_ENCODED_RUSTFLAGS" == *"=/src"* ]] || exit 1
+  [[ "$*" == *"--package cch-guestd --bins"* ]] || exit 1
+  for guest in cch-guestd cch-open-url; do install -m 0755 fixture-aarch64-elf "$artifacts/$guest"; done
+  # A fixture build can finish in the same timestamp tick as the release marker.
+  python3 -c 'import os, sys, time; fresh = time.time() + 2; [os.utime(path, (fresh, fresh)) for path in sys.argv[1:]]' \
+    "$artifacts/cch-guestd" "$artifacts/cch-open-url"
+fi
 ''')
     for test in ("guest-image/tests/test-first-use-claude.sh", "scripts/tests/test-build-dmg.sh",
                  "scripts/tests/test-release.sh"):
@@ -321,7 +343,14 @@ test -f "$CCH_RELEASE_BUILD_MARKER"
 test -f "$CCH_GATEWAY_LIB_DIR/libcch_gateway.a"
 test -x "$CCH_GATEWAY_LIB_DIR/cch-nethelper"
 app=app/build/cchouse.app/Contents
-mkdir -p "$app/MacOS" "$app/Resources/bin"
+mkdir -p "$app/MacOS" "$app/Resources/bin" "$app/Resources/guest"
+for guest in cch-guestd cch-open-url; do
+  if [ ! -x "$CCH_GUESTD_DIR/$guest" ] || [ ! "$CCH_GUESTD_DIR/$guest" -nt "$CCH_RELEASE_BUILD_MARKER" ]; then
+    echo "missing or stale guest fixture: $guest" >&2
+    exit 1
+  fi
+  cp "$CCH_GUESTD_DIR/$guest" "$app/Resources/guest/"
+done
 cp app/Resources/Info.plist "$app/"
 if [ -n "$CCH_RELEASE_VERSION" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CCH_RELEASE_VERSION" "$app/Info.plist"
@@ -418,7 +447,8 @@ echo "PASS testOfficialArchiveInstallsSparse"
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
-                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_LIGHT_RECEIPT=json.dumps(smoke))
+                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_LIGHT_RECEIPT=json.dumps(smoke),
+                   EXPECTED_GUEST_BUILD=commit)
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
         flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case == "explicit" else [])
@@ -740,13 +770,20 @@ echo "PASS testOfficialArchiveInstallsSparse"
     helper = binaries / "cch-nethelper"
     helper.touch()
     helper.chmod(0o755)
+    musl = stale_app / "musl"
+    musl.mkdir()
+    guestd, open_url = (musl / name for name in ("cch-guestd", "cch-open-url"))
+    for binary in (guestd, open_url):
+        binary.write_bytes(arm64_elf)
+        binary.chmod(0o755)
     marker = stale_app / "marker"
     marker.touch()
-    for artifact in (gateway, helper):
+    for artifact in (gateway, helper, guestd, open_url):
         os.utime(artifact, (1000, 1000))
     xray = stale_app / "fake-xray.zip"
     xray.touch()
     env = dict(os.environ, CCH_GATEWAY_LIB_DIR=str(binaries), CCH_RELEASE_BUILD_MARKER=str(marker), CCH_XRAY_ZIP=str(xray))
+    env.pop("CCH_GUESTD_DIR", None)
 
     def preflight():
         return subprocess.run(["bash", stale_app / "app/scripts/build-app.sh", "--release"],
@@ -760,6 +797,17 @@ echo "PASS testOfficialArchiveInstallsSparse"
     assert result.returncode != 0 and "stale Rust release artifact" in result.stderr and "cch-nethelper" in result.stderr, result
     os.utime(helper, (fresh, fresh))
     result = preflight()
+    assert result.returncode != 0 and "requires an explicit musl guest artifact directory" in result.stderr, result
+    env["CCH_GUESTD_DIR"] = str(musl)
+    for binary in (guestd, open_url):
+        result = preflight()
+        assert result.returncode != 0 and "stale Rust release artifact" in result.stderr and binary.name in result.stderr, result
+        os.utime(binary, (fresh, fresh))
+    result = preflight()
     assert result.returncode != 0 and "xray archive SHA-256 mismatch" in result.stderr, result
-    print("PASS release build-app rejects both stale Rust inputs and accepts fresh inputs")
+    open_url.write_bytes(b"not an ELF")
+    os.utime(open_url, (fresh, fresh))
+    result = preflight()
+    assert result.returncode != 0 and "expected static ARM64 ELF" in result.stderr, result
+    print("PASS build-app requires fresh host and musl artifacts and validates ARM64 ELF")
 PY

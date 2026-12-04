@@ -38,6 +38,7 @@ package_dmg() {
   codesign --verify --deep --strict "$app"
   mkdir "$payload"
   ditto "$app" "$stage_app"
+  # The staged guest ELF files are audited here and sealed as resources by the outer App signature.
   "$ROOT/scripts/privacy-audit.sh" --bundle "$stage_app" || die 'staged App privacy audit failed; packaging stopped'
   ln -s /Applications "$payload/Applications"
   cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$payload/"

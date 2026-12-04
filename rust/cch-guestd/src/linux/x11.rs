@@ -199,7 +199,10 @@ impl X11 {
         let (display, screen) = local.split_once('.').unwrap_or((local, "0"));
         let number = display.parse::<u16>().map_err(io::Error::other)?;
         let screen = screen.parse::<usize>().map_err(io::Error::other)?;
-        let socket = UnixStream::connect(format!("/tmp/.X11-unix/X{number}"))?;
+        let socket_path = Path::new("/tmp")
+            .join(".X11-unix")
+            .join(format!("X{number}"));
+        let socket = UnixStream::connect(socket_path)?;
         let (stream, (_, hostname)) = DefaultStream::from_unix_stream(socket)?;
         let cookie = cookie(xauthority, uid, display.as_bytes(), &hostname)?.unwrap_or_default();
         let name = if cookie.is_empty() {

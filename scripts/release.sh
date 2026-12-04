@@ -432,7 +432,14 @@ if [ "$recovery" = no ]; then
   cargo_pin="$(sha256 "$ROOT/rust/Cargo.lock")"
   CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
     --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins
+  guest_flags="$(printf '%s\037%s\037%s\037%s\037%s\037%s' '-Dwarnings' '-Clinker=rust-lld' \
+    "--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$ROOT=/src" \
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps" "--remap-path-prefix=$build_work=/release")"
+  CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" \
+    cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-unknown-linux-musl \
+      --target-dir "$rust_target/linux" --package cch-guestd --bins
   export CCH_GATEWAY_LIB_DIR="$rust_target/aarch64-apple-darwin/release"
+  export CCH_GUESTD_DIR="$rust_target/linux/aarch64-unknown-linux-musl/release"
   export CCH_RELEASE_BUILD_MARKER="$marker_file"
   export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
   export CCHOUSE_HOME="$build_work/test-home"
@@ -476,6 +483,7 @@ dmg_plist="$bundled_app/Contents/Info.plist"
 [ "$(plist "$dmg_plist" CCHGitCommit)" = "$commit" ] || die 'DMG App commit does not match HEAD'
 [ "$(plist "$dmg_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die 'DMG App bundle identifier does not match'
 codesign --verify --deep --strict "$bundled_app"
+bash "$ROOT/scripts/privacy-audit.sh" --bundle "$bundled_app" || die 'DMG App privacy audit failed'
 if [ "$publish" = yes ]; then
   codesign --verify -R="$release_requirement" "$bundled_app"
   codesign --verify -R="$release_requirement" "$dmg"

@@ -102,10 +102,10 @@ impl Control {
     async fn operation(&self, operation: Operation) -> io::Result<Value> {
         match operation {
             Operation::Ping => {
-                return Ok(json!({
-                    "version": env!("CARGO_PKG_VERSION"), "gui_ready": self.desktop.ready.borrow().is_some(),
-                    "uptime_ms": self.started.elapsed().as_millis() as u64,
-                }));
+                return Ok(ping(
+                    self.desktop.ready.borrow().is_some(),
+                    self.started.elapsed().as_millis() as u64,
+                ));
             }
             Operation::ClipboardSet { text } => self.desktop.set(text).await?,
             Operation::PasteText { text } => Arc::clone(&self.desktop).paste(text).await?,
@@ -318,6 +318,15 @@ async fn read_auth_command(user: &GuestUser) -> Option<Value> {
     serde_json::from_slice(&text).ok()
 }
 
+fn ping(gui_ready: bool, uptime_ms: u64) -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": option_env!("CCH_GUESTD_BUILD").unwrap_or("dev"),
+        "gui_ready": gui_ready,
+        "uptime_ms": uptime_ms,
+    })
+}
+
 async fn read_guest_json(user: &GuestUser, path: &Path) -> Option<Value> {
     // Drop to the guest identity before opening any user-controlled path (including symlinks).
     let mut command = user.command("/bin/cat", Spawn::default()).ok()?;
@@ -329,4 +338,21 @@ async fn read_guest_json(user: &GuestUser, path: &Path) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_reports_the_compile_time_build_or_dev() {
+        let response = ping(true, 42);
+        assert_eq!(
+            response["build"],
+            option_env!("CCH_GUESTD_BUILD").unwrap_or("dev")
+        );
+        assert_eq!(response["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(response["gui_ready"], true);
+        assert_eq!(response["uptime_ms"], 42);
+    }
 }
