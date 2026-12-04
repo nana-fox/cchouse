@@ -290,8 +290,8 @@ final class NetworkChangeFilterTests: XCTestCase {
     }
 
     @MainActor
-    func testReorderedInterfacesDoNotInvalidateOrRecover() async {
-        let recovery = expectation(description: "interface order does not schedule recovery")
+    func testReorderedInterfacesAndGatewaysDoNotInvalidateOrRecover() async {
+        let recovery = expectation(description: "interface and gateway order do not schedule recovery")
         recovery.isInverted = true
         var invalidated = false
         let watcher = HostNetworkWatcher(debounce: 0.02, pathActions: .init(
@@ -299,8 +299,13 @@ final class NetworkChangeFilterTests: XCTestCase {
         ))
         defer { watcher.stop() }
 
-        watcher.observe(.init(satisfied: true, interfaces: ["en0", "en7"]))
-        watcher.observe(.init(satisfied: true, interfaces: ["en7", "en0"]))
+        let wifi = NetworkChangeFilter.Signature(satisfied: true, interfaces: ["en0", "en7"], gateways: [
+            .hostPort(host: "192.0.2.1", port: .any), .hostPort(host: "2001:db8::1", port: .any),
+        ])
+        watcher.observe(wifi)
+        watcher.observe(.init(satisfied: true, interfaces: ["en7", "en0"], gateways: [
+            .hostPort(host: "2001:db8::1", port: .any), .hostPort(host: "192.0.2.1", port: .any),
+        ]))
         XCTAssertFalse(invalidated)
         await fulfillment(of: [recovery], timeout: 0.15)
     }
