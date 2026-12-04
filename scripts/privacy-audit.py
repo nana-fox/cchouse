@@ -24,8 +24,6 @@ EMAIL = re.compile(
 EXAMPLE_EMAIL_DOMAINS = {b"example.com", b"example.net", b"example.org", b"example.invalid"}
 SYSTEMD_GETTY = re.compile(rb"(?:serial-)?getty@(?:tty|hvc)[0-9]+\.service")
 EXCLUDED_DIRS = {".git", ".runtime", ".build", "target"}
-# SHA-256 of the GitHub MIT template body with whitespace normalized, excluding title and copyright.
-MIT_BODY_SHA256 = "fe2a9817987f862eaced948f0468c7f51d2fedfc48c5c505b246a49a3870e9a5"
 PRIVATE_KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|-----BEGIN PGP "
                          rb"PRIVATE KEY BLOCK-----|PuTTY-User-Key-File-[23]:")
 SSH_KEY = re.compile(rb"\b(?:ssh-(?:rsa|ed25519)|ecdsa-sha2-nistp(?:256|384|521)) +[A-Za-z0-9+/=]{32,}")
@@ -64,49 +62,45 @@ MACHO_MAGICS = {
     )
 }
 # Reviewed test literals that must look public/secret to exercise classifiers and redactors.
-# Each entry pins the relative path, line number and SHA-256 of the entire line without its newline.
+# Each entry pins the relative path and SHA-256 of the entire line without its newline, so moving
+# a reviewed line keeps its approval while any edit to it, including an inline comment, voids it.
 # Keep home paths, email, keys, filenames and symlink targets outside this exception mechanism.
 APPROVED_FIXTURES = {
-    b"app/Tests/CCHCoreTests/CoreTests.swift": {
-        105: ("non-example-ipv4", "98acd59581348b66bbfd0114e44f67315c3ad73cba0717e6ff04dfb45d7ccc92"),
-        111: ("non-example-ipv4", "6055762de1355bf9e20cb9580c1d9e9fb045adc3daf95944bfaccc5e57fb71fc"),
+    b'app/Tests/CCHCoreTests/CoreTests.swift': {
+        "98acd59581348b66bbfd0114e44f67315c3ad73cba0717e6ff04dfb45d7ccc92": "non-example-ipv4",
+        "6055762de1355bf9e20cb9580c1d9e9fb045adc3daf95944bfaccc5e57fb71fc": "non-example-ipv4",
     },
-    b"app/Tests/CCHCoreTests/ProbeTests.swift": {
-        78: ("non-example-ipv4", "be6738850faf27007e8e4ce8378b4cf6c87740e2d4d1fcacce9f54e3a3e55eb9"),
+    b'app/Tests/CCHCoreTests/ProbeTests.swift': {
+        "be6738850faf27007e8e4ce8378b4cf6c87740e2d4d1fcacce9f54e3a3e55eb9": "non-example-ipv4",
     },
-    b"app/Tests/CCHCoreTests/SecurityTests.swift": {
-        188: ("non-example-ipv4", "562ffdd83eded606e1c212e46944aa81f9324bc95c0e747e1c690cbb5f07c4d0"),
+    b'app/Tests/CCHGatewayTests/ReservedIPv4Tests.swift': {
+        "2b87af09b23b95f0eee9fb1ab81e0b26d7115511724f74eb22afb4901c7180c4": "non-example-ipv4",
     },
-    b"app/Tests/CCHGatewayTests/ReservedIPv4Tests.swift": {
-        31: ("non-example-ipv4", "2b87af09b23b95f0eee9fb1ab81e0b26d7115511724f74eb22afb4901c7180c4"),
+    b'app/Tests/CCHouseKitTests/V011Tests.swift': {
+        "80f72abbaef08aca496446b7cb9392b6ae67ceefad1edce84376dd6f239bd411": "credential",
+        "84f85301eb63374273edd30c8a831b92c18e9c62b819c4f0c464f910e7e47789": "uri-credential",
+        "245e8b17299ae20f14ae8b3e174c65076afdc0a91e0c0497faa308092a1026c4": "uri-credential",
     },
-    b"app/Tests/CCHouseKitTests/V011Tests.swift": {
-        117: ("credential", "80f72abbaef08aca496446b7cb9392b6ae67ceefad1edce84376dd6f239bd411"),
-        122: ("uri-credential", "84f85301eb63374273edd30c8a831b92c18e9c62b819c4f0c464f910e7e47789"),
-        123: ("uri-credential", "245e8b17299ae20f14ae8b3e174c65076afdc0a91e0c0497faa308092a1026c4"),
+    b'rust/cch-gateway/src/policy.rs': {
+        "f107b9824291d3cc084655720a0a76f49190852697cb45bdd6781503cf023d5b": "non-example-ipv4",
+        "51039b6619c4ccbbf0c2eb7930c0d495819f3977942e3c1a7685456773f21c6f": "non-example-ipv4",
+        "4b6a585a8e208a33c486213ed291b34f14b2214aa5b96df3e5f745942d29c942": "non-example-ipv4",
+        "633a00a01e102ba44af9b9b4ef5cd01e68e9844f3a02703a9de7d52fd110c7ca": "non-example-ipv4",
+        "9c2f4f447057296c6a27d5e374457d88cee006bd1646e2d7537b65285f3a4c33": "non-example-ipv4",
+        "45a8a0b6635d1b4f5b8b09710bdd4584ad6379c6db2ca78e6462b9eae15c1675": "non-example-ipv4",
+        "eae3d69d61e8766fba70f8a196a8ecc62145ba932d3ec59f79f93767c270fbb3": "non-example-ipv4",
+        "20a99f2039c8e6d3e4dae8a99e3d0cc6db8fd705af0f5cb52a4d2c7f28ca8edd": "non-example-ipv4",
+        "2f3d59fc4e47f2ccc7d7cf02a3d634d26e712db1c128626a12a09555520331d1": "non-example-ipv4",
+        "411f232819dac7a09971f8be7c79da39a36104c8e69cbce288ebdf4b8c15dd76": "non-example-ipv4",
+        "dbf20ce3925a7f7190aedf8fce4cd20f40cf8b1ba63d58d8bdf7647f1ac4b30e": "non-example-ipv4",
+        "8cb1013d8b0264fd0a9b54bac929a2957af51be51afc701d112c986e1e00c7bc": "non-example-ipv4",
+        "6faaee973f2734b2250974800263e4b626560b047be883602a4029e4f11dd20c": "non-example-ipv4",
+        "0993efbef76375b9850e80f23246d4f273f6b2f980b7c7cb6e185f7c07895355": "non-example-ipv4",
+        "91d42ba6c4e46703cf34fa226a961cbcd21776b2c12dbdde43868f12f3ea80c1": "non-example-ipv4",
+        "25584d5448b82e00f74107581d4e6c218e953f7f0309888e36e4b2a28d993b4c": "non-example-ipv4",
     },
-    b"rust/cch-gateway/src/policy.rs": {
-        81: ("non-example-ipv4", "f107b9824291d3cc084655720a0a76f49190852697cb45bdd6781503cf023d5b"),
-        100: ("non-example-ipv4", "51039b6619c4ccbbf0c2eb7930c0d495819f3977942e3c1a7685456773f21c6f"),
-        101: ("non-example-ipv4", "4b6a585a8e208a33c486213ed291b34f14b2214aa5b96df3e5f745942d29c942"),
-        102: ("non-example-ipv4", "633a00a01e102ba44af9b9b4ef5cd01e68e9844f3a02703a9de7d52fd110c7ca"),
-        103: ("non-example-ipv4", "9c2f4f447057296c6a27d5e374457d88cee006bd1646e2d7537b65285f3a4c33"),
-        104: ("non-example-ipv4", "45a8a0b6635d1b4f5b8b09710bdd4584ad6379c6db2ca78e6462b9eae15c1675"),
-        105: ("non-example-ipv4", "eae3d69d61e8766fba70f8a196a8ecc62145ba932d3ec59f79f93767c270fbb3"),
-        106: ("non-example-ipv4", "20a99f2039c8e6d3e4dae8a99e3d0cc6db8fd705af0f5cb52a4d2c7f28ca8edd"),
-        107: ("non-example-ipv4", "2f3d59fc4e47f2ccc7d7cf02a3d634d26e712db1c128626a12a09555520331d1"),
-        108: ("non-example-ipv4", "411f232819dac7a09971f8be7c79da39a36104c8e69cbce288ebdf4b8c15dd76"),
-        109: ("non-example-ipv4", "dbf20ce3925a7f7190aedf8fce4cd20f40cf8b1ba63d58d8bdf7647f1ac4b30e"),
-        110: ("non-example-ipv4", "8cb1013d8b0264fd0a9b54bac929a2957af51be51afc701d112c986e1e00c7bc"),
-        111: ("non-example-ipv4", "6faaee973f2734b2250974800263e4b626560b047be883602a4029e4f11dd20c"),
-        112: ("non-example-ipv4", "0993efbef76375b9850e80f23246d4f273f6b2f980b7c7cb6e185f7c07895355"),
-        113: ("non-example-ipv4", "91d42ba6c4e46703cf34fa226a961cbcd21776b2c12dbdde43868f12f3ea80c1"),
-        114: ("non-example-ipv4", "25584d5448b82e00f74107581d4e6c218e953f7f0309888e36e4b2a28d993b4c"),
-    },
-    b"rust/cch-nethelper/src/probe.rs": {
-        481: ("non-example-ipv4", "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949"),
-        491: ("non-example-ipv4", "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949"),
-        492: ("non-example-ipv4", "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949"),
+    b'rust/cch-nethelper/src/probe.rs': {
+        "badc4c64a6155f09a2a48c925d040c2e2d53c5a20cff12946255ce5445989949": "non-example-ipv4",
     },
 }
 
@@ -210,12 +204,9 @@ def git(*args, cwd=None):
 def hits(stream, fixture_path=None, *, executable=False, guest_resource=False):
     approvals = APPROVED_FIXTURES.get(fixture_path, {})
     for number, line in enumerate(stream, 1):
-        approval = approvals.get(number)
-        allowed = None
-        if approval is not None:
-            kind, digest = approval
-            if kind in FIXTURE_CATEGORIES and hashlib.sha256(line.rstrip(b"\r\n")).hexdigest() == digest:
-                allowed = kind
+        allowed = approvals.get(hashlib.sha256(line.rstrip(b"\r\n")).hexdigest()) if approvals else None
+        if allowed not in FIXTURE_CATEGORIES:
+            allowed = None
         for category in categories(line, executable=executable, guest_resource=guest_resource):
             if category != allowed:
                 yield number, category
@@ -236,27 +227,28 @@ def report(results, path, source):
 
 
 def scan_worktree(root):
-    def unreadable(error):
-        raise error
-
-    failures = check_license(root / "LICENSE")
-    for directory, dirs, files in os.walk(root, onerror=unreadable):
-        dirs[:] = sorted(set(dirs) - EXCLUDED_DIRS)
-        for name in sorted(set(dirs + files) - EXCLUDED_DIRS):
-            full = Path(directory) / name
-            path = os.fsencode(full.relative_to(root))
+    # Tracked files plus new files Git would pick up; .gitignore'd local logs and notes stay out.
+    listed = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=root).split(b"\0")
+    failures = 0
+    for path in sorted(set(filter(None, listed))):
+        if EXCLUDED_DIRS.intersection(os.fsdecode(path).split("/")):
+            continue
+        full = root / os.fsdecode(path)
+        try:
             mode = full.lstat().st_mode
-            if stat.S_ISLNK(mode):
-                failures += report(hits([os.fsencode(os.readlink(full))]), path, "worktree:")
-            elif stat.S_ISREG(mode):
-                with full.open("rb") as stream:
-                    # Source text, including ignored and new files. Skip opaque compiled/image data.
-                    if b"\0" not in stream.read(8192):
-                        stream.seek(0)
-                        failures += report(hits(stream, path), path, "worktree:")
-            elif not stat.S_ISDIR(mode):
-                failures += report(((1, "unsupported-file-type"),), path, "worktree:")
-            failures += report(((1, kind) for kind in categories(path)), path, "worktree path:")
+        except FileNotFoundError:
+            continue  # tracked but deleted in the worktree
+        if stat.S_ISLNK(mode):
+            failures += report(hits([os.fsencode(os.readlink(full))]), path, "worktree:")
+        elif stat.S_ISREG(mode):
+            with full.open("rb") as stream:
+                # Source text only. Skip opaque compiled/image data.
+                if b"\0" not in stream.read(8192):
+                    stream.seek(0)
+                    failures += report(hits(stream, path), path, "worktree:")
+        elif not stat.S_ISDIR(mode):  # a submodule gitlink is a directory
+            failures += report(((1, "unsupported-file-type"),), path, "worktree:")
+        failures += report(((1, kind) for kind in categories(path)), path, "worktree path:")
     return failures
 
 
@@ -325,22 +317,6 @@ def scan_bundle(root):
             elif not stat.S_ISDIR(mode):
                 failures += report(((1, "unsupported-file-type"),), path, "bundle:")
     return failures
-
-
-def check_license(path):
-    valid = False
-    if path.is_file() and not path.is_symlink():
-        with path.open("rb") as stream:
-            data = stream.read(8193)
-        paragraphs = re.split(rb"\r?\n[ \t]*\r?\n", data.strip(), maxsplit=2)
-        if len(data) <= 8192 and len(paragraphs) == 3:
-            title, copyright_line, body = paragraphs
-            valid = (title == b"MIT License"
-                     and re.fullmatch(rb"Copyright \(c\) [0-9]{4}(?:[-, ]+[0-9]{4})* [^\r\n]+", copyright_line)
-                     and hashlib.sha256(b" ".join(body.split())).hexdigest() == MIT_BODY_SHA256)
-    if not valid:
-        return report(((1, "nonstandard-mit-license"),), b"LICENSE", "worktree:")
-    return 0
 
 
 def scan_history(root):

@@ -420,19 +420,18 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(wizard.netMode, .fixedNode)
         XCTAssertEqual(NodeSheetSpec.defaultNetMode, .fixedNode)
         XCTAssertEqual(NodeSheetSpec.modeOrder, [.fixedNode, .hostDirect, .offline])
-        XCTAssertEqual(NodeSheetSpec.modeOptions.map(\.title), ["固定节点", "本机网络", "离线"])
         let fresh = SetupScreenSpec.derive(.init(surface: .page, needsSetup: true))
-        XCTAssertEqual(fresh.title, "正在准备 cchouse")
         XCTAssertTrue(fresh.autoStart)
         XCTAssertFalse(fresh.newAccountEnabled)
+        // Wording lives in the L2 matrix goldens; only pause behavior is frozen here.
         for surface in Surface.allCases {
-            var facts = SetupSnapshot(surface: surface, needsSetup: true, paused: true)
-            let paused = SetupScreenSpec.derive(facts)
-            XCTAssertEqual(paused.title, "运行环境下载已暂停")
-            XCTAssertFalse(paused.autoStart)
-            XCTAssertEqual(paused.primaryTitle, "重新下载")
-            facts.hasPartial = true
-            XCTAssertEqual(SetupScreenSpec.derive(facts).primaryTitle, "继续下载")
+            for hasPartial in [false, true] {
+                var facts = SetupSnapshot(surface: surface, needsSetup: true, paused: true)
+                facts.hasPartial = hasPartial
+                let paused = SetupScreenSpec.derive(facts)
+                XCTAssertFalse(paused.autoStart)
+                XCTAssertFalse(paused.newAccountEnabled)
+            }
         }
     }
 }

@@ -34,18 +34,9 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.run([scan, *args], cwd=root, capture_output=True, text=True)
 
     git('init', '-q')
-    license_path = root / 'LICENSE'
-    license_text = (repo / 'LICENSE').read_bytes()
-    assert 'nonstandard-mit-license' in run().stdout
-    license_path.write_bytes(license_text.replace(b'free of charge', b'for a fee'))
-    assert 'nonstandard-mit-license' in run().stdout
-    license_path.write_bytes(license_text + b'Additional license terms.\n')
-    assert 'nonstandard-mit-license' in run().stdout
-    license_path.unlink()
-    license_path.symlink_to(repo / 'LICENSE')
-    assert 'nonstandard-mit-license' in run().stdout
-    license_path.unlink()
-    license_path.write_bytes(license_text)
+    # License text is not a privacy concern: a missing or nonstandard LICENSE must not block.
+    (root / 'LICENSE').write_text('Custom terms.\n')
+    assert run().returncode == 0
     sample = root / 'fixture.txt'
     ss_scheme = 'ss://'
     backslash = chr(92)
@@ -74,8 +65,10 @@ with tempfile.TemporaryDirectory() as directory:
               'https://example.com/subscription?token=' + 'A9z' * 8]
     sample.write_text('\n'.join(values) + '\n')
     (root / 'untracked.txt').write_text(values[1])
-    (root / '.gitignore').write_text('ignored.txt\n')
+    (root / '.gitignore').write_text('ignored.txt\nlogs/\n')
     (root / 'ignored.txt').write_text(values[0])
+    (root / 'logs').mkdir()
+    (root / 'logs/session.log').write_text(values[1])
     for dirname in ('.git', '.runtime', 'app/.build', 'rust/target'):
         skip = root / dirname
         skip.mkdir(parents=True, exist_ok=True)
@@ -88,16 +81,17 @@ with tempfile.TemporaryDirectory() as directory:
     for line, label in enumerate(labels, 1):
         assert f'worktree:fixture.txt:{line}: {label}' in current.stdout
     assert all(value not in current.stdout + current.stderr for value in values)
+    # New untracked files are still scanned; .gitignore'd local logs and notes are not.
     assert 'worktree:untracked.txt:1: personal-email' in current.stdout
-    assert 'worktree:ignored.txt:1: personal-home-path' in current.stdout
+    assert 'ignored.txt' not in current.stdout
+    assert 'session.log' not in current.stdout
     assert 'excluded.txt' not in current.stdout
 
     (root / 'untracked.txt').unlink()
-    (root / 'ignored.txt').unlink()
     sample.write_text(benign)
     git('add', 'fixture.txt')
     commit(b'clean fixture\n', previous)
-    assert run().returncode == 0
+    assert run().returncode == 0  # ignored.txt and logs/ still hold findings
     audit = run('--git-history')
     assert audit.returncode == 1 and f'git:{previous}:fixture.txt:2: personal-email' in audit.stdout
     assert all(value not in audit.stdout + audit.stderr for value in values)
@@ -133,18 +127,21 @@ with tempfile.TemporaryDirectory() as directory:
     path = values[0].encode()
     private_uri = private_uri.encode()
     scan_globals['APPROVED_FIXTURES'] = {fixture_path: {
-        1: ('non-example-ipv4', digest(fixture)),
-        2: ('personal-email', digest(email)),  # forbidden even if registered
-        3: ('personal-home-path', digest(path)),  # forbidden even if registered
-        4: ('non-example-ipv4', digest(fixture + b' ' + private_uri)),
+        digest(fixture): 'non-example-ipv4',
+        digest(email): 'personal-email',  # forbidden even if registered
+        digest(path): 'personal-home-path',  # forbidden even if registered
+        digest(fixture + b' ' + private_uri): 'non-example-ipv4',
     }}
     hits = scanner['hits']
     assert list(hits([fixture + b'\r\n'], fixture_path)) == []
     assert (1, 'non-example-ipv4') in hits([fixture], b'docs/BoundaryTests.swift')
     assert (1, 'non-example-ipv4') in hits([fixture])  # symlink targets and metadata
-    assert (2, 'non-example-ipv4') in hits([b'', fixture], fixture_path)
+    # Approval follows the line content, not its number: moved lines stay approved.
+    assert list(hits([b'', b'// moved', fixture], fixture_path)) == []
     assert (1, 'non-example-ipv4') in hits([fixture + b' ' + public_ip], fixture_path)
+    # Inline markers cannot self-exempt: any edit to the reviewed line voids its approval.
     assert (1, 'non-example-ipv4') in hits([fixture + b' // privacy-audit:allow-fixture'], fixture_path)
+    assert (1, 'non-example-ipv4') in hits([b'assert("' + public_ip + b'") // privacy-audit:ignore'], fixture_path)
     findings = list(hits([fixture, email, path, fixture + b' ' + private_uri], fixture_path))
     assert (2, 'personal-email') in findings
     assert (3, 'personal-home-path') in findings
@@ -188,5 +185,5 @@ with tempfile.TemporaryDirectory() as directory:
     result = subprocess.run([scan, '--bundle', app], env=dict(env, HOME=custom_home), capture_output=True, text=True)
     assert result.returncode == 1 and 'build-machine-path' in result.stdout, result
     assert custom_home not in result.stdout + result.stderr
-print('privacy-audit: URI placeholders, exact test fixture exceptions, worktree scope, MIT, history, and guest ELF passed')
+print('privacy-audit: URI placeholders, content-pinned fixture exceptions, git-visible worktree scope, history, and guest ELF passed')
 PY
