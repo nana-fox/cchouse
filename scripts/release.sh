@@ -9,7 +9,8 @@ die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
   echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
-  echo '       [--tier heavy] [--evidence-timeout SECONDS (default 3600)]'
+  echo '       [--tier heavy | --tier light --reason REASON] [--run-tests]'
+  echo '       [--evidence-timeout SECONDS (default 3600)]'
   echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR --notes-file FILE'
 }
 
@@ -19,6 +20,7 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
+tier_reason="" run_tests=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
@@ -33,12 +35,22 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]] || die '--evidence-timeout requires positive seconds'
       evidence_timeout="$2"; shift 2 ;;
     --tier)
-      [ "$#" -ge 2 ] && [ "$2" = heavy ] || die '--tier only accepts heavy'
-      requested_tier=heavy; shift 2 ;;
+      [ "$#" -ge 2 ] && { [ "$2" = heavy ] || [ "$2" = light ]; } || die '--tier accepts heavy or light'
+      requested_tier="$2"; shift 2 ;;
+    --reason)
+      [ "$#" -ge 2 ] && LC_ALL=C grep -q '[^[:space:]]' <<<"$2" &&
+        [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || die '--reason requires a non-empty single line'
+      tier_reason="$2"; shift 2 ;;
+    --run-tests) run_tests=yes; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
 mode="${mode:---dry-run}"
+if [ "$requested_tier" = light ]; then
+  [ -n "$tier_reason" ] || die '--tier light requires --reason'
+else
+  [ -z "$tier_reason" ] || die '--reason requires --tier light'
+fi
 recovery=no publish=yes
 case "$mode" in
   --dry-run) publish=no ;;
@@ -115,6 +127,7 @@ else
   [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
     { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
     die 'resume and abort use the saved evidence, notes and tier'
+  [ "$recovery" = no ] || [ "$run_tests" = no ] || die '--run-tests requires a new build'
 fi
 if [ "$publish" = yes ]; then
   suffix=""
@@ -158,7 +171,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-locked_promotion=no published_now=no checkpoint_ready=no
+locked_promotion=no checkpoint_ready=no
 release_log="" phase=preflight phase_start=$started phase_times=""
 lock_candidate() {
   # Bash keeps the directory descriptor open after the Python child takes the lease.
@@ -179,7 +192,8 @@ begin_phase() {
 }
 classify_release() {
   local args=(--head "$commit")
-  if [ -n "$requested_tier" ]; then args+=(--tier heavy); fi
+  if [ -n "$requested_tier" ]; then args+=(--tier "$requested_tier"); fi
+  if [ -n "$tier_reason" ]; then args+=("--reason=$tier_reason"); fi
   bash "$ROOT/scripts/release-tier.sh" "${args[@]}"
 }
 verify_tier_baseline() {
@@ -300,10 +314,6 @@ cleanup() {
       else status=1; fi
     fi
     echo "Release log: $release_log"
-    if [ "$published_now" = yes ]; then
-      printf '| %s | %s | %ss | %s |\n' "$tag" "$tier" "$elapsed" "$phase_times" >>"$ROOT/docs/releases/耗时.md" ||
-        { echo 'release: published successfully, but failed to record release timing' >&2; status=1; }
-    fi
   fi
   if [ "$status" -ne 0 ] && [ "$checkpoint_ready" = yes ] && [ "$promoted" = no ]; then
     printf 'Candidate retained. Resume with: %q %q --resume --out %q\n' "$ROOT/scripts/release.sh" "$tag" "$out" >&2
@@ -334,6 +344,7 @@ if [ "$recovery" = yes ]; then
     IFS= read -r rust_version
     IFS= read -r cargo_pin
     IFS= read -r evidence
+    IFS= read -r tier_reason || tier_reason=""
   } <"$state"
   [ "$saved_tag" = "$tag" ] && [ "$saved_commit" = "$commit" ] || die 'checkpoint requires its original version and commit'
   [[ "$digest" =~ ^[a-f0-9]{64}$ && "$marker" =~ ^cchouse-release-cch-release\.[a-zA-Z0-9]{6}-$commit$ ]] ||
@@ -409,7 +420,6 @@ if [ "$recovery" = no ]; then
   fi
 fi
 if [ "$publish" = yes ]; then
-  bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
   grep -Fxq "<!-- $marker -->" "$draft_notes" || die 'release notes do not match the saved release'
 fi
 dmg="$artifacts/$name"
@@ -448,13 +458,13 @@ if [ "$recovery" = no ]; then
   export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
   export CCHOUSE_HOME="$build_work/test-home"
 
-  if [ "$tier" = heavy ] || [ "$mode" = --dry-run ]; then
+  if [ "$run_tests" = yes ] || [ "$mode" = --dry-run ] || [ -z "$ci_run" ]; then
     begin_phase tests
     echo '== Tests and privacy audit'
     bash "$ROOT/scripts/release-test-stage.sh"
   else
     begin_phase clean
-    # The matching main push CI covers tests for light. Still discard all local build products.
+    printf 'Skipping duplicate tests after successful main push CI %s for %s\n' "$ci_run" "$commit" | tee -a "$release_log"
     swift package --package-path app clean
     swift package --package-path cli clean
   fi
@@ -493,10 +503,7 @@ if [ "$publish" = yes ]; then
   codesign --verify -R="$release_requirement" "$dmg"
   xcrun stapler validate "$dmg"
   spctl --assess --type open --context context:primary-signature "$dmg"
-fi
-if [ "$tier" = heavy ] && [ "$recovery" = no ]; then
-  begin_phase runtime-smoke
-  bash "$ROOT/scripts/release-smoke.sh" "$bundled_app" 2>&1 | tee "$artifacts/release-smoke.log"
+  bash "$ROOT/scripts/privacy-audit.sh" --text "$draft_notes" || die 'release notes privacy audit failed'
 fi
 cp "$dmg_plist" "$work/bundle.plist"
 cp "$bundled_app/Contents/Resources/runtime-manifest.json" "$work/runtime-manifest.json"
@@ -504,6 +511,11 @@ python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$bundled_app" >/de
 hdiutil detach "$mnt" -quiet
 mnt=""
 
+if [ "$recovery" = no ]; then
+  begin_phase runtime-smoke
+  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
+    --receipt "$artifacts/release-smoke.json" 2>&1 | tee "$artifacts/release-smoke.log"
+fi
 printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 if [ "$publish" = yes ] && [ "$recovery" = no ]; then
   if [ "$tier" = heavy ]; then
@@ -516,22 +528,16 @@ if [ "$publish" = yes ] && [ "$recovery" = no ]; then
     evidence=""
   fi
   printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
-    "$rust_version" "$cargo_pin" "$evidence" >"$work/release-state"
+    "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"
   mv "$work/release-state" "$out/release-state"
   checkpoint_ready=yes
 fi
-acceptance=(--tier "$tier")
+acceptance=(--tier "$tier" --smoke-dir "$artifacts")
+if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
 if [ "$publish" = yes ]; then
   acceptance+=(--team "$release_team_id" --ci-run "$ci_run" --wait-timeout "$evidence_timeout")
 fi
-if [ "$tier" = light ]; then
-  begin_phase runtime-smoke
-  smoke_dir="$work/smoke"
-  mkdir "$smoke_dir"
-  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
-    --receipt "$smoke_dir/release-smoke.json" 2>&1 | tee "$artifacts/release-smoke.log"
-  acceptance+=(--evidence "$smoke_dir" --report-out "$work/light-receipt.json")
-elif [ "$publish" = yes ]; then
+if [ "$tier" = heavy ] && [ "$publish" = yes ]; then
   acceptance+=(--evidence "$evidence" \
     --round-file "$out/round.json" --report-out "$work/m1-gate.md")
 fi
@@ -544,7 +550,6 @@ python3 -I "$ROOT/scripts/release-acceptance.py" --plist "$work/bundle.plist" --
   --dmg "$name" --digest "$digest" --rust "$rust_version" --cargo-lock "$cargo_pin" \
   "${acceptance[@]}" >"$work/release-acceptance.json"
 [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
-if [ -f "$work/light-receipt.json" ]; then mv "$work/light-receipt.json" "$artifacts/release-smoke.json"; fi
 if [ -f "$work/m1-gate.md" ]; then mv "$work/m1-gate.md" "$artifacts/m1-gate.md"; fi
 mv "$work/release-acceptance.json" "$artifacts/release-acceptance.json"
 printf '%s  %s\n' "$digest" "$name" >"$artifacts/SHA256SUMS"
@@ -610,7 +615,7 @@ if [ "$publish" = yes ]; then
   if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent; then
     [ "$(release_rows)" = "$id"$'\tfalse\ttrue' ] || die 'unable to publish verified draft'
   fi
-  promoted=yes published_now=yes
+  promoted=yes
   echo "published verified DMG $out/$name ($commit)"
 else
   echo "dry-run verified DMG $out/$name ($commit)"

@@ -171,7 +171,7 @@ def verify_smoke_evidence(directory, commit, digest, pin):
     receipt = path.read_bytes()
     if json_document(receipt) != expected:
         raise ValueError("release smoke result does not match the candidate DMG, App commit, runtime manifest, guestd commit and scenarios")
-    return expected, (json.dumps(expected, indent=2) + "\n").encode()
+    return expected
 
 
 def wait_for_evidence(timeout, verify):
@@ -231,22 +231,10 @@ def verify_mac_evidence(directory, commit, digest, pin, round_file):
     if not required.issubset(lines) or lines[-2:] != ["- 报告明文凭据扫描：0 命中", "- 结果：**PASS**"]:
         raise ValueError("M1 report does not contain the matching scanned PASS verdict")
 
-    shots = {}
-    seen = set()
-    for scenario in SCENARIOS:
-        expected = scene_metadata(round_info, directory, scenario)
-        receipt_path = recent_file(directory / f"{scenario}.json", started_ns)
-        if receipt_path.stat().st_mode & 0o777 != 0o600 or json_document(receipt_path.read_bytes()) != expected:
-            raise ValueError(f"scene receipt does not match this round and its screenshots: {scenario}")
-        hashes = {image["sha256"] for image in expected["screenshots"]}
-        if hashes & seen:
-            raise ValueError("the two scenarios share a screenshot")
-        seen.update(hashes)
-        shots[scenario.replace("-", "_")] = expected["screenshots"]
     fields = ("levels", "verdict", "passes", "fails", "blocked", "report_sha256",
               "disk_id", "base_version", "base_disk_sha256", "guestd_commit")
     metadata = {key: result[key] for key in fields}
-    return metadata, report, shots
+    return metadata, report
 
 
 def main():
@@ -259,6 +247,8 @@ def main():
     parser.add_argument("--cargo-lock", required=True)
     parser.add_argument("--team")
     parser.add_argument("--tier", choices=("heavy", "light"), default="heavy")
+    parser.add_argument("--tier-reason")
+    parser.add_argument("--smoke-dir", type=Path)
     parser.add_argument("--wait-timeout", type=int, default=0)
     parser.add_argument("--runtime-manifest", type=Path, required=True)
     parser.add_argument("--round-file", type=Path)
@@ -270,33 +260,35 @@ def main():
         info = plistlib.load(stream)
 
     pin = runtime_pin(json_document(args.runtime_manifest.read_bytes()), info)
-    tests = ("m1_l2", "fresh_install", "layout_2_refusal")
-    result = {test: "pending" for test in tests}
-    m1 = shots = smoke = None
-    if args.team or args.tier == "light":
-        if not args.evidence or not args.report_out or (args.team and (not args.ci_run or args.ci_run < 1)):
-            parser.error("release requires final-DMG evidence and publication requires a successful CI run")
-        if args.tier == "heavy" and not args.round_file:
-            parser.error("heavy publication requires a release evidence round")
+    # A standalone L2 check can verify an existing report without issuing a release receipt.
+    standalone_l2 = args.smoke_dir is None and bool(args.team) and args.tier == "heavy"
+    smoke = None
+    result = {"fresh_install": "not-covered", "layout_2_refusal": "not-covered",
+              "m1_l2": "not-covered" if args.tier == "light" else "pending"}
+    if args.smoke_dir:
+        verify_private_directory(args.smoke_dir)
+        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin)
+        result.update(smoke["scenarios"])
+    elif not standalone_l2:
+        parser.error("release requires final-DMG smoke evidence")
+    m1 = None
+    if args.team and (not args.ci_run or args.ci_run < 1):
+        parser.error("publication requires a successful CI run")
+    if args.team and args.tier == "heavy":
+        if not (args.evidence and args.report_out and args.round_file):
+            parser.error("heavy publication requires a release evidence round and L2 report")
 
         def verify():
             verify_private_directory(args.evidence)
-            if args.tier == "light":
-                return verify_smoke_evidence(args.evidence, args.commit, args.digest, pin)
             return verify_mac_evidence(args.evidence, args.commit, args.digest, pin, args.round_file)
 
         try:
-            checked = wait_for_evidence(args.wait_timeout, verify)
-            if args.tier == "light":
-                smoke, report = checked
-                result = dict(smoke["scenarios"], m1_l2="not-covered")
-            else:
-                m1, report, shots = checked
-                result = {test: "pass" for test in tests}
+            m1, report = wait_for_evidence(args.wait_timeout, verify)
             with args.report_out.open("xb") as stream:
                 stream.write(report)
         except (OSError, ValueError) as error:
             parser.error(str(error))
+        result["m1_l2"] = "pass"
 
     def sha256(value):
         if not isinstance(value, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", value):
@@ -304,7 +296,7 @@ def main():
         return value.lower()
 
     print(json.dumps({
-        "result": "accepted" if args.team else "dry-run",
+        "result": "l2-verified" if standalone_l2 else ("accepted" if args.team else "dry-run"),
         "commit": args.commit,
         "dmg": args.dmg,
         "dmg_sha256": sha256(args.digest),
@@ -312,10 +304,10 @@ def main():
         "bundle_identifier": info["CFBundleIdentifier"],
         "ci_run_id": args.ci_run,
         "tier": args.tier,
+        "tier_reason": args.tier_reason,
         "release_smoke": smoke,
         "real_mac": result,
         "m1_gate": m1,
-        "screenshots": shots,
         "pins": {
             "rust_toolchain": args.rust,
             "cargo_lock_sha256": sha256(args.cargo_lock),
@@ -337,7 +329,7 @@ if __name__ == "__main__":
             receipt, commit, digest, pin = sys.argv[2:]
             atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin)))
         elif len(sys.argv) > 1 and sys.argv[1] == "scene":
-            parser = argparse.ArgumentParser(description="Attest a completed desktop scene with this round's images.")
+            parser = argparse.ArgumentParser(description="Capture optional desktop inspection evidence.")
             parser.add_argument("directory", type=Path)
             parser.add_argument("scenario", choices=SCENARIOS)
             parser.add_argument("dmg", type=Path)

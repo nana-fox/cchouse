@@ -1,8 +1,16 @@
-# Exact existing regular paths only. Changes to this list require heavy review.
-# README files and screenshots below are documentation and are not staged in the DMG.
-README.md
-README.en.md
-docs/design-demo.html
-docs/screenshots/overview.png
-docs/screenshots/terminal.png
-docs/releases/耗时.md
+# Git paths using case-sensitive shell globs. A star can span directory separators.
+# Hard release boundaries and file modes are checked before these rules.
+*.md
+docs/*
+README*
+docs/screenshots/*
+app/Tests/*
+cli/Tests/*
+scripts/tests/*
+app/Sources/CCHouseKit/UI/RootView.swift
+app/Sources/CCHouseKit/UI/Tabs.swift
+app/Sources/CCHouseKit/UI/Theme.swift
+app/Sources/CCHouseKit/UI/BaseSetupView.swift
+app/Sources/CCHouseKit/UI/Specs/*
+app/Resources/AppIcon.icns
+app/Resources/Info.plist

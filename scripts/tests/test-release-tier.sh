@@ -9,10 +9,19 @@ git config user.name Fixture
 git config user.email fixture
 git init -q --bare "$work/remote.git"
 git remote add origin "$work/remote.git"
-mkdir scripts tools docs
-printf '# Exact paths\ndocs/guide.md\ndocs/new.md\n' >scripts/release-tier-allowlist.txt
+mkdir -p scripts/tests tools docs app/Resources app/Sources/CCHouseKit/UI
+cp "$ROOT/scripts/release-tier-allowlist.txt" scripts/
+cat >app/Resources/Info.plist <<'PLIST'
+<plist version="1.0"><dict>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.2.3</string>
+<key>CFBundleIdentifier</key><string>com.cchouse.app</string>
+</dict></plist>
+PLIST
+touch scripts/tests/test-fixture.sh
+chmod +x scripts/tests/test-fixture.sh
 touch docs/guide.md mixed.swift
-git add scripts docs mixed.swift
+git add scripts docs app mixed.swift
 git commit -qm public
 git tag -a v1.2.3 -m fixture
 git push -q origin refs/tags/v1.2.3
@@ -35,7 +44,7 @@ MOCK
 chmod +x tools/gh
 export PATH="$work/tools:$PATH"
 public="$(git rev-parse HEAD)"
-export MOCK_PUBLIC_COMMIT="$public"
+export MOCK_PUBLIC_COMMIT=-
 
 check() {
   local expected="$1"; shift
@@ -46,6 +55,15 @@ assert (data["tier"], data["previous_tag"], data["previous_commit"]) == (sys.arg
 assert data["reason"]
 ' "$expected" "$public"
 }
+reject_override() {
+  local detail="$1"
+  if bash "$ROOT/scripts/release-tier.sh" --tier light --reason "display-only change" >mask.log 2>&1; then
+    echo "Accepted a prohibited light override" >&2
+    exit 1
+  fi
+  grep -Fq "$detail" mask.log
+}
+
 echo changed >docs/guide.md
 git commit -qam docs
 check light
@@ -55,22 +73,63 @@ echo mixed >mixed.swift
 git commit -qam mixed
 check heavy
 check light --head HEAD^
+check light --tier light --reason "fixture review"
 git reset -q --hard HEAD^
 git mv docs/guide.md docs/new.md
 git commit -qm renamed
-check heavy
+check light
 git reset -q --hard HEAD^
 echo new >docs/new.md
 git add docs/new.md
 git commit -qm added
+check light
+git reset -q --hard HEAD^
+printf '#!/bin/sh\ntrue\n' >scripts/tests/test-fixture.sh
+git commit -qam 'update existing executable test'
+check light
+sed -i.bak 's/>1.2.3</>1.2.4</; s/>1</>2</' app/Resources/Info.plist
+git commit -qam version
+check light
+sed -i.bak 's/com.cchouse.app/com.cchouse.fixture/' app/Resources/Info.plist
+git commit -qam 'change bundle identity'
 check heavy
+reject_override 'hard release boundary'
+git reset -q --hard HEAD^
+for path in rust/test.md guest-image/example app/Sources/CCHGatewayC/header.h \
+  app/Sources/CCHCore/example.md app/Sources/CCHouseKit/AccountRuntime.swift \
+  app/Sources/CCHouseKit/UI/{NodeSheet,BackupSheets}.swift runtime-manifest.json cchouse.entitlements \
+  app/Package.resolved Cargo.lock scripts/release-extra.sh scripts/m1-gate-test.sh \
+  scripts/dmg-package.sh scripts/build-dmg.sh scripts/check-release-test-hooks.sh \
+  scripts/privacy-audit.sh app/scripts/build-app.sh; do
+  mkdir -p "$(dirname "$path")"
+  printf 'fixture\n' >"$path"
+  git add -- "$path"
+  git commit -qm "change $path"
+  check heavy
+  reject_override "$path"
+  git reset -q --hard HEAD^
+done
+printf 'mixed.swift\n' >>scripts/release-tier-allowlist.txt
+git commit -qam 'change the tier policy itself'
+reject_override release-tier-allowlist
 git reset -q --hard HEAD^
 chmod +x docs/guide.md
 git commit -qam executable
 check heavy
+reject_override 'unsupported mode'
+git reset -q --hard HEAD^
+ln -s guide.md docs/linked.md
+git add docs/linked.md
+git commit -qm symlink
+reject_override 'non-regular path'
+git reset -q --hard HEAD^
 git tag -f v1.2.3 >/dev/null
-bash "$ROOT/scripts/release-tier.sh" | python3 -c 'import json,sys; assert json.load(sys.stdin)["tier"] == "heavy"'
-echo 'PASS full public-tag diff, exact allowlist, new/renamed/mode/mixed paths and force-heavy'
+reject_override 'public remote'
+git push -q --force origin refs/tags/v1.2.3
+reject_override 'not annotated'
+git tag -fa v1.2.3 "$public" -m fixture >/dev/null
+git push -q --force origin refs/tags/v1.2.3
+echo 'PASS markerless annotated baseline, glob additions and renames, version-only plist and hard boundaries'
 
 git reset -q --hard "$public"
 printf 'network change\n' >mixed.swift
@@ -102,6 +161,7 @@ git push -q --no-follow-tags --force-with-lease="$ref:$newer" origin ":$ref"
 echo 'PASS Git transport rejects a competing Latest promotion lease'
 
 # A moved public tag cannot claim the prior App's unchanged asset and release marker.
+export MOCK_PUBLIC_COMMIT="$public"
 git tag -fa v1.2.3 HEAD^ -m moved >/dev/null
 git push -q --force origin refs/tags/v1.2.3
 bash "$ROOT/scripts/release-tier.sh" | python3 -c   'import json,sys; p=json.load(sys.stdin); assert p["tier"] == "heavy" and "commit" in p["reason"], p'

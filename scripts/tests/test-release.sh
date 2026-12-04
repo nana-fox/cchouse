@@ -302,9 +302,13 @@ with tempfile.TemporaryDirectory() as temp:
     script("scripts/release-tier.sh", r'''
 tier=heavy
 case "$CASE" in light-*) tier=light ;; esac
-if [ "$#" = 4 ]; then
-  [ "$3" = --tier ] && [ "$4" = heavy ]
-  tier=heavy
+if [ "$#" -gt 2 ]; then
+  [ "$3" = --tier ]
+  case "$4" in
+    heavy) tier=heavy ;;
+    light) [ "$5" = "--reason=display-only change" ]; tier=light ;;
+    *) exit 99 ;;
+  esac
 fi
 printf '{"tier":"%s","reason":"fixture","previous_tag":"v0.1.6","previous_commit":"4444444444444444444444444444444444444444"}\n' "$tier"
 ''')
@@ -385,25 +389,17 @@ if [ "$CASE" = wrong-bundle ]; then
 fi
 ''')
     script("scripts/release-smoke.sh", '''
-if [ "$1" = --dmg ]; then
-  [[ "$CASE" == light-* ]] || exit 99
-  [ -f "$2" ] && [ "$3" = --receipt ]
-  if [ "$CASE" = light-duplicate ]; then
-    printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_LIGHT_RECEIPT:1}" >"$4"
-  else
-    printf '%s\n' "$MOCK_LIGHT_RECEIPT" >"$4"
-  fi
-  echo "PASS packaged runtime smoke"
-  exit 0
-fi
-test -f "$1/Contents/Info.plist"
-[ "$#" -eq 1 ]
-echo "PASS fresh"
+[ "$1" = --dmg ] && [ -f "$2" ] && [ "$3" = --receipt ]
 [ "$CASE" != smoke-fails ]
-echo "PASS layout-version=2 refused"
+if [ "$CASE" = light-duplicate ]; then
+  printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_SMOKE_RECEIPT:1}" >"$4"
+else
+  printf '%s\n' "$MOCK_SMOKE_RECEIPT" >"$4"
+fi
+echo "PASS packaged runtime smoke"
 ''')
 
-    def run(case, publish=False, evidence=True, wait_for_m1=True, version_tag=tag, recovery_mode=None, **overrides):
+    def run(case, publish=False, evidence=True, wait_for_m1=True, version_tag=tag, recovery_mode=None, extra_flags=(), **overrides):
         shutil.rmtree(root / "app/build", ignore_errors=True)
         shutil.rmtree(root / "staged.app", ignore_errors=True)
         area = root / case
@@ -423,7 +419,7 @@ echo "PASS layout-version=2 refused"
         else:
             notes.write_text("## Release fixture\n\n- Tested candidate\n")
         pin = dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit)
-        smoke = dict(dmg_sha256=digest, app_commit=commit, runtime=pin,
+        smoke = dict(dmg_sha256=digest if publish else hashlib.sha256(b"dmg").hexdigest(), app_commit=commit, runtime=pin,
                      kind="packaged-runtime-smoke",
                      scenarios=dict(fresh_install="pass", layout_2_refusal="pass"))
         if evidence:
@@ -465,36 +461,17 @@ echo "PASS layout-version=2 refused"
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
-                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_LIGHT_RECEIPT=json.dumps(smoke),
+                   TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_SMOKE_RECEIPT=json.dumps(smoke),
                    EXPECTED_GUEST_BUILD=commit)
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
-        flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case == "explicit" else [])
+        flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case in ("explicit", "light-dry-run") else [])
         if publish and case != "missing-notes":
             flags += ["--notes-file", notes]
-        command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags]
+        command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags, *extra_flags]
         if publish and wait_for_m1:
             command += ["--wait-for-m1", "--evidence-timeout", "8" if case == "late-evidence" else "1"]
         stop = threading.Event()
-
-        def attest(round_dir, round_info, scenario):
-            shots = round_dir / scenario
-            shots.mkdir()
-            image = shots / "01 screenshot.png"
-            image.write_bytes(b"\x89PNG\r\n\x1a\nfixture-" + scenario.encode())
-            if case == "stale-screenshots":
-                os.utime(image, (1, 1))
-            proof_json = {
-                "round": round_info["round"], "dmg_sha256": round_info["dmg_sha256"],
-                "app_commit": round_info["app_commit"], "scenario": scenario, "runtime": round_info["runtime"],
-                "verdict": "PASS",
-                "screenshots": [{"name": image.name, "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}],
-            }
-            path = round_dir / f"{scenario}.json"
-            path.write_text(json.dumps(proof_json))
-            path.chmod(0o600)
-            if case == "altered-screenshot":
-                image.write_bytes(image.read_bytes() + b" altered")
 
         def write_evidence():
             while not stop.is_set():
@@ -508,21 +485,26 @@ echo "PASS layout-version=2 refused"
                     stop.wait(0.02)
                     continue
                 round_dir = rounds[0].parent
-                if case != "missing-report":
-                    path = round_dir / "m1-result.md"
-                    path.write_text(report if case != "altered-report" else report + "changed")
-                result_data = dict(data, round=round_info["round"])
-                if case == "foreign-round":
-                    result_data["round"] = "0" * 32
-                path = round_dir / "m1-result.json"
-                path.write_text(json.dumps(result_data))
-                path.chmod(0o600)
-                attest(round_dir, round_info, "fresh-install")
-                if case not in ("missing-screenshots", "late-evidence", "resume-evidence"):
-                    attest(round_dir, round_info, "layout-2-refusal")
-                if case == "late-evidence" and not stop.wait(0.5):
-                    attest(round_dir, round_info, "layout-2-refusal")
+                if case in ("missing-l2", "resume-evidence"):
+                    return
+                if case == "late-evidence" and stop.wait(0.5):
+                    return
+                save_evidence(round_dir, round_info)
                 return
+
+        def save_evidence(round_dir, round_info):
+            if case != "missing-report":
+                report_path = round_dir / "m1-result.md"
+                report_path.write_text(report if case != "altered-report" else report + "changed")
+            result_data = dict(data, round=round_info["round"])
+            if case == "foreign-round":
+                result_data["round"] = "0" * 32
+            temporary = round_dir / "result.tmp"
+            temporary.write_text(json.dumps(result_data))
+            temporary.chmod(0o600)
+            if case == "stale-l2":
+                os.utime(temporary, (1, 1))
+            temporary.rename(round_dir / "m1-result.json")
 
         writer = None
         if publish and report is not None:
@@ -539,7 +521,7 @@ echo "PASS layout-version=2 refused"
             before = json.loads(state.read_text())
             if case == "resume-evidence":
                 round_file, = proof.glob("cch-proof.*/round.json")
-                attest(round_file.parent, json.loads(round_file.read_text()), "layout-2-refusal")
+                save_evidence(round_file.parent, json.loads(round_file.read_text()))
             if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
@@ -613,13 +595,13 @@ echo "PASS layout-version=2 refused"
         print("PASS uploaded draft contains only DMG and checksum")
         sys.exit(0)
     if review == "stale":
-        result, _, events, state = run("stale-screenshots", publish=True)
+        result, _, events, state = run("stale-l2", publish=True)
         assert result.returncode != 0 and not state["public"], result
         assert not git_mutations(events), events
-        print("PASS old or unbound screenshots cannot approve a candidate")
+        print("PASS stale L2 evidence cannot approve a candidate")
         sys.exit(0)
     if review == "retained":
-        result, output, events, state = run("missing-screenshots", publish=True)
+        result, output, events, state = run("missing-l2", publish=True)
         assert result.returncode != 0 and not state["public"], result
         assert (output / name).read_bytes() == b"dmg stapled"
         assert not git_mutations(events), events
@@ -634,7 +616,7 @@ echo "PASS layout-version=2 refused"
         print("PASS light receipt states cold launch and refusal scope")
         sys.exit(0)
 
-    for case in ("default", "explicit"):
+    for case in ("default", "explicit", "light-dry-run"):
         result, output, events, state = run(case)
         assert result.returncode == 0, result
         assert "built-rust" in result.stdout and "reached-tests" in result.stdout
@@ -644,7 +626,8 @@ echo "PASS layout-version=2 refused"
         assert (output / dev).read_bytes() == b"dmg"
         record = json.loads((output / "release-acceptance.json").read_text())
         assert record["result"] == "dry-run" and record["signing_team"] is None
-        assert record["real_mac"]["m1_l2"] == "pending"
+        assert record["real_mac"]["m1_l2"] == ("not-covered" if case == "light-dry-run" else "pending")
+        assert record["release_smoke"]["scenarios"] == dict(fresh_install="pass", layout_2_refusal="pass")
     print("PASS default and explicit dry-run avoid remote writes and notarization")
 
     for case, message, overrides in [
@@ -680,10 +663,9 @@ echo "PASS layout-version=2 refused"
         "altered-report": "M1 report SHA-256 does not match",
         "wrong-evidence-commit": "M1 result does not match",
         "wrong-evidence-base": "M1 runtime disk ID, version or guestd commit does not match",
-        "missing-screenshots": "missing screenshots directory",
+        "missing-l2": "missing regular evidence file: m1-result.json",
         "foreign-round": "belongs to another evidence round",
-        "altered-screenshot": "scene receipt does not match",
-        "stale-screenshots": "predates this release round",
+        "stale-l2": "predates this release round",
     }
     for case in ci_field_cases:
         assert_ci_field(case)
@@ -720,8 +702,11 @@ echo "PASS layout-version=2 refused"
     assert {p.name for p in (output.parent / "uploaded").iterdir()} == set(assets)
     log = (output / "release.log").read_text()
     assert "Release tier" in log and "START draft-readback" in log and "END promotion" in log and "TOTAL " in log
-    journal = (root / "docs/releases/耗时.md").read_text().splitlines()
-    assert sum(line.startswith(f"| {tag} | heavy |") for line in journal) == 1
+    assert "cleaned-swift-products" in result.stdout and "reached-tests" not in result.stdout, result
+    assert "Skipping duplicate tests after successful main push CI 12345" in log
+    assert not list((root / "docs/releases").iterdir())
+    forced, _, _, remote = run("requested-tests", publish=True, extra_flags=("--run-tests",))
+    assert forced.returncode == 0 and remote["public"] and "reached-tests" in forced.stdout, forced
     steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"], ["gh", "release", "download"],
              ["gh", "api", "--hostname", "github.com", "--method", "PATCH"]]
     positions = [next(i for i, event in enumerate(events) if event[:len(step)] == step) for step in steps]
@@ -732,14 +717,13 @@ echo "PASS layout-version=2 refused"
     assert record["ci_run_id"] == 12345 and state["fetches"] == 2
     assert record["m1_gate"]["report_sha256"] == hashlib.sha256((output / "m1-gate.md").read_bytes()).hexdigest()
     assert record["m1_gate"]["disk_id"] == runtime["disk_id"]
-    for scenario in ("fresh_install", "layout_2_refusal"):
-        assert record["screenshots"][scenario] == [{"name": "01 screenshot.png",
-                                                     "sha256": hashlib.sha256(b"\x89PNG\r\n\x1a\nfixture-" + scenario.replace("_", "-").encode()).hexdigest()}]
+    assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
+    assert record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="pass")
     assert record["signing_team"] == "LTLULSL8A2" and record["bundle_identifier"] == info["CFBundleIdentifier"]
     assert record["pins"]["cargo_lock_sha256"] == hashlib.sha256(lock.read_bytes()).hexdigest()
     assert record["pins"]["xray_sha256"] == info["CCHXraySHA256"] and record["pins"]["runtime"]["disk_id"] == runtime["disk_id"]
     assert (output / "SHA256SUMS").read_text() == f"{digest}  {name}\n"
-    assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS layout-version=2 refused"
+    assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS packaged runtime smoke"
     reviewed, _, _, remote = run("review", publish=True, wait_for_m1=True)
     assert reviewed.returncode == 0 and remote["public"] and "Waiting for heavy evidence" in reviewed.stderr, (reviewed, remote)
     late, _, _, remote = run("late-evidence", publish=True)
@@ -747,14 +731,17 @@ echo "PASS layout-version=2 refused"
     for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg", "light-duplicate"):
         result, _, events, state = run(case, publish=True)
         assert not state["public"] and not git_mutations(events)
-        assert result.returncode != 0 and "evidence wait timed out" in result.stderr, result
+        assert result.returncode != 0 and "release evidence:" in result.stderr, result
     light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
     assert light.returncode == 0 and remote["public"] and "reached-tests" not in light.stdout, light
     record = json.loads((output / "release-acceptance.json").read_text())
     assert record["tier"] == "light" and record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="not-covered")
     assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
     assert not (output / "m1-gate.md").exists()
-    print("PASS headless automatic evidence polling, timeout, distinct light proof, phase log and timing journal")
+    override, output, _, _ = run("light-override", extra_flags=("--tier", "light", "--reason", "display-only change"))
+    assert override.returncode == 0, override
+    assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
+    print("PASS automatic smoke, L2 polling and timeout, light override reason and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
     preview, _, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")

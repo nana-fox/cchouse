@@ -9,8 +9,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer PR run can supersede an older one. Every main push gets its own group.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scripts:
@@ -19,10 +20,65 @@ jobs:
     # Recovery and interruption fixtures exercise the full release script.
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Audit the worktree
+        run: scripts/privacy-audit.sh
+      - &pr_scope
+        name: Determine PR test scope
+        id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I - <<'PY' >>"$GITHUB_OUTPUT"
+          import os
+          import re
+          import subprocess
+          from pathlib import PurePosixPath
+
+          def scope():
+              base, head = (os.environ[key] for key in ("PR_BASE", "PR_HEAD"))
+              if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (base, head)):
+                  return "full"
+              try:
+                  bases = subprocess.check_output(["git", "merge-base", "--all", base, head]).splitlines()
+                  if len(bases) != 1:
+                      return "full"
+                  raw = subprocess.check_output(
+                      ["git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+                       "--raw", "-z", bases[0].decode(), head, "--"]
+                  )
+                  fields = raw.split(b"\0")[:-1]
+                  if not fields or any(
+                      set(metadata.split()[:2]) - {b":000000", b":100644", b"000000", b"100644"}
+                      for metadata in fields[::2]
+                  ):
+                      return "full"
+                  paths = [path.decode() for path in fields[1::2]]
+              except (OSError, ValueError, subprocess.SubprocessError):
+                  return "full"
+
+              def is_doc(path):
+                  return (not PurePosixPath(path).name.startswith("README")
+                          and not path.startswith("docs/ux/")
+                          and (path.startswith("docs/") and path.endswith((".md", ".html", ".png"))
+                               or "/" not in path and path.endswith(".md")))
+
+              if all(map(is_doc, paths)):
+                  return "docs"
+              if all(path.endswith(".swift") and path.startswith(
+                  ("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/")
+              ) for path in paths):
+                  return "swift"
+              return "full"
+
+          print(f"kind={scope()}")
+          PY
       - name: Print release tier for the PR candidate
         if: github.event_name == 'pull_request'
         env:
@@ -31,7 +87,8 @@ jobs:
         run: |
           tier="$(scripts/release-tier.sh --head "$PR_HEAD")"
           printf '%s\n' "$tier" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Audit the worktree and run shell tests
+      - name: Run shell tests
+        if: steps.scope.outputs.kind != 'docs'
         env:
           CCH_HOSTILE: '1'
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -39,7 +96,6 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           command -v zstd >/dev/null || brew install zstd
-          scripts/privacy-audit.sh
           for test in scripts/tests/test-*.sh guest-image/tests/test-*.sh; do
             echo "=== Running $test ==="
             bash "$test"
@@ -55,24 +111,29 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
+      - *checkout
+      - *pr_scope
       - name: Select toolchains and fingerprint their build identities
         id: toolchain
+        if: steps.scope.outputs.kind != 'docs'
+        env:
+          PR_SCOPE: ${{ steps.scope.outputs.kind }}
         run: |
           test "$(uname -m)" = arm64
           test -x "$DEVELOPER_DIR/usr/bin/xcodebuild"
           rustup toolchain install 1.93.1 --profile minimal
           rustup default 1.93.1
-          rustup component add clippy
-          rustup target add aarch64-unknown-linux-musl
+          if [ "$PR_SCOPE" != swift ]; then
+            rustup component add clippy
+            rustup target add aarch64-unknown-linux-musl
+          fi
           xcodebuild -version
           swift --version
           rustc --version
           fingerprint="$( { xcodebuild -version; swift --version; sw_vers -buildVersion; rustc -Vv; } | shasum -a 256 )"
           echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
       - name: Cache Rust dependencies and workspace artifacts
+        if: steps.scope.outputs.kind != 'docs'
         uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
         with:
           workspaces: rust -> target
@@ -80,6 +141,7 @@ jobs:
           cache-workspace-crates: 'true'
       - name: Cache App SwiftPM
         id: app-cache
+        if: steps.scope.outputs.kind != 'docs'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: app/.build
@@ -88,13 +150,44 @@ jobs:
           restore-keys: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-
       - name: Cache CLI SwiftPM
         id: cli-cache
+        if: steps.scope.outputs.kind != 'docs'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: cli/.build
           key: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-${{ hashFiles('app/Sources/CCHCore/**', 'cli/Sources/**', 'cli/Tests/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}
           restore-keys: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-
       - name: Build and test from the checked-in lockfiles
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
         run: bash scripts/ci-native.sh test
+      - name: Build the host Rust libraries and run Swift tests
+        if: steps.scope.outputs.kind == 'swift'
+        env:
+          CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
+          CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
+        run: |
+          # Match ci-native.sh's host build and Swift test flags so both paths can share caches.
+          unset RUSTFLAGS
+          export CARGO_TERM_COLOR=never
+          CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s\037%s' '-Dwarnings' \
+            "--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$PWD=/src" \
+            "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps")"
+          export CARGO_ENCODED_RUSTFLAGS
+          export CCH_NETHELPER="$PWD/rust/target/release/cch-nethelper"
+          # Keep the host dependency features from the full workspace build, including guestd's tokio/process.
+          cargo build --manifest-path rust/Cargo.toml --workspace --exclude cch-guestd --features tokio/process --locked --release
+          for package in app cli; do
+            before="$(shasum -a 256 "$package/Package.resolved")"
+            options=(--force-resolved-versions --disable-index-store -Xswiftc -warnings-as-errors -Xlinker -fatal_warnings)
+            runner=(swift)
+            cache_hit="$CCH_CLI_CACHE_HIT"
+            if [ "$package" = app ]; then
+              runner=(bash scripts/with-case-sensitive-apfs.sh swift)
+              cache_hit="$CCH_APP_CACHE_HIT"
+            fi
+            if [ "$cache_hit" = true ]; then options+=(--skip-build); fi
+            "${runner[@]}" test --package-path "$package" "${options[@]}"
+            test "$(shasum -a 256 "$package/Package.resolved")" = "$before"
+          done
