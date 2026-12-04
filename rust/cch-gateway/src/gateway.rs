@@ -51,7 +51,7 @@ enum ProbeResult {
     Confirmation {
         health: Health,
         began: Instant,
-        reachable: bool,
+        verified: Option<Instant>,
     },
 }
 
@@ -210,10 +210,14 @@ impl Gateway {
                         ProbeResult::Confirmation {
                             mut health,
                             began,
-                            reachable,
-                        } if reachable || upstream.activity.received_since(began) => {
-                            if !reachable {
-                                health.mark_verified(Instant::now());
+                            verified,
+                        } if verified.is_some()
+                            || upstream.activity.last_received_since(began).is_some() =>
+                        {
+                            if let Some(at) = verified
+                                .or_else(|| upstream.activity.last_received_since(began))
+                            {
+                                health.mark_verified(at);
                             }
                             self.health = Some(health);
                         }
@@ -234,7 +238,7 @@ impl Gateway {
                         {
                             let limiter = self.limiter;
                             self.probes.spawn(async move {
-                                let reachable = health
+                                let verified = health
                                     .confirm(
                                         &upstream.proxy,
                                         limiter,
@@ -243,7 +247,11 @@ impl Gateway {
                                         began,
                                     )
                                     .await;
-                                ProbeResult::Confirmation { health, began, reachable }
+                                ProbeResult::Confirmation {
+                                    health,
+                                    began,
+                                    verified,
+                                }
                             });
                         } else {
                             self.health = Some(health);

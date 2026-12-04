@@ -223,19 +223,16 @@ impl Path {
         }
     }
 
-    async fn warm_query(path: &mut Option<Self>, deadline: Instant) -> bool {
-        let Some(path) = path.as_mut() else {
-            return false;
-        };
-        let Some(mut connection) = path.connection.take() else {
-            return false;
-        };
+    async fn warm_query(path: &mut Option<Self>, deadline: Instant) -> Option<Instant> {
+        let path = path.as_mut()?;
+        let mut connection = path.connection.take()?;
         if connection.query(deadline).await {
+            let verified = Instant::now();
             path.connection = Some(connection);
-            true
+            Some(verified)
         } else {
             connection.close();
-            false
+            None
         }
     }
 }
@@ -285,8 +282,7 @@ impl Health {
     }
 
     pub(crate) fn due(&mut self, activity: &Activity) -> Option<Check> {
-        let Pending { since, period } = activity.pending()?;
-        let _ = period;
+        let Pending { since } = activity.pending()?;
         for path in self.paths.iter_mut().flatten() {
             path.discard_closed();
         }
@@ -296,18 +292,20 @@ impl Health {
             .flatten()
             .any(|path| path.connection.is_some());
         // Reserve the entire confirmation window at the first unanswered request.
-        // Rate-limiter queueing does not extend the deadline.
+        // Rate-limiter queueing and recheck delays never extend the deadline.
         let cold_deadline = since.max(self.last_verified) + self.timing.cold_limit;
         if has_warm {
-            let due = (since + self.timing.stall).max(self.next_round);
+            let due = (since + self.timing.stall)
+                .max(self.next_round)
+                .min(cold_deadline);
             Some(Check {
                 due,
-                warm_deadline: Some(due + self.timing.warm_query),
+                warm_deadline: Some((due + self.timing.warm_query).min(cold_deadline)),
                 cold_deadline,
             })
         } else {
             Some(Check {
-                due: since.max(self.next_round),
+                due: since.max(self.next_round).min(cold_deadline),
                 warm_deadline: None,
                 cold_deadline,
             })
@@ -321,30 +319,40 @@ impl Health {
         activity: &Activity,
         check: Check,
         began: Instant,
-    ) -> bool {
-        let reachable = if let Some(warm_deadline) = check.warm_deadline {
+    ) -> Option<Instant> {
+        let verified = if let Some(warm_deadline) = check.warm_deadline {
             let [first, second] = self.paths.each_mut();
             let deadline = warm_deadline.min(check.cold_deadline);
             let (first, second) = tokio::join!(
                 Path::warm_query(first, deadline),
                 Path::warm_query(second, deadline),
             );
-            if first || second || activity.received_since(began) {
-                true
+            if let Some(at) = first.into_iter().chain(second).max() {
+                Some(at)
+            } else if let Some(at) = activity.last_received_since(began) {
+                Some(at)
             } else {
                 // Warm socket retirement, EOF/RST, or transient warm jitter falls back to
-                // fresh SOCKS cold dials within the same unified confirmation window.
-                self.wake(proxy, limiter, check.cold_deadline).await
+                // fresh SOCKS cold dials within the same unified confirmation window,
+                // ending immediately once business progress proves the path alive.
+                tokio::select! {
+                    biased;
+                    verified = self.wake(proxy, limiter, check.cold_deadline) => verified,
+                    at = activity.wait_received_since(began) => Some(at),
+                }
             }
         } else {
-            self.wake(proxy, limiter, check.cold_deadline).await
+            tokio::select! {
+                biased;
+                verified = self.wake(proxy, limiter, check.cold_deadline) => verified,
+                at = activity.wait_received_since(began) => Some(at),
+            }
         };
-        let completed = Instant::now();
-        self.next_round = completed + self.timing.recheck;
-        if reachable {
-            self.last_verified = self.last_verified.max(completed);
+        self.next_round = Instant::now() + self.timing.recheck;
+        if let Some(at) = verified {
+            self.last_verified = self.last_verified.max(at);
         }
-        reachable
+        verified
     }
 
     async fn wake(
@@ -352,7 +360,7 @@ impl Health {
         proxy: &ProxyConfig,
         limiter: &DialLimiter,
         deadline: Instant,
-    ) -> bool {
+    ) -> Option<Instant> {
         let timing = self.timing;
         let [first, second] = &self.paths;
         let mut attempts = [(first, true), (second, false)].map(|(path, primary)| {
@@ -366,14 +374,15 @@ impl Health {
         });
         while let Some((index, result)) = next_finished(&mut attempts).await {
             if let Some(connection) = result {
+                let verified = Instant::now();
                 self.paths[index]
                     .as_mut()
                     .expect("verified target")
                     .connection = Some(connection);
-                return true;
+                return Some(verified);
             }
         }
-        false
+        None
     }
 }
 
@@ -478,6 +487,71 @@ mod tests {
             assert!(
                 pair[1].2.saturating_duration_since(pair[0].2) >= Duration::from_millis(30),
                 "spacing violated between {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn dial_limiter_orders_and_spaces_across_five_independent_runtimes() {
+        let limiter = Arc::new(DialLimiter::new(Duration::from_millis(40)));
+        let setup_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        setup_rt.block_on(limiter.acquire(false));
+
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let recorded = Arc::new(SyncMutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for account in 0..5 {
+            let limiter = Arc::clone(&limiter);
+            let barrier = Arc::clone(&barrier);
+            let recorded = Arc::clone(&recorded);
+            handles.push(std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    // Enqueue backup first, then yield so primary preempts across runtimes.
+                    let l_backup = Arc::clone(&limiter);
+                    let r_backup = Arc::clone(&recorded);
+                    let backup = tokio::spawn(async move {
+                        l_backup.acquire(false).await;
+                        r_backup
+                            .lock()
+                            .push((account, false, std::time::Instant::now()));
+                    });
+                    tokio::task::yield_now().await;
+                    barrier.wait();
+                    limiter.acquire(true).await;
+                    recorded
+                        .lock()
+                        .push((account, true, std::time::Instant::now()));
+                    backup.await.unwrap();
+                });
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut granted = recorded.lock().clone();
+        granted.sort_by_key(|entry| entry.2);
+        assert_eq!(granted.len(), 10);
+        assert!(
+            granted[..5].iter().all(|(_, primary, _)| *primary),
+            "all 5 primaries must precede backups across runtimes: {granted:?}"
+        );
+        assert!(
+            granted[5..].iter().all(|(_, primary, _)| !*primary),
+            "all 5 backups follow primaries: {granted:?}"
+        );
+        for pair in granted.windows(2) {
+            assert!(
+                pair[1].2.saturating_duration_since(pair[0].2) >= Duration::from_millis(30),
+                "multi-runtime spacing violated between {:?} and {:?}",
                 pair[0],
                 pair[1]
             );

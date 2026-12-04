@@ -1545,7 +1545,10 @@ async fn production_warm_request_falls_back_to_cold_dial_within_twenty_seconds()
             saw_cold_dial = true;
         }
     }
-    assert!(saw_cold_dial, "expected cold dial fallback after warm sockets closed");
+    assert!(
+        saw_cold_dial,
+        "expected cold dial fallback after warm sockets closed"
+    );
     resets(&h, &[&flow], None).await;
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
@@ -1698,6 +1701,59 @@ async fn single_expired_dns_tracker_in_blackhole_still_revokes_within_twenty_sec
         "confirmation + revocation took {:?}",
         began.elapsed()
     );
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cold_rescue_by_early_business_reply_still_detects_following_blackhole_within_twenty_seconds()
+ {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(3, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut flow = active(&h, 42604).await;
+    while proxy.events.try_recv().is_ok() {}
+
+    // Expire warm sockets so the next unanswered write starts a cold confirmation round.
+    proxy.health.expire_health.send_modify(|n| *n += 1);
+    sleep(Duration::from_millis(100)).await;
+
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+
+    // An early business reply rescues the in-flight cold round.
+    sleep(Duration::from_millis(100)).await;
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    flow.write(&h, ECHO).await;
+    assert_eq!(flow.receive(&h, ECHO.len()).await, ECHO);
+
+    // Immediately issue a new unanswered write into the blackholed proxy.
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    let next_request = Instant::now();
+    flow.write(&h, ECHO).await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Echo(bytes) if bytes == ECHO))
+        .await;
+
+    let state = timeout(Duration::from_secs(21), h.states.recv()).await;
+    assert_eq!(
+        state.ok().flatten(),
+        Some(State::PausedDisconnected),
+        "following blackholed request took {:?} (exceeded 20s)",
+        next_request.elapsed()
+    );
+    assert!(
+        next_request.elapsed() <= Duration::from_secs(20),
+        "following blackholed request took {:?}",
+        next_request.elapsed()
+    );
+    resets(&h, &[&flow], None).await;
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
 }
