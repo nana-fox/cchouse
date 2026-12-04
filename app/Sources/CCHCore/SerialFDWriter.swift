@@ -20,6 +20,10 @@ public final class SerialFDWriter: @unchecked Sendable {
         self.fd = fd
         self.generation = generation
         queue = DispatchQueue(label: "\(label).\(generation)")
+        // Keep synchronous/disconnect writes returning EPIPE rather than killing the host on SIGPIPE.
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETNOSIGPIPE, 1)
     }
 
     public var isCancelled: Bool { lock.withLock { dead } }

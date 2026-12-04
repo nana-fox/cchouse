@@ -46,6 +46,11 @@ final class FDBridge {
 
     init(_ a: Int32, _ b: Int32, keepAlive: [AnyObject] = [], done: @escaping () -> Void) {
         self.a = a; self.b = b; self.keepAlive = keepAlive; self.done = done
+        var one: Int32 = 1
+        for fd in [a, b] {
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+        }
     }
 
     func start() {

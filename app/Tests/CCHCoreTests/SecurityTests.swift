@@ -282,6 +282,34 @@ final class SerialFDWriterTests: XCTestCase {
         w.cancelAndDrain(); w.cancelAndDrain()
         XCTAssertEqual(w.generation, 1)
     }
+
+    func testSetsNoSigpipeOnPlainSocket() {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { close(fds[0]) }
+        let w = SerialFDWriter(fd: fds[0], generation: 1)
+        var opt: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        XCTAssertEqual(getsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &opt, &len), 0)
+        XCTAssertNotEqual(opt, 0)
+        close(fds[1])
+        let failed = expectation(description: "onFailure without SIGPIPE")
+        w.write(Data("x".utf8)) { failed.fulfill() }
+        wait(for: [failed], timeout: 2)
+        w.cancelAndDrain()
+    }
+
+    func testConcurrentWritesAndCancelNeverCrash() {
+        for i in 0..<50 {
+            var fds: [Int32] = [-1, -1]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+            let w = SerialFDWriter(fd: fds[0], generation: i)
+            close(fds[1])
+            w.write(Data(repeating: 0x41, count: 4096))
+            w.cancelAndDrain()
+            close(fds[0])
+        }
+    }
 }
 
 final class FolderTOCTOUTests: XCTestCase {

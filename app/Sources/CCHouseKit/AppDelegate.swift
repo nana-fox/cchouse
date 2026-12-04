@@ -32,6 +32,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Avoid abrupt process termination if a peer closes a vsock/socket right between readiness and write.
+        signal(SIGPIPE, SIG_IGN)
         // Old cchouse-cli data (or any unmarked, non-empty root) is never read or written: refuse to start.
         let paths = CCHPaths.resolve()
         do {
