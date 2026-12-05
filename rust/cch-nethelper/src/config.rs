@@ -157,7 +157,14 @@ pub enum Security {
     },
 }
 
-pub fn render(mut request: RenderRequest) -> Result<Value> {
+pub fn render(request: RenderRequest) -> Result<Value> {
+    render_with_first_hop(request, host_route::first_hop_interface)
+}
+
+fn render_with_first_hop(
+    mut request: RenderRequest,
+    first_hop_interface: impl Fn(IpAddr) -> Result<Option<String>>,
+) -> Result<Value> {
     let auth = match request.local_auth.take() {
         Some(auth) => auth,
         None => Auth::random()?,
@@ -177,9 +184,14 @@ pub fn render(mut request: RenderRequest) -> Result<Value> {
             "a Hysteria2 exit requires a UDP-capable front",
         ));
     }
-    outbounds.push(outbound("exit", request.exit, request.front.is_some())?);
+    outbounds.push(outbound(
+        "exit",
+        request.exit,
+        request.front.is_some(),
+        &first_hop_interface,
+    )?);
     if let Some(front) = request.front {
-        outbounds.push(outbound("front", front, false)?);
+        outbounds.push(outbound("front", front, false, &first_hop_interface)?);
     }
     let config = json!({
         "log": log(),
@@ -212,7 +224,12 @@ fn routing() -> Value {
     })
 }
 
-fn outbound(tag: &str, node: Node, chained: bool) -> Result<Value> {
+fn outbound(
+    tag: &str,
+    node: Node,
+    chained: bool,
+    first_hop_interface: &impl Fn(IpAddr) -> Result<Option<String>>,
+) -> Result<Value> {
     let address = match (node.address.parse::<IpAddr>(), node.dial_ip) {
         (Ok(ip), None) if valid_ip(ip) => ip.to_string(),
         (Ok(ip), Some(bootstrap)) if ip == bootstrap && valid_ip(ip) => ip.to_string(),
@@ -316,10 +333,13 @@ fn outbound(tag: &str, node: Node, chained: bool) -> Result<Value> {
     add_security(&mut stream, security, &node.address)?;
     if chained {
         stream["sockopt"] = json!({"dialerProxy": "front"});
-    } else if supports_interface_binding(protocol)
-        && let Ok(ip) = address.parse()
-        && let Some(interface) = host_route::first_hop_interface(ip)?
+    } else if let Ok(ip) = address.parse()
+        && let Some(interface) = first_hop_interface(ip)?
     {
+        // Xray's Hysteria2 UDP socket can be dual-stack with only one family bound.
+        if !supports_interface_binding(protocol) {
+            return Err(Error::FirstHopBinding);
+        }
         stream["sockopt"] = json!({"interface": interface});
     }
     Ok(json!({
@@ -719,6 +739,56 @@ mod tests {
         json!({"listen_port": 10808, "exit": node(), "local_auth": {
             "username": "fixture-user", "password": "fixture-password"
         }})
+    }
+
+    #[test]
+    fn renders_ipv6_first_hop_only_with_a_safe_route() {
+        let mut val = request();
+        val["exit"]["address"] = json!("2001:4860:4860::8844");
+        let result = render_with_first_hop(serde_json::from_value(val.clone()).unwrap(), |_| {
+            Err(Error::FirstHopBinding)
+        });
+        assert!(
+            matches!(result, Err(Error::FirstHopBinding)),
+            "IPv6 route error was skipped"
+        );
+        let ordinary =
+            render_with_first_hop(serde_json::from_value(val).unwrap(), |_| Ok(None)).unwrap();
+        assert!(
+            ordinary["outbounds"][1]["streamSettings"]
+                .get("sockopt")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_hysteria_first_hop_when_route_requires_a_binding() {
+        let mut val = request();
+        val["exit"] = json!({
+            "address": "8.8.8.8", "port": 443, "protocol": "hysteria2", "password": "synthetic"
+        });
+        for chained in [false, true] {
+            let mut val = val.clone();
+            if chained {
+                val["front"] = val["exit"].clone();
+                val["exit"] = node();
+            }
+            let result =
+                render_with_first_hop(serde_json::from_value(val.clone()).unwrap(), |_| {
+                    Ok(Some("en7".into()))
+                });
+            assert!(
+                matches!(result, Err(Error::FirstHopBinding)),
+                "Hysteria2 route was skipped"
+            );
+            let ordinary =
+                render_with_first_hop(serde_json::from_value(val).unwrap(), |_| Ok(None)).unwrap();
+            assert!(
+                ordinary["outbounds"][if chained { 2 } else { 1 }]["streamSettings"]
+                    .get("sockopt")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

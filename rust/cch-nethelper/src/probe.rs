@@ -2,7 +2,8 @@ use std::{
     error::Error as _,
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -65,7 +66,7 @@ impl Lookup {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeRequest {
     /// Numeric SOCKS5 address. The lookup hostname is sent to SOCKS5 for resolution.
@@ -154,18 +155,58 @@ fn client(request: &ProbeRequest) -> Result<Client> {
 
 pub fn probe(request: &ProbeRequest) -> Result<ProbeResult> {
     let deadline = Instant::now() + probe_timeout(request, 20_000, 30_000)?;
-    std::thread::scope(|scope| {
-        let resolver = std::thread::Builder::new()
-            .spawn_scoped(scope, || dns_probe::check(request, deadline))
-            .map_err(|_| Error::Io)?;
-        let https = lookup(request, deadline);
-        let dns = resolver.join().map_err(|_| Error::Io)?;
-        match (https, dns) {
-            (Ok(result), dns) => dns.map(|()| result),
-            (Err(Error::UpstreamConnect), Err(Error::ProxyAuth)) => Err(Error::ProxyAuth),
-            (Err(error), _) => Err(error),
+    let request = Arc::new(request.clone());
+    let dns_request = Arc::clone(&request);
+    probe_checks(
+        move || lookup(&request, deadline),
+        move || dns_probe::check(&dns_request, deadline),
+    )
+}
+
+enum ProbeCheck {
+    Https(Result<ProbeResult>),
+    Dns(Result<()>),
+}
+
+fn probe_checks(
+    https: impl FnOnce() -> Result<ProbeResult> + Send + 'static,
+    dns: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<ProbeResult> {
+    let (sender, receiver) = mpsc::channel();
+    let dns_sender = sender.clone();
+    // Both checks have the same absolute deadline. A decisive failure can return
+    // while the other worker finishes within that deadline.
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = dns_sender.send(ProbeCheck::Dns(dns()));
+        })
+        .map_err(|_| Error::Io)?;
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(ProbeCheck::Https(https()));
+        })
+        .map_err(|_| Error::Io)?;
+
+    let first = match receiver.recv().map_err(|_| Error::Io)? {
+        ProbeCheck::Https(Err(
+            error @ (Error::TlsHandshake | Error::ProxyAuth | Error::DnsHijackFakeIp(_)),
+        ))
+        | ProbeCheck::Dns(Err(error @ (Error::ProxyAuth | Error::DnsHijackFakeIp(_)))) => {
+            return Err(error);
         }
-    })
+        first => first,
+    };
+    let second = receiver.recv().map_err(|_| Error::Io)?;
+    let (https, dns) = match (first, second) {
+        (ProbeCheck::Https(https), ProbeCheck::Dns(dns))
+        | (ProbeCheck::Dns(dns), ProbeCheck::Https(https)) => (https, dns),
+        _ => return Err(Error::Io),
+    };
+    match (https, dns) {
+        (Ok(result), dns) => dns.map(|()| result),
+        (Err(Error::UpstreamConnect), Err(Error::ProxyAuth)) => Err(Error::ProxyAuth),
+        (Err(error), _) => Err(error),
+    }
 }
 
 pub fn probe_exit(request: &ProbeRequest) -> Result<ProbeResult> {
@@ -295,8 +336,66 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        thread,
     };
+
+    #[test]
+    fn full_probe_returns_https_proxy_auth_while_dns_is_blocked() {
+        assert_fast_https_failure(Error::ProxyAuth);
+    }
+
+    #[test]
+    fn full_probe_returns_tls_failure_while_dns_is_blocked() {
+        assert_fast_https_failure(Error::TlsHandshake);
+    }
+
+    #[test]
+    fn full_probe_returns_fake_exit_ip_while_dns_is_blocked() {
+        assert_fast_https_failure(Error::DnsHijackFakeIp("198.18.0.1".parse().unwrap()));
+    }
+
+    fn assert_fast_https_failure(error: Error) {
+        let expected = error.code();
+        let (dns_started, https_wait) = mpsc::channel();
+        let (release_dns, dns_wait) = mpsc::channel();
+        let start = Instant::now();
+        let result = probe_checks(
+            move || {
+                https_wait.recv().unwrap();
+                thread::sleep(Duration::from_millis(50));
+                Err(error)
+            },
+            move || {
+                dns_started.send(()).unwrap();
+                let _ = dns_wait.recv_timeout(Duration::from_secs(5));
+                Err(Error::DnsProbe)
+            },
+        );
+        let elapsed = start.elapsed();
+        let _ = release_dns.send(());
+        assert_eq!(result.unwrap_err().code(), expected);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{expected} took {elapsed:?}"
+        );
+        eprintln!("{expected} returned in {elapsed:?}");
+    }
+
+    #[test]
+    fn upstream_connect_waits_for_dns_proxy_auth() {
+        let (https_started, dns_wait) = mpsc::channel();
+        let result = probe_checks(
+            move || {
+                https_started.send(()).unwrap();
+                Err(Error::UpstreamConnect)
+            },
+            move || {
+                dns_wait.recv().unwrap();
+                thread::sleep(Duration::from_millis(50));
+                Err(Error::ProxyAuth)
+            },
+        );
+        assert!(matches!(result, Err(Error::ProxyAuth)), "{result:?}");
+    }
 
     fn dns_peer(proxy: &TcpListener, fake: Option<IpAddr>, authenticate: bool) {
         let (mut client, _) = proxy.accept().unwrap();
@@ -451,6 +550,8 @@ mod tests {
             "192.168.10.1",
             "fd00::1234",
             "::ffff:198.18.1.1",
+            "64:ff9b::198.18.0.1",
+            "2001:db8::1",
         ] {
             let addr = addr.parse::<IpAddr>().unwrap();
             let proxy = TcpListener::bind("127.0.0.1:0").unwrap();

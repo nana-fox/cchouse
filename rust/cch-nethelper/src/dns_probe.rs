@@ -50,23 +50,36 @@ pub(crate) fn check(request: &ProbeRequest, deadline: Instant) -> Result<()> {
 }
 
 pub(crate) fn check_address(address: IpAddr) -> Result<()> {
-    let restricted = match address {
-        IpAddr::V4(ip) => cch_gateway::is_reserved_ipv4(ip),
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(cch_gateway::is_reserved_ipv4)
-        }
-    };
-    if restricted {
+    if is_reserved_address(address) {
         return Err(Error::DnsHijackFakeIp(address));
     }
     Ok(())
+}
+
+pub(crate) fn is_reserved_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => cch_gateway::is_reserved_ipv4(ip),
+        IpAddr::V6(ip) => match ip.segments() {
+            // NAT64 well-known prefix. Apply the IPv4 policy to the embedded address.
+            [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
+                cch_gateway::is_reserved_ipv4(Ipv4Addr::from_bits(ip.to_bits() as u32))
+            }
+            [0x64, 0xff9b, 1, ..] // local-use NAT64
+            | [0x2001, 0x0db8, ..] | [0x3fff, 0..=0x0fff, ..] // documentation
+            | [0x2001, 2, 0, ..] // benchmarking
+            | [0x100, 0, 0, 0, ..] // discard-only
+            | [0xfec0..=0xfeff, ..] // deprecated site-local
+            | [0x2002, ..] => true, // 6to4
+            _ => {
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.to_ipv4_mapped().is_some_and(cch_gateway::is_reserved_ipv4)
+            }
+        },
+    }
 }
 
 fn tunnel(request: &ProbeRequest, deadline: Instant) -> Result<DeadlineStream> {
@@ -188,5 +201,46 @@ impl Write for DeadlineStream {
 
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_reserved_ipv6_prefixes_and_reserved_nat64_targets() {
+        let missed: Vec<_> = [
+            "64:ff9b::198.18.0.1",
+            "64:ff9b:1::1",
+            "2001:db8::1",
+            "3fff:fff:ffff::1",
+            "2001:2:0:ffff::1",
+            "100::ffff:ffff:ffff:ffff",
+            "fec0::1",
+            "feff::1",
+            "2002:808:808::1",
+        ]
+        .into_iter()
+        .filter(|address| {
+            let ip = address.parse().unwrap();
+            !matches!(check_address(ip), Err(Error::DnsHijackFakeIp(found)) if found == ip)
+        })
+        .collect();
+        assert!(
+            missed.is_empty(),
+            "missed reserved IPv6 addresses: {missed:?}"
+        );
+        for address in [
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:2::1",
+            "2001:db9::1",
+            "3fff:1000::1",
+            "2001:2:1::1",
+            "100:0:0:2::1",
+            "2003::1",
+        ] {
+            assert!(check_address(address.parse().unwrap()).is_ok(), "{address}");
+        }
     }
 }
