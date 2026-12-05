@@ -1,5 +1,4 @@
 import CCHCore
-import Darwin
 import Foundation
 import Virtualization
 
@@ -12,8 +11,12 @@ final class GuestExec {
         var errorDescription: String? { description }
     }
 
-    private var conn: VZVirtioSocketConnection?
+    /// Closes the adopted connection; only called by `end()`.
+    private var release: (() -> Void)?
     private var handle: FileHandle?
+    /// Own writer per exec: cancelled and drained before `release`, so the OPEN frame can never
+    /// land on a reused fd number (#121).
+    private var writer: SerialFDWriter?
     private var decoder = PTYFrameDecoder()
     private var done: ((Result<Int, Error>) -> Void)?
     /// Keeps each running exec alive until it reports.
@@ -44,11 +47,7 @@ final class GuestExec {
 
     private func start(_ vm: VZVirtualMachine, cmd: [String], timeout: TimeInterval,
                        _ done: @escaping (Result<Int, Error>) -> Void) {
-        self.done = done
-        Self.live[ObjectIdentifier(self)] = self
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.end(.failure(ExecError("账号环境命令超时")))
-        }
+        begin(timeout: timeout, done)
         Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 240) { [weak self] r in
             guard let self, self.done != nil else {
                 if case .success(let c) = r { c.close() }
@@ -61,13 +60,27 @@ final class GuestExec {
         }
     }
 
+    /// Arms the timeout and keeps `self` alive until it reports. Internal for tests.
+    func begin(timeout: TimeInterval, _ done: @escaping (Result<Int, Error>) -> Void) {
+        self.done = done
+        Self.live[ObjectIdentifier(self)] = self
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.end(.failure(ExecError("账号环境命令超时")))
+        }
+    }
+
     func cancel() {
         end(.failure(CancellationError()))
     }
 
     private func attach(_ c: VZVirtioSocketConnection, cmd: [String]) {
-        conn = c
-        let h = FileHandle(fileDescriptor: c.fileDescriptor, closeOnDealloc: false)
+        attach(fd: c.fileDescriptor, cmd: cmd) { c.close() }
+    }
+
+    /// Adopts a connected PTY fd; `release` closes it. Internal so tests can play the guest.
+    func attach(fd: Int32, cmd: [String], release: @escaping () -> Void) {
+        self.release = release
+        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         handle = h
         h.readabilityHandler = { [weak self] h in
             let data = h.availableData
@@ -75,23 +88,10 @@ final class GuestExec {
             DispatchQueue.main.async { self?.received(data) }
         }
         let frame = PTYFrame.open(cols: 200, rows: 50, cwd: nil, cmd: cmd).encoded()
-        let fd = c.fileDescriptor // `c` stays open (self.conn) until end()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = frame.withUnsafeBytes { raw -> Bool in
-                var off = 0
-                while off < raw.count {
-                    let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
-                    if n <= 0 {
-                        if n < 0 && errno == EINTR { continue }
-                        return false
-                    }
-                    off += n
-                }
-                return true
-            }
-            if !ok {
-                DispatchQueue.main.async { self?.end(.failure(ExecError("无法向账号环境发送命令"))) }
-            }
+        let w = SerialFDWriter(fd: fd, generation: 1, label: "cchouse.exec.write")
+        writer = w
+        w.write(frame) { [weak self] in
+            DispatchQueue.main.async { self?.end(.failure(ExecError("无法向账号环境发送命令"))) }
         }
     }
 
@@ -114,9 +114,13 @@ final class GuestExec {
     private func end(_ r: Result<Int, Error>) {
         guard let d = done else { return }
         done = nil
+        // Stop reading → cancel and drain the write → release the fd (same order as GuestChannel).
         handle?.readabilityHandler = nil
-        conn?.close()
-        conn = nil
+        handle = nil
+        writer?.cancelAndDrain()
+        writer = nil
+        release?()
+        release = nil
         Self.live[ObjectIdentifier(self)] = nil
         d(r)
     }
