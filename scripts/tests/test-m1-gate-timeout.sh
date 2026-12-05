@@ -24,7 +24,7 @@ def kill_fixture_group(pid):
     return True
 
 
-def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline=12):
+def run_fixture(name, commands, *, limit, deadline):
     started = time.monotonic()
     child = subprocess.Popen(
         ["/bin/bash", "-c", "set -uo pipefail\n" + sys.argv[1] + "\n" + commands],
@@ -46,11 +46,16 @@ def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline
         raise SystemExit(f"FAIL: {name} took {elapsed:.3f}s (expected < {limit}s)")
     if leaked:
         raise SystemExit(f"FAIL: {name} left processes in its fixture group")
-    if output != stdout or child.returncode != status or (stderr is not None and errors != stderr):
+    return output, errors, child.returncode, elapsed
+
+
+def run_case(name, commands, *, stdout, status=0, stderr=None, limit=2, deadline=12):
+    output, errors, returncode, elapsed = run_fixture(name, commands, limit=limit, deadline=deadline)
+    if output != stdout or returncode != status or (stderr is not None and errors != stderr):
         raise SystemExit(
-            f"FAIL: {name} returned {child.returncode}, stdout={output!r}, stderr={errors!r}"
+            f"FAIL: {name} returned {returncode}, stdout={output!r}, stderr={errors!r}"
         )
-    print(f"PASS: {name} ({elapsed:.3f}s, status {child.returncode}, no residual processes)")
+    print(f"PASS: {name} ({elapsed:.3f}s, status {returncode}, no residual processes)")
 
 
 run_case(
@@ -89,4 +94,28 @@ done
     limit=20,
     deadline=20,
 )
+
+pipeline = r'''
+export LC_ALL=C
+TIMEFORMAT='%R'
+for ((i = 0; i < 25; i++)); do
+  { time n=$(timeout_run 3 printf 'a\nb\n' | wc -l | tr -d ' ') 2>&3; } 3>&2 2>&1 || exit "$?"
+  if [ "$n" != 2 ]; then
+    printf 'iteration %s returned %s instead of 2\n' "$((i + 1))" "$n" >&2
+    exit 1
+  fi
+done
+'''
+max_elapsed = 0.0
+for batch in range(1, 21):
+    name = f"pipeline command substitution batch {batch}"
+    # Check each process group before even its earliest 3s timer could expire.
+    output, errors, returncode, _ = run_fixture(name, pipeline, limit=2.5, deadline=12)
+    if returncode or errors:
+        raise SystemExit(f"FAIL: {name} returned {returncode}, stderr={errors!r}")
+    timings = [float(line) for line in output.splitlines()]
+    if len(timings) != 25 or max(timings) >= 1.5:
+        raise SystemExit(f"FAIL: {name} expected 25 timings under 1.5s, got {timings}")
+    max_elapsed = max(max_elapsed, max(timings))
+print(f"PASS: 500 pipeline command substitutions (max {max_elapsed:.3f}s, no residual processes)")
 PY
