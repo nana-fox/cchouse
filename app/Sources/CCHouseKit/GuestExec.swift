@@ -13,7 +13,7 @@ final class GuestExec {
 
     /// Closes the adopted connection; only called by `end()`.
     private var release: (() -> Void)?
-    private var handle: FileHandle?
+    private var reader: FDReadSource?
     /// Own writer per exec: cancelled and drained before `release`, so the OPEN frame can never
     /// land on a reused fd number (#121).
     private var writer: SerialFDWriter?
@@ -80,13 +80,11 @@ final class GuestExec {
     /// Adopts a connected PTY fd; `release` closes it. Internal so tests can play the guest.
     func attach(fd: Int32, cmd: [String], release: @escaping () -> Void) {
         self.release = release
-        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        handle = h
-        h.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            if data.isEmpty { h.readabilityHandler = nil }
+        reader = FDReadSource(fd: fd, label: "cchouse.exec.read", onData: { [weak self] data in
             DispatchQueue.main.async { self?.received(data) }
-        }
+        }, onEnd: { [weak self] in
+            DispatchQueue.main.async { self?.received(Data()) }
+        })
         let frame = PTYFrame.open(cols: 200, rows: 50, cwd: nil, cmd: cmd).encoded()
         let w = SerialFDWriter(fd: fd, generation: 1, label: "cchouse.exec.write")
         writer = w
@@ -114,9 +112,10 @@ final class GuestExec {
     private func end(_ r: Result<Int, Error>) {
         guard let d = done else { return }
         done = nil
-        // Stop reading → cancel and drain the write → release the fd (same order as GuestChannel).
-        handle?.readabilityHandler = nil
-        handle = nil
+        // Stop reading (wait for the source to unregister) → cancel and drain the write → release
+        // the fd (same order as GuestChannel).
+        reader?.cancelAndWait()
+        reader = nil
         writer?.cancelAndDrain()
         writer = nil
         release?()

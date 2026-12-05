@@ -6,6 +6,7 @@ import Virtualization
 
 /// The built-in terminal tab: SwiftTerm ↔ vsock 1025 PTY frames. One live session per account;
 /// the view persists across tab switches.
+@MainActor
 final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     @Published private(set) var isLive = false
     @Published private(set) var connecting = false
@@ -14,24 +15,30 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// Same color as the terminal tab's chrome (Tabs.swift `Color(hex: 0x13161D)`, sRGB) so no seam shows.
     static let background = NSColor(srgbRed: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1D / 255.0, alpha: 1)
 
-    /// One PTY connection's plumbing. The read handle is *owned* here: a FileHandle that only lives in a
-    /// local variable is released when `adopt` returns, its readability source goes with it, and the
-    /// terminal never receives a byte (the "white cursor, no prompt" bug). Writes go through a
-    /// per-connection `SerialFDWriter` that is cancelled and drained before the fd is released.
+    /// One PTY connection's plumbing. The reader is *owned* here: a reader that only lives in a local
+    /// variable of `adopt` would be released on return and the terminal would never receive a byte
+    /// (the "white cursor, no prompt" bug). Writes go through a per-connection `SerialFDWriter`.
+    /// Teardown order (#111): stop the read source and wait for it to unregister → cancel and drain
+    /// writes → release the fd, exactly once.
     final class Link {
-        let readHandle: FileHandle
+        let generation: Int
         let writer: SerialFDWriter
+        private let reader: FDReadSource
         private let owner: AnyObject?
         private let release: () -> Void
-        init(fd: Int32, generation: Int, owner: AnyObject?, release: @escaping () -> Void) {
-            readHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        private var tornDown = false
+        init(fd: Int32, generation: Int, owner: AnyObject?, release: @escaping () -> Void,
+             onData: @escaping @Sendable (Data) -> Void, onEnd: @escaping @Sendable () -> Void) {
+            self.generation = generation
             writer = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.pty.write")
+            reader = FDReadSource(fd: fd, label: "cchouse.pty.read.\(generation)", onData: onData, onEnd: onEnd)
             self.owner = owner
             self.release = release
         }
-        /// Stop reading → cancel and drain writes → release the fd (in that order, like GuestChannel).
         func tearDown() {
-            readHandle.readabilityHandler = nil
+            guard !tornDown else { return }
+            tornDown = true
+            reader.cancelAndWait()
             writer.cancelAndDrain()
             release()
         }
@@ -88,27 +95,30 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     func adopt(fd: Int32, owner: AnyObject?, release: @escaping () -> Void, cwd: String?) {
         link?.tearDown() // never two live connections
         generation += 1
-        let l = Link(fd: fd, generation: generation, owner: owner, release: release)
+        let gen = generation
+        let l = Link(fd: fd, generation: gen, owner: owner, release: release, onData: { [weak self] data in
+            DispatchQueue.main.async { self?.received(data, generation: gen) }
+        }, onEnd: { [weak self] in
+            DispatchQueue.main.async { self?.received(nil, generation: gen) }
+        })
         link = l
         decoder = PTYFrameDecoder()
         isLive = true
-        l.readHandle.readabilityHandler = { [weak self, weak l] h in
-            let data = h.availableData
-            if data.isEmpty { h.readabilityHandler = nil } // stop the EOF event flood
-            DispatchQueue.main.async {
-                guard let self, let l, self.link === l else { return }
-                if data.isEmpty { self.ended(code: nil); return }
-                do {
-                    for f in try self.decoder.feed(data) { self.handle(f) }
-                } catch {
-                    self.ended(code: nil)
-                }
-            }
-        }
         write(.open(cols: size.cols, rows: size.rows, cwd: cwd, cmd: []))
         if let pending = pendingInput {
             pendingInput = nil
             write(.data(pending)) // the PTY buffers it until the shell reads its first line
+        }
+    }
+
+    /// Bytes from link `generation`'s reader; `nil` is EOF or a read error. Stale links are ignored.
+    private func received(_ data: Data?, generation gen: Int) {
+        guard self.link?.generation == gen else { return }
+        guard let data else { return ended(code: nil) }
+        do {
+            for f in try self.decoder.feed(data) { self.handle(f) }
+        } catch {
+            ended(code: nil)
         }
     }
 
@@ -167,9 +177,10 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private func write(_ frame: PTYFrame) {
         guard runtime?.lifecycleRefusal == nil else { return }
         guard let l = link else { return }
-        l.writer.write(frame.encoded()) { [weak self, weak l] in
+        let gen = l.generation
+        l.writer.write(frame.encoded()) { [weak self] in
             DispatchQueue.main.async {
-                guard let self, let l, self.link === l else { return }
+                guard let self, self.link?.generation == gen else { return }
                 self.ended(code: nil) // peer gone: show it instead of typing into the void
             }
         }
