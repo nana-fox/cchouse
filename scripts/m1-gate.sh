@@ -470,7 +470,8 @@ seed_account() { # seed_account ACCT MODE (clone of the temporary base)
 }
 
 prepare_host_claude() {
-  local base="$1" prep_home="$WORK/cache-prep-home" version started="$SECONDS"
+  local base="$1" prep_home="$WORK/cache-prep-home" version started="$SECONDS" failure
+  mkdir -p "$prep_home" || return 1
   if [ -n "$base" ]; then seed_base "$base" "$prep_home" || return 1; fi
   if [ -n "${CCH_GATE_DL_CACHE:-}" ]; then
     local cache file
@@ -489,6 +490,12 @@ prepare_host_claude() {
     "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
   APP_PID=$!
   while [ ! -s "$prep_home/claude-bin/current" ] || [ ! -s "$prep_home/base/manifest.json" ]; do
+    # Same fast-fail as release-smoke.sh: the app reports and keeps running after a failed preparation.
+    if failure="$(grep -m1 'cchouse: runtime preparation failed:' "$WORK/claude-prep.out" 2>/dev/null)"; then
+      stop_gate_app
+      printf 'm1-gate: %s\n' "${failure#*cchouse: }" >&2
+      return 1
+    fi
     if ! kill -0 "$APP_PID" 2>/dev/null || (( SECONDS - started >= 1800 )); then
       stop_gate_app
       return 1

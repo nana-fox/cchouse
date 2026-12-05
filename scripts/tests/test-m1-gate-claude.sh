@@ -121,4 +121,21 @@ for scenario in normal wrong_code writable wrong_version wrong_cwd; do
       ;;
   esac
 done
-printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, stubbed cwd probe and read-only mount\n'
+
+# A failed runtime preparation leaves the app running; the gate must stop it at once, not wait 1800s.
+WORK="$work/failing"
+APP="$work/failing-app"
+mkdir -p "$WORK" "$APP/Contents/MacOS"
+printf '%s\n' '#!/usr/bin/env bash' '[ -d "$CCHOUSE_HOME" ] || exit 3' \
+  'echo "cchouse: runtime preparation failed: 运行环境暂存目录无效"' 'exec sleep 600' \
+  > "$APP/Contents/MacOS/cchouse"
+chmod +x "$APP/Contents/MacOS/cchouse"
+stop_gate_app() { kill -KILL "$APP_PID" 2>/dev/null; wait "$APP_PID" 2>/dev/null || true; APP_PID=""; }
+started="$SECONDS"
+if prepare_host_claude "" > /dev/null 2> "$work/prep.err"; then
+  echo 'RED: gate accepted a failed runtime preparation' >&2; exit 1
+fi
+(( SECONDS - started < 30 )) || { echo 'RED: gate did not fail fast on runtime preparation failure' >&2; exit 1; }
+grep -qx 'm1-gate: runtime preparation failed: 运行环境暂存目录无效' "$work/prep.err" ||
+  { echo 'RED: gate did not report the preparation failure' >&2; exit 1; }
+printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, stubbed cwd probe, read-only mount and preparation fast-fail\n'

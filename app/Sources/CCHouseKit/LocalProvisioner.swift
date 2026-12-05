@@ -289,15 +289,44 @@ struct LocalProvisioner: LocalProvisionerProtocol {
 }
 
 extension CCHPaths {
+    /// Lexical checks only, plus `realpath` on what exists: Foundation's `standardizedFileURL` and
+    /// `resolvingSymlinksInPath()` rewrite `/private/tmp` to `/tmp` only once a path exists, so their answer
+    /// flipped after the staging directory was created (#131). The parent must be spelled as `runDir` or as
+    /// its real path (`contentsOfDirectory` returns `/private/tmp/…` even for a `/tmp/…` root).
     func isBaseStagingDirectory(_ directory: URL) -> Bool {
-        let dir = directory.standardizedFileURL
-        let name = dir.lastPathComponent
-        return directory.path == dir.path
-            && name.hasPrefix(BaseManifest.stagingPrefix)
-            && UUID(uuidString: String(name.dropFirst(BaseManifest.stagingPrefix.count))) != nil
-            && dir.deletingLastPathComponent().path == runDir.path
-            && dir.deletingLastPathComponent().resolvingSymlinksInPath().path
-                == root.resolvingSymlinksInPath().appendingPathComponent("run").path
+        let parent = directory.deletingLastPathComponent()
+        let name = directory.lastPathComponent
+        guard !directory.pathComponents.contains(where: { $0 == "." || $0 == ".." }),
+              name.hasPrefix(BaseManifest.stagingPrefix),
+              UUID(uuidString: String(name.dropFirst(BaseManifest.stagingPrefix.count))) != nil,
+              let realRoot = Self.realPath(root) else { return false }
+        let realRun = realRoot + "/run"
+        var status = stat()
+        let missing = lstat(directory.path, &status) != 0
+        guard missing ? errno == ENOENT : status.st_mode & S_IFMT == S_IFDIR else { return false }
+        return (parent.path == runDir.path || parent.path == realRun)
+            && Self.realPath(directory) == realRun + "/" + name
+    }
+
+    /// `realpath` of the deepest existing ancestor with the missing tail appended, or nil when a component
+    /// can't be walked: each skipped one must be absent (`ENOENT`), not a dangling symlink, a file in the
+    /// way (`ENOTDIR`) or unsearchable (`EACCES`). Callers reject `.`/`..`.
+    private static func realPath(_ url: URL) -> String? {
+        var tail: [String] = []
+        var current = url.path
+        while true {
+            if let resolved = realpath(current, nil) {
+                defer { free(resolved) }
+                return ([String(cString: resolved)] + tail.reversed()).joined(separator: "/")
+                    .replacingOccurrences(of: "//", with: "/")
+            }
+            var status = stat()
+            guard lstat(current, &status) != 0, errno == ENOENT else { return nil }
+            let next = (current as NSString).deletingLastPathComponent
+            guard next != current else { return nil }
+            tail.append((current as NSString).lastPathComponent)
+            current = next
+        }
     }
 }
 
