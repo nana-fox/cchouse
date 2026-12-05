@@ -1,4 +1,5 @@
 import CCHCore
+import CCHGateway
 import Darwin
 import XCTest
 @testable import CCHouseKit
@@ -236,15 +237,19 @@ final class XrayRevocationTests: XCTestCase {
     }
 }
 
-/// Probe for #122 item 2. In production a host path change goes NWPathMonitor queue →
-/// `DispatchQueue.main.async` → `HostNetworkWatcher.observe` → `AccountRuntime.hostNetworkInvalidated`,
-/// which advances the NetGate generation (revoking the old authorization) and only then queues
-/// `gateway.pause()` asynchronously on the gateway queue. The probe's end point is that NetGate
-/// generation change; the fixture has no gateway, so `pause()` itself is not timed. The monitor's
-/// handler cannot be injected, so the probe posts to the main queue the same way itself.
+/// #135 (from the #122 item 2 probe). A host path change goes NWPathMonitor queue →
+/// `HostNetworkWatcher.handlePathUpdate` → watcher queue → `HostRevocationHandle.hostPathChanged`,
+/// which advances the NetGate generation and queues `gateway.pause()` without waiting for the main
+/// actor. Before the fix the revocation waited behind a blocked main thread (measured 2.006–2.011 s
+/// with the main actor blocked 2 s); every probe here blocks it 2 s and requires < 500 ms.
 @MainActor
 final class HostRevocationMainActorProbeTests: XCTestCase {
-    private func fixture() throws -> (AccountRuntime, NetGate, AccountStore) {
+    typealias Signature = NetworkChangeFilter.Signature
+    private let wifi = Signature(satisfied: true, interfaces: ["en0"])
+    private let wired = Signature(satisfied: true, interfaces: ["en7"])
+    private let offline = Signature(satisfied: false, interfaces: [])
+
+    private func fixture() throws -> (AccountRuntime, NetGate, AccountStore, UUID) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-xray-probe-\(UUID().uuidString)")
         try DataLayout.prepare(root)
         let store = AccountStore(paths: CCHPaths(root: root))
@@ -258,51 +263,373 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         let runtime = AccountRuntime(config: config, store: store, netGate: gate)
         let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
         runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
-        runtime.gatewayDidArm(4, generation: gate.current)
-        runtime.gatewayStateChanged(.connected, epoch: 4, instance: instance)
-        return (runtime, gate, store)
+        connect(runtime, gate, epoch: 4, instance: instance)
+        return (runtime, gate, store, instance)
     }
 
-    /// Measured on Apple Silicon (2026-12): with the main actor blocked for 2 s the NetGate revocation
-    /// lands ≈2000 ms after the path change (CI ≈2.2 s), past the ≤1 s floor. This records today's
-    /// behaviour as evidence for the Phase 2 narrow fix (revoke off the main actor); that fix must flip
-    /// this bound and should drive the production event entry instead of this hand-made post.
-    func testHostRevocationWaitsForBlockedMainActor() throws {
-        let (runtime, gate, store) = try fixture()
-        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
-        XCTAssertTrue(runtime.netConnected)
-        let watcher = HostNetworkWatcher(pathActions: .init(
-            invalidate: { runtime.hostNetworkInvalidated($0) }, recover: { _ in }))
-        defer { watcher.stop() }
-        watcher.observe(.init(satisfied: true, interfaces: ["en0"]))
-        let armed = gate.current
+    private func connect(_ runtime: AccountRuntime, _ gate: NetGate, epoch: UInt64, instance: UUID) {
+        runtime.gatewayDidArm(epoch, generation: gate.current)
+        runtime.gatewayStateChanged(.connected, epoch: epoch, instance: instance)
+    }
 
-        // Handshake: the observer starts polling only once the event is timestamped and enqueued, and
-        // both happen on the main thread immediately before it blocks, so scheduling jitter cannot
-        // shift the start point. The observer gives up after an explicit deadline.
-        let enqueued = DispatchSemaphore(value: 0)
+    /// The production wiring (AppModel): revoke on the watcher queue, reconcile on the main actor.
+    private func watcher(_ runtime: AccountRuntime, debounce: TimeInterval = 2,
+                         recover: @escaping @MainActor () -> Void = {}) -> HostNetworkWatcher {
+        HostNetworkWatcher(debounce: debounce, pathChanged: { [handle = runtime.hostRevocation] in
+            handle.hostPathChanged($0)
+        }, pathActions: .init(invalidate: { runtime.hostNetworkInvalidated($0) },
+                              restored: { runtime.hostNetworkRestored($0) },
+                              recoverAtEpoch: { _, epoch in
+                                  runtime.hostNetworkRecovered(hostEpoch: epoch)
+                                  recover()
+                              }))
+    }
+
+    /// Runs `deliver` (the path updates) while the main thread is blocked for 2 s and returns how long
+    /// `revoked` took to become true, polled off the main thread.
+    private func latencyWithMainBlocked(deliver: @escaping @Sendable () -> Void,
+                                        revoked: @escaping @Sendable () -> Bool) throws -> Duration {
+        // Handshake: the observer starts polling only once the event is timestamped and delivered on
+        // the main thread immediately before it blocks, so scheduling jitter cannot shift the start
+        // point. The observer gives up after an explicit deadline.
+        let delivered = DispatchSemaphore(value: 0)
         let observed = expectation(description: "observer finished")
         let lock = NSLock()
         var changed: ContinuousClock.Instant?
         var latency: Duration?
         DispatchQueue.global().async {
-            enqueued.wait()
+            delivered.wait()
             guard let start = lock.withLock({ changed }) else { return observed.fulfill() }
             let deadline = start + .seconds(5)
-            while gate.current == armed && ContinuousClock.now < deadline { usleep(1_000) }
-            if gate.current != armed { lock.withLock { latency = .now - start } }
+            while !revoked() && ContinuousClock.now < deadline { usleep(1_000) }
+            if revoked() { lock.withLock { latency = .now - start } }
             observed.fulfill()
         }
-        let deliver = { watcher.observe(.init(satisfied: true, interfaces: ["en7"])) }
         lock.withLock { changed = .now }
-        DispatchQueue.main.async { MainActor.assumeIsolated { deliver() } } // as pathUpdateHandler does
-        enqueued.signal()
+        deliver()
+        delivered.signal()
         Thread.sleep(forTimeInterval: 2) // the main actor is stuck (e.g. a long synchronous UI or I/O step)
         wait(for: [observed], timeout: 6)
-
-        let measured = try XCTUnwrap(lock.withLock { latency }, "NetGate was not revoked within 5 s")
-        print("HostRevocationMainActorProbeTests: path change → NetGate revoke took \(measured) with main blocked 2 s")
-        XCTAssertFalse(runtime.netConnected)
-        XCTAssertGreaterThan(measured, .seconds(1), "Revocation no longer waits for the main actor: update this probe")
+        return try XCTUnwrap(lock.withLock { latency }, "not revoked within 5 s")
     }
+
+    func testHostRevocationWaitsForBlockedMainActor() throws {
+        let (runtime, gate, store, _) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        XCTAssertTrue(runtime.netConnected)
+        let watcher = watcher(runtime)
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        let armed = gate.current
+
+        let wired = wired
+        let measured = try latencyWithMainBlocked(deliver: { watcher.handlePathUpdate(wired) },
+                                                  revoked: { gate.current != armed })
+        print("HostRevocationMainActorProbeTests: path change → NetGate revoke took \(measured) with main blocked 2 s")
+        XCTAssertLessThan(measured, .milliseconds(500), "Host revocation waited for the blocked main actor")
+        XCTAssertEqual(gate.current, armed + 1)
+        XCTAssertThrowsError(try gate.admit(armed))
+        let settled = expectation(description: "main actor reconciled")
+        DispatchQueue.main.async { settled.fulfill() }
+        wait(for: [settled], timeout: 1)
+        XCTAssertFalse(runtime.netConnected)
+        XCTAssertEqual(gate.current, armed + 1, "the main actor must not revoke a second time")
+    }
+
+    /// Real libcch_gateway.a: the gateway is armed at a SOCKS5 listener that accepts but never answers,
+    /// so its admission probe holds upstream connections open. The host revocation's `pause()` must
+    /// cancel them (the listener sees them closed) within 500 ms although the main actor is blocked.
+    func testRealGatewayPausesOffMainActor() throws {
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { close(listener) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &addr) { ptr in
+            try ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                XCTAssertEqual(Darwin.bind(listener, $0, len), 0)
+                XCTAssertEqual(getsockname(listener, $0, &len), 0)
+                guard listen(listener, 8) == 0 else { throw POSIXError(.EADDRINUSE) }
+            }
+        }
+        let port = UInt16(bigEndian: addr.sin_port)
+
+        let gate = NetGate()
+        gate.open()
+        let handle = HostRevocationHandle(netGate: gate)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "probe.gateway.callbacks")) { _, _ in }
+        defer { handle.gatewayQueue.sync { gw.stop() } }
+        handle.publish(armed: true, gateway: gw)
+        try handle.gatewayQueue.sync { _ = try gw.setProxy(ipv4: "127.0.0.1", port: port, user: nil, pass: nil) }
+        let upstream = accept(listener, nil, nil)
+        XCTAssertGreaterThanOrEqual(upstream, 0, "the admission probe never reached the upstream")
+        defer { close(upstream) }
+        var timeout = timeval(tv_sec: 0, tv_usec: 1_000)
+        setsockopt(upstream, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        // Drain the SOCKS5 greeting; the probe now waits for a reply that never comes.
+        var buf = [UInt8](repeating: 0, count: 64)
+        let closed = NSLock()
+        let upstreamClosed: @Sendable () -> Bool = {
+            // Only the observer polls after the greeting; the lock keeps reads ordered with it.
+            closed.withLock {
+                var byte = [UInt8](repeating: 0, count: 64)
+                let n = recv(upstream, &byte, byte.count, 0)
+                return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            }
+        }
+        _ = recv(upstream, &buf, buf.count, 0)
+        // Control: without a host change the probe keeps its upstream connection open.
+        let control = ContinuousClock.now + .milliseconds(300)
+        while ContinuousClock.now < control {
+            XCTAssertFalse(upstreamClosed(), "the probe connection closed before the host change")
+            usleep(10_000)
+        }
+
+        let watcher = HostNetworkWatcher(pathChanged: { handle.hostPathChanged($0) },
+                                         pathActions: .init(invalidate: { _ in }, recover: { _ in }))
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        let wired = wired
+        let measured = try latencyWithMainBlocked(deliver: { watcher.handlePathUpdate(wired) },
+                                                  revoked: upstreamClosed)
+        print("HostRevocationMainActorProbeTests: path change → real gateway pause closed the upstream in \(measured) with main blocked 2 s")
+        XCTAssertLessThan(measured, .milliseconds(500), "the real gateway pause waited for the blocked main actor")
+        XCTAssertNotEqual(gate.current, 1)
+    }
+
+    /// `en0 → en7 → lost`: one revocation only, and the en7 recovery that fired on the watcher queue
+    /// while the main actor was blocked is superseded by the loss.
+    func testSwitchThenLossRevokesOnceAndCancelsRecovery() throws {
+        let (runtime, gate, store, _) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        let recovery = expectation(description: "the switched path must not recover after the loss")
+        recovery.isInverted = true
+        let watcher = watcher(runtime, debounce: 0.05) { recovery.fulfill() }
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        let armed = gate.current
+
+        let (wired, offline) = (wired, offline)
+        let measured = try latencyWithMainBlocked(deliver: {
+            DispatchQueue.global().async {
+                watcher.handlePathUpdate(wired)
+                usleep(200_000) // past the debounce: the en7 recovery is already queued for the main actor
+                watcher.handlePathUpdate(offline)
+            }
+        }, revoked: { gate.current != armed })
+        print("HostRevocationMainActorProbeTests: switch then loss revoked in \(measured) with main blocked 2 s")
+        XCTAssertLessThan(measured, .milliseconds(500))
+        wait(for: [recovery], timeout: 0.3)
+        XCTAssertEqual(gate.current, armed + 1, "the loss must not advance the gate a second time")
+        XCTAssertFalse(runtime.netConnected)
+        runtime.reconnectNow()
+        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true, "the loss must still be pending")
+    }
+
+    /// A manual retry during the debounce ends the outage; the next host change must revoke again
+    /// immediately.
+    func testManualRetryRearmsHostRevocation() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        let watcher = watcher(runtime)
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        let first = gate.current
+        let wired = wired
+        let firstLatency = try latencyWithMainBlocked(deliver: { watcher.handlePathUpdate(wired) },
+                                                      revoked: { gate.current != first })
+        XCTAssertLessThan(firstLatency, .milliseconds(500))
+        let settled = expectation(description: "main actor reconciled")
+        DispatchQueue.main.async { settled.fulfill() }
+        wait(for: [settled], timeout: 1)
+        XCTAssertFalse(runtime.netConnected)
+
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 1, "the manual retry reached node selection")
+        connect(runtime, gate, epoch: 8, instance: instance)
+        XCTAssertTrue(runtime.netConnected)
+        let rearmed = gate.current
+
+        let wifi = wifi
+        let measured = try latencyWithMainBlocked(deliver: { watcher.handlePathUpdate(wifi) },
+                                                  revoked: { gate.current != rearmed })
+        print("HostRevocationMainActorProbeTests: change after a manual retry revoked in \(measured) with main blocked 2 s")
+        XCTAssertLessThan(measured, .milliseconds(500), "the outage latch survived the manual retry")
+    }
+
+    /// P1 (Codex round 1): the recovery passed the watcher's main-actor check, then the loss was
+    /// classified before the runtime acted on it. The stale recovery must neither end the outage nor
+    /// take a new connection generation.
+    func testStaleRecoveryAfterLossIsRejected() throws {
+        let (runtime, gate, store, _) = try fixture()
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "probe.stale.callbacks")) { _, _ in }
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        runtime.attachGatewayForTesting(gw)
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        let offline = offline
+        let recovered = expectation(description: "recovery reached the runtime")
+        var box: HostNetworkWatcher?
+        let handle = runtime.hostRevocation
+        let watcher = HostNetworkWatcher(debounce: 0.05, pathChanged: { handle.hostPathChanged($0) },
+                                         pathActions: .init(invalidate: { runtime.hostNetworkInvalidated($0) },
+                                                            recoverAtEpoch: { _, epoch in
+            // The loss lands on the watcher queue between the watcher's check and the runtime.
+            box?.handlePathUpdate(offline)
+            waitForHostEpoch(handle, after: epoch)
+            runtime.hostNetworkRecovered(hostEpoch: epoch)
+            recovered.fulfill()
+        }))
+        box = watcher
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        watcher.observe(wired)
+        let revoked = gate.current
+        wait(for: [recovered], timeout: 2)
+        XCTAssertEqual(gate.current, revoked, "the stale recovery took a new connection generation")
+        XCTAssertNil(runtime.networkRetrySecret(userInitiated: false), "the stale recovery ended the outage")
+    }
+
+    /// P1 (Codex round 1): a connection is authorized, and its gateway command admitted, only on the
+    /// host path it was decided on; a switch or loss in between rejects it even when the outage latch
+    /// keeps the gate from advancing a second time.
+    func testConnectionIsBoundToHostPathEpoch() throws {
+        let gate = NetGate()
+        gate.open()
+        let handle = HostRevocationHandle(netGate: gate)
+        handle.publish(armed: true, gateway: nil)
+        let start = handle.currentHostEpoch
+        let (gen, epoch) = try granted(handle.beginConnect(expectedHostEpoch: nil))
+        XCTAssertNoThrow(try handle.admit(gen, hostEpoch: epoch))
+
+        // Switch after the generation was taken: the gateway command is refused.
+        XCTAssertTrue(handle.hostPathChanged(.init(epoch: start + 1, usable: true, revokes: true)))
+        XCTAssertThrowsError(try handle.admit(gen, hostEpoch: epoch))
+        let revoked = gate.current
+        // A decision taken on the old path cannot start a connection.
+        guard case .superseded = handle.beginConnect(expectedHostEpoch: epoch) else { return XCTFail("stale epoch connected") }
+        XCTAssertEqual(gate.current, revoked)
+
+        // Switch → loss: one revocation only, and nothing connects while offline.
+        XCTAssertFalse(handle.hostPathChanged(.init(epoch: start + 2, usable: false, revokes: true)))
+        XCTAssertEqual(gate.current, revoked)
+        XCTAssertFalse(handle.endOutage(expectedHostEpoch: nil))
+        guard case .hostPathUnusable = handle.beginConnect(expectedHostEpoch: nil) else { return XCTFail("connected offline") }
+        XCTAssertEqual(gate.current, revoked)
+
+        // Restored: only the current epoch may connect, and a generation taken then is admitted until
+        // the next event, even one that does not revoke.
+        XCTAssertFalse(handle.hostPathChanged(.init(epoch: start + 3, usable: true, revokes: false)))
+        guard case .superseded = handle.beginConnect(expectedHostEpoch: start + 1) else { return XCTFail("stale epoch connected") }
+        let (next, nextEpoch) = try granted(handle.beginConnect(expectedHostEpoch: start + 3))
+        XCTAssertNoThrow(try handle.admit(next, hostEpoch: nextEpoch))
+        XCTAssertTrue(handle.hostPathChanged(.init(epoch: start + 4, usable: false, revokes: true)),
+                      "a bound connection re-arms the latch, so the next loss revokes again")
+        XCTAssertThrowsError(try handle.admit(next, hostEpoch: nextEpoch))
+    }
+
+    /// P2 (Codex round 2): a fixed-node account that boots while the Mac is offline cannot dial, and
+    /// must still connect automatically once the host path is restored and debounced.
+    func testAccountBootedOfflineRecoversWithHostPath() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-xray-probe-\(UUID().uuidString)")
+        try DataLayout.prepare(root)
+        let store = AccountStore(paths: CCHPaths(root: root))
+        for d in [store.paths.baseDir, store.paths.accountsDir, store.paths.runDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        let config = AccountConfig(id: AccountID("runtime-offline-boot")!, displayName: "Probe",
+                                   macAddress: "02:00:00:00:00:01", cpus: 2, memoryMiB: 2048,
+                                   network: .fixedNode, proxy: nil, createdAt: Date(), machineIdB64: "AAAA")
+        let gate = NetGate()
+        let runtime = AccountRuntime(config: config, store: store, netGate: gate)
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: root) }
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "probe.offline-boot.callbacks")) { _, _ in }
+        runtime.attachGatewayForTesting(gw)
+
+        // The production wiring (AppModel): the registry receives every host path event.
+        let registry = HostRevocationRegistry()
+        registry.replace([runtime.hostRevocation])
+        let recovered = expectation(description: "the restored path was recovered")
+        let watcher = HostNetworkWatcher(debounce: 0.05, pathChanged: { registry.hostPathChanged($0) },
+                                         pathActions: .init(invalidate: { runtime.hostNetworkInvalidated($0) },
+                                                            restored: { runtime.hostNetworkRestored($0) },
+                                                            recoverAtEpoch: { _, epoch in
+            runtime.hostNetworkRecovered(hostEpoch: epoch)
+            recovered.fulfill()
+        }))
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        watcher.observe(offline)
+
+        // Boot while offline: the first dial (as `start()` makes it) is refused.
+        _ = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        let booted = gate.current
+        runtime.reconnectNow(userInitiated: false)
+        XCTAssertEqual(gate.current, booted, "dialled while the Mac was offline")
+
+        watcher.observe(wired)
+        wait(for: [recovered], timeout: 2)
+        XCTAssertGreaterThan(gate.current, booted, "the restored host path did not start a connection")
+    }
+
+    /// P2 (Codex round 1): a reconciliation already posted to the main queue must not run after `stop()`.
+    func testStopFencesPostedReconciliation() throws {
+        let (runtime, _, store, _) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        var invalidated = 0
+        let handle = runtime.hostRevocation
+        let watcher = HostNetworkWatcher(pathChanged: { handle.hostPathChanged($0) }, pathActions: .init(invalidate: {
+            invalidated += 1
+            runtime.hostNetworkInvalidated($0)
+        }, recover: { _ in }))
+        watcher.observe(wifi)
+        let baseline = handle.currentHostEpoch
+        watcher.handlePathUpdate(wired)
+        // Classified on the watcher queue; its reconciliation now waits behind this test on the main queue.
+        waitForHostEpoch(handle, after: baseline)
+        watcher.stop()
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 1)
+        XCTAssertEqual(invalidated, 0, "a reconciliation ran after stop()")
+        XCTAssertNotNil(runtime.networkRetrySecret(userInitiated: false), "pendingHostPath was rewritten after stop()")
+    }
+
+    /// Path updates queued after `stop()` neither revoke nor recover, and neither does a recovery
+    /// scheduled before it.
+    func testStopFencesQueuedPathUpdates() throws {
+        let (runtime, gate, store, _) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        let recovery = expectation(description: "a stopped watcher does not recover")
+        recovery.isInverted = true
+        let watcher = watcher(runtime, debounce: 0.05) { recovery.fulfill() }
+        watcher.observe(wifi)
+        watcher.observe(offline)
+        let revoked = gate.current
+        watcher.observe(wired) // .restored: a recovery is now pending on the watcher queue
+        watcher.stop()
+        watcher.handlePathUpdate(wifi)
+        watcher.handlePathUpdate(offline)
+        wait(for: [recovery], timeout: 0.3)
+        XCTAssertEqual(gate.current, revoked)
+        XCTAssertFalse(runtime.netConnected)
+    }
+}
+
+/// Blocks the calling thread (the main actor in these tests) until the watcher queue has delivered a
+/// host path event newer than `epoch`.
+private func waitForHostEpoch(_ handle: HostRevocationHandle, after epoch: UInt64) {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while handle.currentHostEpoch <= epoch && ContinuousClock.now < deadline { usleep(1_000) }
+}
+
+private struct NotGranted: Error { let authorization: HostRevocationHandle.ConnectAuthorization }
+
+private func granted(_ authorization: HostRevocationHandle.ConnectAuthorization) throws -> (Int, UInt64) {
+    guard case .granted(let generation, let hostEpoch) = authorization else { throw NotGranted(authorization: authorization) }
+    return (generation, hostEpoch)
 }

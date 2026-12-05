@@ -62,7 +62,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @Published private(set) var runtimes: [AccountRuntime] = []
+    @Published private(set) var runtimes: [AccountRuntime] = [] {
+        didSet { hostRevocations.replace(runtimes.map(\.hostRevocation)) }
+    }
+    private let hostRevocations = HostRevocationRegistry()
     @Published var selectedID: AccountID? { didSet { if oldValue != selectedID { selectionChanged() } } }
     @Published var tab: Tab = .overview
     @Published var oauthPending: AccountID?
@@ -91,10 +94,12 @@ final class AppModel: ObservableObject {
     private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
-    private lazy var netWatcher = HostNetworkWatcher(pathActions: .init(
+    private lazy var netWatcher = HostNetworkWatcher(pathChanged: { [hostRevocations] change in
+        hostRevocations.hostPathChanged(change)
+    }, pathActions: .init(
         invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
         restored: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkRestored(path) } },
-        recover: { [weak self] _ in self?.runtimes.forEach { $0.hostNetworkRecovered() } }
+        recoverAtEpoch: { [weak self] _, epoch in self?.runtimes.forEach { $0.hostNetworkRecovered(hostEpoch: epoch) } }
     ))
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
@@ -905,4 +910,29 @@ final class AppModel: ObservableObject {
     var onlineCount: Int { runtimes.filter { $0.phase == .online }.count }
     var firstDisconnected: AccountRuntime? { runtimes.first { $0.showsDisconnect } }
 
+}
+
+/// Every account's host revocation handle, for the network watcher queue (#135).
+final class HostRevocationRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handles: [HostRevocationHandle] = []
+    private var latest: HostPathChange?
+
+    /// Accounts added later start from the latest host path epoch, not from zero.
+    func replace(_ handles: [HostRevocationHandle]) {
+        lock.withLock {
+            self.handles = handles
+            guard let latest else { return }
+            let current = HostPathChange(epoch: latest.epoch, usable: latest.usable, revokes: false)
+            handles.forEach { $0.hostPathChanged(current) }
+        }
+    }
+
+    /// Watcher queue. Held across the handles so a concurrent `replace` cannot miss this event.
+    func hostPathChanged(_ change: HostPathChange) {
+        lock.withLock {
+            latest = change
+            handles.forEach { $0.hostPathChanged(change) }
+        }
+    }
 }
