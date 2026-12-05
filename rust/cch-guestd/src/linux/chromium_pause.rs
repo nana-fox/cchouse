@@ -97,6 +97,11 @@ impl<H: ChromiumHost> ChromiumPauseController<H> {
             .unwrap_or(false)
     }
 
+    /// Bumped whenever a pause starts, including one that later rolls back.
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().map(|guard| guard.next_gen).unwrap_or(0)
+    }
+
     pub(crate) async fn pause(self: &Arc<Self>, ttl_secs: u64) -> io::Result<Value> {
         if !(MIN_PAUSE_TTL_SECS..=MAX_PAUSE_TTL_SECS).contains(&ttl_secs) {
             return Err(io::Error::new(

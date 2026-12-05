@@ -15,4 +15,4 @@ url.workspace = true
 libc.workspace = true
 nix = { version = "0.31", default-features = false, features = ["user"] }
 tokio-vsock = "0.7"
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["xfixes"] }
