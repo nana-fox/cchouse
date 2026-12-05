@@ -13,7 +13,11 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -74,6 +78,7 @@ pub(crate) struct Clipboard {
     wake: Arc<Wake>,
     changes: watch::Receiver<u64>,
     selection_events: watch::Receiver<bool>,
+    writes: Arc<AtomicU64>,
 }
 
 impl Clipboard {
@@ -87,16 +92,26 @@ impl Clipboard {
         let (changed, changes) = watch::channel(0);
         let (subscribed, selection_events) = watch::channel(true);
         let thread_wake = Arc::clone(&wake);
+        let writes = Arc::new(AtomicU64::new(0));
+        let thread_writes = Arc::clone(&writes);
         thread::Builder::new()
             .name("cch-x11-selection".into())
             .spawn(move || {
-                run(connect, rx, &thread_wake, &changed, &subscribed);
+                run(
+                    connect,
+                    rx,
+                    &thread_wake,
+                    &changed,
+                    &subscribed,
+                    &thread_writes,
+                );
             })?;
         Ok(Self {
             tx: Some(tx),
             wake,
             changes,
             selection_events,
+            writes,
         })
     }
 
@@ -108,6 +123,11 @@ impl Clipboard {
     /// False while the connected X server cannot report selection changes (no XFixes).
     pub(crate) fn selection_events(&self) -> watch::Receiver<bool> {
         self.selection_events.clone()
+    }
+
+    /// Number of CLIPBOARD owner changes this process has issued, counted on the X thread.
+    pub(crate) fn write_generation(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
     }
 
     fn send(&self, request: Request) -> io::Result<()> {
@@ -243,6 +263,7 @@ fn run(
     wake: &Wake,
     changes: &watch::Sender<u64>,
     subscribed: &watch::Sender<bool>,
+    writes: &AtomicU64,
 ) {
     let mut x11: Option<X11> = None;
     let mut reconnect = Instant::now();
@@ -263,7 +284,7 @@ fn run(
         let mut busy = true;
         for _ in 0..MAX_REQUESTS {
             match inbox.try_recv() {
-                Ok(request) => handle(&mut x11, request),
+                Ok(request) => handle(&mut x11, request, writes),
                 Err(mpsc::TryRecvError::Empty) => {
                     busy = false;
                     break;
@@ -347,7 +368,7 @@ impl EventPump for Session<'_> {
     }
 }
 
-fn handle(x11: &mut Option<X11>, request: Request) {
+fn handle(x11: &mut Option<X11>, request: Request, writes: &AtomicU64) {
     match request {
         Request::Owner(reply) => {
             let _ = reply.send(x11.as_ref().map_or_else(|| Err(unavailable()), X11::owner));
@@ -365,9 +386,10 @@ fn handle(x11: &mut Option<X11>, request: Request) {
             reply,
         } => {
             if !reply.is_closed() {
-                let result = x11
-                    .as_mut()
-                    .map_or_else(|| Err(unavailable()), |x| x.set(text, expected, consumed));
+                let result = x11.as_mut().map_or_else(
+                    || Err(unavailable()),
+                    |x| x.set(text, expected, consumed, writes),
+                );
                 let _ = reply.send(result);
             }
         }
@@ -561,6 +583,7 @@ impl X11 {
         text: Option<String>,
         expected: Option<Owner>,
         consumed: Option<oneshot::Sender<()>>,
+        writes: &AtomicU64,
     ) -> io::Result<Owner> {
         if let Some(expected) = expected
             && self.owner()? != expected
@@ -575,11 +598,13 @@ impl X11 {
         } else {
             x11rb::NONE
         };
-        self.conn
+        let issued = self
+            .conn
             .set_selection_owner(window, self.clipboard, x11rb::CURRENT_TIME)
-            .map_err(io::Error::other)?
-            .check()
             .map_err(io::Error::other)?;
+        // Count the write once it is on the wire, whether or not anyone awaits the reply.
+        writes.fetch_add(1, Ordering::SeqCst);
+        issued.check().map_err(io::Error::other)?;
         self.owned = text.map(|text| Selection {
             bytes: Arc::from(text.into_bytes()),
             consumed,
@@ -858,6 +883,8 @@ mod tests {
         clipboard: Arc<AtomicU32>,
         /// Last request sequence; events must carry it or x11rb mistakes them for a wraparound.
         sequence: Arc<AtomicU16>,
+        /// Delay sync replies, holding the X thread inside a void request's `check()`.
+        stall_sync: Arc<AtomicBool>,
     }
 
     impl FakeServer {
@@ -869,16 +896,24 @@ mod tests {
                 event_before_owner_reply: Arc::default(),
                 clipboard: Arc::default(),
                 sequence: Arc::default(),
+                stall_sync: Arc::default(),
             };
             let writer = Arc::clone(&fake.writer);
             let requests = Arc::clone(&fake.requests);
             let early = Arc::clone(&fake.event_before_owner_reply);
             let clipboard = Arc::clone(&fake.clipboard);
             let sequence = Arc::clone(&fake.sequence);
+            let stall = Arc::clone(&fake.stall_sync);
             thread::spawn(move || {
-                serve(
-                    server, xfixes, &writer, &requests, &early, &clipboard, &sequence,
-                );
+                let shared = Shared {
+                    writer: &writer,
+                    requests: &requests,
+                    early: &early,
+                    clipboard: &clipboard,
+                    last: &sequence,
+                    stall: &stall,
+                };
+                serve(server, xfixes, &shared);
             });
             let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
             let conn =
@@ -990,15 +1025,24 @@ mod tests {
         bytes
     }
 
-    fn serve(
-        mut stream: UnixStream,
-        xfixes: bool,
-        writer: &Mutex<UnixStream>,
-        requests: &Mutex<Vec<Vec<u8>>>,
-        early: &AtomicBool,
-        clipboard: &AtomicU32,
-        last: &AtomicU16,
-    ) {
+    struct Shared<'a> {
+        writer: &'a Mutex<UnixStream>,
+        requests: &'a Mutex<Vec<Vec<u8>>>,
+        early: &'a AtomicBool,
+        clipboard: &'a AtomicU32,
+        last: &'a AtomicU16,
+        stall: &'a AtomicBool,
+    }
+
+    fn serve(mut stream: UnixStream, xfixes: bool, shared: &Shared<'_>) {
+        let &Shared {
+            writer,
+            requests,
+            early,
+            clipboard,
+            last,
+            stall,
+        } = shared;
         let mut hello = [0; 12];
         if stream.read_exact(&mut hello).is_err() {
             return;
@@ -1045,7 +1089,12 @@ mod tests {
                     true
                 }
                 // GetInputFocus, used by x11rb to check void requests.
-                (43, _) => true,
+                (43, _) => {
+                    if stall.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    true
+                }
                 // QueryExtension: only XFIXES exists.
                 (98, _) => {
                     let len = usize::from(u16::from_le_bytes([request[4], request[5]]));
@@ -1307,6 +1356,45 @@ mod tests {
         // The event arrives with the reply, so only draining after the request can see it.
         assert!(clipboard.owner().await.is_ok());
         assert_eq!(next_change(&mut changes).await, 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_set_still_counts_the_issued_write() {
+        let servers = Arc::new(Mutex::new(Vec::new()));
+        let clipboard = {
+            let servers = Arc::clone(&servers);
+            Clipboard::spawn(move || {
+                let (x11, server) = FakeServer::session();
+                servers.lock().unwrap().push(server);
+                Ok(x11)
+            })
+            .unwrap()
+        };
+        let mut changes = clipboard.changes();
+        assert_eq!(next_change(&mut changes).await, 1);
+        servers.lock().unwrap()[0]
+            .stall_sync
+            .store(true, Ordering::SeqCst);
+        assert_eq!(clipboard.write_generation(), 0);
+
+        // The RPC is dropped while the X thread still waits for SetSelectionOwner to be checked.
+        let set = clipboard.set(Some("world".into()), None, None);
+        assert!(timeout(Duration::from_millis(100), set).await.is_err());
+        let issued = servers.lock().unwrap()[0]
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request[0] == 22);
+        assert!(issued);
+        timeout(Duration::from_secs(2), async {
+            while clipboard.write_generation() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("issued X11 write was not counted");
+        assert_eq!(clipboard.write_generation(), 1);
     }
 
     #[tokio::test]

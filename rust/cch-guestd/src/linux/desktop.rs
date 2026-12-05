@@ -1,11 +1,4 @@
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -37,9 +30,6 @@ pub(crate) struct Desktop {
     pub(crate) chromium_pause: Arc<ChromiumPauseController>,
     clipboard: Clipboard,
     operation: Mutex<()>,
-    /// Bumped after every clipboard write of ours, so a coalesced owner-change notification
-    /// cannot hide an intervening host write behind stale `(owner, text)` dedup.
-    writes: AtomicU64,
     pub(crate) events: broadcast::Sender<Value>,
     pub(crate) ready: watch::Sender<Option<Geometry>>,
 }
@@ -55,7 +45,6 @@ impl Desktop {
             chromium_pause,
             clipboard,
             operation: Mutex::new(()),
-            writes: AtomicU64::new(0),
             events,
             ready,
         });
@@ -69,9 +58,7 @@ impl Desktop {
             return Err(io::Error::other("clipboard text exceeds 1 MiB"));
         }
         let _operation = self.operation.lock().await;
-        let result = self.clipboard.set(Some(text), None, None).await;
-        self.wrote();
-        result?;
+        self.clipboard.set(Some(text), None, None).await?;
         Ok(())
     }
 
@@ -98,9 +85,7 @@ impl Desktop {
         let paste_owner = self
             .clipboard
             .set(Some(text), Some(old_owner), Some(used))
-            .await;
-        self.wrote();
-        let paste_owner = paste_owner?;
+            .await?;
         let paste = async {
             let mut keys = self.user.command("/usr/bin/xdotool", Spawn::default())?;
             keys.args(["key", "--clearmodifiers", "ctrl+v"]);
@@ -118,15 +103,11 @@ impl Desktop {
 
         // A guest copy during paste takes precedence over restoring the saved selection.
         if self.clipboard.owner().await? == paste_owner {
-            let restored = self.clipboard.set(previous, Some(paste_owner), None).await;
-            self.wrote();
-            restored?;
+            self.clipboard
+                .set(previous, Some(paste_owner), None)
+                .await?;
         }
         paste
-    }
-
-    fn wrote(&self) {
-        self.writes.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn open_url(&self, url: &str) -> io::Result<()> {
@@ -187,8 +168,13 @@ impl ClipboardHost for Desktop {
         self.chromium_pause.is_paused()
     }
 
+    fn pause_generation(&self) -> u64 {
+        self.chromium_pause.generation()
+    }
+
     fn writes(&self) -> u64 {
-        self.writes.load(Ordering::SeqCst)
+        // Counted by the X thread when it issues the owner change, so a cancelled RPC still counts.
+        self.clipboard.write_generation()
     }
 
     async fn owner(&self) -> io::Result<Owner> {
@@ -212,10 +198,23 @@ trait ClipboardHost {
     fn operation(&self) -> &Mutex<()>;
     fn ready(&self) -> bool;
     fn paused(&self) -> bool;
+    fn pause_generation(&self) -> u64;
     fn writes(&self) -> u64;
     fn owner(&self) -> impl Future<Output = io::Result<Owner>>;
     fn read(&self) -> impl Future<Output = io::Result<String>>;
     fn emit(&self, text: String);
+}
+
+/// Keeps the reader dirty with its retry budget intact when a pause is active now, or one started
+/// since `generation` was sampled (even if it already rolled back); the latter rereads at once.
+fn interrupted(host: &impl ClipboardHost, generation: u64) -> Option<Next> {
+    if host.paused() {
+        Some(Next::Retry(PAUSE_RECHECK))
+    } else if host.pause_generation() != generation {
+        Some(Next::Retry(Duration::ZERO))
+    } else {
+        None
+    }
 }
 
 /// Reads the external clipboard once per XFixes change instead of polling xclip. Without XFixes
@@ -309,7 +308,6 @@ impl ClipboardReader {
             return Next::Wait;
         }
         // Chromium is stopped or gone during a backup; xclip would only time out. Stay dirty.
-        // Rechecked after every await: a pause may begin while the owner query or xclip runs.
         if host.paused() {
             return Next::Retry(PAUSE_RECHECK);
         }
@@ -317,7 +315,14 @@ impl ClipboardReader {
             return Next::Busy;
         };
         self.forget_if_written(host);
-        let Ok(owner) = host.owner().await else {
+        // Every await result is judged only after the pause check: a pause that began (or began
+        // and rolled back) meanwhile voids it without spending retries or publishing.
+        let generation = host.pause_generation();
+        let owner = host.owner().await;
+        if let Some(next) = interrupted(host, generation) {
+            return next;
+        }
+        let Ok(owner) = owner else {
             return self.failed();
         };
         if owner.window == 0 || owner.ours.is_some() {
@@ -325,18 +330,19 @@ impl ClipboardReader {
             self.dirty = false;
             return Next::Wait;
         }
-        if host.paused() {
-            return Next::Retry(PAUSE_RECHECK);
+        let text = host.read().await;
+        if let Some(next) = interrupted(host, generation) {
+            return next;
         }
-        let Ok(text) = host.read().await else {
+        let Ok(text) = text else {
             return self.failed();
         };
-        if host.owner().await.ok() != Some(owner) {
-            return self.failed();
+        let current = host.owner().await;
+        if let Some(next) = interrupted(host, generation) {
+            return next;
         }
-        // A read that straddled a pause start is discarded and redone after resume.
-        if host.paused() {
-            return Next::Retry(PAUSE_RECHECK);
+        if current.ok() != Some(owner) {
+            return self.failed();
         }
         self.dirty = false;
         self.failures = 0;
@@ -354,7 +360,7 @@ impl ClipboardReader {
         Next::Wait
     }
 
-    /// Our own write since the last read invalidates dedup even if no notification showed it.
+    /// Our own X11 write since the last read invalidates dedup even if no notification showed it.
     fn forget_if_written(&mut self, host: &impl ClipboardHost) {
         let writes = host.writes();
         if writes != self.writes {
@@ -403,6 +409,11 @@ mod tests {
         /// Pause the browser while the next owner query or xclip run is in flight.
         pause_during_owner: Cell<bool>,
         pause_during_read: Cell<bool>,
+        /// Start and immediately roll back a pause while the next xclip run is in flight.
+        blip_pause_during_read: Cell<bool>,
+        pause_generation: Cell<u64>,
+        /// Fail the next owner query.
+        owner_fails: Cell<bool>,
         writes: Cell<u64>,
         owner: Cell<Owner>,
         /// Owner reported right after the next xclip run, simulating a copy during the read.
@@ -421,6 +432,9 @@ mod tests {
                 paused: Cell::new(false),
                 pause_during_owner: Cell::new(false),
                 pause_during_read: Cell::new(false),
+                blip_pause_during_read: Cell::new(false),
+                pause_generation: Cell::new(0),
+                owner_fails: Cell::new(false),
                 writes: Cell::new(0),
                 owner: Cell::new(CHROMIUM),
                 owner_after_read: Cell::new(None),
@@ -444,6 +458,11 @@ mod tests {
             }
         }
 
+        fn pause(&self) {
+            self.paused.set(true);
+            self.pause_generation.set(self.pause_generation.get() + 1);
+        }
+
         fn emitted(&self) -> Vec<String> {
             self.emitted.borrow().clone()
         }
@@ -462,6 +481,10 @@ mod tests {
             self.paused.get()
         }
 
+        fn pause_generation(&self) -> u64 {
+            self.pause_generation.get()
+        }
+
         fn writes(&self) -> u64 {
             self.writes.get()
         }
@@ -469,7 +492,10 @@ mod tests {
         async fn owner(&self) -> io::Result<Owner> {
             self.owner_queries.set(self.owner_queries.get() + 1);
             if self.pause_during_owner.take() {
-                self.paused.set(true);
+                self.pause();
+            }
+            if self.owner_fails.take() {
+                return Err(io::Error::other("X11 clipboard unavailable"));
             }
             Ok(self.owner.get())
         }
@@ -477,7 +503,10 @@ mod tests {
         async fn read(&self) -> io::Result<String> {
             self.xclip_runs.set(self.xclip_runs.get() + 1);
             if self.pause_during_read.take() {
-                self.paused.set(true);
+                self.pause();
+            }
+            if self.blip_pause_during_read.take() {
+                self.pause_generation.set(self.pause_generation.get() + 1);
             }
             if let Some(owner) = self.owner_after_read.take() {
                 self.owner.set(owner);
@@ -653,6 +682,49 @@ mod tests {
         host.reads.borrow_mut().push_back(Ok("after resume".into()));
         reader.sync(&host).await;
         assert_eq!(host.emitted(), ["after resume"]);
+    }
+
+    #[tokio::test]
+    async fn failures_during_a_pause_keep_budget_and_rolled_back_pause_voids_read() {
+        let host = FakeHost::new();
+        let mut reader = ClipboardReader::default();
+        let paused = Next::Retry(PAUSE_RECHECK);
+
+        host.owner_fails.set(true);
+        host.pause_during_owner.set(true);
+        assert_eq!(reader.sync(&host).await, paused);
+        assert_eq!(reader.failures, 0);
+        host.paused.set(false);
+
+        host.fail_reads(1);
+        host.pause_during_read.set(true);
+        assert_eq!(reader.sync(&host).await, paused);
+        assert_eq!(reader.failures, 0);
+        host.paused.set(false);
+
+        host.copy(CHROMIUM, "owner changed during pause");
+        host.owner_after_read.set(Some(Owner {
+            window: 8,
+            ours: None,
+        }));
+        host.pause_during_read.set(true);
+        assert_eq!(reader.sync(&host).await, paused);
+        assert_eq!(reader.failures, 0);
+        host.paused.set(false);
+        host.owner.set(CHROMIUM);
+
+        // A pause that starts and rolls back mid-read leaves no paused state behind, but the read
+        // still straddled it and must not be published; reread right away instead.
+        host.copy(CHROMIUM, "stale");
+        host.blip_pause_during_read.set(true);
+        assert_eq!(reader.sync(&host).await, Next::Retry(Duration::ZERO));
+        assert_eq!(reader.failures, 0);
+        assert!(host.emitted().is_empty());
+
+        host.reads.borrow_mut().clear();
+        host.copy(CHROMIUM, "fresh");
+        reader.sync(&host).await;
+        assert_eq!(host.emitted(), ["fresh"]);
     }
 
     #[tokio::test]
