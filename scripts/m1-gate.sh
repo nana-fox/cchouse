@@ -207,27 +207,16 @@ timeout_run() { # timeout_run seconds cmd...
   local secs="$1"; shift
   "$@" 0<&0 & local p=$!   # explicit stdin: async jobs otherwise get /dev/null
   (
-    local timer_pid= cancelled=0
-    cancel_timer() {
-      cancelled=1
-      [ -n "$timer_pid" ] || return 0
-      # The timer may still be a forked shell inheriting this TERM trap.
-      kill -KILL "$timer_pid"
-      wait "$timer_pid"
-      exit 0
-    }
-    trap cancel_timer TERM INT
-    # Bash 3.2 can miss TERM during subshell startup. The parent only sends
-    # it after reaping the command, so no timer is needed if it is gone.
-    kill -0 "$p" || exit 0
-    sleep "$secs" & timer_pid=$!
-    # A signal received before $! was saved must still cancel and reap sleep.
-    if [ "$cancelled" -eq 1 ]; then cancel_timer; fi
-    wait "$timer_pid"
+    sleep "$secs"
     kill "$p"
   ) </dev/null >/dev/null 2>&1 & local w=$!
   wait "$p"; local rc=$?
-  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  # Freeze the watchdog before finding its timer child. This covers both
+  # subshell startup and Bash 3.2's TERM lost wakeup before blocking in wait.
+  kill -STOP "$w" 2>/dev/null
+  pkill -KILL -P "$w" 2>/dev/null
+  kill -KILL "$w" 2>/dev/null
+  wait "$w" 2>/dev/null
   return "$rc"
 }
 
