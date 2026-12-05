@@ -24,15 +24,16 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     final class Link {
         let generation: Int
         private let io: FDConnection
-        private let owner: AnyObject?
         var writer: SerialFDWriter { io.writer }
         init(fd: Int32, generation: Int, owner: AnyObject?, release: @escaping () -> Void,
              onData: @escaping @Sendable (Data) -> Void, onEnd: @escaping @Sendable () -> Void) {
             self.generation = generation
             io = FDConnection(reader: FDReadSource(fd: fd, label: "cchouse.pty.read.\(generation)", onData: onData, onEnd: onEnd),
                               writer: SerialFDWriter(fd: fd, generation: generation, label: "cchouse.pty.write"),
-                              release: release)
-            self.owner = owner
+                              // The release keeps `owner` (the VZ connection that owns `fd`) alive: even when
+                              // teardown is queued to main from a background deinit, the owner cannot close
+                              // the fd before the reader is cancelled and the writer drained.
+                              release: { release(); withExtendedLifetime(owner) {} })
         }
         func tearDown() { io.tearDown() }
     }

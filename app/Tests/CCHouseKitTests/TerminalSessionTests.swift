@@ -255,6 +255,55 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(released, 1)
     }
 
+    /// Stands in for the VZ connection that owns the fd; records when it goes away.
+    private final class Owner: @unchecked Sendable {
+        let onDeinit: @Sendable () -> Void
+        init(onDeinit: @escaping @Sendable () -> Void) { self.onDeinit = onDeinit }
+        deinit { onDeinit() }
+    }
+
+    private final class Flags: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _ownerGone = false
+        private var _ownerGoneAtRelease: Bool?
+        private var _released = 0
+        var ownerGone: Bool { lock.withLock { _ownerGone } }
+        var ownerGoneAtRelease: Bool? { lock.withLock { _ownerGoneAtRelease } }
+        var released: Int { lock.withLock { _released } }
+        func ownerDied() { lock.withLock { _ownerGone = true } }
+        func release() { lock.withLock { _ownerGoneAtRelease = _ownerGone; _released += 1 } }
+    }
+
+    private final class Box: @unchecked Sendable { var value: AnyObject? }
+
+    /// #111 review round 2: the last session reference drops off main, so the link's teardown is
+    /// queued to main. The fd's owner (the VZ connection) must stay alive until that teardown has
+    /// cancelled the reader, drained the writer and run `release` — never die on the background
+    /// thread first and close the fd under a live reader.
+    func testOwnerOutlivesTeardownWhenSessionDropsOffMain() {
+        var sv: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        let fd = sv[0]
+        defer { Darwin.close(sv[1]) }
+        let flags = Flags()
+        var s: TerminalSession? = TerminalSession(runtime: nil)
+        s?.adopt(fd: fd, owner: Owner(onDeinit: { flags.ownerDied() }),
+                 release: { flags.release(); Darwin.close(fd) }, cwd: nil)
+        let box = Box()
+        box.value = s
+        s = nil
+        let dropped = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { box.value = nil; dropped.signal() } // last reference, off main
+        XCTAssertEqual(dropped.wait(timeout: .now() + 5), .success)
+        // Main has not run the queued teardown yet.
+        XCTAssertEqual(flags.released, 0)
+        XCTAssertFalse(flags.ownerGone, "owner died before the queued teardown released the fd")
+        XCTAssertTrue(spin { flags.released == 1 && flags.ownerGone })
+        XCTAssertEqual(flags.ownerGoneAtRelease, false, "owner must be alive while release runs")
+        XCTAssertEqual(fcntl(fd, F_GETFD), -1)
+        XCTAssertEqual(flags.released, 1)
+    }
+
     /// #111: the peer floods DATA frames from another thread while main tears the link down at a
     /// random moment (close / re-adopt / peer EOF). The old FileHandle reader raised
     /// NSFileHandleOperationException (EBADF) from `availableData` when the fd was released under an
