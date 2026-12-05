@@ -99,9 +99,10 @@ final class GuestChannel {
     typealias Body = [String: SendableJSON]
 
     private var connection: VZVirtioSocketConnection?
-    /// The live connection's reader and writer. Each connection gets its own writer (own serial
-    /// queue + generation); it is cancelled and drained before the fd is released.
-    private var readHandle: FileHandle?
+    /// The live connection's reader, writer and close. Each connection gets its own writer (own
+    /// serial queue + generation); `FDConnection` cancels the reader and drains the writer before it
+    /// closes the connection — on `dropConnection()`, or on deinit if the channel goes away live.
+    private var io: FDConnection?
     private var writer: SerialFDWriter?
     private var generation = 0
     private var splitter = LineSplitter()
@@ -162,25 +163,23 @@ final class GuestChannel {
         isConnected = true
         let fd = conn.fileDescriptor
         let attachment = self.attachment
-        writer = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.guest.write")
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        readHandle = handle
-        handle.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            // Stop the EOF event flood (M0 learning) right here, not in the main hop: while main is
-            // busy (e.g. inside NSApp.terminate) the handler would otherwise re-fire on EOF forever,
-            // pinning a core and piling blocks onto the main queue.
-            if data.isEmpty { h.readabilityHandler = nil }
+        let w = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.guest.write")
+        writer = w
+        // The read source cancels itself on EOF (M0 learning: no EOF event flood while main is busy,
+        // e.g. inside NSApp.terminate); dropConnection waits for it to unregister before the close.
+        let reader = FDReadSource(fd: fd, label: "cchouse.guest.read.\(generation)", onData: { [weak self] data in
             DispatchQueue.main.async {
                 guard let self, self.attachment == attachment, self.connection === conn else { return }
-                if data.isEmpty {
-                    self.dropConnection()
-                    if !self.closed { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.dial(for: attachment) } }
-                    return
-                }
                 for line in self.splitter.feed(data) { self.handle(line) }
             }
-        }
+        }, onEnd: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.attachment == attachment, self.connection === conn else { return }
+                self.dropConnection()
+                if !self.closed { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.dial(for: attachment) } }
+            }
+        })
+        io = FDConnection(reader: reader, writer: w, release: { conn.close() })
         onConnected?()
     }
 
@@ -197,15 +196,15 @@ final class GuestChannel {
         }
     }
 
-    /// Order matters: stop reading, cancel + drain this connection's writes, then release the fd.
+    /// Order matters: stop reading and wait for the read source to unregister, cancel + drain this
+    /// connection's writes, then release the fd.
     /// After this returns nothing queued for the old connection can reach a reused fd number.
     func dropConnection() {
         let hadConnection = connection != nil || writer != nil
-        readHandle?.readabilityHandler = nil
-        readHandle = nil
-        writer?.cancelAndDrain()
+        io?.tearDown() // reader → writer → conn.close(), once
+        io = nil
+        writer?.cancelAndDrain() // no-op after io; still stops a writer injected by tests
         writer = nil
-        connection?.close()
         connection = nil
         isConnected = false
         let waiting = pending

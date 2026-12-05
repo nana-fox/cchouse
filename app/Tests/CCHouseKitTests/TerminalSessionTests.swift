@@ -237,6 +237,129 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(released, 1)
     }
 
+    /// #111 review: a live session that loses its last reference (no close()) must still tear its
+    /// link down in order and release the fd exactly once — never leak it or skip the drain.
+    func testDeallocatingLiveSessionReleasesOnce() {
+        start()
+        adopt()
+        _ = waitFrames(1)
+        let fd = ours
+        weak var gone: TerminalSession?
+        gone = session
+        session = nil
+        XCTAssertNil(gone, "the session itself must not leak")
+        XCTAssertTrue(spin { released == 1 }, "deinit skipped teardown: released \(released)×")
+        XCTAssertEqual(fcntl(fd, F_GETFD), -1, "fd still open after the session went away")
+        XCTAssertTrue(spin { _ = drainPeer(); return peerEOF }, "peer should see the session shut down")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(released, 1)
+    }
+
+    /// Stands in for the VZ connection that owns the fd; records when it goes away.
+    private final class Owner: @unchecked Sendable {
+        let onDeinit: @Sendable () -> Void
+        init(onDeinit: @escaping @Sendable () -> Void) { self.onDeinit = onDeinit }
+        deinit { onDeinit() }
+    }
+
+    private final class Flags: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _ownerGone = false
+        private var _ownerGoneAtRelease: Bool?
+        private var _released = 0
+        var ownerGone: Bool { lock.withLock { _ownerGone } }
+        var ownerGoneAtRelease: Bool? { lock.withLock { _ownerGoneAtRelease } }
+        var released: Int { lock.withLock { _released } }
+        func ownerDied() { lock.withLock { _ownerGone = true } }
+        func release() { lock.withLock { _ownerGoneAtRelease = _ownerGone; _released += 1 } }
+    }
+
+    private final class Box: @unchecked Sendable { var value: AnyObject? }
+
+    /// #111 review round 2: the last session reference drops off main, so the link's teardown is
+    /// queued to main. The fd's owner (the VZ connection) must stay alive until that teardown has
+    /// cancelled the reader, drained the writer and run `release` — never die on the background
+    /// thread first and close the fd under a live reader.
+    func testOwnerOutlivesTeardownWhenSessionDropsOffMain() {
+        var sv: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        let fd = sv[0]
+        defer { Darwin.close(sv[1]) }
+        let flags = Flags()
+        var s: TerminalSession? = TerminalSession(runtime: nil)
+        s?.adopt(fd: fd, owner: Owner(onDeinit: { flags.ownerDied() }),
+                 release: { flags.release(); Darwin.close(fd) }, cwd: nil)
+        let box = Box()
+        box.value = s
+        s = nil
+        let dropped = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { box.value = nil; dropped.signal() } // last reference, off main
+        XCTAssertEqual(dropped.wait(timeout: .now() + 5), .success)
+        // Main has not run the queued teardown yet.
+        XCTAssertEqual(flags.released, 0)
+        XCTAssertFalse(flags.ownerGone, "owner died before the queued teardown released the fd")
+        XCTAssertTrue(spin { flags.released == 1 && flags.ownerGone })
+        XCTAssertEqual(flags.ownerGoneAtRelease, false, "owner must be alive while release runs")
+        XCTAssertEqual(fcntl(fd, F_GETFD), -1)
+        XCTAssertEqual(flags.released, 1)
+    }
+
+    /// #111: the peer floods DATA frames from another thread while main tears the link down at a
+    /// random moment (close / re-adopt / peer EOF). The old FileHandle reader raised
+    /// NSFileHandleOperationException (EBADF) from `availableData` when the fd was released under an
+    /// in-flight readability handler. Every iteration must release exactly once and stay crash-free.
+    func testTeardownRacingFloodedReadsReleasesOnceWithoutCrash() {
+        session = TerminalSession(runtime: nil)
+        addTeardownBlock { @MainActor [weak self] in self?.session?.close(); self?.session = nil }
+        let iterations = Int(ProcessInfo.processInfo.environment["CCH_TERMINAL_STRESS"] ?? "") ?? 2_000
+        let frame = PTYFrame(.data, Data(repeating: 0x61, count: 512)).encoded()
+        var releases = 0
+        for i in 0..<iterations {
+            var sv: [Int32] = [0, 0]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+            let fd = sv[0], peerFD = sv[1]
+            var one: Int32 = 1
+            _ = setsockopt(peerFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var released = 0
+            session.adopt(fd: fd, owner: nil, release: { released += 1; Darwin.close(fd) }, cwd: nil)
+            let stop = DispatchSemaphore(value: 0)
+            let flooding = DispatchGroup()
+            flooding.enter()
+            DispatchQueue.global().async {
+                defer { flooding.leave() }
+                while stop.wait(timeout: .now()) == .timedOut {
+                    let n = frame.withUnsafeBytes { send(peerFD, $0.baseAddress!, $0.count, MSG_DONTWAIT) }
+                    if n < 0, errno != EAGAIN, errno != EINTR { return }
+                    var sink = [UInt8](repeating: 0, count: 4096) // swallow the OPEN frame / writes
+                    _ = recv(peerFD, &sink, sink.count, MSG_DONTWAIT)
+                }
+            }
+            usleep(useconds_t.random(in: 0...300))
+            if i % 4 == 3 { RunLoop.main.run(until: Date()) } // let some reads reach main first
+            switch i % 3 {
+            case 0: session.close()
+            case 1:
+                var next: [Int32] = [0, 0]
+                XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &next), 0)
+                session.adopt(fd: next[0], owner: nil, release: { releases += 1; Darwin.close(next[0]) }, cwd: nil)
+                Darwin.close(next[1])
+                session.close()
+            default:
+                stop.signal(); flooding.wait()
+                Darwin.close(peerFD)
+                spin(2) { !session.isLive }
+                session.close()
+            }
+            if i % 3 != 2 { stop.signal(); flooding.wait(); Darwin.close(peerFD) }
+            XCTAssertEqual(released, 1, "iteration \(i): the fd must be released exactly once")
+            XCTAssertFalse(session.isLive)
+            if released != 1 { return }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05)) // drain stale main hops
+        XCTAssertEqual(releases, (iterations + 1) / 3) // every re-adopted link released once
+        XCTAssertFalse(session.isLive)
+    }
+
     private func cpuSeconds() -> Double {
         var u = rusage()
         getrusage(RUSAGE_SELF, &u)

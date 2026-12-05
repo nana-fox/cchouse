@@ -11,12 +11,10 @@ final class GuestExec {
         var errorDescription: String? { description }
     }
 
-    /// Closes the adopted connection; only called by `end()`.
-    private var release: (() -> Void)?
-    private var handle: FileHandle?
-    /// Own writer per exec: cancelled and drained before `release`, so the OPEN frame can never
-    /// land on a reused fd number (#121).
-    private var writer: SerialFDWriter?
+    /// The adopted connection; only torn down by `end()` (or deinit). Own writer per exec: it is
+    /// cancelled and drained before the release, so the OPEN frame can never land on a reused fd
+    /// number (#121).
+    private var io: FDConnection?
     private var decoder = PTYFrameDecoder()
     private var done: ((Result<Int, Error>) -> Void)?
     /// Keeps each running exec alive until it reports.
@@ -79,17 +77,14 @@ final class GuestExec {
 
     /// Adopts a connected PTY fd; `release` closes it. Internal so tests can play the guest.
     func attach(fd: Int32, cmd: [String], release: @escaping () -> Void) {
-        self.release = release
-        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        handle = h
-        h.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            if data.isEmpty { h.readabilityHandler = nil }
+        let reader = FDReadSource(fd: fd, label: "cchouse.exec.read", onData: { [weak self] data in
             DispatchQueue.main.async { self?.received(data) }
-        }
+        }, onEnd: { [weak self] in
+            DispatchQueue.main.async { self?.received(Data()) }
+        })
         let frame = PTYFrame.open(cols: 200, rows: 50, cwd: nil, cmd: cmd).encoded()
         let w = SerialFDWriter(fd: fd, generation: 1, label: "cchouse.exec.write")
-        writer = w
+        io = FDConnection(reader: reader, writer: w, release: release)
         w.write(frame) { [weak self] in
             DispatchQueue.main.async { self?.end(.failure(ExecError("无法向账号环境发送命令"))) }
         }
@@ -114,13 +109,10 @@ final class GuestExec {
     private func end(_ r: Result<Int, Error>) {
         guard let d = done else { return }
         done = nil
-        // Stop reading → cancel and drain the write → release the fd (same order as GuestChannel).
-        handle?.readabilityHandler = nil
-        handle = nil
-        writer?.cancelAndDrain()
-        writer = nil
-        release?()
-        release = nil
+        // Stop reading (wait for the source to unregister) → cancel and drain the write → release
+        // the fd (same order as GuestChannel).
+        io?.tearDown()
+        io = nil
         Self.live[ObjectIdentifier(self)] = nil
         d(r)
     }

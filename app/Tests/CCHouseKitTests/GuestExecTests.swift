@@ -109,4 +109,44 @@ final class GuestExecTests: XCTestCase {
         let message = String(describing: err)
         XCTAssertTrue(["无法向账号环境发送命令", "账号环境命令连接中断"].contains(message), message)
     }
+
+    /// #111: guest output floods while the exec ends at a random moment (cancel / timeout path /
+    /// peer EOF). The old FileHandle reader could raise EBADF from `availableData`; every exec must
+    /// report once and release its fd exactly once.
+    func testEndRacingFloodedOutputReportsAndReleasesOnce() {
+        let iterations = Int(ProcessInfo.processInfo.environment["CCH_EXEC_STRESS"] ?? "") ?? 2_000
+        let out = PTYFrame(.data, Data(repeating: 0x62, count: 512)).encoded()
+        for i in 0..<iterations {
+            let (a, b) = pair()
+            let exec = GuestExec()
+            var reports = 0
+            exec.begin(timeout: 30) { _ in reports += 1 }
+            var releases = 0
+            exec.attach(fd: a, cmd: ["/bin/true"]) { releases += 1; close(a) }
+            let stop = DispatchSemaphore(value: 0)
+            let flooding = DispatchGroup()
+            flooding.enter()
+            DispatchQueue.global().async {
+                defer { flooding.leave() }
+                var sink = [UInt8](repeating: 0, count: 4096)
+                while stop.wait(timeout: .now()) == .timedOut {
+                    let n = out.withUnsafeBytes { send(b, $0.baseAddress!, $0.count, MSG_DONTWAIT) }
+                    if n < 0, errno != EAGAIN, errno != EINTR { return }
+                    _ = recv(b, &sink, sink.count, MSG_DONTWAIT)
+                }
+            }
+            usleep(useconds_t.random(in: 0...300))
+            if i % 2 == 1 {
+                stop.signal(); flooding.wait(); close(b)
+                let end = Date().addingTimeInterval(2)
+                while reports == 0, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+            }
+            exec.cancel()
+            if i % 2 == 0 { stop.signal(); flooding.wait(); close(b) }
+            XCTAssertEqual(reports, 1, "iteration \(i)")
+            XCTAssertEqual(releases, 1, "iteration \(i)")
+            if reports != 1 || releases != 1 { return }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05)) // stale main hops must stay inert
+    }
 }
