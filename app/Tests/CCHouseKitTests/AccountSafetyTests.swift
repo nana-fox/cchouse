@@ -306,6 +306,7 @@ final class AccountSafetyTests: XCTestCase {
 
         XCTAssertEqual(chmod(directory.path, 0o600), 0)
         XCTAssertTrue(store.bindingPending(id), "An inaccessible intent is ambiguous")
+        XCTAssertEqual(store.state(of: id), .blocked(nil))
         XCTAssertNil(rt.networkRetrySecret(userInitiated: true))
         XCTAssertEqual(chmod(directory.path, 0o700), 0)
         try store.secrets.save(replacement, for: id)
@@ -374,22 +375,132 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertNil(rt.lifecycleRefusal)
     }
 
-    func testInterruptedFixedNodeBindingRecoversBeforeNormalLoad() throws {
+    func testStartupRefusesLegacyOperationsAndPreservesOriginals() throws {
         let store = try fixture()
-        try store.save(config(.hostDirect))
-        let original = try Data(contentsOf: store.paths.configFile(id))
-        let target = try config(.fixedNode).encoded()
-        let marker = store.paths.accountDir(id).appendingPathComponent(".fixed-node-binding.json")
-        let intent: [String: Any] = ["original": original.base64EncodedString(), "target": target.base64EncodedString(), "ready": true]
-        try JSONSerialization.data(withJSONObject: intent).write(to: marker)
-        try store.secrets.save(ProxySecret(exit: "socks5://192.0.2.1:1080"), for: id)
-        try Data("fixed_node\n".utf8).write(to: store.paths.fixedNodeLock(id))
+        let paths = store.paths
+        let files = FileSecretStore(root: paths.root)
+        let fm = FileManager.default
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        let replacement = ProxySecret(exit: "socks5://198.51.100.2:1080")
+        let healthy = AccountID("healthy")!
+        var healthyConfig = config(.offline)
+        healthyConfig.id = healthy
+        try store.save(healthyConfig)
 
-        let relaunched = AccountStore(paths: store.paths, secrets: FileSecretStore(root: store.paths.root))
-        _ = relaunched.recoverInterruptedTransactions()
-        XCTAssertEqual(try relaunched.load(id).network, .fixedNode)
-        XCTAssertTrue(relaunched.isFixedNodeLocked(id))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        let accountIDs = ["legacy-bind", "legacy-old", "legacy-new"].compactMap(AccountID.init)
+        for account in accountIDs {
+            var original = config(.fixedNode)
+            original.id = account
+            let directory = paths.accountDir(account)
+            try store.save(original)
+            try files.save(secret, for: account)
+            let operation = UUID()
+            try files.stageReplacement(replacement, for: account, transaction: operation)
+            try Data("interrupted credential write".utf8).write(
+                to: files.directory.appendingPathComponent(".\(account.rawValue).json.123.456.tmp"))
+            try Data("live disk".utf8).write(to: paths.disk(account))
+            try Data("live EFI".utf8).write(to: paths.efi(account))
+            try fm.createDirectory(at: directory.appendingPathComponent("nat-marker"), withIntermediateDirectories: false)
+            let backup = directory.appendingPathComponent("recovery/\(operation.uuidString)")
+            try fm.createDirectory(at: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let owner = AccountTxn.RecoveryOwner(account: account, operation: operation)
+            try FileOps.writeAtomically(JSONEncoder().encode(owner), to: backup.appendingPathComponent("owner.json"), mode: 0o600)
+            try Data("retained backup".utf8).write(to: backup.appendingPathComponent("disk.raw"))
+
+            var target = original
+            target.displayName = "旧操作的目标配置"
+            switch account.rawValue {
+            case "legacy-bind":
+                let intent: [String: Any] = [
+                    "original": try original.encoded().base64EncodedString(),
+                    "target": try target.encoded().base64EncodedString(),
+                    "replacementID": operation.uuidString, "ready": true
+                ]
+                try JSONSerialization.data(withJSONObject: intent).write(
+                    to: directory.appendingPathComponent(".fixed-node-binding.json"))
+            case "legacy-old", "legacy-new":
+                let journal = directory.appendingPathComponent(account.rawValue == "legacy-old" ? ".reset-old" : ".reset-new")
+                try fm.createDirectory(at: journal, withIntermediateDirectories: false)
+                try Data("different disk".utf8).write(to: journal.appendingPathComponent("disk.raw"))
+                try Data("different EFI".utf8).write(to: journal.appendingPathComponent("efi.nvram"))
+                if account.rawValue == "legacy-new" {
+                    try Data("installing".utf8).write(to: journal.appendingPathComponent("state"))
+                    try target.encoded().write(to: paths.configFile(account))
+                }
+            default: XCTFail("Unexpected fixture account")
+            }
+        }
+
+        func snapshot(_ directory: URL) throws -> [String: Data] {
+            try Dictionary(uniqueKeysWithValues: fm.subpathsOfDirectory(atPath: directory.path).map { name in
+                let entry = directory.appendingPathComponent(name)
+                let isDirectory = try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+                return (name, isDirectory ? Data() : try Data(contentsOf: entry))
+            })
+        }
+        let directories = accountIDs.map(paths.accountDir) + [files.directory]
+        let originals = try directories.map(snapshot)
+        let diskHashes = try accountIDs.map { digest(try Data(contentsOf: paths.disk($0))) }
+        let orphanScratch = files.directory.appendingPathComponent(".healthy.json.123.456.tmp")
+        try Data().write(to: orphanScratch)
+
+        let model = try AppModel(paths: paths, secrets: files)
+        defer { model.shutdownControl() }
+        let refusal = "账号目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
+        XCTAssertEqual(model.runtimes.map(\.id), [healthy])
+        XCTAssertEqual(model.store.state(of: healthy), .idle)
+        if case .recoveryError(let message)? = model.dialog {
+            for account in accountIDs { XCTAssertTrue(message.contains("\(account)：\(refusal)")) }
+        } else {
+            XCTFail("Startup must report the affected accounts and the reason for refusal")
+        }
+        for account in accountIDs {
+            XCTAssertEqual(model.store.state(of: account), .blocked(nil), account.rawValue)
+            XCTAssertThrowsError(try model.store.load(account, allowPendingReset: true)) {
+                XCTAssertEqual(String(describing: $0), refusal)
+            }
+            XCTAssertNil(model.store.reserve(.delete, for: account))
+        }
+        for (directory, before) in zip(directories, originals) {
+            XCTAssertTrue(try snapshot(directory) == before, directory.lastPathComponent)
+        }
+        XCTAssertEqual(try accountIDs.map { digest(try Data(contentsOf: paths.disk($0))) }, diskHashes)
+        XCTAssertFalse(fm.fileExists(atPath: orphanScratch.path))
+    }
+
+    func testDanglingLegacyMarkerBlocksCurrentJournalReplay() throws {
+        enum Interrupted: Error { case synthetic }
+        let store = try fixture()
+        try store.save(config(.offline))
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        XCTAssertThrowsError(try store.bindFixedNode(config(.fixedNode), secret: secret) {
+            if $0 == .readyWritten { throw Interrupted.synthetic }
+        })
+        let fm = FileManager.default
+        let marker = store.paths.accountDir(id).appendingPathComponent(".reset-new")
+        try fm.createSymbolicLink(atPath: marker.path, withDestinationPath: "missing-reset-directory")
+        let files = FileSecretStore(root: store.paths.root)
+        let credential = files.directory.appendingPathComponent(".\(id.rawValue).replacement")
+        let journal = store.paths.accountsDir.appendingPathComponent(".txn/\(id.rawValue)/op.json")
+        let before = try [credential, journal, store.paths.configFile(id)].map { try Data(contentsOf: $0) }
+
+        let recovery = store.recoverInterruptedTransactions()
+        XCTAssertTrue(recovery.bindingRecovered.isEmpty)
+        XCTAssertEqual(store.state(of: id), .blocked(nil))
+        XCTAssertFalse(store.isFixedNodeLocked(id))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: marker.path), "missing-reset-directory")
+        XCTAssertTrue(try [credential, journal, store.paths.configFile(id)].map { try Data(contentsOf: $0) } == before)
+    }
+
+    func testLegacyLookupWithNonDirectoryAccountRefusesLoad() throws {
+        let store = try fixture()
+        try Data().write(to: store.paths.accountDir(id))
+        XCTAssertEqual(store.state(of: id), .blocked(nil))
+        XCTAssertThrowsError(try store.load(id)) { error in
+            guard case AccountStore.StoreError.legacyOperationPending = error else {
+                return XCTFail("Expected legacy refusal for ENOTDIR")
+            }
+        }
     }
 
     func testStoppedNATBindingRemovesMarkerAfterCommit() throws {

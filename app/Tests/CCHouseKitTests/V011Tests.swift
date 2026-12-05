@@ -613,7 +613,7 @@ final class ResetStoreTests: XCTestCase {
         })
         XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
         XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), beforeEFI)
-        XCTAssertTrue(store.resetPending(id))
+        XCTAssertEqual(store.state(of: id), .blocked(.reset))
         try fm.removeItem(at: config)
         let relaunched = AccountStore(paths: store.paths)
         XCTAssertEqual(relaunched.recoverInterruptedTransactions().resetRecovered, [id])
@@ -621,25 +621,7 @@ final class ResetStoreTests: XCTestCase {
         restored.generation += 2
         XCTAssertEqual(try AccountConfig.decode(Data(contentsOf: config)), restored)
         XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
-        XCTAssertFalse(relaunched.resetPending(id))
-    }
-
-    func testResetPreparedCrashRollsBackConfigWithoutInstallingDisks() throws {
-        let store = try seeded()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let configPath = store.paths.configFile(id)
-        let before = try Data(contentsOf: configPath)
-        let journal = store.resetJournal(id)
-        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-        try before.write(to: journal.appendingPathComponent("config.json"))
-        try Data("prepared".utf8).write(to: journal.appendingPathComponent("state"))
-        var config = try AccountConfig.decode(before)
-        config.baseVersion = "13.20261130.0800"
-        try config.encoded().write(to: configPath)
-        XCTAssertThrowsError(try store.load(id))
-        XCTAssertEqual(AccountStore(paths: store.paths).recoverInterruptedTransactions().resetRecovered, [id])
-        XCTAssertEqual(try Data(contentsOf: configPath), before)
-        XCTAssertEqual(readString(store.paths.disk(id)), "old-disk+login")
+        XCTAssertEqual(relaunched.state(of: id), .idle)
     }
 
     func testResetCrashBetweenDiskAndEFIRenamesRollsForwardAfterRelaunch() throws {
@@ -650,7 +632,7 @@ final class ResetStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.reset(id) { checkpoint in
             if checkpoint == .afterDisk { throw Interrupted.synthetic }
         })
-        let journal = store.resetJournal(id)
+        let journal = store.recoveryLocation(for: id)
         XCTAssertEqual(readString(journal.appendingPathComponent("old-disk.raw")), "old-disk+login")
         XCTAssertEqual(readString(store.paths.disk(id)), "new-disk")
         XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), oldEFI)
@@ -660,21 +642,8 @@ final class ResetStoreTests: XCTestCase {
         XCTAssertEqual(readString(store.paths.disk(id)), "new-disk")
         XCTAssertEqual(readString(store.paths.efi(id)), "efi-13.20261130.0800")
         XCTAssertEqual(try relaunched.load(id).baseVersion, "13.20261130.0800")
-        XCTAssertFalse(relaunched.resetPending(id))
+        XCTAssertEqual(relaunched.state(of: id), .idle)
         XCTAssertTrue(relaunched.recoverInterruptedTransactions().resetRecovered.isEmpty)
-    }
-
-    func testInterruptedLegacyResetRestoresOldDiskOnLaunch() throws {
-        let store = try seeded()
-        defer { try? FileManager.default.removeItem(at: store.paths.root) }
-        let stash = store.paths.accountDir(id).appendingPathComponent(".reset-old")
-        try FileManager.default.createDirectory(at: stash, withIntermediateDirectories: false)
-        try FileManager.default.moveItem(at: store.paths.disk(id), to: stash.appendingPathComponent("disk.raw"))
-        try Data("interrupted reset".utf8).write(to: store.paths.disk(id))
-        let paths = store.paths
-        _ = store.recoverInterruptedTransactions()
-        XCTAssertEqual(readString(paths.disk(id)), "old-disk+login")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: stash.path))
     }
 
     func testIdleRecoveryCleansOnlyOwnedBackupsForHealthyAccounts() throws {

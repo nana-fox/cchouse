@@ -47,9 +47,9 @@ public struct CCHPaths: Sendable, Equatable {
 
     public var stateFile: URL { root.appendingPathComponent("state.json") }
     public var baseDir: URL { root.appendingPathComponent("base", isDirectory: true) }
-    public var baseDisk: URL { baseDir.appendingPathComponent("debian13-arm64.raw") }
-    public var baseEFI: URL { baseDir.appendingPathComponent("debian13-arm64.efi") }
-    public var baseManifest: URL { baseDir.appendingPathComponent("manifest.json") }
+    public var baseDisk: URL { baseDir.appendingPathComponent(BaseManifest.diskName) }
+    public var baseEFI: URL { baseDir.appendingPathComponent(BaseManifest.efiName) }
+    public var baseManifest: URL { baseDir.appendingPathComponent(BaseManifest.manifestName) }
     public var downloadsDir: URL { root.appendingPathComponent("downloads", isDirectory: true) }
     public var downloadsSHA256Dir: URL { downloadsDir.appendingPathComponent("sha256", isDirectory: true) }
     public var downloadsPartDir: URL { downloadsDir.appendingPathComponent("part", isDirectory: true) }

@@ -8,7 +8,7 @@ import XCTest
 final class AccountCrashTests: XCTestCase {
     private enum Operation: String, CaseIterable {
         case create, createOffline, delete, deleteOffline, replace, reset
-        case bind, bindOffline, resetWithoutEFI, legacyReset
+        case bind, bindOffline, resetWithoutEFI
     }
 
     private func expectedBoundaries(_ operation: Operation) -> Set<String> {
@@ -20,7 +20,6 @@ final class AccountCrashTests: XCTestCase {
         case .reset, .resetWithoutEFI:
             return ["reset.backupDisk", "reset.prepared", "reset.config", "reset.installing", "reset.installDisk", "reset.installEFI",
                     "media.cleanupReady", "media.backupHidden", "media.backupRemoved"]
-        case .legacyReset: return ["legacy.resetMoved"]
         }
     }
 
@@ -113,7 +112,6 @@ final class AccountCrashTests: XCTestCase {
             var firstReplay: [String] = []
             try withExtendedLifetime(InstanceLock.acquire(store.paths.runDir.appendingPathComponent("app.lock"))) {
                 try store.ensureLayout()
-                if operation == .legacyReset { store.diskCheckpoint("legacy.layoutValidated") }
                 try recover(store, expected: expected)
                 firstReplay = steps
                 try recover(makeStore(root), expected: expected)
@@ -134,11 +132,6 @@ final class AccountCrashTests: XCTestCase {
             config.proxy = AccountStore.proxyBlock(id: id, node: try NodeURI.parse(secret.exit).get(), secret: secret)
             try store.bindFixedNode(config, secret: secret)
         case .reset, .resetWithoutEFI: try store.reset(id)
-        case .legacyReset:
-            let old = store.paths.accountDir(id).appendingPathComponent(".reset-old")
-            try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
-            try FileManager.default.moveItem(at: store.paths.disk(id), to: old.appendingPathComponent("disk.raw"))
-            store.diskCheckpoint("legacy.resetMoved")
         }
         try steps.joined(separator: "\n").write(to: root.appendingPathComponent("checkpoints"), atomically: true, encoding: .utf8)
     }
@@ -198,10 +191,6 @@ final class AccountCrashTests: XCTestCase {
             let marker = store.paths.accountDir(id).appendingPathComponent("nat-marker")
             try fm.createDirectory(at: marker, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
         }
-        if operation == .reset {
-            try fm.createDirectory(at: store.resetJournal(id).appendingPathExtension("retired"), withIntermediateDirectories: false)
-        }
-
     }
 
     private func installMedia(_ store: AccountStore, version: String) throws {
@@ -258,7 +247,7 @@ final class AccountCrashTests: XCTestCase {
         var before = try AccountConfig.decode(Data(contentsOf: store.paths.root.appendingPathComponent("fixture-original.json")))
         let resetCommitted = (operation == .reset || operation == .resetWithoutEFI) && [
             "reset.installing", "reset.config", "journal.cloneReplacement.disk.raw", "journal.replacementMode", "reset.installDisk",
-            "journal.cloneReplacement.efi.nvram", "reset.installEFI", "journal.clearRetired", "journal.retired", "journal.cleaned",
+            "journal.cloneReplacement.efi.nvram", "reset.installEFI", "journal.retired", "journal.cleaned",
             "media.cleanupReady", "media.backupHidden", "media.backupRemoved"
         ].contains(point)
         if resetCommitted {
@@ -333,7 +322,6 @@ final class AccountCrashTests: XCTestCase {
                            "I4 configuration and secret describe the same node")
         }
         XCTAssertEqual(secretNames, secret == nil ? [] : ["\(id.rawValue).json"], "I5 no orphan secrets")
-        XCTAssertFalse(try fm.contentsOfDirectory(atPath: account.path).contains { $0.hasSuffix(".retired")
-            || $0 == ".reset-new" || $0 == ".fixed-node-binding.json" }, "I5 lifecycle journals removed")
+        XCTAssertFalse(fm.fileExists(atPath: account.appendingPathComponent("recovery").path), "I5 recovery backups removed")
     }
 }

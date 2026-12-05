@@ -163,19 +163,29 @@ final class UXMatrixTests: XCTestCase {
         runtime.externalSessionOpened()
         rows.append(row("终端或 SSH 会话已接收"))
         runtime.externalSessionClosed()
-        for (name, journal) in [("待恢复重置", store.resetJournal(id))] {
-            try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
-            rows.append(row(name))
-            try FileManager.default.removeItem(at: journal)
-        }
-        let binding = store.paths.accountDir(id).appendingPathComponent(".fixed-node-binding.json")
-        try Data().write(to: binding)
+        let journal = store.paths.accountsDir.appendingPathComponent(".txn/\(id.rawValue)")
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let reset = AccountTxn.Journal(account: id, id: UUID(), kind: .reset, before: try config.encoded(), target: nil,
+                                       artifacts: .init(hadEFI: nil, credential: nil))
+        try JSONEncoder().encode(reset).write(to: journal.appendingPathComponent("op.json"))
+        rows.append(row("待恢复重置"))
+        try FileManager.default.removeItem(at: journal)
+
+        enum Interrupted: Error { case synthetic }
+        let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        var target = config
+        target.network = .fixedNode
+        target.proxy = AccountStore.proxyBlock(id: id, node: try NodeURI.parse(secret.exit).get(), secret: secret)
+        XCTAssertThrowsError(try store.bindFixedNode(target, secret: secret) {
+            if $0 == .readyWritten { throw Interrupted.synthetic }
+        })
         rows.append(row("待恢复节点绑定"))
-        let accountDir = store.paths.accountDir(id)
-        XCTAssertEqual(chmod(accountDir.path, 0o600), 0)
+        // The layout 3 intent includes a staged credential. Recovery refuses when it is unavailable.
+        try store.secrets.discardReplacement(id)
+        XCTAssertEqual(store.recoverInterruptedTransactions().bindingFailed.map(\.0), [id])
         rows.append(row("节点绑定意图暂时不可访问"))
-        XCTAssertEqual(chmod(accountDir.path, 0o700), 0)
-        try FileManager.default.removeItem(at: binding)
+        try FileManager.default.removeItem(at: journal)
         runtime.closeAdmission()
         rows.append(row("退出"))
         let checking = OverviewSpec.derive(lifecycleRefusal: nil, checking: true)
