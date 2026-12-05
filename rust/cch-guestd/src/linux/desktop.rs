@@ -678,17 +678,19 @@ mod tests {
             width: 1,
             height: 1,
         }));
+        host.copy(CHROMIUM, "initial");
         let follow = follow_clipboard(&host, changes, selection_events(false), ready_rx);
         let drive = async {
-            host.copy(CHROMIUM, "polled");
-            // No XFixes notification ever arrives; the fallback poll must still pick it up.
             until(&host, 1).await;
+            host.copy(CHROMIUM, "polled");
+            // No XFixes notification ever arrives; only the fallback poll can pick it up.
+            until(&host, 2).await;
         };
         tokio::select! {
             () = follow => panic!("follower stopped early"),
             () = drive => {}
         }
-        assert_eq!(host.emitted(), ["polled"]);
+        assert_eq!(host.emitted(), ["initial", "polled"]);
     }
 
     async fn until(host: &FakeHost, emitted: usize) {
