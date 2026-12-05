@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, split},
     net::{UnixListener, UnixStream},
     sync::{Semaphore, broadcast, mpsc, watch},
+    task::JoinSet,
     time::timeout,
 };
 
@@ -33,6 +34,8 @@ pub(crate) struct Control {
     ime: Arc<ImeBridge>,
     started: Instant,
     scroll: Mutex<Option<ScrollDevice>>,
+    claude_status_run: Arc<Semaphore>,
+    claude_status_slots: Arc<Semaphore>,
 }
 
 impl Control {
@@ -46,6 +49,8 @@ impl Control {
             ime,
             started: Instant::now(),
             scroll: Mutex::new(ScrollDevice::open().ok()),
+            claude_status_run: Arc::new(Semaphore::new(1)),
+            claude_status_slots: Arc::new(Semaphore::new(2)),
         })
     }
 
@@ -55,28 +60,36 @@ impl Control {
     ) -> io::Result<()> {
         let (reader, writer) = split(stream);
         let (responses, rx) = mpsc::channel(8);
-        let mut output = tokio::spawn(write_output(
+        let output = write_output(
             writer,
             rx,
             self.desktop.events.subscribe(),
             self.desktop.ready.subscribe(),
             self.ime.state(),
-        ));
-        tokio::select! {
-            result = self.requests(BufReader::new(reader), responses) => {
-                if result.is_err() { output.abort(); return result; }
-                output.await.map_err(io::Error::other)?
-            }
-            result = &mut output => result.map_err(io::Error::other)?,
-        }
+        );
+        let requests = Self::requests(
+            BufReader::new(reader),
+            responses,
+            &self.claude_status_run,
+            &self.claude_status_slots,
+            |request| {
+                let control = Arc::clone(&self);
+                async move { control.respond(request).await }
+            },
+        );
+        serve_connection(requests, output).await
     }
 
-    async fn requests<R: AsyncRead + Unpin>(
-        &self,
+    async fn requests<R: AsyncRead + Unpin, Response: Future<Output = Value> + Send + 'static>(
         mut reader: BufReader<R>,
-        responses: mpsc::Sender<Vec<u8>>,
+        responses: mpsc::Sender<io::Result<Vec<u8>>>,
+        claude_status_run: &Arc<Semaphore>,
+        claude_status_slots: &Arc<Semaphore>,
+        respond: impl Fn(Request) -> Response,
     ) -> io::Result<()> {
         let mut bytes = Vec::new();
+        // Dropping the connection's tasks cancels both running and queued status requests.
+        let mut status_tasks = JoinSet::new();
         while read_line(&mut reader, &mut bytes, MAX_LINE).await? {
             let message: Value =
                 serde_json::from_slice(&bytes).map_err(|_| invalid("invalid request JSON"))?;
@@ -85,11 +98,28 @@ impl Control {
                 .ok_or_else(|| invalid("missing request id"))?
                 .to_owned();
             let response = match serde_json::from_value::<Request>(message) {
-                Ok(request) => self.respond(request).await,
+                Ok(request) if matches!(request.operation, Operation::ClaudeStatus) => {
+                    while status_tasks.try_join_next().is_some() {}
+                    if let Ok(slot) = Arc::clone(claude_status_slots).try_acquire_owned() {
+                        let run = Arc::clone(claude_status_run);
+                        let responses = responses.clone();
+                        let response = respond(request);
+                        status_tasks.spawn(async move {
+                            let _slot = slot;
+                            let permit = run.acquire().await.expect("status semaphore stays open");
+                            let response = response.await;
+                            drop(permit);
+                            let _ = responses.send(line(&response, MAX_LINE)).await;
+                        });
+                        continue;
+                    }
+                    json!({"id": id, "ok": false, "error": "claude_status busy"})
+                }
+                Ok(request) => respond(request).await,
                 Err(_) => json!({"id": id, "ok": false, "error": "invalid operation or arguments"}),
             };
             responses
-                .send(line(&response, MAX_LINE)?)
+                .send(Ok(line(&response, MAX_LINE)?))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed"))?;
         }
@@ -230,9 +260,23 @@ impl Control {
     }
 }
 
+async fn serve_connection(
+    requests: impl Future<Output = io::Result<()>>,
+    output: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    tokio::pin!(output);
+    tokio::select! {
+        result = requests => {
+            result?;
+            output.await
+        }
+        result = &mut output => result,
+    }
+}
+
 async fn write_output<W: AsyncWrite + Unpin>(
     mut writer: W,
-    mut responses: mpsc::Receiver<Vec<u8>>,
+    mut responses: mpsc::Receiver<io::Result<Vec<u8>>>,
     mut events: broadcast::Receiver<Value>,
     mut ready: watch::Receiver<Option<Geometry>>,
     mut ime_state: watch::Receiver<ImeState>,
@@ -250,7 +294,7 @@ async fn write_output<W: AsyncWrite + Unpin>(
             biased;
             response = responses.recv() => {
                 let Some(response) = response else { return writer.shutdown().await; };
-                writer.write_all(&response).await?;
+                writer.write_all(&response?).await?;
             }
             change = ready.changed() => {
                 if change.is_err() { return Ok(()); }
@@ -400,6 +444,287 @@ async fn read_guest_json(user: &GuestUser, path: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::DuplexStream,
+        sync::{Notify, oneshot},
+        task::JoinHandle,
+    };
+
+    const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+    const BLOCKED_CHECK: Duration = Duration::from_millis(50);
+
+    struct Connection {
+        client: BufReader<DuplexStream>,
+        task: JoinHandle<io::Result<()>>,
+    }
+
+    impl Connection {
+        fn start<Response: Future<Output = Value> + Send + 'static>(
+            run: Arc<Semaphore>,
+            slots: Arc<Semaphore>,
+            respond: impl Fn(Request) -> Response + Send + 'static,
+        ) -> Self {
+            let (client, server) = tokio::io::duplex(512);
+            let task = tokio::spawn(async move {
+                let (reader, writer) = split(server);
+                let (responses, response_rx) = mpsc::channel(8);
+                let (_events, event_rx) = broadcast::channel(1);
+                let (_ready, ready_rx) = watch::channel(None);
+                let (_ime, ime_rx) = watch::channel(ImeState::default());
+                serve_connection(
+                    Control::requests(BufReader::new(reader), responses, &run, &slots, respond),
+                    write_output(writer, response_rx, event_rx, ready_rx, ime_rx),
+                )
+                .await
+            });
+            Self {
+                client: BufReader::new(client),
+                task,
+            }
+        }
+
+        async fn send(&mut self, request: Value) {
+            self.client
+                .write_all(&line(&request, MAX_LINE).unwrap())
+                .await
+                .unwrap();
+        }
+
+        async fn status(&mut self, id: &str) {
+            self.send(json!({"id": id, "op": "claude_status"})).await;
+        }
+
+        async fn receive(&mut self) -> Value {
+            let mut response = Vec::new();
+            assert!(
+                timeout(
+                    RESPONSE_TIMEOUT,
+                    read_line(&mut self.client, &mut response, MAX_LINE)
+                )
+                .await
+                .expect("control response timed out")
+                .unwrap()
+            );
+            serde_json::from_slice(&response).unwrap()
+        }
+
+        async fn expect_ok(&mut self, id: &str) {
+            assert_eq!(self.receive().await, json!({"id": id, "ok": true}));
+        }
+
+        async fn finish(self) -> io::Result<()> {
+            drop(self.client);
+            timeout(RESPONSE_TIMEOUT, self.task).await.unwrap().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_claude_status_does_not_block_ping_or_interaction() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (task_started, task_release) = (Arc::clone(&started), Arc::clone(&release));
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            move |request| {
+                let (started, release) = (Arc::clone(&task_started), Arc::clone(&task_release));
+                async move {
+                    match request.operation {
+                        Operation::ClaudeStatus => {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        Operation::Ping | Operation::ImeReset { generation: 1 } => {}
+                        _ => panic!("unexpected operation"),
+                    }
+                    json!({"id": request.id, "ok": true})
+                }
+            },
+        );
+        connection.status("status").await;
+        timeout(RESPONSE_TIMEOUT, started.notified()).await.unwrap();
+        connection.send(json!({"id":"ping","op":"ping"})).await;
+        connection
+            .send(json!({"id":"reset","op":"ime_reset","generation":1}))
+            .await;
+        connection.expect_ok("ping").await;
+        connection.expect_ok("reset").await;
+        release.notify_one();
+        connection.expect_ok("status").await;
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_status_has_one_runner_and_one_waiter_across_connections() {
+        let run = Arc::new(Semaphore::new(1));
+        let slots = Arc::new(Semaphore::new(2));
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let release_first = Arc::new(Notify::new());
+        let respond = {
+            let release = Arc::clone(&release_first);
+            move |request: Request| {
+                let (started, release) = (started.clone(), Arc::clone(&release));
+                async move {
+                    assert!(matches!(request.operation, Operation::ClaudeStatus));
+                    started.send(request.id.clone()).unwrap();
+                    if request.id == "first" {
+                        release.notified().await;
+                    }
+                    json!({"id": request.id, "ok": true})
+                }
+            }
+        };
+        let mut first = Connection::start(Arc::clone(&run), Arc::clone(&slots), respond.clone());
+        let mut other = Connection::start(run, slots, respond);
+
+        first.status("first").await;
+        assert_eq!(
+            timeout(RESPONSE_TIMEOUT, starts.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        other.status("waiting").await;
+        other.status("excess").await;
+        assert_eq!(
+            other.receive().await,
+            json!({"id":"excess","ok":false,"error":"claude_status busy"})
+        );
+        assert!(
+            timeout(BLOCKED_CHECK, starts.recv()).await.is_err(),
+            "waiting status started while first was active"
+        );
+
+        release_first.notify_one();
+        first.expect_ok("first").await;
+        assert_eq!(
+            timeout(RESPONSE_TIMEOUT, starts.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("waiting")
+        );
+        other.expect_ok("waiting").await;
+        first.finish().await.unwrap();
+        other.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interactions_start_and_finish_in_arrival_order() {
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let release_preedit = Arc::new(Notify::new());
+        let release = Arc::clone(&release_preedit);
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            move |request| {
+                let (started, release) = (started.clone(), Arc::clone(&release));
+                async move {
+                    match request.operation {
+                        Operation::ImePreedit { .. } => {
+                            started.send("preedit").unwrap();
+                            release.notified().await;
+                        }
+                        Operation::ImeCommit { .. } => started.send("commit").unwrap(),
+                        Operation::ImeReset { .. } => started.send("reset").unwrap(),
+                        _ => panic!("unexpected operation"),
+                    }
+                    json!({"id": request.id, "ok": true})
+                }
+            },
+        );
+        connection.send(json!({"id":"preedit","op":"ime_preedit","text":"a","cursor_begin":0,"cursor_end":1,"generation":1})).await;
+        assert_eq!(
+            timeout(RESPONSE_TIMEOUT, starts.recv()).await.unwrap(),
+            Some("preedit")
+        );
+        connection
+            .send(json!({"id":"commit","op":"ime_commit","text":"a","generation":1}))
+            .await;
+        connection
+            .send(json!({"id":"reset","op":"ime_reset","generation":1}))
+            .await;
+        assert!(
+            timeout(BLOCKED_CHECK, starts.recv()).await.is_err(),
+            "interaction started before preedit finished"
+        );
+
+        release_preedit.notify_one();
+        connection.expect_ok("preedit").await;
+        for id in ["commit", "reset"] {
+            assert_eq!(
+                timeout(RESPONSE_TIMEOUT, starts.recv()).await.unwrap(),
+                Some(id)
+            );
+            connection.expect_ok(id).await;
+        }
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_cancel_running_and_queued_status_on_eof_or_invalid_json() {
+        for invalid_json in [false, true] {
+            let run = Arc::new(Semaphore::new(1));
+            let slots = Arc::new(Semaphore::new(2));
+            let started = Arc::new(Notify::new());
+            let (guard, dropped) = oneshot::channel::<()>();
+            let guard = Arc::new(Mutex::new(Some(guard)));
+            let task_started = Arc::clone(&started);
+            let mut connection =
+                Connection::start(Arc::clone(&run), Arc::clone(&slots), move |request| {
+                    let (guard, started) = (Arc::clone(&guard), Arc::clone(&task_started));
+                    async move {
+                        if matches!(request.operation, Operation::ClaudeStatus) {
+                            let _guard = guard
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("only one status may start");
+                            started.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        json!({"id": request.id, "ok": true})
+                    }
+                });
+            connection.status("running").await;
+            timeout(RESPONSE_TIMEOUT, started.notified()).await.unwrap();
+            connection.status("queued").await;
+            connection.send(json!({"id":"ping","op":"ping"})).await;
+            connection.expect_ok("ping").await;
+            assert_eq!(slots.available_permits(), 0);
+
+            if invalid_json {
+                connection.client.write_all(b"invalid\n").await.unwrap();
+            } else {
+                connection.client.shutdown().await.unwrap();
+            }
+            let result = timeout(RESPONSE_TIMEOUT, connection.task)
+                .await
+                .unwrap()
+                .unwrap();
+            if invalid_json {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                result.unwrap();
+            }
+            assert!(timeout(RESPONSE_TIMEOUT, dropped).await.unwrap().is_err());
+            assert!(
+                !timeout(
+                    RESPONSE_TIMEOUT,
+                    read_line(&mut connection.client, &mut Vec::new(), MAX_LINE)
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            );
+            let _both_slots = timeout(RESPONSE_TIMEOUT, slots.acquire_many(2))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.available_permits(), 1);
+        }
+    }
 
     #[test]
     fn ping_reports_the_compile_time_build_or_dev() {
