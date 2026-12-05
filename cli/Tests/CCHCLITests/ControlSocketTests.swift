@@ -4,7 +4,7 @@ import Darwin
 import XCTest
 
 final class ControlSocketTests: XCTestCase {
-    func testMissingSocketDoesNotHidePermissionDenied() throws {
+    func testUnavailableSocketsDoNotHidePermissionDenied() throws {
         guard geteuid() != 0 else { throw XCTSkip("Root bypasses directory search permissions") }
         try withSocketRoot { root in
             let blocked = root.appendingPathComponent("blocked")
@@ -12,25 +12,27 @@ final class ControlSocketTests: XCTestCase {
             XCTAssertEqual(chmod(blocked.path, 0), 0)
             defer { chmod(blocked.path, 0o700) }
             let denied = blocked.appendingPathComponent("control.sock").path
+            let stale = root.appendingPathComponent("stale.sock").path
+            close(try bindSocket(stale))
             let missing = root.appendingPathComponent("missing.sock").path
-            XCTAssertThrowsError(try ControlConnection.open(candidates: [denied, missing])) { error in
-                guard case ClientError.io(let message) = error else { return XCTFail("Expected EACCES, got \(error)") }
-                XCTAssertTrue(message.contains(String(cString: strerror(EACCES))), message)
+            for unavailable in [stale, missing] {
+                XCTAssertThrowsError(try ControlConnection.open(candidates: [denied, unavailable]), unavailable) { error in
+                    guard case ClientError.io(let message) = error else { return XCTFail("Expected EACCES, got \(error)") }
+                    XCTAssertTrue(message.contains(String(cString: strerror(EACCES))), message)
+                }
             }
         }
     }
 
-    func testMissingSocketDoesNotHideConnectionRefused() throws {
+    func testStaleAndMissingSocketsReportNotRunning() throws {
         try withSocketRoot { root in
-            let refused = root.appendingPathComponent("refused.sock").path
-            close(try bindSocket(refused))
+            let stale = root.appendingPathComponent("stale.sock").path
+            close(try bindSocket(stale))
             let missing = root.appendingPathComponent("missing.sock").path
-            XCTAssertThrowsError(try ControlConnection.open(candidates: [refused, missing])) { error in
-                guard case ClientError.io(let message) = error else { return XCTFail("Expected ECONNREFUSED, got \(error)") }
-                XCTAssertTrue(message.contains(String(cString: strerror(ECONNREFUSED))), message)
-            }
-            XCTAssertThrowsError(try ControlConnection.open(candidates: [missing])) { error in
-                guard case ClientError.notRunning = error else { return XCTFail("Expected notRunning, got \(error)") }
+            for unavailable in [stale, missing] {
+                XCTAssertThrowsError(try ControlConnection.open(candidates: [unavailable]), unavailable) { error in
+                    guard case ClientError.notRunning = error else { return XCTFail("Expected notRunning, got \(error)") }
+                }
             }
         }
     }
