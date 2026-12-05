@@ -24,6 +24,7 @@ final class AccountStore {
         case illegalTransition(from: NetworkMode, to: NetworkMode), missingNode
         case lockViolation(AccountID, NetworkMode)
         case resetPending(AccountID), bindingPending(AccountID), bindingRequired
+        case legacyOperationPending
         case accountDirectoryAlias(String, AccountID)
         case accountDirectoryConflict(String, AccountID)
         case deleteCleanup(AccountID, String)
@@ -37,6 +38,7 @@ final class AccountStore {
                 return "账号 \(id) 已锁定为固定节点（零直连），但 config.json 被改成了 \(m.rawValue)：已拒绝加载/保存，请恢复为 fixed_node"
             case .resetPending(let id): return "账号 \(id) 有未完成的重置，暂不可用"
             case .bindingPending(let id): return "账号 \(id) 有未完成的节点绑定，暂不可用"
+            case .legacyOperationPending: return "账号目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
             case .bindingRequired: return "请通过绑定固定节点完成这次网络切换"
             case .accountDirectoryAlias(let name, let id):
                 return "账号目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
@@ -289,10 +291,15 @@ final class AccountStore {
     /// written whenever the account is saved as `fixed_node` and never removed (except by delete, or when
     /// the very save that created it fails), wins.
     func load(_ id: AccountID, allowPendingReset: Bool = false) throws -> AccountConfig {
-        if bindingPending(id) { throw StoreError.bindingPending(id) }
-        if !allowPendingReset, resetPending(id) { throw StoreError.resetPending(id) }
-        if transactionPending(id),
-           !(allowPendingReset && transactionKind(id) == .reset) { throw StoreError.transactionPending(id) }
+        guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
+        if transactionPending(id) {
+            switch try? journal(id).kind {
+            case .bind: throw StoreError.bindingPending(id)
+            case .reset where allowPendingReset: break
+            case .reset: throw StoreError.resetPending(id)
+            default: throw StoreError.transactionPending(id)
+            }
+        }
         return try readConfig(id, healLock: true)
     }
 
@@ -333,7 +340,8 @@ final class AccountStore {
     private func saveConfig(_ config: AccountConfig) throws -> AccountConfig {
         try ensureLayout()
         let id = config.id
-        if transactionPending(id) || legacyPending(id) { throw StoreError.transactionPending(id) }
+        guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
+        guard !transactionPending(id) else { throw StoreError.transactionPending(id) }
         if config.network == .fixedNode && config.proxy == nil { throw StoreError.missingNode }
         if config.network != .fixedNode && isFixedNodeLocked(config.id) {
             throw StoreError.lockViolation(config.id, config.network)
@@ -391,6 +399,7 @@ final class AccountStore {
 
     func state(of id: AccountID, owner: AccountTxn.Permit? = nil) -> AccountTxn.State {
         accountLock.withLock {
+            if legacyPending(id) { return .blocked(nil) }
             if let replay = recovering[id] { return .recovering(replay) }
             let permit = owners[id]
             if let permit, permit != owner { return .operating(permit) }
@@ -398,8 +407,6 @@ final class AccountStore {
                 let record = try? journal(id)
                 return .blocked(record?.kind)
             }
-            if legacyBindingPending(id) { return .blocked(.bind) }
-            if resetPending(id) { return .blocked(.reset) }
             if let permit { return .operating(permit) }
             guard let aliases = try? accountAliases(), aliases[id] == nil else { return .blocked(nil) }
             if (try? isDefinitelyAbsent(paths.accountDir(id))) == true { return .absent }
@@ -471,17 +478,13 @@ final class AccountStore {
         return record
     }
 
-    private func transactionKind(_ id: AccountID) -> AccountTxn.Kind? {
-        guard transactionPending(id) else { return nil }
-        return try? journal(id).kind
-    }
-
     private func beginJournal(_ kind: AccountTxn.Kind, id: AccountID, owner: AccountTxn.Permit?,
                               before: AccountConfig?, target: AccountConfig?, hadEFI: Bool? = nil,
                               credential: UUID? = nil) throws -> AccountTxn.Journal {
         try ensureLayout()
         try requireOwner(id, owner, kind: kind)
-        guard !transactionPending(id), !legacyPending(id) else { throw StoreError.transactionPending(id) }
+        guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
+        guard !transactionPending(id) else { throw StoreError.transactionPending(id) }
         let nonce = owner?.id ?? UUID()
         let credential = kind == .bind || (target?.network == .fixedNode && target?.proxy?.isPendingBinding != true && kind == .create) ? nonce : credential
         let record = AccountTxn.Journal(account: id, id: nonce, kind: kind, before: try before?.encoded(),
@@ -552,28 +555,17 @@ final class AccountStore {
     }
 
     private func legacyPending(_ id: AccountID) -> Bool {
-        [bindingIntentURL(id), legacyResetJournal(id), legacyReset(id)].contains {
-            (try? isDefinitelyAbsent($0)) != true
-        }
+        legacyPending(in: paths.accountDir(id))
     }
 
-    private struct BindingIntent: Codable {
-        let original: Data
-        let target: Data
-        let replacementID: UUID?
-        var ready = false
+    private func legacyPending(in directory: URL) -> Bool {
+        [".fixed-node-binding.json", ".reset-new", ".reset-old"].contains {
+            (try? isDefinitelyAbsent(directory.appendingPathComponent($0))) != true
+        }
     }
 
     enum BindingCheckpoint: CaseIterable {
         case intentWritten, secretWritten, readyWritten, lockWritten, configWritten
-    }
-
-    private func bindingIntentURL(_ id: AccountID) -> URL {
-        bindingIntentURL(in: paths.accountDir(id))
-    }
-
-    private func bindingIntentURL(in directory: URL) -> URL {
-        directory.appendingPathComponent(".fixed-node-binding.json")
     }
 
     /// Only ENOENT proves absence. Permissions and other lookup failures keep the account blocked.
@@ -586,11 +578,7 @@ final class AccountStore {
     }
 
     func bindingPending(_ id: AccountID) -> Bool {
-        transactionKind(id) == .bind || legacyBindingPending(id)
-    }
-
-    private func legacyBindingPending(_ id: AccountID) -> Bool {
-        (try? isDefinitelyAbsent(bindingIntentURL(id))) != true
+        legacyPending(id) || (transactionPending(id) && (try? journal(id).kind) == .bind)
     }
 
     /// The intent contains only the two non-secret config records. The credential stays in SecretStore.
@@ -650,59 +638,13 @@ final class AccountStore {
         return next
     }
 
-    private func finishBinding(_ intent: BindingIntent, id: AccountID,
-                               checkpoint: (BindingCheckpoint) throws -> Void = { _ in }) throws {
-        let url = bindingIntentURL(id)
-        let configURL = paths.configFile(id)
-        let original = try AccountConfig.decode(intent.original)
-        let target = try AccountConfig.decode(intent.target)
-        let current = try AccountConfig.decode(Data(contentsOf: configURL))
-        guard original.id == id, target.id == id, target.network == .fixedNode,
-              target.proxy != nil, NetworkMode.canTransition(from: original.network, to: target.network),
-              current == original || current == target else { throw StoreError.bindingPending(id) }
-        if !intent.ready {
-            guard current == original else { throw StoreError.bindingPending(id) }
-            if original.network == .fixedNode {
-                try secrets.discardReplacement(id)
-            } else {
-                guard !isFixedNodeLocked(id) else { throw StoreError.bindingPending(id) }
-                try secrets.delete(id)
-            }
-            diskCheckpoint("node.rollbackSecret")
-        } else {
-            // Ready is irreversible. For an existing fixed account replace credentials only now.
-            if original.network == .fixedNode {
-                // A fixed-to-fixed intent from a development build with no identity cannot prove
-                // which active credential survived. Keep both records for manual recovery.
-                guard let transaction = intent.replacementID else { throw StoreError.bindingPending(id) }
-                try secrets.promoteReplacement(id, transaction: transaction)
-                diskCheckpoint("node.promoted")
-            }
-            guard try secrets.load(id) != nil else { throw StoreError.missingNode }
-            try writeFixedNodeLock(id)
-            diskCheckpoint("node.lock")
-            try checkpoint(.lockWritten)
-            if current != target { try FileOps.writeAtomically(intent.target, to: configURL, mode: 0o600) }
-            diskCheckpoint("node.config")
-            try checkpoint(.configWritten)
-        }
-        try FileManager.default.removeItem(at: url)
-        diskCheckpoint("node.cleanup")
-    }
-
-    private func recoverBinding(_ id: AccountID) throws {
-        try ensureLayout()
-        guard !resetPending(id) else { throw StoreError.bindingPending(id) }
-        let intent = try JSONDecoder().decode(BindingIntent.self, from: Data(contentsOf: bindingIntentURL(id)))
-        try finishBinding(intent, id: id)
-    }
-
     /// Only call after a stopped NAT guest's binding commits, or during startup recovery.
     func cleanupStaleNATMarker(_ id: AccountID) {
         guard DataLayout.check(paths.root) == nil else {
             NSLog("cchouse: account \(id.rawValue) nat-marker cleanup refused by data layout")
             return
         }
+        guard !legacyPending(id) else { return }
         let directory = open(paths.accountDir(id).path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         let code: Int32
         if directory >= 0 {
@@ -985,31 +927,7 @@ final class AccountStore {
         diskCheckpoint(operation + ".efiMode")
     }
 
-    enum ResetPhase: String {
-        case prepared  // The original disks are still installed; restore the original config.
-        case installing  // The config is durable; finish installing both staged disks.
-    }
-
     enum ResetCheckpoint { case beforeConfig, afterConfig, afterDisk }
-
-    func resetJournal(_ id: AccountID) -> URL {
-        if transactionKind(id) == .reset, let record = try? journal(id) { return recoveryDirectory(record) }
-        return legacyResetJournal(id)
-    }
-
-    private func legacyResetJournal(_ id: AccountID) -> URL {
-        paths.accountDir(id).appendingPathComponent(".reset-new", isDirectory: true)
-    }
-
-    private func legacyReset(_ id: AccountID) -> URL {
-        paths.accountDir(id).appendingPathComponent(".reset-old", isDirectory: true)
-    }
-
-    func resetPending(_ id: AccountID) -> Bool {
-        if transactionKind(id) == .reset { return true }
-        let fm = FileManager.default
-        return fm.fileExists(atPath: resetJournal(id).path) || fm.fileExists(atPath: legacyReset(id).path)
-    }
 
     /// Clone into the journal, persist the config, then atomically replace each disk. Each immutable
     /// staged file and original backup survives until the journal itself is retired.
@@ -1232,53 +1150,12 @@ final class AccountStore {
         if current != target { try writeSnapshot(target) }
         diskCheckpoint("reset.config")
         try checkpoint(.afterConfig)
-        try installResetDisks(id, journal: directory, afterDisk: { try checkpoint(.afterDisk) }, retire: false)
-        return try finishMedia(record, config: target, committed: true)
-    }
-
-    private func installResetDisks(_ id: AccountID, journal: URL, afterDisk: () throws -> Void = {}, retire: Bool = true) throws {
-        try replaceWithClone(journal.appendingPathComponent("disk.raw"), at: paths.disk(id), journal: journal)
+        try replaceWithClone(directory.appendingPathComponent("disk.raw"), at: paths.disk(id), journal: directory)
         diskCheckpoint("reset.installDisk")
-        try afterDisk()
-        try replaceWithClone(journal.appendingPathComponent("efi.nvram"), at: paths.efi(id), journal: journal)
+        try checkpoint(.afterDisk)
+        try replaceWithClone(directory.appendingPathComponent("efi.nvram"), at: paths.efi(id), journal: directory)
         diskCheckpoint("reset.installEFI")
-        if retire { try retireJournal(journal) }
-    }
-
-    private func recoverInterruptedReset(_ id: AccountID) throws {
-        let fm = FileManager.default
-        let journal = legacyResetJournal(id)
-        let legacy = legacyReset(id)
-        let hasJournal = fm.fileExists(atPath: journal.path)
-        let hasLegacy = fm.fileExists(atPath: legacy.path)
-        guard !(hasJournal && hasLegacy) else { throw StoreError.resetPending(id) }
-        if hasLegacy {
-            // Previous builds could leave the only original disk in this stash.
-            let disk = legacy.appendingPathComponent("disk.raw")
-            let efi = legacy.appendingPathComponent("efi.nvram")
-            if fm.fileExists(atPath: disk.path) {
-                try replaceWithClone(disk, at: paths.disk(id), journal: legacy)
-            } else if !fm.fileExists(atPath: paths.disk(id).path) {
-                throw StoreError.resetPending(id)
-            }
-            if fm.fileExists(atPath: efi.path) { try replaceWithClone(efi, at: paths.efi(id), journal: legacy) }
-            try retireJournal(legacy)
-        }
-        guard hasJournal else { return }
-        let state = journal.appendingPathComponent("state")
-        if fm.fileExists(atPath: state.path) {
-            switch ResetPhase(rawValue: try String(contentsOf: state, encoding: .utf8)) {
-            case .prepared:
-                try FileOps.writeAtomically(Data(contentsOf: journal.appendingPathComponent("config.json")),
-                                            to: paths.configFile(id), mode: 0o600)
-                diskCheckpoint("reset.recoverConfig")
-            case .installing:
-                return try installResetDisks(id, journal: journal)
-            case nil:
-                throw StoreError.resetPending(id)
-            }
-        }
-        try retireJournal(journal) // no phase means staging was interrupted before any live write
+        return try finishMedia(record, config: target, committed: true)
     }
 
     private func replaceWithClone(_ original: URL, at destination: URL, journal: URL) throws {
@@ -1290,21 +1167,6 @@ final class AccountStore {
         guard chmod(scratch.path, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         diskCheckpoint("journal.replacementMode")
         guard rename(scratch.path, destination.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-    }
-
-    private func retiredJournal(_ journal: URL) -> URL { journal.appendingPathExtension("retired") }
-
-    /// Rename the whole journal first. A crash during recursive deletion cannot make live recovery
-    /// mistake a partially deleted backup for an unfinished transaction.
-    private func retireJournal(_ journal: URL) throws {
-        let retired = retiredJournal(journal)
-        if (try? FileManager.default.removeItem(at: retired)) != nil { diskCheckpoint("journal.clearRetired") }
-        guard rename(journal.path, retired.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        diskCheckpoint("journal.retired")
-        try? FileManager.default.removeItem(at: retired)
-        diskCheckpoint("journal.cleaned")
     }
 
     private func rollbackPlan(_ original: AccountConfig, target: AccountConfig,
@@ -1332,18 +1194,13 @@ final class AccountStore {
     }
 
     func recoveryLocation(for id: AccountID) -> URL {
-        if let record = try? journal(id), record.kind == .reset {
+        if !legacyPending(id), let record = try? journal(id), record.kind == .reset {
             if record.phase == .cleanup {
                 if let directory = verifiedCleanupLocation(record) { return directory }
             } else if let directory = try? verifiedRecovery(record),
                       privateRegularFile(directory.appendingPathComponent("old-disk.raw")) {
                 return directory
             }
-        }
-        for (directory, disk) in [(legacyResetJournal(id), "old-disk.raw"), (legacyReset(id), "disk.raw")] {
-            if (try? requirePrivateDirectory(paths.accountDir(id), allowGroupAndOther: true)) != nil,
-               (try? requirePrivateDirectory(directory, allowGroupAndOther: true)) != nil,
-               regularFile(directory.appendingPathComponent(disk)) { return directory }
         }
         let account = paths.accountDir(id)
         return (try? requirePrivateDirectory(account, allowGroupAndOther: true)) != nil ? account : paths.accountsDir
@@ -1388,33 +1245,8 @@ final class AccountStore {
         // Re-enumerate after replay: published and removed account directories may have changed.
         let currentNames = (try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)) ?? names
         recoverAccountDirectories(currentNames, aliases: aliases, failures: &out.cleanupFailures)
-        for id in currentNames.compactMap(AccountID.init) where aliases[id] == nil && owners[id] == nil && !transactionPending(id) {
-            let count = [legacyBindingPending(id), resetPending(id)].filter { $0 }.count
-            if count > 1 { out.failed.append((id, StoreError.transactionPending(id))); continue }
-            if bindingPending(id) {
-                do {
-                    try recoverBinding(id)
-                    out.bindingRecovered.append(id)
-                } catch {
-                    out.bindingFailed.append((id, error))
-                    continue
-                }
-            }
-            let journals = [resetJournal(id), legacyReset(id)]
-            for journal in journals {
-                if (try? FileManager.default.removeItem(at: retiredJournal(journal))) != nil {
-                    diskCheckpoint("recovery.cleanedRetired")
-                }
-            }
-            if resetPending(id) {
-                do {
-                    try recoverInterruptedReset(id)
-                    out.resetRecovered.append(id)
-                } catch {
-                    out.resetFailed.append((id, error))
-                    continue
-                }
-            }
+        for id in currentNames.compactMap(AccountID.init) where aliases[id] == nil && owners[id] == nil {
+            guard !legacyPending(id), !transactionPending(id) else { continue }
             if let data = try? Data(contentsOf: paths.configFile(id)),
                let config = try? AccountConfig.decode(data), config.id == id, config.network != .hostDirect {
                 cleanupStaleNATMarker(id)
@@ -1461,7 +1293,8 @@ final class AccountStore {
             } else if let operation = deletionOperation(name) {
                 do {
                     let record = try deletionRecord(operation)
-                    guard owners[record.account] == nil, !transactionPending(record.account) else { continue }
+                    guard owners[record.account] == nil, !legacyPending(record.account),
+                          !transactionPending(record.account) else { continue }
                     _ = try settleDelete(record)
                 } catch { report.cleanupFailures.append(error) }
             } else if [".preparing-", ".retired-"].contains(where: { prefix in
@@ -1489,7 +1322,7 @@ final class AccountStore {
     }
 
     private func settleRecorded(_ record: AccountTxn.Journal) throws -> AccountConfig? {
-        guard !legacyPending(record.account) else { throw StoreError.transactionPending(record.account) }
+        guard !legacyPending(record.account) else { throw StoreError.legacyOperationPending }
         recovering[record.account] = record.id
         defer { recovering[record.account] = nil }
         switch record.kind {
@@ -1519,15 +1352,8 @@ final class AccountStore {
             }
         }
         if let files = secrets as? FileSecretStore {
-            do {
-                try files.clearAbandonedWrites(keepReplacement: { id in
-                    transactionPending(id) || bindingPending(id) || (aliases[id] ?? []).contains { candidate in
-                        !candidate.verifiedOwner || (try? isDefinitelyAbsent(bindingIntentURL(in: candidate.directory))) != true
-                    }
-                }) {
-                    diskCheckpoint("recovery.secretScratch")
-                }
-            } catch { failures.append(error) }
+            do { try cleanAbandonedSecretWrites(files, aliases: aliases) }
+            catch { failures.append(error) }
         }
         do {
             let protectedDeletes = Set(try deletionRecords().map(\.account))
@@ -1546,6 +1372,34 @@ final class AccountStore {
                 catch { failures.append(error) }
             }
         } catch { failures.append(error) }
+    }
+
+    /// The generic SecretStore sweep filters replacements only. Startup must also preserve
+    /// atomic-write scratch files when their account directory is quarantined.
+    private func cleanAbandonedSecretWrites(_ files: FileSecretStore, aliases: [AccountID: [AccountAlias]]) throws {
+        guard try !isDefinitelyAbsent(files.directory) else { return }
+        for name in try FileManager.default.contentsOfDirectory(atPath: files.directory.path) {
+            guard let id = abandonedSecretWriteOwner(name), !legacyPending(id),
+                  !(aliases[id] ?? []).contains(where: { !$0.verifiedOwner || legacyPending(in: $0.directory) }) else { continue }
+            if name.hasSuffix(".replacement") {
+                guard !transactionPending(id) else { continue }
+                try files.discardReplacement(id)
+            } else if unlink(files.directory.appendingPathComponent(name).path) != 0, errno != ENOENT {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            diskCheckpoint("recovery.secretScratch")
+        }
+    }
+
+    private func abandonedSecretWriteOwner(_ name: String) -> AccountID? {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.first == "" else { return nil }
+        if parts.count == 3, parts[2] == "replacement" { return AccountID(String(parts[1])) }
+        guard parts.count >= 6, parts.last == "tmp",
+              Int32(parts[parts.count - 3]) != nil, UInt32(parts[parts.count - 2]) != nil else { return nil }
+        if parts.count == 6, parts[2] == "json" { return AccountID(String(parts[1])) }
+        if parts.count == 7, parts[1] == "", parts[3] == "replacement" { return AccountID(String(parts[2])) }
+        return nil
     }
 
     private func removeOrphanedSecret(_ id: AccountID, aliases: [AccountID: [AccountAlias]], checkpoint: String) throws {
