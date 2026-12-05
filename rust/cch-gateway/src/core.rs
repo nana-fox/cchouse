@@ -280,8 +280,11 @@ impl LinkCore {
                     return None;
                 }
                 let socket = self.active.get::<tcp::Socket>(flow.handle);
-                (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none())
-                    .then_some(id)
+                // A finished TIME-WAIT flow no longer needs a slot. Keep CLOSED
+                // sockets with a remote endpoint until their queued reset is sent.
+                (socket.state() == tcp::State::TimeWait
+                    || (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none()))
+                .then_some(id)
             })
             .collect();
         for id in closed {
