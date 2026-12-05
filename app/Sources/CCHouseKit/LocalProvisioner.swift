@@ -289,15 +289,38 @@ struct LocalProvisioner: LocalProvisionerProtocol {
 }
 
 extension CCHPaths {
+    /// Lexical checks only, plus `realpath` on what exists: Foundation's `standardizedFileURL` and
+    /// `resolvingSymlinksInPath()` rewrite `/private/tmp` to `/tmp` only once a path exists, so their answer
+    /// flipped after the staging directory was created (#131). The parent must be spelled as `runDir` or as
+    /// its real path (`contentsOfDirectory` returns `/private/tmp/…` even for a `/tmp/…` root).
     func isBaseStagingDirectory(_ directory: URL) -> Bool {
-        let dir = directory.standardizedFileURL
-        let name = dir.lastPathComponent
-        return directory.path == dir.path
+        let parent = directory.deletingLastPathComponent()
+        let name = directory.lastPathComponent
+        let realRun = Self.realPath(root) + "/run"
+        var status = stat()
+        return !directory.pathComponents.contains { $0 == "." || $0 == ".." }
             && name.hasPrefix(BaseManifest.stagingPrefix)
             && UUID(uuidString: String(name.dropFirst(BaseManifest.stagingPrefix.count))) != nil
-            && dir.deletingLastPathComponent().path == runDir.path
-            && dir.deletingLastPathComponent().resolvingSymlinksInPath().path
-                == root.resolvingSymlinksInPath().appendingPathComponent("run").path
+            && (parent.path == runDir.path || parent.path == realRun)
+            && Self.realPath(parent) == realRun
+            && (lstat(directory.path, &status) != 0 || status.st_mode & S_IFMT == S_IFDIR)
+    }
+
+    /// `realpath` of the deepest existing ancestor with the missing tail appended; callers reject `.`/`..`.
+    private static func realPath(_ url: URL) -> String {
+        var tail: [String] = []
+        var current = url.path
+        while true {
+            if let resolved = realpath(current, nil) {
+                defer { free(resolved) }
+                return ([String(cString: resolved)] + tail.reversed()).joined(separator: "/")
+                    .replacingOccurrences(of: "//", with: "/")
+            }
+            let next = (current as NSString).deletingLastPathComponent
+            guard next != current else { return url.path }
+            tail.append((current as NSString).lastPathComponent)
+            current = next
+        }
     }
 }
 
