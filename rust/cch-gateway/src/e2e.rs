@@ -1,7 +1,11 @@
 use std::{
+    collections::HashMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    os::fd::OwnedFd,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixDatagram as StdDatagram,
+    },
     path::Path,
     sync::{
         Arc,
@@ -37,6 +41,7 @@ use crate::{
 const SECOND: Duration = Duration::from_secs(1);
 const BUSINESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38471);
 const PENDING: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38472);
+const CLOSE_AFTER_REQUEST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38473);
 const BACKUP_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 const THIRD_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53);
 const TEST_TARGETS: [SocketAddrV4; 3] = [DNS, BACKUP_DNS, THIRD_DNS];
@@ -194,7 +199,7 @@ async fn serve(
     }
     let target = TEST_TARGETS.iter().position(|candidate| *candidate == dst);
     assert!(
-        target.is_some() || dst == BUSINESS,
+        target.is_some() || matches!(dst, BUSINESS | CLOSE_AFTER_REQUEST),
         "unexpected proxy destination {dst}"
     );
     if let Some(target) = target {
@@ -223,6 +228,9 @@ async fn serve(
             let _ = events.send(ProxyEvent::Closed(DNS));
         }
         result
+    } else if dst == CLOSE_AFTER_REQUEST {
+        socket.read_u8().await?;
+        socket.shutdown().await
     } else {
         echo(&mut socket, &events, &health).await
     };
@@ -455,15 +463,23 @@ impl Harness {
     }
 
     async fn tcp(&self, local_port: u16, remote: SocketAddrV4) -> Session {
+        self.try_tcp(local_port, remote)
+            .await
+            .expect("SYN unexpectedly refused")
+    }
+
+    async fn try_tcp(&self, local_port: u16, remote: SocketAddrV4) -> Option<Session> {
         self.send(&tcp(guest(local_port), remote, TcpControl::Syn, false))
             .await;
         let server_seq = self
             .until(|frame| {
                 let t = get_tcp(frame, local_port)?;
-                assert!(!t.rst(), "SYN unexpectedly refused");
-                t.syn().then(|| t.seq_number().0.wrapping_add(1))
+                if t.rst() {
+                    return Some(None);
+                }
+                t.syn().then(|| Some(t.seq_number().0.wrapping_add(1)))
             })
-            .await;
+            .await?;
         let session = Session {
             local_port,
             remote,
@@ -471,7 +487,7 @@ impl Harness {
             ack: server_seq,
         };
         session.send(self, &[]).await;
-        session
+        Some(session)
     }
 
     async fn refuses(&self, port: u16) {
@@ -586,12 +602,16 @@ fn ipv4(frame: &[u8], protocol: IpProtocol) -> Option<Ipv4Packet<&[u8]>> {
 }
 
 fn get_tcp(frame: &[u8], port: u16) -> Option<TcpPacket<&[u8]>> {
+    let tcp = tcp_packet(frame)?;
+    (tcp.dst_port() == port).then_some(tcp)
+}
+
+fn tcp_packet(frame: &[u8]) -> Option<TcpPacket<&[u8]>> {
     let ip = ipv4(frame, IpProtocol::Tcp)?;
-    let tcp = TcpPacket::new_checked(
+    TcpPacket::new_checked(
         &frame[14 + usize::from(ip.header_len())..14 + usize::from(ip.total_len())],
     )
-    .ok()?;
-    (tcp.dst_port() == port).then_some(tcp)
+    .ok()
 }
 
 fn dns_wire(query: &[u8]) -> Vec<u8> {
@@ -944,6 +964,127 @@ async fn gateway_reuses_dns_for_udp_and_tcp_reopens_and_revokes_idle_sockets() {
     println!(
         "guest UDP and TCP DNS shared one SOCKS5 lane; closed upstream reopened, idle lanes revoked at switch/pause/stop"
     );
+}
+
+#[tokio::test]
+async fn server_closed_burst_does_not_exhaust_tcp_slots() {
+    let proxy = Proxy::start().await;
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+
+    let start = Instant::now();
+    let mut refused = Vec::new();
+    for (number, port) in (1..=150).zip(44000..44150) {
+        if let Some(session) = h.try_tcp(port, CLOSE_AFTER_REQUEST).await {
+            finish_server_close(&h, session).await;
+        } else {
+            refused.push(number);
+        }
+    }
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(refused.is_empty(), "SYNs reset in burst: {refused:?}");
+
+    // Reopen the first four-tuple before its original TIME-WAIT would expire.
+    let reopened = h.tcp(44000, CLOSE_AFTER_REQUEST).await;
+    finish_server_close(&h, reopened).await;
+    assert!(start.elapsed() < Duration::from_secs(10));
+    println!(
+        "150 server-first closes and first four-tuple reuse in {:?}",
+        start.elapsed()
+    );
+
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+async fn finish_server_close(h: &Harness, mut session: Session) {
+    session.write(h, b"x").await;
+    h.until(|frame| {
+        let t = get_tcp(frame, session.local_port)?;
+        assert!(!t.rst(), "upstream should close with FIN");
+        t.fin().then(|| assert_eq!(t.seq_number().0, session.ack))
+    })
+    .await;
+    session.ack = session.ack.wrapping_add(1);
+    // Acknowledge the gateway's FIN and send our FIN in the same segment.
+    h.send(&tcp_segment(
+        guest(session.local_port),
+        session.remote,
+        TcpControl::Fin,
+        session.seq,
+        Some(session.ack),
+        &[],
+    ))
+    .await;
+    h.until(|frame| {
+        let t = get_tcp(frame, session.local_port)?;
+        assert!(!t.rst(), "gateway should ACK the guest FIN");
+        (t.ack() && t.ack_number().0 == session.seq.wrapping_add(1)).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pause_and_stop_flush_all_128_active_tcp_resets_before_replying() {
+    for (case, change) in [("pause", Change::Pause), ("stop", Change::Stop)] {
+        let (hold, blocked) = watch::channel(false);
+        let proxy = Proxy::start().await;
+        let mut h = Harness::with_sink(Some(fixture_timing()), Some(blocked), &TEST_DIALS).await;
+        h.configure(proxy.endpoint).await;
+        h.state(State::Connected).await;
+
+        let mut expected = HashMap::new();
+        for port in 45000..45128 {
+            let mut session = h.tcp(port, BUSINESS).await;
+            session.write(&h, ECHO).await;
+            assert_eq!(session.receive(&h, ECHO.len()).await, ECHO);
+            expected.insert(port, session.ack);
+        }
+        assert!(h.try_tcp(45128, BUSINESS).await.is_none(), "active limit");
+
+        hold.send_replace(true);
+        let start = Instant::now();
+        let mut reply = h.submit(change);
+        assert!(
+            timeout(Duration::from_millis(10), &mut reply)
+                .await
+                .is_err(),
+            "{case} replied while the guest link was blocked"
+        );
+        hold.send_replace(false);
+        assert!(timeout(SECOND, reply).await.unwrap().unwrap(), "{case}");
+        let elapsed = start.elapsed();
+        assert!(elapsed < SECOND, "{case} took {elapsed:?}");
+
+        // Read the datagrams already in the guest socket at the command ACK,
+        // without yielding to the gateway or relying on Tokio readiness.
+        let guest = StdDatagram::from(h.nic.as_fd().try_clone_to_owned().unwrap());
+        let mut buf = [0; 1600];
+        while !expected.is_empty() {
+            let size = guest.recv(&mut buf).unwrap_or_else(|error| {
+                panic!(
+                    "{case} replied with {} guest RSTs missing: {error}",
+                    expected.len()
+                )
+            });
+            if let Some(tcp) = tcp_packet(&buf[..size]).filter(|t| t.rst()) {
+                let port = tcp.dst_port();
+                let seq = expected.remove(&port).expect("unexpected reset port");
+                assert_eq!(
+                    tcp.seq_number().0,
+                    seq,
+                    "guest must accept the reset on {port}"
+                );
+            }
+        }
+        println!("{case}: all 128 guest RSTs delivered at command ACK in {elapsed:?}");
+        h.state(State::PausedDisconnected).await;
+        if case == "pause" {
+            h.command(Change::Stop).await;
+        }
+        h.task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
