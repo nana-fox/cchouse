@@ -123,8 +123,10 @@ final class XraySupervisor: @unchecked Sendable {
     private var _diagnostics: XrayDiagnosticLog?
     /// Failure categories the current / last child reported (labels only).
     var diagnostics: [String] { lock.withLock { _diagnostics }?.failures ?? [] }
-    /// Called on an arbitrary queue when the child dies unexpectedly.
+    /// Called on an arbitrary queue when the child dies unexpectedly, before its diagnostics are drained.
     var onUnexpectedExit: ((Int32) -> Void)?
+    /// Entered per launched child, left once its exit line is in the log.
+    private let finishing = DispatchGroup()
 
     /// `run/xray-<owner>.pid` (0600): `<pid>\n<start sec>.<start usec>\n<executable path>\n`. Lets the next
     /// launch reap a child orphaned by a crash or SIGKILL of the app (`reapOrphans`), and only that
@@ -230,41 +232,7 @@ final class XraySupervisor: @unchecked Sendable {
         p.executableURL = xray
         p.arguments = ["run", "-format", "json", "-config", "stdin:"]
         p.environment = ["PATH": "/usr/bin:/bin", "XRAY_LOCATION_ASSET": xray.deletingLastPathComponent().path]
-        let stdin = Pipe()
-        p.standardInput = stdin
-        // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
-        // is read through a Pipe and only fixed category labels are logged (XrayDiagnosticLog).
-        let diag = try XrayDiagnosticLog(url: logURL)
-        lock.withLock { _diagnostics = diag }
-        let output = Pipe()
-        p.standardOutput = output; p.standardError = output
-        let drained = DispatchSemaphore(value: 0)
-        output.fileHandleForReading.readabilityHandler = { h in
-            let d = h.availableData
-            if d.isEmpty { h.readabilityHandler = nil; drained.signal(); return }
-            diag.feed(d)
-        }
-        p.terminationHandler = { [weak self] proc in
-            Self.untrack(proc.processIdentifier)
-            self?.removePidfile(for: proc.processIdentifier)
-            _ = drained.wait(timeout: .now() + 1) // let the last output in before the exit line
-            diag.finish(status: proc.terminationStatus)
-            guard let self else { return }
-            let mine: Bool = self.lock.withLock {
-                guard self._process === proc else { return false }
-                self._process = nil; self._endpoint = nil
-                return true
-            }
-            guard mine else { return }
-            self.onUnexpectedExit?(proc.terminationStatus)
-        }
-        try p.run()
-        Self.track(p.processIdentifier)
-        writePidfile(p)
-        if !p.isRunning { Self.untrack(p.processIdentifier) } // died before it was tracked
-        stdin.fileHandleForWriting.write(config)
-        try? stdin.fileHandleForWriting.close()
-        process = p
+        try launch(p, config: config)
 
         // Wait for the loopback listener.
         let deadline = Date().addingTimeInterval(5)
@@ -279,6 +247,52 @@ final class XraySupervisor: @unchecked Sendable {
         }
         stop()
         throw Failure.startTimeout
+    }
+
+    /// Runs `p` as the supervised child: output is drained into the diagnostics log, `config` goes in on
+    /// stdin, and an exit that `stop()` did not cause reports `onUnexpectedExit`. Tests launch stand-ins.
+    func launch(_ p: Process, config: Data) throws {
+        // The previous child's drain may still be writing its exit line: let it land before truncating.
+        _ = finishing.wait(timeout: .now() + 1.5)
+        let stdin = Pipe()
+        p.standardInput = stdin
+        // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
+        // is read through a Pipe and only fixed category labels are logged (XrayDiagnosticLog).
+        let diag = try XrayDiagnosticLog(url: logURL)
+        lock.withLock { _diagnostics = diag }
+        let output = Pipe()
+        p.standardOutput = output; p.standardError = output
+        let drained = DispatchSemaphore(value: 0)
+        output.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; drained.signal(); return }
+            diag.feed(d)
+        }
+        let finishing = finishing
+        p.terminationHandler = { [weak self] proc in
+            Self.untrack(proc.processIdentifier)
+            // Revoke first (≤1 s floor): the diagnostics drain below can take its full second.
+            if let self {
+                let mine: Bool = self.lock.withLock {
+                    guard self._process === proc else { return false }
+                    self._process = nil; self._endpoint = nil
+                    return true
+                }
+                if mine { self.onUnexpectedExit?(proc.terminationStatus) }
+                self.removePidfile(for: proc.processIdentifier)
+            }
+            _ = drained.wait(timeout: .now() + 1) // let the last output in before the exit line
+            diag.finish(status: proc.terminationStatus)
+            finishing.leave()
+        }
+        finishing.enter()
+        do { try p.run() } catch { finishing.leave(); throw error }
+        Self.track(p.processIdentifier)
+        writePidfile(p)
+        if !p.isRunning { Self.untrack(p.processIdentifier) } // died before it was tracked
+        stdin.fileHandleForWriting.write(config)
+        try? stdin.fileHandleForWriting.close()
+        process = p
     }
 
     func stop() {
