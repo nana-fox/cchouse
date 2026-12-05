@@ -257,16 +257,10 @@ final class XraySupervisor: @unchecked Sendable {
         // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
         // is read through a Pipe and only fixed category labels are logged (XrayDiagnosticLog).
         // A new log replaces the file, so the previous child's exit line must land first. If its
-        // termination handler is still busy after 1.5 s, keep appending to its log instead: both
-        // children's lines (and failure labels) then share one file, but nothing is written to an
-        // unlinked inode.
-        let previous = lock.withLock { _diagnostics }
-        let diag: XrayDiagnosticLog
-        if finishing.wait(timeout: .now() + 1.5) == .timedOut, let previous {
-            diag = previous
-        } else {
-            diag = try XrayDiagnosticLog(url: logURL)
-        }
+        // termination handler is still busy after 1.5 s, append to the same file instead (its own
+        // parser state, so the two children's partial lines never mix; no write hits an unlinked inode).
+        let finished = finishing.wait(timeout: .now() + 1.5) == .success
+        let diag = try XrayDiagnosticLog(url: logURL, truncate: finished)
         lock.withLock { _diagnostics = diag }
         let output = Pipe()
         p.standardOutput = output; p.standardError = output
@@ -295,6 +289,7 @@ final class XraySupervisor: @unchecked Sendable {
         }
         // Registered before run(): an exit that races the rest of launch is still `mine` and reported.
         lock.withLock { _process = p; _endpoint = nil }
+        launchHook?(.beforeRun)
         finishing.enter()
         do {
             try p.run()
@@ -308,14 +303,14 @@ final class XraySupervisor: @unchecked Sendable {
         if !p.isRunning { Self.untrack(p.processIdentifier) } // died before it was tracked
         stdin.fileHandleForWriting.write(config)
         try? stdin.fileHandleForWriting.close()
-        launchHandoffHook?()
-        // A stop() that took `p` before run() could not terminate it; the handler then sees it as not mine.
-        let taken = lock.withLock { _process !== p }
-        if taken && p.isRunning { p.terminate() }
+        launchHook?(.afterRun)
+        // A stop() that took `p` before run() had nothing to terminate: halt the late start here.
+        if lock.withLock({ _process !== p }) { halt(p) }
     }
 
-    /// Tests only: runs on the launching thread after the child is started, before launch returns.
-    var launchHandoffHook: (() -> Void)?
+    enum LaunchPoint { case beforeRun, afterRun }
+    /// Tests only: runs on the launching thread around `run()`, before launch returns.
+    var launchHook: ((LaunchPoint) -> Void)?
 
     func stop() {
         let taken: Process? = lock.withLock {
@@ -324,6 +319,11 @@ final class XraySupervisor: @unchecked Sendable {
             return p
         }
         guard let p = taken else { return }
+        halt(p)
+    }
+
+    /// SIGTERM, up to 1 s for a clean exit, then SIGKILL; forgets the pid either way.
+    private func halt(_ p: Process) {
         if p.isRunning {
             p.terminate()
             let deadline = Date().addingTimeInterval(1)

@@ -80,7 +80,7 @@ final class XrayRevocationTests: XCTestCase {
             reported.signal()
         }
         var duringLaunch: DispatchTimeoutResult?
-        xray.launchHandoffHook = { duringLaunch = reported.wait(timeout: .now() + 3) }
+        xray.launchHook = { if $0 == .afterRun { duringLaunch = reported.wait(timeout: .now() + 3) } }
         try xray.launch(child("exit 7"), config: Data())
         XCTAssertEqual(duringLaunch, .success, "an exit during launch was not reported")
         XCTAssertEqual(lock.withLock { status }, 7)
@@ -94,11 +94,40 @@ final class XrayRevocationTests: XCTestCase {
         let fired = expectation(description: "no onUnexpectedExit after stop()")
         fired.isInverted = true
         xray.onUnexpectedExit = { _ in fired.fulfill() }
-        xray.launchHandoffHook = { [unowned xray] in xray.stop() }
+        xray.launchHook = { [unowned xray] in if $0 == .afterRun { xray.stop() } }
         try xray.launch(child("exec sleep 30"), config: Data())
         XCTAssertFalse(xray.isRunning)
         wait(for: [fired], timeout: 1.5)
         XCTAssertTrue(waitForLog("xray: 已退出 (status \(SIGTERM))"), log())
+    }
+
+    /// `stop()` takes the child before `run()`, so it has nothing to terminate yet. The late start must
+    /// still end in a bounded stop, even for a child that ignores SIGTERM (SIGKILL fallback).
+    func testStopBeforeRunLeavesNoLiveChild() throws {
+        let xray = XraySupervisor(logURL: logURL)
+        let fired = expectation(description: "no onUnexpectedExit after stop()")
+        fired.isInverted = true
+        xray.onUnexpectedExit = { _ in fired.fulfill() }
+        // The child confirms it ignores SIGTERM before launch reaches its own clean-up.
+        let ready = dir.appendingPathComponent("ready").path
+        xray.launchHook = { [unowned xray] point in
+            switch point {
+            case .beforeRun: xray.stop()
+            case .afterRun:
+                let deadline = Date().addingTimeInterval(3)
+                while !FileManager.default.fileExists(atPath: ready) && Date() < deadline { usleep(5_000) }
+            }
+        }
+        let p = child("trap '' TERM; : > '\(ready)'; exec sleep 30")
+        try xray.launch(p, config: Data())
+        XCTAssertFalse(xray.isRunning)
+        let pid = p.processIdentifier
+        XCTAssertGreaterThan(pid, 0)
+        let deadline = Date().addingTimeInterval(2)
+        while kill(pid, 0) == 0 && Date() < deadline { usleep(10_000) }
+        XCTAssertNotEqual(kill(pid, 0), 0, "a child started after stop() is still alive")
+        XCTAssertFalse(XraySupervisor.liveChildren.contains(pid))
+        wait(for: [fired], timeout: 0.5)
     }
 
     /// `stop()` takes the child first (`mine` guard): no revocation callback, yet the log is finished.
@@ -116,22 +145,39 @@ final class XrayRevocationTests: XCTestCase {
     }
 
     /// A restart right after an unexpected exit (manual retry) replaces the log only after the previous
-    /// child's drain wrote its exit line: the old inode already holds it when launch returns.
+    /// child's drain wrote its exit line. The lingering `sleep` holds gen-1's drain open for its full
+    /// second; a watcher reads the old inode the moment the path is replaced, so replacing before the
+    /// wait would be caught with the exit line still missing.
     func testRelaunchReplacesLogOnlyAfterPreviousExitLine() throws {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "onUnexpectedExit")
         xray.onUnexpectedExit = { _ in fired.fulfill() }
         try xray.launch(child("sleep 2 & exit 9"), config: Data())
         wait(for: [fired], timeout: 3)
-        let before = inode()
-        let old = try FileHandle(forReadingFrom: logURL) // the first child's log, even once replaced
-        defer { try? old.close() }
+        let before = try XCTUnwrap(inode())
+        let oldFD = open(logURL.path, O_RDONLY) // the first child's log, even once replaced
+        XCTAssertGreaterThanOrEqual(oldFD, 0)
+        defer { close(oldFD) }
+        let path = logURL.path
+        let replaced = expectation(description: "log replaced")
+        let lock = NSLock()
+        var atReplacement: String?
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(5)
+            var st = stat()
+            while Date() < deadline && (lstat(path, &st) != 0 || st.st_ino == before) { usleep(500) }
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = pread(oldFD, &buf, buf.count, 0)
+            lock.withLock { atReplacement = String(decoding: buf.prefix(max(n, 0)), as: UTF8.self) }
+            replaced.fulfill()
+        }
         xray.onUnexpectedExit = nil
         try xray.launch(child("exec sleep 30"), config: Data())
         defer { xray.stop() }
+        wait(for: [replaced], timeout: 6)
         XCTAssertNotEqual(inode(), before, "a finished previous log is replaced")
-        let first = String(decoding: try old.readToEnd() ?? Data(), as: UTF8.self)
-        XCTAssertTrue(first.contains("xray: 已退出 (status 9)"), first)
+        let first = lock.withLock { atReplacement } ?? ""
+        XCTAssertTrue(first.contains("xray: 已退出 (status 9)"), "replaced before the exit line: \(first)")
     }
 
     /// The previous termination handler is still busy past the 1.5 s wait (here: a slow callback). The
@@ -154,6 +200,28 @@ final class XrayRevocationTests: XCTestCase {
         XCTAssertEqual(inode(), before, "log replaced while the previous exit line was pending")
         XCTAssertTrue(waitForLog("xray: 已退出 (status 9)"), log())
         XCTAssertTrue(waitForLog("xray: 连接上游失败"), log())
+        XCTAssertEqual(inode(), before)
+    }
+
+    /// On that timeout path each child keeps its own line parser: gen-1's unterminated `[error] reality`
+    /// must not swallow gen-2's `failed to dial upstream` line.
+    func testRelaunchAfterWaitTimeoutKeepsParsersApart() throws {
+        let xray = XraySupervisor(logURL: logURL)
+        let fired = expectation(description: "onUnexpectedExit")
+        xray.onUnexpectedExit = { _ in
+            fired.fulfill()
+            Thread.sleep(forTimeInterval: 2.5)
+        }
+        try xray.launch(child("printf '[error] reality'; exit 9"), config: Data())
+        wait(for: [fired], timeout: 3)
+        let before = try XCTUnwrap(inode())
+        xray.onUnexpectedExit = nil
+        try xray.launch(child("echo 'failed to dial upstream'; exec sleep 30"), config: Data())
+        defer { xray.stop() }
+        XCTAssertTrue(waitForLog("xray: 连接上游失败"), log())
+        XCTAssertTrue(waitForLog("xray: 已退出 (status 9)"), log())
+        XCTAssertTrue(log().contains("xray: TLS/REALITY 握手失败"), log()) // gen-1's tail, classified at its exit
+        XCTAssertEqual(xray.diagnostics, ["连接上游失败"], "gen-2's labels are its own")
         XCTAssertEqual(inode(), before)
     }
 }

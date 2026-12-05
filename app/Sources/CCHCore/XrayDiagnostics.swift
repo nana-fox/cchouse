@@ -47,10 +47,19 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
     private let limit: Int
     private let clock: () -> Date
 
-    /// Creates/truncates `url` as 0600.
-    public init(url: URL, limit: Int = 64 * 1024, clock: @escaping () -> Date = Date.init) throws {
-        try FileOps.writeAtomically(Data(), to: url, mode: 0o600)
-        handle = try FileHandle(forWritingTo: url)
+    /// Creates/truncates `url` as 0600; with `truncate: false` appends to an existing log instead (the
+    /// size cap counts what is already there). Writes always use O_APPEND, so several logs open on the
+    /// same file never overwrite each other's lines.
+    public init(url: URL, truncate: Bool = true, limit: Int = 64 * 1024,
+                clock: @escaping () -> Date = Date.init) throws {
+        if truncate || !FileManager.default.fileExists(atPath: url.path) {
+            try FileOps.writeAtomically(Data(), to: url, mode: 0o600)
+        }
+        let fd = open(url.path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw FileOps.POSIXError(op: "open", code: errno) }
+        var st = stat()
+        written = fstat(fd, &st) == 0 ? Int(st.st_size) : 0
+        handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         self.limit = limit
         self.clock = clock
     }
