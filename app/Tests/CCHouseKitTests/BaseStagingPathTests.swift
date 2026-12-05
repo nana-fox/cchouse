@@ -88,4 +88,40 @@ final class BaseStagingPathTests: XCTestCase {
         let viaAlias = alias.appendingPathComponent("base-staging-\(UUID().uuidString)", isDirectory: true)
         XCTAssertFalse(paths.isBaseStagingDirectory(viaAlias), "a path outside root/run must not get in via a link")
     }
+
+    /// PR #133 review: a `run` that `realpath` cannot walk must not be rebuilt as a literal missing `run`.
+    func testUnwalkableRunIsRejected() throws {
+        let home = try privateTmpHome()
+        try mkdir(home)
+        let paths = CCHPaths(root: home)
+        let staging = paths.baseStagingDir(UUID())
+        let fm = FileManager.default
+
+        try fm.createSymbolicLink(atPath: paths.runDir.path, withDestinationPath: home.path + "/missing")
+        XCTAssertFalse(paths.isBaseStagingDirectory(staging), "run is a dangling symlink")
+        try fm.removeItem(at: paths.runDir)
+
+        XCTAssertTrue(fm.createFile(atPath: paths.runDir.path, contents: Data()))
+        XCTAssertFalse(paths.isBaseStagingDirectory(staging), "run is a regular file")
+        try fm.removeItem(at: paths.runDir)
+
+        try mkdir(paths.runDir)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: paths.runDir.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.runDir.path) }
+        XCTAssertFalse(paths.isBaseStagingDirectory(staging), "run is unsearchable")
+    }
+
+    func testUnusableStagingEntryIsRejected() throws {
+        let paths = CCHPaths(root: try privateTmpHome())
+        try mkdir(paths.runDir)
+        let fm = FileManager.default
+
+        let dangling = paths.baseStagingDir(UUID())
+        try fm.createSymbolicLink(atPath: dangling.path, withDestinationPath: paths.root.path + "/missing")
+        XCTAssertFalse(paths.isBaseStagingDirectory(dangling), "staging is a dangling symlink")
+
+        let file = paths.baseStagingDir(UUID())
+        XCTAssertTrue(fm.createFile(atPath: file.path, contents: Data()))
+        XCTAssertFalse(paths.isBaseStagingDirectory(file), "staging is a regular file")
+    }
 }

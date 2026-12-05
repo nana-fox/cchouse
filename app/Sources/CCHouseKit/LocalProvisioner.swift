@@ -296,18 +296,22 @@ extension CCHPaths {
     func isBaseStagingDirectory(_ directory: URL) -> Bool {
         let parent = directory.deletingLastPathComponent()
         let name = directory.lastPathComponent
-        let realRun = Self.realPath(root) + "/run"
+        guard !directory.pathComponents.contains(where: { $0 == "." || $0 == ".." }),
+              name.hasPrefix(BaseManifest.stagingPrefix),
+              UUID(uuidString: String(name.dropFirst(BaseManifest.stagingPrefix.count))) != nil,
+              let realRoot = Self.realPath(root) else { return false }
+        let realRun = realRoot + "/run"
         var status = stat()
-        return !directory.pathComponents.contains { $0 == "." || $0 == ".." }
-            && name.hasPrefix(BaseManifest.stagingPrefix)
-            && UUID(uuidString: String(name.dropFirst(BaseManifest.stagingPrefix.count))) != nil
-            && (parent.path == runDir.path || parent.path == realRun)
-            && Self.realPath(parent) == realRun
-            && (lstat(directory.path, &status) != 0 || status.st_mode & S_IFMT == S_IFDIR)
+        let missing = lstat(directory.path, &status) != 0
+        guard missing ? errno == ENOENT : status.st_mode & S_IFMT == S_IFDIR else { return false }
+        return (parent.path == runDir.path || parent.path == realRun)
+            && Self.realPath(directory) == realRun + "/" + name
     }
 
-    /// `realpath` of the deepest existing ancestor with the missing tail appended; callers reject `.`/`..`.
-    private static func realPath(_ url: URL) -> String {
+    /// `realpath` of the deepest existing ancestor with the missing tail appended, or nil when a component
+    /// can't be walked: each skipped one must be absent (`ENOENT`), not a dangling symlink, a file in the
+    /// way (`ENOTDIR`) or unsearchable (`EACCES`). Callers reject `.`/`..`.
+    private static func realPath(_ url: URL) -> String? {
         var tail: [String] = []
         var current = url.path
         while true {
@@ -316,8 +320,10 @@ extension CCHPaths {
                 return ([String(cString: resolved)] + tail.reversed()).joined(separator: "/")
                     .replacingOccurrences(of: "//", with: "/")
             }
+            var status = stat()
+            guard lstat(current, &status) != 0, errno == ENOENT else { return nil }
             let next = (current as NSString).deletingLastPathComponent
-            guard next != current else { return url.path }
+            guard next != current else { return nil }
             tail.append((current as NSString).lastPathComponent)
             current = next
         }
