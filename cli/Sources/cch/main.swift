@@ -11,12 +11,17 @@ func fail(_ msg: String, code: Int32 = 1) -> Never {
     exit(code)
 }
 
+let usage = """
+\(Command.usage)
+
+交互式终端使用 raw TTY 模式，按键直接传给客机。管道输入结束时发送 Ctrl-D，客机在规范模式下将其解释为 EOF。
+"""
 let command: Command
 switch Command.parse(Array(CommandLine.arguments.dropFirst())) {
 case .success(let c): command = c
-case .failure(let e): fail("\(e)\n\n\(Command.usage)", code: 2)
+case .failure(let e): fail("\(e)\n\n\(usage)", code: 2)
 }
-if command == .help { print(Command.usage); exit(0) }
+if command == .help { print(usage); exit(0) }
 
 /// Connects, launching cchouse.app once (up to ~15 s) when it is not running. `list` never launches it.
 func connect() -> ControlConnection {
@@ -107,8 +112,13 @@ func runAttach(_ first: ControlConnection, account: AccountID, retry: (AttachSha
     winch.resume()
 
     // stdin → DATA.
+    let sendEOF = isatty(STDIN_FILENO) == 0
     Thread.detachNewThread {
         while let d = IO.read(STDIN_FILENO, max: 16 * 1024) { sendFrame(.data(d)) }
+        if sendEOF {
+            // In canonical mode the first Ctrl-D can release an unterminated line; the second signals EOF.
+            sendFrame(.data(Data([0x04, 0x04])))
+        }
     }
 
     // socket → stdout until EXIT / ERROR / EOF.

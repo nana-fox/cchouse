@@ -51,11 +51,17 @@ public final class ControlConnection {
         self.fd = fd
     }
 
-    /// Tries each candidate path; `ClientError.notRunning` when none listens.
+    /// Tries each candidate path, preserving connection errors when the other paths are unavailable.
     public static func open(candidates: [String], expectedPeerPID: pid_t? = nil) throws -> ControlConnection {
         var last: Error = ClientError.notRunning
         for p in candidates {
-            do { return try ControlConnection(path: p, expectedPeerPID: expectedPeerPID) } catch { last = error }
+            do {
+                return try ControlConnection(path: p, expectedPeerPID: expectedPeerPID)
+            } catch ClientError.notRunning {
+                continue
+            } catch {
+                last = error
+            }
         }
         throw last
     }
