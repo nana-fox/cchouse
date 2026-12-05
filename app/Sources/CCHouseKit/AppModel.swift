@@ -94,12 +94,12 @@ final class AppModel: ObservableObject {
     private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
-    private lazy var netWatcher = HostNetworkWatcher(revoke: { [hostRevocations] _ in
-        hostRevocations.revokeAll()
+    private lazy var netWatcher = HostNetworkWatcher(pathChanged: { [hostRevocations] change in
+        hostRevocations.hostPathChanged(change)
     }, pathActions: .init(
         invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
         restored: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkRestored(path) } },
-        recover: { [weak self] _ in self?.runtimes.forEach { $0.hostNetworkRecovered() } }
+        recoverAtEpoch: { [weak self] _, epoch in self?.runtimes.forEach { $0.hostNetworkRecovered(hostEpoch: epoch) } }
     ))
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
@@ -916,8 +916,23 @@ final class AppModel: ObservableObject {
 final class HostRevocationRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var handles: [HostRevocationHandle] = []
+    private var latest: HostPathChange?
 
-    func replace(_ handles: [HostRevocationHandle]) { lock.withLock { self.handles = handles } }
+    /// Accounts added later start from the latest host path epoch, not from zero.
+    func replace(_ handles: [HostRevocationHandle]) {
+        lock.withLock {
+            self.handles = handles
+            guard let latest else { return }
+            let current = HostPathChange(epoch: latest.epoch, usable: latest.usable, revokes: false)
+            handles.forEach { $0.hostPathChanged(current) }
+        }
+    }
 
-    func revokeAll() { lock.withLock { handles }.forEach { $0.revokeForHostChange() } }
+    /// Watcher queue. Held across the handles so a concurrent `replace` cannot miss this event.
+    func hostPathChanged(_ change: HostPathChange) {
+        lock.withLock {
+            latest = change
+            handles.forEach { $0.hostPathChanged(change) }
+        }
+    }
 }

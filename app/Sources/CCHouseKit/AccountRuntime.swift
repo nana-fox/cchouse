@@ -15,18 +15,30 @@ import Foundation
 /// What a host path change revokes, usable from any thread (#135). The main actor publishes whether a
 /// fixed-node network is live and its gateway; the network watcher queue revokes through this without
 /// waiting for the main actor, which reconciles the rest of the account state afterwards.
+///
+/// The latest host path epoch lives under the same lock as the outage latch and the connect
+/// generation, so ending an outage, starting a connection and admitting its gateway command are each
+/// bound to one host path: a switch or loss in between makes them fail instead of re-arming.
 final class HostRevocationHandle: @unchecked Sendable {
+    /// A connection attempt whose host path has changed since it was authorized.
+    struct HostPathSuperseded: Error {}
+
     let netGate: NetGate
     let gatewayQueue = DispatchQueue(label: "cchouse.gateway.commands")
     private let lock = NSLock()
     private var armed = false
     private var gateway: Gateway?
-    /// Latched for the current host outage, by either side.
+    /// Latched for the current host outage, by either side; only a bound connection or the end of the
+    /// outage at the current epoch clears it.
     private var revoked = false
     /// The generation an off-main revocation produced, until the main actor reconciles it.
     private var revokedGeneration: Int?
+    private var hostEpoch: UInt64 = 0
+    private var hostPathUsable = true
 
     init(netGate: NetGate) { self.netGate = netGate }
+
+    var currentHostEpoch: UInt64 { lock.withLock { hostEpoch } }
 
     /// Main actor. Disarming also ends any outage latch.
     func publish(armed: Bool, gateway: Gateway?) {
@@ -37,12 +49,15 @@ final class HostRevocationHandle: @unchecked Sendable {
         }
     }
 
-    /// Any thread: revokes the authorization once per host outage and queues the gateway pause.
+    /// Any thread (the watcher queue): records the event and, for a switch or loss, revokes the
+    /// authorization once per host outage and queues the gateway pause.
     @discardableResult
-    func revokeForHostChange() -> Bool {
+    func hostPathChanged(_ change: HostPathChange) -> Bool {
         var target: Gateway?
         let revokedNow = lock.withLock { () -> Bool in
-            guard armed, !revoked, netGate.acceptsTraffic else { return false }
+            hostEpoch = max(hostEpoch, change.epoch)
+            hostPathUsable = change.usable
+            guard change.revokes, armed, !revoked, netGate.acceptsTraffic else { return false }
             revoked = true
             revokedGeneration = netGate.advance()
             target = gateway
@@ -62,9 +77,36 @@ final class HostRevocationHandle: @unchecked Sendable {
         }
     }
 
-    /// Main actor: the host outage is over, so the next path change must revoke again.
-    func endOutage() {
-        lock.withLock { revoked = false; revokedGeneration = nil }
+    /// Main actor: ends the host outage if the path is usable and still the one at `expectedHostEpoch`
+    /// (any epoch when nil). False means the caller's view is stale and the outage stays.
+    @discardableResult
+    func endOutage(expectedHostEpoch: UInt64?) -> Bool {
+        lock.withLock {
+            guard hostPathUsable, expectedHostEpoch.map({ $0 == hostEpoch }) ?? true else { return false }
+            revoked = false
+            revokedGeneration = nil
+            return true
+        }
+    }
+
+    /// Main actor: authorizes a connection attempt on the current host path. Nil when the path is not
+    /// usable or moved past `expectedHostEpoch`; otherwise the latch is cleared and the new generation
+    /// taken in the same critical section a revocation would use.
+    func beginConnect(expectedHostEpoch: UInt64?) -> (generation: Int, hostEpoch: UInt64)? {
+        lock.withLock {
+            guard hostPathUsable, expectedHostEpoch.map({ $0 == hostEpoch }) ?? true else { return nil }
+            revoked = false
+            revokedGeneration = nil
+            return (netGate.advance(), hostEpoch)
+        }
+    }
+
+    /// Gateway queue, right before `setProxy`: the generation and the host path must both be current.
+    func admit(_ generation: Int, hostEpoch: UInt64) throws {
+        try lock.withLock {
+            try netGate.admit(generation)
+            guard hostPathUsable, hostEpoch == self.hostEpoch else { throw HostPathSuperseded() }
+        }
     }
 }
 
@@ -203,9 +245,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Arming gate for the gateway: closed the instant we enter `.stopping` (see NetGate).
     private let netGate: NetGate
     private var netGeneration: Int { netGate.current }
-    private var pendingHostPath: NetworkChangeFilter.Signature? {
-        didSet { if pendingHostPath == nil { hostRevocation.endOutage() } }
-    }
+    private var pendingHostPath: NetworkChangeFilter.Signature?
     private var recheckRequest: UUID?
     private var reconnectBackoff = ReconnectBackoff()
     private var stabilityCheck: Task<Void, Never>?
@@ -731,6 +771,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         (vmState == .starting || vmState == .running) && mode == .fixedNode && bootedMode == .fixedNode
     }
 
+    #if DEBUG
+    /// Tests drive the network entries against a real gateway without booting a VM.
+    func attachGatewayForTesting(_ gateway: Gateway) { self.gateway = gateway }
+    #endif
+
     private func publishHostRevocation() {
         hostRevocation.publish(armed: hasLiveFixedNetwork && !admissionClosed, gateway: gateway)
     }
@@ -757,13 +802,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pendingHostPath = signature
     }
 
-    /// The watcher has seen a usable path through the debounce interval.
-    func hostNetworkRecovered() {
-        guard pendingHostPath != nil else { return }
+    /// The watcher has seen a usable path through the debounce interval. `hostEpoch` is the epoch of
+    /// that path: a switch or loss classified since makes this recovery stale, and it changes nothing.
+    func hostNetworkRecovered(hostEpoch: UInt64? = nil) {
+        guard pendingHostPath != nil, hostRevocation.endOutage(expectedHostEpoch: hostEpoch) else { return }
         pendingHostPath = nil
         guard hasLiveFixedNetwork, netGate.acceptsTraffic,
               let secret = networkRetrySecret(userInitiated: false) else { return }
-        connectNetwork(secret: secret, userInitiated: false)
+        connectNetwork(secret: secret, userInitiated: false, hostEpoch: hostEpoch)
     }
 
     private func flushStartWaiters(for instance: UUID, _ r: Result<Void, Error>) {
@@ -856,10 +902,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
-    private func connectNetwork(secret: ProxySecret, userInitiated: Bool) {
-        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway else { return }
-        let gen = netGate.advance()
+    /// `hostEpoch` binds the attempt to the host path it was decided on (nil: the current one).
+    private func connectNetwork(secret: ProxySecret, userInitiated: Bool, hostEpoch: UInt64? = nil) {
+        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway,
+              let (gen, admittedEpoch) = hostRevocation.beginConnect(expectedHostEpoch: hostEpoch) else { return }
         let gate = netGate
+        let revocation = hostRevocation
         let commands = gatewayQueue
         let x = xray
         let helper = Helpers.nethelper
@@ -911,14 +959,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                         do {
                             // Validation is ordered with pause/stop. A command already admitted here
                             // finishes before the corresponding pause. The gate lock never spans FFI.
-                            try gate.admit(gen)
+                            try revocation.admit(gen, hostEpoch: admittedEpoch)
                             let epoch = try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
                             DispatchQueue.main.async {
                                 // Waits for the gateway's first probe: `.connected` clears the error, a
                                 // PAUSED for this epoch (even one that already arrived) schedules the retry.
                                 self.gatewayDidArm(epoch, generation: gen)
                             }
-                        } catch is NetGate.Revoked {
+                        } catch is NetGate.Revoked, is HostRevocationHandle.HostPathSuperseded {
                             // The superseding attempt owns the pause; this arm never entered setProxy.
                             return
                         } catch {
@@ -951,10 +999,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// 重试 button / retry loop: same node, fresh Xray, fresh credentials.
     func reconnectNow(userInitiated: Bool = true) {
         guard hasLiveFixedNetwork else { return }
+        let hostEpoch = hostRevocation.currentHostEpoch
         guard let secret = networkRetrySecret(userInitiated: userInitiated) else { return }
-        if userInitiated { pendingHostPath = nil }
+        if userInitiated {
+            pendingHostPath = nil
+            hostRevocation.endOutage(expectedHostEpoch: hostEpoch)
+        }
         pauseNetwork()
-        connectNetwork(secret: secret, userInitiated: userInitiated)
+        connectNetwork(secret: secret, userInitiated: userInitiated, hostEpoch: hostEpoch)
     }
 
     func networkRetrySecret(userInitiated: Bool) -> ProxySecret? {
@@ -1084,6 +1136,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         // On error the old generation stays revoked even if a probe that was already queued returns.
         let priorGeneration = netGeneration
         let captureOriginal = mode == .fixedNode && netGate.acceptsTraffic
+        // The new binding connects only if the host path is still the one it was confirmed on.
+        let hostEpoch = hostRevocation.currentHostEpoch
         netGate.close()
         pauseNetwork()
         upstream = nil
@@ -1107,7 +1161,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         pendingHostPath = nil
-        connectNetwork(secret: secret, userInitiated: true)
+        hostRevocation.endOutage(expectedHostEpoch: hostEpoch)
+        connectNetwork(secret: secret, userInitiated: true, hostEpoch: hostEpoch)
     }
 
     /// Commits the binding after the old VM's stop acknowledgement, then starts the new VM.
