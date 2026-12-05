@@ -38,24 +38,52 @@ public enum XrayDiagnostics {
 
 /// Category-only, size-capped, 0600 log for an Xray child. Thread-safe.
 public final class XrayDiagnosticLog: @unchecked Sendable {
+    /// The file side, shared by every generation appending to the same log: one fd, one lock and one
+    /// byte budget, so the cap holds however many children write to it.
+    private final class Sink: @unchecked Sendable {
+        private let lock = NSLock()
+        private let handle: FileHandle
+        private var written = 0
+        private let limit: Int
+
+        init(url: URL, limit: Int) throws {
+            try FileOps.writeAtomically(Data(), to: url, mode: 0o600)
+            handle = try FileHandle(forWritingTo: url)
+            self.limit = limit
+        }
+
+        deinit { try? handle.close() }
+
+        /// Writes whole lines only, and never past `limit` bytes in total.
+        func write(_ line: Data) {
+            lock.withLock {
+                guard written + line.count <= limit else { return }
+                written += line.count
+                try? handle.write(contentsOf: line)
+            }
+        }
+    }
+
     private let lock = NSLock()
-    private let handle: FileHandle
+    private let sink: Sink
     private var pending = Data()
     private var last: String?
     private var seenFailures: [String] = []
-    private var written = 0
-    private let limit: Int
     private let clock: () -> Date
 
     /// Creates/truncates `url` as 0600.
-    public init(url: URL, limit: Int = 64 * 1024, clock: @escaping () -> Date = Date.init) throws {
-        try FileOps.writeAtomically(Data(), to: url, mode: 0o600)
-        handle = try FileHandle(forWritingTo: url)
-        self.limit = limit
+    public convenience init(url: URL, limit: Int = 64 * 1024, clock: @escaping () -> Date = Date.init) throws {
+        self.init(sink: try Sink(url: url, limit: limit), clock: clock)
+    }
+
+    private init(sink: Sink, clock: @escaping () -> Date) {
+        self.sink = sink
         self.clock = clock
     }
 
-    deinit { try? handle.close() }
+    /// A log for the next child that appends to this one's file under the same byte budget, with its
+    /// own line buffer and failure labels (nothing of this child's unfinished output carries over).
+    public func forkAppending() -> XrayDiagnosticLog { XrayDiagnosticLog(sink: sink, clock: clock) }
 
     /// Distinct failure categories seen so far, in order (memory only; labels from `XrayDiagnostics`).
     public var failures: [String] { lock.withLock { seenFailures } }
@@ -89,10 +117,7 @@ public final class XrayDiagnosticLog: @unchecked Sendable {
     private func emit(_ label: String, detail: String) {
         last = label
         if XrayDiagnostics.failureLabels.contains(label), !seenFailures.contains(label) { seenFailures.append(label) }
-        guard written < limit else { return }
         let ts = ISO8601DateFormatter().string(from: clock())
-        let out = Data("\(ts) xray: \(label)\(detail)\n".utf8)
-        written += out.count
-        try? handle.write(contentsOf: out)
+        sink.write(Data("\(ts) xray: \(label)\(detail)\n".utf8))
     }
 }
