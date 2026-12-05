@@ -62,7 +62,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @Published private(set) var runtimes: [AccountRuntime] = []
+    @Published private(set) var runtimes: [AccountRuntime] = [] {
+        didSet { hostRevocations.replace(runtimes.map(\.hostRevocation)) }
+    }
+    private let hostRevocations = HostRevocationRegistry()
     @Published var selectedID: AccountID? { didSet { if oldValue != selectedID { selectionChanged() } } }
     @Published var tab: Tab = .overview
     @Published var oauthPending: AccountID?
@@ -91,7 +94,9 @@ final class AppModel: ObservableObject {
     private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
-    private lazy var netWatcher = HostNetworkWatcher(pathActions: .init(
+    private lazy var netWatcher = HostNetworkWatcher(revoke: { [hostRevocations] _ in
+        hostRevocations.revokeAll()
+    }, pathActions: .init(
         invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
         restored: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkRestored(path) } },
         recover: { [weak self] _ in self?.runtimes.forEach { $0.hostNetworkRecovered() } }
@@ -905,4 +910,14 @@ final class AppModel: ObservableObject {
     var onlineCount: Int { runtimes.filter { $0.phase == .online }.count }
     var firstDisconnected: AccountRuntime? { runtimes.first { $0.showsDisconnect } }
 
+}
+
+/// Every account's host revocation handle, for the network watcher queue (#135).
+final class HostRevocationRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handles: [HostRevocationHandle] = []
+
+    func replace(_ handles: [HostRevocationHandle]) { lock.withLock { self.handles = handles } }
+
+    func revokeAll() { lock.withLock { handles }.forEach { $0.revokeForHostChange() } }
 }

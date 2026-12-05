@@ -223,65 +223,114 @@ enum UpdateChecker {
 }
 
 /// Watches the Mac's network path (interface or gateway changes and loss of connectivity).
-@MainActor
-final class HostNetworkWatcher {
+///
+/// Threading (#135): classification, the recovery debounce and `revoke` all run on the private serial
+/// `cchouse.netwatch` queue and never wait for the main actor, so a blocked main thread cannot delay
+/// revocation past the ≤1 s floor. The main-actor `pathActions` then reconcile account state, posted
+/// from that queue in event order.
+final class HostNetworkWatcher: @unchecked Sendable {
     struct PathActions {
-        let invalidate: (NetworkChangeFilter.Signature) -> Void
-        var restored: (NetworkChangeFilter.Signature) -> Void = { _ in }
-        let recover: (NetworkChangeFilter.Signature) -> Void
+        let invalidate: @MainActor (NetworkChangeFilter.Signature) -> Void
+        var restored: @MainActor (NetworkChangeFilter.Signature) -> Void = { _ in }
+        let recover: @MainActor (NetworkChangeFilter.Signature) -> Void
     }
 
+    private let queue = DispatchQueue(label: "cchouse.netwatch")
     private let monitor = NWPathMonitor()
-    private var filter = NetworkChangeFilter()
-    private var pending: DispatchWorkItem?
-    private var stopped = false
     private let debounce: TimeInterval
     private let pathActions: PathActions
+    private let revoke: @Sendable (NetworkChangeFilter.Signature) -> Void
+    // Owned by `queue`.
+    private var filter = NetworkChangeFilter()
+    private var pending: DispatchWorkItem?
+    // Read from both `queue` and the main actor.
+    private let lock = NSLock()
+    private var stopped = false
+    private var recoveryToken = 0
 
-    /// Separate path actions synchronously invalidate and debounce recovery of the latest usable path.
-    init(debounce: TimeInterval = 2, pathActions: PathActions) {
+    /// `revoke` runs on the watcher queue for every switch or loss, before the main-actor `invalidate`.
+    init(debounce: TimeInterval = 2, revoke: @escaping @Sendable (NetworkChangeFilter.Signature) -> Void = { _ in },
+         pathActions: PathActions) {
         self.debounce = debounce
+        self.revoke = revoke
         self.pathActions = pathActions
     }
 
+    @MainActor
     func start() {
-        guard !stopped else { return }
+        guard !isStopped else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             let sig = NetworkChangeFilter.Signature(satisfied: path.status == .satisfied,
                                                     interfaces: path.availableInterfaces.map(\.name),
                                                     gateways: path.gateways)
-            DispatchQueue.main.async { self?.observe(sig) }
+            self?.handlePathUpdate(sig)
         }
-        monitor.start(queue: DispatchQueue(label: "cchouse.netwatch"))
+        monitor.start(queue: queue)
     }
 
-    func stop() {
-        stopped = true
-        monitor.cancel()
-        cancelPendingRecovery()
+    /// Production entry for path updates, from any thread: revokes on the watcher queue, then
+    /// reconciles on the main actor.
+    func handlePathUpdate(_ sig: NetworkChangeFilter.Signature) {
+        queue.async { [self] in
+            guard let transition = classify(sig) else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.reconcile(transition, sig) } }
+        }
     }
 
+    /// Synchronous entry: the same classification and revocation, then reconciliation inline.
+    @MainActor
     func observe(_ sig: NetworkChangeFilter.Signature) {
-        // A path update can already be queued on the main actor when the monitor is cancelled.
-        guard !stopped else { return }
-        switch filter.transition(to: sig) {
+        guard let transition = queue.sync(execute: { classify(sig) }) else { return }
+        reconcile(transition, sig)
+    }
+
+    /// After return no queued path update or pending recovery acts any more.
+    @MainActor
+    func stop() {
+        lock.withLock {
+            stopped = true
+            recoveryToken &+= 1
+        }
+        monitor.cancel()
+        // The watcher queue never waits for the main thread, so this barrier cannot deadlock.
+        queue.sync { cancelPendingRecovery() }
+    }
+
+    private var isStopped: Bool { lock.withLock { stopped } }
+
+    /// On `queue`. Nil once stopped (a path update can already be queued when the monitor is cancelled).
+    private func classify(_ sig: NetworkChangeFilter.Signature) -> NetworkChangeFilter.Transition? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !isStopped else { return nil }
+        let transition = filter.transition(to: sig)
+        switch transition {
         case .unchanged:
-            break
+            return nil
         case .lost:
             cancelPendingRecovery()
-            pathActions.invalidate(sig)
+            revoke(sig)
         case .switched:
             scheduleRecovery(for: sig)
-            pathActions.invalidate(sig)
+            revoke(sig)
         case .restored:
-            pathActions.restored(sig)
             scheduleRecovery(for: sig)
+        }
+        return transition
+    }
+
+    @MainActor
+    private func reconcile(_ transition: NetworkChangeFilter.Transition, _ sig: NetworkChangeFilter.Signature) {
+        switch transition {
+        case .unchanged: break
+        case .lost, .switched: pathActions.invalidate(sig)
+        case .restored: if !isStopped { pathActions.restored(sig) }
         }
     }
 
     private func cancelPendingRecovery() {
         pending?.cancel()
         pending = nil
+        lock.withLock { recoveryToken &+= 1 }
     }
 
     private func scheduleRecovery(for sig: NetworkChangeFilter.Signature) {
@@ -289,16 +338,24 @@ final class HostNetworkWatcher {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pending = nil
-            self.pathActions.recover(sig)
+            let token = self.lock.withLock { self.stopped ? nil : self.recoveryToken }
+            guard let token else { return }
+            // A later loss, switch or stop between here and the main actor supersedes this recovery.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard self.lock.withLock({ !self.stopped && self.recoveryToken == token }) else { return }
+                    self.pathActions.recover(sig)
+                }
+            }
         }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
+        queue.asyncAfter(deadline: .now() + debounce, execute: work)
     }
 }
 
 /// Classifies changes after the first path observation establishes the baseline.
 struct NetworkChangeFilter {
-    struct Signature: Equatable {
+    struct Signature: Equatable, Sendable {
         var satisfied: Bool
         let interfaces: [String]
         let gateways: Set<NWEndpoint>
@@ -310,7 +367,7 @@ struct NetworkChangeFilter {
         }
     }
 
-    enum Transition { case unchanged, lost, switched, restored }
+    enum Transition: Sendable { case unchanged, lost, switched, restored }
 
     private var last: Signature?
 

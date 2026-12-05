@@ -12,6 +12,62 @@ import Foundation
 /// the same node. There is no code path that hands the guest any other route. `offline` never arms it.
 /// Only an explicit `host_direct` account boots with a VZNAT NIC instead (VMFactory), and upgrading it
 /// to `fixed_node` restarts the VM.
+/// What a host path change revokes, usable from any thread (#135). The main actor publishes whether a
+/// fixed-node network is live and its gateway; the network watcher queue revokes through this without
+/// waiting for the main actor, which reconciles the rest of the account state afterwards.
+final class HostRevocationHandle: @unchecked Sendable {
+    let netGate: NetGate
+    let gatewayQueue = DispatchQueue(label: "cchouse.gateway.commands")
+    private let lock = NSLock()
+    private var armed = false
+    private var gateway: Gateway?
+    /// Latched for the current host outage, by either side.
+    private var revoked = false
+    /// The generation an off-main revocation produced, until the main actor reconciles it.
+    private var revokedGeneration: Int?
+
+    init(netGate: NetGate) { self.netGate = netGate }
+
+    /// Main actor. Disarming also ends any outage latch.
+    func publish(armed: Bool, gateway: Gateway?) {
+        lock.withLock {
+            self.armed = armed
+            self.gateway = gateway
+            if !armed { revoked = false; revokedGeneration = nil }
+        }
+    }
+
+    /// Any thread: revokes the authorization once per host outage and queues the gateway pause.
+    @discardableResult
+    func revokeForHostChange() -> Bool {
+        var target: Gateway?
+        let revokedNow = lock.withLock { () -> Bool in
+            guard armed, !revoked, netGate.acceptsTraffic else { return false }
+            revoked = true
+            revokedGeneration = netGate.advance()
+            target = gateway
+            return true
+        }
+        if let target { gatewayQueue.async { _ = target.pause() } }
+        return revokedNow
+    }
+
+    /// Main actor, on invalidation. True when an off-main revocation already covers this outage and
+    /// nothing re-armed since, so the caller must neither advance the gate nor pause again.
+    func claimForMainActor() -> Bool {
+        lock.withLock {
+            defer { revoked = true; revokedGeneration = nil }
+            guard revoked, let revokedGeneration else { return false }
+            return netGate.current == revokedGeneration
+        }
+    }
+
+    /// Main actor: the host outage is over, so the next path change must revoke again.
+    func endOutage() {
+        lock.withLock { revoked = false; revokedGeneration = nil }
+    }
+}
+
 @MainActor
 final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualMachineDelegate {
     enum VMState: Equatable { case stopped, starting, running, stopping }
@@ -73,8 +129,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return action
     }
 
-    @Published private(set) var config: AccountConfig
-    @Published private(set) var vmState: VMState = .stopped
+    @Published private(set) var config: AccountConfig { didSet { publishHostRevocation() } }
+    @Published private(set) var vmState: VMState = .stopped { didSet { publishHostRevocation() } }
     @Published private(set) var netConnected = false
     @Published private(set) var retryCount = 0
     @Published private(set) var reconnecting = false
@@ -98,7 +154,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var claudeStatusError: String?
     /// The network mode the live VM was built with (nil while stopped). Differs from `config.network`
     /// only between saving a host_direct → fixed_node upgrade and the restart.
-    @Published private(set) var bootedMode: NetworkMode?
+    @Published private(set) var bootedMode: NetworkMode? { didSet { publishHostRevocation() } }
 
     /// Whether this guestd accepts `scroll` (uinput hi-res wheel); `.fallback` maps to wheel lines.
     enum ScrollSupport { case unknown, uinput, fallback }
@@ -136,16 +192,20 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private var clipboardDisabledInSession = false
     var clipboardSyncEnabled: Bool { config.clipboardSync && !legacyClipboardDisabled && !clipboardDisabledInSession }
     private(set) var vm: VZVirtualMachine?
-    private var gateway: Gateway?
+    private var gateway: Gateway? { didSet { publishHostRevocation() } }
     private var xray: XraySupervisor
     private var upstream: UpstreamEndpoint?
     private let netQueue = DispatchQueue(label: "cchouse.net")
+    /// Host path changes revoke through this from the network watcher queue.
+    nonisolated let hostRevocation: HostRevocationHandle
     // Gateway commands cannot wait behind a potentially slow Xray launch or exit probe.
-    private let gatewayQueue = DispatchQueue(label: "cchouse.gateway.commands")
+    private var gatewayQueue: DispatchQueue { hostRevocation.gatewayQueue }
     /// Arming gate for the gateway: closed the instant we enter `.stopping` (see NetGate).
     private let netGate: NetGate
     private var netGeneration: Int { netGate.current }
-    private var pendingHostPath: NetworkChangeFilter.Signature?
+    private var pendingHostPath: NetworkChangeFilter.Signature? {
+        didSet { if pendingHostPath == nil { hostRevocation.endOutage() } }
+    }
     private var recheckRequest: UUID?
     private var reconnectBackoff = ReconnectBackoff()
     private var stabilityCheck: Task<Void, Never>?
@@ -173,6 +233,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     init(config: AccountConfig, store: AccountStore, legacyClipboardDisabled: Bool = false, netGate: NetGate = .init(),
          guest: GuestChannel? = nil) {
         self.netGate = netGate
+        self.hostRevocation = HostRevocationHandle(netGate: netGate)
         self.guest = guest ?? GuestChannel()
         self.config = config
         self.id = config.id
@@ -485,7 +546,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     typealias OperationPermit = AccountTxn.Permit
 
     @Published private(set) var operation: OperationPermit?
-    private var admissionClosed = false
+    private var admissionClosed = false { didSet { publishHostRevocation() } }
 
     func closeAdmission() {
         admissionClosed = true
@@ -670,16 +731,23 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         (vmState == .starting || vmState == .running) && mode == .fixedNode && bootedMode == .fixedNode
     }
 
-    /// Revoke the old authorization before waiting for the gateway to discard its flows.
+    private func publishHostRevocation() {
+        hostRevocation.publish(armed: hasLiveFixedNetwork && !admissionClosed, gateway: gateway)
+    }
+
+    /// Revoke the old authorization before waiting for the gateway to discard its flows. The watcher
+    /// queue normally revoked through `hostRevocation` already; then only the account state is settled.
     func hostNetworkInvalidated(_ signature: NetworkChangeFilter.Signature) {
         guard hasLiveFixedNetwork else { return }
         let alreadyRevoked = pendingHostPath != nil
         pendingHostPath = signature
-        guard !alreadyRevoked, netGate.acceptsTraffic else { return }
-        _ = netGate.advance()
+        guard !alreadyRevoked else { return }
+        let revokedOffMain = hostRevocation.claimForMainActor()
+        guard revokedOffMain || netGate.acceptsTraffic else { return }
+        if !revokedOffMain { _ = netGate.advance() }
         acceptIPChange = false
         upstream = nil
-        pauseNetwork(waitForGateway: false)
+        pauseNetwork(waitForGateway: false, pauseGateway: !revokedOffMain)
         reconnecting = false
     }
 
@@ -775,12 +843,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     /// Immediately revokes all guest flows. Never routes elsewhere.
-    private func pauseNetwork(waitForGateway: Bool = true) {
+    private func pauseNetwork(waitForGateway: Bool = true, pauseGateway: Bool = true) {
         arming.reset()
         cancelReconnectStability()
         netConnected = false
         clearRecheck()
-        guard let gateway else { return }
+        guard pauseGateway, let gateway else { return }
         if waitForGateway {
             gatewayQueue.sync { _ = gateway.pause() }
         } else {
