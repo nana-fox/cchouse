@@ -117,7 +117,7 @@ public enum GuestProtocol {
                 if t.contains("\0") { return "输入含有空字符" }
                 return nil
             case .imeReset(let g) where g == 0: return "输入焦点无效"
-            case .chromiumPause(let ttl) where ttl < 10 || ttl > 600: return "浏览器暂停租约时间必须在 10 到 600 秒之间"
+            case .chromiumPause(let ttl) where ttl < 10 || ttl > 900: return "浏览器暂停租约时间必须在 10 到 900 秒之间"
             case .chromiumResume(let token) where token.isEmpty || token.utf8.count > 128: return "浏览器恢复令牌无效"
             default: return nil
             }

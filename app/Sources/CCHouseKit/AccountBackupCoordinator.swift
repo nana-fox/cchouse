@@ -31,6 +31,9 @@ protocol BackupAccountHost: AnyObject {
 enum AccountBackupCoordinator {
     static let transferShareName = ".cchouse-transfer"
     static var guestTransferDir: String { FolderPolicy.guestRoot + "/" + transferShareName }
+    private static let guestCommandTimeoutSecs = 600
+    // Leave time for transfer setup and lease release on either side of execGuest.
+    private static let chromiumPauseTTLSecs = guestCommandTimeoutSecs + 60
 
     struct ExportProgress: Equatable, Sendable {
         enum Stage: Equatable, Sendable {
@@ -271,7 +274,7 @@ enum AccountBackupCoordinator {
                 }
 
                 onProgress(.init(stage: .quiescingBrowser))
-                let lease = try await host.chromiumPause(ttlSecs: 300)
+                let lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
                 activeLeaseToken = lease.token
 
                 try Task.checkCancellation()
@@ -282,7 +285,7 @@ enum AccountBackupCoordinator {
 
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
-                    timeout: 600
+                    timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
                 host.attachTransferShare(nil, readOnly: false)
                 shareAttached = false
@@ -593,7 +596,7 @@ enum AccountBackupCoordinator {
                     }
                 }
 
-                let lease = try await host.chromiumPause(ttlSecs: 300)
+                let lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
                 activeLeaseToken = lease.token
 
                 if restoreBrowser,
@@ -611,7 +614,7 @@ enum AccountBackupCoordinator {
 
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.restore(dir: guestTransferDir, restoreBrowser: restoreBrowser),
-                    timeout: 600
+                    timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
                 host.attachTransferShare(nil, readOnly: true)
                 shareAttached = false
