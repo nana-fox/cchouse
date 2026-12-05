@@ -1266,7 +1266,7 @@ final class AccountStore {
         } catch { report.cleanupFailures.append(error); return }
         for name in names.sorted(by: { (AccountID($0) == nil ? 1 : 0, $0) < (AccountID($1) == nil ? 1 : 0, $1) }) {
             if let id = AccountID(name) {
-                guard owners[id] == nil, !legacyPending(id) else { continue }
+                guard owners[id] == nil else { continue }
                 var kind: AccountTxn.Kind?
                 do {
                     let record = try journal(id)
