@@ -35,7 +35,7 @@ public final class ControlConnection {
         if rc != 0 {
             let e = errno
             close(fd)
-            if e == ENOENT || e == ECONNREFUSED { throw ClientError.notRunning }
+            if e == ENOENT { throw ClientError.notRunning }
             throw ClientError.io("连接 \(path) 失败：\(String(cString: strerror(e)))")
         }
         if let expectedPeerPID {
@@ -51,11 +51,17 @@ public final class ControlConnection {
         self.fd = fd
     }
 
-    /// Tries each candidate path; `ClientError.notRunning` when none listens.
+    /// Tries each candidate path, preserving connection errors when the other paths are missing.
     public static func open(candidates: [String], expectedPeerPID: pid_t? = nil) throws -> ControlConnection {
         var last: Error = ClientError.notRunning
         for p in candidates {
-            do { return try ControlConnection(path: p, expectedPeerPID: expectedPeerPID) } catch { last = error }
+            do {
+                return try ControlConnection(path: p, expectedPeerPID: expectedPeerPID)
+            } catch ClientError.notRunning {
+                continue
+            } catch {
+                last = error
+            }
         }
         throw last
     }

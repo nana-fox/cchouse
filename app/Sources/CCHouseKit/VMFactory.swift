@@ -54,8 +54,19 @@ enum VMFactory {
 
     // Constructing and inspecting a configuration does not require the virtualization entitlement.
     static func buildConfiguration(_ i: Inputs) throws -> Built {
-        let c = VZVirtualMachineConfiguration()
         let id = i.config.id
+        let diskURL = i.paths.disk(id)
+        let efiURL = i.paths.efi(id)
+        func requireRegularFile(_ url: URL, label: String) throws {
+            var metadata = stat()
+            guard lstat(url.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else {
+                throw RuntimeError("账号 \(id.rawValue) \(label) \(url.lastPathComponent) 缺失或不是普通文件，请恢复该文件或删除账号")
+            }
+        }
+        try requireRegularFile(diskURL, label: "的系统盘")
+        try requireRegularFile(efiURL, label: "的 EFI 文件")
+
+        let c = VZVirtualMachineConfiguration()
         c.cpuCount = max(VZVirtualMachineConfiguration.minimumAllowedCPUCount,
                          min(i.config.cpus, VZVirtualMachineConfiguration.maximumAllowedCPUCount))
         c.memorySize = max(VZVirtualMachineConfiguration.minimumAllowedMemorySize,
@@ -68,11 +79,11 @@ enum VMFactory {
         c.platform = platform
 
         let boot = VZEFIBootLoader()
-        boot.variableStore = VZEFIVariableStore(url: i.paths.efi(id))
+        boot.variableStore = VZEFIVariableStore(url: efiURL)
         c.bootLoader = boot
 
         // Disk: conservative .cached + .fsync (M0 §7 open risk; see guest-image/tests/soak-disk.sh).
-        let disk = try VZDiskImageStorageDeviceAttachment(url: i.paths.disk(id), readOnly: false,
+        let disk = try VZDiskImageStorageDeviceAttachment(url: diskURL, readOnly: false,
                                                           cachingMode: .cached, synchronizationMode: .fsync)
         c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
 
