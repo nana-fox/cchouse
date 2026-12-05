@@ -252,13 +252,21 @@ final class XraySupervisor: @unchecked Sendable {
     /// Runs `p` as the supervised child: output is drained into the diagnostics log, `config` goes in on
     /// stdin, and an exit that `stop()` did not cause reports `onUnexpectedExit`. Tests launch stand-ins.
     func launch(_ p: Process, config: Data) throws {
-        // The previous child's drain may still be writing its exit line: let it land before truncating.
-        _ = finishing.wait(timeout: .now() + 1.5)
         let stdin = Pipe()
         p.standardInput = stdin
         // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
         // is read through a Pipe and only fixed category labels are logged (XrayDiagnosticLog).
-        let diag = try XrayDiagnosticLog(url: logURL)
+        // A new log replaces the file, so the previous child's exit line must land first. If its
+        // termination handler is still busy after 1.5 s, keep appending to its log instead: both
+        // children's lines (and failure labels) then share one file, but nothing is written to an
+        // unlinked inode.
+        let previous = lock.withLock { _diagnostics }
+        let diag: XrayDiagnosticLog
+        if finishing.wait(timeout: .now() + 1.5) == .timedOut, let previous {
+            diag = previous
+        } else {
+            diag = try XrayDiagnosticLog(url: logURL)
+        }
         lock.withLock { _diagnostics = diag }
         let output = Pipe()
         p.standardOutput = output; p.standardError = output
@@ -285,15 +293,29 @@ final class XraySupervisor: @unchecked Sendable {
             diag.finish(status: proc.terminationStatus)
             finishing.leave()
         }
+        // Registered before run(): an exit that races the rest of launch is still `mine` and reported.
+        lock.withLock { _process = p; _endpoint = nil }
         finishing.enter()
-        do { try p.run() } catch { finishing.leave(); throw error }
+        do {
+            try p.run()
+        } catch {
+            finishing.leave()
+            lock.withLock { if _process === p { _process = nil } }
+            throw error
+        }
         Self.track(p.processIdentifier)
         writePidfile(p)
         if !p.isRunning { Self.untrack(p.processIdentifier) } // died before it was tracked
         stdin.fileHandleForWriting.write(config)
         try? stdin.fileHandleForWriting.close()
-        process = p
+        launchHandoffHook?()
+        // A stop() that took `p` before run() could not terminate it; the handler then sees it as not mine.
+        let taken = lock.withLock { _process !== p }
+        if taken && p.isRunning { p.terminate() }
     }
+
+    /// Tests only: runs on the launching thread after the child is started, before launch returns.
+    var launchHandoffHook: (() -> Void)?
 
     func stop() {
         let taken: Process? = lock.withLock {
