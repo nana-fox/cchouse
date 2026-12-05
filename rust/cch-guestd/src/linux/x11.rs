@@ -41,6 +41,10 @@ const X11_WAIT: Duration = Duration::from_secs(2);
 const RECONNECT: Duration = Duration::from_millis(300);
 const CHUNK: usize = 64 * 1024;
 const MAX_TRANSFERS: usize = 16;
+/// Per-round caps so a steady event or request stream cannot starve the other, hang-up
+/// detection, or INCR expiry; a capped round loops again without blocking.
+const MAX_EVENTS: usize = 128;
+const MAX_REQUESTS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Geometry {
@@ -69,6 +73,7 @@ pub(crate) struct Clipboard {
     tx: Option<mpsc::SyncSender<Request>>,
     wake: Arc<Wake>,
     changes: watch::Receiver<u64>,
+    selection_events: watch::Receiver<bool>,
 }
 
 impl Clipboard {
@@ -80,22 +85,29 @@ impl Clipboard {
         let (tx, rx) = mpsc::sync_channel(16);
         let wake = Arc::new(Wake::new()?);
         let (changed, changes) = watch::channel(0);
+        let (subscribed, selection_events) = watch::channel(true);
         let thread_wake = Arc::clone(&wake);
         thread::Builder::new()
             .name("cch-x11-selection".into())
             .spawn(move || {
-                run(connect, rx, &thread_wake, &changed);
+                run(connect, rx, &thread_wake, &changed, &subscribed);
             })?;
         Ok(Self {
             tx: Some(tx),
             wake,
             changes,
+            selection_events,
         })
     }
 
     /// Bumped on every XFixes CLIPBOARD owner change and after each (re)subscription.
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         self.changes.clone()
+    }
+
+    /// False while the connected X server cannot report selection changes (no XFixes).
+    pub(crate) fn selection_events(&self) -> watch::Receiver<bool> {
+        self.selection_events.clone()
     }
 
     fn send(&self, request: Request) -> io::Result<()> {
@@ -230,6 +242,7 @@ fn run(
     inbox: mpsc::Receiver<Request>,
     wake: &Wake,
     changes: &watch::Sender<u64>,
+    subscribed: &watch::Sender<bool>,
 ) {
     let mut x11: Option<X11> = None;
     let mut reconnect = Instant::now();
@@ -237,24 +250,39 @@ fn run(
         if x11.is_none() && Instant::now() >= reconnect {
             x11 = connect().ok();
             reconnect = Instant::now() + RECONNECT;
-            if x11.is_some() {
+            if let Some(session) = &x11 {
+                subscribed.send_if_modified(|current| {
+                    let changed = *current != session.selection_events;
+                    *current = session.selection_events;
+                    changed
+                });
                 // Owner changes while disconnected were never reported, so force one reread.
                 bump(changes);
             }
         }
-        loop {
+        let mut busy = true;
+        for _ in 0..MAX_REQUESTS {
             match inbox.try_recv() {
                 Ok(request) => handle(&mut x11, request),
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    busy = false;
+                    break;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
         // Replies read while handling requests may have queued events inside x11rb, where poll(2)
         // cannot see them, so drain and flush before blocking.
-        if let Some(session) = &mut x11
-            && session.dispatch(changes).is_err()
-        {
-            x11 = None;
+        if let Some(session) = &mut x11 {
+            match session.dispatch(changes) {
+                Ok(more) => busy |= more,
+                Err(_) => {
+                    x11 = None;
+                    continue;
+                }
+            }
+        }
+        if busy {
             continue;
         }
         let (fd, deadline) = match &x11 {
@@ -265,6 +293,57 @@ fn run(
             // poll(2) only fails on resource exhaustion; back off instead of spinning.
             thread::sleep(RECONNECT);
         }
+    }
+}
+
+/// Event source drained by [`pump`]; split out so queue edge cases are testable without X.
+trait EventPump {
+    type Event;
+    fn next_event(&mut self) -> io::Result<Option<Self::Event>>;
+    fn handle_event(&mut self, event: Self::Event) -> io::Result<()>;
+    /// Expires INCR transfers and flushes. Flushing may read new events into the queue.
+    fn settle(&mut self) -> io::Result<()>;
+}
+
+/// Runs one bounded round. Returns `Ok(false)` only after a settle left the queue empty, and
+/// `Ok(true)` when the budget ran out with events possibly pending.
+fn pump(source: &mut impl EventPump) -> io::Result<bool> {
+    for _ in 0..MAX_EVENTS {
+        let event = match source.next_event()? {
+            Some(event) => event,
+            None => {
+                source.settle()?;
+                match source.next_event()? {
+                    Some(event) => event,
+                    None => return Ok(false),
+                }
+            }
+        };
+        source.handle_event(event)?;
+    }
+    source.settle()?;
+    Ok(true)
+}
+
+struct Session<'a> {
+    x11: &'a mut X11,
+    changes: &'a watch::Sender<u64>,
+}
+
+impl EventPump for Session<'_> {
+    type Event = Event;
+
+    fn next_event(&mut self) -> io::Result<Option<Event>> {
+        self.x11.conn.poll_for_event().map_err(io::Error::other)
+    }
+
+    fn handle_event(&mut self, event: Event) -> io::Result<()> {
+        self.x11.event(event, self.changes)
+    }
+
+    fn settle(&mut self) -> io::Result<()> {
+        self.x11.expire()?;
+        self.x11.conn.flush().map_err(io::Error::other)
     }
 }
 
@@ -303,6 +382,7 @@ struct X11 {
     wm_name: Atom,
     client_list: Atom,
     clipboard: Atom,
+    selection_events: bool,
     targets: Atom,
     utf8: Atom,
     text: Atom,
@@ -374,20 +454,8 @@ impl X11 {
                 .map_err(io::Error::other)
         };
         let clipboard = intern(b"CLIPBOARD")?;
-        conn.xfixes_query_version(5, 0)
-            .map_err(io::Error::other)?
-            .reply()
-            .map_err(io::Error::other)?;
-        conn.xfixes_select_selection_input(
-            window,
-            clipboard,
-            SelectionEventMask::SET_SELECTION_OWNER
-                | SelectionEventMask::SELECTION_WINDOW_DESTROY
-                | SelectionEventMask::SELECTION_CLIENT_CLOSE,
-        )
-        .map_err(io::Error::other)?
-        .check()
-        .map_err(io::Error::other)?;
+        // Without XFixes the session still serves geometry, set and paste; the reader polls.
+        let selection_events = subscribe(&conn, window, clipboard).is_ok();
         Ok(Self {
             root,
             window,
@@ -395,6 +463,7 @@ impl X11 {
             wm_name: intern(b"_NET_WM_NAME")?,
             client_list: intern(b"_NET_CLIENT_LIST")?,
             clipboard,
+            selection_events,
             targets: intern(b"TARGETS")?,
             utf8: intern(b"UTF8_STRING")?,
             text: intern(b"TEXT")?,
@@ -523,11 +592,12 @@ impl X11 {
         Ok(owner)
     }
 
-    fn dispatch(&mut self, changes: &watch::Sender<u64>) -> io::Result<()> {
-        // No cap: poll(2) cannot see events already parsed into x11rb's queue.
-        while let Some(event) = self.conn.poll_for_event().map_err(io::Error::other)? {
-            self.event(event, changes)?;
-        }
+    /// Handles queued events; `Ok(true)` means the round was capped and must run again soon.
+    fn dispatch(&mut self, changes: &watch::Sender<u64>) -> io::Result<bool> {
+        pump(&mut Session { x11: self, changes })
+    }
+
+    fn expire(&mut self) -> io::Result<()> {
         if !self.transfers.is_empty() {
             let expired: Vec<_> = self
                 .transfers
@@ -538,7 +608,7 @@ impl X11 {
                 self.finish(key)?;
             }
         }
-        self.conn.flush().map_err(io::Error::other)
+        Ok(())
     }
 
     fn event(&mut self, event: Event, changes: &watch::Sender<u64>) -> io::Result<()> {
@@ -685,6 +755,23 @@ impl X11 {
     }
 }
 
+fn subscribe(conn: &RustConnection, window: Window, clipboard: Atom) -> io::Result<()> {
+    conn.xfixes_query_version(5, 0)
+        .map_err(io::Error::other)?
+        .reply()
+        .map_err(io::Error::other)?;
+    conn.xfixes_select_selection_input(
+        window,
+        clipboard,
+        SelectionEventMask::SET_SELECTION_OWNER
+            | SelectionEventMask::SELECTION_WINDOW_DESTROY
+            | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+    )
+    .map_err(io::Error::other)?
+    .check()
+    .map_err(io::Error::other)
+}
+
 fn cookie(
     path: &Path,
     guest_uid: u32,
@@ -745,6 +832,7 @@ fn auth_field<'a>(cursor: &mut &'a [u8]) -> io::Result<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         io::{Read, Write},
         sync::{
             Mutex,
@@ -773,7 +861,7 @@ mod tests {
     }
 
     impl FakeServer {
-        fn start() -> (RustConnection, Self) {
+        fn start(xfixes: bool) -> (RustConnection, Self) {
             let (client, server) = UnixStream::pair().unwrap();
             let fake = Self {
                 writer: Arc::new(Mutex::new(server.try_clone().unwrap())),
@@ -788,7 +876,9 @@ mod tests {
             let clipboard = Arc::clone(&fake.clipboard);
             let sequence = Arc::clone(&fake.sequence);
             thread::spawn(move || {
-                serve(server, &writer, &requests, &early, &clipboard, &sequence);
+                serve(
+                    server, xfixes, &writer, &requests, &early, &clipboard, &sequence,
+                );
             });
             let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
             let conn =
@@ -798,7 +888,11 @@ mod tests {
         }
 
         fn session() -> (X11, Self) {
-            let (conn, fake) = Self::start();
+            Self::session_with(true)
+        }
+
+        fn session_with(xfixes: bool) -> (X11, Self) {
+            let (conn, fake) = Self::start(xfixes);
             let x11 = X11::setup(conn, 0).unwrap();
             fake.clipboard.store(x11.clipboard, Ordering::SeqCst);
             (x11, fake)
@@ -898,6 +992,7 @@ mod tests {
 
     fn serve(
         mut stream: UnixStream,
+        xfixes: bool,
         writer: &Mutex<UnixStream>,
         requests: &Mutex<Vec<Vec<u8>>>,
         early: &AtomicBool,
@@ -954,7 +1049,7 @@ mod tests {
                 // QueryExtension: only XFIXES exists.
                 (98, _) => {
                     let len = usize::from(u16::from_le_bytes([request[4], request[5]]));
-                    if &request[8..8 + len] == b"XFIXES" {
+                    if xfixes && &request[8..8 + len] == b"XFIXES" {
                         reply[8] = 1;
                         reply[9] = XFIXES;
                         reply[10] = XFIXES_EVENT;
@@ -1013,14 +1108,110 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_drains_every_queued_event_before_blocking() {
+    fn dispatch_drains_every_queued_event_in_bounded_rounds() {
         let (mut x11, server) = FakeServer::session();
         let (changes, seen) = watch::channel(0);
         server.send_owner_events(200);
         settle(x11.conn.stream().as_raw_fd());
-        x11.dispatch(&changes).unwrap();
+        // A capped round reports more work instead of starving requests and hang-up checks.
+        assert!(x11.dispatch(&changes).unwrap());
+        assert_eq!(*seen.borrow(), MAX_EVENTS as u64);
+        assert!(!x11.dispatch(&changes).unwrap());
         assert_eq!(*seen.borrow(), 200);
         assert!(!readable(x11.conn.stream().as_raw_fd()));
+    }
+
+    /// Scripted event source: `settle` may enqueue events, as x11rb's flush does when it must
+    /// read while waiting for the socket to become writable.
+    #[derive(Default)]
+    struct ScriptedPump {
+        queue: VecDeque<u32>,
+        on_settle: VecDeque<Vec<u32>>,
+        endless: bool,
+        handled: Vec<u32>,
+        settles: usize,
+    }
+
+    impl EventPump for ScriptedPump {
+        type Event = u32;
+
+        fn next_event(&mut self) -> io::Result<Option<u32>> {
+            Ok(self.queue.pop_front().or(self.endless.then_some(0)))
+        }
+
+        fn handle_event(&mut self, event: u32) -> io::Result<()> {
+            self.handled.push(event);
+            Ok(())
+        }
+
+        fn settle(&mut self) -> io::Result<()> {
+            self.settles += 1;
+            if let Some(events) = self.on_settle.pop_front() {
+                self.queue.extend(events);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pump_redrains_events_queued_by_the_final_flush() {
+        let mut source = ScriptedPump {
+            queue: [1].into(),
+            on_settle: [vec![2, 3], vec![4]].into(),
+            ..ScriptedPump::default()
+        };
+        assert!(!pump(&mut source).unwrap());
+        assert_eq!(source.handled, [1, 2, 3, 4]);
+        assert!(source.queue.is_empty());
+        assert_eq!(source.settles, 3);
+    }
+
+    #[test]
+    fn pump_yields_under_an_endless_stream_after_expiring_transfers() {
+        let mut source = ScriptedPump {
+            endless: true,
+            ..ScriptedPump::default()
+        };
+        assert!(pump(&mut source).unwrap());
+        assert_eq!(source.handled.len(), MAX_EVENTS);
+        assert_eq!(source.settles, 1);
+    }
+
+    #[test]
+    fn missing_xfixes_keeps_the_basic_session() {
+        let (x11, server) = FakeServer::session_with(false);
+        assert!(!x11.selection_events);
+        assert!(server.subscriptions().is_empty());
+        assert_eq!(x11.owner().unwrap().window, 0);
+    }
+
+    #[tokio::test]
+    async fn thread_reports_missing_xfixes_without_reconnecting() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let servers = Arc::new(Mutex::new(Vec::new()));
+        let clipboard = {
+            let connects = Arc::clone(&connects);
+            let servers = Arc::clone(&servers);
+            Clipboard::spawn(move || {
+                connects.fetch_add(1, Ordering::SeqCst);
+                let (x11, server) = FakeServer::session_with(false);
+                servers.lock().unwrap().push(server);
+                Ok(x11)
+            })
+            .unwrap()
+        };
+        let mut events = clipboard.selection_events();
+        timeout(
+            Duration::from_secs(2),
+            events.wait_for(|available| !available),
+        )
+        .await
+        .expect("missing XFixes was not reported")
+        .unwrap();
+        assert!(clipboard.owner().await.is_ok());
+        tokio::time::sleep(RECONNECT * 2).await;
+        assert!(clipboard.owner().await.is_ok());
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
     }
 
     #[test]

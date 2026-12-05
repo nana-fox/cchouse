@@ -1,4 +1,11 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -19,6 +26,8 @@ const WINDOW_POLL: Duration = Duration::from_millis(400);
 const READ_RETRY: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 /// Recheck interval while a backup pause defers a pending read (no fork, no X round trip).
 const PAUSE_RECHECK: Duration = Duration::from_secs(1);
+/// Legacy poll used only when the X server lacks XFixes selection events.
+const CLIPBOARD_FALLBACK_POLL: Duration = Duration::from_millis(300);
 const PASTE_WAIT: Duration = Duration::from_millis(750);
 
 pub(crate) use super::x11::Geometry;
@@ -28,6 +37,9 @@ pub(crate) struct Desktop {
     pub(crate) chromium_pause: Arc<ChromiumPauseController>,
     clipboard: Clipboard,
     operation: Mutex<()>,
+    /// Bumped after every clipboard write of ours, so a coalesced owner-change notification
+    /// cannot hide an intervening host write behind stale `(owner, text)` dedup.
+    writes: AtomicU64,
     pub(crate) events: broadcast::Sender<Value>,
     pub(crate) ready: watch::Sender<Option<Geometry>>,
 }
@@ -43,6 +55,7 @@ impl Desktop {
             chromium_pause,
             clipboard,
             operation: Mutex::new(()),
+            writes: AtomicU64::new(0),
             events,
             ready,
         });
@@ -56,7 +69,9 @@ impl Desktop {
             return Err(io::Error::other("clipboard text exceeds 1 MiB"));
         }
         let _operation = self.operation.lock().await;
-        self.clipboard.set(Some(text), None, None).await?;
+        let result = self.clipboard.set(Some(text), None, None).await;
+        self.wrote();
+        result?;
         Ok(())
     }
 
@@ -83,7 +98,9 @@ impl Desktop {
         let paste_owner = self
             .clipboard
             .set(Some(text), Some(old_owner), Some(used))
-            .await?;
+            .await;
+        self.wrote();
+        let paste_owner = paste_owner?;
         let paste = async {
             let mut keys = self.user.command("/usr/bin/xdotool", Spawn::default())?;
             keys.args(["key", "--clearmodifiers", "ctrl+v"]);
@@ -101,11 +118,15 @@ impl Desktop {
 
         // A guest copy during paste takes precedence over restoring the saved selection.
         if self.clipboard.owner().await? == paste_owner {
-            self.clipboard
-                .set(previous, Some(paste_owner), None)
-                .await?;
+            let restored = self.clipboard.set(previous, Some(paste_owner), None).await;
+            self.wrote();
+            restored?;
         }
         paste
+    }
+
+    fn wrote(&self) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn open_url(&self, url: &str) -> io::Result<()> {
@@ -133,8 +154,9 @@ impl Desktop {
 
     async fn watch_clipboard(self: Arc<Self>) {
         let changes = self.clipboard.changes();
+        let selection_events = self.clipboard.selection_events();
         let ready = self.ready.subscribe();
-        follow_clipboard(&*self, changes, ready).await;
+        follow_clipboard(&*self, changes, selection_events, ready).await;
     }
 
     async fn watch_windows(self: Arc<Self>) {
@@ -165,6 +187,10 @@ impl ClipboardHost for Desktop {
         self.chromium_pause.is_paused()
     }
 
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
     async fn owner(&self) -> io::Result<Owner> {
         self.clipboard.owner().await
     }
@@ -186,21 +212,32 @@ trait ClipboardHost {
     fn operation(&self) -> &Mutex<()>;
     fn ready(&self) -> bool;
     fn paused(&self) -> bool;
+    fn writes(&self) -> u64;
     fn owner(&self) -> impl Future<Output = io::Result<Owner>>;
     fn read(&self) -> impl Future<Output = io::Result<String>>;
     fn emit(&self, text: String);
 }
 
-/// Reads the external clipboard once per XFixes change instead of polling xclip.
+/// Reads the external clipboard once per XFixes change instead of polling xclip. Without XFixes
+/// (`selection_events` false) it degrades to the legacy fixed-interval poll.
 async fn follow_clipboard(
     host: &impl ClipboardHost,
     mut changes: watch::Receiver<u64>,
+    mut selection_events: watch::Receiver<bool>,
     mut ready: watch::Receiver<Option<Geometry>>,
 ) {
     let mut reader = ClipboardReader::default();
     loop {
         let next = reader.sync(host).await;
+        let polling = !*selection_events.borrow_and_update();
         tokio::select! {
+            changed = selection_events.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                reader.mark_dirty();
+            }
+            () = sleep(CLIPBOARD_FALLBACK_POLL), if polling => reader.mark_dirty(),
             changed = changes.changed() => {
                 if changed.is_err() {
                     return;
@@ -243,6 +280,7 @@ struct ClipboardReader {
     previous: Option<(u32, String)>,
     dirty: bool,
     failures: usize,
+    writes: u64,
 }
 
 impl Default for ClipboardReader {
@@ -251,6 +289,7 @@ impl Default for ClipboardReader {
             previous: None,
             dirty: true,
             failures: 0,
+            writes: 0,
         }
     }
 }
@@ -270,12 +309,14 @@ impl ClipboardReader {
             return Next::Wait;
         }
         // Chromium is stopped or gone during a backup; xclip would only time out. Stay dirty.
+        // Rechecked after every await: a pause may begin while the owner query or xclip runs.
         if host.paused() {
             return Next::Retry(PAUSE_RECHECK);
         }
         let Ok(_operation) = host.operation().try_lock() else {
             return Next::Busy;
         };
+        self.forget_if_written(host);
         let Ok(owner) = host.owner().await else {
             return self.failed();
         };
@@ -284,11 +325,18 @@ impl ClipboardReader {
             self.dirty = false;
             return Next::Wait;
         }
+        if host.paused() {
+            return Next::Retry(PAUSE_RECHECK);
+        }
         let Ok(text) = host.read().await else {
             return self.failed();
         };
         if host.owner().await.ok() != Some(owner) {
             return self.failed();
+        }
+        // A read that straddled a pause start is discarded and redone after resume.
+        if host.paused() {
+            return Next::Retry(PAUSE_RECHECK);
         }
         self.dirty = false;
         self.failures = 0;
@@ -304,6 +352,15 @@ impl ClipboardReader {
         host.emit(text.clone());
         self.previous = Some((owner.window, text));
         Next::Wait
+    }
+
+    /// Our own write since the last read invalidates dedup even if no notification showed it.
+    fn forget_if_written(&mut self, host: &impl ClipboardHost) {
+        let writes = host.writes();
+        if writes != self.writes {
+            self.writes = writes;
+            self.previous = None;
+        }
     }
 
     fn failed(&mut self) -> Next {
@@ -343,6 +400,10 @@ mod tests {
         operation: Mutex<()>,
         ready: Cell<bool>,
         paused: Cell<bool>,
+        /// Pause the browser while the next owner query or xclip run is in flight.
+        pause_during_owner: Cell<bool>,
+        pause_during_read: Cell<bool>,
+        writes: Cell<u64>,
         owner: Cell<Owner>,
         /// Owner reported right after the next xclip run, simulating a copy during the read.
         owner_after_read: Cell<Option<Owner>>,
@@ -358,6 +419,9 @@ mod tests {
                 operation: Mutex::new(()),
                 ready: Cell::new(true),
                 paused: Cell::new(false),
+                pause_during_owner: Cell::new(false),
+                pause_during_read: Cell::new(false),
+                writes: Cell::new(0),
                 owner: Cell::new(CHROMIUM),
                 owner_after_read: Cell::new(None),
                 reads: RefCell::default(),
@@ -398,13 +462,23 @@ mod tests {
             self.paused.get()
         }
 
+        fn writes(&self) -> u64 {
+            self.writes.get()
+        }
+
         async fn owner(&self) -> io::Result<Owner> {
             self.owner_queries.set(self.owner_queries.get() + 1);
+            if self.pause_during_owner.take() {
+                self.paused.set(true);
+            }
             Ok(self.owner.get())
         }
 
         async fn read(&self) -> io::Result<String> {
             self.xclip_runs.set(self.xclip_runs.get() + 1);
+            if self.pause_during_read.take() {
+                self.paused.set(true);
+            }
             if let Some(owner) = self.owner_after_read.take() {
                 self.owner.set(owner);
             }
@@ -543,6 +617,80 @@ mod tests {
         assert_eq!(host.emitted(), ["a", "a"]);
     }
 
+    fn selection_events(available: bool) -> watch::Receiver<bool> {
+        let (sender, receiver) = watch::channel(available);
+        // Leak the sender so the channel stays open for the whole test.
+        std::mem::forget(sender);
+        receiver
+    }
+
+    #[tokio::test]
+    async fn pause_starting_during_owner_query_never_runs_xclip() {
+        let host = FakeHost::new();
+        let mut reader = ClipboardReader::default();
+        host.copy(CHROMIUM, "a");
+        host.pause_during_owner.set(true);
+        assert_eq!(reader.sync(&host).await, Next::Retry(PAUSE_RECHECK));
+        assert_eq!(host.xclip_runs.get(), 0);
+        host.paused.set(false);
+        reader.sync(&host).await;
+        assert_eq!(host.emitted(), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn read_straddling_pause_start_is_not_published() {
+        let host = FakeHost::new();
+        let mut reader = ClipboardReader::default();
+        host.copy(CHROMIUM, "read before pause");
+        host.pause_during_read.set(true);
+        assert_eq!(reader.sync(&host).await, Next::Retry(PAUSE_RECHECK));
+        assert!(host.emitted().is_empty());
+        // Neither the pause nor the discarded read consumed the retry budget.
+        assert_eq!(reader.failures, 0);
+        assert_eq!(reader.sync(&host).await, Next::Retry(PAUSE_RECHECK));
+        assert_eq!(host.xclip_runs.get(), 1);
+        host.paused.set(false);
+        host.reads.borrow_mut().push_back(Ok("after resume".into()));
+        reader.sync(&host).await;
+        assert_eq!(host.emitted(), ["after resume"]);
+    }
+
+    #[tokio::test]
+    async fn coalesced_host_write_does_not_swallow_identical_recopy() {
+        let host = FakeHost::new();
+        let mut reader = ClipboardReader::default();
+        host.copy(CHROMIUM, "hello");
+        reader.sync(&host).await;
+        // host_set("world") then A re-copies "hello"; both notifications coalesce and the
+        // reader never observes our owner in between.
+        host.writes.set(host.writes.get() + 1);
+        host.copy(CHROMIUM, "hello");
+        reader.mark_dirty();
+        reader.sync(&host).await;
+        assert_eq!(host.emitted(), ["hello", "hello"]);
+    }
+
+    #[tokio::test]
+    async fn without_xfixes_the_follower_falls_back_to_polling() {
+        let host = FakeHost::new();
+        let (_changed, changes) = watch::channel(0u64);
+        let (_ready, ready_rx) = watch::channel(Some(Geometry {
+            width: 1,
+            height: 1,
+        }));
+        let follow = follow_clipboard(&host, changes, selection_events(false), ready_rx);
+        let drive = async {
+            host.copy(CHROMIUM, "polled");
+            // No XFixes notification ever arrives; the fallback poll must still pick it up.
+            until(&host, 1).await;
+        };
+        tokio::select! {
+            () = follow => panic!("follower stopped early"),
+            () = drive => {}
+        }
+        assert_eq!(host.emitted(), ["polled"]);
+    }
+
     async fn until(host: &FakeHost, emitted: usize) {
         timeout(Duration::from_secs(2), async {
             while host.emitted.borrow().len() < emitted {
@@ -563,7 +711,7 @@ mod tests {
         }));
         // Startup reads once even before any XFixes event.
         host.copy(CHROMIUM, "initial");
-        let follow = follow_clipboard(&host, changes, ready_rx);
+        let follow = follow_clipboard(&host, changes, selection_events(true), ready_rx);
         let drive = async {
             until(&host, 1).await;
             sleep(Duration::from_millis(50)).await;
@@ -603,7 +751,7 @@ mod tests {
         let (changed, changes) = watch::channel(0u64);
         let (ready, ready_rx) = watch::channel(None);
         host.copy(CHROMIUM, "copied before ready");
-        let follow = follow_clipboard(&host, changes, ready_rx);
+        let follow = follow_clipboard(&host, changes, selection_events(true), ready_rx);
         let drive = async {
             changed.send_modify(|count| *count += 1);
             sleep(Duration::from_millis(50)).await;
