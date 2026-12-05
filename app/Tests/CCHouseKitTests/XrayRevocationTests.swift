@@ -112,6 +112,7 @@ final class XrayRevocationTests: XCTestCase {
         let ready = dir.appendingPathComponent("ready").path
         xray.launchHook = { [unowned xray] point in
             switch point {
+            case .beforeLogReplace: break
             case .beforeRun: xray.stop()
             case .afterRun:
                 let deadline = Date().addingTimeInterval(3)
@@ -146,38 +147,25 @@ final class XrayRevocationTests: XCTestCase {
 
     /// A restart right after an unexpected exit (manual retry) replaces the log only after the previous
     /// child's drain wrote its exit line. The lingering `sleep` holds gen-1's drain open for its full
-    /// second; a watcher reads the old inode the moment the path is replaced, so replacing before the
-    /// wait would be caught with the exit line still missing.
+    /// second; the hook reads the file synchronously right before it is replaced.
     func testRelaunchReplacesLogOnlyAfterPreviousExitLine() throws {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "onUnexpectedExit")
         xray.onUnexpectedExit = { _ in fired.fulfill() }
-        try xray.launch(child("sleep 2 & exit 9"), config: Data())
+        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exit 9"), config: Data())
         wait(for: [fired], timeout: 3)
         let before = try XCTUnwrap(inode())
-        let oldFD = open(logURL.path, O_RDONLY) // the first child's log, even once replaced
-        XCTAssertGreaterThanOrEqual(oldFD, 0)
-        defer { close(oldFD) }
-        let path = logURL.path
-        let replaced = expectation(description: "log replaced")
-        let lock = NSLock()
-        var atReplacement: String?
-        DispatchQueue.global().async {
-            let deadline = Date().addingTimeInterval(5)
-            var st = stat()
-            while Date() < deadline && (lstat(path, &st) != 0 || st.st_ino == before) { usleep(500) }
-            var buf = [UInt8](repeating: 0, count: 4096)
-            let n = pread(oldFD, &buf, buf.count, 0)
-            lock.withLock { atReplacement = String(decoding: buf.prefix(max(n, 0)), as: UTF8.self) }
-            replaced.fulfill()
-        }
         xray.onUnexpectedExit = nil
+        var atReplace: String?
+        xray.launchHook = { [logURL] point in
+            if point == .beforeLogReplace { atReplace = try? String(contentsOf: logURL, encoding: .utf8) }
+        }
         try xray.launch(child("exec sleep 30"), config: Data())
         defer { xray.stop() }
-        wait(for: [replaced], timeout: 6)
+        let old = try XCTUnwrap(atReplace, "the log was replaced without the hook")
+        XCTAssertTrue(old.contains("xray: 连接上游失败"), old)
+        XCTAssertTrue(old.contains("xray: 已退出 (status 9)"), "replaced before the exit line: \(old)")
         XCTAssertNotEqual(inode(), before, "a finished previous log is replaced")
-        let first = lock.withLock { atReplacement } ?? ""
-        XCTAssertTrue(first.contains("xray: 已退出 (status 9)"), "replaced before the exit line: \(first)")
     }
 
     /// The previous termination handler is still busy past the 1.5 s wait (here: a slow callback). The
@@ -223,6 +211,28 @@ final class XrayRevocationTests: XCTestCase {
         XCTAssertTrue(log().contains("xray: TLS/REALITY 握手失败"), log()) // gen-1's tail, classified at its exit
         XCTAssertEqual(xray.diagnostics, ["连接上游失败"], "gen-2's labels are its own")
         XCTAssertEqual(inode(), before)
+    }
+
+    /// Generations appending to one file share its 64 KiB cap, yet keep their own parser state.
+    func testForkedLogsShareTheByteCapButNotParserState() throws {
+        let cap = 64 * 1024
+        let gen1 = try XrayDiagnosticLog(url: logURL)
+        gen1.feed(Data("[error] reality".utf8)) // unterminated tail
+        let gen2 = gen1.forkAppending()
+        for i in 0..<2_000 {
+            for log in [gen1, gen2] {
+                log.feed(Data("[Error] failed to dial \(i): timeout\n[Warning] w\n".utf8))
+            }
+        }
+        gen2.finish(status: 0)
+        gen1.finish(status: 9)
+        var st = stat()
+        XCTAssertEqual(lstat(logURL.path, &st), 0)
+        XCTAssertLessThanOrEqual(Int(st.st_size), cap)
+        XCTAssertGreaterThan(Int(st.st_size), cap - 128, "the cap was reached")
+        XCTAssertTrue(log().hasSuffix("\n"), "only whole lines are written")
+        XCTAssertEqual(gen2.failures, ["连接上游失败"], "gen-1's tail leaked into gen-2")
+        XCTAssertEqual(gen1.failures, ["TLS/REALITY 握手失败", "连接上游失败"])
     }
 }
 

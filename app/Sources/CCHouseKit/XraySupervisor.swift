@@ -257,10 +257,16 @@ final class XraySupervisor: @unchecked Sendable {
         // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
         // is read through a Pipe and only fixed category labels are logged (XrayDiagnosticLog).
         // A new log replaces the file, so the previous child's exit line must land first. If its
-        // termination handler is still busy after 1.5 s, append to the same file instead (its own
-        // parser state, so the two children's partial lines never mix; no write hits an unlinked inode).
-        let finished = finishing.wait(timeout: .now() + 1.5) == .success
-        let diag = try XrayDiagnosticLog(url: logURL, truncate: finished)
+        // termination handler is still busy after 1.5 s, append to the same file instead: own parser
+        // state (partial lines never mix), shared byte cap, and no write hits an unlinked inode.
+        let previous = lock.withLock { _diagnostics }
+        let diag: XrayDiagnosticLog
+        if finishing.wait(timeout: .now() + 1.5) == .timedOut, let previous {
+            diag = previous.forkAppending()
+        } else {
+            launchHook?(.beforeLogReplace)
+            diag = try XrayDiagnosticLog(url: logURL)
+        }
         lock.withLock { _diagnostics = diag }
         let output = Pipe()
         p.standardOutput = output; p.standardError = output
@@ -308,8 +314,8 @@ final class XraySupervisor: @unchecked Sendable {
         if lock.withLock({ _process !== p }) { halt(p) }
     }
 
-    enum LaunchPoint { case beforeRun, afterRun }
-    /// Tests only: runs on the launching thread around `run()`, before launch returns.
+    enum LaunchPoint { case beforeLogReplace, beforeRun, afterRun }
+    /// Tests only: runs on the launching thread at these points, before launch returns.
     var launchHook: ((LaunchPoint) -> Void)?
 
     func stop() {
