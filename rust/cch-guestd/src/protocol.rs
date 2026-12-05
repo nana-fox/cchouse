@@ -16,6 +16,9 @@ pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 pub const MAX_PASTE: usize = 64 * 1024;
 pub const MAX_URL: usize = 16 * 1024;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+pub const MIN_PAUSE_TTL_SECS: u64 = 10;
+/// Leaves room above the host's 600s guest exec timeout for large profile backups and restores.
+pub const MAX_PAUSE_TTL_SECS: u64 = 900;
 pub(crate) const IME_FOCUS_CHANGED: &str = "IME focus changed";
 
 #[derive(Deserialize)]
@@ -77,9 +80,11 @@ pub enum Operation {
 fn pause_ttl<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     let ttl = Option::<u64>::deserialize(deserializer)?;
     if let Some(secs) = ttl
-        && !(10..=600).contains(&secs)
+        && !(MIN_PAUSE_TTL_SECS..=MAX_PAUSE_TTL_SECS).contains(&secs)
     {
-        return Err(serde::de::Error::custom("ttl_secs must be between 10 and 600"));
+        return Err(serde::de::Error::custom(format_args!(
+            "ttl_secs must be between {MIN_PAUSE_TTL_SECS} and {MAX_PAUSE_TTL_SECS}"
+        )));
     }
     Ok(ttl)
 }
@@ -507,7 +512,14 @@ mod tests {
             Operation::ChromiumPause { ttl_secs: Some(120) }
         ));
 
-        for bad_ttl in ["0", "9", "601", "-5", "\"120\""] {
+        let longest_pause: Request =
+            serde_json::from_str(r#"{"id":"p4","op":"chromium_pause","ttl_secs":900}"#).unwrap();
+        assert!(matches!(
+            longest_pause.operation,
+            Operation::ChromiumPause { ttl_secs: Some(900) }
+        ));
+
+        for bad_ttl in ["0", "9", "901", "-5", "\"120\""] {
             let wire = format!(r#"{{"id":"p3","op":"chromium_pause","ttl_secs":{bad_ttl}}}"#);
             assert!(serde_json::from_str::<Request>(&wire).is_err(), "{bad_ttl}");
         }
