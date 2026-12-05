@@ -18,30 +18,23 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// One PTY connection's plumbing. The reader is *owned* here: a reader that only lives in a local
     /// variable of `adopt` would be released on return and the terminal would never receive a byte
     /// (the "white cursor, no prompt" bug). Writes go through a per-connection `SerialFDWriter`.
-    /// Teardown order (#111): stop the read source and wait for it to unregister → cancel and drain
-    /// writes → release the fd, exactly once.
+    /// Teardown (#111) is `FDConnection`'s: stop the read source and wait for it to unregister →
+    /// cancel and drain writes → release the fd, exactly once — also when the session is deallocated
+    /// while live.
     final class Link {
         let generation: Int
-        let writer: SerialFDWriter
-        private let reader: FDReadSource
+        private let io: FDConnection
         private let owner: AnyObject?
-        private let release: () -> Void
-        private var tornDown = false
+        var writer: SerialFDWriter { io.writer }
         init(fd: Int32, generation: Int, owner: AnyObject?, release: @escaping () -> Void,
              onData: @escaping @Sendable (Data) -> Void, onEnd: @escaping @Sendable () -> Void) {
             self.generation = generation
-            writer = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.pty.write")
-            reader = FDReadSource(fd: fd, label: "cchouse.pty.read.\(generation)", onData: onData, onEnd: onEnd)
+            io = FDConnection(reader: FDReadSource(fd: fd, label: "cchouse.pty.read.\(generation)", onData: onData, onEnd: onEnd),
+                              writer: SerialFDWriter(fd: fd, generation: generation, label: "cchouse.pty.write"),
+                              release: release)
             self.owner = owner
-            self.release = release
         }
-        func tearDown() {
-            guard !tornDown else { return }
-            tornDown = true
-            reader.cancelAndWait()
-            writer.cancelAndDrain()
-            release()
-        }
+        func tearDown() { io.tearDown() }
     }
 
     private weak var runtime: AccountRuntime?

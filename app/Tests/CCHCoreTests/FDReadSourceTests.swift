@@ -116,6 +116,76 @@ final class FDReadSourceTests: XCTestCase {
         XCTAssertEqual(avail, 13, "the cancelled source read from a reused fd")
     }
 
+    /// Release log for FDConnection: count, thread, and whether the writer was drained first.
+    private final class Releases: @unchecked Sendable {
+        private let lock = NSLock()
+        private var log: [(main: Bool, writerDead: Bool)] = []
+        func record(_ writer: SerialFDWriter) { lock.withLock { log.append((Thread.isMainThread, writer.isCancelled)) } }
+        var all: [(main: Bool, writerDead: Bool)] { lock.withLock { log } }
+    }
+
+    private func connection(_ a: Int32, _ probe: Probe, _ releases: Releases) -> FDConnection {
+        let writer = SerialFDWriter(fd: a, generation: 1, label: "test.fdconn.write")
+        return FDConnection(reader: source(a, probe), writer: writer,
+                            release: { releases.record(writer); probe.markReleased(); close(a) })
+    }
+
+    func testConnectionTearDownRunsInOrderOnce() {
+        let (a, b) = pair()
+        defer { close(b) }
+        let probe = Probe(), releases = Releases()
+        let conn = connection(a, probe, releases)
+        conn.writer.write(Data("x".utf8))
+        conn.tearDown()
+        conn.tearDown()
+        XCTAssertEqual(releases.all.count, 1)
+        XCTAssertEqual(releases.all.first?.writerDead, true, "release before the writer was drained")
+        XCTAssertEqual(fcntl(a, F_GETFD), -1)
+        withExtendedLifetime(conn) {}
+        XCTAssertEqual(releases.all.count, 1, "deinit after tearDown must not release again")
+    }
+
+    /// The owner dropped a live connection without tearDown (#111 review): deinit on main runs the
+    /// full sequence synchronously.
+    func testConnectionDeinitOnMainReleasesOnce() {
+        let (a, b) = pair()
+        defer { close(b) }
+        let probe = Probe(), releases = Releases()
+        var conn: FDConnection? = connection(a, probe, releases)
+        weak var gone: FDConnection?
+        gone = conn
+        conn = nil
+        XCTAssertNil(gone)
+        XCTAssertEqual(releases.all.count, 1)
+        XCTAssertEqual(releases.all.first?.main, true)
+        XCTAssertEqual(releases.all.first?.writerDead, true)
+        XCTAssertEqual(fcntl(a, F_GETFD), -1)
+    }
+
+    /// Last reference dropped off main: the releasing thread does not wait on main; the sequence
+    /// runs once on the main queue.
+    func testConnectionDeinitOffMainReleasesOnceOnMain() {
+        let (a, b) = pair()
+        defer { close(b) }
+        let probe = Probe(), releases = Releases()
+        var conn: FDConnection? = connection(a, probe, releases)
+        let mainDropped = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { [conn] in
+            mainDropped.wait()
+            _ = conn // this block holds the last reference; it is released on this thread
+        }
+        conn = nil
+        XCTAssertTrue(releases.all.isEmpty, "main still had to drop only its own reference")
+        mainDropped.signal()
+        let end = Date().addingTimeInterval(5)
+        while releases.all.isEmpty, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(releases.all.count, 1)
+        XCTAssertEqual(releases.all.first?.main, true, "release must run on main")
+        XCTAssertEqual(releases.all.first?.writerDead, true)
+        XCTAssertEqual(fcntl(a, F_GETFD), -1)
+    }
+
     /// The #111 race at the CCHCore layer: the peer floods while the owner tears down at a random
     /// moment, in the production order (cancel reader → drain writer → release). Not one callback
     /// may arrive after release, and EOF reports at most once.
@@ -142,7 +212,8 @@ final class FDReadSourceTests: XCTestCase {
             }
             for _ in 0..<4 { writer.write(chunk) }
             usleep(useconds_t.random(in: 0...200))
-            if i % 5 == 4 { stop.signal(); close(b) } // sometimes EOF races the teardown too
+            // Sometimes EOF races the teardown too. Stop the flood thread before closing its fd.
+            if i % 5 == 4 { stop.signal(); flooding.wait(); close(b) }
 
             reader.cancelAndWait()
             writer.cancelAndDrain()
@@ -150,9 +221,7 @@ final class FDReadSourceTests: XCTestCase {
             close(a)
             reader.cancelAndWait() // a second teardown path must not release again
 
-            if i % 5 != 4 { stop.signal() }
-            flooding.wait()
-            if i % 5 != 4 { close(b) }
+            if i % 5 != 4 { stop.signal(); flooding.wait(); close(b) }
             usleep(50)
             XCTAssertLessThanOrEqual(probe.endCount, 1, "iteration \(i): onEnd fired more than once")
             late += probe.lateCallbacks

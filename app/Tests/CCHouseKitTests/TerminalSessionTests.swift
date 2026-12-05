@@ -237,6 +237,24 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(released, 1)
     }
 
+    /// #111 review: a live session that loses its last reference (no close()) must still tear its
+    /// link down in order and release the fd exactly once — never leak it or skip the drain.
+    func testDeallocatingLiveSessionReleasesOnce() {
+        start()
+        adopt()
+        _ = waitFrames(1)
+        let fd = ours
+        weak var gone: TerminalSession?
+        gone = session
+        session = nil
+        XCTAssertNil(gone, "the session itself must not leak")
+        XCTAssertTrue(spin { released == 1 }, "deinit skipped teardown: released \(released)×")
+        XCTAssertEqual(fcntl(fd, F_GETFD), -1, "fd still open after the session went away")
+        XCTAssertTrue(spin { _ = drainPeer(); return peerEOF }, "peer should see the session shut down")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(released, 1)
+    }
+
     /// #111: the peer floods DATA frames from another thread while main tears the link down at a
     /// random moment (close / re-adopt / peer EOF). The old FileHandle reader raised
     /// NSFileHandleOperationException (EBADF) from `availableData` when the fd was released under an

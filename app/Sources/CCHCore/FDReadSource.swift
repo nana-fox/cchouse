@@ -79,3 +79,46 @@ public final class FDReadSource: @unchecked Sendable {
         unregistered.wait()
     }
 }
+
+/// Owns one connection fd's reader, writer and release, and tears them down exactly once in the
+/// required order: cancel the read source and wait for it to unregister → cancel and drain the
+/// writer → release the fd (#111).
+///
+/// `tearDown()` is the explicit path (call it on the main thread: `release` usually closes a VZ
+/// connection or touches main-actor state). If the owner goes away without it, `deinit` runs the
+/// same sequence — synchronously when the last reference drops on main, otherwise as one block on
+/// the main queue (never blocking the releasing thread on main). `release` runs at most once.
+public final class FDConnection: @unchecked Sendable {
+    public let reader: FDReadSource
+    public let writer: SerialFDWriter
+    private let lock = NSLock()
+    private var release: (() -> Void)?
+
+    public init(reader: FDReadSource, writer: SerialFDWriter, release: @escaping () -> Void) {
+        self.reader = reader
+        self.writer = writer
+        self.release = release
+    }
+
+    /// Idempotent; must not be called from the reader's or writer's queue.
+    public func tearDown() {
+        guard let release = lock.withLock({ () -> (() -> Void)? in defer { self.release = nil }; return self.release }) else { return }
+        Self.finish(reader, writer, release)
+    }
+
+    deinit {
+        guard let release else { return }
+        let reader = reader, writer = writer
+        if Thread.isMainThread {
+            Self.finish(reader, writer, release)
+        } else {
+            DispatchQueue.main.async { Self.finish(reader, writer, release) }
+        }
+    }
+
+    private static func finish(_ reader: FDReadSource, _ writer: SerialFDWriter, _ release: () -> Void) {
+        reader.cancelAndWait()
+        writer.cancelAndDrain()
+        release()
+    }
+}
