@@ -5,6 +5,20 @@ import UniformTypeIdentifiers
 
 // MARK: - 导出备份
 
+enum BackupPassphraseClipboard {
+    static let marker = NSPasteboard.PasteboardType("com.cchouse.backup-passphrase")
+    private static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    static func copy(_ passphrase: String, to pasteboard: NSPasteboard) -> Bool {
+        let item = NSPasteboardItem()
+        guard item.setString(passphrase, forType: .string),
+              item.setData(Data(), forType: marker),
+              item.setData(Data(), forType: transient) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
+}
+
 struct ExportBackupSheet: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -147,10 +161,7 @@ struct ExportBackupSheet: View {
                     if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
                        normalizedPassphrase == normalizedConfirm {
                         Button(copiedPassphrase ? "已复制口令" : "复制口令") {
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            pb.setString(normalizedPassphrase, forType: .string)
-                            copiedPassphrase = true
+                            copiedPassphrase = BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
                         }
                         .buttonStyle(.ccGhost)
                     }

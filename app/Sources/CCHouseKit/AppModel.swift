@@ -678,15 +678,15 @@ final class AppModel: ObservableObject {
     /// Suspended after a programmatic focus (oauth_url, terminal link) until `noteUserGesture`.
     func pushHostClipboard(to rt: AccountRuntime, completion: (() -> Void)?) {
         guard rt.lifecycleRefusal == nil else { completion?(); return }
-        let pb = NSPasteboard.general
-        sendHostClipboard(to: rt, context: context(for: rt), changeCount: pb.changeCount,
-                          text: { pb.string(forType: .string) }, completion: completion)
+        sendHostClipboard(to: rt, context: context(for: rt), pasteboard: .general, completion: completion)
     }
 
-    func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, changeCount: Int,
-                           text: () -> String?, completion: (() -> Void)?) {
+    func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
+                           completion: (() -> Void)?) {
+        let changeCount = pasteboard.changeCount
+        let readText = { self.hostClipboardText(from: pasteboard, changeCount: changeCount) }
         switch clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
-                                  changeCount: changeCount, text: text) {
+                                  changeCount: changeCount, text: readText) {
         case .none:
             completion?()
         case .tooLarge:
@@ -698,6 +698,24 @@ final class AppModel: ObservableObject {
                 completion?()
             }
         }
+    }
+
+    private func hostClipboardText(from pasteboard: NSPasteboard, changeCount: Int) -> String? {
+        guard let types = pasteboard.types else { return nil }
+        let marker = BackupPassphraseClipboard.marker
+        let text: String?
+        if types.contains(marker) {
+            // The board-wide string would concatenate marked and unmarked items.
+            guard let items = pasteboard.pasteboardItems else { return nil }
+            text = items.filter { !$0.types.contains(marker) }
+                .compactMap { $0.string(forType: .string) }
+                .joined(separator: "\n")
+        } else {
+            text = pasteboard.string(forType: .string)
+        }
+        // Another app can replace the pasteboard between inspecting its types and reading the text.
+        guard pasteboard.changeCount == changeCount else { return nil }
+        return text
     }
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
