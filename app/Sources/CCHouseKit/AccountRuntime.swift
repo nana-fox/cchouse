@@ -89,15 +89,23 @@ final class HostRevocationHandle: @unchecked Sendable {
         }
     }
 
-    /// Main actor: authorizes a connection attempt on the current host path. Nil when the path is not
-    /// usable or moved past `expectedHostEpoch`; otherwise the latch is cleared and the new generation
-    /// taken in the same critical section a revocation would use.
-    func beginConnect(expectedHostEpoch: UInt64?) -> (generation: Int, hostEpoch: UInt64)? {
+    enum ConnectAuthorization {
+        case granted(generation: Int, hostEpoch: UInt64)
+        /// The Mac has no usable path: wait for its restoration like any other outage.
+        case hostPathUnusable
+        /// The path moved past the caller's epoch; that newer event settles the account.
+        case superseded
+    }
+
+    /// Main actor: authorizes a connection attempt on the current host path. When granted the latch is
+    /// cleared and the new generation taken in the same critical section a revocation would use.
+    func beginConnect(expectedHostEpoch: UInt64?) -> ConnectAuthorization {
         lock.withLock {
-            guard hostPathUsable, expectedHostEpoch.map({ $0 == hostEpoch }) ?? true else { return nil }
+            guard hostPathUsable else { return .hostPathUnusable }
+            guard expectedHostEpoch.map({ $0 == hostEpoch }) ?? true else { return .superseded }
             revoked = false
             revokedGeneration = nil
-            return (netGate.advance(), hostEpoch)
+            return .granted(generation: netGate.advance(), hostEpoch: hostEpoch)
         }
     }
 
@@ -904,8 +912,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// `hostEpoch` binds the attempt to the host path it was decided on (nil: the current one).
     private func connectNetwork(secret: ProxySecret, userInitiated: Bool, hostEpoch: UInt64? = nil) {
-        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway,
-              let (gen, admittedEpoch) = hostRevocation.beginConnect(expectedHostEpoch: hostEpoch) else { return }
+        guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, let gw = gateway else { return }
+        let authorization = hostRevocation.beginConnect(expectedHostEpoch: hostEpoch)
+        guard case .granted(let gen, let admittedEpoch) = authorization else {
+            if case .hostPathUnusable = authorization {
+                // E.g. a boot while the Mac is offline: the watcher's restoration and recovery resume it.
+                pendingHostPath = NetworkChangeFilter.Signature(satisfied: false, interfaces: [])
+            }
+            return
+        }
         let gate = netGate
         let revocation = hostRevocation
         let commands = gatewayQueue

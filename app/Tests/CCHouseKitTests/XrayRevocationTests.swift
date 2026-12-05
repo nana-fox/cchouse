@@ -501,7 +501,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         let handle = HostRevocationHandle(netGate: gate)
         handle.publish(armed: true, gateway: nil)
         let start = handle.currentHostEpoch
-        let (gen, epoch) = try XCTUnwrap(handle.beginConnect(expectedHostEpoch: nil))
+        let (gen, epoch) = try granted(handle.beginConnect(expectedHostEpoch: nil))
         XCTAssertNoThrow(try handle.admit(gen, hostEpoch: epoch))
 
         // Switch after the generation was taken: the gateway command is refused.
@@ -509,25 +509,70 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         XCTAssertThrowsError(try handle.admit(gen, hostEpoch: epoch))
         let revoked = gate.current
         // A decision taken on the old path cannot start a connection.
-        XCTAssertNil(handle.beginConnect(expectedHostEpoch: epoch))
+        guard case .superseded = handle.beginConnect(expectedHostEpoch: epoch) else { return XCTFail("stale epoch connected") }
         XCTAssertEqual(gate.current, revoked)
 
         // Switch → loss: one revocation only, and nothing connects while offline.
         XCTAssertFalse(handle.hostPathChanged(.init(epoch: start + 2, usable: false, revokes: true)))
         XCTAssertEqual(gate.current, revoked)
         XCTAssertFalse(handle.endOutage(expectedHostEpoch: nil))
-        XCTAssertNil(handle.beginConnect(expectedHostEpoch: nil))
+        guard case .hostPathUnusable = handle.beginConnect(expectedHostEpoch: nil) else { return XCTFail("connected offline") }
         XCTAssertEqual(gate.current, revoked)
 
         // Restored: only the current epoch may connect, and a generation taken then is admitted until
         // the next event, even one that does not revoke.
         XCTAssertFalse(handle.hostPathChanged(.init(epoch: start + 3, usable: true, revokes: false)))
-        XCTAssertNil(handle.beginConnect(expectedHostEpoch: start + 1))
-        let (next, nextEpoch) = try XCTUnwrap(handle.beginConnect(expectedHostEpoch: start + 3))
+        guard case .superseded = handle.beginConnect(expectedHostEpoch: start + 1) else { return XCTFail("stale epoch connected") }
+        let (next, nextEpoch) = try granted(handle.beginConnect(expectedHostEpoch: start + 3))
         XCTAssertNoThrow(try handle.admit(next, hostEpoch: nextEpoch))
         XCTAssertTrue(handle.hostPathChanged(.init(epoch: start + 4, usable: false, revokes: true)),
                       "a bound connection re-arms the latch, so the next loss revokes again")
         XCTAssertThrowsError(try handle.admit(next, hostEpoch: nextEpoch))
+    }
+
+    /// P2 (Codex round 2): a fixed-node account that boots while the Mac is offline cannot dial, and
+    /// must still connect automatically once the host path is restored and debounced.
+    func testAccountBootedOfflineRecoversWithHostPath() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-xray-probe-\(UUID().uuidString)")
+        try DataLayout.prepare(root)
+        let store = AccountStore(paths: CCHPaths(root: root))
+        for d in [store.paths.baseDir, store.paths.accountsDir, store.paths.runDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        let config = AccountConfig(id: AccountID("runtime-offline-boot")!, displayName: "Probe",
+                                   macAddress: "02:00:00:00:00:01", cpus: 2, memoryMiB: 2048,
+                                   network: .fixedNode, proxy: nil, createdAt: Date(), machineIdB64: "AAAA")
+        let gate = NetGate()
+        let runtime = AccountRuntime(config: config, store: store, netGate: gate)
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: root) }
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+        let gw = try Gateway(callbackQueue: DispatchQueue(label: "probe.offline-boot.callbacks")) { _, _ in }
+        runtime.attachGatewayForTesting(gw)
+
+        // The production wiring (AppModel): the registry receives every host path event.
+        let registry = HostRevocationRegistry()
+        registry.replace([runtime.hostRevocation])
+        let recovered = expectation(description: "the restored path was recovered")
+        let watcher = HostNetworkWatcher(debounce: 0.05, pathChanged: { registry.hostPathChanged($0) },
+                                         pathActions: .init(invalidate: { runtime.hostNetworkInvalidated($0) },
+                                                            restored: { runtime.hostNetworkRestored($0) },
+                                                            recoverAtEpoch: { _, epoch in
+            runtime.hostNetworkRecovered(hostEpoch: epoch)
+            recovered.fulfill()
+        }))
+        defer { watcher.stop() }
+        watcher.observe(wifi)
+        watcher.observe(offline)
+
+        // Boot while offline: the first dial (as `start()` makes it) is refused.
+        _ = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        let booted = gate.current
+        runtime.reconnectNow(userInitiated: false)
+        XCTAssertEqual(gate.current, booted, "dialled while the Mac was offline")
+
+        watcher.observe(wired)
+        wait(for: [recovered], timeout: 2)
+        XCTAssertGreaterThan(gate.current, booted, "the restored host path did not start a connection")
     }
 
     /// P2 (Codex round 1): a reconciliation already posted to the main queue must not run after `stop()`.
@@ -580,4 +625,11 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
 private func waitForHostEpoch(_ handle: HostRevocationHandle, after epoch: UInt64) {
     let deadline = ContinuousClock.now + .seconds(2)
     while handle.currentHostEpoch <= epoch && ContinuousClock.now < deadline { usleep(1_000) }
+}
+
+private struct NotGranted: Error { let authorization: HostRevocationHandle.ConnectAuthorization }
+
+private func granted(_ authorization: HostRevocationHandle.ConnectAuthorization) throws -> (Int, UInt64) {
+    guard case .granted(let generation, let hostEpoch) = authorization else { throw NotGranted(authorization: authorization) }
+    return (generation, hostEpoch)
 }

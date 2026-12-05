@@ -329,15 +329,15 @@ final class HostNetworkWatcher: @unchecked Sendable {
         let transition = filter.transition(to: sig)
         guard transition != .unchanged else { return nil }
         // Every event supersedes earlier recoveries, even when it revokes nothing new (switch → loss).
-        let epoch = lock.withLock { () -> UInt64 in
-            epoch &+= 1
-            return epoch
+        let nextEpoch = lock.withLock { () -> UInt64 in
+            self.epoch &+= 1
+            return self.epoch
         }
-        pathChanged(HostPathChange(epoch: epoch, usable: transition != .lost, revokes: transition != .restored))
+        pathChanged(HostPathChange(epoch: nextEpoch, usable: transition != .lost, revokes: transition != .restored))
         if transition == .lost {
             cancelPendingRecovery()
         } else {
-            scheduleRecovery(for: sig, epoch: epoch)
+            scheduleRecovery(for: sig, epoch: nextEpoch)
         }
         return transition
     }
