@@ -13,7 +13,7 @@ final class ControlServer {
     private var requests: Set<Int32> = []
     private var connecting: [Int32: AccountRuntime] = [:]
     private var drained: (() -> Void)?
-    private var pendingReplies = 0
+    private var pendingHandshakes = 0
 
     nonisolated private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
 
@@ -143,12 +143,12 @@ final class ControlServer {
     private func finish(_ fd: Int32, _ data: Data) {
         guard requests.remove(fd) != nil else { return }
         connecting.removeValue(forKey: fd)?.externalSessionClosed()
-        pendingReplies += 1
+        pendingHandshakes += 1
         DispatchQueue.global().async { [self] in
             reply(fd, data)
             close(fd)
             DispatchQueue.main.async {
-                self.pendingReplies -= 1
+                self.pendingHandshakes -= 1
                 self.finishDrain()
             }
         }
@@ -165,7 +165,7 @@ final class ControlServer {
     }
 
     private func finishDrain() {
-        guard live.isEmpty, pendingReplies == 0, let drained else { return }
+        guard live.isEmpty, pendingHandshakes == 0, let drained else { return }
         self.drained = nil
         drained()
     }
@@ -220,9 +220,23 @@ final class ControlServer {
                     case .failure(let e): self.finish(fd, ControlResponse.error("终端服务不可用：\(e.localizedDescription)", code: "guest_unavailable"))
                     case .success(let conn):
                         let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
-                        open.withUnsafeBytes { _ = write(conn.fileDescriptor, $0.baseAddress!, $0.count) }
-                        self.bridge(client: fd, conn: conn, rt: rt,
-                                    response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]))
+                        self.pendingHandshakes += 1
+                        Self.sendPTYOpen(open, to: conn.fileDescriptor) { error in
+                            // Hold conn through the write and recheck admission before handing it to the bridge.
+                            defer {
+                                self.pendingHandshakes -= 1
+                                self.finishDrain()
+                            }
+                            guard self.canConnect(fd, vm, rt, r) else { return }
+                            if let error {
+                                conn.close()
+                                self.finish(fd, ControlResponse.error("无法打开终端：\(String(cString: strerror(error)))",
+                                                                      code: "guest_unavailable"))
+                                return
+                            }
+                            self.bridge(client: fd, conn: conn, rt: rt,
+                                        response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]))
+                        }
                     }
                 }
             }
@@ -318,6 +332,45 @@ final class ControlServer {
             return false
         }
         return true
+    }
+
+    typealias FDWrite = @Sendable (Int32, UnsafeRawPointer, Int) -> Int
+
+    static func sendPTYOpen(_ frame: Data, to fd: Int32,
+                            write: @escaping FDWrite = { Darwin.write($0, $1, $2) },
+                            completion: @escaping @MainActor (Int32?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Bound the wait on an unresponsive guest while the OPEN handshake is pending.
+            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            let size = socklen_t(MemoryLayout<timeval>.size)
+            let error: Int32?
+            if setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size) == 0 {
+                _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+                let writeError = writeAll(frame, to: fd, write: write)
+                timeout.tv_sec = 0
+                let reset = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size)
+                error = writeError ?? (reset < 0 ? errno : nil)
+            } else {
+                error = errno
+            }
+            DispatchQueue.main.async { completion(error) }
+        }
+    }
+
+    nonisolated private static func writeAll(_ data: Data, to fd: Int32, write: FDWrite) -> Int32? {
+        data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let count = write(fd, raw.baseAddress! + offset, raw.count - offset)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                if count == 0 { return EIO }
+                offset += count
+            }
+            return nil
+        }
     }
 
     private func bridge(client fd: Int32, conn: VZVirtioSocketConnection, rt: AccountRuntime, response: Data) {
