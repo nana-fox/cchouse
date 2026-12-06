@@ -3,7 +3,7 @@ import CCHCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// "Apple Sequoia Cool Mist" tokens from docs/design-demo.html.
+/// "Apple Sequoia Cool Mist" color tokens (docs/ux/README.md).
 enum Palette {
     static let ink = Color(hex: 0x1D1D1F)
     static let ink2 = Color(hex: 0x5E6673)
@@ -25,9 +25,8 @@ enum Palette {
     static let warn = Color(hex: 0xF59E0B)
     /// `--amber-dot`: host_direct (本机网络) status dot.
     static let amberDot = Color(hex: 0xF59E0B)
-    /// `.btn.amber` / nat banner (design-demo M2a).
+    /// Amber warning icon / nat banner.
     static let amberButton = Color(hex: 0xD97706)
-    static let amberButtonHover = Color(hex: 0xB45309)
     static let natBg = Color(hex: 0xFFFBEB)
     static let natBorder = Color(hex: 0xFDE68A)
     static let natText = Color(hex: 0x92400E)
@@ -108,16 +107,15 @@ extension AccountRuntime {
     }
 }
 
-/// Buttons matching `.btn`, `.btn.primary`, `.btn.danger`, `.btn.ghost` (sm & large sizes)
-/// with hover states, subtle elevation, and proper disabled dimming.
+/// The two filled button levels (docs/ux/README.md §5): `.ccPrimary` (one per area, rightmost,
+/// `.defaultAction`) and `.cc` (secondary, soft native outline). Inline actions use `.ccLink`.
 struct CCButtonStyle: ButtonStyle {
-    enum Kind { case normal, primary, danger, ghost, amber }
+    enum Kind { case normal, primary }
     var kind: Kind = .normal
     var large = false
-    var tint: Color? = nil
 
     func makeBody(configuration: Configuration) -> some View {
-        CCButtonBody(configuration: configuration, kind: kind, large: large, tint: tint)
+        CCButtonBody(configuration: configuration, kind: kind, large: large)
     }
 }
 
@@ -127,7 +125,6 @@ private struct CCButtonBody: View {
     let configuration: ButtonStyle.Configuration
     let kind: CCButtonStyle.Kind
     let large: Bool
-    let tint: Color?
 
     var body: some View {
         let activeHover = hovered && isEnabled
@@ -140,45 +137,91 @@ private struct CCButtonBody: View {
         switch kind {
         case .normal:
             bg = pressed ? Color(hex: 0xEEF1F5) : (activeHover ? Color(hex: 0xF6F8FB) : .white)
-            fg = tint ?? Palette.ink
-            shadowColor = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(isEnabled ? 0.04 : 0)
+            fg = Palette.ink
+            shadowColor = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(isEnabled ? 0.05 : 0)
         case .primary:
             bg = pressed ? Color(hex: 0x0055B8) : (activeHover ? Palette.accentHover : Palette.accent)
             fg = .white
-            shadowColor = Palette.accent.opacity(isEnabled ? 0.25 : 0)
-        case .danger:
-            bg = pressed ? Color(hex: 0xB71C1C) : (activeHover ? Color(hex: 0xD32F2F) : Palette.red)
-            fg = .white
-            shadowColor = Palette.red.opacity(isEnabled ? 0.20 : 0)
-        case .amber:
-            bg = pressed ? Color(hex: 0x92400E) : (activeHover ? Palette.amberButtonHover : Palette.amberButton)
-            fg = .white
-            shadowColor = Palette.amberButton.opacity(isEnabled ? 0.25 : 0)
-        case .ghost:
-            bg = pressed ? Palette.hairline : (activeHover ? Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.05) : .clear)
-            fg = tint ?? (activeHover ? Palette.ink : Palette.ink2)
-            shadowColor = .clear
+            shadowColor = Palette.accent.opacity(isEnabled ? 0.22 : 0)
         }
 
         return configuration.label
             .font(.system(size: large ? 13 : 12, weight: .medium))
             .foregroundStyle(fg)
-            .padding(.horizontal, kind == .ghost ? 8 : (large ? 14 : 10))
+            .lineLimit(1)
+            .padding(.horizontal, large ? 14 : 11)
             .frame(height: large ? 36 : 26)
             .background(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(bg)
-                    .shadow(color: shadowColor, radius: kind == .normal ? 1 : 2, x: 0, y: 1)
+                    .shadow(color: shadowColor, radius: kind == .normal ? 0.5 : 1.5, x: 0, y: 0.5)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(kind == .normal ? Palette.hairline2 : .clear, lineWidth: 0.5)
+                    .strokeBorder(kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10), lineWidth: 0.5)
             )
             .scaleEffect(pressed ? 0.98 : 1)
             .opacity(isEnabled ? 1.0 : 0.42)
             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .onHover { hovered = $0 }
             .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+/// Inline link (docs/ux/README.md §5): accent text or `Label(title, systemImage:)`, no border,
+/// a soft tint and the pointing hand on hover. Replaces ghost / plain text buttons.
+struct CCLinkButtonStyle: ButtonStyle {
+    var tint: Color = Palette.accent
+
+    func makeBody(configuration: Configuration) -> some View {
+        CCLinkButtonBody(configuration: configuration, tint: tint)
+    }
+}
+
+private struct CCLinkButtonBody: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+    @State private var cursorPushed = false
+    let configuration: ButtonStyle.Configuration
+    let tint: Color
+
+    var body: some View {
+        let lit = hovered && isEnabled
+        configuration.label
+            .labelStyle(CCLinkLabelStyle())
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .frame(minHeight: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(tint.opacity(configuration.isPressed && isEnabled ? 0.16 : (lit ? 0.09 : 0)))
+            )
+            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.42)
+            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .onHover { inside in
+                hovered = inside
+                setCursor(inside && isEnabled)
+            }
+            .onChange(of: isEnabled) { if !isEnabled { setCursor(false) } }
+            .onDisappear { setCursor(false) }
+            .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+
+    private func setCursor(_ hand: Bool) {
+        if hand, !cursorPushed { NSCursor.pointingHand.push(); cursorPushed = true }
+        if !hand, cursorPushed { NSCursor.pop(); cursorPushed = false }
+    }
+}
+
+/// A link's optional SF Symbol sits tight before its title.
+private struct CCLinkLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 3) {
+            configuration.icon.font(.system(size: 10.5, weight: .semibold))
+            configuration.title
+        }
     }
 }
 
@@ -221,7 +264,8 @@ private struct SidebarAddButtonBody: View {
     }
 }
 
-/// Quiet 28×28 icon button matching `.icon-btn` (toolbar ellipsis, sheet close).
+/// Quiet 28×28 icon button (toolbar ellipsis, sheet close). Always visible; callers add `.help` and
+/// `.accessibilityLabel`.
 struct IconButtonStyle: ButtonStyle {
     var active = false
     func makeBody(configuration: Configuration) -> some View {
@@ -254,9 +298,10 @@ private struct IconButtonBody: View {
 extension ButtonStyle where Self == CCButtonStyle {
     static var cc: CCButtonStyle { CCButtonStyle() }
     static var ccPrimary: CCButtonStyle { CCButtonStyle(kind: .primary) }
-    static var ccDanger: CCButtonStyle { CCButtonStyle(kind: .danger) }
-    static var ccGhost: CCButtonStyle { CCButtonStyle(kind: .ghost) }
-    static var ccAmber: CCButtonStyle { CCButtonStyle(kind: .amber) }
+}
+
+extension ButtonStyle where Self == CCLinkButtonStyle {
+    static var ccLink: CCLinkButtonStyle { CCLinkButtonStyle() }
 }
 
 /// `.note-box` (red / amber / neutral) with the design's leading icon (warn for amber, lock for neutral).
@@ -340,9 +385,7 @@ struct ErrorNote: View {
                     pb.setString(text, forType: .string)
                     copied = true
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color(hex: 0x991B1B).opacity(0.85))
+                .buttonStyle(.ccLink)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)

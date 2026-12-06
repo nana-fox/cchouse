@@ -3,7 +3,7 @@ import CCHCore
 import Combine
 import SwiftUI
 
-/// New account / node flow (design-demo wizard).
+/// New account / node flow (the 新建账号 wizard).
 /// - 新建: 先用本机网络（create → boot → ready）or 绑定固定节点（edit → dial_ip → 3-step check → create）.
 /// - Existing account: 更换 (fixed_node), 配置 (offline → hot), 升级 (host_direct → restart + lock).
 @MainActor
@@ -327,36 +327,11 @@ struct NodeSheet: View {
     @StateObject var wizard: NodeWizard
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(wizard.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .tracking(-0.2)
-                    .foregroundStyle(Palette.ink)
-                Spacer()
-                Button { model.sheet = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .medium)) }
-                    .buttonStyle(IconButtonStyle())
-                    .disabled(isBuilding)
-            }
-            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
-
-            VStack(alignment: .leading, spacing: 14) { content }
-                .font(.system(size: 13)).foregroundStyle(Palette.ink2)
-                .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 20)
-
-            Spacer(minLength: 0)
-
-            HStack { footer }
-                .frame(minHeight: 28)
-                .padding(.horizontal, 22).padding(.vertical, 12)
-                .background(Color(hex: 0xF8F9FB))
-                .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
+        CCSheet(wizard.title, closeDisabled: isBuilding, dismissDisabled: isBuilding, onClose: { model.sheet = nil }) {
+            content
+        } footer: {
+            footer
         }
-        .frame(width: 456)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color.white)
-        .interactiveDismissDisabled(isBuilding)
-        .fittedSheet()
     }
 
     private var isBuilding: Bool { if case .building = wizard.phase { return true }; return false }
@@ -366,11 +341,10 @@ struct NodeSheet: View {
         case .edit:
             if wizard.flavor == .new {
                 ModeTabs(selection: $wizard.netMode)
-                field("名称") {
-                    NodeField(text: $wizard.name, placeholder: NodeWizard.displayName(typed: "", existing: model.runtimes.map(\.config.displayName)))
-                }
-                if let e = wizard.nameError {
-                    Text(e).font(.system(size: 12)).foregroundStyle(Palette.red)
+                CCFormField("名称") {
+                    CCTextField(text: $wizard.name,
+                                placeholder: NodeWizard.displayName(typed: "", existing: model.runtimes.map(\.config.displayName)),
+                                error: wizard.nameError)
                 }
             }
             if !wizard.createsWithoutNode {
@@ -400,8 +374,8 @@ struct NodeSheet: View {
             if let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
             }
-            field(wizard.twoHop ? "出口节点" : "节点") {
-                NodeField(text: $wizard.exit, placeholder: "socks5://、vless://、trojan://、ss://", dot: linkDotColor)
+            CCFormField(wizard.twoHop ? "出口节点" : "节点") {
+                CCTextField(text: $wizard.exit, placeholder: "socks5://、vless://、trojan://、ss://", style: .mono, dot: linkDotColor)
             }
             DialIPBox(dial: wizard.dial, retry: { wizard.retryDial() })
             HStack {
@@ -414,8 +388,10 @@ struct NodeSheet: View {
                     .labelsHidden()
             }
             if wizard.twoHop {
-                field("前置节点") { NodeField(text: $wizard.front, placeholder: "vless://…@front.example.com:443?security=reality") }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                CCFormField("前置节点") {
+                    CCTextField(text: $wizard.front, placeholder: "vless://…@front.example.com:443?security=reality", style: .mono)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
             if let dup = wizard.duplicateOf { NoteBox(tone: .amber, text: Self.duplicateNote(dup.config.displayName)) }
             if let err = wizard.validationError, !wizard.exit.isEmpty, !isDialFailure, err != wizard.nameError {
@@ -444,8 +420,9 @@ struct NodeSheet: View {
         switch wizard.phase {
         case .edit where wizard.createsWithoutNode:
             if wizard.flavor == .new {
+                // Interim spot until the header's 恢复备份 (Direction B, docs/ux/README.md §7).
                 Button("从备份恢复…") { model.sheet = .restoreBackup }
-                    .buttonStyle(.ccGhost)
+                    .buttonStyle(.ccLink)
                     .disabled(!model.canCreateAccount)
             }
             Spacer()
@@ -455,8 +432,9 @@ struct NodeSheet: View {
                 .keyboardShortcut(.defaultAction)
         case .edit:
             if wizard.flavor == .new {
+                // Interim spot until the header's 恢复备份 (Direction B, docs/ux/README.md §7).
                 Button("从备份恢复…") { model.sheet = .restoreBackup }
-                    .buttonStyle(.ccGhost)
+                    .buttonStyle(.ccLink)
                     .disabled(!model.canCreateAccount)
             }
             Spacer()
@@ -469,10 +447,10 @@ struct NodeSheet: View {
         case .failed(let msg) where msg.hasPrefix("已创建"):
             // The account exists already (only its first boot failed): going back would create a second one.
             Spacer()
-            Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary)
+            Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .failed:
             Spacer()
-            Button("返回") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary)
+            Button("返回") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .passed:
             Spacer()
             if let title = wizard.spec.applyTitle {
@@ -506,50 +484,17 @@ struct NodeSheet: View {
         case .failure: return Palette.red
         }
     }
-
-    private func field<C: View>(_ label: String, @ViewBuilder _ c: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
-            c()
-        }
-    }
 }
 
 /// `.mode-tabs`: 固定节点 / 本机网络 / 离线 (order and titles from NodeSheetSpec).
 private struct ModeTabs: View {
     @Binding var selection: NetworkMode
-    @State private var hovered: NetworkMode?
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(NodeSheetSpec.modeOptions, id: \.mode) { option in
-                let mode = option.mode
-                let active = selection == mode
-                Button { withAnimation(.easeOut(duration: 0.14)) { selection = mode } } label: {
-                    Text(option.title)
-                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active || hovered == mode ? Palette.ink : Palette.ink2)
-                        .lineLimit(1).truncationMode(.tail)
-                        .padding(.horizontal, 6)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
-                        .background {
-                            if active {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color.white)
-                                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.10), radius: 1.25, x: 0, y: 1)
-                                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.06), lineWidth: 0.5))
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { hovered = $0 ? mode : (hovered == mode ? nil : hovered) }
-            }
-        }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.segmentedTrack))
+        CCSegmented(selection: $selection,
+                    options: NodeSheetSpec.modeOptions.map { .init(value: $0.mode, title: $0.title) },
+                    size: .regular30)
+            .accessibilityLabel("网络")
     }
 }
 
@@ -634,347 +579,5 @@ struct StepRow: View {
                 .fill(failed ? Color(hex: 0xFEF2F2) : (passed ? Palette.green.opacity(0.08) : Color(hex: 0xF7F8FA)))
         )
         .animation(.easeOut(duration: 0.15), value: state.label)
-    }
-}
-
-struct PreferencesSheet: View {
-    @EnvironmentObject var model: AppModel
-    /// Observed directly: a download started on the first screen keeps changing it while this sheet is open.
-    @ObservedObject var setup: BaseSetup
-    /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
-    @ObservedObject var claudeCache: ClaudeCache
-    var previewUpdate: UpdateChecker.State? = nil
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("偏好设置")
-                    .font(.system(size: 16, weight: .semibold))
-                    .tracking(-0.2)
-                    .foregroundStyle(Palette.ink)
-                Spacer()
-            }
-            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
-            VStack(spacing: 16) {
-                TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
-                row("运行环境", baseSubtitle, mono: false) {
-                    if setup.isWorking || setup.needsAttention || model.showsSetupPage {
-                        Button(setup.isWorking ? "查看进度" : "准备…") { model.sheet = .baseSetup }.buttonStyle(.cc)
-                    } else if model.baseUpdateAvailable {
-                        Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
-                            .disabled(model.claudeCache.isWorking)
-                    }
-                }
-                if !model.baseNeedsSetup { claudeRow }
-                cliRow
-                updateRow
-                usageRow
-            }
-            .padding(.horizontal, Self.horizontalPadding).padding(.top, 4).padding(.bottom, 20)
-            HStack { Spacer(); Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction) }
-                .padding(.horizontal, 22).padding(.vertical, 12)
-                .background(Color(hex: 0xF8F9FB))
-                .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
-        }
-        .frame(width: Self.width)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color.white)
-        .onAppear { model.refreshDiskUsage() }
-    }
-
-    private var baseSubtitle: String {
-        let version = model.baseVersion ?? "未安装"
-        let cache = model.maintenance.usage.map { DiskUsage.format($0.downloads) } ?? "正在计算…"
-        let update = model.baseUpdateAvailable ? " · 有新版运行环境" : ""
-        return "清单 \(version) · 下载缓存 \(cache)\(update)"
-    }
-
-    static let width: CGFloat = 428
-    static let horizontalPadding: CGFloat = 22
-
-    /// The 检查更新 row's subtitle for each state.
-    static func updateSubtitle(_ state: UpdateChecker.State, current: String) -> String {
-        switch state {
-        case .available(let v, _): return "新版本 \(v)"
-        case .checking: return "正在检查…"
-        case .upToDate: return "\(current) · 已是最新"
-        case .rateLimited(_, let seconds):
-            guard let seconds, seconds > 0 else { return "检查次数用完" }
-            let wait = seconds < 60 ? "\(seconds) 秒" : "\((seconds - 1) / 60 + 1) 分钟"
-            return "检查受限，请约 \(wait)后再试"
-        case .failed(let msg): return msg
-        case .idle: return "当前 \(current)"
-        }
-    }
-
-    /// 偏好设置 → Claude Code, the line under the title.
-    static func claudeSubtitle(_ state: ClaudeCache.State, installed: String?) -> String {
-        switch state {
-        case .working(let title, let detail, _): return detail.map { "\(title) · \($0)" } ?? title
-        case .failed(let msg, _): return msg
-        case .idle: return installed ?? "未下载"
-        }
-    }
-
-    @ViewBuilder private var claudeRow: some View {
-        let failed: Bool = { if case .failed = claudeCache.state { return true }; return false }()
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Claude Code").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-                Text(Self.claudeSubtitle(claudeCache.state, installed: claudeCache.installedVersion))
-                    .font(.system(size: 12, design: claudeCache.state == .idle && claudeCache.isInstalled ? .monospaced : .default))
-                    .foregroundStyle(failed ? Palette.red : Palette.ink3)
-                    .fixedSize(horizontal: false, vertical: true)
-                if case .working(_, _, let fraction?) = claudeCache.state {
-                    WizardProgressBar(value: fraction).padding(.top, 4)
-                }
-            }
-            Spacer(minLength: 12)
-            if claudeCache.isWorking {
-                Button("取消") { model.cancelClaudeCode() }.buttonStyle(.cc)
-            } else if claudeCache.isInstalled {
-                Button("检查更新") { model.downloadClaudeCode() }.buttonStyle(.cc).disabled(setup.isWorking)
-            } else {
-                Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
-                    .help(ClaudeCodeText.size).disabled(setup.isWorking)
-            }
-        }
-    }
-
-    @ViewBuilder private var updateRow: some View {
-        let state = previewUpdate ?? model.maintenance.update
-        row("检查更新", Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
-            switch state {
-            case .available(_, let page):
-                Button("下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
-            case .checking:
-                ProgressView().controlSize(.small)
-            case .upToDate:
-                Button("检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            case .rateLimited(let page, _):
-                Button("发布页") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
-            case .failed:
-                Button("重试") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            case .idle:
-                Button("检查") { model.maintenance.checkForUpdates() }.buttonStyle(.cc)
-            }
-        }
-    }
-
-    /// 磁盘占用: one total; the per-item breakdown is the row's help.
-    @ViewBuilder private var usageRow: some View {
-        let u = model.maintenance.usage
-        row("磁盘占用", u.map { DiskUsage.format($0.total) } ?? "正在计算…") { EmptyView() }
-            .help(u.map(Self.usageBreakdown) ?? "")
-    }
-
-    static func usageBreakdown(_ u: MaintenanceCenter.DiskReport) -> String {
-        ([("运行环境", u.base), ("下载缓存", u.downloads)] + u.accounts.map { ($0.name, $0.bytes) })
-            .map { "\($0.0)  \(DiskUsage.format($0.1))" }.joined(separator: "\n")
-    }
-
-    @ViewBuilder private var cliRow: some View {
-        switch model.cliStatus {
-        case .unavailable:
-            row("终端命令 cch", "仅在 cchouse.app 中可安装") {
-                HStack(spacing: 5) { StatusDot(color: Palette.grayDot); Text("不可用") }
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-            }
-        case .notInstalled:
-            row("终端命令 cch", "cch claude", mono: true) {
-                Button("启用") { model.installCLI() }.buttonStyle(.ccPrimary)
-            }
-        case .stale(let at):
-            row("终端命令 cch", at, mono: true) {
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("需修复") }
-                        .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                    Button("修复") { model.installCLI() }.buttonStyle(.ccPrimary)
-                }
-            }
-        case .foreign(let at):
-            row("终端命令 cch", at, mono: true) {
-                HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("已被其他程序占用") }
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-            }
-        case .installed(let at):
-            VStack(alignment: .leading, spacing: 8) {
-                row("终端命令 cch", at, mono: true) {
-                    HStack(spacing: 8) {
-                        HStack(spacing: 5) { StatusDot(color: Palette.green); Text("已安装") }
-                            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                        Button("移除") { model.uninstallCLI() }.buttonStyle(.cc)
-                    }
-                }
-                if let hint = CLIInstaller.pathHint(for: at) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("找不到 cch？加入 ~/.zprofile：")
-                            .font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 6) {
-                            Text(hint).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink)
-                                .textSelection(.enabled).lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button("复制") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(hint, forType: .string)
-                            }
-                            .buttonStyle(.ccGhost)
-                        }
-                        Button("管理员安装") { model.installCLIAsAdmin() }.buttonStyle(.ccGhost)
-                    }
-                    .padding(.horizontal, 11).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
-                }
-            }
-        }
-    }
-
-    private func row<C: View>(_ title: String, _ sub: String, mono: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-                Text(sub).font(.system(size: 12, design: mono ? .monospaced : .default)).foregroundStyle(Palette.ink3)
-            }
-            Spacer()
-            c()
-        }
-    }
-}
-
-/// 偏好设置「新账号的配置」: title and description on top, the tiers full width below, so
-/// neither has to share the sheet's width with the other (issue #7).
-struct TierPreferenceRow: View {
-    @Binding var selection: SizeTier
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("新账号的配置").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-                Text("仅影响新账号").font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .accessibilityElement(children: .combine)
-            TierSegmentedControl(selection: $selection)
-        }
-    }
-}
-
-/// Equal-width segments that fill the row.
-struct TierSegmentedControl: View {
-    @Binding var selection: SizeTier
-    @Namespace private var ns
-
-    /// Horizontal space the control itself takes: outer padding plus the gaps between segments.
-    static let chrome: CGFloat = 2 * 2.5 + 2 * CGFloat(SizeTier.allCases.count - 1)
-
-    static func title(_ tier: SizeTier) -> String { "\(tier.label) \(tier.cpus) 核 / \(tier.memoryMiB / 1024) GB" }
-    static func accessibilityLabel(_ tier: SizeTier) -> String {
-        "\(tier.label)：\(tier.cpus) 核 CPU，\(tier.memoryMiB / 1024) GB 内存"
-    }
-
-    static func segmentLabel(_ tier: SizeTier, active: Bool) -> some View {
-        Text(title(tier))
-            .font(.system(size: 12, weight: active ? .semibold : .medium))
-            .lineLimit(1)
-            .padding(.horizontal, 12)
-    }
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(SizeTier.allCases, id: \.self) { tier in
-                let active = selection == tier
-                Button {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) { selection = tier }
-                } label: {
-                    Self.segmentLabel(tier, active: active)
-                        .foregroundStyle(active ? Palette.ink : Palette.ink2)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 24)
-                        .background {
-                            if active {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Color.white)
-                                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.09), radius: 2, x: 0, y: 1)
-                                    .matchedGeometryEffect(id: "tier", in: ns)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Self.accessibilityLabel(tier))
-                .accessibilityAddTraits(active ? .isSelected : [])
-            }
-        }
-        .padding(2.5)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(hex: 0xEEF1F6)))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("新账号的配置")
-    }
-}
-
-/// Native alerts for 关机 / 重置 / 删除 / 允许访问文件夹 / 敏感目录警示.
-struct DialogsModifier: ViewModifier {
-    @EnvironmentObject var model: AppModel
-
-    func body(content: Content) -> some View {
-        content.alert(title, isPresented: Binding(get: { model.dialog != nil }, set: { if !$0 { dismiss() } }), presenting: model.dialog) { d in
-            switch d {
-            case .shutdown(let rt):
-                Button("取消", role: .cancel) {}
-                Button("关机") { model.shutdown(rt) }
-            case .reset(let rt):
-                Button("取消", role: .cancel) {}
-                Button("重置", role: .destructive) { model.reset(rt) }
-            case .delete(let rt):
-                Button("取消", role: .cancel) {}
-                Button("删除", role: .destructive) { model.delete(rt) }
-            case .folderWarning(let rt, let snap, _, let alias):
-                Button("取消", role: .cancel) {}
-                Button("仍然添加", role: .destructive) { model.addFolder(snap, to: rt, sensitiveAck: true, alias: alias) }
-            case .error:
-                Button("好", role: .cancel) {}
-            case .recoveryError:
-                Button("在访达中显示") { model.revealRecoveryAccounts() }
-                Button("好", role: .cancel) {}
-            }
-        } message: { d in
-            switch d {
-            case .shutdown: Text(Self.shutdownMessage)
-            case .reset: Text(Self.resetMessage)
-            case .delete: Text(Self.deleteMessage)
-            case .folderWarning(_, _, let w, _): Text(w.message)
-            case .error(let m), .recoveryError(let m): Text(m)
-            }
-        }
-    }
-
-    private func dismiss() { model.dialog = nil }
-
-    /// One sentence per alert. Keep the scope of data loss explicit.
-    static let shutdownMessage = "会结束正在运行的任务。"
-    static let resetMessage = "将清空客机内所有文件，节点与共享文件夹保留。"
-    static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
-
-    private var title: String {
-        switch model.dialog {
-        case .shutdown(let rt)?: return "关闭 \(rt.config.displayName)？"
-        case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
-        case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
-        case .folderWarning?: return "共享敏感目录？"
-        case .error?: return "出错了"
-        case .recoveryError?: return "需要恢复账号"
-        case nil: return ""
-        }
-    }
-}
-
-extension View {
-    @ViewBuilder func fittedSheet() -> some View {
-        if #available(macOS 15.0, *) {
-            self.presentationSizing(.fitted)
-        } else {
-            self
-        }
     }
 }

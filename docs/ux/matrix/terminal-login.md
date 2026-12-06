@@ -7,6 +7,6 @@
 | 点击「登录」，主会话正在连接 | 「如有任务在运行，请先结束，再输入 claude 登录」 | 切到终端 | 无，连接建立后也无本次点击的排队输入 |
 | 取消授权，当前账号的主会话仍打开 | 「已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试」 | 回到终端 | 无，用户自行结束旧命令并重试 |
 
-沿用工作区 Toast。终端登录指引条仍按 [冻结默认项](../README.md#4-冻结默认项testfrozendefaults-机械锁定)处理。
+沿用工作区 Toast。终端登录指引条仍按 [冻结默认项](../README.md#4-冻结默认项)处理。
 
 离屏快照由 `TerminalSessionTests` 调用登录与取消入口后生成。[已有前台任务](../shots/terminal-login-active.png) · [取消授权](../shots/terminal-login-cancelled.png)

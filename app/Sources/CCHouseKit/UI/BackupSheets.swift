@@ -21,8 +21,14 @@ struct ExportBackupSheet: View {
     @State private var showPassphrase = false
     @State private var copiedPassphrase = false
     @State private var includeProxySecret = true
-    @State private var phase: Phase = .form
+    @State private var phase: Phase
     @State private var activeTask: Task<Void, Never>?
+
+    /// `previewPhase`: offscreen snapshots (UXSnapshotTests) start on a later page.
+    init(rt: AccountRuntime, previewPhase: Phase? = nil) {
+        self.rt = rt
+        self._phase = State(initialValue: previewPhase ?? .form)
+    }
 
     private var hasExportableSecret: Bool {
         rt.config.network == .fixedNode && rt.config.proxy?.isPendingBinding != true
@@ -59,45 +65,21 @@ struct ExportBackupSheet: View {
         return false
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("导出账号备份")
-                    .font(.system(size: 16, weight: .semibold))
-                    .tracking(-0.2)
-                    .foregroundStyle(Palette.ink)
-                Spacer()
-                Button {
-                    if isWorking { cancelExport() } else { model.sheet = nil }
-                } label: {
-                    Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(IconButtonStyle())
-                .disabled(isWorking)
-            }
-            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
-
-            VStack(alignment: .leading, spacing: 12) {
-                content
-            }
-            .font(.system(size: 13)).foregroundStyle(Palette.ink2)
-            .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 18)
-
-            Spacer(minLength: 0)
-
-            HStack {
-                footer
-            }
-            .frame(minHeight: 28)
-            .padding(.horizontal, 22).padding(.vertical, 12)
-            .background(Color(hex: 0xF8F9FB))
-            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
+    /// The footer's own 取消 holds Esc while it is shown; otherwise the ×.
+    private var footerHasCancel: Bool {
+        switch phase {
+        case .form, .working: return true
+        case .failed, .done: return false
         }
-        .frame(width: 456)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color.white)
-        .interactiveDismissDisabled(isWorking)
-        .fittedSheet()
+    }
+
+    var body: some View {
+        CCSheet("导出账号备份", closeDisabled: isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: isWorking,
+                bodySpacing: 12, onClose: { model.sheet = nil }) {
+            content
+        } footer: {
+            footer
+        }
         .onDisappear {
             activeTask?.cancel()
             activeTask = nil
@@ -114,45 +96,35 @@ struct ExportBackupSheet: View {
 
             NoteBox(tone: .neutral, text: "备份仅包含登录态、账号配置与可选节点凭据。导出期间会短时暂停内置浏览器。")
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("加密口令").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
-                    Spacer()
-                    Button(showPassphrase ? "隐藏" : "显示") {
-                        showPassphrase.toggle()
+            CCFormField("加密口令") {
+                CCTextField(text: $passphrase, placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符",
+                            style: .secure(reveal: $showPassphrase))
+            } trailing: {
+                Button("生成随机口令") {
+                    do {
+                        let generated = try BackupContainer.generateRecoveryPassphrase()
+                        passphrase = generated
+                        confirmPassphrase = generated
+                        showPassphrase = true
+                        copiedPassphrase = false
+                    } catch {
+                        model.showToast("\(error)")
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Palette.ink3)
-                    Button("生成随机口令") {
-                        do {
-                            let generated = try BackupContainer.generateRecoveryPassphrase()
-                            passphrase = generated
-                            confirmPassphrase = generated
-                            showPassphrase = true
-                            copiedPassphrase = false
-                        } catch {
-                            model.showToast("\(error)")
-                        }
-                    }
-                    .buttonStyle(.ccGhost)
                 }
-                passphraseInput(placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符", text: $passphrase)
+                .buttonStyle(.ccLink)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("确认口令").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
-                    Spacer()
-                    if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
-                       normalizedPassphrase == normalizedConfirm {
-                        Button(copiedPassphrase ? "已复制口令" : "复制口令") {
-                            copiedPassphrase = BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
-                        }
-                        .buttonStyle(.ccGhost)
+            CCFormField("确认口令") {
+                CCTextField(text: $confirmPassphrase, placeholder: "再次输入以确认",
+                            style: .secure(reveal: $showPassphrase, revealToggle: false), error: formError)
+            } trailing: {
+                if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
+                   normalizedPassphrase == normalizedConfirm {
+                    Button(copiedPassphrase ? "已复制口令" : "复制口令") {
+                        copiedPassphrase = BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
                     }
+                    .buttonStyle(.ccLink)
                 }
-                passphraseInput(placeholder: "再次输入以确认", text: $confirmPassphrase)
             }
 
             if hasExportableSecret {
@@ -163,10 +135,6 @@ struct ExportBackupSheet: View {
 
             if rt.vmState == .running {
                 NoteBox(tone: .amber, text: "若导出后原环境仍继续运行或在其他电脑同时恢复登录，同一会话可能被服务端风控或挤下线。")
-            }
-
-            if let formError {
-                Text(formError).font(.system(size: 12)).foregroundStyle(Palette.red)
             }
 
         case .working(let progress):
@@ -199,7 +167,7 @@ struct ExportBackupSheet: View {
         switch phase {
         case .form:
             Spacer()
-            Button("取消") { model.sheet = nil }.buttonStyle(.cc)
+            Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
             Button("导出…") { chooseDestinationAndExport() }
                 .buttonStyle(.ccPrimary)
                 .disabled(!canStartExport)
@@ -207,11 +175,11 @@ struct ExportBackupSheet: View {
 
         case .working:
             Spacer()
-            Button("取消") { cancelExport() }.buttonStyle(.cc)
+            Button("取消") { cancelExport() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
 
         case .failed:
             Spacer()
-            Button("返回") { phase = .form }.buttonStyle(.ccPrimary)
+            Button("返回") { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .done(let url):
             Button("在访达中显示") {
@@ -223,22 +191,6 @@ struct ExportBackupSheet: View {
                 .buttonStyle(.ccPrimary)
                 .keyboardShortcut(.defaultAction)
         }
-    }
-
-    @ViewBuilder
-    private func passphraseInput(placeholder: String, text: Binding<String>) -> some View {
-        Group {
-            if showPassphrase {
-                TextField(placeholder, text: text)
-            } else {
-                SecureField(placeholder, text: text)
-            }
-        }
-        .textFieldStyle(.plain)
-        .font(.system(size: 12.5, design: .monospaced))
-        .padding(.horizontal, 11).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline2, lineWidth: 0.5))
     }
 
     private func chooseDestinationAndExport() {
@@ -309,6 +261,7 @@ struct RestoreBackupSheet: View {
 
     @State private var selectedURL: URL?
     @State private var passphrase = ""
+    @State private var showPassphrase = false
     @State private var displayName = ""
     @State private var targetIDText = ""
     @State private var allowHostDirect = false
@@ -332,45 +285,21 @@ struct RestoreBackupSheet: View {
         }
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("从备份恢复账号")
-                    .font(.system(size: 16, weight: .semibold))
-                    .tracking(-0.2)
-                    .foregroundStyle(Palette.ink)
-                Spacer()
-                Button {
-                    if isWorking { cancelActive() } else { closeSheet() }
-                } label: {
-                    Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(IconButtonStyle())
-                .disabled(isWorking)
-            }
-            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
-
-            VStack(alignment: .leading, spacing: 12) {
-                content
-            }
-            .font(.system(size: 13)).foregroundStyle(Palette.ink2)
-            .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 18)
-
-            Spacer(minLength: 0)
-
-            HStack {
-                footer
-            }
-            .frame(minHeight: 28)
-            .padding(.horizontal, 22).padding(.vertical, 12)
-            .background(Color(hex: 0xF8F9FB))
-            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
+    /// The footer's own 取消 holds Esc while it is shown; otherwise the ×.
+    private var footerHasCancel: Bool {
+        switch phase {
+        case .pickFile, .inspecting, .restoring: return true
+        default: return false
         }
-        .frame(width: 456)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color.white)
-        .interactiveDismissDisabled(isWorking)
-        .fittedSheet()
+    }
+
+    var body: some View {
+        CCSheet("从备份恢复账号", closeDisabled: isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: isWorking,
+                bodySpacing: 12, onClose: { closeSheet() }) {
+            content
+        } footer: {
+            footer
+        }
         .onDisappear {
             activeTask?.cancel()
             activeTask = nil
@@ -395,14 +324,8 @@ struct RestoreBackupSheet: View {
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text("备份口令").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
-                SecureField("输入导出时设置的口令", text: $passphrase)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .padding(.horizontal, 11).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline2, lineWidth: 0.5))
+            CCFormField("备份口令") {
+                CCTextField(text: $passphrase, placeholder: "输入导出时设置的口令", style: .secure(reveal: $showPassphrase))
             }
 
         case .inspecting(let progress), .restoring(_, let progress):
@@ -438,30 +361,12 @@ struct RestoreBackupSheet: View {
     @ViewBuilder
     private func previewContent(_ inspected: AccountBackupCoordinator.InspectedBackup) -> some View {
         let m = inspected.manifest
-        VStack(alignment: .leading, spacing: 5) {
-            Text("账号名称").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
-            TextField("账号名称", text: $displayName)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .padding(.horizontal, 11).padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline2, lineWidth: 0.5))
-            if let err = previewNameError {
-                Text(err).font(.system(size: 11.5)).foregroundStyle(Palette.red)
-            }
+        CCFormField("账号名称") {
+            CCTextField(text: $displayName, placeholder: "账号名称", error: previewNameError)
         }
 
-        VStack(alignment: .leading, spacing: 5) {
-            Text("账号 ID").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
-            TextField("小写字母、数字或连字符", text: $targetIDText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5, design: .monospaced))
-                .padding(.horizontal, 11).padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline2, lineWidth: 0.5))
-            if let err = previewIDError {
-                Text(err).font(.system(size: 11.5)).foregroundStyle(Palette.red)
-            }
+        CCFormField("账号 ID") {
+            CCTextField(text: $targetIDText, placeholder: "小写字母、数字或连字符", style: .mono, error: previewIDError)
         }
 
         HStack(spacing: 6) {
@@ -494,7 +399,7 @@ struct RestoreBackupSheet: View {
         }
 
         if !m.account.sharedFolderNames.isEmpty {
-            Text("原共有项目文件夹：\(m.account.sharedFolderNames.joined(separator: "、"))（恢复后可按需重新添加）")
+            Text("原共享项目文件夹：\(m.account.sharedFolderNames.joined(separator: "、"))（恢复后可按需重新添加）")
                 .font(.system(size: 11.5))
                 .foregroundStyle(Palette.ink3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -515,7 +420,7 @@ struct RestoreBackupSheet: View {
         switch phase {
         case .pickFile:
             Spacer()
-            Button("取消") { closeSheet() }.buttonStyle(.cc)
+            Button("取消") { closeSheet() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
             Button("解析备份") { inspectSelected() }
                 .buttonStyle(.ccPrimary)
                 .disabled(selectedURL == nil || passphrase.isEmpty || !model.canCreateAccount)
@@ -523,7 +428,7 @@ struct RestoreBackupSheet: View {
 
         case .inspecting, .restoring:
             Spacer()
-            Button("取消") { cancelActive() }.buttonStyle(.cc)
+            Button("取消") { cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
 
         case .preview(let inspected):
             Button("返回") {
@@ -540,9 +445,9 @@ struct RestoreBackupSheet: View {
         case .failed(_, let inspected):
             Spacer()
             if let inspected {
-                Button("返回") { phase = .preview(inspected) }.buttonStyle(.ccPrimary)
+                Button("返回") { phase = .preview(inspected) }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
             } else {
-                Button("返回") { phase = .pickFile }.buttonStyle(.ccPrimary)
+                Button("返回") { phase = .pickFile }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
             }
 
         case .createdIncomplete(let id, _):

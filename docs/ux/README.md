@@ -3,7 +3,12 @@
 > 唯一真相层级：**L1 意图与冻结项（本文件）** > **L2 状态矩阵（`docs/ux/matrix/*.md|json`，由测试生成）** > **L3 真实渲染快照（`docs/ux/shots/*.png` 与 `docs/ux/preview.html`，由测试生成）**。
 > 原 `docs/design-demo.html` 已归档为历史概念稿，不再作为开发依据。
 >
-> **刷新节奏**：日常改动只维护 L2——改了规格就用 `CCH_UPDATE_GOLDEN=1 swift test --package-path app --filter UXMatrixTests` 更新 `matrix` golden，并随 PR 提交；普通 `swift test --package-path app` 会比对 golden，并做离屏布局检查。L3 的 PNG 快照与 `preview.html` 不必每个 PR 都更新，只在发版前或大交互改版时按需刷新（`CCH_UPDATE_SHOTS=1 swift test --package-path app --filter UXSnapshotTests`，再跑 `python3 scripts/gen-ux-preview.py`）。
+> **UI 改动硬流程（四步，缺一不可）**：
+>
+> 1. **先设计确认**：先改本文件（L1 规格）或附交互稿，作者确认后再动代码。
+> 2. **按稿实现，同步 L2**：改了规格就用 `CCH_UPDATE_GOLDEN=1 swift test --package-path app --filter UXMatrixTests` 更新 `matrix` golden 并随 PR 提交；普通 `swift test --package-path app` 会比对 golden、跑离屏布局与源码门禁。
+> 3. **刷新 L3 并逐屏对照**：凡改动界面或交互的 PR，必须刷新受影响的真实渲染 PNG 与 `docs/ux/preview.html`（`CCH_UPDATE_SHOTS=1 swift test --package-path app --filter UXSnapshotTests`，再跑 `python3 scripts/gen-ux-preview.py`），并逐屏对照规格，不再延迟到发版前。
+> 4. **动态交互真机验真**：弹窗缩高、Esc、焦点、悬停等离屏快照看不到的行为，在真机上过一遍并在 PR 中注明。
 
 ---
 
@@ -97,3 +102,61 @@ flowchart TD
 | 准备运行环境时取消下载（含重启后）的标题 | 主页面与运行环境弹窗同为「运行环境下载已暂停」，不自动续传；有断点主按钮「继续下载」，无断点「重新下载」（已定） |
 | 暂停时丢弃断点 | 清除未完成的 `.part`，保留已校验组件和暂停标记。主按钮变为「重新下载」，由用户再点一次才开始（已定） |
 | 运行环境下载与断点 | 组件来自 App 内置签名清单。大文件可续传，「丢弃断点」只清除未完成的 `.part`。 |
+
+## 5. 控件层级（三层极简 macOS 按钮体系）
+
+一个区域只有一个主动作，其余动作逐级变轻。样式定义在 `app/Sources/CCHouseKit/UI/Theme.swift`，`UXSnapshotTests` 的源码门禁禁止回退。
+
+| 层级 | 样式 | 用法 |
+|---|---|---|
+| Primary | `.ccPrimary` | 系统蓝实底。每个区域（底栏、卡片、横幅）最多 1 个，放在最右，绑定 `.keyboardShortcut(.defaultAction)` |
+| Secondary | `.cc` | 白底柔和原生描边，高 26pt。底栏与卡片的次要动作，例如「取消」「好」「返回」「在访达中显示」 |
+| Inline Link | `.ccLink` | 系统 `Palette.accent` 蓝字，可带 SF Symbol（`Label(title, systemImage:)`），无边框，悬停出现浅底与手形光标，禁用时降透明度。就地轻动作，例如「生成随机口令」「复制口令」「复制」「显示 / 隐藏」「检测」「+ 添加」「管理员安装」 |
+| Icon | `IconButtonStyle` | 28×28 图标按钮。必须带 `.help(...)` 与 `.accessibilityLabel(...)`；始终可见，**禁止** `.opacity(hover ? 1 : 0)` 一类悬停才出现的隐藏写法 |
+
+- 不再有 ghost、danger、amber 实底样式。破坏性动作走原生确认框（`Dialogs.swift`，`role: .destructive`）。
+- 文本按钮不直接用 `.buttonStyle(.plain)`；只有自绘状态的行、分段控件与图标按钮例外（白名单见 `testSourceLintButtonHierarchy`）。
+- 分段控件统一用 `CCSegmented`（`.regular30` 30pt，`.compact24` 24pt），每段自带 `.isSelected` 无障碍特征。
+
+## 6. 弹窗外壳与自适应高度（`CCSheet`）
+
+所有弹窗（新建账号 / 换节点、导出备份、从备份恢复、偏好设置、运行环境）共用 `SheetChrome.swift` 里的 `CCSheet`：
+
+- **统一宽度 456pt**（`SheetLayout.standardWidth`）。
+- **Header**：16pt semibold 标题，右侧可放一个轻量附件（`trailingAccessory`，§7 的「↺ 恢复备份」），最右是 `×`（`.help("关闭")`、`.accessibilityLabel("关闭")`）。
+- **Body**：顶部对齐。禁止用 `Spacer(minLength: 0)` 撑高，禁止用 `.fixedSize(vertical:)` 锁高。超过限高时正文在 `ScrollView` 中滚动，标题与底栏不动。
+- **Footer**：可选的固定底栏（`#F8F9FB` + 顶部细分隔线），主按钮在最右。
+- **Esc 永远有响应且只绑一处**：底栏有明确「取消」时 Esc 绑「取消」；否则绑右上 `×`。工作中（创建、导出、解析、恢复）`×` 禁用，且禁止下拉关闭（`interactiveDismissDisabled`）。
+- **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt)`。同一弹窗内从「固定节点」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
+- 表单输入统一用 `CCTextField`：`.text`（比例字体，账号名称）、`.mono`（等宽，节点链接与账号 ID）、`.secure`（等宽，口令，可带行内「显示 / 隐藏」）。圆角 8，聚焦时蓝色描边，错误提示在下方，12pt `Palette.red`。
+
+## 7. 新建与恢复账号（Direction B）
+
+> 目标设计，PR 2a 落地（Issue #150）。PR 1 只提供外壳与 `trailingAccessory` 位置。
+
+- 弹窗顶栏保持单标题「新建账号」，右上角放轻量蓝字 `↺ 恢复备份`，点击后在**同一弹窗容器**内切换到恢复流程，不再另开弹窗。
+- 欢迎页保持 §4 冻结的极简空状态，不加恢复入口。菜单栏「账号」菜单镜像同样的新建与恢复入口。
+- 恢复时账号 ID 由名称自动派生（与新建一致），不让用户手填。
+- 备份来自待绑定的固定节点账号时，恢复后的入口与文案统一为「绑定固定节点」。
+- 过渡期（PR 2a 之前）新建弹窗底栏左侧保留 `.ccLink`「从备份恢复…」。
+
+## 8. 备份导出
+
+- 入口在账号菜单「导出备份…」。弹窗依次是表单 → 进度 → 完成（或失败返回）。
+- 表单：账号名与 ID 一行，一句中性说明（备份包含什么、导出期间短时暂停内置浏览器），「加密口令」与「确认口令」两框；「生成随机口令」「复制口令」「显示 / 隐藏」均为 `.ccLink`。固定节点账号可选「包含代理节点凭据」。运行中的账号多一句风控提醒。
+- 底栏：「取消」（`.cc`，Esc）+「导出…」（`.ccPrimary`，回车）。完成页：「在访达中显示」+「完成」。[表单快照](shots/export-form.png) · [完成快照](shots/export-done.png) · [恢复选择文件快照](shots/restore-pick.png)
+
+## 9. 术语表
+
+同一件事在侧栏、工具栏、横幅、菜单与确认框中只用一种说法：
+
+| 场景 | 统一用语 |
+|---|---|
+| 固定节点失联后的网络状态 | 已暂停联网 |
+| 节点断开横幅 | 节点已断开，已暂停联网（横幅文案调整随 PR 2b 落地） |
+| 关闭账号环境的动词 | 关机（按钮、菜单、确认框一致） |
+| 恢复预览里的原共享目录 | 原共享项目文件夹：… |
+| 概览空态里的原共享目录 | 原备份含：… |
+| 给本机网络 / 离线账号加节点 | 绑定固定节点（概览旧入口「配置」「绑定节点」随 PR 2b 统一） |
+
+源码门禁 `testSourceLintGlossary` 拦截已知错别字（如「原共有」）。

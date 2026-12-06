@@ -80,7 +80,14 @@ final class UXSnapshotTests: XCTestCase {
         let host = NSHostingView(rootView: AnyView(view.environmentObject(model).environment(\.colorScheme, .light)))
         host.appearance = NSAppearance(named: .aqua)
         host.layoutSubtreeIfNeeded()
+        settle(host)
         return host
+    }
+
+    /// CCSheet measures its parts on the first pass and sizes itself on the next.
+    private func settle(_ view: NSView, seconds: TimeInterval = 0.05) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        view.layoutSubtreeIfNeeded()
     }
 
     private func fitting<V: View>(_ view: V, model: AppModel) -> CGSize { host(view, model: model).fittingSize }
@@ -338,7 +345,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertLessThanOrEqual(size.width, Self.pageCanvas.width, "\(name): \(size.width)pt")
         }
         let sheet = fitting(setupView(model, freshInstalling, inSheet: true), model: model)
-        XCTAssertEqual(sheet.width, 460, accuracy: 0.5)
+        XCTAssertEqual(sheet.width, SheetLayout.standardWidth, accuracy: 0.5)
         XCTAssertLessThanOrEqual(sheet.height, Self.sheetLimit)
     }
 
@@ -358,6 +365,165 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(restoreSize.width, 456, accuracy: 0.5)
         XCTAssertGreaterThan(restoreSize.height, 180)
         XCTAssertLessThanOrEqual(restoreSize.height, Self.sheetLimit)
+    }
+
+    /// Every sheet uses the one 456pt shell (docs/ux/README.md §6).
+    func testEverySheetIsStandardWidth() throws {
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        let (model, root) = try makeModel(readyBase: true, account: fixed)
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        XCTAssertEqual(CCSheet<EmptyView, EmptyView, EmptyView>.standardWidth, 456)
+        let sheets: [(String, AnyView)] = [
+            ("NodeSheet", AnyView(nodeSheet(model, .fixedNode))),
+            ("ExportBackupSheet", AnyView(ExportBackupSheet(rt: runtime))),
+            ("RestoreBackupSheet", AnyView(RestoreBackupSheet())),
+            ("PreferencesSheet", AnyView(PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache))),
+            ("BaseSetupView(inSheet:)", AnyView(setupView(model, freshPaused, inSheet: true))),
+        ]
+        for (name, sheet) in sheets {
+            let size = fitting(sheet, model: model)
+            XCTAssertEqual(size.width, 456, accuracy: 0.5, name)
+            XCTAssertLessThanOrEqual(size.height, Self.sheetLimit, name)
+        }
+    }
+
+    /// Switching 固定节点 → 本机网络 in an open sheet shrinks the window to the shorter content, top edge
+    /// fixed: no blank band left over from the taller form.
+    func testSheetShrinksInPlace() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        XCTAssertEqual(wizard.netMode, .fixedNode)
+        let host = host(NodeSheet(wizard: wizard), model: model)
+        let tall = host.fittingSize
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: tall),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        settle(host, seconds: 0.2)
+        let top = window.frame.maxY
+        XCTAssertEqual(window.frame.height, tall.height, accuracy: 1, "starts at the fixed-node form's height")
+
+        wizard.netMode = .hostDirect
+        settle(host, seconds: 0.3)
+        settle(host, seconds: 0.2)
+        let short = host.fittingSize.height
+        XCTAssertLessThan(short, tall.height - 20, "本机网络 has no node fields")
+        XCTAssertEqual(window.frame.height, short, accuracy: 1, "the window follows the content down")
+        XCTAssertEqual(window.frame.maxY, top, accuracy: 0.5, "the top edge stays put")
+
+        wizard.netMode = .fixedNode
+        settle(host, seconds: 0.3)
+        settle(host, seconds: 0.2)
+        XCTAssertEqual(window.frame.height, tall.height, accuracy: 1, "and back up again")
+        XCTAssertEqual(window.frame.maxY, top, accuracy: 0.5)
+    }
+
+    // MARK: source lint (docs/ux/README.md §5–§6, §9)
+
+    private func uiSources() throws -> [(name: String, text: String)] {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
+        return try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".swift") }.sorted()
+            .map { ($0, try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8)) }
+    }
+
+    /// Splits a file into its top-level `struct` bodies (name → text up to the next top-level declaration).
+    private func structs(in text: String) -> [(name: String, body: String)] {
+        let regex = try! NSRegularExpression(pattern: #"^(?:private |fileprivate )?struct (\w+)"#, options: .anchorsMatchLines)
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        return matches.enumerated().map { i, m in
+            let end = i + 1 < matches.count ? matches[i + 1].range.location : ns.length
+            return (ns.substring(with: m.range(at: 1)), ns.substring(with: NSRange(location: m.range.location, length: end - m.range.location)))
+        }
+    }
+
+    /// 1. Three button levels only: no ghost / danger / amber, no bare `.plain` text buttons.
+    func testSourceLintButtonHierarchy() throws {
+        // Custom-chromed rows, segments and icon buttons draw their own states.
+        let plainAllowed: Set = ["SidebarRow", "LiquidGlassSegmentedControl", "MoreMenuRow", "ToastView", "CCSegmented",
+                                 "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow"]
+        for (name, text) in try uiSources() {
+            for gone in [".ccGhost", ".ccDanger", ".ccAmber", "kind: .ghost", "kind: .danger", "kind: .amber"] {
+                XCTAssertFalse(text.contains(gone), "\(name): \(gone)")
+            }
+            for s in structs(in: text) where s.body.contains(".buttonStyle(.plain)") {
+                XCTAssertTrue(plainAllowed.contains(s.name), "\(name): \(s.name) uses .buttonStyle(.plain); use .cc or .ccLink")
+            }
+        }
+        let theme = try source("UI/Theme.swift")
+        XCTAssertTrue(theme.contains("enum Kind { case normal, primary }"))
+        XCTAssertTrue(theme.contains("static var ccLink: CCLinkButtonStyle"))
+    }
+
+    /// 2. Every sheet is a CCSheet; no Spacer / fixedSize stretching or pinning its height.
+    func testSourceLintSheetsUseCCSheet() throws {
+        var sheets: [String] = []
+        for (name, text) in try uiSources() {
+            for s in structs(in: text) where s.name.hasSuffix("Sheet") && s.name != "CCSheet" && s.body.contains("View {") && s.body.contains("var body: some View") {
+                sheets.append(s.name)
+                XCTAssertTrue(s.body.contains("CCSheet("), "\(name): \(s.name) must use CCSheet")
+                XCTAssertFalse(s.body.contains(".frame(width: 4"), "\(name): \(s.name) takes its width from CCSheet")
+            }
+            if name.contains("Sheet") || name == "BaseSetupView.swift" {
+                XCTAssertFalse(text.contains("Spacer(minLength: 0)"), "\(name): the body is top-aligned, nothing stretches it")
+                // No height pinning: `.fixedSize(vertical:)` anywhere, or `.fixedSize(` on the body's outer container
+                // (a modifier at the `var body` level). Wrapping text inside rows keeps its `.fixedSize(horizontal: false, …)`.
+                XCTAssertFalse(text.contains(".fixedSize(vertical:"), "\(name): .fixedSize(vertical:)")
+                for line in text.components(separatedBy: "\n") where line.hasPrefix("        .fixedSize(") || (line.hasPrefix("            .fixedSize(") && name == "BaseSetupView.swift") {
+                    XCTFail("\(name): outer container pinned by \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "RestoreBackupSheet", "PreferencesSheet"])
+        let setup = try source("UI/BaseSetupView.swift")
+        XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
+    }
+
+    /// 3. Esc always answers: the × holds `.cancelAction` unless the footer's own 取消 does.
+    func testSourceLintSheetsAnswerEscape() throws {
+        let chrome = try source("UI/SheetChrome.swift")
+        XCTAssertTrue(chrome.contains("button.keyboardShortcut(.cancelAction)"))
+        XCTAssertTrue(chrome.contains(".help(\"关闭\")") && chrome.contains(".accessibilityLabel(\"关闭\")"))
+        for file in ["UI/NodeSheet.swift", "UI/BackupSheets.swift", "UI/PreferencesSheet.swift"] {
+            let text = try source(file)
+            for footer in text.components(separatedBy: "private var footer: some View {").dropFirst() {
+                let body = footer.components(separatedBy: "\n    }\n").first ?? footer
+                for line in body.split(separator: "\n") where line.contains("Button(\"取消\")") {
+                    XCTAssertTrue(line.contains(".keyboardShortcut(.cancelAction)"), "\(file): \(line)")
+                }
+                if body.contains("Button(\"取消\")") {
+                    XCTAssertTrue(text.contains("closeBindsEscape: !footerHasCancel"), "\(file): × must yield Esc to 取消")
+                }
+            }
+        }
+    }
+
+    /// 4. No button hidden until hovered.
+    func testSourceLintNoHoverOnlyButtons() throws {
+        let hidden = try NSRegularExpression(pattern: #"\.opacity\([^()]*\?\s*1(\.0)?\s*:\s*0(\.0)?\s*\)"#)
+        for (name, text) in try uiSources() {
+            let lines = text.components(separatedBy: "\n")
+            for (i, line) in lines.enumerated()
+            where hidden.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) != nil {
+                // A selection checkmark image may fade; a control may not.
+                let context = lines[max(0, i - 4)...i].joined(separator: "\n")
+                XCTAssertTrue(context.contains("Image(systemName: \"checkmark\")"), "\(name):\(i + 1): \(line)")
+            }
+        }
+    }
+
+    /// 5. Glossary (docs/ux/README.md §9): typos stay out.
+    func testSourceLintGlossary() throws {
+        for (name, text) in try uiSources() {
+            for typo in ["原共有"] { XCTAssertFalse(text.contains(typo), "\(name): \(typo)") }
+        }
+        XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原共享项目文件夹："))
     }
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
@@ -440,6 +606,19 @@ final class UXSnapshotTests: XCTestCase {
         try shot("account-menu-restarting", MoreMenu(rt: busy, previewOpen: true), model: ready)
         busy.finishOperation(busyPermit)
         try shot("welcome-disabled", WelcomeView(), model: model, canvas: Self.pageCanvas)
+    }
+
+    func testRenderBackupShots() throws {
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        let (model, root) = try makeModel(readyBase: true, account: fixed)
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        try shot("export-form", ExportBackupSheet(rt: runtime), model: model)
+        try shot("export-done", ExportBackupSheet(rt: runtime, previewPhase: .done(URL(fileURLWithPath: "/tmp/audit-20261206.cchbackup"))),
+                 model: model)
+        try shot("restore-pick", RestoreBackupSheet(), model: model)
     }
 
     func testRenderWorkspaceResetLocked() throws {

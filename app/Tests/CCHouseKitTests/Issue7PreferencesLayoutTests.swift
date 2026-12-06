@@ -20,7 +20,7 @@ final class Issue7PreferencesLayoutTests: XCTestCase {
 
     func testTierRowFitsTheDefaultSheetWidth() {
         _ = NSApplication.shared
-        XCTAssertEqual(PreferencesSheet.width, 428, "fixture: the default 偏好设置 width from the issue")
+        XCTAssertEqual(PreferencesSheet.width, 456, "fixture: the standard sheet width (docs/ux/README.md §6)")
         for tier in SizeTier.allCases {
             let row = naturalWidth(TierPreferenceRow(selection: .constant(tier)))
             XCTAssertLessThanOrEqual(row, contentWidth,
