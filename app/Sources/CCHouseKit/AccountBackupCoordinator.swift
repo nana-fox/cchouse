@@ -161,6 +161,8 @@ enum AccountBackupCoordinator {
         case duplicateAccountID(AccountID)
         case corruptSecret(String)
         case guestFailed(String)
+        /// The account directory (with `.restore-pending`) already exists; retrying would duplicate it.
+        case createdButGuestRestoreIncomplete(accountID: AccountID, displayName: String, cancelled: Bool, reason: String)
 
         var description: String {
             switch self {
@@ -182,10 +184,31 @@ enum AccountBackupCoordinator {
                 return "读取或解析代理凭据失败：\(reason)"
             case .guestFailed(let reason):
                 return reason
+            case .createdButGuestRestoreIncomplete(_, let name, let cancelled, let reason):
+                let tail = "可前往该账号查看；如需完整登录态，请删除该账号后重新从备份恢复。"
+                if cancelled {
+                    return "账号「\(name)」已创建，但登录态恢复已取消。\(tail)"
+                }
+                return "账号「\(name)」已创建，但登录态恢复未完成：\(reason)\n\(tail)"
             }
         }
 
         var errorDescription: String? { description }
+    }
+
+    enum RestoreFailureDisposition: Equatable {
+        /// No account was created; the sheet may go back to the preview and retry. nil = cancelled.
+        case retry(message: String?)
+        /// The account exists; the sheet must not offer another restore from the same backup.
+        case accountCreated(AccountID, message: String)
+    }
+
+    static func restoreFailureDisposition(for error: Error) -> RestoreFailureDisposition {
+        if case .createdButGuestRestoreIncomplete(let id, _, _, _)? = error as? BackupError {
+            return .accountCreated(id, message: "\(error)")
+        }
+        if error is CancellationError { return .retry(message: nil) }
+        return .retry(message: "\(error)")
     }
 
     static func expectedGuestBuild(bundle: Bundle = .main) -> String? {
@@ -433,6 +456,7 @@ enum AccountBackupCoordinator {
             } onCancel: {
                 openTask.cancel()
             }
+            try Task.checkCancellation()
             return InspectedBackup(
                 manifest: opened.manifest,
                 createdAt: opened.createdAt,
@@ -566,9 +590,12 @@ enum AccountBackupCoordinator {
         let needsGuestRestore = restoreClaude || restoreBrowser
         let tier: SizeTier = inspected.manifest.account.cpus >= SizeTier.standard.cpus ? .standard : .light
 
+        try Task.checkCancellation()
         onProgress(.init(stage: .creatingAccount))
-        let config = try await Task.detached(priority: .userInitiated) {
-            try store.create(
+        let createTask = Task.detached(priority: .userInitiated) {
+            // Last exit before the account directory is committed to disk.
+            try Task.checkCancellation()
+            return try store.create(
                 id: options.targetID,
                 displayName: displayName,
                 tier: tier,
@@ -583,7 +610,12 @@ enum AccountBackupCoordinator {
                 markRestorePending: needsGuestRestore,
                 restoredFolderNames: inspected.manifest.account.sharedFolderNames
             )
-        }.value
+        }
+        let config = try await withTaskCancellationHandler {
+            try await createTask.value
+        } onCancel: {
+            createTask.cancel()
+        }
 
         let host = makeRuntime(config)
         guard needsGuestRestore else {
@@ -591,6 +623,47 @@ enum AccountBackupCoordinator {
             return config
         }
 
+        // From here on the account exists; every failure must say so instead of inviting a retry.
+        do {
+            return try await restoreGuestState(
+                host: host, config: config, inspected: inspected, store: store,
+                restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild, onProgress: onProgress
+            )
+        } catch {
+            inspected.cleanup()
+            throw BackupError.createdButGuestRestoreIncomplete(
+                accountID: config.id,
+                displayName: config.displayName,
+                cancelled: error is CancellationError || Task.isCancelled,
+                reason: guestRestoreFailureReason(error)
+            )
+        }
+    }
+
+    /// The preview is gone once the account exists, so reasons must not suggest options picked there.
+    private static func guestRestoreFailureReason(_ error: Error) -> String {
+        switch error as? BackupError {
+        case .chromiumDowngrade(let sourceMajor, let targetMajor)?:
+            return "账号环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），未导入登录态。"
+        case .staleGuestService?:
+            return "账号环境内的服务版本已过期，未导入登录态。"
+        case .leaseInvalidated?:
+            return "内置浏览器暂停租约已失效或客机服务曾重启，无法确认登录态已完整写入。"
+        default:
+            return "\(error)"
+        }
+    }
+
+    @MainActor
+    private static func restoreGuestState(
+        host: any BackupAccountHost,
+        config: AccountConfig,
+        inspected: InspectedBackup,
+        store: AccountStore,
+        restoreBrowser: Bool,
+        expectedGuestBuild: String?,
+        onProgress: @escaping @MainActor (RestoreProgress) -> Void
+    ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
             throw BackupError.busy(host.lifecycleRefusal ?? "无法获取账号恢复操作权限")
         }
@@ -690,6 +763,7 @@ enum AccountBackupCoordinator {
                     throw BackupError.leaseInvalidated
                 }
 
+                try Task.checkCancellation()
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()
@@ -697,7 +771,7 @@ enum AccountBackupCoordinator {
             } catch {
                 await cleanupGuestPhase()
                 inspected.cleanup()
-                throw error
+                throw Task.isCancelled ? CancellationError() : error
             }
         }
         host.registerOperationCancel { work.cancel() }
