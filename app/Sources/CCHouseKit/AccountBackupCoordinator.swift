@@ -645,6 +645,8 @@ enum AccountBackupCoordinator {
         switch error as? BackupError {
         case .chromiumDowngrade(let sourceMajor, let targetMajor)?:
             return "账号环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），未导入登录态。"
+        case .staleGuestService?:
+            return "账号环境内的服务版本已过期，未导入登录态。"
         case .leaseInvalidated?:
             return "内置浏览器暂停租约已失效或客机服务曾重启，无法确认登录态已完整写入。"
         default:

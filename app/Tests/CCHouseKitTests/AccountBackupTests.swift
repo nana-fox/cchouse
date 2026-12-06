@@ -683,6 +683,31 @@ final class AccountBackupTests: XCTestCase {
             XCTAssertFalse(message.contains("导出"), "restore must not reuse export wording: \(message)")
         }
         XCTAssertTrue(store.isRestorePending(leaseID))
+
+        let inspected3 = try await makeClaudeOnlyInspectedBackup(source: "stalesrc")
+        let staleID = AccountID("word-stale")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected3,
+                options: .init(displayName: "Word Stale", targetID: staleID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.buildString = "stale-build"
+                    return rt
+                }
+            )
+            XCTFail("expected stale guest service refusal")
+        } catch {
+            guard case .accountCreated(staleID, let message) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("post-create stale guest must report the created account: \(error)")
+            }
+            XCTAssertTrue(message.contains("「Word Stale」已创建"), message)
+            XCTAssertTrue(message.contains("服务版本已过期，未导入登录态"), message)
+            XCTAssertFalse(message.contains("导出"), "restore must not reuse export wording: \(message)")
+        }
+        XCTAssertTrue(store.isRestorePending(staleID))
     }
 
     @MainActor
