@@ -420,10 +420,9 @@ final class AccountBackupTests: XCTestCase {
     }
 
     @MainActor
-    func testGuestRestoreFailurePreservesPendingMarker() async throws {
-        let srcID = AccountID("failsrc")!
+    private func makeClaudeOnlyInspectedBackup(source: String) async throws -> AccountBackupCoordinator.InspectedBackup {
         let srcCfg = try store.create(
-            id: srcID, displayName: "FailSrc", tier: .light, network: .offline,
+            id: AccountID(source)!, displayName: "Src \(source)", tier: .light, network: .offline,
             node: nil, secret: nil, probe: nil
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .running)
@@ -432,44 +431,177 @@ final class AccountBackupTests: XCTestCase {
             try Data("c".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
             return 0
         }
-        let dest = root.appendingPathComponent("fail.cchbackup")
+        let dest = root.appendingPathComponent("\(source).cchbackup")
         try await AccountBackupCoordinator.exportAccount(
             host: host,
             store: store,
-            passphrase: "passphrase-fail",
+            passphrase: "passphrase-\(source)",
             includeProxySecret: false,
             destinationURL: dest,
             expectedGuestBuild: "deadbeef"
         )
-        let inspected = try await AccountBackupCoordinator.inspectBackup(
+        return try await AccountBackupCoordinator.inspectBackup(
             archiveURL: dest,
-            passphrase: "passphrase-fail",
+            passphrase: "passphrase-\(source)",
             store: store
         )
+    }
 
+    @MainActor
+    func testGuestRestoreFailureAfterCreateReportsCreatedAccountAndBlocksRetry() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "failsrc")
         let targetID = AccountID("fail-target")!
+        var restoreHost: FakeBackupHost?
+        let opts = AccountBackupCoordinator.RestoreOptions(
+            displayName: "Fail Target", targetID: targetID, allowHostDirect: false, restoreBrowserState: true
+        )
         do {
             _ = try await AccountBackupCoordinator.restoreAccount(
                 inspected: inspected,
-                options: .init(
-                    displayName: "Fail Target",
-                    targetID: targetID,
-                    allowHostDirect: false,
-                    restoreBrowserState: true
-                ),
+                options: opts,
                 store: store,
                 expectedGuestBuild: "deadbeef",
                 makeRuntime: { cfg in
                     let rt = FakeBackupHost(config: cfg, vmState: .stopped)
                     rt.execHandler = { _, _ in LogicalStateScripts.verifyFailed }
+                    restoreHost = rt
                     return rt
                 }
             )
             XCTFail("expected restore failure")
         } catch {
-            // Expected failure
+            XCTAssertEqual(
+                error as? AccountBackupCoordinator.BackupError,
+                .createdButGuestRestoreIncomplete(
+                    accountID: targetID, displayName: "Fail Target", cancelled: false,
+                    reason: "恢复后登录态完整性校验失败。"
+                )
+            )
+            guard case .accountCreated(let id, let message) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("post-create failure must not be retryable: \(error)")
+            }
+            XCTAssertEqual(id, targetID)
+            XCTAssertTrue(message.contains("「Fail Target」已创建"), message)
+            XCTAssertTrue(message.contains("删除该账号后重新从备份恢复"), message)
         }
         XCTAssertTrue(store.isRestorePending(targetID))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "staging must be released")
+        XCTAssertEqual(restoreHost?.stopCount, 1)
+        XCTAssertNil(restoreHost?.currentPermit)
+    }
+
+    @MainActor
+    func testGuestRestoreCancellationAfterCreateReportsCreatedAccountAndStopsTempVM() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "cancelsrc")
+        let targetID = AccountID("cancel-target")!
+        var restoreHost: FakeBackupHost?
+        let startedExec = expectation(description: "guest restore exec started")
+        let task = Task { @MainActor in
+            try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Cancel Target", targetID: targetID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.execHandler = { _, _ in
+                        startedExec.fulfill()
+                        while !Task.isCancelled {
+                            try await Task.sleep(for: .milliseconds(20))
+                        }
+                        throw CancellationError()
+                    }
+                    restoreHost = rt
+                    return rt
+                }
+            )
+        }
+        await fulfillment(of: [startedExec], timeout: 2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected cancellation")
+        } catch {
+            guard case .createdButGuestRestoreIncomplete(let id, let name, let cancelled, _)? =
+                    error as? AccountBackupCoordinator.BackupError else {
+                return XCTFail("post-create cancellation must report the created account: \(error)")
+            }
+            XCTAssertEqual(id, targetID)
+            XCTAssertEqual(name, "Cancel Target")
+            XCTAssertTrue(cancelled)
+            guard case .accountCreated(targetID, let message) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("post-create cancellation must not go back to retry")
+            }
+            XCTAssertTrue(message.contains("已取消"), message)
+        }
+        XCTAssertTrue(store.isRestorePending(targetID))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "staging must be released")
+        XCTAssertEqual(restoreHost?.vmState, .stopped)
+        XCTAssertGreaterThanOrEqual(restoreHost?.stopCount ?? 0, 1)
+        XCTAssertNil(restoreHost?.currentPermit)
+    }
+
+    @MainActor
+    func testRestoreBusyAfterCreateReportsCreatedAccountAndCleansStaging() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "busysrc")
+        let targetID = AccountID("busy-target")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Busy Target", targetID: targetID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.currentPermit = AccountTxn.Permit(account: cfg.id, kind: .restart)
+                    return rt
+                }
+            )
+            XCTFail("expected busy failure")
+        } catch {
+            guard case .accountCreated(targetID, _) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("busy after create must report the created account: \(error)")
+            }
+        }
+        XCTAssertTrue(store.isRestorePending(targetID))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "staging must be released")
+    }
+
+    @MainActor
+    func testRestoreFailureBeforeCreateStaysRetryableAndKeepsStaging() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "presrc")
+        let takenID = AccountID("presrc")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Pre", targetID: takenID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
+            )
+            XCTFail("expected duplicate ID failure")
+        } catch {
+            XCTAssertEqual(error as? AccountBackupCoordinator.BackupError, .duplicateAccountID(takenID))
+            XCTAssertEqual(
+                AccountBackupCoordinator.restoreFailureDisposition(for: error),
+                .retry(message: AccountBackupCoordinator.BackupError.duplicateAccountID(takenID).description)
+            )
+        }
+        XCTAssertEqual(AccountBackupCoordinator.restoreFailureDisposition(for: CancellationError()), .retry(message: nil))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "preview must stay usable for retry")
+
+        // Retrying from the same preview with a free ID succeeds.
+        let retryID = AccountID("pre-retry")!
+        let cfg = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspected,
+            options: .init(displayName: "Pre Retry", targetID: retryID, allowHostDirect: false, restoreBrowserState: true),
+            store: store,
+            expectedGuestBuild: "deadbeef",
+            makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
+        )
+        XCTAssertEqual(cfg.id, retryID)
+        XCTAssertFalse(store.isRestorePending(retryID))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path))
     }
 
     @MainActor

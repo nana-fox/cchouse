@@ -161,6 +161,8 @@ enum AccountBackupCoordinator {
         case duplicateAccountID(AccountID)
         case corruptSecret(String)
         case guestFailed(String)
+        /// The account directory (with `.restore-pending`) already exists; retrying would duplicate it.
+        case createdButGuestRestoreIncomplete(accountID: AccountID, displayName: String, cancelled: Bool, reason: String)
 
         var description: String {
             switch self {
@@ -182,10 +184,29 @@ enum AccountBackupCoordinator {
                 return "读取或解析代理凭据失败：\(reason)"
             case .guestFailed(let reason):
                 return reason
+            case .createdButGuestRestoreIncomplete(_, let name, let cancelled, let reason):
+                let tail = "可前往该账号查看；如需完整登录态，请删除该账号后重新从备份恢复。"
+                if cancelled {
+                    return "账号「\(name)」已创建，但登录态恢复已取消。\(tail)"
+                }
+                return "账号「\(name)」已创建，但登录态恢复未完成：\(reason)\n\(tail)"
             }
         }
 
         var errorDescription: String? { description }
+    }
+
+    enum RestoreFailureDisposition: Equatable {
+        /// No account was created; the sheet may go back to the preview and retry. nil = cancelled.
+        case retry(message: String?)
+        /// The account exists; the sheet must not offer another restore from the same backup.
+        case accountCreated(AccountID, message: String)
+    }
+
+    static func restoreFailureDisposition(for error: Error) -> RestoreFailureDisposition {
+        // RED skeleton: mirrors the pre-fix sheet, which treated every failure as retryable.
+        if error is CancellationError { return .retry(message: nil) }
+        return .retry(message: "\(error)")
     }
 
     static func expectedGuestBuild(bundle: Bundle = .main) -> String? {
