@@ -204,7 +204,9 @@ enum AccountBackupCoordinator {
     }
 
     static func restoreFailureDisposition(for error: Error) -> RestoreFailureDisposition {
-        // RED skeleton: mirrors the pre-fix sheet, which treated every failure as retryable.
+        if case .createdButGuestRestoreIncomplete(let id, _, _, _)? = error as? BackupError {
+            return .accountCreated(id, message: "\(error)")
+        }
         if error is CancellationError { return .retry(message: nil) }
         return .retry(message: "\(error)")
     }
@@ -612,6 +614,33 @@ enum AccountBackupCoordinator {
             return config
         }
 
+        // From here on the account exists; every failure must say so instead of inviting a retry.
+        do {
+            return try await restoreGuestState(
+                host: host, config: config, inspected: inspected, store: store,
+                restoreBrowser: restoreBrowser, expectedGuestBuild: expectedGuestBuild, onProgress: onProgress
+            )
+        } catch {
+            inspected.cleanup()
+            throw BackupError.createdButGuestRestoreIncomplete(
+                accountID: config.id,
+                displayName: config.displayName,
+                cancelled: error is CancellationError || Task.isCancelled,
+                reason: "\(error)"
+            )
+        }
+    }
+
+    @MainActor
+    private static func restoreGuestState(
+        host: any BackupAccountHost,
+        config: AccountConfig,
+        inspected: InspectedBackup,
+        store: AccountStore,
+        restoreBrowser: Bool,
+        expectedGuestBuild: String?,
+        onProgress: @escaping @MainActor (RestoreProgress) -> Void
+    ) async throws -> AccountConfig {
         guard let permit = host.beginOperation(.restore) else {
             throw BackupError.busy(host.lifecycleRefusal ?? "无法获取账号恢复操作权限")
         }
@@ -718,7 +747,7 @@ enum AccountBackupCoordinator {
             } catch {
                 await cleanupGuestPhase()
                 inspected.cleanup()
-                throw error
+                throw Task.isCancelled ? CancellationError() : error
             }
         }
         host.registerOperationCancel { work.cancel() }

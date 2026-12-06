@@ -302,6 +302,8 @@ struct RestoreBackupSheet: View {
         case preview(AccountBackupCoordinator.InspectedBackup)
         case restoring(AccountBackupCoordinator.InspectedBackup, AccountBackupCoordinator.RestoreProgress)
         case failed(String, AccountBackupCoordinator.InspectedBackup?)
+        /// The account exists but its login state was not restored; no way back to another restore.
+        case createdIncomplete(AccountID, String)
         case ready(AccountID)
     }
 
@@ -412,7 +414,7 @@ struct RestoreBackupSheet: View {
         case .preview(let inspected):
             previewContent(inspected)
 
-        case .failed(let message, _):
+        case .failed(let message, _), .createdIncomplete(_, let message):
             ErrorNote(text: message)
 
         case .ready(let id):
@@ -542,6 +544,16 @@ struct RestoreBackupSheet: View {
             } else {
                 Button("返回") { phase = .pickFile }.buttonStyle(.ccPrimary)
             }
+
+        case .createdIncomplete(let id, _):
+            Spacer()
+            Button("前往账号") {
+                model.selectedID = id
+                model.tab = .overview
+                model.sheet = nil
+            }
+            .buttonStyle(.ccPrimary)
+            .keyboardShortcut(.defaultAction)
 
         case .ready(let id):
             Spacer()
@@ -674,11 +686,17 @@ struct RestoreBackupSheet: View {
                 )
                 phase = .ready(config.id)
                 model.showToast("已恢复 \(config.displayName)")
-            } catch is CancellationError {
-                phase = .pickFile
-                model.showToast("已取消恢复")
             } catch {
-                phase = .failed("\(error)", nil)
+                switch AccountBackupCoordinator.restoreFailureDisposition(for: error) {
+                case .retry(nil):
+                    phase = .preview(inspected)
+                    model.showToast("已取消恢复")
+                case .retry(let message?):
+                    phase = .failed(message, inspected)
+                case .accountCreated(let id, let message):
+                    model.selectedID = id
+                    phase = .createdIncomplete(id, message)
+                }
             }
         }
     }
