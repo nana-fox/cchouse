@@ -230,9 +230,9 @@ final class NodeWizard: ObservableObject {
         let runDir = model.store.paths.runDir
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let check = Result {
-                try NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir) { step, state in
+                try NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: { step, state in
                     DispatchQueue.main.async { self?.steps[step.rawValue] = state }
-                }
+                })
             }
             DispatchQueue.main.async {
                 guard let self else { return }

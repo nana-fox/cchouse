@@ -53,6 +53,41 @@ final class NodeWizardProbeTests: XCTestCase {
         }
     }
 
+    func testRunnerStopsChildAndRemovesRunFilesWhenProbeFails() throws {
+        try withHelper(replies: ["proxy_auth_failed"]) { helper, calls in
+            let runDir = helper.deletingLastPathComponent().appendingPathComponent("run")
+            let fm = FileManager.default
+            try fm.createDirectory(at: runDir, withIntermediateDirectories: false)
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.arguments = ["60"]
+            // Retain the supervisor so its deinit cannot substitute for the runner's cleanup.
+            var supervisor: XraySupervisor?
+            defer { supervisor?.stop() }
+
+            let runner = NodeProbeRunner(pidfileOwner: "restore-probe")
+            let secret = ProxySecret(exit: "socks5://192.0.2.10:1080")
+            XCTAssertThrowsError(try runner.run(secret: secret, runDir: runDir, helper: helper, startUpstream: { _, xray in
+                supervisor = xray
+                try xray.launch(child, config: Data())
+                XCTAssertTrue(child.isRunning)
+                let files = try fm.contentsOfDirectory(atPath: runDir.path)
+                XCTAssertTrue(files.contains { $0.hasPrefix("restore-probe-") && $0.hasSuffix("-xray.log") })
+                XCTAssertTrue(files.contains { $0.hasPrefix("xray-restore-probe-") && $0.hasSuffix(".pid") })
+                return .init(ipv4: endpoint.ipv4, port: endpoint.port)
+            })) { error in
+                let failure = error as? NodeProbeRunner.Failure
+                XCTAssertEqual(failure?.step, .connectivity)
+                XCTAssertEqual(failure?.label, "节点认证失败")
+            }
+
+            XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit"])
+            XCTAssertFalse(try XCTUnwrap(supervisor).isRunning)
+            XCTAssertFalse(child.isRunning)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: runDir.path), [])
+        }
+    }
+
     // The test executable records the nethelper wire request and returns controlled results.
     private func withHelper(replies: [String], run: (URL, URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-wizard-probe-\(UUID())")

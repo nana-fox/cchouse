@@ -16,6 +16,8 @@ struct NodeProbeRunner: Sendable {
 
     /// Blocks on helper commands. Call from a background queue or task.
     func run(secret: ProxySecret, runDir: URL,
+             helper: URL? = Helpers.nethelper,
+             startUpstream: (ProxySecret, XraySupervisor) throws -> UpstreamEndpoint = Upstream.start,
              onStep: (NodeCheckStep, NodeCheckState) -> Void = { _, _ in }) throws -> ProxyProbe.Result {
         try Task.checkCancellation()
         // A per-run suffix keeps overlapping checks and account supervisors from sharing files.
@@ -34,9 +36,8 @@ struct NodeProbeRunner: Sendable {
 
         var step = NodeCheckStep.connectivity
         do {
-            let endpoint = try Upstream.start(secret, with: xray)
+            let endpoint = try startUpstream(secret, xray)
             let probe = Self.probe(for: endpoint.probeEndpoint)
-            let helper = Helpers.nethelper
 
             try Task.checkCancellation()
             let first = try Self.checkConnectivity(probe: probe, helper: helper, xrayDiagnostics: diagnostics)
@@ -64,6 +65,7 @@ struct NodeProbeRunner: Sendable {
             onStep(step, .ok("正常"))
             return last
         } catch {
+            // A cancelled task reports CancellationError before classifying a probe failure.
             try Task.checkCancellation()
             let hints = diagnostics()
             let classified = NodeCheckReport.refine(error, xrayFailures: hints)

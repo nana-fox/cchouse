@@ -125,8 +125,13 @@ enum AccountBackupCoordinator {
         var sourceAppVersion: String { manifest.source.appVersion }
 
         var endpointPreview: String? {
-            guard let fixedNodeSecret else { return nil }
-            return (try? AccountBackupCoordinator.parseBackupNode(fixedNodeSecret.exit))?.preview
+            guard let fixedNodeSecret, let node = try? NodeURI.parse(fixedNodeSecret.exit).get() else { return nil }
+            // Decoded hosts (such as VMess's JSON address) may contain arbitrary text.
+            var ipv6 = in6_addr()
+            guard node.host.range(of: #"\A[\p{L}\p{M}\p{N}._-]+\z"#, options: .regularExpression) != nil ||
+                  (!node.host.utf8.contains(0) && !node.host.utf8.contains(UInt8(ascii: "%")) &&
+                   inet_pton(AF_INET6, node.host, &ipv6) == 1) else { return nil }
+            return node.preview
         }
 
         fileprivate var fixedNodeSecret: ProxySecret? {
@@ -445,9 +450,9 @@ enum AccountBackupCoordinator {
     /// Returns nil when the backup carries no fixed-node credential.
     static func probeRestoreNode(inspected: InspectedBackup, store: AccountStore) async throws -> AccountConfig.Probe? {
         guard let secret = inspected.fixedNodeSecret else { return nil }
-        _ = try parseBackupNode(secret.exit, requireSupported: true)
+        _ = try parseBackupNode(secret.exit)
         if let front = secret.front, !front.isEmpty {
-            _ = try parseBackupNode(front, requireSupported: true)
+            _ = try parseBackupNode(front)
         }
         let runDir = store.paths.runDir
         let task = Task.detached(priority: .userInitiated) {
@@ -467,18 +472,11 @@ enum AccountBackupCoordinator {
         runtimes.first { $0.id != id && $0.config.lastProbe?.ip == ip }
     }
 
-    private static func parseBackupNode(_ uri: String, requireSupported: Bool = false) throws -> NodeSpec {
+    private static func parseBackupNode(_ uri: String) throws -> NodeSpec {
         guard let node = try? NodeURI.parse(uri).get() else {
             throw BackupError.corruptSecret("节点链接格式无效")
         }
-        // Decoded hosts (such as VMess's JSON address) may contain arbitrary text.
-        // Only a hostname or IP literal can be carried into the endpoint label.
-        var ipv6 = in6_addr()
-        guard node.host.range(of: #"\A[\p{L}\p{M}\p{N}.-]+\z"#, options: .regularExpression) != nil ||
-              (!node.host.utf8.contains(0) && inet_pton(AF_INET6, node.host, &ipv6) == 1) else {
-            throw BackupError.corruptSecret("节点地址格式无效")
-        }
-        if requireSupported, let unsupported = node.unsupportedReason {
+        if let unsupported = node.unsupportedReason {
             throw BackupError.corruptSecret(unsupported)
         }
         return node
@@ -558,7 +556,7 @@ enum AccountBackupCoordinator {
         let parsedNode: NodeSpec?
         let restoredSecret: ProxySecret?
         if !skipBackupNode, let secret = inspected.fixedNodeSecret {
-            parsedNode = try parseBackupNode(secret.exit, requireSupported: true)
+            parsedNode = try parseBackupNode(secret.exit)
             restoredSecret = secret
         } else {
             parsedNode = nil

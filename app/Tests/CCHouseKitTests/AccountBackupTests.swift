@@ -611,6 +611,45 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(restoredNat.network, .hostDirect)
     }
 
+    @MainActor
+    func testRestoreAcceptsUnderscoreHostsAndScopedIPv6WithoutCredentialLabels() async throws {
+        let manifest = BackupManifest(
+            source: .init(appVersion: "0.1.11"),
+            account: .init(suggestedID: AccountID("source")!, displayName: "Source", cpus: 2, memoryMiB: 3072,
+                           network: .fixedNode, fixedNodeLocked: true, clipboardSync: true),
+            contents: .init(hasProxySecret: true, hasClaudeState: false, hasBrowserState: false)
+        )
+        let passphrase = "fixture backup passphrase"
+        let cases: [(id: String, exit: String, labelHost: String, preview: Bool)] = [
+            ("underscore", "socks5://fixture-user:fixture-password@my_node.example.com:1080", "my_node.example.com", true),
+            ("scoped-v6", "socks5://[fe80::1%25en0]:1080", "fe80::1%en0", false),
+        ]
+        for variant in cases {
+            let secret = ProxySecret(exit: variant.exit)
+            let backupURL = root.appendingPathComponent("\(variant.id).cchbackup")
+            try BackupContainer.seal(manifest: manifest, secret: secret, claudeArchiveURL: nil, browserArchiveURL: nil,
+                                     passphrase: passphrase, to: backupURL)
+            let inspected = try await AccountBackupCoordinator.inspectBackup(
+                archiveURL: backupURL, passphrase: passphrase, store: store
+            )
+            defer { inspected.cleanup() }
+
+            let id = try XCTUnwrap(AccountID(variant.id))
+            let restored = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Restored", targetID: id, allowHostDirect: false, restoreBrowserState: false),
+                store: store,
+                makeRuntime: { FakeBackupHost(config: $0, vmState: .stopped) }
+            )
+
+            let label = "SOCKS5 · \(variant.labelHost):1080"
+            XCTAssertEqual(inspected.endpointPreview, variant.preview ? label : nil)
+            XCTAssertEqual(restored.proxy?.endpointLabel, label)
+            XCTAssertEqual(try store.load(id).proxy?.endpointLabel, label)
+            XCTAssertEqual(try store.secrets.load(id), secret)
+        }
+    }
+
     func testEndpointPreviewOmitsUUIDAndRejectsCredentialTextInHost() throws {
         let manifest = BackupManifest(
             source: .init(appVersion: "0.1.11"),
