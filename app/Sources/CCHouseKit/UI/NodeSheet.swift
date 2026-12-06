@@ -63,6 +63,8 @@ final class NodeWizard: ObservableObject {
     private var result: ProxyProbe.Result?
     private var bag: Set<AnyCancellable> = []
     private var resolveGen = 0
+    private var checkTask: Task<Void, Never>?
+    private var checkGeneration = 0
 
     init(model: AppModel, kind: Kind, prefill: String?) {
         self.model = model
@@ -71,7 +73,7 @@ final class NodeWizard: ObservableObject {
         case .new: flavor = .new
         case .replace(let rt):
             switch rt.mode {
-            case .fixedNode: flavor = .replace
+            case .fixedNode: flavor = Self.needsBinding(rt) ? .configure : .replace
             case .offline: flavor = .configure
             case .hostDirect: flavor = .upgrade
             }
@@ -89,6 +91,10 @@ final class NodeWizard: ObservableObject {
             .store(in: &bag)
     }
 
+    static func needsBinding(_ rt: AccountRuntime) -> Bool {
+        rt.mode == .fixedNode && (rt.config.proxy == nil || rt.config.proxy?.isPendingBinding == true)
+    }
+
     var isReplace: Bool { if case .replace = kind { return true }; return false }
     private var targetName: String { if case .replace(let rt) = kind { return rt.config.displayName }; return "" }
     /// Title, warning and ready-page buttons: the same derivation docs/ux/matrix/node-sheet.* is generated from.
@@ -103,7 +109,8 @@ final class NodeWizard: ObservableObject {
     }
 
     var spec: NodeSheetSpec {
-        NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase, willRestart: willRestart))
+        NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase,
+                                               willRestart: willRestart, duplicateName: duplicateOf?.config.displayName))
     }
     var title: String { spec.title }
 
@@ -228,26 +235,39 @@ final class NodeWizard: ObservableObject {
         result = nil
         let secret = self.secret
         let runDir = model.store.paths.runDir
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let check = Result {
-                try NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: { step, state in
-                    DispatchQueue.main.async { self?.steps[step.rawValue] = state }
+        checkGeneration += 1
+        let generation = checkGeneration
+        checkTask = Task(priority: .userInitiated) { [weak self] in
+            defer { if self?.checkGeneration == generation { self?.checkTask = nil } }
+            do {
+                let result = try await NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: { [weak self] step, state in
+                    guard let self, self.checkGeneration == generation else { return }
+                    self.steps[step.rawValue] = state
                 })
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch check {
-                case .success(let result):
-                    self.result = result
-                    self.phase = .passed
-                case .failure(let failure as NodeProbeRunner.Failure):
+                guard let self, self.checkGeneration == generation else { return }
+                self.result = result
+                self.phase = .passed
+            } catch {
+                guard let self, self.checkGeneration == generation else { return }
+                if let failure = error as? NodeProbeRunner.Failure {
                     self.steps = NodeCheckReport.states(self.steps, failedAt: failure.step, label: failure.label)
-                    self.phase = .failed(failure.message)
-                case .failure(let error):
-                    self.phase = .failed(error.localizedDescription)
                 }
+                self.phase = .failed(error.localizedDescription)
             }
         }
+    }
+
+    func cancelCheck() {
+        checkGeneration += 1
+        checkTask?.cancel()
+        checkTask = nil
+    }
+
+    func returnToEdit() {
+        cancelCheck()
+        result = nil
+        phase = .edit
+        refreshDial()
     }
 
     /// 先用本机网络: no node, no secret; boots right away, then the same 「已就绪」 page as a fixed node.
@@ -269,7 +289,7 @@ final class NodeWizard: ObservableObject {
                 }
                 model.sheet = nil
                 // A restart reports its outcome after the binding and guest startup settle.
-                if !restarts { model.showToast("已切换节点") }
+                if !restarts { model.showToast(flavor == .replace ? "已切换节点" : "已绑定固定节点") }
             } catch {
                 phase = .failed("保存失败：\(error)")
             }
@@ -323,20 +343,29 @@ final class NodeWizard: ObservableObject {
 }
 
 struct NodeSheet: View {
-    @EnvironmentObject var model: AppModel
     @StateObject var wizard: NodeWizard
 
     var body: some View {
-        CCSheet(wizard.title, closeDisabled: isBuilding, dismissDisabled: isBuilding, onClose: { model.sheet = nil }) {
-            content
+        let page = NodeSheetPage(wizard: wizard)
+        let footerHasCancel = wizard.phase == .checking
+        CCSheet(wizard.title, closeDisabled: page.isBuilding, closeBindsEscape: !footerHasCancel,
+                dismissDisabled: page.isBuilding, onClose: { wizard.model.sheet = nil }) {
+            page.content
         } footer: {
-            footer
+            page.footer
         }
+        .onDisappear { wizard.cancelCheck() }
     }
+}
 
-    private var isBuilding: Bool { if case .building = wizard.phase { return true }; return false }
+@MainActor
+struct NodeSheetPage {
+    @ObservedObject var wizard: NodeWizard
+    private var model: AppModel { wizard.model }
 
-    @ViewBuilder private var content: some View {
+    var isBuilding: Bool { if case .building = wizard.phase { return true }; return false }
+
+    @ViewBuilder var content: some View {
         switch wizard.phase {
         case .edit:
             if wizard.flavor == .new {
@@ -393,13 +422,11 @@ struct NodeSheet: View {
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            if let dup = wizard.duplicateOf { NoteBox(tone: .amber, text: Self.duplicateNote(dup.config.displayName)) }
+            if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: note) }
             if let err = wizard.validationError, !wizard.exit.isEmpty, !isDialFailure, err != wizard.nameError {
                 Text(err).font(.system(size: 12)).foregroundStyle(Palette.red)
             }
     }
-
-    static func duplicateNote(_ name: String) -> String { "与「\(name)」IP 相同" }
 
     private var isDialFailure: Bool { if case .failed = wizard.dial { return true }; return false }
 
@@ -411,38 +438,31 @@ struct NodeSheet: View {
             if case .passed = wizard.phase, let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
             }
-            if case .passed = wizard.phase, let dup = wizard.duplicateOf {
-                NoteBox(tone: .amber, text: Self.duplicateNote(dup.config.displayName))
+            if let note = wizard.spec.duplicateNote {
+                NoteBox(tone: .amber, text: note)
             }
     }
 
-    @ViewBuilder private var footer: some View {
+    @ViewBuilder var footer: some View {
         switch wizard.phase {
         case .edit where wizard.createsWithoutNode:
-            if wizard.flavor == .new {
-                // Interim spot until the header's 恢复备份 (Direction B, docs/ux/README.md §7).
-                Button("从备份恢复…") { model.sheet = .restoreBackup }
-                    .buttonStyle(.ccLink)
-                    .disabled(!model.canCreateAccount)
-            }
             Spacer()
             Button("创建") { wizard.createWithoutNode() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.nameError != nil || !model.canCreateAccount)
                 .keyboardShortcut(.defaultAction)
         case .edit:
-            if wizard.flavor == .new {
-                // Interim spot until the header's 恢复备份 (Direction B, docs/ux/README.md §7).
-                Button("从备份恢复…") { model.sheet = .restoreBackup }
-                    .buttonStyle(.ccLink)
-                    .disabled(!model.canCreateAccount)
-            }
             Spacer()
-            Button(wizard.duplicateOf != nil ? "仍然检测" : "检测") { wizard.runCheck() }
+            Button(wizard.spec.checkTitle ?? "检测") { wizard.runCheck() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount))
                 .keyboardShortcut(.defaultAction)
-        case .checking, .building:
+        case .checking:
+            Spacer()
+            if let title = wizard.spec.secondaryTitle {
+                Button(title) { wizard.returnToEdit() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            }
+        case .building:
             Spacer()
         case .failed(let msg) where msg.hasPrefix("已创建"):
             // The account exists already (only its first boot failed): going back would create a second one.
@@ -450,9 +470,12 @@ struct NodeSheet: View {
             Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .failed:
             Spacer()
-            Button("返回") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            Button("返回") { wizard.returnToEdit() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .passed:
             Spacer()
+            if let title = wizard.spec.secondaryTitle {
+                Button(title) { wizard.returnToEdit() }.buttonStyle(.cc)
+            }
             if let title = wizard.spec.applyTitle {
                 Button(title) { wizard.apply() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
                     .disabled(!wizard.canApplyNodeBinding)

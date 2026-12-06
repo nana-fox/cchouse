@@ -18,7 +18,7 @@ enum SheetLayout {
 ///
 /// Esc: the × holds `.cancelAction` unless the footer has its own 取消 (`closeBindsEscape: false`),
 /// which then holds it, so a sheet always answers Esc exactly once.
-struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
+struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View {
     static var standardWidth: CGFloat { SheetLayout.standardWidth }
 
     let title: String
@@ -30,7 +30,8 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
     private let hasFooter: Bool
     private let content: Content
     private let footer: Footer
-    private let accessory: Accessory
+    private let leadingAccessory: Leading
+    private let trailingAccessory: Trailing
 
     @State private var headerHeight: CGFloat = 0
     @State private var bodyHeight: CGFloat = 0
@@ -41,7 +42,7 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
     init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
          bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer,
-         @ViewBuilder trailingAccessory: () -> Accessory) {
+         @ViewBuilder leadingAccessory: () -> Leading, @ViewBuilder trailingAccessory: () -> Trailing) {
         self.title = title
         self.closeDisabled = closeDisabled
         self.closeBindsEscape = closeBindsEscape
@@ -51,7 +52,8 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
         self.hasFooter = Footer.self != EmptyView.self
         self.content = content()
         self.footer = footer()
-        self.accessory = trailingAccessory()
+        self.leadingAccessory = leadingAccessory()
+        self.trailingAccessory = trailingAccessory()
     }
 
     var body: some View {
@@ -93,13 +95,14 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
 
     private var header: some View {
         HStack(spacing: 8) {
+            leadingAccessory
             Text(title)
                 .font(.system(size: 16, weight: .semibold))
                 .tracking(-0.2)
                 .foregroundStyle(Palette.ink)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            accessory
+            trailingAccessory
             closeButton
         }
         .padding(.leading, SheetLayout.horizontalPadding).padding(.trailing, 16)
@@ -122,22 +125,22 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
     }
 }
 
-extension CCSheet where Accessory == EmptyView {
+extension CCSheet where Leading == EmptyView, Trailing == EmptyView {
     init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
          bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
         self.init(title, closeDisabled: closeDisabled, closeBindsEscape: closeBindsEscape, dismissDisabled: dismissDisabled,
                   bodySpacing: bodySpacing, onClose: onClose, content: content, footer: footer,
-                  trailingAccessory: { EmptyView() })
+                  leadingAccessory: { EmptyView() }, trailingAccessory: { EmptyView() })
     }
 }
 
-extension CCSheet where Accessory == EmptyView, Footer == EmptyView {
+extension CCSheet where Leading == EmptyView, Trailing == EmptyView, Footer == EmptyView {
     init(_ title: String, closeDisabled: Bool = false, dismissDisabled: Bool = false, bodySpacing: CGFloat = 14,
          onClose: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.init(title, closeDisabled: closeDisabled, closeBindsEscape: true, dismissDisabled: dismissDisabled,
                   bodySpacing: bodySpacing, onClose: onClose, content: content, footer: { EmptyView() },
-                  trailingAccessory: { EmptyView() })
+                  leadingAccessory: { EmptyView() }, trailingAccessory: { EmptyView() })
     }
 }
 
@@ -342,7 +345,7 @@ struct CCTextField: View {
     }
 
     /// Explicit soft gray: an inherited foreground style would draw the prompt as dark as typed text.
-    private var prompt: Text { Text(placeholder).foregroundStyle(Palette.ink3) }
+    private var prompt: Text { Text(placeholder).foregroundStyle(Color(hex: 0x8F96A3)) }
 
     private var font: Font {
         switch style {

@@ -1,0 +1,148 @@
+[
+  {
+    "id" : "pick-file",
+    "spec" : {
+      "canGoToNew" : true,
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "继续"
+    }
+  },
+  {
+    "id" : "inspecting",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "preview-no-secret",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "恢复",
+      "secondaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "preview-checking",
+    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测中…",
+    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
+    "skipByDefault" : false,
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "恢复",
+      "secondaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "preview-ok",
+    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
+    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
+    "skipByDefault" : false,
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "恢复",
+      "secondaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "preview-failed",
+    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：节点认证失败",
+    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
+    "skipByDefault" : true,
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "恢复",
+      "secondaryTitle" : "返回"
+    }
+  },
+  {
+    "duplicateNote" : "与「已有账号」IP 相同",
+    "id" : "preview-duplicate",
+    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
+    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
+    "skipByDefault" : false,
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "恢复",
+      "secondaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "restoring",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "failed-inspect",
+    "spec" : {
+      "canGoToNew" : true,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "failed-before-create",
+    "spec" : {
+      "canGoToNew" : true,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "failed-after-create",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "前往账号"
+    }
+  },
+  {
+    "id" : "done-pending",
+    "spec" : {
+      "browserNote" : "Google 等站点可能需要重新确认一次登录。",
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "绑定节点"
+    }
+  },
+  {
+    "id" : "done-browser",
+    "spec" : {
+      "browserNote" : "Google 等站点可能需要重新确认一次登录。",
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "打开",
+      "secondaryTitle" : "完成"
+    }
+  },
+  {
+    "id" : "done-claude-only",
+    "spec" : {
+      "canGoToNew" : false,
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "打开",
+      "secondaryTitle" : "完成"
+    }
+  }
+]

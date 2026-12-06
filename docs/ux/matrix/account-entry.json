@@ -1,0 +1,126 @@
+[
+  {
+    "id" : "new-edit",
+    "spec" : {
+      "restoreLink" : "恢复备份",
+      "title" : "新建账号"
+    }
+  },
+  {
+    "id" : "new-checking",
+    "spec" : {
+      "title" : "新建账号"
+    }
+  },
+  {
+    "id" : "new-passed",
+    "spec" : {
+      "title" : "新建账号"
+    }
+  },
+  {
+    "id" : "new-failed",
+    "spec" : {
+      "title" : "新建账号"
+    }
+  },
+  {
+    "id" : "new-building",
+    "spec" : {
+      "title" : "新建账号"
+    }
+  },
+  {
+    "id" : "new-ready",
+    "spec" : {
+      "title" : "新建账号"
+    }
+  },
+  {
+    "id" : "pick-file",
+    "spec" : {
+      "backLabel" : "返回新建账号",
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "inspecting",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "preview-no-secret",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "preview-checking",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "preview-ok",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "preview-failed",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "preview-duplicate",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "restoring",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "failed-inspect",
+    "spec" : {
+      "backLabel" : "返回新建账号",
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "failed-before-create",
+    "spec" : {
+      "backLabel" : "返回新建账号",
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "failed-after-create",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "done-pending",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "done-browser",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  },
+  {
+    "id" : "done-claude-only",
+    "spec" : {
+      "title" : "恢复账号"
+    }
+  }
+]

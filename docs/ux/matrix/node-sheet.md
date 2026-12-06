@@ -2,80 +2,47 @@
 
 由 UXMatrixTests 生成。默认网络模式为 `fixed_node`。选项顺序为 固定节点 → 本机网络 → 离线。
 
-| 用途 | 网络模式 | 阶段 | 会重启 | 标题 | 显示模式选择 | 提示 | 确认按钮 | 完成页主按钮 | 完成页次按钮 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| new | fixed_node | edit | 0 | 新建账号 | 1 | — | — | — | — |
-| new | fixed_node | checking | 0 | 新建账号 | 0 | — | — | — | — |
-| new | fixed_node | failed | 0 | 新建账号 | 0 | — | — | — | — |
-| new | fixed_node | passed | 0 | 新建账号 | 0 | — | 创建 | — | — |
-| new | fixed_node | building | 0 | 新建账号 | 0 | — | — | — | — |
-| new | fixed_node | ready | 0 | 新建账号 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| new | host_direct | edit | 0 | 新建账号 | 1 | — | — | — | — |
-| new | host_direct | checking | 0 | 新建账号 | 0 | — | — | — | — |
-| new | host_direct | failed | 0 | 新建账号 | 0 | — | — | — | — |
-| new | host_direct | passed | 0 | 新建账号 | 0 | — | 创建 | — | — |
-| new | host_direct | building | 0 | 新建账号 | 0 | — | — | — | — |
-| new | host_direct | ready | 0 | 新建账号 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| new | offline | edit | 0 | 新建账号 | 1 | — | — | — | — |
-| new | offline | checking | 0 | 新建账号 | 0 | — | — | — | — |
-| new | offline | failed | 0 | 新建账号 | 0 | — | — | — | — |
-| new | offline | passed | 0 | 新建账号 | 0 | — | 创建 | — | — |
-| new | offline | building | 0 | 新建账号 | 0 | — | — | — | — |
-| new | offline | ready | 0 | 新建账号 | 0 | — | — | 完成 | 添加文件夹… |
-| replace | fixed_node | edit | 0 | 更换节点 | 0 | 更换地区可能触发风控 | — | — | — |
-| replace | fixed_node | checking | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | fixed_node | failed | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | fixed_node | passed | 0 | 更换节点 | 0 | — | 应用 | — | — |
-| replace | fixed_node | building | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | fixed_node | ready | 0 | 更换节点 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| replace | host_direct | edit | 0 | 更换节点 | 0 | 更换地区可能触发风控 | — | — | — |
-| replace | host_direct | checking | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | host_direct | failed | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | host_direct | passed | 0 | 更换节点 | 0 | — | 应用 | — | — |
-| replace | host_direct | building | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | host_direct | ready | 0 | 更换节点 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| replace | offline | edit | 0 | 更换节点 | 0 | 更换地区可能触发风控 | — | — | — |
-| replace | offline | checking | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | offline | failed | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | offline | passed | 0 | 更换节点 | 0 | — | 应用 | — | — |
-| replace | offline | building | 0 | 更换节点 | 0 | — | — | — | — |
-| replace | offline | ready | 0 | 更换节点 | 0 | — | — | 完成 | 添加文件夹… |
-| upgrade | fixed_node | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | — | — | — |
-| upgrade | fixed_node | checking | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | fixed_node | failed | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | fixed_node | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 绑定 | — | — |
-| upgrade | fixed_node | passed | 1 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 重启并绑定 | — | — |
-| upgrade | fixed_node | building | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | fixed_node | ready | 0 | 绑定固定节点 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| upgrade | host_direct | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | — | — | — |
-| upgrade | host_direct | checking | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | host_direct | failed | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | host_direct | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 绑定 | — | — |
-| upgrade | host_direct | passed | 1 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 重启并绑定 | — | — |
-| upgrade | host_direct | building | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | host_direct | ready | 0 | 绑定固定节点 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| upgrade | offline | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | — | — | — |
-| upgrade | offline | checking | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | offline | failed | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | offline | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 绑定 | — | — |
-| upgrade | offline | passed | 1 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 重启并绑定 | — | — |
-| upgrade | offline | building | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| upgrade | offline | ready | 0 | 绑定固定节点 | 0 | — | — | 完成 | 添加文件夹… |
-| configure | fixed_node | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | — | — |
-| configure | fixed_node | checking | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | fixed_node | failed | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | fixed_node | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 绑定 | — | — |
-| configure | fixed_node | building | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | fixed_node | ready | 0 | 绑定固定节点 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| configure | host_direct | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | — | — |
-| configure | host_direct | checking | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | host_direct | failed | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | host_direct | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 绑定 | — | — |
-| configure | host_direct | building | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | host_direct | ready | 0 | 绑定固定节点 | 0 | — | — | 登录 Claude | 添加文件夹… |
-| configure | offline | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | — | — |
-| configure | offline | checking | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | offline | failed | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | offline | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 绑定 | — | — |
-| configure | offline | building | 0 | 绑定固定节点 | 0 | — | — | — | — |
-| configure | offline | ready | 0 | 绑定固定节点 | 0 | — | — | 完成 | 添加文件夹… |
+| 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 标题 | 显示模式选择 | 提示 | 同 IP 提示 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| new | fixed_node | — | edit | 0 | 新建账号 | 1 | — | — | 检测 | — | — | — | — |
+| new | fixed_node | — | edit | 0 | 新建账号 | 1 | — | 与「已有账号」IP 相同 | 仍然检测 | — | — | — | — |
+| new | fixed_node | — | checking | 0 | 新建账号 | 0 | — | — | — | — | 取消 | — | — |
+| new | fixed_node | — | failed | 0 | 新建账号 | 0 | — | — | — | — | — | — | — |
+| new | fixed_node | — | passed | 0 | 新建账号 | 0 | — | — | — | 创建 | 返回 | — | — |
+| new | fixed_node | — | passed | 0 | 新建账号 | 0 | — | 与「已有账号」IP 相同 | — | 创建 | 返回 | — | — |
+| new | fixed_node | — | building | 0 | 新建账号 | 0 | — | — | — | — | — | — | — |
+| new | fixed_node | — | ready | 0 | 新建账号 | 0 | — | — | — | — | — | 登录 Claude | 添加文件夹… |
+| new | host_direct | — | edit | 0 | 新建账号 | 1 | — | — | — | — | — | — | — |
+| new | host_direct | — | failed | 0 | 新建账号 | 0 | — | — | — | — | — | — | — |
+| new | host_direct | — | building | 0 | 新建账号 | 0 | — | — | — | — | — | — | — |
+| new | host_direct | — | ready | 0 | 新建账号 | 0 | — | — | — | — | — | 登录 Claude | 添加文件夹… |
+| new | offline | — | edit | 0 | 新建账号 | 1 | — | — | — | — | — | — | — |
+| new | offline | — | failed | 0 | 新建账号 | 0 | — | — | — | — | — | — | — |
+| new | offline | — | building | 0 | 新建账号 | 0 | — | — | — | — | — | — | — |
+| new | offline | — | ready | 0 | 新建账号 | 0 | — | — | — | — | — | 完成 | 添加文件夹… |
+| replace | fixed_node | fixed_node | edit | 0 | 更换节点 | 0 | 更换地区可能触发风控 | — | 检测 | — | — | — | — |
+| replace | fixed_node | fixed_node | edit | 0 | 更换节点 | 0 | 更换地区可能触发风控 | 与「已有账号」IP 相同 | 仍然检测 | — | — | — | — |
+| replace | fixed_node | fixed_node | checking | 0 | 更换节点 | 0 | — | — | — | — | 取消 | — | — |
+| replace | fixed_node | fixed_node | failed | 0 | 更换节点 | 0 | — | — | — | — | — | — | — |
+| replace | fixed_node | fixed_node | passed | 0 | 更换节点 | 0 | — | — | — | 应用 | 返回 | — | — |
+| replace | fixed_node | fixed_node | passed | 0 | 更换节点 | 0 | — | 与「已有账号」IP 相同 | — | 应用 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | — | 检测 | — | — | — | — |
+| upgrade | fixed_node | host_direct | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 与「已有账号」IP 相同 | 仍然检测 | — | — | — | — |
+| upgrade | fixed_node | host_direct | checking | 0 | 绑定固定节点 | 0 | — | — | — | — | 取消 | — | — |
+| upgrade | fixed_node | host_direct | failed | 0 | 绑定固定节点 | 0 | — | — | — | — | — | — | — |
+| upgrade | fixed_node | host_direct | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | — | — | 绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 与「已有账号」IP 相同 | — | 绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 1 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | — | — | 重启并绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 1 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回本机网络。 | 与「已有账号」IP 相同 | — | 重启并绑定 | 返回 | — | — |
+| configure | fixed_node | offline | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | 检测 | — | — | — | — |
+| configure | fixed_node | offline | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 与「已有账号」IP 相同 | 仍然检测 | — | — | — | — |
+| configure | fixed_node | offline | checking | 0 | 绑定固定节点 | 0 | — | — | — | — | 取消 | — | — |
+| configure | fixed_node | offline | failed | 0 | 绑定固定节点 | 0 | — | — | — | — | — | — | — |
+| configure | fixed_node | offline | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | — | 绑定 | 返回 | — | — |
+| configure | fixed_node | offline | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 与「已有账号」IP 相同 | — | 绑定 | 返回 | — | — |
+| pending-fixed-node | fixed_node | fixed_node | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | 检测 | — | — | — | — |
+| pending-fixed-node | fixed_node | fixed_node | edit | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 与「已有账号」IP 相同 | 仍然检测 | — | — | — | — |
+| pending-fixed-node | fixed_node | fixed_node | checking | 0 | 绑定固定节点 | 0 | — | — | — | — | 取消 | — | — |
+| pending-fixed-node | fixed_node | fixed_node | failed | 0 | 绑定固定节点 | 0 | — | — | — | — | — | — | — |
+| pending-fixed-node | fixed_node | fixed_node | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | — | — | 绑定 | 返回 | — | — |
+| pending-fixed-node | fixed_node | fixed_node | passed | 0 | 绑定固定节点 | 0 | 绑定后单向锁定，无法切回离线或本机网络。 | 与「已有账号」IP 相同 | — | 绑定 | 返回 | — | — |

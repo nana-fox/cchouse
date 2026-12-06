@@ -5,6 +5,7 @@ struct NodeSheetSnapshot {
     let netMode: NetworkMode
     let phase: NodeWizard.Phase
     var willRestart = false
+    var duplicateName: String? = nil
 }
 
 struct NodeSheetSpec: Equatable, Encodable {
@@ -27,6 +28,11 @@ struct NodeSheetSpec: Equatable, Encodable {
     let readyPrimaryTitle: String?
     let readySecondaryTitle: String?
     var applyTitle: String? = nil
+    var checkTitle: String? = nil
+    var secondaryTitle: String? = nil
+    var duplicateNote: String? = nil
+
+    static func duplicateNote(_ name: String) -> String { "与「\(name)」IP 相同" }
 
     static func derive(_ snapshot: NodeSheetSnapshot) -> Self {
         let title: String
@@ -46,10 +52,14 @@ struct NodeSheetSpec: Equatable, Encodable {
             warning = "绑定后单向锁定，无法切回离线或本机网络。"
         }
 
+        let duplicate = snapshot.duplicateName.map(duplicateNote)
         switch snapshot.phase {
         case .edit:
+            let checksNode = snapshot.flavor != .new || snapshot.netMode == .fixedNode
             return Self(title: title, showModePicker: snapshot.flavor == .new, warning: warning,
-                        readyPrimaryTitle: nil, readySecondaryTitle: nil)
+                        readyPrimaryTitle: nil, readySecondaryTitle: nil,
+                        checkTitle: checksNode ? (duplicate == nil ? "检测" : "仍然检测") : nil,
+                        duplicateNote: checksNode ? duplicate : nil)
         case .ready:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: snapshot.netMode == .offline ? "完成" : "登录 Claude",
@@ -63,8 +73,12 @@ struct NodeSheetSpec: Equatable, Encodable {
                 action = snapshot.flavor == .new ? "创建" : "应用"
             }
             return Self(title: title, showModePicker: false, warning: bindsExisting ? warning : nil,
-                        readyPrimaryTitle: nil, readySecondaryTitle: nil, applyTitle: action)
-        case .checking, .failed, .building:
+                        readyPrimaryTitle: nil, readySecondaryTitle: nil, applyTitle: action,
+                        secondaryTitle: "返回", duplicateNote: duplicate)
+        case .checking:
+            return Self(title: title, showModePicker: false, warning: nil,
+                        readyPrimaryTitle: nil, readySecondaryTitle: nil, secondaryTitle: "取消")
+        case .failed, .building:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil)
         }

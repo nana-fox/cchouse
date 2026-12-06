@@ -248,7 +248,7 @@ struct NodeCard: View {
                 Text(pending ? "未配置" : (probe.map { Fmt.relative($0.checkedAt) } ?? "未检测"))
                     .font(.system(size: 12)).foregroundStyle(Palette.ink3)
                 if !pending, rt.phase == .online { NodeProbeButton(rt: rt) }
-                Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                Button(NodeWizard.needsBinding(rt) ? "绑定节点" : "更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
                     .gated(.network, by: rt.overview)
             }
         } content: {

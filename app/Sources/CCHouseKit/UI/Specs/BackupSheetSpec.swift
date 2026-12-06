@@ -1,0 +1,60 @@
+enum AccountEntryMode {
+    case new, restore
+}
+
+struct AccountEntrySpec: Encodable {
+    let title: String
+    let restoreLink: String?
+    let backLabel: String?
+
+    static func derive(mode: AccountEntryMode, nodePhase: NodeWizard.Phase, restore: RestoreSheetSpec) -> Self {
+        switch mode {
+        case .new:
+            return .init(title: "新建账号", restoreLink: nodePhase == .edit ? "恢复备份" : nil, backLabel: nil)
+        case .restore:
+            return .init(title: "恢复账号", restoreLink: nil, backLabel: restore.canGoToNew ? "返回新建账号" : nil)
+        }
+    }
+}
+
+struct RestoreSheetSpec: Encodable {
+    static let skipBackupNodeTitle = "不使用备份中的节点（恢复后重新绑定）"
+    let primaryTitle: String?
+    var secondaryTitle: String? = nil
+    var hasCancel = false
+    var isWorking = false
+    var canGoToNew = false
+    var browserNote: String? = nil
+
+    static func derive(phase: RestoreFlow.Phase, pendingNode: Bool = false) -> Self {
+        switch phase {
+        case .pickFile: return .init(primaryTitle: "继续", hasCancel: true, canGoToNew: true)
+        case .inspecting, .restoring: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
+        case .preview: return .init(primaryTitle: "恢复", secondaryTitle: "返回")
+        case .failed: return .init(primaryTitle: "返回", canGoToNew: true)
+        case .createdIncomplete: return .init(primaryTitle: "前往账号")
+        case .ready(_, let restoredBrowser):
+            return .init(primaryTitle: pendingNode ? "绑定节点" : "打开", secondaryTitle: pendingNode ? nil : "完成",
+                         browserNote: restoredBrowser ? "Google 等站点可能需要重新确认一次登录。" : nil)
+        }
+    }
+}
+
+struct ExportSheetSpec: Encodable {
+    let primaryTitle: String?
+    var secondaryTitle: String? = nil
+    var hasCancel = false
+    var isWorking = false
+    var refusal: String? = nil
+
+    static func derive(phase: ExportBackupSheet.Phase, lifecycleRefusal: String?, stopping: Bool) -> Self {
+        switch phase {
+        case .form:
+            return .init(primaryTitle: "导出…", hasCancel: true,
+                         refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil))
+        case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
+        case .failed: return .init(primaryTitle: "返回")
+        case .done: return .init(primaryTitle: "完成", secondaryTitle: "在访达中显示")
+        }
+    }
+}

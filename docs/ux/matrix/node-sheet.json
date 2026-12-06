@@ -16,8 +16,108 @@
   ],
   "rows" : [
     {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "检测",
+        "showModePicker" : true,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : true,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "仍然检测",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "showModePicker" : true,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "checking",
+      "spec" : {
+        "secondaryTitle" : "取消",
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "failed",
+      "spec" : {
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "创建",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : true,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "创建",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "building",
+      "spec" : {
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "netMode" : "fixed_node",
+      "phase" : "ready",
+      "spec" : {
+        "readyPrimaryTitle" : "登录 Claude",
+        "readySecondaryTitle" : "添加文件夹…",
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "netMode" : "host_direct",
       "phase" : "edit",
       "spec" : {
         "showModePicker" : true,
@@ -26,79 +126,7 @@
       "willRestart" : false
     },
     {
-      "flavor" : "new",
-      "netMode" : "fixed_node",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "new",
-      "netMode" : "fixed_node",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "new",
-      "netMode" : "fixed_node",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "创建",
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "new",
-      "netMode" : "fixed_node",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "new",
-      "netMode" : "fixed_node",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "new",
-      "netMode" : "host_direct",
-      "phase" : "edit",
-      "spec" : {
-        "showModePicker" : true,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "new",
-      "netMode" : "host_direct",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "host_direct",
       "phase" : "failed",
@@ -109,17 +137,7 @@
       "willRestart" : false
     },
     {
-      "flavor" : "new",
-      "netMode" : "host_direct",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "创建",
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "host_direct",
       "phase" : "building",
@@ -130,6 +148,7 @@
       "willRestart" : false
     },
     {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "host_direct",
       "phase" : "ready",
@@ -142,6 +161,7 @@
       "willRestart" : false
     },
     {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "offline",
       "phase" : "edit",
@@ -152,16 +172,7 @@
       "willRestart" : false
     },
     {
-      "flavor" : "new",
-      "netMode" : "offline",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "offline",
       "phase" : "failed",
@@ -172,17 +183,7 @@
       "willRestart" : false
     },
     {
-      "flavor" : "new",
-      "netMode" : "offline",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "创建",
-        "showModePicker" : false,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "offline",
       "phase" : "building",
@@ -193,6 +194,7 @@
       "willRestart" : false
     },
     {
+      "duplicateIP" : false,
       "flavor" : "new",
       "netMode" : "offline",
       "phase" : "ready",
@@ -205,10 +207,13 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
       "flavor" : "replace",
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
+        "checkTitle" : "检测",
         "showModePicker" : false,
         "title" : "更换节点",
         "warning" : "更换地区可能触发风控"
@@ -216,63 +221,14 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : true,
       "flavor" : "replace",
       "netMode" : "fixed_node",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "应用",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "host_direct",
       "phase" : "edit",
       "spec" : {
+        "checkTitle" : "仍然检测",
+        "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
         "title" : "更换节点",
         "warning" : "更换地区可能触发风控"
@@ -280,18 +236,23 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
       "flavor" : "replace",
-      "netMode" : "host_direct",
+      "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
+        "secondaryTitle" : "取消",
         "showModePicker" : false,
         "title" : "更换节点"
       },
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
       "flavor" : "replace",
-      "netMode" : "host_direct",
+      "netMode" : "fixed_node",
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
@@ -300,107 +261,42 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
       "flavor" : "replace",
-      "netMode" : "host_direct",
+      "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "应用",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "更换节点"
       },
       "willRestart" : false
     },
     {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : true,
       "flavor" : "replace",
-      "netMode" : "host_direct",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "host_direct",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "offline",
-      "phase" : "edit",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点",
-        "warning" : "更换地区可能触发风控"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "offline",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "offline",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "offline",
+      "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "应用",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "更换节点"
       },
       "willRestart" : false
     },
     {
-      "flavor" : "replace",
-      "netMode" : "offline",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "replace",
-      "netMode" : "offline",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "完成",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
       "flavor" : "upgrade",
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
+        "checkTitle" : "检测",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回本机网络。"
@@ -408,16 +304,36 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "host_direct",
+      "duplicateIP" : true,
+      "flavor" : "upgrade",
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "仍然检测",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "showModePicker" : false,
+        "title" : "绑定固定节点",
+        "warning" : "绑定后单向锁定，无法切回本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
       "flavor" : "upgrade",
       "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
+        "secondaryTitle" : "取消",
         "showModePicker" : false,
         "title" : "绑定固定节点"
       },
       "willRestart" : false
     },
     {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
       "flavor" : "upgrade",
       "netMode" : "fixed_node",
       "phase" : "failed",
@@ -428,11 +344,14 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
       "flavor" : "upgrade",
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "绑定",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回本机网络。"
@@ -440,11 +359,30 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "host_direct",
+      "duplicateIP" : true,
+      "flavor" : "upgrade",
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "绑定",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "绑定固定节点",
+        "warning" : "绑定后单向锁定，无法切回本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
       "flavor" : "upgrade",
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "重启并绑定",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回本机网络。"
@@ -452,76 +390,15 @@
       "willRestart" : true
     },
     {
+      "accountMode" : "host_direct",
+      "duplicateIP" : true,
       "flavor" : "upgrade",
       "netMode" : "fixed_node",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "fixed_node",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
-      "phase" : "edit",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "绑定",
-        "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "重启并绑定",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回本机网络。"
@@ -529,109 +406,13 @@
       "willRestart" : true
     },
     {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "host_direct",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "edit",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "绑定",
-        "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "重启并绑定",
-        "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
-      },
-      "willRestart" : true
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "upgrade",
-      "netMode" : "offline",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "完成",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
+      "accountMode" : "offline",
+      "duplicateIP" : false,
       "flavor" : "configure",
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
+        "checkTitle" : "检测",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
@@ -639,16 +420,36 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "offline",
+      "duplicateIP" : true,
+      "flavor" : "configure",
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "仍然检测",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "showModePicker" : false,
+        "title" : "绑定固定节点",
+        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "offline",
+      "duplicateIP" : false,
       "flavor" : "configure",
       "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
+        "secondaryTitle" : "取消",
         "showModePicker" : false,
         "title" : "绑定固定节点"
       },
       "willRestart" : false
     },
     {
+      "accountMode" : "offline",
+      "duplicateIP" : false,
       "flavor" : "configure",
       "netMode" : "fixed_node",
       "phase" : "failed",
@@ -659,11 +460,14 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "offline",
+      "duplicateIP" : false,
       "flavor" : "configure",
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "绑定",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
@@ -671,32 +475,29 @@
       "willRestart" : false
     },
     {
+      "accountMode" : "offline",
+      "duplicateIP" : true,
       "flavor" : "configure",
       "netMode" : "fixed_node",
-      "phase" : "building",
+      "phase" : "passed",
       "spec" : {
+        "applyTitle" : "绑定",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定固定节点",
+        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
       },
       "willRestart" : false
     },
     {
-      "flavor" : "configure",
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "pending-fixed-node",
       "netMode" : "fixed_node",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "host_direct",
       "phase" : "edit",
       "spec" : {
+        "checkTitle" : "检测",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
@@ -704,18 +505,38 @@
       "willRestart" : false
     },
     {
-      "flavor" : "configure",
-      "netMode" : "host_direct",
+      "accountMode" : "fixed_node",
+      "duplicateIP" : true,
+      "flavor" : "pending-fixed-node",
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "仍然检测",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "showModePicker" : false,
+        "title" : "绑定固定节点",
+        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "pending-fixed-node",
+      "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
+        "secondaryTitle" : "取消",
         "showModePicker" : false,
         "title" : "绑定固定节点"
       },
       "willRestart" : false
     },
     {
-      "flavor" : "configure",
-      "netMode" : "host_direct",
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "pending-fixed-node",
+      "netMode" : "fixed_node",
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
@@ -724,11 +545,14 @@
       "willRestart" : false
     },
     {
-      "flavor" : "configure",
-      "netMode" : "host_direct",
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "pending-fixed-node",
+      "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "绑定",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
@@ -736,89 +560,18 @@
       "willRestart" : false
     },
     {
-      "flavor" : "configure",
-      "netMode" : "host_direct",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "host_direct",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "登录 Claude",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "offline",
-      "phase" : "edit",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "offline",
-      "phase" : "checking",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "offline",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "offline",
+      "accountMode" : "fixed_node",
+      "duplicateIP" : true,
+      "flavor" : "pending-fixed-node",
+      "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "绑定",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "绑定固定节点",
         "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "offline",
-      "phase" : "building",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "flavor" : "configure",
-      "netMode" : "offline",
-      "phase" : "ready",
-      "spec" : {
-        "readyPrimaryTitle" : "完成",
-        "readySecondaryTitle" : "添加文件夹…",
-        "showModePicker" : false,
-        "title" : "绑定固定节点"
       },
       "willRestart" : false
     }
