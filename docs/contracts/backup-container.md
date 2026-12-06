@@ -1,0 +1,67 @@
+# 单账号备份容器 `CCHBK01`
+
+`.cchbackup` 封装单个账号的配置，以及可选的代理凭据、Claude Code 状态和 Chromium 状态。宿主由 `BackupContainer` 读写容器，由 `AccountBackupCoordinator` 编排导出与恢复。客机由 `LogicalStateScripts` 生成和安装逻辑态归档。
+
+## 文件结构与密钥派生
+
+文件依次包含 8 字节魔数 `CCHBK01\0`、4 字节大端头部长度、UTF-8 JSON 头部和加密分块。头部长度为 1 至 65,536 字节。头部字段为 `format_version`（当前为 `1`）、`created_at`（ISO 8601）、`kdf`、`cipher` 和 `chunk_size`。成功认证并校验载荷后，`BackupContainer.Opened.createdAt` 返回头部时间。
+
+- 口令以 NFC 规范化后按 UTF-8 编码。导出口令最少 8 个字符。应用生成的恢复口令由安全随机源提供 120 位熵，显示为 6 组各 4 个 Crockford Base32 字符。
+- `kdf.alg` 为 `pbkdf2-hmac-sha256`。`kdf.salt_b64` 是每份备份独立生成的 32 字节随机盐的 Base64 编码。`kdf.iterations` 默认 600,000，允许 600,000 至 10,000,000。PBKDF2 输出 32 字节主密钥。
+- `headerHash` 为魔数、头部长度与原始 JSON 字节拼接后的 SHA-256。HKDF-SHA256 以主密钥为输入、`headerHash` 为盐、UTF-8 `cchouse-backup-v1` 为 `info`，派生 32 字节内容密钥。
+- `cipher` 为 `aes-256-gcm-chunked`。每帧为 4 字节大端明文长度、等长密文、16 字节认证标签。`chunk_size` 默认 1 MiB，允许 64 KiB 至 4 MiB。每个非末帧的明文恰为 `chunk_size`，末帧较短。明文总长恰为整块倍数时，写入一个长度为零的认证末帧。
+- 块序号从 0 开始。每帧 nonce 是 4 字节零值接 8 字节大端块序号。AAD 依次为 `headerHash`、8 字节大端块序号和 1 字节末帧标记（`0` 或 `1`）。读取端根据文件是否还有后续字节确定末帧，用认证和帧长度检查拒绝截断、重排与尾随数据。认证失败统一报 `corruptOrWrongPassphrase`。
+
+导出将加密流写入权限为 `0600` 的同目录临时文件，完成后 `fsync` 并原子换名。默认明文总量上限为 2 GiB，包含 TLV 开销。单条记录上限为 1 GiB，JSON 记录另限 1 MiB。
+
+## 加密载荷
+
+每条 TLV 记录由 1 字节标签、4 字节大端值长度和对应字节数的值组成，可跨加密分块。写入按标签顺序进行。读取要求恰有一条 manifest，拒绝未知或重复标签及不完整记录。
+
+| 标签 | 内容 | 条件 |
+| --- | --- | --- |
+| `0x01` | `manifest.json` | 必须。包含 `format_version`、`source`、`account` 和 `contents` |
+| `0x02` | `ProxySecret` JSON（`exit`、可选 `front`） | 可选，仅固定节点账号允许携带 |
+| `0x03` | `claude-home.tgz` | 可选，Claude Code 逻辑态 |
+| `0x04` | `chromium-profile.tgz` | 可选，Chromium 逻辑态 |
+
+`source` 记录来源 App 版本和可用的 Chromium 版本及主版本。`account` 记录建议 ID、显示名、CPU、内存、网络模式、固定节点锁、剪贴板偏好和共享目录名。`contents` 中的存在标志须与实际标签匹配，每个归档须有对应的小写十六进制 SHA-256，读取时校验归档字节。
+
+## 客机白名单与一致性
+
+**Claude Code**以客机用户家目录为根，导出 `.claude.json` 和 `.claude/` 中的普通文件及目录，包括 `.claude/.credentials.json`。复制时跳过树内符号链接和特殊文件，检查关键根路径及凭据文件的类型。两份凭据相关 JSON 存在时必须非空且可解析，导出检查失败后重新复制并重试一次，恢复在安装前再次校验。
+
+**Chromium**以 `~/.config/chromium/` 为根，导出下列项目。
+
+| 类型 | 路径 |
+| --- | --- |
+| SQLite | `Default/Network/Cookies`、`Default/Cookies`、`Default/Login Data`、`Default/Login Data For Account`、`Default/Web Data` |
+| 独立文件 | `Local State`、`Default/Preferences`、`Default/Secure Preferences`、`Default/Bookmarks` |
+| 目录及内容 | `Default/Local Storage`、`Default/Session Storage`、`Default/IndexedDB`、`Default/Extension State`、`Default/Local Extension Settings`、`Default/Extensions` |
+
+Chromium 暂停租约覆盖客机导出或恢复阶段。导出对非空 SQLite 库执行 `VACUUM INTO` 并对副本执行 `PRAGMA quick_check`。Cookies 的 `encrypted_value` 或 Login Data 的 `password_value` 以 `v11` 开头时拒绝导出。客机 Chromium 使用 `--password-store=basic`。恢复安装前对暂存的 SQLite 库再次执行 `PRAGMA quick_check`。浏览器恢复会比对备份来源和已知的目标底包或运行中客机的 Chromium 主版本，目标主版本较低时可只恢复 Claude Code 与配置。
+
+恢复按白名单提取到客机私有目录，仅接受普通文件和目录，拒绝绝对路径、`..` 路径段、链接和设备等特殊类型。Chromium 可接受 `Default`、`Default/Network` 及其子目录结构，其中普通文件仍须匹配表中路径。`SingletonLock`、`SingletonSocket`、`SingletonCookie`、`RunningChromeVersion` 和 `lockfile` 这些名称一律拒绝。每个归档默认限 2 GiB 解压文件内容和 50,000 个成员。修改白名单时应同步调整导出与恢复两端及其放行和拒绝测试。
+
+## 客机退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 客机脚本成功 |
+| `3` | 导出未找到逻辑态。宿主可继续生成仅含配置及可选代理凭据的备份 |
+| `4` | 源路径或安装目标存在符号链接或异常类型 |
+| `5` | 复制、JSON、凭据文件或 SQLite 完整性校验失败，或 Chromium 安装失败 |
+| `6` | 恢复归档不可读、包含非白名单路径或类型，或没有可恢复的归档 |
+| `7` | 导出发现不可迁移的 Chromium `v11` 密钥环数据 |
+| `8` | 恢复归档超出解压大小或成员数上限 |
+
+## 隐私与隔离
+
+- 明文头部只含容器参数和创建时间。Manifest 位于密文中，不包含宿主绝对路径、设备或 inode、MAC、machine ID、探活 IP 或地区、代理凭据。恢复生成新虚拟硬件身份，共享目录需在目标机重新授权。
+- 导出从宿主凭据存储读取代理凭据。恢复前，解密后的凭据仅在宿主内存中传递，建号时可写入宿主凭据存储。客机传输挂载只包含逻辑态归档，恢复时以只读挂载供离线临时客机读取。导出未运行的账号时也以离线模式临时启动。暂存的权限与生命周期见 [存储布局](storage-layout.md)。
+- 节点预览按配置 `endpoint_label` 使用协议和 `host:port`。完整链接、用户名、密码、UUID 和私钥禁止进入预览、日志或客机。恢复前可在宿主通过临时 Xray 探活，探活结果仅可作为已绑定账号的 `last_probe` 写入本机配置。跳过备份节点时，恢复创建保留 `.fixed-node-locked` 的待绑定账号，正常开机在绑定前拒绝执行。
+- 备份口令不持久化。复制时写入 `org.nspasteboard.TransientType` 和 `com.cchouse.backup-passphrase`，同步至客机时跳过带私有标记的剪贴板条目。默认 60 秒到期后仅清理仍持有原标记且 `changeCount` 等于写入时记录值的剪贴板。
+
+## 版本演进
+
+头部和 manifest 均使用 `format_version = 1`。添加不影响安全判定的可选 manifest JSON 键时继续使用 v1，旧读取端忽略未知 JSON 键。增加 TLV 标签或更换 KDF、AEAD 或分块契约时发布 v2，并在新读取端保留 v1 读取能力。v2 头部需保留旧端可解码的版本字段及头部结构，让 v1 读取端用 `unsupportedVersion` 提示升级。

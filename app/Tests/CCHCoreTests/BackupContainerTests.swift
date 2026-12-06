@@ -91,6 +91,12 @@ final class BackupContainerTests: XCTestCase {
         let resourceValues = try stagingDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
 
+        let file = try Data(contentsOf: backupURL)
+        let headerSize = file[8..<12].reduce(0) { ($0 << 8) | Int($1) }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let header = try decoder.decode(BackupContainer.Header.self, from: file[12..<(12 + headerSize)])
+        XCTAssertEqual(opened.createdAt, header.createdAt)
         XCTAssertEqual(opened.secret, secret)
         XCTAssertEqual(opened.manifest.account.suggestedID, AccountID("work-01")!)
         XCTAssertEqual(opened.manifest.account.sharedFolderNames, ["demo-repo"])

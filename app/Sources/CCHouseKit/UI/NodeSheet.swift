@@ -1,6 +1,5 @@
 import AppKit
 import CCHCore
-import CCHGateway
 import Combine
 import SwiftUI
 
@@ -174,7 +173,7 @@ final class NodeWizard: ObservableObject {
         let ip = result?.ip ?? (try? NodeURI.parse(exit).get())?.ipv4Host
         guard let ip else { return nil }
         let me: AccountID? = { if case .replace(let rt) = kind { return rt.id }; return nil }()
-        return model.runtimes.first { $0.id != me && $0.config.lastProbe?.ip == ip }
+        return AccountBackupCoordinator.duplicateExitIP(ip, in: model.runtimes, excluding: me)
     }
 
     private var trimmedExit: String { exit.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -222,30 +221,6 @@ final class NodeWizard: ObservableObject {
 
     func retryDial() { resolveGen += 1; dial = .notNeeded; refreshDial() }
 
-    nonisolated static func probe(for proxy: ProxyProbe.Endpoint) -> ProxyProbe {
-        ProxyProbe(proxy: proxy, timeout: 15)
-    }
-
-    nonisolated static func checkConnectivity(probe: ProxyProbe, helper: URL?,
-                                              xrayDiagnostics: () -> [String] = { [] }) throws -> ProxyProbe.Result {
-        do {
-            return try probe.exitIP(helper: helper)
-        } catch let error as ProxyProbe.ProbeError {
-            guard case .nethelper(let failure) = error, failure.code == "upstream_connect_failed" else { throw error }
-            // Xray may have identified a TLS failure hidden behind a closed SOCKS stream.
-            let classified = NodeCheckReport.refine(error, xrayFailures: xrayDiagnostics())
-            guard classified as? ProxyProbe.ProbeError == error else { throw classified }
-            return try probe.exitIP(helper: helper)
-        }
-    }
-
-    /// Runs the 3 checks through the node itself (temporary Xray child, every protocol). Never direct.
-    /// 1. 连通: `cch-nethelper probe-exit` — a complete, certificate-verified TLS session through
-    ///    the whole chain (Xray CONNECT success alone proves nothing).
-    /// 2. 出口 IP: two more `probe-exit` runs; same, non-reserved exit IP all three times.
-    /// 3. DNS: `probe-dns` — the guest DNS path (TCP 8.8.8.8:53) through the same upstream.
-    /// Steps run strictly in order, each with its own command. A classified failure turns the row it
-    /// belongs to red; every row that didn't complete shows 「未执行」.
     func runCheck() {
         guard phase == .edit, validationError == nil, dialReady else { return }
         phase = .checking
@@ -253,64 +228,25 @@ final class NodeWizard: ObservableObject {
         result = nil
         let secret = self.secret
         let runDir = model.store.paths.runDir
-        let logURL = runDir.appendingPathComponent("wizard-xray.log")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let xray = XraySupervisor(logURL: logURL, pidfile: XraySupervisor.pidfile(runDir: runDir, owner: "wizard"))
-            defer { xray.stop(); try? FileManager.default.removeItem(at: logURL) }
-            func set(_ i: NodeCheckStep, _ s: StepState) { DispatchQueue.main.async { self?.steps[i.rawValue] = s } }
-            func diagnostics() -> [String] {
-                usleep(150_000) // let Xray's last lines reach the classifier
-                return xray.diagnostics
+            let check = Result {
+                try NodeProbeRunner(pidfileOwner: "wizard").run(secret: secret, runDir: runDir, onStep: { step, state in
+                    DispatchQueue.main.async { self?.steps[step.rawValue] = state }
+                })
             }
-            func fail(_ error: Error, during current: NodeCheckStep) {
-                let hints = diagnostics()
-                let error = NodeCheckReport.refine(error, xrayFailures: hints)
-                let step = NodeCheckReport.step(for: error, during: current)
-                let note = NodeCheckReport.message(for: error, at: step, xrayDiagnostics: hints)
-                let label = NodeCheckReport.label(for: error)
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.steps = NodeCheckReport.states(self.steps, failedAt: step, label: label)
-                    self.phase = .failed(note)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch check {
+                case .success(let result):
+                    self.result = result
+                    self.phase = .passed
+                case .failure(let failure as NodeProbeRunner.Failure):
+                    self.steps = NodeCheckReport.states(self.steps, failedAt: failure.step, label: failure.label)
+                    self.phase = .failed(failure.message)
+                case .failure(let error):
+                    self.phase = .failed(error.localizedDescription)
                 }
             }
-            let ep: UpstreamEndpoint
-            do {
-                ep = try Upstream.start(secret, with: xray)
-            } catch {
-                return fail(error, during: .connectivity)
-            }
-            let probe = Self.probe(for: ep.probeEndpoint)
-            let helper = Helpers.nethelper
-            // Step 1 — a complete, certificate-verified TLS session through the chain (probe-exit).
-            var ips: [String] = []
-            var last: ProxyProbe.Result
-            do {
-                last = try Self.checkConnectivity(probe: probe, helper: helper, xrayDiagnostics: diagnostics)
-            } catch {
-                return fail(error, during: .connectivity)
-            }
-            ips.append(last.ip)
-            set(.connectivity, .ok("\(last.latencyMs)ms"))
-            // Step 2 — two more independent probe-exit runs: one stable, public exit.
-            set(.stableIP, .running)
-            for _ in 0..<2 {
-                do { last = try probe.exitIP(helper: helper); ips.append(last.ip) } catch {
-                    return fail(error, during: .stableIP)
-                }
-            }
-            guard Set(ips).count == 1 else { return fail(NodeCheckError.unstableIP(ips), during: .stableIP) }
-            let r = last
-            // Same table the gateway enforces (exported by Rust); IPv6 exits aren't in its scope.
-            if ReservedIPv4.parse(r.ip) != nil, ReservedIPv4.isReserved(r.ip) {
-                return fail(NodeCheckError.reservedExit(r.ip), during: .stableIP)
-            }
-            set(.stableIP, .ok(r.location.isEmpty ? r.ip : r.location))
-            // Step 3 — the guest's DNS path through the same upstream (probe-dns).
-            set(.dns, .running)
-            do { try probe.dnsCheck(helper: helper) } catch { return fail(error, during: .dns) }
-            set(.dns, .ok("正常"))
-            DispatchQueue.main.async { self?.result = r; self?.phase = .passed }
         }
     }
 

@@ -35,6 +35,8 @@
 │       ├── logs/                # gateway.log、xray.log、console.log
 │       ├── nat-marker/          # 本机网络模式的只读挂载标记
 │       ├── .fixed-node-locked   # 固定节点的永久单向锁
+│       ├── .restore-pending     # 登录态尚未恢复完成的标记（0600）
+│       ├── .restored-folders.json # 备份来源的共享目录名（0600）
 │       └── recovery/<uuid>/     # 重置事务的私有原盘及 EFI 备份
 ├── secrets/
 │   ├── <account-id>.json        # 活动代理凭据
@@ -45,7 +47,8 @@
     ├── <account-id>.sock        # 预留
     ├── xray-<owner>.pid         # 清理本实例遗留代理进程
     ├── base-paused              # 用户主动暂停准备的标记（0600）
-    └── base-staging-<uuid>/     # 离线装盘、校验和原子交换工作区
+    ├── base-staging-<uuid>/     # 离线装盘、校验和原子交换工作区
+    └── backup-stage-*/         # backup-stage-{export,restore}-<uuid>（0700）
 ```
 
 账号 ID 满足 `^[a-z0-9][a-z0-9-]{0,31}$`。正常名称按 `accounts/` 的目录项占用，未能加载的账号也占用 ID。只有真实默认根目录的非测试运行可创建 `~/.cchouse/run` 便捷链接，现有外部项不覆盖。
@@ -57,6 +60,12 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 若有人把旧版（v0.1.7 及更早）的账号目录复制到 layout 3，`.fixed-node-binding.json`、`.reset-new/` 或 `.reset-old/` 任一残留都会导致该账号拒绝加载。只有路径确实不存在（`ENOENT`）才视为无残留，权限或其他查询错误同样阻止加载。启动保留该账号的目录、配置、磁盘和凭据原件，其他健康账号照常加载。
 
 本机网络账号的旧 VM 确认停止且固定节点绑定提交后，删除空的 `nat-marker/`。启动恢复完成后也清理固定节点和离线账号的空标记目录。清理失败只写日志，已提交的配置仍然有效。
+
+### 备份暂存与恢复标记
+
+`run/backup-stage-*` 暂存未加密的 Claude Code 与 Chromium 逻辑态归档。目录权限为 `0700`，App 尝试将其排除出系统备份。导出时向客机可写挂载，恢复时只读挂载。操作结束时尝试清理暂存，App 启动时再次清扫残留。
+
+待写入客机登录态时，建号事务一并发布 `.restore-pending`。客机写入成功且 Chromium 暂停租约解除后删除该标记。失败或中断遗留的标记在账号概览提示恢复未完成。`.restored-folders.json` 随建号事务写入来源共享目录名的 JSON 数组，只供用户在目标机重新授权时参考。参见 [备份容器契约](backup-container.md)。
 
 ## 2. 账号配置 `config.json`（零明文敏感凭据）
 ```json

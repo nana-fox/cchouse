@@ -371,6 +371,9 @@ final class AccountBackupTests: XCTestCase {
             store: store
         )
         XCTAssertFalse(inspected.manifest.contents.hasProxySecret)
+        XCTAssertNil(inspected.endpointPreview)
+        let absentProbe = try await AccountBackupCoordinator.probeRestoreNode(inspected: inspected, store: store)
+        XCTAssertNil(absentProbe)
 
         let targetID = AccountID("fn-restored")!
         do {
@@ -516,8 +519,8 @@ final class AccountBackupTests: XCTestCase {
     @MainActor
     func testRestoreWithSecretAndExplicitHostDirectOptIn() async throws {
         let srcID = AccountID("withsecret")!
-        let node = try NodeURI.parse("socks5://192.0.2.40:1080#exit").get()
-        let secret = ProxySecret(exit: "socks5://192.0.2.40:1080#exit")
+        let secret = ProxySecret(exit: "socks5://fixture-user:fixture-password@192.0.2.40:1080#exit")
+        let node = try NodeURI.parse(secret.exit).get()
         let srcCfg = try store.create(
             id: srcID, displayName: "WithSecret", tier: .light, network: .fixedNode,
             node: node, secret: secret, probe: nil
@@ -527,16 +530,22 @@ final class AccountBackupTests: XCTestCase {
         let destFixed = root.appendingPathComponent("withsecret.cchbackup")
         try await AccountBackupCoordinator.exportAccount(
             host: host, store: store, passphrase: "secret-passphrase-1",
-            includeProxySecret: true, destinationURL: destFixed, expectedGuestBuild: "deadbeef"
+            includeProxySecret: true, destinationURL: destFixed, appVersion: "0.1.11", expectedGuestBuild: "deadbeef"
         )
         let inspectedFixed = try await AccountBackupCoordinator.inspectBackup(
             archiveURL: destFixed, passphrase: "secret-passphrase-1", store: store
         )
+        XCTAssertEqual(inspectedFixed.sourceAppVersion, "0.1.11")
+        XCTAssertEqual(inspectedFixed.endpointPreview, "SOCKS5 · 192.0.2.40:1080")
+        XCTAssertEqual(inspectedFixed.endpointPreview, srcCfg.proxy?.endpointLabel)
+        let probe = AccountConfig.Probe(ip: "203.0.113.42", location: "Fixture City", isp: "Fixture ISP", latencyMs: 42,
+                                       checkedAt: Date(timeIntervalSince1970: 1_700_000_000))
         let targetFixed = AccountID("restored-fn")!
         let restoredFixed = try await AccountBackupCoordinator.restoreAccount(
             inspected: inspectedFixed,
             options: .init(displayName: "RestoredFN", targetID: targetFixed, allowHostDirect: false, restoreBrowserState: false),
             store: store,
+            probe: probe,
             expectedGuestBuild: "deadbeef",
             makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
         )
@@ -544,6 +553,39 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(restoredFixed.proxy?.isPendingBinding, false)
         XCTAssertEqual(restoredFixed.proxy?.keychainRef, AccountConfig.keychainRef(for: targetFixed))
         XCTAssertEqual(try store.secrets.load(targetFixed), secret)
+        XCTAssertEqual(try store.load(targetFixed).lastProbe, probe)
+        let runtime = AccountRuntime(config: restoredFixed, store: store)
+        defer { runtime.teardown(error: nil) }
+        XCTAssertTrue(AccountBackupCoordinator.duplicateExitIP(probe.ip, in: [runtime]) === runtime)
+        XCTAssertNil(AccountBackupCoordinator.duplicateExitIP(probe.ip, in: [runtime], excluding: targetFixed))
+
+        let inspectedSkipped = try await AccountBackupCoordinator.inspectBackup(
+            archiveURL: destFixed, passphrase: "secret-passphrase-1", store: store
+        )
+        let skippedID = AccountID("skipped-node")!
+        let skipped = try await AccountBackupCoordinator.restoreAccount(
+            inspected: inspectedSkipped,
+            options: .init(displayName: "Skipped Node", targetID: skippedID, allowHostDirect: true, restoreBrowserState: false),
+            store: store,
+            skipBackupNode: true,
+            probe: probe,
+            makeRuntime: { FakeBackupHost(config: $0, vmState: .stopped) }
+        )
+        XCTAssertEqual(skipped.network, .fixedNode)
+        XCTAssertTrue(skipped.proxy?.isPendingBinding == true)
+        XCTAssertTrue(store.isFixedNodeLocked(skippedID))
+        XCTAssertNil(try store.load(skippedID).lastProbe)
+        XCTAssertNil(try store.secrets.load(skippedID))
+
+        let pendingRuntime = AccountRuntime(config: skipped, store: store)
+        defer { pendingRuntime.teardown(error: nil) }
+        var startResult: Result<Void, Error>?
+        pendingRuntime.start { startResult = $0 }
+        guard case .failure(let error) = try XCTUnwrap(startResult) else {
+            return XCTFail("Expected pending fixed node to refuse startup")
+        }
+        XCTAssertTrue(error.localizedDescription.contains("尚未绑定节点"))
+        XCTAssertEqual(pendingRuntime.vmState, .stopped)
 
         // host_direct explicit opt-in stays .hostDirect
         let natID = AccountID("natkeep")!
@@ -567,5 +609,68 @@ final class AccountBackupTests: XCTestCase {
             makeRuntime: { cfg in FakeBackupHost(config: cfg, vmState: .stopped) }
         )
         XCTAssertEqual(restoredNat.network, .hostDirect)
+    }
+
+    @MainActor
+    func testRestoreAcceptsUnderscoreHostsAndScopedIPv6WithoutCredentialLabels() async throws {
+        let manifest = BackupManifest(
+            source: .init(appVersion: "0.1.11"),
+            account: .init(suggestedID: AccountID("source")!, displayName: "Source", cpus: 2, memoryMiB: 3072,
+                           network: .fixedNode, fixedNodeLocked: true, clipboardSync: true),
+            contents: .init(hasProxySecret: true, hasClaudeState: false, hasBrowserState: false)
+        )
+        let passphrase = "fixture backup passphrase"
+        let cases: [(id: String, exit: String, labelHost: String, preview: Bool)] = [
+            ("underscore", "socks5://fixture-user:fixture-password@my_node.example.com:1080", "my_node.example.com", true),
+            ("scoped-v6", "socks5://[fe80::1%25en0]:1080", "fe80::1%en0", false),
+        ]
+        for variant in cases {
+            let secret = ProxySecret(exit: variant.exit)
+            let backupURL = root.appendingPathComponent("\(variant.id).cchbackup")
+            try BackupContainer.seal(manifest: manifest, secret: secret, claudeArchiveURL: nil, browserArchiveURL: nil,
+                                     passphrase: passphrase, to: backupURL)
+            let inspected = try await AccountBackupCoordinator.inspectBackup(
+                archiveURL: backupURL, passphrase: passphrase, store: store
+            )
+            defer { inspected.cleanup() }
+
+            let id = try XCTUnwrap(AccountID(variant.id))
+            let restored = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Restored", targetID: id, allowHostDirect: false, restoreBrowserState: false),
+                store: store,
+                makeRuntime: { FakeBackupHost(config: $0, vmState: .stopped) }
+            )
+
+            let label = "SOCKS5 · \(variant.labelHost):1080"
+            XCTAssertEqual(inspected.endpointPreview, variant.preview ? label : nil)
+            XCTAssertEqual(restored.proxy?.endpointLabel, label)
+            XCTAssertEqual(try store.load(id).proxy?.endpointLabel, label)
+            XCTAssertEqual(try store.secrets.load(id), secret)
+        }
+    }
+
+    func testEndpointPreviewOmitsUUIDAndRejectsCredentialTextInHost() throws {
+        let manifest = BackupManifest(
+            source: .init(appVersion: "0.1.11"),
+            account: .init(suggestedID: AccountID("source")!, displayName: "Source", cpus: 2, memoryMiB: 3072,
+                           network: .fixedNode, fixedNodeLocked: true, clipboardSync: true),
+            contents: .init(hasProxySecret: true, hasClaudeState: false, hasBrowserState: false)
+        )
+        let uuid = "00000000-0000-4000-8000-000000000001"
+        let privateKey = "fixture-private-key"
+        let exit = "vless://\(uuid)@192.0.2.40:443?privateKey=\(privateKey)#fixture"
+        let valid = AccountBackupCoordinator.InspectedBackup(
+            manifest: manifest, createdAt: Date(), secret: ProxySecret(exit: exit),
+            stagingDir: root, claudeArchiveURL: nil, browserArchiveURL: nil
+        )
+        XCTAssertEqual(valid.endpointPreview, "VLESS · 192.0.2.40:443")
+
+        let vmess = try JSONSerialization.data(withJSONObject: ["id": uuid, "add": exit, "port": 443])
+        let malformed = AccountBackupCoordinator.InspectedBackup(
+            manifest: manifest, createdAt: Date(), secret: ProxySecret(exit: "vmess://\(vmess.base64EncodedString())"),
+            stagingDir: root, claudeArchiveURL: nil, browserArchiveURL: nil
+        )
+        XCTAssertNil(malformed.endpointPreview)
     }
 }
