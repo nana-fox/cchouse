@@ -241,6 +241,56 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(ready.sheet?.id, entryID)
         fresh.restoreBackup()
         XCTAssertNil(fresh.sheet, "Restore waits for runtime preparation, just like new account creation")
+
+        // ⇧⌘R with 新建账号 already open asks the sheet to switch in place instead of doing nothing.
+        ready.sheet = nil
+        ready.newAccount()
+        let before = ready.accountEntryRestoreRequest
+        ready.restoreBackup()
+        guard case .accountEntry(.new, _)? = ready.sheet else { return XCTFail("The open sheet keeps its drafts") }
+        XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1)
+        ready.newAccount()
+        XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1, "⌘N on an open sheet asks for nothing")
+        XCTAssertEqual(fresh.newAccountHelp, "运行环境未就绪，完成准备后可新建")
+        XCTAssertEqual(ready.newAccountHelp, "新建账号（⌘N）")
+    }
+
+    func testRestoreShortcutSwitchesTheOpenNewAccountPage() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        let restorePage = fitting(AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                                                    restoreFlow: RestoreFlow(model: model), mode: .restore), model: model).height
+        model.newAccount()
+        // Any later page (here: 检测中) keeps its place; only the 新建 edit page switches.
+        let checking = NodeWizard(model: model, kind: .new, prefill: nil)
+        checking.phase = .checking
+        let busy = host(AccountEntrySheet(wizard: checking, restoreFlow: RestoreFlow(model: model)), model: model)
+        let edit = host(AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                                          restoreFlow: RestoreFlow(model: model)), model: model)
+        let busyHeight = busy.fittingSize.height
+        XCTAssertGreaterThan(abs(edit.fittingSize.height - restorePage), 20, "fixture: the two pages differ in height")
+        model.restoreBackup()
+        settle(edit, seconds: 0.4)
+        settle(busy)
+        XCTAssertEqual(edit.fittingSize.height, restorePage, accuracy: 1, "⇧⌘R switches the open 新建 page to 恢复")
+        XCTAssertEqual(busy.fittingSize.height, busyHeight, accuracy: 1, "检测中 ignores the request")
+    }
+
+    func testTabShortcutsAndPowerGate() {
+        XCTAssertEqual(AppModel.Tab.allCases.map(\.shortcutLabel), ["⌘1", "⌘2", "⌘3"])
+        XCTAssertTrue(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: "正在重置账号环境", sheetOpen: false))
+        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: "正在重置账号环境", sheetOpen: false))
+        XCTAssertFalse(AppModel.canSelectTab(.terminal, hasAccount: false, lifecycleRefusal: nil, sheetOpen: false))
+        XCTAssertFalse(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: nil, sheetOpen: true))
+        XCTAssertTrue(AppModel.canSelectTab(.terminal, hasAccount: true, lifecycleRefusal: nil, sheetOpen: false))
+        // 视图 menu checkmark and the segmented control follow the tab on screen, not the remembered one.
+        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置账号环境"), .overview)
+        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: nil), .terminal)
+        XCTAssertNil(PowerControlSpec.disabledReason(vmState: .running, lifecycleRefusal: nil))
+        XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopping, lifecycleRefusal: nil), "正在关机…")
+        XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopped, lifecycleRefusal: "cchouse 正在退出"), "cchouse 正在退出")
+        XCTAssertEqual(PowerControlSpec.title(.stopped), "启动")
+        XCTAssertEqual(PowerControlSpec.title(.starting), "关机")
     }
 
     /// No footnotes, intros or step bars on either surface: nothing can tell the page to 「关闭此窗口」.
@@ -544,7 +594,7 @@ final class UXSnapshotTests: XCTestCase {
                 // No height pinning: `.fixedSize(vertical:)` anywhere, or `.fixedSize(` on the body's outer container
                 // (a modifier at the `var body` level). Wrapping text inside rows keeps its `.fixedSize(horizontal: false, …)`.
                 XCTAssertFalse(text.contains(".fixedSize(vertical:"), "\(name): .fixedSize(vertical:)")
-                for line in text.components(separatedBy: "\n") where line.hasPrefix("        .fixedSize(") || (line.hasPrefix("            .fixedSize(") && name == "BaseSetupView.swift") {
+                for line in text.components(separatedBy: "\n") where Self.pinsOuterContainer(line, file: name) {
                     XCTFail("\(name): outer container pinned by \(line.trimmingCharacters(in: .whitespaces))")
                 }
             }
@@ -552,6 +602,24 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet"])
         let setup = try source("UI/BaseSetupView.swift")
         XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
+    }
+
+    /// A `.fixedSize(` at the body's outer level, alone or right after the closing bracket on the same line
+    /// (`        }.fixedSize(…)`). Wrapped text deeper inside rows keeps its `.fixedSize(horizontal: false, …)`.
+    static func pinsOuterContainer(_ line: String, file: String) -> Bool {
+        let indent = file == "BaseSetupView.swift" ? "{8,12}" : "{8}"
+        return line.range(of: "^ \(indent)[)}\\]]*\\.fixedSize\\(", options: .regularExpression) != nil
+    }
+
+    func testSourceLintOuterPinDetection() {
+        XCTAssertTrue(Self.pinsOuterContainer("        .fixedSize(horizontal: false, vertical: true)", file: "X.swift"))
+        XCTAssertTrue(Self.pinsOuterContainer("        }.fixedSize(horizontal: false, vertical: true)", file: "X.swift"))
+        XCTAssertTrue(Self.pinsOuterContainer("        ).fixedSize()", file: "X.swift"))
+        XCTAssertTrue(Self.pinsOuterContainer("            }.fixedSize()", file: "BaseSetupView.swift"))
+        // Multi-line text inside a row may still wrap.
+        XCTAssertFalse(Self.pinsOuterContainer("                    .fixedSize(horizontal: false, vertical: true)", file: "X.swift"))
+        XCTAssertFalse(Self.pinsOuterContainer("            Text(x).fixedSize(horizontal: false, vertical: true)", file: "X.swift"))
+        XCTAssertFalse(Self.pinsOuterContainer("            }.fixedSize()", file: "X.swift"))
     }
 
     /// 3. Esc always answers: the × holds `.cancelAction` unless the footer's own 取消 does.
@@ -596,6 +664,55 @@ final class UXSnapshotTests: XCTestCase {
             for typo in ["原共有"] { XCTAssertFalse(text.contains(typo), "\(name): \(typo)") }
         }
         XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原共享项目文件夹："))
+        // 已暂停联网 has one source (AccountPhase.pausedDisconnected.label): no copy that could drift.
+        for (name, text) in try uiSources() {
+            XCTAssertFalse(text.contains("\"已暂停联网\"") || text.contains("\"已暂停\""), "\(name): use AccountPhase.pausedDisconnected.label")
+        }
+        XCTAssertFalse(try source("AppDelegate.swift").contains("\"已暂停\""))
+    }
+
+    /// The statement a modifier chain belongs to: from `start` through the following `.modifier` lines.
+    private func chain(_ lines: [String], from start: Int) -> String {
+        var end = start + 1
+        var depth = lines[start].filter { $0 == "(" }.count - lines[start].filter { $0 == ")" }.count
+        while end < lines.count {
+            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
+            guard depth > 0 || trimmed.hasPrefix(".") else { break }
+            depth += lines[end].filter { $0 == "(" }.count - lines[end].filter { $0 == ")" }.count
+            end += 1
+        }
+        return lines[start..<end].joined(separator: "\n")
+    }
+
+    /// 6. A Toggle that hides its label still tells VoiceOver what it switches.
+    func testSourceLintHiddenToggleLabels() throws {
+        var checked = 0
+        for (name, text) in try uiSources() {
+            let lines = text.components(separatedBy: "\n")
+            for (i, line) in lines.enumerated() where line.contains("Toggle(") {
+                let statement = chain(lines, from: i)
+                guard statement.contains(".labelsHidden()") else { continue }
+                checked += 1
+                // A titled Toggle("两跳") still reads its title; an empty or view-built label needs one.
+                let titled = line.range(of: #"Toggle\("[^"]+""#, options: .regularExpression) != nil
+                XCTAssertTrue(titled || statement.contains(".accessibilityLabel("),
+                              "\(name):\(i + 1): labelsHidden() Toggle needs a title or .accessibilityLabel")
+            }
+        }
+        XCTAssertGreaterThan(checked, 0, "the toolbar power switch is checked")
+    }
+
+    /// 7. Every custom segmented control marks its selected segment for VoiceOver.
+    func testSourceLintSegmentedControlsAreSelectable() throws {
+        var controls: [String] = []
+        for (_, text) in try uiSources() {
+            for s in structs(in: text) where s.name.contains("Segmented") && s.body.contains("Button") {
+                controls.append(s.name)
+                XCTAssertTrue(s.body.contains(".accessibilityAddTraits(active ? .isSelected : [])"),
+                              "\(s.name): segments need .accessibilityAddTraits(.isSelected)")
+            }
+        }
+        XCTAssertEqual(Set(controls), ["LiquidGlassSegmentedControl", "CCSegmented"])
     }
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
@@ -605,7 +722,8 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         try shot("preferences-update-rate-limited",
                  PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
-                                  previewUpdate: .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60)),
+                                  previewUpdate: .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60),
+                                  previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture),
                  model: model)
     }
 
@@ -680,7 +798,12 @@ final class UXSnapshotTests: XCTestCase {
         let (workspace, workspaceRoot) = try makeModel(readyBase: true, account: config, runtimeUpdate: true)
         defer { dispose(workspace, workspaceRoot) }
         let account = try XCTUnwrap(workspace.selected)
-        try shot("preferences-runtime", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache),
+        try shot("preferences-runtime", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                                         previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture),
+                 model: workspace)
+        try shot("preferences-cli-hint", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                                          previewCLIStatus: .installed(CLIInstaller.userLink),
+                                                          previewUsage: Self.usageFixture),
                  model: workspace)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
         let busy = account
@@ -729,6 +852,54 @@ final class UXSnapshotTests: XCTestCase {
         try shot("restore-done-pending",
                  AccountEntrySheet(wizard: NodeWizard(model: pendingModel, kind: .new, prefill: nil), restoreFlow: done, mode: .restore),
                  model: pendingModel)
+    }
+
+    private static let usageFixture = MaintenanceCenter.DiskReport(
+        base: 2_400_000_000, downloads: 718_000_000, accounts: [(name: "示例账号", bytes: 1_200_000_000)])
+
+    /// 概览 for a bound fixed node and for one still waiting for its node (Issue #150 O1).
+    func testRenderOverviewShots() throws {
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        fixed.lastProbe = BackupUXFixture.probe
+        let (model, root) = try makeModel(readyBase: true, account: fixed)
+        defer { dispose(model, root) }
+        try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: Self.pageCanvas)
+
+        // Restored from a backup whose node was dropped, and the restore did not finish.
+        var pending = fixtureAccount(.fixedNode)
+        pending.proxy = .pendingBinding(for: pending.id)
+        let (pendingModel, pendingRoot) = try makeModel(readyBase: true, account: pending)
+        defer { dispose(pendingModel, pendingRoot) }
+        let pendingRuntime = try XCTUnwrap(pendingModel.selected)
+        try FileOps.writeAtomically(Data("pending\n".utf8),
+                                    to: AccountStore(paths: CCHPaths(root: pendingRoot)).restorePendingFile(pending.id), mode: 0o600)
+        pendingRuntime.refreshRestoreMarkers()
+        XCTAssertTrue(pendingRuntime.restorePending)
+        try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
+    }
+
+    /// 终端 on a stopped account, the 节点断开 banner and the 中文输入 bar (Issue #150 B2 / B4 / e).
+    func testRenderWorkspacePieces() throws {
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        let (model, root) = try makeModel(readyBase: true, account: fixed)
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        XCTAssertEqual(runtime.vmState, .stopped)
+        try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
+        try shot("banner-disconnect", DisconnectBanner(rt: runtime).frame(width: 720), model: model)
+        try shot("ime-bar", IMEBar().padding(24).background(Color(hex: 0xFAF9F6)), model: model)
+
+        var pending = fixtureAccount(.fixedNode)
+        pending.proxy = .pendingBinding(for: pending.id)
+        let (pendingModel, pendingRoot) = try makeModel(readyBase: true, account: pending)
+        defer { dispose(pendingModel, pendingRoot) }
+        let pendingRuntime = try XCTUnwrap(pendingModel.selected)
+        XCTAssertTrue(NodeWizard.needsBinding(pendingRuntime))
+        try shot("terminal-pending", TerminalTabView(rt: pendingRuntime), model: pendingModel, canvas: CGSize(width: 720, height: 420))
     }
 
     func testRenderWorkspaceResetLocked() throws {

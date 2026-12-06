@@ -287,7 +287,7 @@ final class UXMatrixTests: XCTestCase {
             switch WorkspaceBanner.pick(disconnected: runtime.showsDisconnect, error: runtime.lastError,
                                         oauthPending: false, startupError: runtime.guestStartupError) {
             case .startupError(let error), .error(let error): banner = error
-            case .disconnect: banner = "节点已断开"
+            case .disconnect: banner = DisconnectBanner.title
             case .oauth: banner = "登录中"
             case nil: banner = "—"
             }
@@ -326,7 +326,7 @@ final class UXMatrixTests: XCTestCase {
         let header = """
             # 账号启动状态
 
-            由 UXMatrixTests 生成。示例为离线账号。横幅优先级由 UXSnapshotTests 校验。
+            由 UXMatrixTests 生成。示例为离线账号，固定节点断开时横幅为「\(DisconnectBanner.title)」。横幅优先级由 UXSnapshotTests 校验。
 
             | 启动状态 | 侧栏 | 工具栏 | 状态点 | 横幅 | 浏览器与终端遮罩 | 新的 cch start 请求 |
             | --- | --- | --- | --- | --- | --- | --- |
@@ -441,10 +441,177 @@ final class UXMatrixTests: XCTestCase {
                 action: "重置", secondaryAction: DialogsModifier.resetBackupAction),
             Row(surface: "选择共享文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
                 action: nil, secondaryAction: nil),
+            Row(surface: "通用错误", title: DialogsModifier.errorTitle, message: "重启失败：…",
+                action: "好", secondaryAction: nil),
         ]
         try assertSheetMatrix("confirmations", title: "操作确认文案", rows: rows,
                               headers: ["界面", "标题", "文案", "主动作", "次动作"]) {
             [$0.surface, $0.title ?? "—", $0.message, $0.action ?? "—", $0.secondaryAction ?? "—"]
+        }
+    }
+
+    /// 账号「…」菜单: every state keeps the same rows, disables what cannot run with a reason, and never
+    /// starts, ends or doubles a separator (Issue #150 n: the dangling line under 删除…).
+    func testMoreMenuMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let vmState: String
+            let lifecycleRefusal: String?
+            let cliInstalled: Bool
+            let isDefault: Bool
+            let spec: MoreMenuSpec
+        }
+        let states: [(String, AccountRuntime.VMState)] = [("stopped", .stopped), ("starting", .starting),
+                                                          ("running", .running), ("stopping", .stopping)]
+        let refusal = "正在重启账号环境"
+        var rows: [Row] = []
+        for (stateName, vmState) in states {
+            for lifecycleRefusal in [nil, refusal] {
+                for cliInstalled in [false, true] {
+                    for isDefault in [false, true] {
+                        // 设为默认 needs the cch command (and 2+ accounts, assumed here).
+                        let spec = MoreMenuSpec.derive(vmState: vmState, lifecycleRefusal: lifecycleRefusal,
+                                                       operationStatus: lifecycleRefusal, cliInstalled: cliInstalled,
+                                                       attachCommand: "cch attach claude", showsDefaultControls: cliInstalled,
+                                                       isDefault: isDefault)
+                        let id = [stateName, lifecycleRefusal == nil ? "idle" : "busy", cliInstalled ? "cli" : "nocli",
+                                  isDefault ? "default" : "other"].joined(separator: "-")
+                        rows.append(Row(id: id, vmState: stateName, lifecycleRefusal: lifecycleRefusal,
+                                        cliInstalled: cliInstalled, isDefault: isDefault, spec: spec))
+                    }
+                }
+            }
+        }
+        for row in rows {
+            let spec = row.spec
+            XCTAssertTrue(spec.separatorsAreWellFormed, row.id)
+            let kinds = spec.entries.filter { if case .status = $0 { return false }; return true }
+            XCTAssertNotEqual(kinds.first, .separator, row.id)
+            XCTAssertNotEqual(kinds.last, .separator, row.id)
+            for (a, b) in zip(kinds, kinds.dropFirst()) {
+                XCTAssertFalse(a == .separator && b == .separator, "\(row.id): two separators in a row")
+            }
+            let actions = spec.items.map(\.action)
+            XCTAssertEqual(actions.last, .delete, row.id)
+            for always in [MoreMenuSpec.Action.restart, .exportBackup, .reset, .delete] {
+                XCTAssertTrue(actions.contains(always), "\(row.id): \(always) is disabled, never hidden")
+            }
+            XCTAssertEqual(actions.contains(.copyCommand), row.cliInstalled, row.id)
+            XCTAssertEqual(actions.contains(.setDefault), row.cliInstalled && !row.isDefault, row.id)
+            for item in spec.items where !item.isEnabled {
+                XCTAssertFalse(item.disabledReason?.isEmpty ?? true, "\(row.id): \(item.title) says why")
+            }
+            if let refusal = row.lifecycleRefusal {
+                XCTAssertEqual(spec.entries.first, .status(refusal), row.id)
+                for item in spec.items where [.restart, .exportBackup, .reset, .delete].contains(item.action) {
+                    XCTAssertEqual(item.disabledReason, refusal, "\(row.id): \(item.title)")
+                }
+            }
+            let restart = try XCTUnwrap(spec.items.first { $0.action == .restart })
+            XCTAssertEqual(restart.isEnabled, row.vmState == "running" && row.lifecycleRefusal == nil, row.id)
+        }
+        XCTAssertEqual(MoreMenuSpec.width, 248)
+        XCTAssertEqual(MoreMenuSpec.join([[], [], []]), [])
+        let one = MoreMenuSpec.Item(action: .delete, title: "删除…")
+        XCTAssertEqual(MoreMenuSpec.join([[], [one], [], [one], []]), [.item(one), .separator, .item(one)])
+
+        try assertSheetMatrix("more-menu", title: "账号菜单", rows: rows,
+                              headers: ["状态", "顶部状态", "菜单项（[ ] 为禁用及原因，— 为分割线）"]) { row in
+            let status = row.spec.entries.compactMap { if case .status(let s) = $0 { return s }; return nil }.first ?? "—"
+            let items = row.spec.entries.compactMap { entry -> String? in
+                switch entry {
+                case .status: return nil
+                case .separator: return "—"
+                case .item(let item): return item.disabledReason.map { "[\(item.title)：\($0)]" } ?? item.title
+                }
+            }
+            return [row.id, status, items.joined(separator: " · ")]
+        }
+    }
+
+    /// 概览's 网络 card: the button and the wizard it opens for every network state.
+    @MainActor func testOverviewActionsMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let mode: NetworkMode
+            let action: OverviewSpec.NetworkAction
+            let wizardFlavor: String
+            let wizardTitle: String
+            let claudeCard: String
+            let stoppedPage: String
+        }
+        let root = URL(fileURLWithPath: "/tmp/cch-ovw-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        try store.prepareDirectories()
+        let id = AccountID("overview")!
+        func config(_ mode: NetworkMode, _ proxy: AccountConfig.Proxy?) -> AccountConfig {
+            AccountConfig(id: id, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+                          cpus: 2, memoryMiB: 2048, network: mode, proxy: proxy, machineIdB64: "AAAA")
+        }
+        let bound = AccountConfig.Proxy(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                                        keychainRef: AccountConfig.keychainRef(for: id))
+        let cases: [(String, AccountConfig)] = [
+            ("offline", config(.offline, nil)), ("hostDirect", config(.hostDirect, nil)),
+            ("pendingFixedNode-no-proxy", config(.fixedNode, nil)),
+            ("pendingFixedNode-restored", config(.fixedNode, .pendingBinding(for: id))),
+            ("fixedNode", config(.fixedNode, bound)),
+        ]
+        let rows = cases.map { name, config -> Row in
+            let runtime = AccountRuntime(config: config, store: store)
+            let needsBinding = NodeWizard.needsBinding(runtime)
+            let flavor = NodeWizard.flavor(for: config.network, needsBinding: needsBinding)
+            let title = NodeSheetSpec.derive(.init(flavor: flavor, netMode: .fixedNode, phase: .edit)).title
+            return Row(id: name, mode: config.network, action: OverviewSpec.networkAction(mode: config.network, needsBinding: needsBinding),
+                       wizardFlavor: "\(flavor)", wizardTitle: title,
+                       claudeCard: config.network == .offline || needsBinding ? ClaudeCard.offlineHint : "登录",
+                       stoppedPage: "\(StoppedPage.title(needsBinding: needsBinding)) · \(StoppedPage.button(needsBinding: needsBinding))")
+        }
+        for row in rows {
+            // §9: wherever a fixed node is still missing the button reads 绑定节点 and opens 绑定固定节点.
+            let binds = row.id != "fixedNode"
+            XCTAssertEqual(row.action.title, binds ? "绑定节点" : "更换", row.id)
+            XCTAssertEqual(row.wizardTitle, binds ? "绑定固定节点" : "更换节点", row.id)
+            XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
+            // A pending fixed node cannot start or log in: every page points at 绑定节点 instead.
+            let pending = row.id.hasPrefix("pendingFixedNode")
+            XCTAssertEqual(row.stoppedPage, pending ? "待绑定节点 · 绑定节点" : "环境已关机 · 启动", row.id)
+            XCTAssertEqual(row.claudeCard == "登录", !(pending || row.mode == .offline), row.id)
+            // 未联网 is said once, on the 网络 card.
+            XCTAssertFalse(row.claudeCard.contains("未联网"), row.id)
+        }
+        try assertSheetMatrix("overview-actions", title: "概览 · 网络卡片按钮", rows: rows,
+                              headers: ["状态", "网络模式", "按钮", "主按钮", "向导", "向导标题", "Claude 卡片提示"]) {
+            [$0.id, $0.mode.rawValue, $0.action.title, bit($0.action.primary), $0.wizardFlavor, $0.wizardTitle, $0.claudeCard]
+        }
+    }
+
+    /// One word per thing across the sidebar, toolbar, banners, scrims, menus and alerts (docs/ux/README.md §9).
+    func testTerminologyMatrix() throws {
+        struct Row: Encodable {
+            let concept: String
+            let surface: String
+            let text: String
+        }
+        let paused = AccountPhase.pausedDisconnected.label
+        let rows = [
+            Row(concept: "固定节点失联", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
+            Row(concept: "固定节点失联", surface: "浏览器遮罩", text: paused),
+            Row(concept: "固定节点失联", surface: "工作区横幅", text: DisconnectBanner.title),
+            Row(concept: "关闭账号环境", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
+            Row(concept: "关闭账号环境", surface: "启动未确认横幅", text: PowerControlSpec.title(.running)),
+            Row(concept: "关闭账号环境", surface: "确认框", text: DialogsModifier.shutdownAction),
+            Row(concept: "账号环境已关机", surface: "浏览器 / 终端", text: StoppedPage.title),
+            Row(concept: "给账号加节点", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
+            Row(concept: "给账号加节点", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
+            Row(concept: "通用错误", surface: "错误弹窗标题", text: DialogsModifier.errorTitle),
+        ]
+        XCTAssertEqual(paused, "已暂停联网")
+        XCTAssertTrue(DisconnectBanner.title.hasSuffix(paused))
+        XCTAssertEqual(Set(rows.filter { $0.concept == "关闭账号环境" }.map(\.text)), ["关机"])
+        XCTAssertEqual(Set(rows.filter { $0.concept == "给账号加节点" }.map(\.text)), ["绑定节点"])
+        try assertSheetMatrix("terminology", title: "术语一致性", rows: rows, headers: ["概念", "界面", "用语"]) {
+            [$0.concept, $0.surface, $0.text]
         }
     }
 

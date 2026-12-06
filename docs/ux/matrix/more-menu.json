@@ -1,0 +1,1298 @@
+[
+  {
+    "cliInstalled" : false,
+    "id" : "stopped-idle-nocli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "已关机",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopped-idle-nocli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "已关机",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopped-idle-cli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "已关机",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopped-idle-cli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "已关机",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopped-busy-nocli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopped-busy-nocli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopped-busy-cli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopped-busy-cli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopped"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "starting-idle-nocli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在启动…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "starting-idle-nocli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在启动…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "starting-idle-cli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在启动…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "starting-idle-cli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在启动…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "starting-busy-nocli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "starting-busy-nocli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "starting-busy-cli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "starting-busy-cli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "starting"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "running-idle-nocli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "running-idle-nocli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "running-idle-cli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "running-idle-cli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "running-busy-nocli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "running-busy-nocli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "running-busy-cli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "running-busy-cli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "running"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopping-idle-nocli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopping-idle-nocli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopping-idle-cli-other",
+    "isDefault" : false,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopping-idle-cli-default",
+    "isDefault" : true,
+    "spec" : {
+      "entries" : [
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在关机…",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopping-busy-nocli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : false,
+    "id" : "stopping-busy-nocli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopping-busy-cli-other",
+    "isDefault" : false,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "setDefault",
+          "code" : "cch claude",
+          "danger" : false,
+          "title" : "设为默认"
+        },
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  },
+  {
+    "cliInstalled" : true,
+    "id" : "stopping-busy-cli-default",
+    "isDefault" : true,
+    "lifecycleRefusal" : "正在重启账号环境",
+    "spec" : {
+      "entries" : [
+        {
+          "status" : "正在重启账号环境"
+        },
+        {
+          "action" : "copyCommand",
+          "code" : "cch attach claude",
+          "danger" : false,
+          "title" : "复制命令"
+        },
+        "—",
+        {
+          "action" : "restart",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重启"
+        },
+        {
+          "action" : "exportBackup",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "导出备份…"
+        },
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "delete",
+          "danger" : true,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "删除…"
+        }
+      ]
+    },
+    "vmState" : "stopping"
+  }
+]

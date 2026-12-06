@@ -30,6 +30,9 @@ struct ExportBackupSheet: View {
         self._phase = State(initialValue: previewPhase ?? .form)
     }
 
+    /// The form's one sentence (docs/ux/README.md §8).
+    static let browserPauseNote = "导出期间内置浏览器会短时暂停。"
+
     private var hasExportableSecret: Bool {
         rt.mode == .fixedNode && !NodeWizard.needsBinding(rt)
     }
@@ -85,7 +88,7 @@ struct ExportBackupSheet: View {
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
-            NoteBox(tone: .neutral, text: "导出期间内置浏览器会短时暂停。")
+            NoteBox(tone: .neutral, text: Self.browserPauseNote)
 
             if let refusal = spec.refusal {
                 NoteBox(tone: .amber, text: refusal)
@@ -126,10 +129,6 @@ struct ExportBackupSheet: View {
                 Toggle("包含节点凭据", isOn: $includeProxySecret)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
-            }
-
-            if rt.vmState == .running {
-                NoteBox(tone: .amber, text: "在两处同时使用同一登录会话可能触发站点验证。")
             }
 
         case .working(let progress):

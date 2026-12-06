@@ -47,6 +47,8 @@ struct DialogsModifier: ViewModifier {
     static let resetMessage = "将清空客机内所有文件，节点与共享文件夹保留。"
     static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
+    /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).
+    static let errorTitle = "操作失败"
 
     private var title: String {
         switch model.dialog {
@@ -54,7 +56,7 @@ struct DialogsModifier: ViewModifier {
         case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
         case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
         case .folderWarning?: return "共享敏感目录？"
-        case .error?: return "出错了"
+        case .error?: return Self.errorTitle
         case .recoveryError?: return "需要恢复账号"
         case nil: return ""
         }

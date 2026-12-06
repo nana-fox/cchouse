@@ -1,9 +1,11 @@
+import CCHCore
+
 /// 概览 account controls use the same lifecycle refusal as the operation entry points.
 struct OverviewSpec: Equatable {
     enum Control: String, CaseIterable {
         case addFolder = "添加"
         case removeFolder = "移除"
-        /// 配置 (offline), 绑定节点 (本机网络), 更换 (fixed node) open the node sheet.
+        /// 绑定节点 (offline, 本机网络, fixed node still unbound) or 更换 (bound fixed node) opens the node sheet.
         case network = "网络"
         case probe = "检测"
         case login = "登录"
@@ -25,5 +27,21 @@ struct OverviewSpec: Equatable {
         guard control.writes else { return nil }
         if let refusal { return refusal }
         return control == .probe && checking ? "正在检测节点" : nil
+    }
+}
+
+extension OverviewSpec {
+    /// The 网络 card's button: 绑定节点 wherever a fixed node is still missing (docs/ux/README.md §9),
+    /// 更换 once one is bound. Only the unbound fixed node, which cannot start without it, makes it primary.
+    struct NetworkAction: Encodable, Equatable {
+        let title: String
+        let primary: Bool
+    }
+
+    static func networkAction(mode: NetworkMode, needsBinding: Bool) -> NetworkAction {
+        switch mode {
+        case .offline, .hostDirect: return .init(title: "绑定节点", primary: false)
+        case .fixedNode: return needsBinding ? .init(title: "绑定节点", primary: true) : .init(title: "更换", primary: false)
+        }
     }
 }

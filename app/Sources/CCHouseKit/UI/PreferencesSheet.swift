@@ -9,6 +9,9 @@ struct PreferencesSheet: View {
     /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
     @ObservedObject var claudeCache: ClaudeCache
     var previewUpdate: UpdateChecker.State? = nil
+    /// Offscreen snapshots pin the machine-dependent rows.
+    var previewCLIStatus: CLIInstaller.Status? = nil
+    var previewUsage: MaintenanceCenter.DiskReport? = nil
 
     var body: some View {
         CCSheet("偏好设置", bodySpacing: 16, onClose: { model.sheet = nil }) {
@@ -32,9 +35,11 @@ struct PreferencesSheet: View {
         .onAppear { model.refreshDiskUsage() }
     }
 
+    private var usage: MaintenanceCenter.DiskReport? { previewUsage ?? model.maintenance.usage }
+
     private var baseSubtitle: String {
         let version = model.baseVersion ?? "未安装"
-        let cache = model.maintenance.usage.map { DiskUsage.format($0.downloads) } ?? "正在计算…"
+        let cache = usage.map { DiskUsage.format($0.downloads) } ?? "正在计算…"
         let update = model.baseUpdateAvailable ? " · 有新版运行环境" : ""
         return "清单 \(version) · 下载缓存 \(cache)\(update)"
     }
@@ -42,7 +47,10 @@ struct PreferencesSheet: View {
     static let width: CGFloat = SheetLayout.standardWidth
     static let horizontalPadding: CGFloat = SheetLayout.horizontalPadding
 
-    /// The 检查更新 row's subtitle for each state.
+    /// The App's own row is titled by name, so it never repeats Claude Code's 检查更新 button.
+    static let appUpdateTitle = "cchouse"
+
+    /// The cchouse update row's subtitle for each state.
     static func updateSubtitle(_ state: UpdateChecker.State, current: String) -> String {
         switch state {
         case .available(let v, _): return "新版本 \(v)"
@@ -93,7 +101,7 @@ struct PreferencesSheet: View {
 
     @ViewBuilder private var updateRow: some View {
         let state = previewUpdate ?? model.maintenance.update
-        row("检查更新", Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
+        row(Self.appUpdateTitle, Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
             switch state {
             case .available(_, let page):
                 Button("下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
@@ -111,20 +119,26 @@ struct PreferencesSheet: View {
         }
     }
 
-    /// 磁盘占用: one total; the per-item breakdown is the row's help.
+    /// 磁盘占用: the total, with every item on a quieter line underneath.
     @ViewBuilder private var usageRow: some View {
-        let u = model.maintenance.usage
-        row("磁盘占用", u.map { DiskUsage.format($0.total) } ?? "正在计算…") { EmptyView() }
-            .help(u.map(Self.usageBreakdown) ?? "")
+        let u = usage
+        VStack(alignment: .leading, spacing: 2) {
+            row("磁盘占用", u.map { DiskUsage.format($0.total) } ?? "正在计算…") { EmptyView() }
+            if let u {
+                Text(Self.usageBreakdown(u))
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     static func usageBreakdown(_ u: MaintenanceCenter.DiskReport) -> String {
         ([("运行环境", u.base), ("下载缓存", u.downloads)] + u.accounts.map { ($0.name, $0.bytes) })
-            .map { "\($0.0)  \(DiskUsage.format($0.1))" }.joined(separator: "\n")
+            .map { "\($0.0) \(DiskUsage.format($0.1))" }.joined(separator: " · ")
     }
 
     @ViewBuilder private var cliRow: some View {
-        switch model.cliStatus {
+        switch previewCLIStatus ?? model.cliStatus {
         case .unavailable:
             row("终端命令 cch", "仅在 cchouse.app 中可安装") {
                 HStack(spacing: 5) { StatusDot(color: Palette.grayDot); Text("不可用") }
@@ -135,7 +149,7 @@ struct PreferencesSheet: View {
                 Button("启用") { model.installCLI() }.buttonStyle(.ccPrimary)
             }
         case .stale(let at):
-            row("终端命令 cch", at, mono: true) {
+            row("终端命令 cch", Self.displayPath(at), mono: true) {
                 HStack(spacing: 8) {
                     HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("需修复") }
                         .font(.system(size: 12)).foregroundStyle(Palette.ink2)
@@ -143,13 +157,13 @@ struct PreferencesSheet: View {
                 }
             }
         case .foreign(let at):
-            row("终端命令 cch", at, mono: true) {
+            row("终端命令 cch", Self.displayPath(at), mono: true) {
                 HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("已被其他程序占用") }
                     .font(.system(size: 12)).foregroundStyle(Palette.ink2)
             }
         case .installed(let at):
             VStack(alignment: .leading, spacing: 8) {
-                row("终端命令 cch", at, mono: true) {
+                row("终端命令 cch", Self.displayPath(at), mono: true) {
                     HStack(spacing: 8) {
                         HStack(spacing: 5) { StatusDot(color: Palette.green); Text("已安装") }
                             .font(.system(size: 12)).foregroundStyle(Palette.ink2)
@@ -179,6 +193,9 @@ struct PreferencesSheet: View {
             }
         }
     }
+
+    /// `~/…` instead of the full home path.
+    static func displayPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
 
     private func row<C: View>(_ title: String, _ sub: String, mono: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
         HStack {

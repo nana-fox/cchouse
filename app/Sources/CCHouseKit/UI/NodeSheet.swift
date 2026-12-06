@@ -71,12 +71,7 @@ final class NodeWizard: ObservableObject {
         self.kind = kind
         switch kind {
         case .new: flavor = .new
-        case .replace(let rt):
-            switch rt.mode {
-            case .fixedNode: flavor = Self.needsBinding(rt) ? .configure : .replace
-            case .offline: flavor = .configure
-            case .hostDirect: flavor = .upgrade
-            }
+        case .replace(let rt): flavor = Self.flavor(for: rt.mode, needsBinding: Self.needsBinding(rt))
         }
         self.exit = prefill ?? ""
         self.name = ""
@@ -89,6 +84,15 @@ final class NodeWizard: ObservableObject {
             .debounce(for: .milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshDial() }
             .store(in: &bag)
+    }
+
+    /// The wizard an existing account's 网络 card opens (docs/ux/matrix/overview-actions.*).
+    static func flavor(for mode: NetworkMode, needsBinding: Bool) -> Flavor {
+        switch mode {
+        case .fixedNode: return needsBinding ? .configure : .replace
+        case .offline: return .configure
+        case .hostDirect: return .upgrade
+        }
     }
 
     static func needsBinding(_ rt: AccountRuntime) -> Bool {

@@ -67,7 +67,7 @@ struct SidebarView: View {
             .buttonStyle(SidebarAddButtonStyle())
             // Every account is cloned from the runtime environment: none can be created before it is ready.
             .disabled(!model.canCreateAccount)
-            .help(model.canCreateAccount ? "新建账号（⌘N）" : "准备中…")
+            .help(model.newAccountHelp)
             .padding(.top, 10)
         }
         .padding(.top, 11).padding(.horizontal, 10).padding(.bottom, 12)
@@ -95,7 +95,10 @@ struct SidebarRow: View {
             .animation(.easeOut(duration: 0.12), value: hover)
             .animation(.easeOut(duration: 0.12), value: active)
             .contextMenu {
-                Button(rt.vmState == .stopped ? "启动" : "关机") { model.powerToggle(rt) }
+                let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
+                Button(PowerControlSpec.title(rt.vmState)) { model.powerToggle(rt) }
+                    .disabled(powerRefusal != nil)
+                if let powerRefusal { Text(powerRefusal) }
                 if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认") { model.setDefault(rt) } }
             }
     }
@@ -191,7 +194,11 @@ struct WorkspaceView: View {
             case .disconnect?:
                 DisconnectBanner(rt: rt)
             case .startupError(let err)?:
-                errorBanner(err) { EmptyView() }
+                // The button is the hint: 关机, then start again.
+                errorBanner(err) {
+                    Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
+                        .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
+                }
             case .error(let err)?:
                 errorBanner(err) {
                     Button("好") { rt.lastError = nil }.buttonStyle(.cc)
@@ -203,12 +210,13 @@ struct WorkspaceView: View {
                 EmptyView()
             }
             ZStack {
-                switch rt.lifecycleRefusal == nil ? model.tab : .overview {
+                let visibleTab = AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal)
+                switch visibleTab {
                 case .overview: OverviewView(rt: rt)
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
                 }
-                if let text = rt.workspaceBootOverlay(for: model.tab) {
+                if let text = rt.workspaceBootOverlay(for: visibleTab) {
                     BootOverlay(text: text)
                 }
             }
@@ -217,14 +225,13 @@ struct WorkspaceView: View {
     }
 
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
-        HStack {
+        HStack(spacing: 12) {
             Text(error).font(.system(size: 12.5)).foregroundStyle(Color(hex: 0x991B1B))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             Spacer()
             action()
         }
-        .padding(.horizontal, 22).padding(.vertical, 8)
-        .background(Color(hex: 0xFEF2F2))
+        .workspaceBanner(background: Color(hex: 0xFEF2F2), divider: Color(hex: 0xFECACA))
     }
 }
 
@@ -233,6 +240,7 @@ struct ToolbarView: View {
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
+        let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
         HStack(spacing: 12) {
             HStack(spacing: 10) {
                 Text(rt.config.displayName).font(.system(size: 15, weight: .semibold)).tracking(-0.2).lineLimit(1)
@@ -245,7 +253,7 @@ struct ToolbarView: View {
             .frame(minWidth: 185, alignment: .leading)
 
             Spacer(minLength: 0)
-            LiquidGlassSegmentedControl(selection: Binding(get: { model.tab }, set: { tab in
+            LiquidGlassSegmentedControl(selection: Binding(get: { AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal) }, set: { tab in
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
             }))
             .disabled(rt.lifecycleRefusal != nil)
@@ -262,8 +270,9 @@ struct ToolbarView: View {
                     .controlSize(.small)
                     .tint(Palette.green)
                     .labelsHidden()
-                    .disabled(rt.vmState == .stopping || rt.lifecycleRefusal != nil)
-                    .help(rt.vmState == .stopped ? "启动" : "关机")
+                    .disabled(powerRefusal != nil)
+                    .help(powerRefusal ?? PowerControlSpec.title(rt.vmState))
+                    .accessibilityLabel(PowerControlSpec.title(rt.vmState))
                 MoreMenu(rt: rt)
             }
             .frame(minWidth: 210, alignment: .trailing)
@@ -307,8 +316,11 @@ struct LiquidGlassSegmentedControl: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { isOver in hovered = isOver ? tab : (hovered == tab ? nil : hovered) }
+                .help("\(tab.title)（\(tab.shortcutLabel)）")
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
+        .accessibilityElement(children: .contain)
         .padding(3)
         .background(
             Capsule()
@@ -353,61 +365,52 @@ struct MoreMenu: View {
         }
         .buttonStyle(IconButtonStyle(active: open))
         .help("更多")
+        .accessibilityLabel("更多")
         .popover(isPresented: $open, arrowEdge: .bottom) { menuContent }
     }
 
+    private var spec: MoreMenuSpec {
+        .derive(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal, operationStatus: rt.operation?.kind.status,
+                cliInstalled: previewCLIInstalled ?? model.cliInstalled, attachCommand: rt.id.cliAttachCommand,
+                showsDefaultControls: model.showsDefaultControls, isDefault: model.isDefault(rt),
+                baseAvailable: model.baseAvailable, baseWorking: model.baseSetup.isWorking)
+    }
+
     private var menuContent: some View {
-        let cliInstalled = previewCLIInstalled ?? model.cliInstalled
-        return VStack(alignment: .leading, spacing: 1) {
-            if let operation = rt.operation {
-                Text(operation.kind.status)
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-            }
-            if cliInstalled {
-                let command = rt.id.cliAttachCommand
-                MoreMenuRow(title: "复制命令", code: command) {
-                    open = false
-                    copy(command)
-                }
-                .help(command)
-                Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
-            }
-            if model.showsDefaultControls, !model.isDefault(rt) {
-                MoreMenuRow(title: "设为默认", code: "cch claude") {
-                    open = false
-                    model.setDefault(rt)
-                }
-            }
-            if rt.vmState == .running && rt.lifecycleRefusal == nil {
-                MoreMenuRow(title: "重启") {
-                    open = false
-                    model.restart(rt)
-                }
-            }
-            if rt.lifecycleRefusal == nil && rt.vmState != .stopping {
-                MoreMenuRow(title: "导出备份…") {
-                    open = false
-                    model.sheet = .exportBackup(rt)
-                }
-            }
-            if rt.lifecycleRefusal == nil && model.baseAvailable && !model.baseSetup.isWorking {
-                MoreMenuRow(title: "重置…") {
-                    open = false
-                    model.dialog = .reset(rt)
-                }
-            }
-            Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
-            if rt.lifecycleRefusal == nil {
-                MoreMenuRow(title: "删除…", danger: true) {
-                    open = false
-                    model.dialog = .delete(rt)
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(Array(spec.entries.enumerated()), id: \.offset) { _, entry in
+                switch entry {
+                case .status(let text):
+                    Text(text)
+                        .font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                        .lineLimit(2)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                case .separator:
+                    Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
+                case .item(let item):
+                    MoreMenuRow(title: item.title, code: item.code, danger: item.danger) {
+                        open = false
+                        perform(item.action)
+                    }
+                    .disabled(!item.isEnabled)
+                    .help(item.disabledReason ?? item.code ?? "")
                 }
             }
         }
         .padding(5)
-        .frame(width: cliInstalled ? 240 : 200)
+        .frame(width: MoreMenuSpec.width)
         .environment(\.colorScheme, .light)
+    }
+
+    private func perform(_ action: MoreMenuSpec.Action) {
+        switch action {
+        case .copyCommand: copy(rt.id.cliAttachCommand)
+        case .setDefault: model.setDefault(rt)
+        case .restart: model.restart(rt)
+        case .exportBackup: model.sheet = .exportBackup(rt)
+        case .reset: model.dialog = .reset(rt)
+        case .delete: model.dialog = .delete(rt)
+        }
     }
 
     private func copy(_ s: String) {
@@ -422,26 +425,28 @@ private struct MoreMenuRow: View {
     var code: String? = nil
     var danger = false
     var action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovered = false
 
     var body: some View {
+        let lit = hovered && isEnabled
         Button(action: action) {
             HStack(spacing: 12) {
                 Text(title)
                     .font(.system(size: 13))
-                    .foregroundStyle(hovered ? .white : (danger ? Palette.red : Palette.ink))
+                    .foregroundStyle(lit ? .white : (!isEnabled ? Palette.ink3 : (danger ? Palette.red : Palette.ink)))
                 Spacer(minLength: 8)
                 if let code {
                     Text(code)
                         .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(hovered ? Color.white.opacity(0.82) : Palette.ink3)
-                        .lineLimit(1)
+                        .foregroundStyle(lit ? Color.white.opacity(0.82) : Palette.ink3)
+                        .lineLimit(1).truncationMode(.middle)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 6.5)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(hovered ? (danger ? Palette.red : Palette.accent) : .clear)
+                    .fill(lit ? (danger ? Palette.red : Palette.accent) : .clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
@@ -457,21 +462,22 @@ struct DisconnectBanner: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            (Text("节点已断开").bold().foregroundColor(Color(hex: 0x7F1D1D))
+            (Text(Self.title).bold().foregroundColor(Color(hex: 0x7F1D1D))
              + Text(rt.reconnecting ? " · 重试中（\(max(rt.retryCount, 1))）" : ""))
                 .help(rt.lastError ?? "")
             Spacer()
             HStack(spacing: 7) {
-                Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
                 Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
             }
         }
         .font(.system(size: 12.5))
         .foregroundStyle(Color(hex: 0x991B1B))
-        .padding(.horizontal, 22).padding(.vertical, 9)
-        .background(Color(hex: 0xFEF2F2))
-        .overlay(alignment: .bottom) { Rectangle().fill(Color(hex: 0xFECACA)).frame(height: 0.5) }
+        .workspaceBanner(background: Color(hex: 0xFEF2F2), divider: Color(hex: 0xFECACA))
     }
+
+    /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
+    static let title = "节点已断开，" + AccountPhase.pausedDisconnected.label
 }
 
 struct OAuthBanner: View {
@@ -488,9 +494,16 @@ struct OAuthBanner: View {
         }
         .font(.system(size: 12.5))
         .foregroundStyle(Color(hex: 0x1E40AF))
-        .padding(.horizontal, 22).padding(.vertical, 9)
-        .background(Color(hex: 0xEFF6FF))
-        .overlay(alignment: .bottom) { Rectangle().fill(Color(hex: 0xBFDBFE)).frame(height: 0.5) }
+        .workspaceBanner(background: Color(hex: 0xEFF6FF), divider: Color(hex: 0xBFDBFE))
+    }
+}
+
+extension View {
+    /// Every workspace banner: 22pt sides, 9pt top and bottom, a hairline underneath.
+    func workspaceBanner(background: Color, divider: Color) -> some View {
+        padding(.horizontal, 22).padding(.vertical, 9)
+            .background(background)
+            .overlay(alignment: .bottom) { Rectangle().fill(divider).frame(height: 0.5) }
     }
 }
 
@@ -570,6 +583,7 @@ struct WelcomeView: View {
             }
             .buttonStyle(CCButtonStyle(kind: .primary, large: true))
             .disabled(!model.canCreateAccount)
+            .help(model.newAccountHelp)
         }
         .padding(30)
         .frame(width: 420)

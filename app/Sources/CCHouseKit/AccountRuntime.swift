@@ -455,7 +455,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             var secret: ProxySecret?
             if mode == .fixedNode {
                 if config.proxy?.isPendingBinding == true {
-                    throw RuntimeError("该固定节点账号尚未绑定节点，请先点击「更换」配置节点")
+                    throw RuntimeError("该固定节点账号尚未绑定节点，请先点击「绑定节点」配置节点")
                 }
                 guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的节点信息（\(store.secrets.kind.label)），请重新「更换」节点") }
                 secret = s

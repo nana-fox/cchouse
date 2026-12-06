@@ -12,6 +12,9 @@ final class AppModel: ObservableObject {
         case overview, browser, terminal
         var id: String { rawValue }
         var title: String { self == .overview ? "概览" : (self == .browser ? "浏览器" : "终端") }
+        /// ⌘1 / ⌘2 / ⌘3 (视图 menu).
+        var keyEquivalent: String { String((Self.allCases.firstIndex(of: self) ?? 0) + 1) }
+        var shortcutLabel: String { "⌘" + keyEquivalent }
     }
 
     struct Toast: Identifiable, Equatable {
@@ -70,6 +73,8 @@ final class AppModel: ObservableObject {
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
     @Published private(set) var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
+    /// Bumped when 从备份恢复账号… is asked for while the account-entry sheet is already open.
+    @Published private(set) var accountEntryRestoreRequest = 0
     @Published var toast: Toast?
     @Published var dialog: Dialog?
     @Published var sheet: Sheet? {
@@ -270,6 +275,22 @@ final class AppModel: ObservableObject {
         !baseNeedsSetup && !baseWorking && !claudeWorking
     }
 
+    /// 新建账号's tooltip (sidebar and welcome page): the shortcut, or why it is off right now.
+    var newAccountHelp: String {
+        Self.newAccountHelp(quitting: isQuitting, baseNeedsSetup: baseNeedsSetup, claudeMissing: !claudeCache.isInstalled,
+                            baseWorking: baseSetup.isWorking, claudeWorking: claudeCache.isWorking)
+    }
+
+    nonisolated static func newAccountHelp(quitting: Bool, baseNeedsSetup: Bool, claudeMissing: Bool,
+                                           baseWorking: Bool, claudeWorking: Bool) -> String {
+        if quitting { return "cchouse 正在退出" }
+        if baseWorking { return "正在准备运行环境，完成后可新建" }
+        if claudeWorking { return "正在下载 Claude Code，完成后可新建" }
+        if baseNeedsSetup { return "运行环境未就绪，完成准备后可新建" }
+        if claudeMissing { return "Claude Code 未下载，完成准备后可新建" }
+        return "新建账号（⌘N）"
+    }
+
     func newAccount(prefill: String? = nil) {
         showAccountEntry(.new, prefill: prefill)
     }
@@ -280,8 +301,12 @@ final class AppModel: ObservableObject {
 
     private func showAccountEntry(_ mode: AccountEntryMode, prefill: String? = nil) {
         guard canCreateAccount else { return }
-        // The presented sheet owns the mode and both drafts until it closes.
-        if case .accountEntry? = sheet { return }
+        // The presented sheet owns the mode and both drafts until it closes; ⇧⌘R on its 新建 page
+        // asks it to switch to 恢复 in place (it ignores the request on any later page).
+        if case .accountEntry? = sheet {
+            if mode == .restore { accountEntryRestoreRequest += 1 }
+            return
+        }
         sheet = .accountEntry(mode, prefill: prefill)
     }
 
@@ -392,6 +417,16 @@ final class AppModel: ObservableObject {
         if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil { rt.start() }
         if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
         if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
+    }
+
+    /// 视图 ⌘1–⌘3: needs a selected account and no open sheet; 浏览器 / 终端 also need an account that admits work.
+    /// The tab actually on screen: an account operation pins the workspace to 概览.
+    nonisolated static func visibleTab(_ tab: Tab, lifecycleRefusal: String?) -> Tab {
+        lifecycleRefusal == nil ? tab : .overview
+    }
+
+    nonisolated static func canSelectTab(_ tab: Tab, hasAccount: Bool, lifecycleRefusal: String?, sheetOpen: Bool) -> Bool {
+        hasAccount && !sheetOpen && (tab == .overview || lifecycleRefusal == nil)
     }
 
     /// 升级环境 owns the VM until it finishes (or a failed rollback blocked the account): every
