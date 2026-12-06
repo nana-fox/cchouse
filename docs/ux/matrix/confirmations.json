@@ -1,6 +1,14 @@
 [
   {
+    "action" : "关机",
+    "message" : "会结束正在运行的任务。",
+    "surface" : "关机",
+    "title" : "关机「示例账号」？"
+  },
+  {
+    "action" : "重置",
     "message" : "将清空客机内所有文件，节点与共享文件夹保留。",
+    "secondaryAction" : "先导出备份…",
     "surface" : "重置环境"
   },
   {

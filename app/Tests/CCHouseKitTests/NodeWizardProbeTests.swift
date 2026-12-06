@@ -53,21 +53,24 @@ final class NodeWizardProbeTests: XCTestCase {
         }
     }
 
-    func testRunnerStopsChildAndRemovesRunFilesWhenProbeFails() throws {
-        try withHelper(replies: ["proxy_auth_failed"]) { helper, calls in
-            let runDir = helper.deletingLastPathComponent().appendingPathComponent("run")
-            let fm = FileManager.default
-            try fm.createDirectory(at: runDir, withIntermediateDirectories: false)
-            let child = Process()
-            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-            child.arguments = ["60"]
-            // Retain the supervisor so its deinit cannot substitute for the runner's cleanup.
-            var supervisor: XraySupervisor?
-            defer { supervisor?.stop() }
+    func testRunnerStopsChildAndRemovesRunFilesWhenProbeFails() async throws {
+        let (helper, calls) = try makeHelper(replies: ["proxy_auth_failed"])
+        let root = helper.deletingLastPathComponent()
+        let runDir = root.appendingPathComponent("run")
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: runDir, withIntermediateDirectories: false)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["60"]
+        // Retain the supervisor so its deinit cannot substitute for the runner's cleanup.
+        var supervisor: XraySupervisor?
+        defer { supervisor?.stop() }
 
-            let runner = NodeProbeRunner(pidfileOwner: "restore-probe")
-            let secret = ProxySecret(exit: "socks5://192.0.2.10:1080")
-            XCTAssertThrowsError(try runner.run(secret: secret, runDir: runDir, helper: helper, startUpstream: { _, xray in
+        let runner = NodeProbeRunner(pidfileOwner: "restore-probe")
+        let secret = ProxySecret(exit: "socks5://192.0.2.10:1080")
+        do {
+            _ = try await runner.run(secret: secret, runDir: runDir, helper: helper, startUpstream: { _, xray in
                 supervisor = xray
                 try xray.launch(child, config: Data())
                 XCTAssertTrue(child.isRunning)
@@ -75,25 +78,62 @@ final class NodeWizardProbeTests: XCTestCase {
                 XCTAssertTrue(files.contains { $0.hasPrefix("restore-probe-") && $0.hasSuffix("-xray.log") })
                 XCTAssertTrue(files.contains { $0.hasPrefix("xray-restore-probe-") && $0.hasSuffix(".pid") })
                 return .init(ipv4: endpoint.ipv4, port: endpoint.port)
-            })) { error in
-                let failure = error as? NodeProbeRunner.Failure
-                XCTAssertEqual(failure?.step, .connectivity)
-                XCTAssertEqual(failure?.label, "节点认证失败")
-            }
-
-            XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit"])
-            XCTAssertFalse(try XCTUnwrap(supervisor).isRunning)
-            XCTAssertFalse(child.isRunning)
-            XCTAssertEqual(try fm.contentsOfDirectory(atPath: runDir.path), [])
+            })
+            XCTFail("Expected the helper to reject the proxy credentials")
+        } catch let failure as NodeProbeRunner.Failure {
+            XCTAssertEqual(failure.step, .connectivity)
+            XCTAssertEqual(failure.label, "节点认证失败")
         }
+
+        XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit"])
+        XCTAssertFalse(try XCTUnwrap(supervisor).isRunning)
+        XCTAssertFalse(child.isRunning)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: runDir.path), [])
+    }
+
+    func testCancellingCheckStopsUpstreamAndSkipsRemainingProbes() async throws {
+        let (helper, calls) = try makeHelper(replies: ["ok"])
+        let root = helper.deletingLastPathComponent()
+        let runDir = root.appendingPathComponent("run")
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: runDir, withIntermediateDirectories: false)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["60"]
+
+        let task = Task {
+            try await NodeProbeRunner(pidfileOwner: "wizard").run(
+                secret: .init(exit: "socks5://192.0.2.10:1080"), runDir: runDir, helper: helper,
+                startUpstream: { _, xray in
+                    try xray.launch(child, config: Data())
+                    return .init(ipv4: endpoint.ipv4, port: endpoint.port)
+                }, onStep: { step, _ in
+                    if step == .connectivity { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            )
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit"])
+        XCTAssertFalse(child.isRunning)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: runDir.path), [])
     }
 
     // The test executable records the nethelper wire request and returns controlled results.
     private func withHelper(replies: [String], run: (URL, URL) throws -> Void) throws {
+        let (helper, calls) = try makeHelper(replies: replies)
+        defer { try? FileManager.default.removeItem(at: helper.deletingLastPathComponent()) }
+        try run(helper, calls)
+    }
+
+    private func makeHelper(replies: [String]) throws -> (helper: URL, calls: URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-wizard-probe-\(UUID())")
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
-        defer { try? fm.removeItem(at: root) }
         let helper = root.appendingPathComponent("nethelper")
         let calls = root.appendingPathComponent("calls")
         let responses = replies.enumerated().map { index, reply in
@@ -112,7 +152,7 @@ final class NodeWizardProbeTests: XCTestCase {
         """
         try script.write(to: helper, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
-        try run(helper, calls)
+        return (helper, calls)
     }
 
     private func readCalls(_ url: URL) throws -> [(command: String, timeout: Int)] {

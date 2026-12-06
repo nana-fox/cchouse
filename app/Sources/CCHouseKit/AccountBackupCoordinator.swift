@@ -123,6 +123,7 @@ enum AccountBackupCoordinator {
         let browserArchiveURL: URL?
 
         var sourceAppVersion: String { manifest.source.appVersion }
+        var hasProxySecret: Bool { fixedNodeSecret != nil }
 
         var endpointPreview: String? {
             guard let fixedNodeSecret, let node = try? NodeURI.parse(fixedNodeSecret.exit).get() else { return nil }
@@ -478,17 +479,9 @@ enum AccountBackupCoordinator {
         if let front = secret.front, !front.isEmpty {
             _ = try parseBackupNode(front)
         }
-        let runDir = store.paths.runDir
-        let task = Task.detached(priority: .userInitiated) {
-            let result = try NodeProbeRunner(pidfileOwner: "restore-probe").run(secret: secret, runDir: runDir)
-            return AccountConfig.Probe(ip: result.ip, location: result.location, isp: result.isp,
-                                       latencyMs: result.latencyMs, checkedAt: Date())
-        }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        let result = try await NodeProbeRunner(pidfileOwner: "restore-probe").run(secret: secret, runDir: store.paths.runDir)
+        return AccountConfig.Probe(ip: result.ip, location: result.location, isp: result.isp,
+                                   latencyMs: result.latencyMs, checkedAt: Date())
     }
 
     @MainActor

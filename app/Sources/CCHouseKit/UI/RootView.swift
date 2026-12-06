@@ -23,10 +23,9 @@ struct RootView: View {
         .overlay(alignment: .top) { ToastView() }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
-            case .newAccount(let prefill): NodeSheet(wizard: NodeWizard(model: model, kind: .new, prefill: prefill))
+            case .accountEntry(let mode, let prefill): AccountEntrySheet(model: model, mode: mode, prefill: prefill)
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
             case .exportBackup(let rt): ExportBackupSheet(rt: rt)
-            case .restoreBackup: RestoreBackupSheet()
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
             }

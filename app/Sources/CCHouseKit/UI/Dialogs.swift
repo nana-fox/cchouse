@@ -10,10 +10,11 @@ struct DialogsModifier: ViewModifier {
             switch d {
             case .shutdown(let rt):
                 Button("取消", role: .cancel) {}
-                Button("关机") { model.shutdown(rt) }
+                Button(Self.shutdownAction) { model.shutdown(rt) }
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
+                Button(Self.resetBackupAction) { model.sheet = .exportBackup(rt) }
             case .delete(let rt):
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { model.delete(rt) }
@@ -41,12 +42,15 @@ struct DialogsModifier: ViewModifier {
 
     /// One sentence per alert. Keep the scope of data loss explicit.
     static let shutdownMessage = "会结束正在运行的任务。"
+    static let shutdownAction = "关机"
+    static func shutdownTitle(_ name: String) -> String { "关机「\(name)」？" }
     static let resetMessage = "将清空客机内所有文件，节点与共享文件夹保留。"
+    static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
 
     private var title: String {
         switch model.dialog {
-        case .shutdown(let rt)?: return "关闭 \(rt.config.displayName)？"
+        case .shutdown(let rt)?: return Self.shutdownTitle(rt.config.displayName)
         case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
         case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
         case .folderWarning?: return "共享敏感目录？"

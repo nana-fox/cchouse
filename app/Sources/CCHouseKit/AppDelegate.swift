@@ -261,6 +261,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let acctItem = NSMenuItem()
         let acct = NSMenu(title: "账号")
         acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
+        let restore = acct.addItem(withTitle: "从备份恢复账号…", action: #selector(restoreBackup), keyEquivalent: "r")
+        restore.target = self
+        restore.keyEquivalentModifierMask = [.command, .shift]
         acctItem.submenu = acct
         main.addItem(acctItem)
 
@@ -290,6 +293,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func exportDiagnostics() { showMainWindow(); model.exportDiagnostics() }
     @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
     @objc private func newAccount() { showMainWindow(); model.newAccount() }
+    @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
     @objc private func openGuide() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("blob/main/README.md")) }
     @objc private func reportIssue() {
@@ -303,7 +307,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// ⌘N stays off until a runtime environment is installed (P0-2).
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(newAccount) { return model?.canCreateAccount ?? false }
+        if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
+            return model?.canCreateAccount ?? false
+        }
         return true
     }
     @objc private func showMain() { showMainWindow() }

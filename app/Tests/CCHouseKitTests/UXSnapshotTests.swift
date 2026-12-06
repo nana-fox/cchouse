@@ -92,12 +92,12 @@ final class UXSnapshotTests: XCTestCase {
 
     private func fitting<V: View>(_ view: V, model: AppModel) -> CGSize { host(view, model: model).fittingSize }
 
-    /// 新建账号 on the given tab (NodeSheet's @StateObject takes an autoclosure: the wizard is built first).
-    private func nodeSheet(_ model: AppModel, _ mode: NetworkMode, twoHop: Bool = false) -> NodeSheet {
+    /// 新建账号 on the given network mode inside the account-entry sheet.
+    private func nodeSheet(_ model: AppModel, _ mode: NetworkMode, twoHop: Bool = false) -> AccountEntrySheet {
         let w = NodeWizard(model: model, kind: .new, prefill: nil)
         w.netMode = mode
         w.twoHop = twoHop
-        return NodeSheet(wizard: w)
+        return AccountEntrySheet(wizard: w, restoreFlow: RestoreFlow(model: model))
     }
 
     // Source lint checks frozen presentation wiring separately from behavioral tests.
@@ -233,7 +233,14 @@ final class UXSnapshotTests: XCTestCase {
         let (ready, readyRoot) = try makeModel(readyBase: true)
         defer { dispose(ready, readyRoot) }
         ready.newAccount()
-        guard case .newAccount? = ready.sheet else { return XCTFail("Ready runtime must open the account wizard") }
+        guard case .accountEntry(.new, _)? = ready.sheet else { return XCTFail("Ready runtime must open the account wizard") }
+        let entryID = ready.sheet?.id
+        ready.sheet = nil
+        ready.restoreBackup()
+        guard case .accountEntry(.restore, _)? = ready.sheet else { return XCTFail("Ready runtime must open the restore wizard") }
+        XCTAssertEqual(ready.sheet?.id, entryID)
+        fresh.restoreBackup()
+        XCTAssertNil(fresh.sheet, "Restore waits for runtime preparation, just like new account creation")
     }
 
     /// No footnotes, intros or step bars on either surface: nothing can tell the page to 「关闭此窗口」.
@@ -361,10 +368,71 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(exportSize.height, 200)
         XCTAssertLessThanOrEqual(exportSize.height, Self.sheetLimit)
 
-        let restoreSize = fitting(RestoreBackupSheet(), model: model)
+        let restoreSize = fitting(AccountEntrySheet(model: model, mode: .restore, prefill: nil), model: model)
         XCTAssertEqual(restoreSize.width, 456, accuracy: 0.5)
         XCTAssertGreaterThan(restoreSize.height, 180)
         XCTAssertLessThanOrEqual(restoreSize.height, Self.sheetLimit)
+    }
+
+    func testPendingFixedNodesUseBindingWizard() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        var config = fixtureAccount(.fixedNode)
+        for proxy in [nil, AccountConfig.Proxy.pendingBinding(for: config.id)] {
+            config.proxy = proxy
+            let runtime = AccountRuntime(config: config, store: model.store)
+            let wizard = NodeWizard(model: model, kind: .replace(runtime), prefill: nil)
+            XCTAssertEqual(wizard.title, "绑定固定节点")
+            XCTAssertEqual(wizard.spec.warning, "绑定后单向锁定，无法切回离线或本机网络。")
+        }
+    }
+
+    func testRestoreFlowAppliesProbeOrCreatesPendingAccount() async throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        for passes in [true, false] {
+            let inspected = BackupUXFixture.inspected(root: root, browser: false)
+            try FileManager.default.createDirectory(at: inspected.stagingDir, withIntermediateDirectories: false)
+            let flow = RestoreFlow(model: model, probeNode: { _, _ in
+                if passes { return BackupUXFixture.probe }
+                throw NodeProbeRunner.Failure(step: .connectivity, label: "节点认证失败", message: "fixture")
+            })
+            flow.preparePreview(inspected)
+            if case .checking = flow.probeState {} else { XCTFail("Preview must start probing") }
+            XCTAssertFalse(flow.canRestore(inspected))
+            try await waitForRestoreState {
+                if case .checking = flow.probeState { return false }
+                return true
+            }
+            XCTAssertEqual(flow.skipBackupNode, !passes)
+            if !passes {
+                flow.skipBackupNode = false
+                XCTAssertFalse(flow.skipBackupNode, "The user can opt back into the backup node")
+                flow.skipBackupNode = true
+            }
+            flow.displayName = passes ? "Valid Node" : "Invalid Node"
+            let id = try XCTUnwrap(flow.accountID)
+            XCTAssertEqual(id.rawValue, passes ? "valid-node" : "invalid-node")
+            flow.startRestore(inspected)
+            try await waitForRestoreState {
+                if case .restoring = flow.phase { return false }
+                return true
+            }
+            guard case .ready(id, restoredBrowser: false) = flow.phase else { return XCTFail("Restore did not complete") }
+            let config = try model.store.load(id)
+            XCTAssertEqual(config.lastProbe, passes ? BackupUXFixture.probe : nil)
+            XCTAssertEqual(config.proxy?.isPendingBinding, !passes)
+            XCTAssertTrue(model.store.isFixedNodeLocked(id))
+            XCTAssertEqual(flow.spec.primaryTitle, passes ? "打开" : "绑定节点")
+            XCTAssertNil(flow.spec.browserNote)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path))
+        }
+    }
+
+    private func waitForRestoreState(_ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(predicate(), "Restore flow did not settle")
     }
 
     /// Every sheet uses the one 456pt shell (docs/ux/README.md §6).
@@ -375,11 +443,12 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: fixed)
         defer { dispose(model, root) }
         let runtime = try XCTUnwrap(model.selected)
-        XCTAssertEqual(CCSheet<EmptyView, EmptyView, EmptyView>.standardWidth, 456)
+        XCTAssertEqual(CCSheet<EmptyView, EmptyView, EmptyView, EmptyView>.standardWidth, 456)
         let sheets: [(String, AnyView)] = [
-            ("NodeSheet", AnyView(nodeSheet(model, .fixedNode))),
+            ("AccountEntrySheet / 新建", AnyView(nodeSheet(model, .fixedNode))),
+            ("NodeSheet", AnyView(NodeSheet(wizard: NodeWizard(model: model, kind: .replace(runtime), prefill: nil)))),
             ("ExportBackupSheet", AnyView(ExportBackupSheet(rt: runtime))),
-            ("RestoreBackupSheet", AnyView(RestoreBackupSheet())),
+            ("AccountEntrySheet / 恢复", AnyView(AccountEntrySheet(model: model, mode: .restore, prefill: nil))),
             ("PreferencesSheet", AnyView(PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache))),
             ("BaseSetupView(inSheet:)", AnyView(setupView(model, freshPaused, inSheet: true))),
         ]
@@ -397,7 +466,7 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
         XCTAssertEqual(wizard.netMode, .fixedNode)
-        let host = host(NodeSheet(wizard: wizard), model: model)
+        let host = host(AccountEntrySheet(wizard: wizard, restoreFlow: RestoreFlow(model: model)), model: model)
         let tall = host.fittingSize
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: tall),
                               styleMask: .borderless, backing: .buffered, defer: false)
@@ -480,7 +549,7 @@ final class UXSnapshotTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "RestoreBackupSheet", "PreferencesSheet"])
+        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet"])
         let setup = try source("UI/BaseSetupView.swift")
         XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
     }
@@ -492,13 +561,16 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(chrome.contains(".help(\"关闭\")") && chrome.contains(".accessibilityLabel(\"关闭\")"))
         for file in ["UI/NodeSheet.swift", "UI/BackupSheets.swift", "UI/PreferencesSheet.swift"] {
             let text = try source(file)
-            for footer in text.components(separatedBy: "private var footer: some View {").dropFirst() {
+            for footer in text.components(separatedBy: "var footer: some View {").dropFirst() {
                 let body = footer.components(separatedBy: "\n    }\n").first ?? footer
                 for line in body.split(separator: "\n") where line.contains("Button(\"取消\")") {
                     XCTAssertTrue(line.contains(".keyboardShortcut(.cancelAction)"), "\(file): \(line)")
                 }
                 if body.contains("Button(\"取消\")") {
-                    XCTAssertTrue(text.contains("closeBindsEscape: !footerHasCancel"), "\(file): × must yield Esc to 取消")
+                    let accountEntry = try source("UI/AccountEntrySheet.swift")
+                    XCTAssertTrue(text.contains("closeBindsEscape: !footerHasCancel")
+                        || (file == "UI/BackupSheets.swift" && accountEntry.contains("closeBindsEscape: !footerHasCancel")),
+                        "\(file): × must yield Esc to 取消")
                 }
             }
         }
@@ -582,6 +654,15 @@ final class UXSnapshotTests: XCTestCase {
         try shot("node-fixed-advanced", nodeSheet(ready, .fixedNode, twoHop: true), model: ready)
         try shot("node-hostdirect", nodeSheet(ready, .hostDirect), model: ready)
         try shot("node-offline", nodeSheet(ready, .offline), model: ready)
+        let checking = NodeWizard(model: ready, kind: .new, prefill: nil)
+        checking.phase = .checking
+        checking.steps = [.running, .waiting, .waiting]
+        try shot("node-checking", AccountEntrySheet(wizard: checking, restoreFlow: RestoreFlow(model: ready)), model: ready)
+        let passed = NodeWizard(model: ready, kind: .new, prefill: "socks5://192.0.2.10:1080")
+        passed.phase = .passed
+        let passedSteps: [NodeWizard.StepState] = [.ok("148ms"), .ok("Boston"), .ok("正常")]
+        passed.steps = passedSteps
+        try shot("node-passed", AccountEntrySheet(wizard: passed, restoreFlow: RestoreFlow(model: ready)), model: ready)
         for (name, mode) in [("node-bind-hostdirect", NetworkMode.hostDirect), ("node-bind-offline", .offline)] {
             let config = fixtureAccount(mode)
             let account = AccountRuntime(config: config, store: AccountStore(paths: CCHPaths(root: readyRoot)))
@@ -589,8 +670,9 @@ final class UXSnapshotTests: XCTestCase {
             let sheet = NodeSheet(wizard: wizard)
             XCTAssertLessThanOrEqual(fitting(sheet, model: ready).height, Self.sheetLimit)
             try shot(name, sheet, model: ready)
-            let confirmation = NodeWizard(model: ready, kind: .replace(account), prefill: nil)
+            let confirmation = NodeWizard(model: ready, kind: .replace(account), prefill: "socks5://192.0.2.10:1080")
             confirmation.phase = .passed
+            confirmation.steps = passedSteps
             try shot(name + "-confirm", NodeSheet(wizard: confirmation), model: ready)
         }
 
@@ -618,7 +700,35 @@ final class UXSnapshotTests: XCTestCase {
         try shot("export-form", ExportBackupSheet(rt: runtime), model: model)
         try shot("export-done", ExportBackupSheet(rt: runtime, previewPhase: .done(URL(fileURLWithPath: "/tmp/audit-20261206.cchbackup"))),
                  model: model)
-        try shot("restore-pick", RestoreBackupSheet(), model: model)
+        try shot("restore-pick", AccountEntrySheet(model: model, mode: .restore, prefill: nil), model: model)
+
+        let restore = RestoreFlow(model: model)
+        restore.selectedURL = root.appendingPathComponent("audit-20261206.cchbackup")
+        try shot("account-entry-restore",
+                 AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: restore, mode: .restore),
+                 model: model)
+
+        let inspected = BackupUXFixture.inspected(root: root)
+        XCTAssertEqual(inspected.endpointPreview, "SOCKS5 · 192.0.2.10:1080")
+        let states: [(String, RestoreFlow.ProbeState)] = [
+            ("restore-preview-ok", .passed(BackupUXFixture.probe)),
+            ("restore-preview-failed", .failed("检测失败：节点认证失败")),
+        ]
+        for (name, state) in states {
+            let flow = RestoreFlow(model: model, phase: .preview(inspected), probeState: state)
+            flow.displayName = inspected.manifest.account.displayName
+            try shot(name, AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                                             restoreFlow: flow, mode: .restore), model: model)
+        }
+
+        var pending = fixed
+        pending.proxy = .pendingBinding(for: pending.id)
+        let (pendingModel, pendingRoot) = try makeModel(readyBase: true, account: pending)
+        defer { dispose(pendingModel, pendingRoot) }
+        let done = RestoreFlow(model: pendingModel, phase: .ready(pending.id, restoredBrowser: true))
+        try shot("restore-done-pending",
+                 AccountEntrySheet(wizard: NodeWizard(model: pendingModel, kind: .new, prefill: nil), restoreFlow: done, mode: .restore),
+                 model: pendingModel)
     }
 
     func testRenderWorkspaceResetLocked() throws {

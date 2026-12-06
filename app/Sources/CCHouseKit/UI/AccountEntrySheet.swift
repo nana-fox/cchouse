@@ -1,0 +1,70 @@
+import SwiftUI
+
+struct AccountEntrySheet: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var model: AppModel
+    @StateObject private var wizard: NodeWizard
+    @StateObject private var restoreFlow: RestoreFlow
+    @State private var mode: AccountEntryMode
+
+    init(model: AppModel, mode: AccountEntryMode, prefill: String?) {
+        _wizard = StateObject(wrappedValue: NodeWizard(model: model, kind: .new, prefill: prefill))
+        _restoreFlow = StateObject(wrappedValue: RestoreFlow(model: model))
+        _mode = State(initialValue: mode)
+    }
+
+    init(wizard: NodeWizard, restoreFlow: RestoreFlow, mode: AccountEntryMode = .new) {
+        _wizard = StateObject(wrappedValue: wizard)
+        _restoreFlow = StateObject(wrappedValue: restoreFlow)
+        _mode = State(initialValue: mode)
+    }
+
+    var body: some View {
+        let node = NodeSheetPage(wizard: wizard)
+        let restore = RestoreBackupSheet(flow: restoreFlow)
+        let spec = AccountEntrySpec.derive(mode: mode, nodePhase: wizard.phase, restore: restoreFlow.spec)
+        let isWorking = mode == .new ? node.isBuilding : restoreFlow.spec.isWorking
+        let footerHasCancel = mode == .new ? wizard.phase == .checking : restoreFlow.spec.hasCancel
+        CCSheet(spec.title, closeDisabled: isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: isWorking,
+                bodySpacing: mode == .new ? 14 : 12, onClose: { model.sheet = nil }) {
+            switch mode {
+            case .new: node.content.transition(.opacity)
+            case .restore: restore.content.transition(.opacity)
+            }
+        } footer: {
+            switch mode {
+            case .new: node.footer.transition(.opacity)
+            case .restore: restore.footer.transition(.opacity)
+            }
+        } leadingAccessory: {
+            if let backLabel = spec.backLabel {
+                Button { switchMode(to: .new) } label: {
+                    Image(systemName: "arrow.left").font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(IconButtonStyle())
+                .help(backLabel)
+                .accessibilityLabel(backLabel)
+                .transition(.opacity)
+            }
+        } trailingAccessory: {
+            if let restoreLink = spec.restoreLink {
+                Button { switchMode(to: .restore) } label: {
+                    Label(restoreLink, systemImage: "arrow.counterclockwise")
+                }
+                .buttonStyle(.ccLink)
+                .disabled(!model.canCreateAccount)
+                .transition(.opacity)
+            }
+        }
+        .onDisappear {
+            wizard.cancelCheck()
+            restoreFlow.dismiss()
+        }
+    }
+
+    private func switchMode(to mode: AccountEntryMode) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+            self.mode = mode
+        }
+    }
+}

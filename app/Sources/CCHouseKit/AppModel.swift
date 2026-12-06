@@ -42,20 +42,18 @@ final class AppModel: ObservableObject {
     }
 
     enum Sheet: Identifiable {
-        case newAccount(prefill: String?)
+        case accountEntry(AccountEntryMode, prefill: String?)
         /// 更换 / 配置 / 升级 node (the wizard picks its flavor from the account's network mode).
         case replaceNode(AccountRuntime)
         case exportBackup(AccountRuntime)
-        case restoreBackup
         case preferences
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
         var id: String {
             switch self {
-            case .newAccount: return "new"
+            case .accountEntry: return "account-entry"
             case .replaceNode(let r): return "replace-\(r.id)"
             case .exportBackup(let r): return "export-\(r.id)"
-            case .restoreBackup: return "restore"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
             }
@@ -76,9 +74,8 @@ final class AppModel: ObservableObject {
     @Published var dialog: Dialog?
     @Published var sheet: Sheet? {
         didSet {
-            // Changing the node or exporting restarts / locks the VM: not while another operation owns it.
+            // Changing the node may restart the VM: not while another operation owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
-            if case .exportBackup(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
         }
     }
     @Published var global: GlobalState
@@ -274,8 +271,18 @@ final class AppModel: ObservableObject {
     }
 
     func newAccount(prefill: String? = nil) {
+        showAccountEntry(.new, prefill: prefill)
+    }
+
+    func restoreBackup() {
+        showAccountEntry(.restore)
+    }
+
+    private func showAccountEntry(_ mode: AccountEntryMode, prefill: String? = nil) {
         guard canCreateAccount else { return }
-        sheet = .newAccount(prefill: prefill)
+        // The presented sheet owns the mode and both drafts until it closes.
+        if case .accountEntry? = sheet { return }
+        sheet = .accountEntry(mode, prefill: prefill)
     }
 
     func prepareRuntimeOnFirstWindow() {

@@ -31,7 +31,11 @@ struct ExportBackupSheet: View {
     }
 
     private var hasExportableSecret: Bool {
-        rt.config.network == .fixedNode && rt.config.proxy?.isPendingBinding != true
+        rt.mode == .fixedNode && !NodeWizard.needsBinding(rt)
+    }
+
+    private var spec: ExportSheetSpec {
+        .derive(phase: phase, lifecycleRefusal: rt.lifecycleRefusal, stopping: rt.vmState == .stopping)
     }
 
     private var normalizedPassphrase: String {
@@ -56,25 +60,12 @@ struct ExportBackupSheet: View {
     private var canStartExport: Bool {
         normalizedPassphrase.count >= BackupContainer.minPassphraseLength
             && normalizedPassphrase == normalizedConfirm
-            && rt.lifecycleRefusal == nil
-            && rt.vmState != .stopping
-    }
-
-    private var isWorking: Bool {
-        if case .working = phase { return true }
-        return false
-    }
-
-    /// The footer's own 取消 holds Esc while it is shown; otherwise the ×.
-    private var footerHasCancel: Bool {
-        switch phase {
-        case .form, .working: return true
-        case .failed, .done: return false
-        }
+            && spec.refusal == nil
     }
 
     var body: some View {
-        CCSheet("导出账号备份", closeDisabled: isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: isWorking,
+        let footerHasCancel = spec.hasCancel
+        CCSheet("导出账号备份", closeDisabled: spec.isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: spec.isWorking,
                 bodySpacing: 12, onClose: { model.sheet = nil }) {
             content
         } footer: {
@@ -94,7 +85,11 @@ struct ExportBackupSheet: View {
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
-            NoteBox(tone: .neutral, text: "备份仅包含登录态、账号配置与可选节点凭据。导出期间会短时暂停内置浏览器。")
+            NoteBox(tone: .neutral, text: "导出期间内置浏览器会短时暂停。")
+
+            if let refusal = spec.refusal {
+                NoteBox(tone: .amber, text: refusal)
+            }
 
             CCFormField("加密口令") {
                 CCTextField(text: $passphrase, placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符",
@@ -128,13 +123,13 @@ struct ExportBackupSheet: View {
             }
 
             if hasExportableSecret {
-                Toggle("包含代理节点凭据（推荐；请妥善保管备份文件与口令）", isOn: $includeProxySecret)
+                Toggle("包含节点凭据", isOn: $includeProxySecret)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
             }
 
             if rt.vmState == .running {
-                NoteBox(tone: .amber, text: "若导出后原环境仍继续运行或在其他电脑同时恢复登录，同一会话可能被服务端风控或挤下线。")
+                NoteBox(tone: .amber, text: "在两处同时使用同一登录会话可能触发站点验证。")
             }
 
         case .working(let progress):
@@ -168,7 +163,7 @@ struct ExportBackupSheet: View {
         case .form:
             Spacer()
             Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            Button("导出…") { chooseDestinationAndExport() }
+            Button(spec.primaryTitle ?? "导出…") { chooseDestinationAndExport() }
                 .buttonStyle(.ccPrimary)
                 .disabled(!canStartExport)
                 .keyboardShortcut(.defaultAction)
@@ -179,21 +174,22 @@ struct ExportBackupSheet: View {
 
         case .failed:
             Spacer()
-            Button("返回") { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            Button(spec.primaryTitle ?? "返回") { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .done(let url):
-            Button("在访达中显示") {
+            Button(spec.secondaryTitle ?? "在访达中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
             .buttonStyle(.cc)
             Spacer()
-            Button("完成") { model.sheet = nil }
+            Button(spec.primaryTitle ?? "完成") { model.sheet = nil }
                 .buttonStyle(.ccPrimary)
                 .keyboardShortcut(.defaultAction)
         }
     }
 
     private func chooseDestinationAndExport() {
+        guard canStartExport else { return }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [UTType(filenameExtension: "cchbackup") ?? .data]
@@ -208,7 +204,7 @@ struct ExportBackupSheet: View {
     }
 
     private func startExport(to url: URL) {
-        guard activeTask == nil else { return }
+        guard activeTask == nil, canStartExport else { return }
         let includeSecret = hasExportableSecret && includeProxySecret
         let secretPassphrase = normalizedPassphrase
         let store = model.store
@@ -228,7 +224,6 @@ struct ExportBackupSheet: View {
                     }
                 }
                 phase = .done(url)
-                model.showToast("已导出 \(url.lastPathComponent)")
             } catch is CancellationError {
                 phase = .form
                 model.showToast("已取消导出")
@@ -245,76 +240,20 @@ struct ExportBackupSheet: View {
 
 // MARK: - 从备份恢复
 
-struct RestoreBackupSheet: View {
-    @EnvironmentObject var model: AppModel
-
-    enum Phase {
-        case pickFile
-        case inspecting(AccountBackupCoordinator.RestoreProgress)
-        case preview(AccountBackupCoordinator.InspectedBackup)
-        case restoring(AccountBackupCoordinator.InspectedBackup, AccountBackupCoordinator.RestoreProgress)
-        case failed(String, AccountBackupCoordinator.InspectedBackup?)
-        /// The account exists but its login state was not restored; no way back to another restore.
-        case createdIncomplete(AccountID, String)
-        case ready(AccountID)
-    }
-
-    @State private var selectedURL: URL?
-    @State private var passphrase = ""
-    @State private var showPassphrase = false
-    @State private var displayName = ""
-    @State private var targetIDText = ""
-    @State private var allowHostDirect = false
-    @State private var claudeOnlyOverride = false
-    @State private var phase: Phase = .pickFile
-    @State private var activeTask: Task<Void, Never>?
-
-    private var isWorking: Bool {
-        switch phase {
-        case .inspecting, .restoring: return true
-        default: return false
-        }
-    }
-
-    private var activeInspected: AccountBackupCoordinator.InspectedBackup? {
-        switch phase {
-        case .preview(let inspected), .restoring(let inspected, _), .failed(_, let inspected?):
-            return inspected
-        default:
-            return nil
-        }
-    }
-
-    /// The footer's own 取消 holds Esc while it is shown; otherwise the ×.
-    private var footerHasCancel: Bool {
-        switch phase {
-        case .pickFile, .inspecting, .restoring: return true
-        default: return false
-        }
-    }
-
-    var body: some View {
-        CCSheet("从备份恢复账号", closeDisabled: isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: isWorking,
-                bodySpacing: 12, onClose: { closeSheet() }) {
-            content
-        } footer: {
-            footer
-        }
-        .onDisappear {
-            activeTask?.cancel()
-            activeTask = nil
-            activeInspected?.cleanup()
-        }
-    }
+@MainActor
+struct RestoreBackupSheet {
+    @ObservedObject var flow: RestoreFlow
+    private var model: AppModel { flow.model }
+    private var spec: RestoreSheetSpec { flow.spec }
 
     @ViewBuilder
-    private var content: some View {
-        switch phase {
+    var content: some View {
+        switch flow.phase {
         case .pickFile:
             HStack(spacing: 8) {
-                Text(selectedURL?.lastPathComponent ?? "尚未选择 .cchbackup 备份文件")
-                    .font(.system(size: 12.5, design: selectedURL == nil ? .default : .monospaced))
-                    .foregroundStyle(selectedURL == nil ? Palette.ink3 : Palette.ink)
+                Text(flow.selectedURL?.lastPathComponent ?? "尚未选择 .cchbackup 备份文件")
+                    .font(.system(size: 12.5, design: flow.selectedURL == nil ? .default : .monospaced))
+                    .foregroundStyle(flow.selectedURL == nil ? Palette.ink3 : Palette.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,7 +264,7 @@ struct RestoreBackupSheet: View {
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
 
             CCFormField("备份口令") {
-                CCTextField(text: $passphrase, placeholder: "输入导出时设置的口令", style: .secure(reveal: $showPassphrase))
+                CCTextField(text: $flow.passphrase, placeholder: "输入导出时设置的口令", style: .secure(reveal: $flow.showPassphrase))
             }
 
         case .inspecting(let progress), .restoring(_, let progress):
@@ -340,17 +279,14 @@ struct RestoreBackupSheet: View {
         case .failed(let message, _), .createdIncomplete(_, let message):
             ErrorNote(text: message)
 
-        case .ready(let id):
+        case .ready(let id, _):
             let rt = model.runtime(id)
-            let needsBinding = rt?.config.proxy?.isPendingBinding == true
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(rt?.config.displayName ?? id.rawValue) 已恢复").bold().foregroundStyle(Palette.ink)
-                    if needsBinding {
-                        Text("此账号以固定节点锁定创建，请先在概览卡片点击「更换」绑定节点。")
-                            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
+                    if let note = spec.browserNote {
+                        Text(note).font(.system(size: 12)).foregroundStyle(Palette.ink2)
                     }
                 }
                 Spacer()
@@ -361,24 +297,43 @@ struct RestoreBackupSheet: View {
     @ViewBuilder
     private func previewContent(_ inspected: AccountBackupCoordinator.InspectedBackup) -> some View {
         let m = inspected.manifest
+        Text(inspected.backupDetails)
+            .font(.system(size: 11.5))
+            .foregroundStyle(Palette.ink2)
+
         CCFormField("账号名称") {
-            CCTextField(text: $displayName, placeholder: "账号名称", error: previewNameError)
+            CCTextField(text: $flow.displayName, placeholder: "账号名称", error: flow.nameError)
         }
 
-        CCFormField("账号 ID") {
-            CCTextField(text: $targetIDText, placeholder: "小写字母、数字或连字符", style: .mono, error: previewIDError)
+        if let id = flow.accountID {
+            Text("账号 ID：\(id.rawValue)")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(Palette.ink2)
         }
 
         HStack(spacing: 6) {
             badge("Claude 登录态", included: m.contents.hasClaudeState)
             badge("浏览器登录态", included: m.contents.hasBrowserState)
-            if m.account.network == .fixedNode {
-                badge(m.contents.hasProxySecret ? "含节点凭据" : "需重绑节点", included: m.contents.hasProxySecret)
+            if inspected.restoresFixedNode, !inspected.hasProxySecret {
+                badge("需重绑节点", included: false)
             }
         }
 
-        if m.account.network == .hostDirect {
-            Toggle("恢复为本机网络（出口 IP 不隔离；不勾选则先以离线恢复）", isOn: $allowHostDirect)
+        if inspected.hasProxySecret {
+            Text(flow.probeState.nodeLine(endpoint: inspected.endpointPreview))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.ink)
+                .textSelection(.enabled)
+            if let name = flow.duplicateAccountName {
+                NoteBox(tone: .amber, text: NodeSheetSpec.duplicateNote(name))
+            }
+            Toggle(RestoreSheetSpec.skipBackupNodeTitle, isOn: $flow.skipBackupNode)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+        }
+
+        if m.account.network == .hostDirect, !inspected.restoresFixedNode {
+            Toggle("恢复为本机网络（出口 IP 不隔离；不勾选则先以离线恢复）", isOn: $flow.allowHostDirect)
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
         }
@@ -392,7 +347,7 @@ struct RestoreBackupSheet: View {
                 text: "当前运行环境的 Chromium（\(dstMajor)）低于备份来源（\(srcMajor)），禁止降级导入浏览器配置。"
             )
             if m.contents.hasClaudeState {
-                Toggle("仅恢复 Claude 登录态与配置（跳过浏览器）", isOn: $claudeOnlyOverride)
+                Toggle("仅恢复 Claude 登录态与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
             }
@@ -416,98 +371,63 @@ struct RestoreBackupSheet: View {
     }
 
     @ViewBuilder
-    private var footer: some View {
-        switch phase {
+    var footer: some View {
+        switch flow.phase {
         case .pickFile:
             Spacer()
-            Button("取消") { closeSheet() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            Button("解析备份") { inspectSelected() }
+            Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            Button(spec.primaryTitle ?? "继续") { flow.inspectSelected() }
                 .buttonStyle(.ccPrimary)
-                .disabled(selectedURL == nil || passphrase.isEmpty || !model.canCreateAccount)
+                .disabled(!flow.canInspect)
                 .keyboardShortcut(.defaultAction)
 
         case .inspecting, .restoring:
             Spacer()
-            Button("取消") { cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            Button("取消") { flow.cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
 
         case .preview(let inspected):
-            Button("返回") {
-                inspected.cleanup()
-                phase = .pickFile
-            }
+            Button(spec.secondaryTitle ?? "返回") { flow.reselectFile(inspected) }
             .buttonStyle(.cc)
             Spacer()
-            Button("恢复账号") { startRestore(inspected) }
+            Button(spec.primaryTitle ?? "恢复") { flow.startRestore(inspected) }
                 .buttonStyle(.ccPrimary)
-                .disabled(!canRestore(inspected))
+                .disabled(!flow.canRestore(inspected))
                 .keyboardShortcut(.defaultAction)
 
         case .failed(_, let inspected):
             Spacer()
-            if let inspected {
-                Button("返回") { phase = .preview(inspected) }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-            } else {
-                Button("返回") { phase = .pickFile }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-            }
+            Button(spec.primaryTitle ?? "返回") { flow.returnFromFailure(inspected) }
+                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .createdIncomplete(let id, _):
             Spacer()
-            Button("前往账号") {
-                model.selectedID = id
-                model.tab = .overview
-                model.sheet = nil
-            }
-            .buttonStyle(.ccPrimary)
-            .keyboardShortcut(.defaultAction)
+            Button(spec.primaryTitle ?? "前往账号") { finish(id) }
+                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
-        case .ready(let id):
+        case .ready(let id, _):
             Spacer()
-            Button("完成") {
-                model.selectedID = id
-                model.tab = .overview
-                model.sheet = nil
+            if let secondary = spec.secondaryTitle {
+                Button(secondary) { finish(id) }.buttonStyle(.cc)
+            }
+            Button(spec.primaryTitle ?? "完成") {
+                if let rt = model.runtime(id), NodeWizard.needsBinding(rt) {
+                    model.selectedID = id
+                    model.tab = .overview
+                    model.sheet = .replaceNode(rt)
+                } else {
+                    finish(id)
+                    model.setTab(.browser)
+                }
             }
             .buttonStyle(.ccPrimary)
             .keyboardShortcut(.defaultAction)
         }
     }
 
-    private var previewNameError: String? {
-        NodeWizard.nameError(typed: displayName, existing: model.runtimes.map(\.config.displayName))
-    }
-
-    private var trimmedTargetID: String {
-        targetIDText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var previewIDError: String? {
-        guard let id = AccountID(trimmedTargetID) else {
-            return "账号 ID 需以小写字母或数字开头，仅含小写字母、数字和连字符"
-        }
-        if model.store.takenAccountIDs.contains(id.rawValue) {
-            return "账号 ID「\(id.rawValue)」已存在"
-        }
-        return nil
-    }
-
-    private func isChromiumDowngrade(_ inspected: AccountBackupCoordinator.InspectedBackup) -> Bool {
-        guard inspected.manifest.contents.hasBrowserState,
-              let srcMajor = inspected.manifest.source.chromiumMajor,
-              let dstMajor = model.localChromiumMajor else {
-            return false
-        }
-        return dstMajor < srcMajor
-    }
-
-    private func canRestore(_ inspected: AccountBackupCoordinator.InspectedBackup) -> Bool {
-        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, previewNameError == nil, previewIDError == nil, model.canCreateAccount else {
-            return false
-        }
-        if isChromiumDowngrade(inspected) {
-            return inspected.manifest.contents.hasClaudeState && claudeOnlyOverride
-        }
-        return true
+    private func finish(_ id: AccountID) {
+        model.selectedID = id
+        model.tab = .overview
+        model.sheet = nil
     }
 
     private func chooseBackupFile() {
@@ -519,105 +439,255 @@ struct RestoreBackupSheet: View {
         panel.prompt = "选择"
         PanelPresenter.present(panel, over: AppDelegate.shared?.window) { response in
             guard response == .OK, let url = panel.url else { return }
-            selectedURL = url
+            flow.selectedURL = url
+        }
+    }
+}
+
+@MainActor
+final class RestoreFlow: ObservableObject {
+    typealias InspectedBackup = AccountBackupCoordinator.InspectedBackup
+    typealias ProbeNode = (InspectedBackup, AccountStore) async throws -> AccountConfig.Probe?
+
+    enum Phase {
+        case pickFile
+        case inspecting(AccountBackupCoordinator.RestoreProgress)
+        case preview(InspectedBackup)
+        case restoring(InspectedBackup, AccountBackupCoordinator.RestoreProgress)
+        case failed(String, InspectedBackup?)
+        /// The account exists, so another restore from the same backup would duplicate it.
+        case createdIncomplete(AccountID, String)
+        case ready(AccountID, restoredBrowser: Bool)
+    }
+
+    enum ProbeState {
+        case idle, checking, passed(AccountConfig.Probe), failed(String)
+
+        var probe: AccountConfig.Probe? {
+            if case .passed(let probe) = self { return probe }
+            return nil
+        }
+
+        var failed: Bool {
+            if case .failed = self { return true }
+            return false
+        }
+
+        func nodeLine(endpoint: String?) -> String {
+            let node = endpoint ?? "备份节点"
+            switch self {
+            case .idle: return node
+            case .checking: return "\(node) · 检测中…"
+            case .passed(let probe):
+                return [node, probe.location, "\(probe.latencyMs)ms"]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
+            case .failed(let reason): return "\(node) · \(reason)"
+            }
         }
     }
 
-    private func inspectSelected() {
-        guard activeTask == nil, let url = selectedURL else { return }
+    unowned let model: AppModel
+    @Published var selectedURL: URL?
+    @Published var passphrase = ""
+    @Published var showPassphrase = false
+    @Published var displayName = ""
+    @Published var allowHostDirect = false
+    @Published var claudeOnlyOverride = false
+    @Published private(set) var phase: Phase
+    @Published private(set) var probeState: ProbeState
+    @Published private var skipNodeOverride: Bool?
+
+    private let probeNode: ProbeNode
+    private var activeTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
+    private var isDismissed = false
+
+    init(model: AppModel, phase: Phase = .pickFile, probeState: ProbeState = .idle,
+         probeNode: @escaping ProbeNode = AccountBackupCoordinator.probeRestoreNode) {
+        self.model = model
+        self.phase = phase
+        self.probeState = probeState
+        self.probeNode = probeNode
+    }
+
+    var skipBackupNode: Bool {
+        get { skipNodeOverride ?? probeState.failed }
+        set { skipNodeOverride = newValue }
+    }
+
+    var spec: RestoreSheetSpec {
+        let pending: Bool
+        if case .ready(let id, _) = phase, let rt = model.runtime(id) { pending = NodeWizard.needsBinding(rt) }
+        else { pending = false }
+        return .derive(phase: phase, pendingNode: pending)
+    }
+
+    var canInspect: Bool { selectedURL != nil && !passphrase.isEmpty && model.canCreateAccount }
+    private var existingNames: [String] { model.runtimes.map(\.config.displayName) }
+    private var trimmedName: String { displayName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var nameError: String? { NodeWizard.nameError(typed: displayName, existing: existingNames) }
+    var accountID: AccountID? {
+        guard !trimmedName.isEmpty, nameError == nil else { return nil }
+        return AccountID.make(forDisplayName: trimmedName, taken: model.store.takenAccountIDs)
+    }
+
+    var duplicateAccountName: String? {
+        guard !skipBackupNode, let probe = probeState.probe else { return nil }
+        return AccountBackupCoordinator.duplicateExitIP(probe.ip, in: model.runtimes)?.config.displayName
+    }
+
+    func canRestore(_ inspected: InspectedBackup) -> Bool {
+        guard !trimmedName.isEmpty, nameError == nil, model.canCreateAccount else { return false }
+        if inspected.hasProxySecret, case .checking = probeState, !skipBackupNode { return false }
+        if inspected.manifest.contents.hasBrowserState,
+           let source = inspected.manifest.source.chromiumMajor,
+           let target = model.localChromiumMajor, target < source {
+            return inspected.manifest.contents.hasClaudeState && claudeOnlyOverride
+        }
+        return true
+    }
+
+    func inspectSelected() {
+        guard activeTask == nil, canInspect, let url = selectedURL else { return }
         let inputPassphrase = passphrase
         let store = model.store
         phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
-        activeTask = Task { @MainActor in
+        activeTask = Task {
             defer { activeTask = nil }
             do {
                 let inspected = try await AccountBackupCoordinator.inspectBackup(
-                    archiveURL: url,
-                    passphrase: inputPassphrase,
-                    store: store
-                ) { progress in
-                    if case .inspecting = phase {
-                        phase = .inspecting(progress)
-                    }
+                    archiveURL: url, passphrase: inputPassphrase, store: store
+                ) { [self] progress in
+                    if !isDismissed { phase = .inspecting(progress) }
                 }
                 guard !Task.isCancelled else {
-                    // The sheet went away (or the user cancelled) while decryption finished.
                     inspected.cleanup()
-                    phase = .pickFile
+                    if !isDismissed { phase = .pickFile }
                     return
                 }
-                let existingNames = model.runtimes.map(\.config.displayName)
-                displayName = AccountBackupCoordinator.suggestedDisplayName(
-                    from: inspected.manifest.account.displayName,
-                    existing: existingNames
-                )
-                let suggestedID = AccountBackupCoordinator.suggestedRestoreID(
-                    from: inspected.manifest.account.suggestedID,
-                    taken: store.takenAccountIDs
-                )
-                targetIDText = suggestedID.rawValue
-                allowHostDirect = false
-                claudeOnlyOverride = false
-                phase = .preview(inspected)
+                preparePreview(inspected)
             } catch is CancellationError {
-                phase = .pickFile
+                if !isDismissed { phase = .pickFile }
             } catch {
-                phase = .failed("\(error)", nil)
+                if !isDismissed { phase = .failed("\(error)", nil) }
             }
         }
     }
 
-    private func startRestore(_ inspected: AccountBackupCoordinator.InspectedBackup) {
-        guard activeTask == nil, let id = AccountID(trimmedTargetID) else { return }
-        let opts = AccountBackupCoordinator.RestoreOptions(
-            displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
-            targetID: id,
-            allowHostDirect: allowHostDirect,
-            restoreBrowserState: inspected.manifest.contents.hasBrowserState && !claudeOnlyOverride
+    func preparePreview(_ inspected: InspectedBackup) {
+        displayName = AccountBackupCoordinator.suggestedDisplayName(
+            from: inspected.manifest.account.displayName, existing: existingNames
         )
+        allowHostDirect = false
+        claudeOnlyOverride = false
+        skipNodeOverride = nil
+        showPreview(inspected)
+    }
+
+    func reselectFile(_ inspected: InspectedBackup) {
+        cancelProbe()
+        inspected.cleanup()
+        probeState = .idle
+        phase = .pickFile
+    }
+
+    func returnFromFailure(_ inspected: InspectedBackup?) {
+        if let inspected { showPreview(inspected) }
+        else { phase = .pickFile }
+    }
+
+    private func showPreview(_ inspected: InspectedBackup) {
+        phase = .preview(inspected)
+        guard inspected.hasProxySecret, case .idle = probeState else { return }
+        probeState = .checking
+        let store = model.store
+        let probeNode = self.probeNode
+        probeTask = Task(priority: .userInitiated) { [weak self] in
+            let outcome: ProbeState
+            do {
+                if let probe = try await probeNode(inspected, store) { outcome = .passed(probe) }
+                else { outcome = .failed("无法检测节点") }
+            } catch let failure as NodeProbeRunner.Failure {
+                let reason = failure.label == "失败" ? "\(failure.step.title)未通过" : failure.label
+                outcome = .failed("检测失败：\(reason)")
+            } catch {
+                // Use fixed labels for errors outside the runner. A parser error can contain backup data.
+                outcome = .failed("节点配置无法检测")
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.probeState = outcome
+            self.probeTask = nil
+        }
+    }
+
+    func startRestore(_ inspected: InspectedBackup) {
+        guard activeTask == nil, canRestore(inspected), let id = accountID else { return }
+        let opts = AccountBackupCoordinator.RestoreOptions(
+            displayName: trimmedName, targetID: id, allowHostDirect: allowHostDirect,
+            restoreBrowserState: inspected.browserArchiveURL != nil && !claudeOnlyOverride
+        )
+        let skipNode = skipBackupNode
+        let probe = probeState.probe
         let store = model.store
         let targetMajor = model.localChromiumMajor
+        cancelProbe()
         phase = .restoring(inspected, .init(stage: .creatingAccount))
-        activeTask = Task { @MainActor in
-            defer { activeTask = nil }
+        activeTask = Task {
+            defer {
+                if isDismissed { inspected.cleanup() }
+                activeTask = nil
+            }
             do {
                 let config = try await AccountBackupCoordinator.restoreAccount(
-                    inspected: inspected,
-                    options: opts,
-                    store: store,
-                    targetBaseChromiumMajor: targetMajor,
-                    makeRuntime: { config in
-                        model.added(config)
-                    },
-                    onProgress: { progress in
-                        if case .restoring(let item, _) = phase {
-                            phase = .restoring(item, progress)
-                        }
+                    inspected: inspected, options: opts, store: store, skipBackupNode: skipNode, probe: probe,
+                    targetBaseChromiumMajor: targetMajor, makeRuntime: { [model] config in model.added(config) },
+                    onProgress: { [self] progress in
+                        if !isDismissed { phase = .restoring(inspected, progress) }
                     }
                 )
-                phase = .ready(config.id)
-                model.showToast("已恢复 \(config.displayName)")
+                if !isDismissed { phase = .ready(config.id, restoredBrowser: opts.restoreBrowserState) }
             } catch {
                 switch AccountBackupCoordinator.restoreFailureDisposition(for: error) {
                 case .retry(nil):
-                    phase = .preview(inspected)
+                    guard !isDismissed else { return }
+                    showPreview(inspected)
                     model.showToast("已取消恢复")
                 case .retry(let message?):
-                    phase = .failed(message, inspected)
+                    if !isDismissed { phase = .failed(message, inspected) }
                 case .accountCreated(let id, let message):
                     model.selectedID = id
-                    phase = .createdIncomplete(id, message)
+                    model.tab = .overview
+                    if !isDismissed { phase = .createdIncomplete(id, message) }
                 }
             }
         }
     }
 
-    private func cancelActive() {
-        activeTask?.cancel()
+    func cancelActive() { activeTask?.cancel() }
+
+    private func cancelProbe() {
+        probeTask?.cancel()
+        probeTask = nil
+        if case .checking = probeState { probeState = .idle }
     }
 
-    private func closeSheet() {
-        activeInspected?.cleanup()
-        model.sheet = nil
+    func dismiss() {
+        isDismissed = true
+        cancelProbe()
+        cancelActive()
+        switch phase {
+        case .preview(let inspected), .failed(_, let inspected?):
+            inspected.cleanup()
+        default:
+            break
+        }
     }
+}
+
+extension AccountBackupCoordinator.InspectedBackup {
+    var restoresFixedNode: Bool {
+        AccountBackupCoordinator.resolveRestoreNetwork(manifest: manifest, allowHostDirect: false) == .fixedNode
+    }
+
+    var backupDetails: String { "备份于 \(Fmt.relative(createdAt)) · cchouse \(sourceAppVersion)" }
 }

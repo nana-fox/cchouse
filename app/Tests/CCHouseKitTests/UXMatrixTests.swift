@@ -20,8 +20,10 @@ private struct SetupRow: Encodable {
 private struct NodeRow: Encodable {
     let flavor: String
     let netMode: NetworkMode
+    let accountMode: NetworkMode?
     let phase: String
     let willRestart: Bool
+    let duplicateIP: Bool
     let spec: NodeSheetSpec
 }
 
@@ -40,21 +42,31 @@ private enum UXMatrix {
     }
 
     static var node: [NodeRow] {
-        let flavors: [(String, NodeWizard.Flavor)] = [
-            ("new", .new), ("replace", .replace), ("upgrade", .upgrade), ("configure", .configure),
+        let flows: [(String, NodeWizard.Flavor, NetworkMode)] = [
+            ("new", .new, .fixedNode), ("new", .new, .hostDirect), ("new", .new, .offline),
+            ("replace", .replace, .fixedNode), ("upgrade", .upgrade, .hostDirect),
+            ("configure", .configure, .offline), ("pending-fixed-node", .configure, .fixedNode),
         ]
-        let phases: [(String, NodeWizard.Phase)] = [
-            ("edit", .edit), ("checking", .checking), ("failed", .failed("检查失败")),
-            ("passed", .passed), ("building", .building(0.5, "正在创建")),
-            ("ready", .ready(AccountID("example")!)),
+        let entry: [(String, NodeWizard.Phase)] = [("edit", .edit)]
+        let check: [(String, NodeWizard.Phase)] = [
+            ("checking", .checking), ("failed", .failed("检查失败")), ("passed", .passed),
         ]
-        return flavors.flatMap { flavorName, flavor in
-            NodeSheetSpec.modeOrder.flatMap { mode in
-                phases.flatMap { phaseName, phase in
-                    let restartStates = flavor == .upgrade && phase == .passed ? [false, true] : [false]
-                    return restartStates.map { willRestart in
-                        NodeRow(flavor: flavorName, netMode: mode, phase: phaseName, willRestart: willRestart,
-                                spec: .derive(.init(flavor: flavor, netMode: mode, phase: phase, willRestart: willRestart)))
+        let create: [(String, NodeWizard.Phase)] = [
+            ("building", .building(0.5, "正在创建")), ("ready", .ready(AccountID("example")!)),
+        ]
+        return flows.flatMap { name, flavor, mode in
+            let wizardMode = flavor == .new ? mode : .fixedNode
+            let checksNode = flavor != .new || mode == .fixedNode
+            let phases = entry + (checksNode ? check : [("failed", .failed("创建失败"))]) + (flavor == .new ? create : [])
+            return phases.flatMap { phaseName, phase in
+                let restartStates = flavor == .upgrade && phase == .passed ? [false, true] : [false]
+                let duplicates = checksNode && (phase == .edit || phase == .passed) ? [false, true] : [false]
+                return restartStates.flatMap { willRestart in
+                    duplicates.map { duplicateIP in
+                        NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
+                                phase: phaseName, willRestart: willRestart, duplicateIP: duplicateIP,
+                                spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase, willRestart: willRestart,
+                                                    duplicateName: duplicateIP ? "已有账号" : nil)))
                     }
                 }
             }
@@ -108,14 +120,16 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 网络模式 | 阶段 | 会重启 | 标题 | 显示模式选择 | 提示 | 确认按钮 | 完成页主按钮 | 完成页次按钮 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 标题 | 显示模式选择 | 提示 | 同 IP 提示 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let spec = row.spec
-            let columns = [row.flavor, row.netMode.rawValue, row.phase, bit(row.willRestart), spec.title, bit(spec.showModePicker),
-                           spec.warning ?? "—", spec.applyTitle ?? "—", spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
+            let columns = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—", row.phase, bit(row.willRestart),
+                           spec.title, bit(spec.showModePicker),
+                           spec.warning ?? "—", spec.duplicateNote ?? "—", spec.checkTitle ?? "—", spec.applyTitle ?? "—",
+                           spec.secondaryTitle ?? "—", spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
             markdown += "| " + columns.joined(separator: " | ") + " |\n"
         }
         try assertGolden("node-sheet.md", markdown)
@@ -324,22 +338,127 @@ final class UXMatrixTests: XCTestCase {
         try assertGolden("workspace-startup.md", header + lines.joined(separator: "\n") + "\n")
     }
 
+    @MainActor func testAccountEntryMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let spec: AccountEntrySpec
+        }
+        let phases: [(String, NodeWizard.Phase)] = [
+            ("new-edit", .edit), ("new-checking", .checking), ("new-passed", .passed),
+            ("new-failed", .failed("检查失败")), ("new-building", .building(0.35, "")),
+            ("new-ready", .ready(BackupUXFixture.id)),
+        ]
+        let pick = RestoreSheetSpec.derive(phase: .pickFile)
+        let rows = phases.map { id, phase in
+            Row(id: id, spec: .derive(mode: .new, nodePhase: phase, restore: pick))
+        } + restoreRows.map { row in
+            Row(id: row.id, spec: .derive(mode: .restore, nodePhase: .edit, restore: row.spec))
+        }
+        try assertSheetMatrix("account-entry", title: "新建与恢复账号顶栏", rows: rows,
+                              headers: ["阶段", "标题", "右侧入口", "左侧返回"]) {
+            [$0.id, $0.spec.title, $0.spec.restoreLink ?? "—", $0.spec.backLabel ?? "—"]
+        }
+    }
+
+    private struct RestoreRow: Encodable {
+        let id: String
+        let spec: RestoreSheetSpec
+        var nodeLine: String? = nil
+        var duplicateNote: String? = nil
+        var skipBackupNodeTitle: String? = nil
+        var skipByDefault: Bool? = nil
+    }
+
+    private var restoreRows: [RestoreRow] {
+        let inspected = BackupUXFixture.inspected()
+        let preview = RestoreSheetSpec.derive(phase: .preview(inspected))
+        let probes: [(String, RestoreFlow.ProbeState)] = [
+            ("preview-checking", .checking), ("preview-ok", .passed(BackupUXFixture.probe)),
+            ("preview-failed", .failed("检测失败：节点认证失败")),
+        ]
+        return [
+            .init(id: "pick-file", spec: .derive(phase: .pickFile)),
+            .init(id: "inspecting", spec: .derive(phase: .inspecting(.init(stage: .decrypting(completedBytes: 10, totalBytes: 20))))),
+            .init(id: "preview-no-secret", spec: preview),
+        ] + probes.map { id, state in
+            .init(id: id, spec: preview, nodeLine: state.nodeLine(endpoint: inspected.endpointPreview),
+                  skipBackupNodeTitle: RestoreSheetSpec.skipBackupNodeTitle, skipByDefault: state.failed)
+        } + [
+            .init(id: "preview-duplicate", spec: preview,
+                  nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
+                  duplicateNote: NodeSheetSpec.duplicateNote("已有账号"),
+                  skipBackupNodeTitle: RestoreSheetSpec.skipBackupNodeTitle, skipByDefault: false),
+            .init(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
+            .init(id: "failed-inspect", spec: .derive(phase: .failed("口令错误或备份文件已损坏", nil))),
+            .init(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
+            .init(id: "failed-after-create", spec: .derive(phase: .createdIncomplete(BackupUXFixture.id, "恢复未完成"))),
+            .init(id: "done-pending", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true), pendingNode: true)),
+            .init(id: "done-browser", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true))),
+            .init(id: "done-claude-only", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false))),
+        ]
+    }
+
+    func testRestoreMatrix() throws {
+        try assertSheetMatrix("restore", title: "恢复备份", rows: restoreRows,
+                              headers: ["阶段", "主动作", "次动作", "取消", "节点行", "同 IP 提示", "重新绑定", "浏览器提示"]) {
+            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.nodeLine ?? "—",
+             $0.duplicateNote ?? "—", $0.skipByDefault.map { $0 ? "默认勾选" : "可勾选" } ?? "—", $0.spec.browserNote ?? "—"]
+        }
+    }
+
+    func testExportMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let spec: ExportSheetSpec
+        }
+        let states: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
+            ("form", .form, nil, false), ("busy", .form, "正在重置", false), ("stopping", .form, nil, true),
+            ("working", .working(.init(stage: .preparingVM)), nil, false),
+            ("failed", .failed("导出失败"), nil, false),
+            ("done", .done(URL(fileURLWithPath: "/tmp/example.cchbackup")), nil, false),
+        ]
+        let rows = states.map { name, phase, refusal, stopping in
+            Row(id: name, spec: .derive(phase: phase, lifecycleRefusal: refusal, stopping: stopping))
+        }
+        try assertSheetMatrix("export", title: "导出备份", rows: rows,
+                              headers: ["阶段", "主动作", "次动作", "取消", "禁用原因"]) {
+            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—"]
+        }
+    }
+
     @MainActor func testConfirmationCopyMatrix() throws {
         struct Row: Encodable {
             let surface: String
+            let title: String?
             let message: String
+            let action: String?
+            let secondaryAction: String?
         }
         let rows = [
-            Row(surface: "重置环境", message: DialogsModifier.resetMessage),
-            Row(surface: "选择共享文件夹", message: AppModel.folderChooserAccessMessage),
+            Row(surface: "关机", title: DialogsModifier.shutdownTitle("示例账号"), message: DialogsModifier.shutdownMessage,
+                action: DialogsModifier.shutdownAction, secondaryAction: nil),
+            Row(surface: "重置环境", title: nil, message: DialogsModifier.resetMessage,
+                action: "重置", secondaryAction: DialogsModifier.resetBackupAction),
+            Row(surface: "选择共享文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
+                action: nil, secondaryAction: nil),
         ]
+        try assertSheetMatrix("confirmations", title: "操作确认文案", rows: rows,
+                              headers: ["界面", "标题", "文案", "主动作", "次动作"]) {
+            [$0.surface, $0.title ?? "—", $0.message, $0.action ?? "—", $0.secondaryAction ?? "—"]
+        }
+    }
+
+    private func assertSheetMatrix<Row: Encodable>(
+        _ name: String, title: String, rows: [Row], headers: [String], values: (Row) -> [String]
+    ) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try assertGolden("confirmations.json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
+        try assertGolden(name + ".json", String(decoding: try encoder.encode(rows), as: UTF8.self) + "\n")
 
-        let header = "# 操作确认文案\n\n由 UXMatrixTests 生成。\n\n| 界面 | 文案 |\n| --- | --- |\n"
-        let lines = rows.map { "| \($0.surface) | \($0.message) |" }
-        try assertGolden("confirmations.md", header + lines.joined(separator: "\n") + "\n")
+        func line(_ columns: [String]) -> String { "| " + columns.joined(separator: " | ") + " |\n" }
+        let header = "# \(title)\n\n由 UXMatrixTests 生成。\n\n"
+        let table = line(headers) + line(headers.map { _ in "---" }) + rows.map { line(values($0)) }.joined()
+        try assertGolden(name + ".md", header + table)
     }
 
     private func bit(_ value: Bool) -> String { value ? "1" : "0" }
@@ -382,21 +501,25 @@ final class UXInvariantTests: XCTestCase {
     }
 
     func testNodeSheetCopyAcrossMatrix() throws {
-        let titles = ["new": "新建账号", "replace": "更换节点", "upgrade": "绑定固定节点", "configure": "绑定固定节点"]
+        let titles = ["new": "新建账号", "replace": "更换节点", "upgrade": "绑定固定节点",
+                      "configure": "绑定固定节点", "pending-fixed-node": "绑定固定节点"]
         let lockWarning = "绑定后单向锁定，无法切回本机网络。"
+        let configureWarning = "绑定后单向锁定，无法切回离线或本机网络。"
         let warnings = ["replace": "更换地区可能触发风控", "upgrade": lockWarning,
-                        "configure": "绑定后单向锁定，无法切回离线或本机网络。"]
+                        "configure": configureWarning, "pending-fixed-node": configureWarning]
         for row in UXMatrix.node {
             let spec = row.spec
             let id = "\(row.flavor)/\(row.netMode.rawValue)/\(row.phase)"
             XCTAssertEqual(spec.title, titles[row.flavor], id)
-            let bindsExisting = row.flavor == "upgrade" || row.flavor == "configure"
+            let bindsExisting = ["upgrade", "configure", "pending-fixed-node"].contains(row.flavor)
             let warns = row.phase == "edit" || (row.phase == "passed" && bindsExisting)
             XCTAssertEqual(spec.warning, warns ? warnings[row.flavor] : nil, id)
-            let apply = ["new": "创建", "replace": "应用", "configure": "绑定",
+            let apply = ["new": "创建", "replace": "应用", "configure": "绑定", "pending-fixed-node": "绑定",
                          "upgrade": row.willRestart ? "重启并绑定" : "绑定"]
             XCTAssertEqual(spec.applyTitle, row.phase == "passed" ? apply[row.flavor] : nil, id)
             XCTAssertEqual(spec.showModePicker, row.flavor == "new" && row.phase == "edit", id)
+            XCTAssertEqual(spec.secondaryTitle, ["checking": "取消", "passed": "返回"][row.phase], id)
+            XCTAssertEqual(spec.duplicateNote, row.duplicateIP ? "与「已有账号」IP 相同" : nil, id)
             if row.phase == "ready" {
                 let copy = try encodedSpec(spec)
                 XCTAssertNil(copy["readyBody"], id)
@@ -443,5 +566,24 @@ final class UXInvariantTests: XCTestCase {
                 XCTAssertFalse(paused.newAccountEnabled)
             }
         }
+    }
+}
+
+enum BackupUXFixture {
+    static let id = AccountID("audit")!
+    static let probe = AccountConfig.Probe(ip: "198.51.100.42", location: "Boston", isp: "Example",
+                                           latencyMs: 148, checkedAt: .distantPast)
+
+    static func inspected(root: URL = URL(fileURLWithPath: "/tmp"), browser: Bool = true) -> AccountBackupCoordinator.InspectedBackup {
+        let staging = root.appendingPathComponent("backup-stage-restore-example")
+        return .init(manifest: .init(source: .init(appVersion: "0.1.11", chromiumMajor: 156),
+                                     account: .init(suggestedID: id, displayName: "恢复示例", cpus: 2, memoryMiB: 2048,
+                                                    network: .fixedNode, fixedNodeLocked: true, clipboardSync: false,
+                                                    sharedFolderNames: ["notes", "workspace"]),
+                                     contents: .init(hasProxySecret: true, hasClaudeState: browser, hasBrowserState: browser)),
+                     createdAt: Date(timeIntervalSinceNow: -3 * 86_400),
+                     secret: .init(exit: "socks5://preview-user:preview-password@192.0.2.10:1080"),
+                     stagingDir: staging, claudeArchiveURL: browser ? staging.appendingPathComponent("claude-home.tgz") : nil,
+                     browserArchiveURL: browser ? staging.appendingPathComponent("chromium-profile.tgz") : nil)
     }
 }

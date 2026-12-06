@@ -1,0 +1,52 @@
+[
+  {
+    "id" : "form",
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…"
+    }
+  },
+  {
+    "id" : "busy",
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…",
+      "refusal" : "正在重置"
+    }
+  },
+  {
+    "id" : "stopping",
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…",
+      "refusal" : "账号正在关机，请稍候。"
+    }
+  },
+  {
+    "id" : "working",
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "failed",
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "done",
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  }
+]
