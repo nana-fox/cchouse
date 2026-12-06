@@ -9,19 +9,15 @@ import Virtualization
 /// key outside an editable field stay HID.
 final class GuestDisplayView: VZVirtualMachineView {
     weak var runtime: AccountRuntime?
-    /// Host-reserved shortcuts that stay with the app menu.
-    private static let hostKeys: Set<String> = ["q", ",", "h", "m", "`"]
-    /// 视图 ⌘1/⌘2/⌘3: exactly ⌘, so ⌥⌘1 and friends still reach the guest.
-    private static let tabKeys: Set<String> = ["1", "2", "3"]
+    /// Main-menu items kept from the guest, each with exactly its buildMainMenu() modifier mask: 退出 / 设置 / 隐藏 /
+    /// 最小化 and 视图 ⌘1/⌘2/⌘3. Any other chord on these keys (⌥⌘1, ⌥⌘,, ⌃⌘Q…) has no menu item and reaches the guest.
+    private static let hostKeys: Set<String> = ["q", ",", "h", "m", "1", "2", "3"]
 
     /// Whether a ⌘ key equivalent belongs to the host menu instead of the guest browser.
     static func isHostShortcut(key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
         let mods = modifiers.intersection([.command, .shift, .option, .control])
-        guard mods.contains(.command) else { return false }
         let key = key.lowercased()
-        let shift = mods.contains(.shift)
-        if hostKeys.contains(key) && !shift { return true }
-        if tabKeys.contains(key) && mods == .command { return true }
+        if hostKeys.contains(key) && mods == .command { return true }
         return key == "r" && mods == [.command, .shift] // 从备份恢复账号…
     }
 
