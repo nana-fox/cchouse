@@ -93,14 +93,14 @@ extension AccountRuntime {
     /// 本机网络 · 未隔离 IP / city.
     var sidebarSubtitle: String {
         if vmState == .starting || bootText != nil { return "正在启动…" }
-        if showsDisconnect { return "已暂停联网" }
+        if showsDisconnect { return AccountPhase.pausedDisconnected.label }
         if phase == .stopped { return "\(city) · 已关机" }
         if mode == .offline { return "已就绪 · 未联网" }
         return city
     }
 
     var statusLabel: String {
-        if showsDisconnect { return "已暂停联网" }
+        if showsDisconnect { return AccountPhase.pausedDisconnected.label }
         if phase == .stopped { return "已关机" }
         if mode == .offline { return "已就绪 · 未联网" }
         return city

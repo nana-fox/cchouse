@@ -16,7 +16,7 @@ struct OverviewView: View {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
                 if rt.restorePending {
-                    NoteBox(tone: .amber, text: "上次备份恢复未完成，登录态可能缺失。可删除此账号后重新从备份恢复。")
+                    NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
                 ClaudeCard(rt: rt)
                 NodeCard(rt: rt)
@@ -29,6 +29,8 @@ struct OverviewView: View {
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
     }
+
+    static let restorePendingNote = "备份恢复未完成，登录态可能缺失。可删除此账号后重新恢复。"
 }
 
 extension AccountRuntime {
@@ -115,6 +117,8 @@ struct ClaudeCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
 
+    static let offlineHint = "绑定节点后可登录"
+
     var body: some View {
         let s = rt.claude
         Card(label: "Claude 账号") {
@@ -138,8 +142,8 @@ struct ClaudeCard: View {
                 }
                 .padding(.top, 16)
             } else if rt.mode == .offline {
-                // No outside connection: 配置 lives on the 网络 card below.
-                Text("未联网").font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
+                // 未联网 is said once, on the 网络 card below; this card only says what unlocks a login.
+                Text(Self.offlineHint).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
             } else {
                 HStack {
                     Text(rt.vmState == .running ? (s == nil ? (rt.claudeStatusError ?? "正在读取…") : "未登录") : "已关机")
@@ -216,11 +220,19 @@ struct NodeCard: View {
         }
     }
 
+    @ViewBuilder private var networkButton: some View {
+        let action = OverviewSpec.networkAction(mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt))
+        let button = Button(action.title) { model.sheet = .replaceNode(rt) }
+        Group {
+            if action.primary { button.buttonStyle(.ccPrimary) } else { button.buttonStyle(.cc) }
+        }
+        .gated(.network, by: rt.overview)
+    }
+
     /// Offline: the state in large type and one button.
     private var offlineCard: some View {
         Card(label: "网络") {
-            Button("配置") { model.sheet = .replaceNode(rt) }.buttonStyle(.ccPrimary)
-                .gated(.network, by: rt.overview)
+            networkButton
         } content: {
             Text("未联网")
                 .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
@@ -231,8 +243,7 @@ struct NodeCard: View {
     /// 本机网络 (VZNAT): a neutral state, with 绑定节点 one click away.
     private var hostDirectCard: some View {
         Card(label: "网络") {
-            Button("绑定节点") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
-                .gated(.network, by: rt.overview)
+            networkButton
         } content: {
             Text("本机网络")
                 .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
@@ -242,24 +253,25 @@ struct NodeCard: View {
 
     private var fixedCard: some View {
         let probe = rt.config.lastProbe
-        let pending = rt.config.proxy?.isPendingBinding == true
+        let pending = NodeWizard.needsBinding(rt)
         return Card(label: "网络") {
             HStack(spacing: 8) {
-                Text(pending ? "未配置" : (probe.map { Fmt.relative($0.checkedAt) } ?? "未检测"))
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                if !pending, rt.phase == .online { NodeProbeButton(rt: rt) }
-                Button(NodeWizard.needsBinding(rt) ? "绑定节点" : "更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
-                    .gated(.network, by: rt.overview)
+                if !pending {
+                    Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测")
+                        .font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                    if rt.phase == .online { NodeProbeButton(rt: rt) }
+                }
+                networkButton
             }
         } content: {
             let detailTooltip = [rt.config.proxy?.endpointLabel, probe.map { "\($0.latencyMs)ms" }]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             VStack(alignment: .leading, spacing: 6) {
-                Text(pending ? "待配置节点" : (rt.showsDisconnect ? "已暂停联网" : (probe?.ip ?? "—")))
+                Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
                     .font(.system(size: pending ? 18 : 24, weight: .semibold, design: pending ? .default : .monospaced))
                     .tracking(pending ? -0.27 : -0.6)
                     .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                Text(pending ? "尚未绑定固定节点，配置后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
+                Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 13)).foregroundStyle(Palette.ink2)
             }
@@ -392,6 +404,11 @@ struct FolderRow: View {
 
 // MARK: 浏览器
 
+/// 浏览器 and 终端 on a stopped account: the same words above the same 启动.
+enum StoppedPage {
+    static let title = "环境已关机"
+}
+
 struct BrowserView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -403,7 +420,7 @@ struct BrowserView: View {
                     Image(systemName: "power.circle")
                         .font(.system(size: 32, weight: .light))
                         .foregroundStyle(Palette.ink3)
-                    Text("已关机")
+                    Text(StoppedPage.title)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Palette.ink)
                     Button("启动") { model.powerToggle(rt) }
@@ -416,7 +433,7 @@ struct BrowserView: View {
             }
             if model.imeVisible, !rt.showsDisconnect, rt.vmState == .running { IMEBar().padding(.bottom, 70) }
             if rt.showsDisconnect {
-                Text("已暂停联网").font(.system(size: 15.5, weight: .semibold))
+                Text(AccountPhase.pausedDisconnected.label).font(.system(size: 15.5, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.ultraThinMaterial.opacity(0.6))
@@ -514,7 +531,7 @@ struct IMEBar: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: 6) {
             TextField("输入后回车", text: $text)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
@@ -529,8 +546,14 @@ struct IMEBar: View {
                     if t.isEmpty { model.closeIME() } else { model.sendIME(t) }
                 }
                 .onExitCommand { model.closeIME() }
+            Button { model.closeIME() } label: {
+                Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(IconButtonStyle())
+            .help("关闭 (Esc)")
+            .accessibilityLabel("关闭输入条")
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 10)
         .frame(width: 480)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -556,6 +579,33 @@ struct TerminalTabView: View {
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
+        if rt.vmState == .stopped {
+            stopped
+        } else {
+            terminal
+        }
+    }
+
+    /// Mirrors the browser's 已关机 page, on the terminal's dark canvas.
+    private var stopped: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "terminal")
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(Color.white.opacity(0.45))
+                .accessibilityHidden(true)
+            Text(StoppedPage.title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color(hex: 0xE5E7EB))
+            Button("启动") { model.powerToggle(rt) }
+                .buttonStyle(.ccPrimary)
+                .disabled(rt.lifecycleRefusal != nil)
+                .help(rt.lifecycleRefusal ?? "")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(hex: 0x13161D))
+    }
+
+    private var terminal: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 TerminalDirectoryMenu(rt: rt)

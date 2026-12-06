@@ -1,0 +1,57 @@
+[
+  {
+    "action" : {
+      "primary" : false,
+      "title" : "绑定节点"
+    },
+    "claudeCard" : "绑定节点后可登录",
+    "id" : "offline",
+    "mode" : "offline",
+    "wizardFlavor" : "configure",
+    "wizardTitle" : "绑定固定节点"
+  },
+  {
+    "action" : {
+      "primary" : false,
+      "title" : "绑定节点"
+    },
+    "claudeCard" : "—",
+    "id" : "hostDirect",
+    "mode" : "host_direct",
+    "wizardFlavor" : "upgrade",
+    "wizardTitle" : "绑定固定节点"
+  },
+  {
+    "action" : {
+      "primary" : true,
+      "title" : "绑定节点"
+    },
+    "claudeCard" : "—",
+    "id" : "pendingFixedNode-no-proxy",
+    "mode" : "fixed_node",
+    "wizardFlavor" : "configure",
+    "wizardTitle" : "绑定固定节点"
+  },
+  {
+    "action" : {
+      "primary" : true,
+      "title" : "绑定节点"
+    },
+    "claudeCard" : "—",
+    "id" : "pendingFixedNode-restored",
+    "mode" : "fixed_node",
+    "wizardFlavor" : "configure",
+    "wizardTitle" : "绑定固定节点"
+  },
+  {
+    "action" : {
+      "primary" : false,
+      "title" : "更换"
+    },
+    "claudeCard" : "—",
+    "id" : "fixedNode",
+    "mode" : "fixed_node",
+    "wizardFlavor" : "replace",
+    "wizardTitle" : "更换节点"
+  }
+]

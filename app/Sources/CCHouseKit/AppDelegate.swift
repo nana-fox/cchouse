@@ -258,6 +258,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         editItem.submenu = edit
         main.addItem(editItem)
 
+        // 视图: the workspace tabs, ⌘1 概览 / ⌘2 浏览器 / ⌘3 终端.
+        let viewItem = NSMenuItem()
+        let view = NSMenu(title: "视图")
+        for tab in AppModel.Tab.allCases {
+            let item = view.addItem(withTitle: tab.title, action: #selector(selectTab(_:)), keyEquivalent: tab.keyEquivalent)
+            item.target = self
+            item.representedObject = tab.rawValue
+        }
+        viewItem.submenu = view
+        main.addItem(viewItem)
+
         let acctItem = NSMenuItem()
         let acct = NSMenu(title: "账号")
         acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
@@ -293,6 +304,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func exportDiagnostics() { showMainWindow(); model.exportDiagnostics() }
     @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
     @objc private func newAccount() { showMainWindow(); model.newAccount() }
+    @objc private func selectTab(_ sender: NSMenuItem) {
+        guard let tab = (sender.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return }
+        showMainWindow()
+        model.setTab(tab)
+    }
     @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
     @objc private func openGuide() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("blob/main/README.md")) }
@@ -309,6 +325,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
             return model?.canCreateAccount ?? false
+        }
+        if item.action == #selector(selectTab(_:)) {
+            guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }
+            item.state = model.selected != nil && model.tab == tab ? .on : .off
+            return AppModel.canSelectTab(tab, hasAccount: model.selected != nil,
+                                         lifecycleRefusal: model.selected?.lifecycleRefusal, sheetOpen: model.sheet != nil)
         }
         return true
     }
@@ -327,7 +349,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let button = statusItem?.button, let model else { return }
         let text: String, color: NSColor
         if let d = model.firstDisconnected {
-            text = "\(d.config.displayName) 已暂停联网"; color = Palette.redNS
+            text = "\(d.config.displayName) \(AccountPhase.pausedDisconnected.label)"; color = Palette.redNS
         } else {
             let n = model.onlineCount
             text = "\(n) 个账号在线"; color = n > 0 ? Palette.greenNS : Palette.grayNS
@@ -354,7 +376,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 : (rt.phase == .stopped || rt.mode == .offline ? Palette.grayNS
                     : Palette.greenNS)
             item.image = Self.dot(color)
-            let detail = rt.showsDisconnect ? "已暂停" : (rt.phase == .stopped ? "已关机"
+            let detail = rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (rt.phase == .stopped ? "已关机"
                 : (rt.mode == .hostDirect ? "本机网络" : (rt.mode == .offline ? "未联网" : (rt.config.lastProbe?.location ?? "在线"))))
             let title = NSMutableAttributedString(string: rt.config.displayName + "   ")
             title.append(NSAttributedString(string: detail, attributes: [.foregroundColor: NSColor.secondaryLabelColor,

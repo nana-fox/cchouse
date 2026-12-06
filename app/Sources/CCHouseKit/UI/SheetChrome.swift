@@ -177,11 +177,31 @@ struct SheetWindowSizer: NSViewRepresentable {
         var onLimit: (CGFloat) -> Void = { _ in }
         private var pending = false
         private var reportedLimit: CGFloat?
+        private var screenObservers: [NSObjectProtocol] = []
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            observeScreen()
             scheduleApply()
         }
+
+        /// Dragged to another display, or the display itself changed: re-derive the height limit.
+        private func observeScreen() {
+            screenObservers.forEach(NotificationCenter.default.removeObserver)
+            screenObservers = []
+            guard let window else { return }
+            let refresh: @Sendable (Notification) -> Void = { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleApply() }
+            }
+            screenObservers = [
+                NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: window,
+                                                       queue: .main, using: refresh),
+                NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                       object: nil, queue: .main, using: refresh),
+            ]
+        }
+
+        deinit { screenObservers.forEach(NotificationCenter.default.removeObserver) }
 
         /// Never resize the window from inside a SwiftUI update pass.
         private func scheduleApply() {

@@ -56,6 +56,10 @@ struct AccountEntrySheet: View {
                 .transition(.opacity)
             }
         }
+        .onChange(of: model.accountEntryRestoreRequest) {
+            // ⇧⌘R while the sheet is open: only the 新建 edit page (the one showing 恢复备份) switches.
+            if spec.restoreLink != nil { switchMode(to: .restore) }
+        }
         .onDisappear {
             wizard.cancelCheck()
             restoreFlow.dismiss()
