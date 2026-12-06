@@ -456,6 +456,7 @@ enum AccountBackupCoordinator {
             } onCancel: {
                 openTask.cancel()
             }
+            try Task.checkCancellation()
             return InspectedBackup(
                 manifest: opened.manifest,
                 createdAt: opened.createdAt,
@@ -589,9 +590,12 @@ enum AccountBackupCoordinator {
         let needsGuestRestore = restoreClaude || restoreBrowser
         let tier: SizeTier = inspected.manifest.account.cpus >= SizeTier.standard.cpus ? .standard : .light
 
+        try Task.checkCancellation()
         onProgress(.init(stage: .creatingAccount))
-        let config = try await Task.detached(priority: .userInitiated) {
-            try store.create(
+        let createTask = Task.detached(priority: .userInitiated) {
+            // Last exit before the account directory is committed to disk.
+            try Task.checkCancellation()
+            return try store.create(
                 id: options.targetID,
                 displayName: displayName,
                 tier: tier,
@@ -606,7 +610,12 @@ enum AccountBackupCoordinator {
                 markRestorePending: needsGuestRestore,
                 restoredFolderNames: inspected.manifest.account.sharedFolderNames
             )
-        }.value
+        }
+        let config = try await withTaskCancellationHandler {
+            try await createTask.value
+        } onCancel: {
+            createTask.cancel()
+        }
 
         let host = makeRuntime(config)
         guard needsGuestRestore else {
@@ -626,8 +635,20 @@ enum AccountBackupCoordinator {
                 accountID: config.id,
                 displayName: config.displayName,
                 cancelled: error is CancellationError || Task.isCancelled,
-                reason: "\(error)"
+                reason: guestRestoreFailureReason(error)
             )
+        }
+    }
+
+    /// The preview is gone once the account exists, so reasons must not suggest options picked there.
+    private static func guestRestoreFailureReason(_ error: Error) -> String {
+        switch error as? BackupError {
+        case .chromiumDowngrade(let sourceMajor, let targetMajor)?:
+            return "账号环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），未导入登录态。"
+        case .leaseInvalidated?:
+            return "内置浏览器暂停租约已失效或客机服务曾重启，无法确认登录态已完整写入。"
+        default:
+            return "\(error)"
         }
     }
 
@@ -740,6 +761,7 @@ enum AccountBackupCoordinator {
                     throw BackupError.leaseInvalidated
                 }
 
+                try Task.checkCancellation()
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()

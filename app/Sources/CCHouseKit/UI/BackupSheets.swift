@@ -635,6 +635,12 @@ struct RestoreBackupSheet: View {
                         phase = .inspecting(progress)
                     }
                 }
+                guard !Task.isCancelled else {
+                    // The sheet went away (or the user cancelled) while decryption finished.
+                    inspected.cleanup()
+                    phase = .pickFile
+                    return
+                }
                 let existingNames = model.runtimes.map(\.config.displayName)
                 displayName = AccountBackupCoordinator.suggestedDisplayName(
                     from: inspected.manifest.account.displayName,
