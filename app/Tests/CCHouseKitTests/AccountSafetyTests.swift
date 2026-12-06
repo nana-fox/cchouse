@@ -641,6 +641,22 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(model.tab, .overview)
     }
 
+    func testPendingFixedNodeTabsShowTheBindPageWithoutStarting() throws {
+        let store = try fixture()
+        var pending = config(.fixedNode)
+        pending.proxy = .pendingBinding(for: id)
+        try store.save(pending)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        for tab in [AppModel.Tab.browser, .terminal] {
+            model.setTab(tab)
+            XCTAssertEqual(model.tab, tab, "the workspace shows 待绑定节点 + 绑定节点")
+            XCTAssertEqual(rt.vmState, .stopped)
+            XCTAssertNil(rt.lastError, "no refused-start banner above the bind page")
+        }
+    }
+
     func testControlStartFailsWhenVZStartsButGuestNeverAnswers() async throws {
         _ = NSApplication.shared
         let store = try fixture()

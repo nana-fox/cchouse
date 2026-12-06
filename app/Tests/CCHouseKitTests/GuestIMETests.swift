@@ -467,6 +467,58 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertTrue(h.view.performKeyEquivalent(with: key("r", [.command], 15)), "⌘R still reaches the guest")
     }
 
+    /// A real VM view's key monitor calls keyDown directly for ⌘ keys (no performKeyEquivalent, no menu pass):
+    /// keyDown hands the host shortcuts to the main menu and keeps both key transitions off the guest.
+    func testHostShortcutsReachingKeyDownRunTheMainMenu() throws {
+        final class Target: NSObject, NSMenuItemValidation {
+            var fired: [String] = []
+            var enabled = true
+            @objc func run(_ sender: NSMenuItem) { fired.append(sender.title) }
+            func validateMenuItem(_ item: NSMenuItem) -> Bool { enabled }
+        }
+        let target = Target()
+        let menu = NSMenu(), sub = NSMenu(), top = NSMenuItem()
+        for (title, key, mods) in [("概览", "1", NSEvent.ModifierFlags.command), ("终端", "3", .command),
+                                   ("恢复", "r", [.command, .shift])] {
+            let item = sub.addItem(withTitle: title, action: #selector(Target.run(_:)), keyEquivalent: key)
+            item.keyEquivalentModifierMask = mods
+            item.target = target
+        }
+        top.submenu = sub
+        menu.addItem(top)
+        let app = NSApplication.shared, saved = app.mainMenu
+        app.mainMenu = menu
+        defer { app.mainMenu = saved }
+
+        let h = try makeHarness()
+        // As AppKit reports ⇧⌘R: characters "R", charactersIgnoringModifiers "r".
+        func key(_ type: NSEvent.EventType, _ chars: String, _ flags: NSEvent.ModifierFlags, _ code: UInt16) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                             characters: flags.contains(.shift) ? chars.uppercased() : chars,
+                             charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+        }
+        for (chars, flags, code) in [("1", NSEvent.ModifierFlags.command, UInt16(18)), ("3", .command, 20), ("r", [.command, .shift], 15)] {
+            h.view.keyDown(with: key(.keyDown, chars, flags, code))
+            h.view.keyUp(with: key(.keyUp, chars, flags, code))
+        }
+        XCTAssertEqual(target.fired, ["概览", "终端", "恢复"])
+        XCTAssertTrue(h.hid.isEmpty, "no 1/3/R transition reaches the guest")
+
+        // A disabled item (open sheet) still keeps the key out of the guest.
+        target.enabled = false
+        h.view.keyDown(with: key(.keyDown, "1", .command, 18))
+        h.view.keyUp(with: key(.keyUp, "1", .command, 18))
+        XCTAssertEqual(target.fired.count, 3)
+        XCTAssertTrue(h.hid.isEmpty)
+
+        // Guest shortcuts and other modifier combinations keep going to the guest.
+        h.view.keyDown(with: key(.keyDown, "r", .command, 15))
+        h.view.keyDown(with: key(.keyDown, "1", [.command, .option], 18))
+        h.view.keyDown(with: key(.keyDown, "l", .command, 37))
+        XCTAssertEqual(h.hid.map(\.1), [15, 18, 37])
+        XCTAssertEqual(target.fired.count, 3)
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {

@@ -142,6 +142,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if routeHostShortcut(event) { return }
         guard let rt = inputRuntime else { return }
         noteGesture()
         let flags = event.modifierFlags
@@ -170,6 +171,17 @@ final class GuestDisplayView: VZVirtualMachineView {
         case .consume:
             suppressedKeyCodes.insert(event.keyCode)
         }
+    }
+
+    /// While the view is first responder, VZVirtualMachineView's own local key monitor hands ⌘ keys straight to
+    /// keyDown, so NSApp never tries them as key equivalents: the host shortcuts go to the main menu from here.
+    /// Swallowed even when the item is disabled (open sheet, no runtime yet); their keyUp stays off the guest too.
+    private func routeHostShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) else { return false }
+        suppressedKeyCodes.insert(event.keyCode)
+        _ = NSApp.mainMenu?.performKeyEquivalent(with: event)
+        return true
     }
 
     private func forwardHIDKeyDown(_ event: NSEvent) {
