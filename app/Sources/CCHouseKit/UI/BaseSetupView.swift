@@ -44,23 +44,9 @@ struct BaseSetupView: View {
 
     var body: some View {
         if inSheet {
-            VStack(spacing: 0) {
-                HStack {
-                    Text(title).font(.system(size: 16, weight: .semibold)).tracking(-0.2).foregroundStyle(Palette.ink)
-                    Spacer()
-                    // Closing only hides the sheet: a running download / install continues in the background
-                    // (偏好设置 → 运行环境 →「进度」brings it back); stopping it is the separate cancel button.
-                    Button { model.sheet = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .medium)) }
-                        .buttonStyle(IconButtonStyle())
-                        .keyboardShortcut(.cancelAction)
-                        .help("关闭")
-                }
-                .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 14)
-                content.padding(.horizontal, 22).padding(.bottom, 22)
-            }
-            .frame(width: 460)
-            .fixedSize(horizontal: false, vertical: true)
-            .background(Color.white)
+            // Closing (× / Esc) only hides the sheet: a running download / install continues in the background
+            // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate 取消 button.
+            CCSheet(title, onClose: { model.sheet = nil }) { content }
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack {

@@ -277,7 +277,7 @@ struct NodeProbeButton: View {
         Button(rt.checking ? "检测中…" : "检测") {
             rt.recheck { err in model.showToast(err ?? "检测正常") }
         }
-        .buttonStyle(.ccGhost)
+        .buttonStyle(.ccLink)
         .gated(.probe, by: rt.overview)
     }
 }
@@ -288,10 +288,8 @@ struct FoldersCard: View {
 
     var body: some View {
         Card(label: "项目文件夹") {
-            Button { model.pickFolder(for: rt) } label: {
-                HStack(spacing: 4) { Image(systemName: "plus").font(.system(size: 11, weight: .medium)); Text("添加") }
-            }
-            .buttonStyle(.ccGhost)
+            Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
+            .buttonStyle(.ccLink)
             .gated(.addFolder, by: rt.overview)
         } content: {
             if rt.config.sharedFolders.isEmpty {
@@ -313,7 +311,7 @@ struct FoldersCard: View {
     }
 }
 
-/// `.folder-row`: Mac path → ~/share/<alias>, copy-guest-path button, hover-only remove (撤销 in toast).
+/// `.folder-row`: Mac path → ~/share/<alias>, copy-guest-path and remove buttons (撤销 in toast).
 struct FolderRow: View {
     @EnvironmentObject var model: AppModel
     var folder: AccountConfig.SharedFolder
@@ -359,11 +357,13 @@ struct FolderRow: View {
                     model.showToast("已复制 \(guestPath)")
                 }
                 .gated(.copyPath, by: rt.overview, help: "复制路径")
-                actionButton("xmark", hovered: $delHover, hoverColor: Palette.red, hoverFill: 0, redFill: true) {
+                .accessibilityLabel("复制路径")
+                // Always visible (quiet ink3), brighter on hover: never hidden until hovered.
+                actionButton("xmark", hovered: $delHover, hoverColor: Palette.ink, hoverFill: 0.06) {
                     model.removeFolder(folder, from: rt)
                 }
-                .opacity(hover ? 1 : 0)
                 .gated(.removeFolder, by: rt.overview, help: "移除")
+                .accessibilityLabel("移除")
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8.5)
@@ -374,13 +374,13 @@ struct FolderRow: View {
     }
 
     private func actionButton(_ symbol: String, hovered: Binding<Bool>, hoverColor: SwiftUI.Color, hoverFill: Double,
-                              redFill: Bool = false, action: @escaping () -> Void) -> some View {
+                              action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: symbol == "xmark" ? 10.5 : 11, weight: .medium))
                 .frame(width: 24, height: 24)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(
-                    hovered.wrappedValue ? (redFill ? Palette.red.opacity(0.08) : Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(hoverFill)) : .clear))
+                    hovered.wrappedValue ? Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(hoverFill) : .clear))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -461,7 +461,7 @@ struct BrowserView: View {
                         .font(.system(size: 11.5))
                         .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(.ccGhost)
+                    .buttonStyle(.ccLink)
                     .fixedSize(horizontal: true, vertical: false)
                     .help("页面内可直接输入中文；⌘⇧I 可打开独立输入条")
                 }

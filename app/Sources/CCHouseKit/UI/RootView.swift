@@ -195,7 +195,7 @@ struct WorkspaceView: View {
                 errorBanner(err) { EmptyView() }
             case .error(let err)?:
                 errorBanner(err) {
-                    Button("好") { rt.lastError = nil }.buttonStyle(.ccGhost)
+                    Button("好") { rt.lastError = nil }.buttonStyle(.cc)
                 }
             case .oauth?:
                 // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
@@ -276,7 +276,7 @@ struct ToolbarView: View {
     }
 }
 
-/// Liquid Glass capsule segmented control matching `.tabs` in docs/design-demo.html.
+/// Liquid Glass capsule segmented control for the workspace tabs.
 struct LiquidGlassSegmentedControl: View {
     @Binding var selection: AppModel.Tab
     @Namespace private var tabNS
@@ -484,8 +484,8 @@ struct OAuthBanner: View {
             ProgressView().controlSize(.mini)
             Text(model.tab == .browser ? "请在下方完成授权" : "等待浏览器授权…")
             Spacer()
-            if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCButtonStyle(kind: .ghost, tint: Color(hex: 0x1E40AF))) }
-            Button("取消") { model.cancelOAuth() }.buttonStyle(CCButtonStyle(kind: .ghost, tint: Color(hex: 0x1E40AF)))
+            if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCLinkButtonStyle(tint: Color(hex: 0x1E40AF))) }
+            Button("取消") { model.cancelOAuth() }.buttonStyle(.cc)
         }
         .font(.system(size: 12.5))
         .foregroundStyle(Color(hex: 0x1E40AF))
@@ -586,35 +586,6 @@ struct WelcomeView: View {
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Palette.canvas)
-    }
-}
-
-struct NodeField: View {
-    @Binding var text: String
-    var placeholder: String
-    /// A status dot at the field's right end (the node link's validity).
-    var dot: Color? = nil
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            TextField(placeholder, text: $text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5, design: .monospaced))
-                .focused($isFocused)
-            if let dot { StatusDot(color: dot, size: 6.5) }
-        }
-            .padding(.horizontal, 11).padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white)
-                    .shadow(color: isFocused ? Palette.accent.opacity(0.18) : .clear, radius: 3)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(isFocused ? Palette.accent : Palette.hairline2, lineWidth: isFocused ? 1 : 0.5)
-            )
-            .animation(.easeOut(duration: 0.12), value: isFocused)
     }
 }
 

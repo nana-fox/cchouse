@@ -81,6 +81,12 @@ SHOTS = [
      "check": ["提示先按 Ctrl+C 结束等待授权码，再输入 claude 重试"]},
     {"shot": "preferences-runtime", "label": "偏好设置 · 运行环境", "group": "已有账号",
      "check": ["显示当前清单、下载缓存和新版运行环境入口"]},
+    {"shot": "export-form", "label": "导出备份 · 表单", "group": "弹窗",
+     "check": ["456pt 标准宽，口令框聚焦有蓝框", "生成 / 复制 / 显示为蓝字链接", "底栏取消（Esc）+ 导出…"]},
+    {"shot": "export-done", "label": "导出备份 · 完成", "group": "弹窗",
+     "check": ["短内容自动收紧，不留异常空白", "在访达中显示 + 完成"]},
+    {"shot": "restore-pick", "label": "从备份恢复 · 选择文件", "group": "弹窗",
+     "check": ["口令框带显示 / 隐藏", "底栏取消（Esc）+ 解析备份"]},
     {"shot": "welcome-disabled", "label": "欢迎页 · 新建账号禁用", "group": "主页面",
      "check": ["准备期间新建账号按钮禁用"]},
 ]

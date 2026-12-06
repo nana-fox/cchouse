@@ -1,0 +1,391 @@
+import AppKit
+import SwiftUI
+
+/// Shared sheet metrics (docs/ux/README.md §6).
+enum SheetLayout {
+    static let standardWidth: CGFloat = 456
+    /// Tallest a sheet gets (a 13" screen still shows it whole); taller bodies scroll.
+    static let maxHeight: CGFloat = 700
+    /// Room kept free above and below the sheet on short screens.
+    static let screenMargin: CGFloat = 60
+    static let horizontalPadding: CGFloat = 22
+    static let footerBackground = Color(hex: 0xF8F9FB)
+}
+
+/// The one sheet shell (docs/ux/README.md §6): header with title, optional accessory and ×; a top-aligned
+/// body that scrolls past `SheetLayout.maxHeight`; an optional fixed footer. The window follows the
+/// content's height both ways (`SheetWindowSizer`), its top edge staying put.
+///
+/// Esc: the × holds `.cancelAction` unless the footer has its own 取消 (`closeBindsEscape: false`),
+/// which then holds it, so a sheet always answers Esc exactly once.
+struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
+    static var standardWidth: CGFloat { SheetLayout.standardWidth }
+
+    let title: String
+    var closeDisabled = false
+    var closeBindsEscape = true
+    var dismissDisabled = false
+    var bodySpacing: CGFloat = 14
+    let onClose: () -> Void
+    private let hasFooter: Bool
+    private let content: Content
+    private let footer: Footer
+    private let accessory: Accessory
+
+    @State private var headerHeight: CGFloat = 0
+    @State private var bodyHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
+
+    init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
+         bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
+         @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer,
+         @ViewBuilder trailingAccessory: () -> Accessory) {
+        self.title = title
+        self.closeDisabled = closeDisabled
+        self.closeBindsEscape = closeBindsEscape
+        self.dismissDisabled = dismissDisabled
+        self.bodySpacing = bodySpacing
+        self.onClose = onClose
+        self.hasFooter = Footer.self != EmptyView.self
+        self.content = content()
+        self.footer = footer()
+        self.accessory = trailingAccessory()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header.reportHeight($headerHeight)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: bodySpacing) { content }
+                    .font(.system(size: 13)).foregroundStyle(Palette.ink2)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, SheetLayout.horizontalPadding).padding(.top, 4).padding(.bottom, 20)
+                    .reportHeight($bodyHeight)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(bodyHeight > bodyLimit ? .automatic : .never)
+            // Ideal = the content (so the sheet hugs it); never taller than the content or the limit.
+            .frame(minHeight: 0, idealHeight: shownBodyHeight, maxHeight: shownBodyHeight)
+            if hasFooter {
+                HStack(spacing: 8) { footer }
+                    .frame(minHeight: 28)
+                    .padding(.horizontal, SheetLayout.horizontalPadding).padding(.vertical, 12)
+                    .background(SheetLayout.footerBackground)
+                    .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
+                    .reportHeight($footerHeight)
+            }
+        }
+        .frame(width: SheetLayout.standardWidth)
+        // While the window catches up with a shorter body, the content stays pinned to the top.
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color.white)
+        .background(SheetWindowSizer(height: shownBodyHeight.map { headerHeight + $0 + footerHeight } ?? 0))
+        .interactiveDismissDisabled(dismissDisabled)
+        .fittedSheet()
+    }
+
+    private var bodyLimit: CGFloat { max(120, SheetLayout.maxHeight - headerHeight - footerHeight) }
+    private var shownBodyHeight: CGFloat? { bodyHeight > 0 ? min(bodyHeight, bodyLimit) : nil }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 16, weight: .semibold))
+                .tracking(-0.2)
+                .foregroundStyle(Palette.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            accessory
+            closeButton
+        }
+        .padding(.leading, SheetLayout.horizontalPadding).padding(.trailing, 16)
+        .padding(.top, 16).padding(.bottom, 10)
+    }
+
+    @ViewBuilder private var closeButton: some View {
+        let button = Button(action: onClose) {
+            Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+        }
+        .buttonStyle(IconButtonStyle())
+        .disabled(closeDisabled)
+        .help("关闭")
+        .accessibilityLabel("关闭")
+        if closeBindsEscape {
+            button.keyboardShortcut(.cancelAction)
+        } else {
+            button
+        }
+    }
+}
+
+extension CCSheet where Accessory == EmptyView {
+    init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
+         bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
+         @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
+        self.init(title, closeDisabled: closeDisabled, closeBindsEscape: closeBindsEscape, dismissDisabled: dismissDisabled,
+                  bodySpacing: bodySpacing, onClose: onClose, content: content, footer: footer,
+                  trailingAccessory: { EmptyView() })
+    }
+}
+
+extension CCSheet where Accessory == EmptyView, Footer == EmptyView {
+    init(_ title: String, closeDisabled: Bool = false, dismissDisabled: Bool = false, bodySpacing: CGFloat = 14,
+         onClose: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.init(title, closeDisabled: closeDisabled, closeBindsEscape: true, dismissDisabled: dismissDisabled,
+                  bodySpacing: bodySpacing, onClose: onClose, content: content, footer: { EmptyView() },
+                  trailingAccessory: { EmptyView() })
+    }
+}
+
+private extension View {
+    func reportHeight(_ height: Binding<CGFloat>) -> some View {
+        onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height.wrappedValue = $0 }
+    }
+}
+
+/// Keeps the hosting window exactly as tall as the sheet's content: shrinks as well as grows, holds the
+/// window's top edge (`maxY`) still, and clamps to `SheetLayout.maxHeight` and the visible screen.
+/// Without it a presented sheet keeps its first height (`.presentationSizing(.fitted)` sizes it once).
+/// macOS 26 re-centres sheets over their parent after the resize; the requested frame is top-anchored.
+struct SheetWindowSizer: NSViewRepresentable {
+    /// The content's ideal height; 0 until it has been measured.
+    var height: CGFloat
+
+    func makeNSView(context: Context) -> SheetSizerView { SheetSizerView() }
+
+    func updateNSView(_ view: SheetSizerView, context: Context) {
+        view.targetHeight = height
+    }
+
+    final class SheetSizerView: NSView {
+        var targetHeight: CGFloat = 0 {
+            didSet { if abs(targetHeight - oldValue) > 0.5 { scheduleApply() } }
+        }
+        private var pending = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            scheduleApply()
+        }
+
+        /// Never resize the window from inside a SwiftUI update pass.
+        private func scheduleApply() {
+            guard !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                self?.pending = false
+                self?.apply()
+            }
+        }
+
+        private func apply() {
+            guard let window, targetHeight > 0 else { return }
+            let screenLimit = (window.screen?.visibleFrame.height).map { $0 - SheetLayout.screenMargin } ?? .greatestFiniteMagnitude
+            let contentHeight = min(targetHeight, SheetLayout.maxHeight, screenLimit)
+            let frame = window.frame
+            let contentRect = window.contentRect(forFrameRect: frame)
+            let newHeight = contentHeight + (frame.height - contentRect.height)
+            window.contentMinSize = NSSize(width: contentRect.width, height: contentHeight)
+            window.contentMaxSize = NSSize(width: contentRect.width, height: contentHeight)
+            guard abs(newHeight - frame.height) > 1 else { return }
+            var next = frame
+            next.size.height = newHeight
+            next.origin.y = frame.maxY - newHeight
+            if window.isVisible {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    window.animator().setFrame(next, display: true)
+                }
+            } else {
+                window.setFrame(next, display: false)
+            }
+        }
+    }
+}
+
+/// Labelled form row: 12pt label (with an optional trailing link) above the control.
+struct CCFormField<Control: View, Trailing: View>: View {
+    let label: String
+    private let control: Control
+    private let trailing: Trailing
+
+    init(_ label: String, @ViewBuilder control: () -> Control, @ViewBuilder trailing: () -> Trailing) {
+        self.label = label
+        self.control = control()
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Spacer(minLength: 4)
+                // A link's hover inset hangs outside so its text lines up with the field's edge.
+                trailing.padding(.trailing, -5)
+            }
+            control
+        }
+    }
+}
+
+extension CCFormField where Trailing == EmptyView {
+    init(_ label: String, @ViewBuilder control: () -> Control) {
+        self.init(label, control: control, trailing: { EmptyView() })
+    }
+}
+
+/// The one text field: proportional (`.text`, names), monospaced (`.mono`, links) or secure (`.secure`,
+/// passphrases; an inline 显示 / 隐藏 link when given the reveal binding). Blue focus ring, radius 8,
+/// errors in 12pt red underneath.
+struct CCTextField: View {
+    enum Style {
+        case text
+        case mono
+        /// `reveal` both shows the passphrase and, when `revealToggle`, puts the 显示 / 隐藏 link in the field.
+        case secure(reveal: Binding<Bool>?, revealToggle: Bool = true)
+    }
+
+    @Binding var text: String
+    var placeholder: String
+    var style: Style = .text
+    /// A status dot at the field's right end (e.g. the node link's validity).
+    var dot: Color? = nil
+    var error: String? = nil
+    @FocusState private var isFocused: Bool
+
+    init(text: Binding<String>, placeholder: String, style: Style = .text, dot: Color? = nil, error: String? = nil) {
+        self._text = text
+        self.placeholder = placeholder
+        self.style = style
+        self.dot = dot
+        self.error = error
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                input
+                    .textFieldStyle(.plain)
+                    .font(font)
+                    .focused($isFocused)
+                if let dot { StatusDot(color: dot, size: 6.5) }
+                if case .secure(let reveal?, true) = style {
+                    Button(reveal.wrappedValue ? "隐藏" : "显示") { reveal.wrappedValue.toggle() }
+                        .buttonStyle(.ccLink)
+                        .accessibilityLabel(reveal.wrappedValue ? "隐藏口令" : "显示口令")
+                }
+            }
+            .padding(.leading, 11).padding(.trailing, trailingPadding).padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white)
+                    .shadow(color: isFocused ? Palette.accent.opacity(0.18) : .clear, radius: 3)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isFocused ? Palette.accent : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
+                                  lineWidth: isFocused ? 1 : 0.5)
+            )
+            .animation(.easeOut(duration: 0.12), value: isFocused)
+            if let error {
+                Text(error).font(.system(size: 12)).foregroundStyle(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder private var input: some View {
+        switch style {
+        case .secure(let reveal, _) where reveal?.wrappedValue != true:
+            SecureField(placeholder, text: $text)
+        default:
+            TextField(placeholder, text: $text)
+        }
+    }
+
+    private var font: Font {
+        switch style {
+        case .text: return .system(size: 13)
+        case .mono, .secure: return .system(size: 12.5, design: .monospaced)
+        }
+    }
+
+    private var trailingPadding: CGFloat {
+        if case .secure(_?, true) = style { return 5 }
+        return 11
+    }
+}
+
+/// Equal-width segmented control: `.regular30` (sheet mode tabs) or `.compact24` (preference rows).
+/// Each segment is a button carrying `.isSelected` for VoiceOver.
+struct CCSegmented<Value: Hashable>: View {
+    enum Size { case regular30, compact24 }
+    struct Option {
+        var value: Value
+        var title: String
+        var accessibilityLabel: String? = nil
+    }
+
+    @Binding var selection: Value
+    var options: [Option]
+    var size: Size = .regular30
+    @State private var hovered: Value?
+    @Namespace private var ns
+
+    /// Horizontal space the control itself takes: outer padding plus the gaps between segments.
+    static func chrome(size: Size, count: Int) -> CGFloat { 2 * inset(size) + 2 * CGFloat(count - 1) }
+    static func inset(_ size: Size) -> CGFloat { size == .regular30 ? 3 : 2.5 }
+
+    static func segmentLabel(_ title: String, active: Bool, size: Size) -> some View {
+        Text(title)
+            .font(.system(size: size == .regular30 ? 11.5 : 12, weight: active ? .semibold : .medium))
+            .lineLimit(1).truncationMode(.tail)
+            .padding(.horizontal, size == .regular30 ? 6 : 12)
+    }
+
+    var body: some View {
+        let radius: CGFloat = size == .regular30 ? 7 : 5
+        HStack(spacing: 2) {
+            ForEach(options, id: \.value) { option in
+                let active = selection == option.value
+                Button {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) { selection = option.value }
+                } label: {
+                    Self.segmentLabel(option.title, active: active, size: size)
+                        .foregroundStyle(active || hovered == option.value ? Palette.ink : Palette.ink2)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: size == .regular30 ? 30 : 24)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                    .fill(Color.white)
+                                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.10), radius: 1.25, x: 0, y: 1)
+                                    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                        .strokeBorder(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.06), lineWidth: 0.5))
+                                    .matchedGeometryEffect(id: "segment", in: ns)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 ? option.value : (hovered == option.value ? nil : hovered) }
+                .accessibilityLabel(option.accessibilityLabel ?? option.title)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(Self.inset(size))
+        .background(RoundedRectangle(cornerRadius: radius + 2, style: .continuous).fill(Palette.segmentedTrack))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+extension View {
+    @ViewBuilder func fittedSheet() -> some View {
+        if #available(macOS 15.0, *) {
+            self.presentationSizing(.fitted)
+        } else {
+            self
+        }
+    }
+}

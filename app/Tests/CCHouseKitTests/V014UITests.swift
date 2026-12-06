@@ -56,7 +56,7 @@ final class V014UITests: XCTestCase {
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "检查次数用完")
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前 0.1.4")
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.upToDate("0.1.4"), current: "0.1.4"), "0.1.4 · 已是最新")
-        let src = try source("UI/NodeSheet.swift")
+        let src = try source("UI/PreferencesSheet.swift")
         let row = try XCTUnwrap(src.components(separatedBy: "private var updateRow").last?
             .components(separatedBy: "private var usageRow").first)
         XCTAssertTrue(row.contains("case .rateLimited(let page, _)"))

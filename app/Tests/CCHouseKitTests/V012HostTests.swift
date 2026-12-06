@@ -86,7 +86,7 @@ final class V012HostTests: XCTestCase {
             for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
                 for quoted in line.split(separator: "\"").enumerated().filter({ $0.offset % 2 == 1 }).map(\.element) {
                     for bad in ["底包", "客机", "虚拟机", "宿主机"] {
-                        if name == "NodeSheet.swift", bad == "客机", quoted == "将清空客机内所有文件，节点与共享文件夹保留。" {
+                        if name == "Dialogs.swift", bad == "客机", quoted == "将清空客机内所有文件，节点与共享文件夹保留。" {
                             continue
                         }
                         XCTAssertFalse(quoted.contains(bad), "\(name): \"\(quoted)\"")
