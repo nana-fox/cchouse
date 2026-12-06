@@ -470,8 +470,14 @@ final class UXSnapshotTests: XCTestCase {
                 XCTAssertTrue(s.body.contains("CCSheet("), "\(name): \(s.name) must use CCSheet")
                 XCTAssertFalse(s.body.contains(".frame(width: 4"), "\(name): \(s.name) takes its width from CCSheet")
             }
-            if name.contains("Sheet") {
+            if name.contains("Sheet") || name == "BaseSetupView.swift" {
                 XCTAssertFalse(text.contains("Spacer(minLength: 0)"), "\(name): the body is top-aligned, nothing stretches it")
+                // No height pinning: `.fixedSize(vertical:)` anywhere, or `.fixedSize(` on the body's outer container
+                // (a modifier at the `var body` level). Wrapping text inside rows keeps its `.fixedSize(horizontal: false, …)`.
+                XCTAssertFalse(text.contains(".fixedSize(vertical:"), "\(name): .fixedSize(vertical:)")
+                for line in text.components(separatedBy: "\n") where line.hasPrefix("        .fixedSize(") || (line.hasPrefix("            .fixedSize(") && name == "BaseSetupView.swift") {
+                    XCTFail("\(name): outer container pinned by \(line.trimmingCharacters(in: .whitespaces))")
+                }
             }
         }
         XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "RestoreBackupSheet", "PreferencesSheet"])

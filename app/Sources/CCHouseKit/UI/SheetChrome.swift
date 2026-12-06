@@ -35,6 +35,8 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
     @State private var headerHeight: CGFloat = 0
     @State private var bodyHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
+    /// The tallest the window may get on this screen (reported back by `SheetWindowSizer`).
+    @State private var windowLimit: CGFloat = SheetLayout.maxHeight
 
     init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
          bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
@@ -79,12 +81,14 @@ struct CCSheet<Content: View, Footer: View, Accessory: View>: View {
         // While the window catches up with a shorter body, the content stays pinned to the top.
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color.white)
-        .background(SheetWindowSizer(height: shownBodyHeight.map { headerHeight + $0 + footerHeight } ?? 0))
+        .background(SheetWindowSizer(height: shownBodyHeight.map { headerHeight + $0 + footerHeight } ?? 0,
+                                     onLimit: { windowLimit = $0 }))
         .interactiveDismissDisabled(dismissDisabled)
         .fittedSheet()
     }
 
-    private var bodyLimit: CGFloat { max(120, SheetLayout.maxHeight - headerHeight - footerHeight) }
+    /// Same clamp as the window's, so a body cut by a short screen still shows its scroll bar.
+    private var bodyLimit: CGFloat { max(120, windowLimit - headerHeight - footerHeight) }
     private var shownBodyHeight: CGFloat? { bodyHeight > 0 ? min(bodyHeight, bodyLimit) : nil }
 
     private var header: some View {
@@ -146,14 +150,19 @@ private extension View {
 /// Keeps the hosting window exactly as tall as the sheet's content: shrinks as well as grows, holds the
 /// window's top edge (`maxY`) still, and clamps to `SheetLayout.maxHeight` and the visible screen.
 /// Without it a presented sheet keeps its first height (`.presentationSizing(.fitted)` sizes it once).
-/// macOS 26 re-centres sheets over their parent after the resize; the requested frame is top-anchored.
+/// macOS 27 re-centres sheets over their parent after the resize; the requested frame is top-anchored.
+/// With 减少动态效果 on, the window jumps to its new height instead of animating.
 struct SheetWindowSizer: NSViewRepresentable {
     /// The content's ideal height; 0 until it has been measured.
     var height: CGFloat
+    /// Receives `min(SheetLayout.maxHeight, visible screen height − margin)` whenever it changes.
+    var onLimit: (CGFloat) -> Void = { _ in }
 
     func makeNSView(context: Context) -> SheetSizerView { SheetSizerView() }
 
     func updateNSView(_ view: SheetSizerView, context: Context) {
+        view.reduceMotion = context.environment.accessibilityReduceMotion
+        view.onLimit = onLimit
         view.targetHeight = height
     }
 
@@ -161,7 +170,10 @@ struct SheetWindowSizer: NSViewRepresentable {
         var targetHeight: CGFloat = 0 {
             didSet { if abs(targetHeight - oldValue) > 0.5 { scheduleApply() } }
         }
+        var reduceMotion = false
+        var onLimit: (CGFloat) -> Void = { _ in }
         private var pending = false
+        private var reportedLimit: CGFloat?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -179,9 +191,15 @@ struct SheetWindowSizer: NSViewRepresentable {
         }
 
         private func apply() {
-            guard let window, targetHeight > 0 else { return }
+            guard let window else { return }
             let screenLimit = (window.screen?.visibleFrame.height).map { $0 - SheetLayout.screenMargin } ?? .greatestFiniteMagnitude
-            let contentHeight = min(targetHeight, SheetLayout.maxHeight, screenLimit)
+            let limit = min(SheetLayout.maxHeight, screenLimit)
+            if reportedLimit != limit {
+                reportedLimit = limit
+                onLimit(limit)
+            }
+            guard targetHeight > 0 else { return }
+            let contentHeight = min(targetHeight, limit)
             let frame = window.frame
             let contentRect = window.contentRect(forFrameRect: frame)
             let newHeight = contentHeight + (frame.height - contentRect.height)
@@ -191,14 +209,14 @@ struct SheetWindowSizer: NSViewRepresentable {
             var next = frame
             next.size.height = newHeight
             next.origin.y = frame.maxY - newHeight
-            if window.isVisible {
+            if window.isVisible, !reduceMotion {
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.18
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     window.animator().setFrame(next, display: true)
                 }
             } else {
-                window.setFrame(next, display: false)
+                window.setFrame(next, display: window.isVisible)
             }
         }
     }
@@ -224,8 +242,20 @@ struct CCFormField<Control: View, Trailing: View>: View {
                 // A link's hover inset hangs outside so its text lines up with the field's edge.
                 trailing.padding(.trailing, -5)
             }
-            control
+            control.environment(\.ccFieldLabel, label)
         }
+    }
+}
+
+private struct CCFieldLabelKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+extension EnvironmentValues {
+    /// The enclosing `CCFormField`'s label: what VoiceOver reads for the field inside it.
+    var ccFieldLabel: String? {
+        get { self[CCFieldLabelKey.self] }
+        set { self[CCFieldLabelKey.self] = newValue }
     }
 }
 
@@ -252,14 +282,19 @@ struct CCTextField: View {
     /// A status dot at the field's right end (e.g. the node link's validity).
     var dot: Color? = nil
     var error: String? = nil
+    /// VoiceOver name; defaults to the enclosing `CCFormField`'s label, then the placeholder.
+    var accessibilityLabel: String? = nil
     @FocusState private var isFocused: Bool
+    @Environment(\.ccFieldLabel) private var fieldLabel
 
-    init(text: Binding<String>, placeholder: String, style: Style = .text, dot: Color? = nil, error: String? = nil) {
+    init(text: Binding<String>, placeholder: String, style: Style = .text, dot: Color? = nil, error: String? = nil,
+         accessibilityLabel: String? = nil) {
         self._text = text
         self.placeholder = placeholder
         self.style = style
         self.dot = dot
         self.error = error
+        self.accessibilityLabel = accessibilityLabel
     }
 
     var body: some View {
@@ -268,7 +303,9 @@ struct CCTextField: View {
                 input
                     .textFieldStyle(.plain)
                     .font(font)
+                    .foregroundStyle(Palette.ink)
                     .focused($isFocused)
+                    .accessibilityLabel(accessibilityLabel ?? fieldLabel ?? placeholder)
                 if let dot { StatusDot(color: dot, size: 6.5) }
                 if case .secure(let reveal?, true) = style {
                     Button(reveal.wrappedValue ? "隐藏" : "显示") { reveal.wrappedValue.toggle() }
@@ -298,11 +335,14 @@ struct CCTextField: View {
     @ViewBuilder private var input: some View {
         switch style {
         case .secure(let reveal, _) where reveal?.wrappedValue != true:
-            SecureField(placeholder, text: $text)
+            SecureField("", text: $text, prompt: prompt)
         default:
-            TextField(placeholder, text: $text)
+            TextField("", text: $text, prompt: prompt)
         }
     }
+
+    /// Explicit soft gray: an inherited foreground style would draw the prompt as dark as typed text.
+    private var prompt: Text { Text(placeholder).foregroundStyle(Palette.ink3) }
 
     private var font: Font {
         switch style {

@@ -447,10 +447,10 @@ struct NodeSheet: View {
         case .failed(let msg) where msg.hasPrefix("已创建"):
             // The account exists already (only its first boot failed): going back would create a second one.
             Spacer()
-            Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary)
+            Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .failed:
             Spacer()
-            Button("返回") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary)
+            Button("返回") { wizard.phase = .edit; wizard.refreshDial() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .passed:
             Spacer()
             if let title = wizard.spec.applyTitle {

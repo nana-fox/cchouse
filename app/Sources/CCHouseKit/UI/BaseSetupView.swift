@@ -86,11 +86,13 @@ struct BaseSetupView: View {
                     .buttonStyle(.cc).disabled(facts.cancelling)
             case .idle, .failed:
                 if case .failed(let message, let detail) = facts.state { FailureNote(message: message, detail: detail) }
+                // Secondary left, primary right (docs/ux/README.md §5).
                 HStack(spacing: 8) {
-                    Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
                     if facts.hasPartial {
                         Button("丢弃断点") { setup.discardResume() }.buttonStyle(.cc)
                     }
+                    Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
+                        .keyboardShortcut(.defaultAction)
                 }
             }
         }

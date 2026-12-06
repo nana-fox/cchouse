@@ -179,7 +179,7 @@ struct ExportBackupSheet: View {
 
         case .failed:
             Spacer()
-            Button("返回") { phase = .form }.buttonStyle(.ccPrimary)
+            Button("返回") { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .done(let url):
             Button("在访达中显示") {
@@ -445,9 +445,9 @@ struct RestoreBackupSheet: View {
         case .failed(_, let inspected):
             Spacer()
             if let inspected {
-                Button("返回") { phase = .preview(inspected) }.buttonStyle(.ccPrimary)
+                Button("返回") { phase = .preview(inspected) }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
             } else {
-                Button("返回") { phase = .pickFile }.buttonStyle(.ccPrimary)
+                Button("返回") { phase = .pickFile }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
             }
 
         case .createdIncomplete(let id, _):
