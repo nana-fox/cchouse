@@ -441,6 +441,12 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertTrue(V.isHostShortcut(key: "R", modifiers: [.command, .shift]), "⇧⌘R → 从备份恢复账号…")
         XCTAssertTrue(V.isHostShortcut(key: "q", modifiers: [.command]))
         XCTAssertTrue(V.isHostShortcut(key: ",", modifiers: [.command]))
+        // Only the exact menu masks: other chords on the same keys have no menu item and stay with the guest.
+        XCTAssertFalse(V.isHostShortcut(key: ",", modifiers: [.command, .option]), "⌥⌘, → guest")
+        XCTAssertFalse(V.isHostShortcut(key: "q", modifiers: [.command, .control]), "⌃⌘Q → guest")
+        XCTAssertFalse(V.isHostShortcut(key: "h", modifiers: [.command, .option]), "⌥⌘H → guest")
+        XCTAssertFalse(V.isHostShortcut(key: "`", modifiers: [.command]), "⌘` has no menu item → guest")
+        XCTAssertFalse(V.isHostShortcut(key: "R", modifiers: [.command, .shift, .control]))
         // Ordinary browser shortcuts still go to the guest.
         XCTAssertFalse(V.isHostShortcut(key: "r", modifiers: [.command]), "⌘R reloads the guest page")
         XCTAssertFalse(V.isHostShortcut(key: "r", modifiers: [.command, .shift, .option]))
@@ -465,6 +471,64 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertFalse(h.view.performKeyEquivalent(with: key("3", [.command], 20)))
         XCTAssertFalse(h.view.performKeyEquivalent(with: key("R", [.command, .shift], 15)))
         XCTAssertTrue(h.view.performKeyEquivalent(with: key("r", [.command], 15)), "⌘R still reaches the guest")
+    }
+
+    /// A real VM view's key monitor calls keyDown directly for ⌘ keys (no performKeyEquivalent, no menu pass):
+    /// keyDown hands the host shortcuts to the main menu and keeps both key transitions off the guest.
+    func testHostShortcutsReachingKeyDownRunTheMainMenu() throws {
+        final class Target: NSObject, NSMenuItemValidation {
+            var fired: [String] = []
+            var enabled = true
+            @objc func run(_ sender: NSMenuItem) { fired.append(sender.title) }
+            func validateMenuItem(_ item: NSMenuItem) -> Bool { enabled }
+        }
+        let target = Target()
+        let menu = NSMenu(), sub = NSMenu(), top = NSMenuItem()
+        for (title, key, mods) in [("概览", "1", NSEvent.ModifierFlags.command), ("终端", "3", .command),
+                                   ("设置", ",", .command), ("恢复", "r", [.command, .shift])] {
+            let item = sub.addItem(withTitle: title, action: #selector(Target.run(_:)), keyEquivalent: key)
+            item.keyEquivalentModifierMask = mods
+            item.target = target
+        }
+        top.submenu = sub
+        menu.addItem(top)
+        let app = NSApplication.shared, saved = app.mainMenu
+        app.mainMenu = menu
+        defer { app.mainMenu = saved }
+
+        let h = try makeHarness()
+        // Built from CGEvents so AppKit fills in the native characters (⇧⌘R: "r" / "R"), which NSMenu matches against.
+        func key(_ code: CGKeyCode, _ flags: CGEventFlags, down: Bool = true) -> NSEvent {
+            let cg = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+            cg.flags = flags
+            return NSEvent(cgEvent: cg)!
+        }
+        let restore = key(15, [.maskCommand, .maskShift])
+        XCTAssertEqual(restore.characters, "r")
+        XCTAssertEqual(restore.charactersIgnoringModifiers, "R")
+        for (code, flags) in [(CGKeyCode(18), CGEventFlags.maskCommand), (20, .maskCommand), (15, [.maskCommand, .maskShift])] {
+            h.view.keyDown(with: key(code, flags))
+            h.view.keyUp(with: key(code, flags, down: false))
+        }
+        XCTAssertEqual(target.fired, ["概览", "终端", "恢复"])
+        XCTAssertTrue(h.hid.isEmpty, "no 1/3/R transition reaches the guest")
+
+        // A disabled item (open sheet) still keeps the key out of the guest.
+        target.enabled = false
+        h.view.keyDown(with: key(18, .maskCommand))
+        h.view.keyUp(with: key(18, .maskCommand, down: false))
+        XCTAssertEqual(target.fired.count, 3)
+        XCTAssertTrue(h.hid.isEmpty)
+        target.enabled = true
+
+        // Guest shortcuts and chords with no host menu item (⌥⌘1, ⌥⌘,, ⌘`) keep going to the guest.
+        h.view.keyDown(with: key(15, .maskCommand))
+        h.view.keyDown(with: key(18, [.maskCommand, .maskAlternate]))
+        h.view.keyDown(with: key(43, [.maskCommand, .maskAlternate]))
+        h.view.keyDown(with: key(50, .maskCommand))
+        h.view.keyDown(with: key(37, .maskCommand))
+        XCTAssertEqual(h.hid.map(\.1), [15, 18, 43, 50, 37])
+        XCTAssertEqual(target.fired.count, 3)
     }
 
     // MARK: P2-6 NUL

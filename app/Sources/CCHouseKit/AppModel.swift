@@ -414,7 +414,8 @@ final class AppModel: ObservableObject {
         imeVisible = false
         guard let rt = selected else { return }
         if byUser { noteUserGesture(rt) }
-        if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil { rt.start() }
+        // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
+        if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) { rt.start() }
         if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
         if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
     }
