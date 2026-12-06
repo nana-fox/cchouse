@@ -11,6 +11,19 @@ final class GuestDisplayView: VZVirtualMachineView {
     weak var runtime: AccountRuntime?
     /// Host-reserved shortcuts that stay with the app menu.
     private static let hostKeys: Set<String> = ["q", ",", "h", "m", "`"]
+    /// 视图 ⌘1/⌘2/⌘3: exactly ⌘, so ⌥⌘1 and friends still reach the guest.
+    private static let tabKeys: Set<String> = ["1", "2", "3"]
+
+    /// Whether a ⌘ key equivalent belongs to the host menu instead of the guest browser.
+    static func isHostShortcut(key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let mods = modifiers.intersection([.command, .shift, .option, .control])
+        guard mods.contains(.command) else { return false }
+        let key = key.lowercased()
+        let shift = mods.contains(.shift)
+        if hostKeys.contains(key) && !shift { return true }
+        if tabKeys.contains(key) && mods == .command { return true }
+        return key == "r" && mods == [.command, .shift] // 从备份恢复账号…
+    }
 
     init(runtime: AccountRuntime) {
         self.runtime = runtime
@@ -387,8 +400,8 @@ final class GuestDisplayView: VZVirtualMachineView {
         }
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let shift = event.modifierFlags.contains(.shift)
-        if Self.hostKeys.contains(key) && !shift {
-            return false // let the main menu handle Quit / Preferences / Hide / Minimize
+        if Self.isHostShortcut(key: key, modifiers: event.modifierFlags) {
+            return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复账号
         }
         guard let runtime = inputRuntime else { return false }
         noteGesture()

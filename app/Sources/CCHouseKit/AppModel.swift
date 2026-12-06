@@ -420,6 +420,11 @@ final class AppModel: ObservableObject {
     }
 
     /// 视图 ⌘1–⌘3: needs a selected account and no open sheet; 浏览器 / 终端 also need an account that admits work.
+    /// The tab actually on screen: an account operation pins the workspace to 概览.
+    nonisolated static func visibleTab(_ tab: Tab, lifecycleRefusal: String?) -> Tab {
+        lifecycleRefusal == nil ? tab : .overview
+    }
+
     nonisolated static func canSelectTab(_ tab: Tab, hasAccount: Bool, lifecycleRefusal: String?, sheetOpen: Bool) -> Bool {
         hasAccount && !sheetOpen && (tab == .overview || lifecycleRefusal == nil)
     }

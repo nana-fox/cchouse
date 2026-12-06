@@ -283,6 +283,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(AppModel.canSelectTab(.terminal, hasAccount: false, lifecycleRefusal: nil, sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: nil, sheetOpen: true))
         XCTAssertTrue(AppModel.canSelectTab(.terminal, hasAccount: true, lifecycleRefusal: nil, sheetOpen: false))
+        // 视图 menu checkmark and the segmented control follow the tab on screen, not the remembered one.
+        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置账号环境"), .overview)
+        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: nil), .terminal)
         XCTAssertNil(PowerControlSpec.disabledReason(vmState: .running, lifecycleRefusal: nil))
         XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopping, lifecycleRefusal: nil), "正在关机…")
         XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopped, lifecycleRefusal: "cchouse 正在退出"), "cchouse 正在退出")
@@ -864,12 +867,17 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: Self.pageCanvas)
 
+        // Restored from a backup whose node was dropped, and the restore did not finish.
         var pending = fixtureAccount(.fixedNode)
         pending.proxy = .pendingBinding(for: pending.id)
         let (pendingModel, pendingRoot) = try makeModel(readyBase: true, account: pending)
         defer { dispose(pendingModel, pendingRoot) }
-        try shot("overview-pending", OverviewView(rt: try XCTUnwrap(pendingModel.selected)), model: pendingModel,
-                 canvas: Self.pageCanvas)
+        let pendingRuntime = try XCTUnwrap(pendingModel.selected)
+        try FileOps.writeAtomically(Data("pending\n".utf8),
+                                    to: AccountStore(paths: CCHPaths(root: pendingRoot)).restorePendingFile(pending.id), mode: 0o600)
+        pendingRuntime.refreshRestoreMarkers()
+        XCTAssertTrue(pendingRuntime.restorePending)
+        try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
     }
 
     /// 终端 on a stopped account, the 节点断开 banner and the 中文输入 bar (Issue #150 B2 / B4 / e).
@@ -884,6 +892,14 @@ final class UXSnapshotTests: XCTestCase {
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         try shot("banner-disconnect", DisconnectBanner(rt: runtime).frame(width: 720), model: model)
         try shot("ime-bar", IMEBar().padding(24).background(Color(hex: 0xFAF9F6)), model: model)
+
+        var pending = fixtureAccount(.fixedNode)
+        pending.proxy = .pendingBinding(for: pending.id)
+        let (pendingModel, pendingRoot) = try makeModel(readyBase: true, account: pending)
+        defer { dispose(pendingModel, pendingRoot) }
+        let pendingRuntime = try XCTUnwrap(pendingModel.selected)
+        XCTAssertTrue(NodeWizard.needsBinding(pendingRuntime))
+        try shot("terminal-pending", TerminalTabView(rt: pendingRuntime), model: pendingModel, canvas: CGSize(width: 720, height: 420))
     }
 
     func testRenderWorkspaceResetLocked() throws {

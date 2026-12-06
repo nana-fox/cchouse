@@ -429,6 +429,44 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertGreaterThan(h.view.caretInvalidations, before)
     }
 
+    // MARK: Host menu shortcuts (Issue #150)
+
+    func testViewAndRestoreShortcutsStayWithTheHostMenu() throws {
+        typealias V = GuestDisplayView
+        for key in ["1", "2", "3"] {
+            XCTAssertTrue(V.isHostShortcut(key: key, modifiers: [.command]), "⌘\(key) → 视图 menu")
+            XCTAssertFalse(V.isHostShortcut(key: key, modifiers: [.command, .shift]), "⇧⌘\(key) → guest")
+            XCTAssertFalse(V.isHostShortcut(key: key, modifiers: [.command, .option]), "⌥⌘\(key) → guest")
+        }
+        XCTAssertTrue(V.isHostShortcut(key: "R", modifiers: [.command, .shift]), "⇧⌘R → 从备份恢复账号…")
+        XCTAssertTrue(V.isHostShortcut(key: "q", modifiers: [.command]))
+        XCTAssertTrue(V.isHostShortcut(key: ",", modifiers: [.command]))
+        // Ordinary browser shortcuts still go to the guest.
+        XCTAssertFalse(V.isHostShortcut(key: "r", modifiers: [.command]), "⌘R reloads the guest page")
+        XCTAssertFalse(V.isHostShortcut(key: "r", modifiers: [.command, .shift, .option]))
+        for key in ["c", "v", "l", "t", "w", "4", "9"] {
+            XCTAssertFalse(V.isHostShortcut(key: key, modifiers: [.command]), "⌘\(key) → guest")
+        }
+        XCTAssertFalse(V.isHostShortcut(key: "1", modifiers: []))
+
+        // The focused view hands them back instead of typing them into the guest.
+        let h = try makeHarness()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+        func key(_ chars: String, _ flags: NSEvent.ModifierFlags, _ code: UInt16) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                             windowNumber: window.windowNumber, context: nil, characters: chars,
+                             charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+        }
+        XCTAssertFalse(h.view.performKeyEquivalent(with: key("1", [.command], 18)))
+        XCTAssertFalse(h.view.performKeyEquivalent(with: key("3", [.command], 20)))
+        XCTAssertFalse(h.view.performKeyEquivalent(with: key("R", [.command, .shift], 15)))
+        XCTAssertTrue(h.view.performKeyEquivalent(with: key("r", [.command], 15)), "⌘R still reaches the guest")
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {

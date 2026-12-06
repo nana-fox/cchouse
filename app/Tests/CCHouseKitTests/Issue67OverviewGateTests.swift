@@ -45,7 +45,7 @@ final class Issue67OverviewGateTests: XCTestCase {
         let refusal = try XCTUnwrap(rt.lifecycleRefusal)
         let host = show(WorkspaceView(rt: rt))
 
-        for label in ["添加", "配置"] {
+        for label in ["添加", "绑定节点"] {
             let control = try button(label, in: host)
             XCTAssertFalse(control.isEnabled, "\(label) is writable while upgrading")
             XCTAssertEqual(control.help, refusal, "\(label) does not say why it is unavailable")
@@ -60,14 +60,14 @@ final class Issue67OverviewGateTests: XCTestCase {
         rt.finishOperation(permit)
         XCTAssertNil(rt.lifecycleRefusal)
         settle(host)
-        for label in ["添加", "配置", "复制路径"] {
+        for label in ["添加", "绑定节点", "复制路径"] {
             let control = try button(label, in: host)
             XCTAssertTrue(control.isEnabled, "\(label) stays disabled after the upgrade finished")
             XCTAssertNotEqual(control.help, refusal, label)
         }
-        // 配置 is the one write safe to press here (添加 would open the real folder chooser).
-        XCTAssertTrue(try button("配置", in: host).press())
-        guard case .replaceNode(let target)? = model.sheet else { return XCTFail("配置 did not open the node sheet") }
+        // 绑定节点 is the one write safe to press here (添加 would open the real folder chooser).
+        XCTAssertTrue(try button("绑定节点", in: host).press())
+        guard case .replaceNode(let target)? = model.sheet else { return XCTFail("绑定节点 did not open the node sheet") }
         XCTAssertTrue(target === rt)
     }
 

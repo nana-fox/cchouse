@@ -328,7 +328,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         if item.action == #selector(selectTab(_:)) {
             guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }
-            item.state = model.selected != nil && model.tab == tab ? .on : .off
+            let visible = AppModel.visibleTab(model.tab, lifecycleRefusal: model.selected?.lifecycleRefusal)
+            item.state = model.selected != nil && visible == tab ? .on : .off
             return AppModel.canSelectTab(tab, hasAccount: model.selected != nil,
                                          lifecycleRefusal: model.selected?.lifecycleRefusal, sheetOpen: model.sheet != nil)
         }

@@ -538,6 +538,7 @@ final class UXMatrixTests: XCTestCase {
             let wizardFlavor: String
             let wizardTitle: String
             let claudeCard: String
+            let stoppedPage: String
         }
         let root = URL(fileURLWithPath: "/tmp/cch-ovw-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -563,7 +564,8 @@ final class UXMatrixTests: XCTestCase {
             let title = NodeSheetSpec.derive(.init(flavor: flavor, netMode: .fixedNode, phase: .edit)).title
             return Row(id: name, mode: config.network, action: OverviewSpec.networkAction(mode: config.network, needsBinding: needsBinding),
                        wizardFlavor: "\(flavor)", wizardTitle: title,
-                       claudeCard: config.network == .offline ? ClaudeCard.offlineHint : "—")
+                       claudeCard: config.network == .offline || needsBinding ? ClaudeCard.offlineHint : "登录",
+                       stoppedPage: "\(StoppedPage.title(needsBinding: needsBinding)) · \(StoppedPage.button(needsBinding: needsBinding))")
         }
         for row in rows {
             // §9: wherever a fixed node is still missing the button reads 绑定节点 and opens 绑定固定节点.
@@ -571,6 +573,10 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(row.action.title, binds ? "绑定节点" : "更换", row.id)
             XCTAssertEqual(row.wizardTitle, binds ? "绑定固定节点" : "更换节点", row.id)
             XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
+            // A pending fixed node cannot start or log in: every page points at 绑定节点 instead.
+            let pending = row.id.hasPrefix("pendingFixedNode")
+            XCTAssertEqual(row.stoppedPage, pending ? "待绑定节点 · 绑定节点" : "环境已关机 · 启动", row.id)
+            XCTAssertEqual(row.claudeCard == "登录", !(pending || row.mode == .offline), row.id)
             // 未联网 is said once, on the 网络 card.
             XCTAssertFalse(row.claudeCard.contains("未联网"), row.id)
         }

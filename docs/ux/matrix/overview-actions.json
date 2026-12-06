@@ -7,6 +7,7 @@
     "claudeCard" : "绑定节点后可登录",
     "id" : "offline",
     "mode" : "offline",
+    "stoppedPage" : "环境已关机 · 启动",
     "wizardFlavor" : "configure",
     "wizardTitle" : "绑定固定节点"
   },
@@ -15,9 +16,10 @@
       "primary" : false,
       "title" : "绑定节点"
     },
-    "claudeCard" : "—",
+    "claudeCard" : "登录",
     "id" : "hostDirect",
     "mode" : "host_direct",
+    "stoppedPage" : "环境已关机 · 启动",
     "wizardFlavor" : "upgrade",
     "wizardTitle" : "绑定固定节点"
   },
@@ -26,9 +28,10 @@
       "primary" : true,
       "title" : "绑定节点"
     },
-    "claudeCard" : "—",
+    "claudeCard" : "绑定节点后可登录",
     "id" : "pendingFixedNode-no-proxy",
     "mode" : "fixed_node",
+    "stoppedPage" : "待绑定节点 · 绑定节点",
     "wizardFlavor" : "configure",
     "wizardTitle" : "绑定固定节点"
   },
@@ -37,9 +40,10 @@
       "primary" : true,
       "title" : "绑定节点"
     },
-    "claudeCard" : "—",
+    "claudeCard" : "绑定节点后可登录",
     "id" : "pendingFixedNode-restored",
     "mode" : "fixed_node",
+    "stoppedPage" : "待绑定节点 · 绑定节点",
     "wizardFlavor" : "configure",
     "wizardTitle" : "绑定固定节点"
   },
@@ -48,9 +52,10 @@
       "primary" : false,
       "title" : "更换"
     },
-    "claudeCard" : "—",
+    "claudeCard" : "登录",
     "id" : "fixedNode",
     "mode" : "fixed_node",
+    "stoppedPage" : "环境已关机 · 启动",
     "wizardFlavor" : "replace",
     "wizardTitle" : "更换节点"
   }

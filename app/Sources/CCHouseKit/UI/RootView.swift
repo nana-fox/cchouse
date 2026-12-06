@@ -210,12 +210,13 @@ struct WorkspaceView: View {
                 EmptyView()
             }
             ZStack {
-                switch rt.lifecycleRefusal == nil ? model.tab : .overview {
+                let visibleTab = AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal)
+                switch visibleTab {
                 case .overview: OverviewView(rt: rt)
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
                 }
-                if let text = rt.workspaceBootOverlay(for: model.tab) {
+                if let text = rt.workspaceBootOverlay(for: visibleTab) {
                     BootOverlay(text: text)
                 }
             }
@@ -252,7 +253,7 @@ struct ToolbarView: View {
             .frame(minWidth: 185, alignment: .leading)
 
             Spacer(minLength: 0)
-            LiquidGlassSegmentedControl(selection: Binding(get: { model.tab }, set: { tab in
+            LiquidGlassSegmentedControl(selection: Binding(get: { AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal) }, set: { tab in
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
             }))
             .disabled(rt.lifecycleRefusal != nil)

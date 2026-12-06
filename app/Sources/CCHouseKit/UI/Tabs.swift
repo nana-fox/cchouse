@@ -141,8 +141,8 @@ struct ClaudeCard: View {
                     QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
                 }
                 .padding(.top, 16)
-            } else if rt.mode == .offline {
-                // 未联网 is said once, on the 网络 card below; this card only says what unlocks a login.
+            } else if rt.mode == .offline || NodeWizard.needsBinding(rt) {
+                // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 Text(Self.offlineHint).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
             } else {
                 HStack {
@@ -407,6 +407,45 @@ struct FolderRow: View {
 /// 浏览器 and 终端 on a stopped account: the same words above the same 启动.
 enum StoppedPage {
     static let title = "环境已关机"
+    /// A fixed-node account with no node cannot start: the page asks for the node instead.
+    static let pendingTitle = "待绑定节点"
+    static let bindTitle = "绑定节点"
+
+    static func title(needsBinding: Bool) -> String { needsBinding ? pendingTitle : title }
+    static func button(needsBinding: Bool) -> String { needsBinding ? bindTitle : "启动" }
+}
+
+extension View {
+    /// 启动, or 绑定节点 for a pending fixed node (启动 would only be refused).
+    func stoppedPageAction(_ rt: AccountRuntime, model: AppModel, titleColor: SwiftUI.Color) -> some View {
+        modifier(StoppedPageAction(rt: rt, model: model, titleColor: titleColor))
+    }
+}
+
+private struct StoppedPageAction: ViewModifier {
+    @ObservedObject var rt: AccountRuntime
+    let model: AppModel
+    let titleColor: SwiftUI.Color
+
+    func body(content: Content) -> some View {
+        let pending = NodeWizard.needsBinding(rt)
+        VStack(spacing: 14) {
+            content
+            Text(StoppedPage.title(needsBinding: pending))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(titleColor)
+            if pending {
+                Button(StoppedPage.bindTitle) { model.sheet = .replaceNode(rt) }
+                    .buttonStyle(.ccPrimary)
+                    .gated(.network, by: rt.overview)
+            } else {
+                Button("启动") { model.powerToggle(rt) }
+                    .buttonStyle(.ccPrimary)
+                    .disabled(rt.lifecycleRefusal != nil)
+                    .help(rt.lifecycleRefusal ?? "")
+            }
+        }
+    }
 }
 
 struct BrowserView: View {
@@ -416,16 +455,11 @@ struct BrowserView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             if rt.vmState == .stopped {
-                VStack(spacing: 14) {
-                    Image(systemName: "power.circle")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(Palette.ink3)
-                    Text(StoppedPage.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Palette.ink)
-                    Button("启动") { model.powerToggle(rt) }
-                        .buttonStyle(.ccPrimary)
-                }
+                Image(systemName: "power.circle")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(Palette.ink3)
+                    .accessibilityHidden(true)
+                    .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(hex: 0xFAF9F6))
             } else {
@@ -532,7 +566,7 @@ struct IMEBar: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField("输入后回车", text: $text)
+            TextField("", text: $text, prompt: Text("输入后回车").foregroundStyle(Palette.ink3))
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
                 .padding(.horizontal, 10)
@@ -588,19 +622,11 @@ struct TerminalTabView: View {
 
     /// Mirrors the browser's 已关机 page, on the terminal's dark canvas.
     private var stopped: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "terminal")
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(Color.white.opacity(0.45))
-                .accessibilityHidden(true)
-            Text(StoppedPage.title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color(hex: 0xE5E7EB))
-            Button("启动") { model.powerToggle(rt) }
-                .buttonStyle(.ccPrimary)
-                .disabled(rt.lifecycleRefusal != nil)
-                .help(rt.lifecycleRefusal ?? "")
-        }
+        Image(systemName: "terminal")
+            .font(.system(size: 30, weight: .light))
+            .foregroundStyle(Color.white.opacity(0.45))
+            .accessibilityHidden(true)
+            .stoppedPageAction(rt, model: model, titleColor: Color(hex: 0xE5E7EB))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(hex: 0x13161D))
     }
