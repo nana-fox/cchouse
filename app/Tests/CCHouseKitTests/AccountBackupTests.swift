@@ -158,6 +158,7 @@ final class AccountBackupTests: XCTestCase {
         var stopCount = 0
         var resumeTokens: [String] = []
         var resumeError: Error?
+        var onResume: (() -> Void)?
         var execHandler: ([String], URL?) async throws -> Int32 = { _, _ in 0 }
         private(set) var currentShareDir: URL?
 
@@ -212,6 +213,7 @@ final class AccountBackupTests: XCTestCase {
 
         func chromiumResume(leaseToken: String) async throws {
             resumeTokens.append(leaseToken)
+            onResume?()
             if let resumeError { throw resumeError }
         }
 
@@ -420,7 +422,7 @@ final class AccountBackupTests: XCTestCase {
     }
 
     @MainActor
-    private func makeClaudeOnlyInspectedBackup(source: String) async throws -> AccountBackupCoordinator.InspectedBackup {
+    private func makeClaudeOnlyInspectedBackup(source: String, includeBrowser: Bool = false) async throws -> AccountBackupCoordinator.InspectedBackup {
         let srcCfg = try store.create(
             id: AccountID(source)!, displayName: "Src \(source)", tier: .light, network: .offline,
             node: nil, secret: nil, probe: nil
@@ -429,6 +431,9 @@ final class AccountBackupTests: XCTestCase {
         host.execHandler = { _, share in
             let dir = try XCTUnwrap(share)
             try Data("c".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+            if includeBrowser {
+                try Data("b".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
+            }
             return 0
         }
         let dest = root.appendingPathComponent("\(source).cchbackup")
@@ -565,6 +570,138 @@ final class AccountBackupTests: XCTestCase {
         }
         XCTAssertTrue(store.isRestorePending(targetID))
         XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "staging must be released")
+    }
+
+    @MainActor
+    func testRestoreCancelledBeforeCreateLeavesNoAccount() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "precancel")
+        let targetID = AccountID("precancel-target")!
+        var madeRuntime = false
+        let task = Task { @MainActor in
+            try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Pre Cancel", targetID: targetID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    madeRuntime = true
+                    return FakeBackupHost(config: cfg, vmState: .stopped)
+                }
+            )
+        }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "pre-create cancel must stay a plain cancellation: \(error)")
+            XCTAssertEqual(AccountBackupCoordinator.restoreFailureDisposition(for: error), .retry(message: nil))
+        }
+        XCTAssertFalse(madeRuntime)
+        XCTAssertFalse(store.takenAccountIDs.contains(targetID.rawValue))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.accountDir(targetID).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inspected.stagingDir.path), "preview must stay usable")
+        inspected.cleanup()
+    }
+
+    @MainActor
+    func testRestoreCancelledDuringLeaseResumeKeepsPendingMarker() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "tailsrc")
+        let targetID = AccountID("tail-target")!
+        var restoreHost: FakeBackupHost?
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Tail Target", targetID: targetID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    // Barrier: the operation is cancelled while the guest acknowledges the lease resume.
+                    rt.onResume = { [unowned rt] in rt.cancelHandler?() }
+                    restoreHost = rt
+                    return rt
+                }
+            )
+            XCTFail("expected cancellation at the restore tail")
+        } catch {
+            guard case .createdButGuestRestoreIncomplete(targetID, _, true, _)? = error as? AccountBackupCoordinator.BackupError else {
+                return XCTFail("tail cancellation must report a cancelled, created account: \(error)")
+            }
+        }
+        XCTAssertEqual(restoreHost?.resumeTokens, ["lease-1"])
+        XCTAssertTrue(store.isRestorePending(targetID), "cancelled restore must not clear the pending marker")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path))
+    }
+
+    @MainActor
+    func testPostCreateDowngradeAndLeaseFailureUseCreatedAccountWording() async throws {
+        let inspected = try await makeClaudeOnlyInspectedBackup(source: "wordsrc", includeBrowser: true)
+        let downgradeID = AccountID("word-downgrade")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected,
+                options: .init(displayName: "Word Downgrade", targetID: downgradeID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.pauseLease = ChromiumPauseLease(token: "lease-old", chromiumVersion: "150.0", chromiumMajor: 150)
+                    return rt
+                }
+            )
+            XCTFail("expected guest-side downgrade refusal")
+        } catch {
+            guard case .accountCreated(downgradeID, let message) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("post-create downgrade must report the created account: \(error)")
+            }
+            XCTAssertTrue(message.contains("「Word Downgrade」已创建"), message)
+            XCTAssertTrue(message.contains("150"), message)
+            XCTAssertFalse(message.contains("可改选"), "the preview is gone; must not suggest picking Claude-only: \(message)")
+        }
+
+        let inspected2 = try await makeClaudeOnlyInspectedBackup(source: "leasesrc")
+        let leaseID = AccountID("word-lease")!
+        do {
+            _ = try await AccountBackupCoordinator.restoreAccount(
+                inspected: inspected2,
+                options: .init(displayName: "Word Lease", targetID: leaseID, allowHostDirect: false, restoreBrowserState: true),
+                store: store,
+                expectedGuestBuild: "deadbeef",
+                makeRuntime: { cfg in
+                    let rt = FakeBackupHost(config: cfg, vmState: .stopped)
+                    rt.resumeError = AccountBackupCoordinator.BackupError.guestFailed("resume failed")
+                    return rt
+                }
+            )
+            XCTFail("expected lease resume failure")
+        } catch {
+            guard case .accountCreated(leaseID, let message) = AccountBackupCoordinator.restoreFailureDisposition(for: error) else {
+                return XCTFail("post-create lease failure must report the created account: \(error)")
+            }
+            XCTAssertTrue(message.contains("「Word Lease」已创建"), message)
+            XCTAssertFalse(message.contains("导出"), "restore must not reuse export wording: \(message)")
+        }
+        XCTAssertTrue(store.isRestorePending(leaseID))
+    }
+
+    @MainActor
+    func testInspectCancelledLeavesNoStaging() async throws {
+        _ = try await makeClaudeOnlyInspectedBackup(source: "inspsrc").cleanup()
+        let dest = root.appendingPathComponent("inspsrc.cchbackup")
+        let task = Task { @MainActor in
+            try await AccountBackupCoordinator.inspectBackup(archiveURL: dest, passphrase: "passphrase-inspsrc", store: store)
+        }
+        task.cancel()
+        do {
+            let inspected = try await task.value
+            inspected.cleanup()
+            XCTFail("cancelled inspect must not hand staging to the preview")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        let runItems = (try? FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)) ?? []
+        XCTAssertFalse(runItems.contains { $0.hasPrefix(AccountStore.backupStagingPrefix) }, "\(runItems)")
     }
 
     @MainActor
