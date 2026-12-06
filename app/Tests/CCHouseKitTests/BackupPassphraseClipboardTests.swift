@@ -13,12 +13,42 @@ final class BackupPassphraseClipboardTests: XCTestCase {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         let text = "fixture backup passphrase"
-        XCTAssertTrue(BackupPassphraseClipboard.copy(text, to: pasteboard))
+        XCTAssertTrue(BackupPassphraseClipboard.copy(text, to: pasteboard, schedule: { _, _ in }))
         let item = try XCTUnwrap(pasteboard.pasteboardItems?.first)
         XCTAssertEqual(pasteboard.pasteboardItems?.count, 1)
         XCTAssertEqual(pasteboard.string(forType: .string), text)
         XCTAssertTrue(item.types.contains(backupMarker))
         XCTAssertTrue(item.types.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType")))
+    }
+
+    func testExpiryClearsUnchangedPasteboardAfterSixtySeconds() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        var expire: (@MainActor () -> Void)?
+        XCTAssertTrue(BackupPassphraseClipboard.copy("fixture passphrase", to: pasteboard) { delay, action in
+            XCTAssertEqual(delay, 60)
+            expire = action
+        })
+
+        XCTAssertEqual(pasteboard.string(forType: .string), "fixture passphrase")
+        try XCTUnwrap(expire)()
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
+
+    func testExpiryPreservesReplacementIncludingANewerPassphrase() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        var expire: (@MainActor () -> Void)?
+        XCTAssertTrue(BackupPassphraseClipboard.copy("fixture passphrase", to: pasteboard, clearAfter: 1) { delay, action in
+            XCTAssertEqual(delay, 1)
+            expire = action
+        })
+        let writtenCount = pasteboard.changeCount
+
+        XCTAssertTrue(BackupPassphraseClipboard.copy("new fixture passphrase", to: pasteboard, schedule: { _, _ in }))
+        XCTAssertNotEqual(pasteboard.changeCount, writtenCount)
+        try XCTUnwrap(expire)()
+        XCTAssertEqual(pasteboard.string(forType: .string), "new fixture passphrase")
     }
 
     func testPrivateBackupMarkerSkipsClipboardSet() throws {

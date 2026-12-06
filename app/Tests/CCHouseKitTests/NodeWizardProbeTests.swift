@@ -7,8 +7,8 @@ final class NodeWizardProbeTests: XCTestCase {
 
     func testWizardUsesFifteenSecondsAndRuntimeSharesTwentySeconds() throws {
         try withHelper(replies: ["ok", "ok", "ok", "upstream_connect_failed", "ok"]) { helper, calls in
-            let wizard = NodeWizard.probe(for: endpoint)
-            _ = try NodeWizard.checkConnectivity(probe: wizard, helper: helper)
+            let wizard = NodeProbeRunner.probe(for: endpoint)
+            _ = try NodeProbeRunner.checkConnectivity(probe: wizard, helper: helper)
             _ = try wizard.exitIP(helper: helper)
             try wizard.dnsCheck(helper: helper)
             XCTAssertThrowsError(try ProxyProbe(proxy: endpoint).run(helper: helper))
@@ -33,7 +33,7 @@ final class NodeWizardProbeTests: XCTestCase {
         for scenario in cases {
             try withHelper(replies: scenario.replies) { helper, calls in
                 let result = Result {
-                    try NodeWizard.checkConnectivity(probe: NodeWizard.probe(for: endpoint), helper: helper,
+                    try NodeProbeRunner.checkConnectivity(probe: NodeProbeRunner.probe(for: endpoint), helper: helper,
                                                      xrayDiagnostics: { scenario.diagnostics })
                 }
                 switch result {

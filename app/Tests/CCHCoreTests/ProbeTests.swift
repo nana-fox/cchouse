@@ -159,9 +159,11 @@ final class ProbeTests: XCTestCase {
             }
         }
         let sheet = try String(contentsOf: src.appendingPathComponent("CCHouseKit/UI/NodeSheet.swift"), encoding: .utf8)
-        XCTAssertTrue(sheet.contains("probe.exitIP(helper: helper)"))
-        XCTAssertTrue(sheet.contains("probe.dnsCheck(helper: helper)"))
-        XCTAssertFalse(sheet.contains("probe.run("), "the wizard must not mix steps through the combined probe")
+        XCTAssertTrue(sheet.contains("NodeProbeRunner(pidfileOwner: \"wizard\").run("))
+        let runner = try String(contentsOf: src.appendingPathComponent("CCHouseKit/NodeProbeRunner.swift"), encoding: .utf8)
+        XCTAssertTrue(runner.contains("probe.exitIP(helper: helper)"))
+        XCTAssertTrue(runner.contains("probe.dnsCheck(helper: helper)"))
+        XCTAssertFalse(runner.contains("probe.run("), "the runner must not mix steps through the combined probe")
     }
 }
 

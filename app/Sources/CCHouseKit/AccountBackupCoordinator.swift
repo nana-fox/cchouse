@@ -116,10 +116,23 @@ enum AccountBackupCoordinator {
 
     struct InspectedBackup: Sendable {
         let manifest: BackupManifest
+        let createdAt: Date
         let secret: ProxySecret?
         let stagingDir: URL
         let claudeArchiveURL: URL?
         let browserArchiveURL: URL?
+
+        var sourceAppVersion: String { manifest.source.appVersion }
+
+        var endpointPreview: String? {
+            guard let fixedNodeSecret else { return nil }
+            return (try? AccountBackupCoordinator.parseBackupNode(fixedNodeSecret.exit))?.preview
+        }
+
+        fileprivate var fixedNodeSecret: ProxySecret? {
+            AccountBackupCoordinator.resolveRestoreNetwork(manifest: manifest, allowHostDirect: false) == .fixedNode
+                ? secret : nil
+        }
 
         func cleanup() {
             try? FileManager.default.removeItem(at: stagingDir)
@@ -417,6 +430,7 @@ enum AccountBackupCoordinator {
             }
             return InspectedBackup(
                 manifest: opened.manifest,
+                createdAt: opened.createdAt,
                 secret: opened.secret,
                 stagingDir: staging,
                 claudeArchiveURL: opened.claudeArchiveURL,
@@ -426,6 +440,48 @@ enum AccountBackupCoordinator {
             try? FileManager.default.removeItem(at: staging)
             throw error
         }
+    }
+
+    /// Returns nil when the backup carries no fixed-node credential.
+    static func probeRestoreNode(inspected: InspectedBackup, store: AccountStore) async throws -> AccountConfig.Probe? {
+        guard let secret = inspected.fixedNodeSecret else { return nil }
+        _ = try parseBackupNode(secret.exit, requireSupported: true)
+        if let front = secret.front, !front.isEmpty {
+            _ = try parseBackupNode(front, requireSupported: true)
+        }
+        let runDir = store.paths.runDir
+        let task = Task.detached(priority: .userInitiated) {
+            let result = try NodeProbeRunner(pidfileOwner: "restore-probe").run(secret: secret, runDir: runDir)
+            return AccountConfig.Probe(ip: result.ip, location: result.location, isp: result.isp,
+                                       latencyMs: result.latencyMs, checkedAt: Date())
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    @MainActor
+    static func duplicateExitIP(_ ip: String, in runtimes: [AccountRuntime], excluding id: AccountID? = nil) -> AccountRuntime? {
+        runtimes.first { $0.id != id && $0.config.lastProbe?.ip == ip }
+    }
+
+    private static func parseBackupNode(_ uri: String, requireSupported: Bool = false) throws -> NodeSpec {
+        guard let node = try? NodeURI.parse(uri).get() else {
+            throw BackupError.corruptSecret("节点链接格式无效")
+        }
+        // Decoded hosts (such as VMess's JSON address) may contain arbitrary text.
+        // Only a hostname or IP literal can be carried into the endpoint label.
+        var ipv6 = in6_addr()
+        guard node.host.range(of: #"\A[\p{L}\p{M}\p{N}.-]+\z"#, options: .regularExpression) != nil ||
+              (!node.host.utf8.contains(0) && inet_pton(AF_INET6, node.host, &ipv6) == 1) else {
+            throw BackupError.corruptSecret("节点地址格式无效")
+        }
+        if requireSupported, let unsupported = node.unsupportedReason {
+            throw BackupError.corruptSecret(unsupported)
+        }
+        return node
     }
 
     static func resolveRestoreNetwork(manifest: BackupManifest, allowHostDirect: Bool) -> NetworkMode {
@@ -470,6 +526,8 @@ enum AccountBackupCoordinator {
         inspected: InspectedBackup,
         options: RestoreOptions,
         store: AccountStore,
+        skipBackupNode: Bool = false,
+        probe: AccountConfig.Probe? = nil,
         targetBaseChromiumMajor: Int? = nil,
         expectedGuestBuild: String? = expectedGuestBuild(),
         makeRuntime: @escaping @MainActor (AccountConfig) -> any BackupAccountHost,
@@ -499,17 +557,9 @@ enum AccountBackupCoordinator {
 
         let parsedNode: NodeSpec?
         let restoredSecret: ProxySecret?
-        if targetNetwork == .fixedNode, let secret = inspected.secret {
-            switch NodeURI.parse(secret.exit) {
-            case .failure(let err):
-                throw BackupError.corruptSecret(err.description)
-            case .success(let node):
-                if let unsupported = node.unsupportedReason {
-                    throw BackupError.corruptSecret(unsupported)
-                }
-                parsedNode = node
-                restoredSecret = secret
-            }
+        if !skipBackupNode, let secret = inspected.fixedNodeSecret {
+            parsedNode = try parseBackupNode(secret.exit, requireSupported: true)
+            restoredSecret = secret
         } else {
             parsedNode = nil
             restoredSecret = nil
@@ -527,7 +577,7 @@ enum AccountBackupCoordinator {
                 network: targetNetwork,
                 node: parsedNode,
                 secret: restoredSecret,
-                probe: nil,
+                probe: restoredSecret == nil ? nil : probe,
                 cpus: inspected.manifest.account.cpus,
                 memoryMiB: inspected.manifest.account.memoryMiB,
                 clipboardSync: inspected.manifest.account.clipboardSync,

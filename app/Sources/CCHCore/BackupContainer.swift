@@ -251,6 +251,7 @@ public enum BackupContainer {
 
     public struct Opened: Equatable, Sendable {
         public var manifest: BackupManifest
+        public var createdAt: Date
         public var secret: ProxySecret?
         public var claudeArchiveURL: URL?
         public var browserArchiveURL: URL?
@@ -259,9 +260,11 @@ public enum BackupContainer {
             manifest: BackupManifest,
             secret: ProxySecret?,
             claudeArchiveURL: URL?,
-            browserArchiveURL: URL?
+            browserArchiveURL: URL?,
+            createdAt: Date = Date()
         ) {
             self.manifest = manifest
+            self.createdAt = createdAt
             self.secret = secret
             self.claudeArchiveURL = claudeArchiveURL
             self.browserArchiveURL = browserArchiveURL
@@ -669,7 +672,7 @@ public enum BackupContainer {
             if isFinal { break }
         }
 
-        let result = try tlvDecoder.finalize()
+        let result = try tlvDecoder.finalize(createdAt: header.createdAt)
         openedSuccessfully = true
         return result
     }
@@ -997,7 +1000,7 @@ public enum BackupContainer {
             createdFiles.removeAll()
         }
 
-        mutating func finalize() throws -> Opened {
+        mutating func finalize(createdAt: Date) throws -> Opened {
             guard case .readingHeader = state, headerBuffer.isEmpty else {
                 throw Error.invalidFormat("TLV 记录不完整")
             }
@@ -1037,7 +1040,8 @@ public enum BackupContainer {
                 manifest: manifest,
                 secret: secret,
                 claudeArchiveURL: claudeURL,
-                browserArchiveURL: browserURL
+                browserArchiveURL: browserURL,
+                createdAt: createdAt
             )
         }
 
