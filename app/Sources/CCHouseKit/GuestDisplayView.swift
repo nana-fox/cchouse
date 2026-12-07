@@ -507,6 +507,7 @@ final class GuestDisplayView: VZVirtualMachineView {
             return true
         }
         if Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) {
+            claimHostKey(event)
             return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复账号
         }
         guard inputRuntime != nil else { return false }

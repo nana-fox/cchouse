@@ -813,6 +813,31 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertEqual(h.hid.dropFirst(4).map(\.1), [19, 19, 34, 34])
     }
 
+    /// Codex P2 (round 5) on #160: when AppKit delivers a fresh host shortcut through performKeyEquivalent while a
+    /// guest press of the same key is still queued (behind an in-flight paste), claimHostKey retires the guest press
+    /// in FIFO order and swallows later repeats of that host press.
+    func testHostShortcutViaKeyEquivalentRetiresGuestPressAndSwallowsRepeats() throws {
+        let h = try makeHarness()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        h.view.keyDown(with: cgKey(19)) // queued behind the in-flight paste
+
+        XCTAssertFalse(h.view.performKeyEquivalent(with: cgKey(19, .maskCommand)))
+        XCTAssertTrue(h.view.performKeyEquivalent(with: cgKey(19, .maskCommand, repeat: true)))
+        h.view.keyUp(with: cgKey(19, .maskCommand, down: false))
+
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp], "queued 2-down retired cleanly, repeat adds nothing")
+        XCTAssertEqual(h.hid.map(\.1), [9, 19, 19])
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {
