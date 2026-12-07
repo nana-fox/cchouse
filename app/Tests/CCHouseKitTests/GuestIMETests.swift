@@ -730,6 +730,53 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertEqual(toggles, 0)
     }
 
+    /// Codex P2 (round 4) on #160: an orphan repeat whose keyUp went to another window leaves no mark on the next press.
+    func testFreshPressAfterAnOrphanRepeatReachesTheGuestDownAndUp() throws {
+        let h = try makeHarness()
+        h.view.keyDown(with: cgKey(9, repeat: true)) // its keyDown and keyUp belong to another window
+        XCTAssertTrue(h.hid.isEmpty)
+        h.view.keyDown(with: cgKey(9))
+        h.view.keyUp(with: cgKey(9, down: false))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [9, 9])
+    }
+
+    /// Codex P2 (round 4) on #160: AppKit may offer the ⌘1 repeat of a guest-owned `1` as a key equivalent; it stays
+    /// the guest's instead of switching the host tab, and its keyUp releases it in the guest.
+    func testGuestOwnedRepeatOfferedAsKeyEquivalentNeverReachesTheMenu() throws {
+        final class Target: NSObject {
+            var fired = 0
+            @objc func run(_ sender: NSMenuItem) { fired += 1 }
+        }
+        let target = Target()
+        let menu = NSMenu(), sub = NSMenu(), top = NSMenuItem()
+        let item = sub.addItem(withTitle: "概览", action: #selector(Target.run(_:)), keyEquivalent: "1")
+        item.keyEquivalentModifierMask = .command
+        item.target = target
+        top.submenu = sub
+        menu.addItem(top)
+        let app = NSApplication.shared, saved = app.mainMenu
+        app.mainMenu = menu
+        defer { app.mainMenu = saved }
+
+        let h = try makeHarness()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+
+        h.view.keyDown(with: cgKey(18))
+        XCTAssertTrue(h.view.performKeyEquivalent(with: cgKey(18, .maskCommand, repeat: true)))
+        h.view.keyUp(with: cgKey(18, .maskCommand, down: false))
+        XCTAssertEqual(target.fired, 0, "no 视图 tab switch for a guest-owned press")
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [18, 18, 18])
+
+        // A fresh ⌘1 is still the host's.
+        XCTAssertFalse(h.view.performKeyEquivalent(with: cgKey(18, .maskCommand)))
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {

@@ -158,8 +158,12 @@ final class GuestDisplayView: VZVirtualMachineView {
                 hostKeyCodes.insert(event.keyCode)
                 return
             }
-        } else if routeHostShortcut(event) {
-            return
+        } else {
+            // A fresh press starts a new owner: whatever an earlier press of this key left behind (an orphan repeat
+            // whose keyUp went to another window) must not swallow this press's release.
+            hostKeyCodes.remove(event.keyCode)
+            suppressedKeyCodes.remove(event.keyCode)
+            if routeHostShortcut(event) { return }
         }
         guard let rt = inputRuntime else { return }
         noteGesture()
@@ -225,6 +229,7 @@ final class GuestDisplayView: VZVirtualMachineView {
             return true
         case ("v", .command):
             // Its repeats go out as plain HID behind it, never re-pushing. The clipboard push holds the input queue: the ⌘ release, V's keyUp and later keys all wait behind V.
+            hostKeyCodes.remove(event.keyCode)
             suppressedKeyCodes.remove(event.keyCode)
             pressedHIDKeyCodes.insert(event.keyCode)
             runQueuedActions(inputQueue.enqueuePaste(event))
@@ -234,7 +239,9 @@ final class GuestDisplayView: VZVirtualMachineView {
         }
     }
 
+    /// A key is owned by exactly one side: hostKeyCodes and pressedHIDKeyCodes never share a key code.
     private func forwardHIDKeyDown(_ event: NSEvent) {
+        hostKeyCodes.remove(event.keyCode)
         suppressedKeyCodes.remove(event.keyCode)
         pressedHIDKeyCodes.insert(event.keyCode)
         runQueuedActions(inputQueue.enqueueHIDKeyDown(event))
@@ -475,6 +482,12 @@ final class GuestDisplayView: VZVirtualMachineView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard isFocused, event.type == .keyDown, event.modifierFlags.contains(.command) else {
             return super.performKeyEquivalent(with: event)
+        }
+        if event.isARepeat {
+            // A repeat keeps its press's owner, decided in keyDown (also without a running VM): a guest-owned `1` held
+            // while ⌘ joins stays the guest's, and a host-owned or orphan repeat never fires a menu item again.
+            keyDown(with: event)
+            return true
         }
         if Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) {
             return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复账号
