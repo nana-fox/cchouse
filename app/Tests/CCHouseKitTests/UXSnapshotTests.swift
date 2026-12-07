@@ -330,6 +330,63 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连通", "出口 IP", "DNS"])
     }
 
+    func testSourceLintGetNodeLinkRestraint() throws {
+        let nodeSheet = try source("UI/NodeSheet.swift")
+        XCTAssertTrue(nodeSheet.contains("wizard.spec.getNodeLinkTitle"))
+        XCTAssertTrue(nodeSheet.contains(".buttonStyle(.ccLink)"))
+        XCTAssertTrue(nodeSheet.contains("NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)"))
+        for file in ["UI/RootView.swift", "UI/Tabs.swift", "UI/AccountEntrySheet.swift",
+                     "UI/PreferencesSheet.swift", "UI/BackupSheets.swift"] {
+            let text = try source(file)
+            XCTAssertFalse(text.contains("获取独享节点"), "\(file) must not surface cloud entry")
+            XCTAssertFalse(text.contains("cloudNodesURL"), "\(file) must not reference cloudNodesURL")
+        }
+    }
+
+    func testNodeWizardGetNodeLinkReactsToExitTextAndMode() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+
+        let newWizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        XCTAssertEqual(newWizard.netMode, .fixedNode)
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        newWizard.exit = "  \t\n "
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        newWizard.exit = "socks5://192.0.2.10:1080"
+        XCTAssertNil(newWizard.spec.getNodeLinkTitle)
+        newWizard.exit = ""
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        for mode in [NetworkMode.hostDirect, .offline] {
+            newWizard.netMode = mode
+            XCTAssertNil(newWizard.spec.getNodeLinkTitle)
+        }
+        newWizard.netMode = .fixedNode
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+
+        let prefilled = NodeWizard(model: model, kind: .new, prefill: "socks5://192.0.2.10:1080")
+        XCTAssertNil(prefilled.spec.getNodeLinkTitle)
+
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        var pending = fixtureAccount(.fixedNode)
+        pending.proxy = .pendingBinding(for: pending.id)
+        for account in [fixed, pending, fixtureAccount(.hostDirect), fixtureAccount(.offline)] {
+            let rt = AccountRuntime(config: account, store: model.store)
+            let wizard = NodeWizard(model: model, kind: .replace(rt), prefill: nil)
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享节点")
+            wizard.exit = " \n "
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享节点")
+            wizard.exit = "vless://uuid@example.com:443"
+            XCTAssertNil(wizard.spec.getNodeLinkTitle)
+            wizard.exit = ""
+            for phase in [NodeWizard.Phase.checking, .passed, .failed("失败")] {
+                wizard.phase = phase
+                XCTAssertNil(wizard.spec.getNodeLinkTitle)
+            }
+        }
+    }
+
     /// 「＋ 添加」 opens the folder chooser itself: no sheet, a generated alias, the sensitive-folder alert kept.
     func testSourceLintAddFolderGoesStraightToTheChooser() throws {
         XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -389,6 +446,22 @@ final class UXSnapshotTests: XCTestCase {
         // Short tabs shrink: no blank space left over from the fixed-node form.
         XCTAssertLessThan(try XCTUnwrap(heights[.hostDirect]), folded)
         XCTAssertLessThan(try XCTUnwrap(heights[.offline]), folded)
+
+        // Hiding the trailing link as text is typed must not resize the sheet.
+        let entryWizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        let entryView = AccountEntrySheet(wizard: entryWizard, restoreFlow: RestoreFlow(model: model))
+        let emptyHeight = fitting(entryView, model: model).height
+        entryWizard.exit = "socks5://192.0.2.10:1080"
+        let filledHeight = fitting(entryView, model: model).height
+        XCTAssertEqual(filledHeight, emptyHeight, accuracy: 0.5)
+
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        let replaceWizard = NodeWizard(model: model, kind: .replace(AccountRuntime(config: fixed, store: model.store)), prefill: nil)
+        let replaceSize = fitting(NodeSheet(wizard: replaceWizard), model: model)
+        XCTAssertEqual(replaceSize.width, 456, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(replaceSize.height, Self.sheetLimit)
     }
 
     /// 正在准备 cchouse / 需要更新运行环境: the card fits the main area at the window's minimum size.

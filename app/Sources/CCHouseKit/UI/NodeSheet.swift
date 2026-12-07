@@ -114,7 +114,8 @@ final class NodeWizard: ObservableObject {
 
     var spec: NodeSheetSpec {
         NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase,
-                                               willRestart: willRestart, duplicateName: duplicateOf?.config.displayName))
+                                               willRestart: willRestart, duplicateName: duplicateOf?.config.displayName,
+                                               hasExitText: !trimmedExit.isEmpty))
     }
     var title: String { spec.title }
 
@@ -409,6 +410,24 @@ struct NodeSheetPage {
             }
             CCFormField(wizard.twoHop ? "出口节点" : "节点") {
                 CCTextField(text: $wizard.exit, placeholder: "socks5://、vless://、trojan://、ss://", style: .mono, dot: linkDotColor)
+            } trailing: {
+                if let title = wizard.spec.getNodeLinkTitle {
+                    Button {
+                        NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(title)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(.ccLink)
+                    .help("在浏览器中打开 cchouse.app/cloud")
+                    .accessibilityLabel(title)
+                } else {
+                    // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
+                    Color.clear.frame(width: 0, height: 22)
+                }
             }
             DialIPBox(dial: wizard.dial, retry: { wizard.retryDial() })
             HStack {

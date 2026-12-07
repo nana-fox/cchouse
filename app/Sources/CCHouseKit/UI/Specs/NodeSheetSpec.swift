@@ -1,4 +1,5 @@
 import CCHCore
+import Foundation
 
 struct NodeSheetSnapshot {
     let flavor: NodeWizard.Flavor
@@ -6,6 +7,7 @@ struct NodeSheetSnapshot {
     let phase: NodeWizard.Phase
     var willRestart = false
     var duplicateName: String? = nil
+    var hasExitText = false
 }
 
 struct NodeSheetSpec: Equatable, Encodable {
@@ -22,6 +24,8 @@ struct NodeSheetSpec: Equatable, Encodable {
     ]
     static var modeOrder: [NetworkMode] { modeOptions.map(\.mode) }
 
+    static let cloudNodesURL = URL(string: "https://cchouse.app/cloud")!
+
     let title: String
     let showModePicker: Bool
     let warning: String?
@@ -31,6 +35,7 @@ struct NodeSheetSpec: Equatable, Encodable {
     var checkTitle: String? = nil
     var secondaryTitle: String? = nil
     var duplicateNote: String? = nil
+    var getNodeLinkTitle: String? = nil
 
     static func duplicateNote(_ name: String) -> String { "与「\(name)」IP 相同" }
 
@@ -59,7 +64,8 @@ struct NodeSheetSpec: Equatable, Encodable {
             return Self(title: title, showModePicker: snapshot.flavor == .new, warning: warning,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil,
                         checkTitle: checksNode ? (duplicate == nil ? "检测" : "仍然检测") : nil,
-                        duplicateNote: checksNode ? duplicate : nil)
+                        duplicateNote: checksNode ? duplicate : nil,
+                        getNodeLinkTitle: checksNode && !snapshot.hasExitText ? "获取独享节点" : nil)
         case .ready:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: snapshot.netMode == .offline ? "完成" : "登录 Claude",
