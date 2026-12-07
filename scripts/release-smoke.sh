@@ -217,20 +217,24 @@ def collect_pinned_digests() -> set[str]:
     return {item for item in candidates if isinstance(item, str) and HEX64.fullmatch(item)}
 
 def pgroup_alive(pgid: int) -> bool:
-    pg_ok = False
     try:
         os.killpg(pgid, 0)
-        pg_ok = True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
-    if pg_ok:
-        st = subprocess.run(["ps", "-o", "state=", "-g", str(pgid)], capture_output=True, text=True).stdout.splitlines()
-        return any(line.strip() and not line.strip().startswith("Z") for line in st)
-    return False
+    try:
+        res = subprocess.run(["ps", "-o", "state=", "-g", str(pgid)], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if res.returncode != 0:
+        return True
+    states = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not states:
+        return True
+    return any(not s.startswith("Z") for s in states)
 
 def await_launch(home, name, check, timeout):
     global active_process, in_drain

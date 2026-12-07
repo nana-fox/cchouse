@@ -218,6 +218,18 @@ def send_one(pid, sig):
     except OSError:
         pass
 
+def non_zombie_query(flag, pid):
+    try:
+        res = subprocess.run(["ps", "-o", "state=", flag, str(pid)], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if res.returncode != 0:
+        return True
+    states = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not states:
+        return True
+    return any(not s.startswith("Z") for s in states)
+
 def alive(pid):
     pg_ok = False
     try:
@@ -229,14 +241,11 @@ def alive(pid):
         return True
     except OSError:
         pass
-    if pg_ok:
-        st = subprocess.run(["ps", "-o", "state=", "-g", str(pid)], capture_output=True, text=True).stdout.splitlines()
-        if any(line.strip() and not line.strip().startswith("Z") for line in st):
-            return True
+    if pg_ok and non_zombie_query("-g", pid):
+        return True
     try:
         os.kill(pid, 0)
-        st = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-        return bool(st) and not st.startswith("Z")
+        return non_zombie_query("-p", pid)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -259,8 +268,11 @@ PY
 }
 pid_finished() {
   local st
-  st="$(ps -o state= -p "$1" 2>/dev/null)" || return 0
-  [ -z "$st" ] || [[ "$st" == Z* ]]
+  if st="$(ps -o state= -p "$1" 2>/dev/null)"; then
+    [ -z "$st" ] || [[ "$st" == Z* ]]
+    return
+  fi
+  ! kill -0 "$1" 2>/dev/null
 }
 wait_pair() {
   local grace_a="$1" grace_b="$2" pid_a="$3" pid_b="$4"

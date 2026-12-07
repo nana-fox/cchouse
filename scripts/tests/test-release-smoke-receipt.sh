@@ -228,7 +228,7 @@ HANG_APP=1 bash -c '
   set +e; wait "$spid"; rc=$?; set -e
   [ "$rc" -ne 0 ]
   for _ in $(seq 1 30); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
-  ! kill -0 "$apid" 2>/dev/null
+  if kill -0 "$apid" 2>/dev/null; then exit 1; fi
 ' _ "$work" "$ROOT"
 # SIGTERM during App drain waits/kills App cleanly instead of leaving it alive.
 SLOW_DRAIN=1 bash -c '
@@ -243,10 +243,21 @@ SLOW_DRAIN=1 bash -c '
   kill -TERM "$spid"
   set +e; wait "$spid"; rc=$?; set -e
   [ "$rc" -eq 143 ] || [ "$rc" -ne 0 ]
-  ! kill -0 "$apid" 2>/dev/null
+  if kill -0 "$apid" 2>/dev/null; then exit 1; fi
 ' _ "$work" "$ROOT"
 # Smoke must wait/drain the full App process group even if the leader exits immediately.
 GROUP_CHILD=1 CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child.json"
-[ -f "$work/child.done" ] && [ -s "$work/child.pid" ]
-! kill -0 "$(cat "$work/child.pid")" 2>/dev/null
+[ -f "$work/child.done" ] || { echo "missing child.done" >&2; exit 1; }
+[ -s "$work/child.pid" ] || { echo "missing child.pid" >&2; exit 1; }
+expect_fail kill -0 "$(cat "$work/child.pid")"
+# Failing process-table query must fail closed and still wait/drain same-group children.
+bad_ps="$work/bad-ps"
+mkdir -p "$bad_ps"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$bad_ps/ps"
+chmod +x "$bad_ps/ps"
+rm -f "$work/child.done" "$work/child.pid"
+GROUP_CHILD=1 PATH="$bad_ps:$PATH" CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child-bad-ps.json"
+[ -f "$work/child.done" ] || { echo "missing child.done under failing ps" >&2; exit 1; }
+[ -s "$work/child.pid" ] || { echo "missing child.pid under failing ps" >&2; exit 1; }
+expect_fail kill -0 "$(cat "$work/child.pid")"
 echo 'PASS release-smoke verified download cache seeding, write-back and safety guards'
