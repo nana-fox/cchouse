@@ -1,6 +1,6 @@
 # cchouse
 
-[English](README.en.md)
+[官网 cchouse.app](https://cchouse.app) · [English](README.en.md)
 
 **在一台 Mac 上同时开多个独立的 Claude 账号——每个账号都有自己的浏览器、终端和网络环境，互不串号。**
 
