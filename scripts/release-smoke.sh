@@ -19,7 +19,7 @@ cleanup() {
   trap '' HUP INT TERM
   if [ -n "$py_pid" ] && kill -0 "$py_pid" 2>/dev/null; then
     kill -TERM "$py_pid" 2>/dev/null || true
-    deadline=$((SECONDS + 6))
+    deadline=$((SECONDS + 8))
     while kill -0 "$py_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
       sleep 0.2
     done
@@ -75,12 +75,27 @@ binary = (app / "Contents/MacOS/cchouse").resolve()
 REFUSED_ROOTS = ("Application Support/cchouse", "cchouse-cli")
 HEX64 = re.compile(r"^[a-f0-9]{64}$")
 cancelled = False
+cancel_code = 0
+cancel_at = None
+in_drain = False
+active_process = None
 
 
 def handle_signal(signum, _frame):
-    global cancelled
-    cancelled = True
-    sys.exit(128 + signum)
+    global cancelled, cancel_code, cancel_at
+    if not cancelled:
+        cancelled = True
+        cancel_code = 128 + signum
+        cancel_at = time.monotonic()
+    if in_drain:
+        proc = active_process
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        return
+    sys.exit(cancel_code)
 
 
 signal.signal(signal.SIGTERM, handle_signal)
@@ -160,7 +175,7 @@ def resolve_dl_cache():
         except OSError:
             sys.exit("release-smoke: CCH_RELEASE_DL_CACHE parent directory does not exist")
         resolved = parent / path.name
-        if is_protected_data_root(resolved):
+        if is_protected_data_root(resolved) or is_protected_data_root(resolved / "sha256"):
             sys.exit("release-smoke: refusing CCH_RELEASE_DL_CACHE inside cchouse data directory")
         if os.path.lexists(resolved) and not strict_user_dir(resolved):
             sys.exit("release-smoke: unsafe CCH_RELEASE_DL_CACHE directory")
@@ -183,7 +198,7 @@ def resolve_dl_cache():
     for p in (gate_root, candidate, sha_dir):
         if os.path.lexists(p) and not strict_user_dir(p):
             return None, False, None
-    if is_protected_data_root(candidate):
+    if is_protected_data_root(candidate) or is_protected_data_root(sha_dir):
         return None, False, None
     return candidate, False, gate_root
 
@@ -202,11 +217,13 @@ def collect_pinned_digests() -> set[str]:
     return {item for item in candidates if isinstance(item, str) and HEX64.fullmatch(item)}
 
 def await_launch(home, name, check, timeout):
+    global active_process, in_drain
     log = work / (name + ".log")
     with log.open("wb") as stream:
         env = dict(os.environ, CCHOUSE_HOME=str(home))
         env.pop("CCH_LAUNCHED_BY_CLI", None)
         process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
+        active_process = process
         try:
             deadline = time.monotonic() + timeout
             while not check(log):
@@ -218,21 +235,35 @@ def await_launch(home, name, check, timeout):
                     sys.exit(f"release-smoke: {name} did not reach its expected state")
                 time.sleep(0.25)
         finally:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            in_drain = True
             try:
-                status = process.wait(5 if cancelled else 25)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
-                sys.exit(f"release-smoke: {name} did not drain before exit")
-            if not cancelled and name == "fresh" and status != 0:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                drain_deadline = time.monotonic() + 25.0
+                while process.poll() is None:
+                    effective = drain_deadline
+                    if cancelled:
+                        effective = min(drain_deadline, (cancel_at or time.monotonic()) + 5.0)
+                    if time.monotonic() >= effective:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                        if not cancelled:
+                            sys.exit(f"release-smoke: {name} did not drain before exit")
+                        break
+                    time.sleep(0.1)
+                status = process.returncode
+            finally:
+                active_process = None
+                in_drain = False
+            if cancelled:
+                sys.exit(cancel_code)
+            if name == "fresh" and status != 0:
                 sys.exit(f"release-smoke: fresh App exited with status {status}")
 
 def digest(path):
@@ -259,7 +290,7 @@ home.mkdir()
 dl_cache, cache_explicit, gate_root = resolve_dl_cache()
 pinned_digests = collect_pinned_digests()
 seeded = 0
-if dl_cache is not None and not is_protected_data_root(dl_cache):
+if dl_cache is not None and not is_protected_data_root(dl_cache) and not is_protected_data_root(dl_cache / "sha256"):
     cache_sha256 = dl_cache / "sha256"
     if strict_user_dir(dl_cache) and strict_user_dir(cache_sha256):
         dest_dir = home / "downloads" / "sha256"
@@ -307,11 +338,11 @@ if (digest(base / "debian13-arm64.raw") != local["disk"]["sha256"]
 if list((home / "run").glob("base-staging-*")):
     sys.exit("release-smoke: provisioner staging survived shutdown")
 if dl_cache is not None and (home / "downloads" / "sha256").is_dir():
-    if is_protected_data_root(dl_cache):
+    cache_sha256 = dl_cache / "sha256"
+    if is_protected_data_root(dl_cache) or is_protected_data_root(cache_sha256):
         if cache_explicit:
             sys.exit("release-smoke: refusing CCH_RELEASE_DL_CACHE inside cchouse data directory")
     else:
-        cache_sha256 = dl_cache / "sha256"
         dirs_ok = True
         if gate_root is not None:
             dirs_ok = ensure_strict_dir(gate_root)

@@ -348,11 +348,16 @@ if [ -n "${CARGO_CHILD_PID_FILE:-}" ]; then
   exit 0
 fi
 if [ "$platform" = aarch64-apple-darwin ]; then
+  if [ "$CASE" = host-slow-guest-fail ]; then
+    trap 'exit 143' TERM
+    sleep 10
+    exit 0
+  fi
   touch "$artifacts/libcch_gateway.a" "$artifacts/cch-nethelper"
   chmod +x "$artifacts/cch-nethelper"
   echo built-rust
 else
-  if [ "$CASE" = guest-rust-fails ]; then echo "guest-rust-build-failed" >&2; exit 1; fi
+  if [ "$CASE" = guest-rust-fails ] || [ "$CASE" = host-slow-guest-fail ]; then echo "guest-rust-build-failed" >&2; exit 1; fi
   [ "$CCH_GUESTD_BUILD" = "$EXPECTED_GUEST_BUILD" ]
   [[ "$CARGO_ENCODED_RUSTFLAGS" == *"-Clinker=rust-lld"* && "$CARGO_ENCODED_RUSTFLAGS" == *"=/src"* ]] || exit 1
   [[ "$*" == *"--package cch-guestd --bins"* ]] || exit 1
@@ -402,6 +407,11 @@ fi
     script("scripts/release-smoke.sh", '''
 [ "$1" = --dmg ] && [ -f "$2" ] && [ "$3" = --receipt ]
 [ "$CASE" != smoke-fails ]
+if [ "$CASE" = smoke-slow-l2-fail ]; then
+  trap 'exit 143' TERM
+  sleep 10
+  exit 0
+fi
 if [ "$CASE" = light-duplicate ]; then
   printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_SMOKE_RECEIPT:1}" >"$4"
 else
@@ -414,7 +424,26 @@ echo "PASS packaged runtime smoke"
 [ -f "$CCH_GATE_DMG" ] && [ -f "$CCH_GATE_NODES" ] && [ ! -L "$CCH_GATE_NODES" ]
 [ "$(stat -f %Lp "$CCH_GATE_NODES")" = "600" ]
 [ -f "$CCH_GATE_REPORT_DIR/round.json" ]
-if [ "$CASE" = auto-l2-fails ]; then
+printf '%s\n' "$CCH_GATE_NODES" >"$CCH_GATE_REPORT_DIR/nodes-path"
+if [ "$CASE" = l2-slow-drain-term ]; then
+  l2_child_pid=""
+  on_term() {
+    sleep 7
+    if [ -n "$l2_child_pid" ]; then
+      kill -KILL -- "-$l2_child_pid" 2>/dev/null || kill -KILL "$l2_child_pid" 2>/dev/null || true
+      wait "$l2_child_pid" 2>/dev/null || true
+    fi
+    : >"$L2_CLEANUP_MARKER"
+    exit 143
+  }
+  trap on_term TERM
+  python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execvp("sleep", ["sleep", "30"])' &
+  l2_child_pid=$!
+  printf '%s\n' "$l2_child_pid" >"$L2_CHILD_PID_FILE"
+  wait "$l2_child_pid" || true
+  exit 1
+fi
+if [ "$CASE" = auto-l2-fails ] || [ "$CASE" = smoke-slow-l2-fail ]; then
   echo "m1-gate: failed" >&2
   exit 1
 fi
@@ -766,15 +795,24 @@ echo "m1-gate: PASS"
     assert override.returncode == 0, override
     assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
     nodes_file = root / "nodes.conf"
-    nodes_file.write_text("exit=socks5://192.0.2.1:1080\n")
+    nodes_file.write_text("exit=socks5://192.0.2.1:1080\nexpect_ip=1.1.1.1\n")
     nodes_file.chmod(0o600)
     auto_l2, output, _, remote = run("auto-l2-success", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))
     assert auto_l2.returncode == 0 and remote["public"] and "m1-gate: PASS" in auto_l2.stdout, (auto_l2, remote)
     assert "Evidence dir " in auto_l2.stdout and auto_l2.stdout.index("Evidence dir ") < auto_l2.stdout.index("m1-gate: PASS")
     assert "nodes.conf" not in (output / "release-state").read_text()
+    assert not any(output.rglob("m1-nodes.env"))
+    round_nodes = [p.read_text().strip() for p in (root / "auto-l2-success/evidence").glob("cch-proof.*/nodes-path")]
+    assert round_nodes == [str(nodes_file)], round_nodes
     auto_l2_fail, _, events, state = run("auto-l2-fails", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))
     assert auto_l2_fail.returncode != 0 and not state["public"] and not git_mutations(events), auto_l2_fail
     assert run("guest-rust-fails", publish=True)[0].returncode != 0
+    t0 = time.monotonic()
+    fast_guest = run("host-slow-guest-fail", publish=True)[0]
+    assert fast_guest.returncode != 0 and time.monotonic() - t0 < 5.0, fast_guest
+    t0 = time.monotonic()
+    fast_l2 = run("smoke-slow-l2-fail", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))[0]
+    assert fast_l2.returncode != 0 and "automatic M1 L2 gate failed" in fast_l2.stderr and time.monotonic() - t0 < 5.0, fast_l2
     assert run("nodes-dry-run", publish=False, extra_flags=("--m1-nodes", str(nodes_file)))[0].returncode != 0
     assert run("nodes-missing", publish=True, extra_flags=("--m1-nodes", str(root / "missing.conf")))[0].returncode != 0
     bad_nodes = root / "Library/Application Support/cchouse/nodes.conf"
@@ -790,11 +828,27 @@ echo "m1-gate: PASS"
     nodes_644.chmod(0o644)
     res = run("nodes-bad-perm", publish=True, extra_flags=("--m1-nodes", str(nodes_644)))[0]
     assert res.returncode != 0 and "built-rust" not in res.stdout, res
-    nodes_bad_fmt = root / "nodes-bad-fmt.conf"
-    nodes_bad_fmt.write_text("exit=socks5://192.0.2.1:1080\nunknown_key=foo\n")
-    nodes_bad_fmt.chmod(0o600)
-    res = run("nodes-bad-format", publish=True, extra_flags=("--m1-nodes", str(nodes_bad_fmt)))[0]
+    nodes_500 = root / "nodes-500.conf"
+    nodes_500.write_text("exit=socks5://192.0.2.1:1080\n")
+    nodes_500.chmod(0o500)
+    res = run("nodes-bad-500", publish=True, extra_flags=("--m1-nodes", str(nodes_500)))[0]
     assert res.returncode != 0 and "built-rust" not in res.stdout, res
+    nodes_fifo = root / "nodes.fifo"
+    os.mkfifo(nodes_fifo, 0o600)
+    t0 = time.monotonic()
+    res = run("nodes-fifo", publish=True, extra_flags=("--m1-nodes", str(nodes_fifo)))[0]
+    assert res.returncode != 0 and time.monotonic() - t0 < 3.0 and "built-rust" not in res.stdout, res
+    for bad_name, bad_body in [
+        ("nodes-bad-fmt", "exit=socks5://192.0.2.1:1080\nunknown_key=foo\n"),
+        ("nodes-bad-scheme", "exit=foo://192.0.2.1:1080\n"),
+        ("nodes-ipv6-expect", "exit=socks5://192.0.2.1:1080\nexpect_ip=2001:db8::1\n"),
+        ("nodes-priv-expect", "exit=socks5://192.0.2.1:1080\nexpect_ip=10.0.0.1\n"),
+    ]:
+        bad_f = root / f"{bad_name}.conf"
+        bad_f.write_text(bad_body)
+        bad_f.chmod(0o600)
+        res = run(bad_name, publish=True, extra_flags=("--m1-nodes", str(bad_f)))[0]
+        assert res.returncode != 0 and "built-rust" not in res.stdout, (bad_name, res)
     custom_home = root / "custom-data-root"
     (custom_home / "sub").mkdir(parents=True)
     (custom_home / "layout-version").write_text("2\n")
@@ -809,6 +863,41 @@ echo "m1-gate: PASS"
     res = run("light-nodes-rejected", publish=True, version_tag="v0.1.9",
               extra_flags=("--tier", "light", "--reason", "display-only change", "--m1-nodes", str(nodes_file)))[0]
     assert res.returncode != 0 and "--m1-nodes is only valid for heavy releases" in res.stderr and "built-rust" not in res.stdout, res
+    # SIGTERM while slow L2 is stopping its detached App waits cleanly within L2 grace and cleans up.
+    l2_area = root / "l2-slow-drain-area"
+    l2_area.mkdir()
+    l2_proof = l2_area / "evidence"
+    l2_proof.mkdir(mode=0o700)
+    l2_notes = l2_area / "notes.md"
+    l2_notes.write_text("release notes\n")
+    l2_child_file = l2_area / "l2-child.pid"
+    l2_marker_file = l2_area / "l2-cleanup-ok"
+    (l2_area / "state.json").write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False, fetches=0)))
+    (l2_area / "events.jsonl").write_text("")
+    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString=tag[1:])))
+    l2_env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE="l2-slow-drain-term", FINAL_OUT=str(l2_area / "out"),
+                  CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
+                  STATE=str(l2_area / "state.json"), EVENTS=str(l2_area / "events.jsonl"),
+                  TEST_TAG=tag, TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
+                  MOCK_SMOKE_RECEIPT=json.dumps({"dmg_sha256": "0" * 64, "app_commit": commit, "runtime": dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit), "kind": "packaged-runtime-smoke", "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}),
+                  MOCK_M1_RESULT="{}", MOCK_M1_REPORT="report", EXPECTED_GUEST_BUILD=commit,
+                  L2_CHILD_PID_FILE=str(l2_child_file), L2_CLEANUP_MARKER=str(l2_marker_file))
+    l2_proc = subprocess.Popen(["bash", root / "scripts/release.sh", tag, "--publish", "--wait-for-m1",
+                                "--m1-evidence", l2_proof, "--m1-nodes", nodes_file,
+                                "--notes-file", l2_notes, "--out", l2_area / "out"],
+                               stdin=subprocess.DEVNULL, env=l2_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (l2_child_file.exists() and l2_child_file.read_text().strip()):
+        time.sleep(0.05)
+    l2_child_pid = int(l2_child_file.read_text().strip())
+    l2_proc.terminate()
+    l2_proc.wait(timeout=20)
+    assert l2_proc.returncode != 0 and l2_marker_file.exists()
+    try:
+        os.kill(l2_child_pid, 0)
+        raise AssertionError(f"detached L2 child PID {l2_child_pid} survived")
+    except ProcessLookupError:
+        pass
     # SIGTERM during parallel Rust build reaps grandchild cargo descendants promptly.
     term_pid_file = root / "cargo-children.pids"
     term_out = root / "cargo-term-out"

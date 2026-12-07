@@ -122,15 +122,18 @@ private_dir() {
   [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%Lp:%u' "$1")" = "700:$(id -u)" ]
 }
 validate_m1_nodes() {
-  python3 -I - "$1" "$2" "$3" <<'PY'
+  python3 -I - "$1" "$2" <<'PY'
+import hashlib
 import ipaddress
 import os
 from pathlib import Path
 import stat
 import sys
+import urllib.parse
 
-raw, caller_home, snapshot_out = sys.argv[1:4]
+raw, caller_home = sys.argv[1:3]
 REFUSED_ROOTS = ("Application Support/cchouse", "cchouse-cli")
+ALLOWED_SCHEMES = {"vless", "vmess", "trojan", "ss", "socks5", "socks5h", "socks", "http", "https", "hysteria2", "hy2", "tuic"}
 if any(bad in raw for bad in REFUSED_ROOTS):
     sys.exit("release: --m1-nodes cannot point inside a cchouse data directory")
 path = Path(raw)
@@ -164,13 +167,13 @@ for anc in (resolved, *resolved.parents):
         sys.exit("release: --m1-nodes cannot point inside a cchouse data directory")
 
 try:
-    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except OSError:
     sys.exit("release: --m1-nodes must be a private (0600) regular file")
 
 try:
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0 or (st.st_mode & 0o400) == 0:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
         sys.exit("release: --m1-nodes must be a private (0600) regular file")
     with os.fdopen(fd, "rb") as stream:
         fd = -1
@@ -186,6 +189,41 @@ try:
 except UnicodeDecodeError:
     sys.exit("release: --m1-nodes has invalid format")
 
+def valid_proxy_uri(uri: str) -> bool:
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in uri):
+        return False
+    try:
+        parsed_uri = urllib.parse.urlsplit(uri)
+    except ValueError:
+        return False
+    scheme = parsed_uri.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES or not parsed_uri.netloc:
+        return False
+    if scheme == "vmess" and "@" not in parsed_uri.netloc and len(parsed_uri.netloc) >= 8:
+        return True
+    try:
+        host = parsed_uri.hostname
+        port = parsed_uri.port
+    except ValueError:
+        return False
+    return bool(host) and port is not None and 1 <= port <= 65535
+
+def valid_public_ipv4(val: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(val)
+    except ValueError:
+        return False
+    return not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_reserved
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr in ipaddress.ip_network("198.18.0.0/15")
+        or addr in ipaddress.ip_network("100.64.0.0/10")
+    )
+
 seen = set()
 parsed = {}
 for line in text.splitlines():
@@ -198,25 +236,17 @@ for line in text.splitlines():
     if not sep or key not in ("exit", "front", "expect_ip") or key in seen:
         sys.exit("release: --m1-nodes has invalid format")
     seen.add(key)
-    if key in ("exit", "front") and val:
-        if "://" not in val or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val):
-            sys.exit("release: --m1-nodes has invalid format")
-    elif key == "expect_ip" and val:
-        try:
-            ipaddress.ip_address(val)
-        except ValueError:
-            sys.exit("release: --m1-nodes has invalid format")
+    if key in ("exit", "front") and val and not valid_proxy_uri(val):
+        sys.exit("release: --m1-nodes has invalid format")
+    if key == "expect_ip" and val and not valid_public_ipv4(val):
+        sys.exit("release: --m1-nodes has invalid format")
     parsed[key] = val
 
 if not parsed.get("exit"):
     sys.exit("release: --m1-nodes has invalid format")
 
-if snapshot_out:
-    out_fd = os.open(snapshot_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(out_fd, "w", encoding="utf-8") as dst:
-        for key in ("exit", "front", "expect_ip"):
-            if parsed.get(key):
-                dst.write(f"{key}={parsed[key]}\n")
+digest = hashlib.sha256(raw_bytes).hexdigest()
+print(f"{st.st_dev}:{st.st_ino}:{digest}")
 PY
 }
 if [ "$mode" = --publish ]; then
@@ -228,8 +258,9 @@ if [ "$mode" = --publish ]; then
   identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}"
   check_signing_identity "$identity"
   [ -n "$profile" ] || die 'NOTARY_PROFILE is required'
+  m1_nodes_fp=""
   if [ -n "$m1_nodes" ]; then
-    validate_m1_nodes "$m1_nodes" "$caller_cchouse_home" ""
+    m1_nodes_fp="$(validate_m1_nodes "$m1_nodes" "$caller_cchouse_home")"
   fi
 else
   [ -z "$evidence$notes$requested_tier$m1_nodes" ] && [ "$wait_for_m1" = no ] ||
@@ -289,19 +320,22 @@ except OSError:
 os.execvp(sys.argv[1], sys.argv[1:])' "$@"
 }
 terminate_pgroups() {
-  local pids=() p
+  local grace="$1" pids=() p
+  shift
   for p in "$@"; do
     [ -n "$p" ] && pids+=("$p")
   done
   [ "${#pids[@]}" -gt 0 ] || return 0
-  python3 -I - "${pids[@]}" <<'PY' || true
+  python3 -I - "$grace" "${pids[@]}" <<'PY' || true
 import os
 import signal
+import subprocess
 import sys
 import time
 
+grace = float(sys.argv[1])
 pids = []
-for raw in sys.argv[1:]:
+for raw in sys.argv[2:]:
     try:
         pids.append(int(raw))
     except ValueError:
@@ -319,21 +353,34 @@ def send_one(pid, sig):
         pass
 
 def alive(pid):
-    for fn in (os.killpg, os.kill):
-        try:
-            fn(pid, 0)
+    pg_ok = False
+    try:
+        os.killpg(pid, 0)
+        pg_ok = True
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return True
+    except OSError:
+        pass
+    if pg_ok:
+        st = subprocess.run(["ps", "-o", "state=", "-g", str(pid)], capture_output=True, text=True).stdout.splitlines()
+        if any(line.strip() and not line.strip().startswith("Z") for line in st):
             return True
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            return True
-        except OSError:
-            pass
-    return False
+    try:
+        os.kill(pid, 0)
+        st = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(st) and not st.startswith("Z")
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 for pid in pids:
     send_one(pid, signal.SIGTERM)
-deadline = time.monotonic() + 6.0
+deadline = time.monotonic() + grace
 while time.monotonic() < deadline and any(alive(pid) for pid in pids):
     time.sleep(0.2)
 for pid in pids:
@@ -342,6 +389,42 @@ for pid in pids:
 PY
   for p in "${pids[@]}"; do
     wait "$p" 2>/dev/null || true
+  done
+}
+pid_finished() {
+  local st
+  st="$(ps -o state= -p "$1" 2>/dev/null)" || return 0
+  [ -z "$st" ] || [[ "$st" == Z* ]]
+}
+wait_pair() {
+  local grace_a="$1" grace_b="$2" pid_a="$3" pid_b="$4"
+  local alive_a=1 alive_b=1
+  pair_rc_a=0 pair_rc_b=0
+  pair_terminated_a=0 pair_terminated_b=0
+  while [ "$alive_a" -eq 1 ] || [ "$alive_b" -eq 1 ]; do
+    if [ "$alive_a" -eq 1 ] && pid_finished "$pid_a"; then
+      wait "$pid_a" || pair_rc_a=$?
+      alive_a=0
+      if [ "$pair_rc_a" -ne 0 ] && [ "$alive_b" -eq 1 ]; then
+        terminate_pgroups "$grace_b" "$pid_b"
+        pair_terminated_b=1
+        alive_b=0
+        break
+      fi
+    fi
+    if [ "$alive_b" -eq 1 ] && pid_finished "$pid_b"; then
+      wait "$pid_b" || pair_rc_b=$?
+      alive_b=0
+      if [ "$pair_rc_b" -ne 0 ] && [ "$alive_a" -eq 1 ]; then
+        terminate_pgroups "$grace_a" "$pid_a"
+        pair_terminated_a=1
+        alive_a=0
+        break
+      fi
+    fi
+    if [ "$alive_a" -eq 1 ] || [ "$alive_b" -eq 1 ]; then
+      sleep 0.1
+    fi
   done
 }
 release_log="" phase=preflight phase_start=$started phase_times=""
@@ -445,9 +528,12 @@ rollback() {
 }
 
 cleanup() {
-  local status=$? mounts
+  local status=$? mounts term_grace=6
   trap '' HUP INT TERM
-  terminate_pgroups "$host_pid" "$guest_pid" "$smoke_pid" "$l2_pid"
+  if [ -n "$l2_pid" ]; then term_grace=30
+  elif [ -n "$smoke_pid" ]; then term_grace=10
+  fi
+  terminate_pgroups "$term_grace" "$host_pid" "$guest_pid" "$smoke_pid" "$l2_pid"
   host_pid="" guest_pid="" smoke_pid="" l2_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
@@ -532,13 +618,8 @@ else
 fi
 tier="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tier"])' <<<"$classification")"
 case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
-m1_nodes_snapshot=""
 if [ "$tier" = light ] && [ -n "$m1_nodes" ]; then
   die '--m1-nodes is only valid for heavy releases'
-fi
-if [ "$recovery" = no ] && [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes" ]; then
-  m1_nodes_snapshot="$work/m1-nodes.env"
-  validate_m1_nodes "$m1_nodes" "$caller_cchouse_home" "$m1_nodes_snapshot"
 fi
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
 tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
@@ -639,20 +720,13 @@ if [ "$recovery" = no ]; then
     cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
       --target-dir "$rust_target/host" --package cch-gateway --package cch-nethelper --lib --bins >"$host_log" 2>&1 &
   host_pid=$!
-  host_rc=0
-  wait "$host_pid" || host_rc=$?
-  host_pid=""
-  if [ "$host_rc" -ne 0 ] && [ -n "$guest_pid" ]; then
-    terminate_pgroups "$guest_pid"
-    guest_pid=""
-  fi
-  guest_rc=0
-  if [ -n "$guest_pid" ]; then
-    wait "$guest_pid" || guest_rc=$?
-    guest_pid=""
-  fi
+  wait_pair 6 6 "$host_pid" "$guest_pid"
+  host_pid="" guest_pid=""
+  host_rc="$pair_rc_a"
+  guest_rc="$pair_rc_b"
   if [ -s "$host_log" ]; then cat "$host_log"; fi
   if [ -s "$guest_log" ]; then cat "$guest_log"; fi
+  if [ "$pair_terminated_a" -eq 1 ] && [ "$guest_rc" -ne 0 ]; then exit "$guest_rc"; fi
   [ "$host_rc" -eq 0 ] || exit "$host_rc"
   [ "$guest_rc" -eq 0 ] || exit "$guest_rc"
   export CCH_GATEWAY_LIB_DIR="$rust_target/host/aarch64-apple-darwin/release"
@@ -734,27 +808,33 @@ if [ "$recovery" = no ]; then
   start_pgroup env CCH_RELEASE_CALLER_HOME="$caller_cchouse_home" bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
     --receipt "$artifacts/release-smoke.json" >"$artifacts/release-smoke.log" 2>&1 &
   smoke_pid=$!
-  if [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes_snapshot" ]; then
-    start_pgroup env CCH_GATE_DMG="$dmg" CCH_GATE_NODES="$m1_nodes_snapshot" CCH_GATE_REPORT_DIR="$evidence" \
+  if [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes" ]; then
+    [ "$(validate_m1_nodes "$m1_nodes" "$caller_cchouse_home")" = "$m1_nodes_fp" ] ||
+      die '--m1-nodes changed before L2'
+    start_pgroup env CCH_GATE_DMG="$dmg" CCH_GATE_NODES="$m1_nodes" CCH_GATE_REPORT_DIR="$evidence" \
       bash "$ROOT/scripts/m1-gate.sh" L2 >"$work/m1-gate-run.log" 2>&1 &
     l2_pid=$!
-  fi
-  smoke_rc=0
-  wait "$smoke_pid" || smoke_rc=$?
-  smoke_pid=""
-  if [ "$smoke_rc" -ne 0 ] && [ -n "$l2_pid" ]; then
-    terminate_pgroups "$l2_pid"
-    l2_pid=""
-  fi
-  l2_rc=0
-  if [ -n "$l2_pid" ]; then
-    wait "$l2_pid" || l2_rc=$?
-    l2_pid=""
+    wait_pair 10 30 "$smoke_pid" "$l2_pid"
+    smoke_pid="" l2_pid=""
+    smoke_rc="$pair_rc_a"
+    l2_rc="$pair_rc_b"
+  else
+    smoke_rc=0
+    wait "$smoke_pid" || smoke_rc=$?
+    smoke_pid=""
+    l2_rc=0
   fi
   if [ -s "$artifacts/release-smoke.log" ]; then cat "$artifacts/release-smoke.log"; fi
   if [ -s "$work/m1-gate-run.log" ]; then cat "$work/m1-gate-run.log"; fi
+  if [ "${pair_terminated_a:-0}" -eq 1 ] && [ "$l2_rc" -ne 0 ]; then
+    die 'automatic M1 L2 gate failed'
+  fi
   [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
   [ "$l2_rc" -eq 0 ] || die 'automatic M1 L2 gate failed'
+  if [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes" ]; then
+    [ "$(validate_m1_nodes "$m1_nodes" "$caller_cchouse_home")" = "$m1_nodes_fp" ] ||
+      die '--m1-nodes changed during L2'
+  fi
   if [ "$publish" = yes ]; then
     printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
       "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"

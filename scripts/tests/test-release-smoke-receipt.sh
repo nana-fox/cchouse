@@ -41,7 +41,15 @@ home = Path(os.environ["CCHOUSE_HOME"])
 fixture = Path(os.environ["FIXTURE"])
 with (fixture / "events").open("a") as stream:
     print(home.name, file=stream)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+def on_term(*_):
+    if os.getenv("SLOW_DRAIN") and home.name == "fresh":
+        (fixture / "draining").write_text("1")
+        time.sleep(1.5)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+if os.getenv("SLOW_DRAIN") and home.name == "fresh":
+    (fixture / "slow-app.pid").write_text(str(os.getpid()))
 if home.name == "old":
     assert (home / "layout-version").read_text() == "2\n"
     if os.getenv("CHANGE_OLD"):
@@ -105,12 +113,18 @@ assert data["runtime"] == dict(disk_id="b" * 64, version="13.1.2", guestd_commit
 assert data["kind"] == "packaged-runtime-smoke"
 assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"}
 PY
-! CHANGE_OLD=1 smoke evidence/changed-old.json
-! FAIL_SETUP=1 smoke evidence/setup-failed.json
-! WRONG_CLAUDE=1 smoke evidence/wrong-claude.json
-! CHANGE_IMAGE=1 smoke evidence/changed-image.json
+expect_fail() {
+  if "$@"; then
+    echo "expected failure: $*" >&2
+    exit 1
+  fi
+}
+expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-old.json
+expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json
+expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
+expect_fail env CHANGE_IMAGE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-image.json
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
-! smoke evidence/wrong-guest.json
+expect_fail bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-guest.json
 [ "$(find evidence -type f | wc -l | tr -d ' ')" = 1 ]
 echo 'PASS packaged runtime smoke binds digest, guestd, disk identity and both launch scenarios'
 
@@ -146,14 +160,20 @@ cache = Path("dl-cache/sha256")
 PY
 CCH_RELEASE_DL_CACHE="$dl_cache" EXPECT_SEEDED=1 smoke evidence/cache-hit.json >hit.out
 grep -Fxq 'PASS cache-seeded setup produced verified layout 3 media and pinned Claude Code' hit.out
-! CCH_RELEASE_DL_CACHE="/tmp/Library/Application Support/cchouse/dl" smoke evidence/cache-bad-root.json
+expect_fail env CCH_RELEASE_DL_CACHE="/tmp/Library/Application Support/cchouse/dl" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-bad-root.json
 
-# Custom layout-2 caller home and symlink child cache guards must refuse without mutating targets.
+# Custom layout-2 caller home, protected payload sha256 root, and symlink child cache guards must refuse without mutating targets.
 custom_home="$work/custom-layout2"
 mkdir -p "$custom_home"
 printf '2\n' >"$custom_home/layout-version"
-! CCH_RELEASE_CALLER_HOME="$custom_home" CCH_RELEASE_DL_CACHE="$custom_home/dl" WRITE_DOWNLOAD=1 smoke evidence/cache-caller.json
+expect_fail env CCH_RELEASE_CALLER_HOME="$custom_home" CCH_RELEASE_DL_CACHE="$custom_home/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-caller.json
 [ ! -e "$custom_home/dl" ]
+payload_parent="$work/payload-parent"
+mkdir -p "$payload_parent/sha256"
+chmod 700 "$payload_parent" "$payload_parent/sha256"
+printf '2\n' >"$payload_parent/sha256/layout-version"
+expect_fail env CCH_RELEASE_CALLER_HOME="$payload_parent/sha256" CCH_RELEASE_DL_CACHE="$payload_parent" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-payload-protected.json
+[ "$(ls -A "$payload_parent/sha256")" = "layout-version" ]
 sym_target="$work/sym-target"
 mkdir -p "$sym_target"
 chmod 755 "$sym_target"
@@ -161,19 +181,19 @@ sym_cache="$work/dl-sym"
 mkdir -p "$sym_cache"
 chmod 700 "$sym_cache"
 ln -s "$sym_target" "$sym_cache/sha256"
-! CCH_RELEASE_DL_CACHE="$sym_cache" smoke evidence/cache-sym.json
+expect_fail env CCH_RELEASE_DL_CACHE="$sym_cache" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-sym.json
 [ "$(stat -f %Lp "$sym_target")" = 755 ]
 
 # Explicit 0500 and 0755 cache directories are refused; default cache bootstraps under isolated HOME.
 chmod 500 "$dl_cache"
-! CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-0500.json
+expect_fail env CCH_RELEASE_DL_CACHE="$dl_cache" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-0500.json
 chmod 755 "$dl_cache"
-! CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-bad-perm.json
+expect_fail env CCH_RELEASE_DL_CACHE="$dl_cache" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-bad-perm.json
 chmod 700 "$dl_cache"
 iso_home="$work/iso-home"
 mkdir -p "$iso_home/Library/Caches"
 chmod 700 "$iso_home" "$iso_home/Library" "$iso_home/Library/Caches"
-HOME="$iso_home" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-default.json
+env -u CCH_RELEASE_DL_CACHE HOME="$iso_home" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-default.json
 [ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate")" = 700 ]
 [ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate/downloads")" = 700 ]
 [ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate/downloads/sha256")" = 700 ]
@@ -200,6 +220,19 @@ HANG_APP=1 bash -c '
   kill -TERM "$spid"
   wait "$spid" && exit 1 || true
   for _ in $(seq 1 30); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
+  ! kill -0 "$apid" 2>/dev/null
+' _ "$work" "$ROOT"
+# SIGTERM during App drain waits/kills App cleanly instead of leaving it alive.
+SLOW_DRAIN=1 bash -c '
+  work="$1"; root="$2"
+  export FIXTURE="$work" PATH="$work/tools:$PATH"
+  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/slow-drain.json" >/dev/null 2>&1 &
+  spid=$!
+  for _ in $(seq 1 50); do [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ] && break; sleep 0.05; done
+  [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ]
+  apid="$(cat "$work/slow-app.pid")"
+  kill -TERM "$spid"
+  wait "$spid" && exit 1 || true
   ! kill -0 "$apid" 2>/dev/null
 ' _ "$work" "$ROOT"
 echo 'PASS release-smoke verified download cache seeding, write-back and safety guards'
