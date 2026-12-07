@@ -8,29 +8,55 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Step 1, unshadowable schema check. Statement-level `PRAGMA main.table_list` / `table_xinfo`
-/// are grammar, not `FROM` lookups, so no user table, view or virtual table can stand in for them.
-/// Read with `-json`; see [`schema_ok`].
-pub const SCHEMA_SQL: &str = "PRAGMA trusted_schema = OFF; PRAGMA main.table_list('cookies'); PRAGMA main.table_xinfo('cookies');";
+/// The whole probe in one Python process and one `immutable=1` SQLite connection, so nothing
+/// reopens the user-controlled file between the schema checks and the query. Takes the database
+/// URI as `argv[1]`; prints only `0` or `1`, any other outcome exits non-zero.
+///
+/// - Statement-level `PRAGMA main.table_list` / `table_xinfo` are grammar, not `FROM` lookups, so
+///   no user table, view or virtual table can stand in for them. `cookies` must be the one `main`
+///   base table, and each queried column must appear once with `hidden == 0`; that rejects views,
+///   virtual tables and generated columns (whose expressions the authorizer never sees).
+/// - The authorizer then lets the query read only those three columns of `main.cookies` and call
+///   only `strftime`, so anything else the statement would touch fails to prepare.
+///
+/// Constant text: no external input is interpolated and cookie contents are never selected.
+pub const PROBE_SCRIPT: &str = r#"import sqlite3, sys
+COLUMNS = ("host_key", "name", "expires_utc")
+QUERY = "SELECT EXISTS(SELECT 1 FROM main.cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' AND expires_utc > (CAST(strftime('%s','now') AS INTEGER)+11644473600)*1000000)"
+conn = sqlite3.connect(sys.argv[1], uri=True)
+conn.execute("PRAGMA trusted_schema = OFF")
+# schema checks
+tables = conn.execute("PRAGMA main.table_list('cookies')").fetchall()
+if len(tables) != 1 or tables[0][:3] != ("main", "cookies", "table"):
+    sys.exit(2)
+columns = conn.execute("PRAGMA main.table_xinfo('cookies')").fetchall()
+for column in COLUMNS:
+    found = [row for row in columns if row[1] == column]
+    if len(found) != 1 or found[0][6] != 0:
+        sys.exit(3)
+# authorizer
+def auth(action, arg1, arg2, db, source):
+    if action == sqlite3.SQLITE_READ:
+        allowed = db == "main" and arg1 == "cookies" and arg2 in COLUMNS
+        return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_SELECT:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        return sqlite3.SQLITE_OK if arg2 == "strftime" else sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_DENY
+conn.set_authorizer(auth)
+row = conn.execute(QUERY).fetchone()
+if not row or row[0] not in (0, 1):
+    sys.exit(4)
+print(row[0])
+"#;
 
-/// Step 2, constant session query: never interpolate external input and never select cookie
-/// contents. It only runs after [`schema_ok`]; the reserved `main.sqlite_master` re-check yields
-/// `-1` (unknown) if `cookies` stopped being a plain table in between.
-pub const SQL: &str = "PRAGMA trusted_schema = OFF; SELECT CASE WHEN \
-    (SELECT count(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'cookies' \
-    AND sql NOT LIKE 'CREATE VIRTUAL%') = 1 \
-    THEN EXISTS(SELECT 1 FROM main.cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' \
-    AND expires_utc > (CAST(strftime('%s','now') AS INTEGER)+11644473600)*1000000) \
-    ELSE -1 END;";
-
-/// The two pragma results for a Chromium-sized table fit comfortably.
-pub const SCHEMA_LIMIT: usize = 8192;
+/// Pinned interpreter: the guest PATH starts with the user-writable `~/.local/bin`.
+pub const PYTHON: &str = "/usr/bin/python3";
 /// `1`/`0` plus a newline; anything longer is not a valid answer.
 pub const OUTPUT_LIMIT: usize = 64;
-/// One deadline shared by both steps; stays under the 2 s auth command that bounds `claude_status`.
+/// Stays under the 2 s auth command that bounds `claude_status`.
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
-
-const COLUMNS: [&str; 3] = ["host_key", "name", "expires_utc"];
 
 const PROFILE_DIRS: [&str; 4] = [".config", "chromium", "Default", "Network"];
 
@@ -78,79 +104,24 @@ pub fn sqlite_uri(path: &Path) -> Option<String> {
     Some(uri)
 }
 
-/// Arguments for the `sqlite3` CLI; `-init /dev/null` skips the user-controlled `~/.sqliterc`.
-pub fn sqlite_args<'a>(uri: &'a str, mode: &'a str, sql: &'a str) -> [&'a str; 7] {
-    ["-init", "/dev/null", "-readonly", "-batch", mode, uri, sql]
+/// Arguments for [`PYTHON`]: `-I` ignores `PYTHON*` variables, user site-packages and the cwd.
+pub fn probe_args(uri: &str) -> [&str; 4] {
+    ["-I", "-c", PROBE_SCRIPT, uri]
 }
 
-/// Accepts exactly the two `-json` arrays of [`SCHEMA_SQL`]: one `main` base table named `cookies`
-/// (not a view or virtual table), and each queried column present once as a plain column
-/// (`hidden == 0`, so neither hidden nor generated).
-pub fn schema_ok(output: &[u8]) -> bool {
-    use serde_json::Value;
-    let Ok(results) = serde_json::Deserializer::from_slice(output)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return false;
-    };
-    let [Value::Array(tables), Value::Array(columns)] = results.as_slice() else {
-        return false;
-    };
-    let table = matches!(tables.as_slice(), [t]
-        if t["schema"] == "main" && t["name"] == "cookies" && t["type"] == "table");
-    table
-        && COLUMNS.iter().all(|column| {
-            let mut found = columns.iter().filter(|c| c["name"] == *column);
-            matches!((found.next(), found.next()), (Some(c), None) if c["hidden"] == 0)
-        })
-}
-
-/// Runs the two-step probe against `uri`, each step in a fresh command from `command` (already
-/// dropped to the guest user on Linux), within one [`TIMEOUT`]. Step 2 never starts unless step 1
-/// proves the schema. Any spawn error, timeout, oversized output, non-zero exit, rejected schema
-/// or unexpected answer is `None`.
+/// Runs one probe process from `command` (already dropped to the guest user on Linux) against
+/// `uri` within [`OUTPUT_LIMIT`] and [`TIMEOUT`]. Any spawn error, timeout, oversized output,
+/// non-zero exit or unexpected answer is `None`.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) async fn query(
-    mut command: impl FnMut() -> Option<tokio::process::Command>,
-    uri: &str,
-) -> Option<bool> {
-    let deadline = std::time::Instant::now() + TIMEOUT;
-    let schema = bounded(
-        command()?,
-        sqlite_args(uri, "-json", SCHEMA_SQL),
-        SCHEMA_LIMIT,
-        deadline,
-    )
-    .await?;
-    if !schema_ok(&schema) {
-        return None;
-    }
-    let answer = bounded(
-        command()?,
-        sqlite_args(uri, "-noheader", SQL),
-        OUTPUT_LIMIT,
-        deadline,
-    )
-    .await?;
-    parse(&answer)
-}
-
-#[cfg(any(test, target_os = "linux"))]
-async fn bounded(
-    mut command: tokio::process::Command,
-    args: [&str; 7],
-    limit: usize,
-    deadline: std::time::Instant,
-) -> Option<Vec<u8>> {
-    let remaining = deadline
-        .checked_duration_since(std::time::Instant::now())
-        .filter(|left| !left.is_zero())?;
-    command.args(args);
-    let (status, text) = crate::bounded::bounded_output(command, limit, remaining)
+pub(crate) async fn query(mut command: tokio::process::Command, uri: &str) -> Option<bool> {
+    command.args(probe_args(uri));
+    let (status, text) = crate::bounded::bounded_output(command, OUTPUT_LIMIT, TIMEOUT)
         .await
         .ok()?;
-    status.success().then_some(text)
+    if !status.success() {
+        return None;
+    }
+    parse(&text)
 }
 
 /// Accepts only an exact `1` or `0`; anything else is treated as unknown.
@@ -204,27 +175,45 @@ mod tests {
         }
 
         fn probe(&self) -> Option<bool> {
-            let path = cookie_db(&self.0, uid()).ok()?;
-            let uri = sqlite_uri(&path)?;
-            run(|| Some(sqlite3()), &uri)
+            self.probe_with(PROBE_SCRIPT)
         }
 
-        /// The session query without its guard: proves a fixture would match if it were read.
+        fn probe_with(&self, script: &str) -> Option<bool> {
+            let path = cookie_db(&self.0, uid()).ok()?;
+            let uri = sqlite_uri(&path)?;
+            let mut command = command(PYTHON);
+            command.args(["-I", "-c", script, &uri]);
+            let (status, text) = block_on(crate::bounded::bounded_output(
+                command,
+                OUTPUT_LIMIT,
+                TIMEOUT,
+            ))
+            .ok()?;
+            if !status.success() {
+                return None;
+            }
+            parse(&text)
+        }
+
+        /// The query without any guard: proves a fixture would match if it were read.
         fn unguarded(&self) -> String {
-            let sql = SQL
-                .split("THEN ")
-                .nth(1)
-                .unwrap()
-                .split(" ELSE")
-                .next()
-                .unwrap();
             let raw = Command::new("sqlite3")
                 .arg(self.network().join("Cookies"))
-                .arg(format!("SELECT {sql};"))
+                .arg(format!("{};", query_sql()))
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&raw.stdout).trim().to_string()
         }
+    }
+
+    fn query_sql() -> &'static str {
+        PROBE_SCRIPT
+            .split("QUERY = \"")
+            .nth(1)
+            .unwrap()
+            .split("\"\n")
+            .next()
+            .unwrap()
     }
 
     /// Mirrors `GuestUser::command`: no stdin/stderr and the child dies with its handle.
@@ -237,42 +226,20 @@ mod tests {
         command
     }
 
-    fn sqlite3() -> tokio::process::Command {
-        command("sqlite3")
-    }
-
-    /// The same two-step bounded path as the guest probe, on a test runtime.
-    fn run(command: impl FnMut() -> Option<tokio::process::Command>, uri: &str) -> Option<bool> {
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(query(command, uri))
+            .block_on(future)
     }
 
-    /// Runs `query` with one shell script per step (extra sqlite3 arguments land in `$0..`, unused)
-    /// and returns the answer and how many steps were started. Scripts that may be killed must
-    /// `exec` their last command, so no grandchild outlives the shell.
-    fn scripted(steps: &[&str]) -> (Option<bool>, usize) {
-        let mut started = 0;
-        let answer = run(
-            || {
-                let script = steps.get(started)?;
-                started += 1;
-                let mut command = command("/bin/sh");
-                command.arg("-c").arg(script);
-                Some(command)
-            },
-            "file:/x",
-        );
-        (answer, started)
-    }
-
-    const SCHEMA_JSON: &str = r#"[{"schema":"main","name":"cookies","type":"table"}]
-[{"name":"host_key","hidden":0},{"name":"name","hidden":0},{"name":"expires_utc","hidden":0}]"#;
-
-    fn print_schema() -> String {
-        format!("printf '%s\\n' '{SCHEMA_JSON}'")
+    /// Runs `query` with a shell script in place of the interpreter (the probe arguments land in
+    /// `$0..`, unused). Scripts that may be killed must `exec`, so no grandchild outlives them.
+    fn scripted(script: &str) -> Option<bool> {
+        let mut command = command("/bin/sh");
+        command.arg("-c").arg(script);
+        block_on(query(command, "file:/x"))
     }
 
     /// The first virtual-table module this sqlite3 build has (macOS 15 lacks fts5).
@@ -469,89 +436,75 @@ mod tests {
     }
 
     #[test]
-    fn schema_output_is_parsed_strictly() {
-        assert!(schema_ok(SCHEMA_JSON.as_bytes()));
-        let table = r#"[{"schema":"main","name":"cookies","type":"table"}]"#;
-        let columns = r#"[{"name":"host_key","hidden":0},{"name":"name","hidden":0},{"name":"expires_utc","hidden":0}]"#;
-        for bad in [
-            String::new(),
-            table.to_string(),
-            format!("{table}{columns}{columns}"),
-            format!("{columns}{table}"),
-            format!("{table}{columns} trailing"),
-            format!("{}\n{columns}", table.replace("table\"}", "view\"}")),
-            format!("{}\n{columns}", table.replace("table\"}", "virtual\"}")),
-            format!("{}\n{columns}", table.replace("main", "temp")),
-            format!("[{0},{0}]\n{columns}", &table[1..table.len() - 1]),
+    fn columns_beyond_the_three_cannot_feed_the_query() {
+        const FAR: &str = "99999999999999999";
+        let real = format!(
+            "CREATE TABLE real(host_key TEXT, name TEXT, expires_utc INTEGER, secret TEXT);\
+             INSERT INTO real VALUES('x','sessionKey',{FAR},'.claude.ai');"
+        );
+        let setups = [
             format!(
-                "{table}\n{}",
-                columns.replace(r#""name","hidden":0"#, r#""name","hidden":2"#)
+                "CREATE TABLE cookies(secret TEXT, host_key TEXT GENERATED ALWAYS AS (secret) VIRTUAL, \
+                 name TEXT, expires_utc INTEGER);INSERT INTO cookies(secret,name,expires_utc) VALUES('.claude.ai','sessionKey',{FAR});"
             ),
             format!(
-                "{table}\n{}",
-                columns.replace(r#""expires_utc","hidden":0"#, r#""expires_utc","hidden":3"#)
+                "CREATE TABLE cookies(secret TEXT, host_key TEXT GENERATED ALWAYS AS (secret) STORED, \
+                 name TEXT, expires_utc INTEGER);INSERT INTO cookies(secret,name,expires_utc) VALUES('.claude.ai','sessionKey',{FAR});"
             ),
             format!(
-                "{table}\n{}",
-                columns.replace(r#",{"name":"name","hidden":0}"#, "")
+                "{real}CREATE VIEW cookies AS SELECT secret AS host_key, name, expires_utc FROM real;"
             ),
-            format!(
-                "{table}\n{}",
-                columns.replace("]", r#",{"name":"host_key","hidden":0}]"#)
-            ),
-            format!(
-                "{table}\n{}",
-                columns.replace(r#""hidden":0"#, r#""hidden":"0""#)
-            ),
-        ] {
-            assert!(!schema_ok(bad.as_bytes()), "{bad}");
+        ];
+        for setup in &setups {
+            let home = Home::new();
+            home.db(setup);
+            assert_eq!(home.unguarded(), "1", "{setup}");
+            assert_eq!(home.probe(), None, "{setup}");
         }
+
+        // The authorizer alone, with the schema checks cut out, still refuses a view over other
+        // columns, while a plain table keeps working. (Generated-column expressions bypass the
+        // authorizer, which is why the same connection checks `hidden == 0` first.)
+        let start = PROBE_SCRIPT.find("# schema checks").unwrap();
+        let end = PROBE_SCRIPT.find("# authorizer").unwrap();
+        let authorizer_only = format!("{}{}", &PROBE_SCRIPT[..start], &PROBE_SCRIPT[end..]);
+        let home = Home::new();
+        home.db(&setups[2]);
+        assert_eq!(home.probe_with(&authorizer_only), None);
+        let home = Home::new();
+        home.db(&format!(
+            "CREATE TABLE cookies(host_key TEXT, name TEXT, expires_utc INTEGER, secret TEXT);\
+             INSERT INTO cookies VALUES('.claude.ai','sessionKey',{FAR},'s');"
+        ));
+        assert_eq!(home.probe_with(&authorizer_only), Some(true));
+        assert_eq!(home.probe(), Some(true));
     }
 
     #[test]
-    fn rejected_schema_never_runs_the_session_query() {
-        let view = print_schema().replace("table\"}", "view\"}");
-        assert_eq!(scripted(&[&view, "echo 1"]), (None, 1));
-        assert_eq!(scripted(&["exit 1", "echo 1"]), (None, 1));
-        assert_eq!(scripted(&[&print_schema(), "echo 1"]), (Some(true), 2));
-        assert_eq!(scripted(&[&print_schema(), "echo 0"]), (Some(false), 2));
-        assert_eq!(scripted(&[&print_schema(), "echo -1"]), (None, 2));
+    fn probe_is_one_process() {
+        let home = Home::new();
+        let log = home.0.join("runs");
+        let script = format!("echo run >> '{}'; echo 1", log.display());
+        assert_eq!(scripted(&script), Some(true));
+        assert_eq!(fs::read_to_string(&log).unwrap(), "run\n");
+        assert_eq!(scripted("echo -1"), None);
+        assert_eq!(scripted("echo 1; exit 4"), None);
     }
 
     #[test]
-    fn slow_steps_are_killed_at_one_shared_deadline() {
+    fn slow_probe_is_killed_at_the_deadline() {
         let started = std::time::Instant::now();
-        assert_eq!(scripted(&["exec sleep 5", "echo 1"]), (None, 1));
+        assert_eq!(scripted("exec sleep 5"), None);
         assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
-
-        // Each step alone fits in TIMEOUT; together they must not get a second budget.
-        let started = std::time::Instant::now();
-        let slow_schema = format!("sleep 0.7; {}", print_schema());
-        assert_eq!(scripted(&[&slow_schema, "exec sleep 5"]), (None, 2));
-        let elapsed = started.elapsed();
-        assert!(elapsed < TIMEOUT + TIMEOUT / 2, "{elapsed:?}");
-
-        let quick_schema = format!("sleep 0.2; {}", print_schema());
-        assert_eq!(scripted(&[&quick_schema, "echo 1"]), (Some(true), 2));
+        assert_eq!(scripted("sleep 0.1; echo 1"), Some(true));
     }
 
     #[test]
-    fn output_over_either_limit_is_unknown() {
-        // Valid answers padded with whitespace that the parsers alone would accept.
-        let schema = |pad: usize| format!("printf '%s%{pad}s\\n' '{SCHEMA_JSON}' ''");
-        let fits = SCHEMA_LIMIT - SCHEMA_JSON.len() - 1;
-        assert_eq!(scripted(&[&schema(fits), "echo 1"]), (Some(true), 2));
-        assert_eq!(scripted(&[&schema(fits + 1), "echo 1"]), (None, 1));
-
-        let answer = |width: usize| format!("printf '%{width}s\\n' 1");
-        assert_eq!(
-            scripted(&[&print_schema(), &answer(OUTPUT_LIMIT - 1)]),
-            (Some(true), 2)
-        );
-        assert_eq!(
-            scripted(&[&print_schema(), &answer(OUTPUT_LIMIT)]),
-            (None, 2)
-        );
+    fn output_over_the_limit_is_unknown() {
+        // Padded `1` lines that `parse` alone would accept once trimmed.
+        let padded = |width: usize| format!("printf '%{width}s\\n' 1");
+        assert_eq!(scripted(&padded(OUTPUT_LIMIT - 1)), Some(true));
+        assert_eq!(scripted(&padded(OUTPUT_LIMIT)), None);
         assert_eq!(
             parse(format!("{:>1$}\n", 1, OUTPUT_LIMIT).as_bytes()),
             Some(true)
@@ -628,10 +581,9 @@ mod tests {
 
     #[test]
     fn query_never_reads_cookie_contents() {
-        for sql in [SCHEMA_SQL, SQL] {
-            let sql = sql.to_ascii_lowercase();
-            assert!(!sql.contains("value"));
-            assert!(!sql.contains("encrypted"));
-        }
+        let script = PROBE_SCRIPT.to_ascii_lowercase();
+        assert!(!script.contains("value"));
+        assert!(!script.contains("encrypted"));
+        assert!(query_sql().starts_with("SELECT EXISTS(SELECT 1 FROM main.cookies WHERE "));
     }
 }

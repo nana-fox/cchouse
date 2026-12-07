@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn browser_query_never_reads_cookie_values() {
         assert!(
-            !crate::browser_session::SQL
+            !crate::browser_session::PROBE_SCRIPT
                 .to_ascii_lowercase()
                 .contains("value")
         );
