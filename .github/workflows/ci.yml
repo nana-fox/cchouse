@@ -7,6 +7,7 @@ name: CI
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   # A newer PR run can supersede an older one. Every main push gets its own group.
@@ -27,58 +28,19 @@ jobs:
           fetch-depth: 0
       - name: Audit the worktree
         run: scripts/privacy-audit.sh
-      - &pr_scope
-        name: Determine PR test scope
+      - &test_scope
+        name: Determine test scope
         id: scope
-        if: github.event_name == 'pull_request'
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          python3 -I - <<'PY' >>"$GITHUB_OUTPUT"
-          import os
-          import re
-          import subprocess
-          from pathlib import PurePosixPath
-
-          def scope():
-              base, head = (os.environ[key] for key in ("PR_BASE", "PR_HEAD"))
-              if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (base, head)):
-                  return "full"
-              try:
-                  bases = subprocess.check_output(["git", "merge-base", "--all", base, head]).splitlines()
-                  if len(bases) != 1:
-                      return "full"
-                  raw = subprocess.check_output(
-                      ["git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-                       "--raw", "-z", bases[0].decode(), head, "--"]
-                  )
-                  fields = raw.split(b"\0")[:-1]
-                  if not fields or any(
-                      set(metadata.split()[:2]) - {b":000000", b":100644", b"000000", b"100644"}
-                      for metadata in fields[::2]
-                  ):
-                      return "full"
-                  paths = [path.decode() for path in fields[1::2]]
-              except (OSError, ValueError, subprocess.SubprocessError):
-                  return "full"
-
-              def is_doc(path):
-                  return (not PurePosixPath(path).name.startswith("README")
-                          and not path.startswith("docs/ux/")
-                          and (path.startswith("docs/") and path.endswith((".md", ".html", ".png"))
-                               or "/" not in path and path.endswith(".md")))
-
-              if all(map(is_doc, paths)):
-                  return "docs"
-              if all(path.endswith(".swift") and path.startswith(
-                  ("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/")
-              ) for path in paths):
-                  return "swift"
-              return "full"
-
-          print(f"kind={scope()}")
-          PY
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: python3 -I "${GITHUB_WORKSPACE:-$PWD}/scripts/ci-scope.py" >>"$GITHUB_OUTPUT"
       - name: Print release tier for the PR candidate
         if: github.event_name == 'pull_request'
         env:
@@ -87,8 +49,11 @@ jobs:
         run: |
           tier="$(scripts/release-tier.sh --head "$PR_HEAD")"
           printf '%s\n' "$tier" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Validate Info.plist
+        if: steps.scope.outputs.kind == 'version-bump'
+        run: /usr/bin/plutil -lint app/Resources/Info.plist
       - name: Run shell tests
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         env:
           CCH_HOSTILE: '1'
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -96,10 +61,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           command -v zstd >/dev/null || brew install zstd
-          for test in scripts/tests/test-*.sh guest-image/tests/test-*.sh; do
-            echo "=== Running $test ==="
-            bash "$test"
-          done
+          python3 -I scripts/run-shell-tests.py scripts/tests/test-*.sh guest-image/tests/test-*.sh
 
   native:
     name: Rust, App and CLI
@@ -112,10 +74,10 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - *checkout
-      - *pr_scope
+      - *test_scope
       - name: Select toolchains and fingerprint their build identities
         id: toolchain
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         env:
           PR_SCOPE: ${{ steps.scope.outputs.kind }}
         run: |
@@ -133,7 +95,7 @@ jobs:
           fingerprint="$( { xcodebuild -version; swift --version; sw_vers -buildVersion; rustc -Vv; } | shasum -a 256 )"
           echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
       - name: Cache Rust dependencies and workspace artifacts
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
         with:
           workspaces: rust -> target
@@ -141,7 +103,7 @@ jobs:
           cache-workspace-crates: 'true'
       - name: Cache App SwiftPM
         id: app-cache
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: app/.build
@@ -150,14 +112,14 @@ jobs:
           restore-keys: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-
       - name: Cache CLI SwiftPM
         id: cli-cache
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: cli/.build
           key: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-${{ hashFiles('app/Sources/CCHCore/**', 'cli/Sources/**', 'cli/Tests/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}
           restore-keys: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-
       - name: Build and test from the checked-in lockfiles
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'swift'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}

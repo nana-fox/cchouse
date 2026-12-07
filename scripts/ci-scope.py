@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Determine CI test scope for pull_request and main push events."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import PurePosixPath
+import plistlib
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from xml.parsers.expat import ExpatError
+
+
+INFO_PLIST = "app/Resources/Info.plist"
+RELEASE_BUNDLE_ID = "com.cchouse.app"
+HEX40 = re.compile(r"^[a-f0-9]{40}$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?$")
+BUILD_RE = re.compile(r"^[1-9][0-9]*$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+MAX_ANCESTOR_HOPS = 10
+
+REQUIRED_FULL_STEPS = {
+    "Privacy and shell checks": "Run shell tests",
+    "Rust, App and CLI": "Build and test from the checked-in lockfiles",
+}
+
+
+class UniquePlistDict(dict):
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError("duplicate plist key")
+        super().__setitem__(key, value)
+
+
+def version_only(base: str, head: str) -> bool:
+    try:
+        def nonversion_fields(revision: str) -> bytes:
+            raw = subprocess.check_output(
+                ["git", "show", f"{revision}:{INFO_PLIST}"],
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            fields = plistlib.loads(raw, dict_type=UniquePlistDict)
+            if fields.get("CFBundleIdentifier") != RELEASE_BUNDLE_ID:
+                raise ValueError("unexpected bundle identifier")
+            short_ver = fields.pop("CFBundleShortVersionString", None)
+            build_ver = fields.pop("CFBundleVersion", None)
+            if not isinstance(short_ver, str) or not VERSION_RE.fullmatch(short_ver):
+                raise ValueError("invalid CFBundleShortVersionString")
+            if not isinstance(build_ver, str) or not BUILD_RE.fullmatch(build_ver):
+                raise ValueError("invalid CFBundleVersion")
+            return plistlib.dumps(fields, fmt=plistlib.FMT_BINARY)
+
+        return nonversion_fields(base) == nonversion_fields(head)
+    except (
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        ExpatError,
+        plistlib.InvalidFileException,
+        subprocess.SubprocessError,
+    ):
+        return False
+
+
+def is_doc(path: str) -> bool:
+    return (
+        not PurePosixPath(path).name.startswith("README")
+        and not path.startswith("docs/ux/")
+        and (
+            path.startswith("docs/")
+            and path.endswith((".md", ".html", ".png"))
+            or "/" not in path
+            and path.endswith(".md")
+        )
+    )
+
+
+def classify_range(base: str, head: str, *, allow_swift: bool) -> str:
+    raw = subprocess.check_output(
+        [
+            "git",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--raw",
+            "-z",
+            base,
+            head,
+            "--",
+        ],
+        timeout=30,
+    )
+    fields = raw.split(b"\0")[:-1]
+    if not fields or any(
+        set(metadata.split()[:2]) - {b":000000", b":100644", b"000000", b"100644"}
+        for metadata in fields[::2]
+    ):
+        return "full"
+    paths = [path.decode() for path in fields[1::2]]
+    if all(map(is_doc, paths)):
+        return "docs"
+    if (
+        INFO_PLIST in paths
+        and all(path == INFO_PLIST or is_doc(path) for path in paths)
+        and version_only(base, head)
+    ):
+        return "version-bump"
+    if allow_swift and all(
+        path.endswith(".swift")
+        and path.startswith(("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/"))
+        for path in paths
+    ):
+        return "swift"
+    return "full"
+
+
+def first_parent(commit: str) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{commit}^1"],
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        sha = out.decode().strip()
+        return sha if HEX40.fullmatch(sha) else None
+    except subprocess.SubprocessError:
+        return None
+
+
+def find_code_anchor(push_before: str) -> str | None:
+    cur = push_before
+    for _ in range(MAX_ANCESTOR_HOPS):
+        parent = first_parent(cur)
+        if not parent:
+            return None
+        kind = classify_range(parent, cur, allow_swift=False)
+        if kind not in ("docs", "version-bump"):
+            return cur
+        cur = parent
+    return None
+
+
+def api_base_url() -> str | None:
+    raw = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme == "https" and parsed.netloc:
+        return raw
+    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return raw
+    return None
+
+
+def api_get_json(url: str, token: str) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if resp.status != 200:
+            raise ValueError(f"unexpected HTTP status {resp.status}")
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def has_verified_full_main_ci(anchor_sha: str) -> bool:
+    token = os.environ.get("GH_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    base_url = api_base_url()
+    if not token or not REPO_RE.fullmatch(repo) or not base_url:
+        return False
+
+    try:
+        runs_url = (
+            f"{base_url}/repos/{repo}/actions/workflows/ci.yml/runs"
+            f"?branch=main&event=push&head_sha={anchor_sha}&status=completed&per_page=10"
+        )
+        runs_data = api_get_json(runs_url, token)
+        runs = runs_data.get("workflow_runs")
+        if not isinstance(runs, list):
+            return False
+
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            if (
+                run.get("head_sha") != anchor_sha
+                or run.get("head_branch") != "main"
+                or run.get("event") != "push"
+                or run.get("status") != "completed"
+                or run.get("conclusion") != "success"
+            ):
+                continue
+            run_id = run.get("id")
+            if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
+                continue
+
+            jobs_url = f"{base_url}/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+            jobs_data = api_get_json(jobs_url, token)
+            jobs = jobs_data.get("jobs")
+            if not isinstance(jobs, list):
+                continue
+            by_name = {
+                job.get("name"): job
+                for job in jobs
+                if isinstance(job, dict) and isinstance(job.get("name"), str)
+            }
+            if all(
+                (job := by_name.get(job_name)) is not None
+                and job.get("status") == "completed"
+                and job.get("conclusion") == "success"
+                and any(
+                    isinstance(step, dict)
+                    and step.get("name") == step_name
+                    and step.get("status") == "completed"
+                    and step.get("conclusion") == "success"
+                    for step in (job.get("steps") or [])
+                )
+                for job_name, step_name in REQUIRED_FULL_STEPS.items()
+            ):
+                return True
+        return False
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, urllib.error.URLError):
+        return False
+
+
+def scope() -> str:
+    event_name = os.environ.get("EVENT_NAME", "")
+    try:
+        if event_name == "pull_request":
+            pr_base = os.environ.get("PR_BASE", "")
+            pr_head = os.environ.get("PR_HEAD", "")
+            if not (HEX40.fullmatch(pr_base) and HEX40.fullmatch(pr_head)):
+                return "full"
+            bases = subprocess.check_output(
+                ["git", "merge-base", "--all", pr_base, pr_head],
+                timeout=30,
+            ).splitlines()
+            if len(bases) != 1:
+                return "full"
+            return classify_range(bases[0].decode(), pr_head, allow_swift=True)
+
+        if event_name == "push":
+            base = os.environ.get("PUSH_BEFORE", "")
+            head = os.environ.get("PUSH_AFTER", "")
+            if not (HEX40.fullmatch(base) and HEX40.fullmatch(head)) or base == "0" * 40:
+                return "full"
+            subprocess.check_call(
+                ["git", "merge-base", "--is-ancestor", base, head],
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            push_kind = classify_range(base, head, allow_swift=False)
+            if push_kind not in ("docs", "version-bump"):
+                return "full"
+            anchor = find_code_anchor(base)
+            if not anchor:
+                return "full"
+            anchor_kind = classify_range(anchor, head, allow_swift=False)
+            if anchor_kind not in ("docs", "version-bump"):
+                return "full"
+            if not has_verified_full_main_ci(anchor):
+                return "full"
+            return anchor_kind
+
+        return "full"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "full"
+
+
+if __name__ == "__main__":
+    print(f"kind={scope()}")
