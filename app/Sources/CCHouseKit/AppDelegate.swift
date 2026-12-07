@@ -31,6 +31,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     nonisolated static func isDevBuild(bundleID: String? = Bundle.main.bundleIdentifier) -> Bool {
         bundleID == DevBuild.bundleID
     }
+    #if DEBUG
+    static func uiPreviewRefusal(root: URL, environment: [String: String], devBuild: Bool = isDevBuild()) -> String? {
+        guard environment["CCH_UI_PREVIEW"] == "1" else { return nil }
+        guard !AppModel.isSafeUIPreviewRoot(root, environment: environment, devBuild: devBuild) else { return nil }
+        return "CCH_UI_PREVIEW=1 仅允许在带 \(AppModel.uiPreviewMarkerName) 标记的干净临时目录中运行（拒绝访问 \(root.path)）"
+    }
+    #endif
     nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
 
     public override init() {
@@ -43,6 +50,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         signal(SIGPIPE, SIG_IGN)
         // Old cchouse-cli data (or any unmarked, non-empty root) is never read or written: refuse to start.
         let paths = CCHPaths.resolve()
+        #if DEBUG
+        if let previewRefusal = Self.uiPreviewRefusal(root: paths.root, environment: ProcessInfo.processInfo.environment) {
+            refuseDataRoot(paths, DevRootRefusal(description: previewRefusal))
+            return
+        }
+        #endif
         if let refusal = CCHPaths.devRootRefusal() {
             refuseDataRoot(paths, DevRootRefusal(description: refusal))
             return
@@ -202,13 +215,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = "cchouse"
-        w.appearance = NSAppearance(named: .aqua)
-        w.titlebarAppearsTransparent = true
-        w.titleVisibility = .hidden
+        w.toolbarStyle = .unified
+        w.titlebarSeparatorStyle = .none
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 940, height: 600)
         w.delegate = self
-        w.contentView = NSHostingView(rootView: RootView().environmentObject(model))
+        let hosting = NSHostingController(rootView: RootView().environmentObject(model))
+        if #available(macOS 15.0, *) {
+            hosting.sceneBridgingOptions = [.toolbars, .title]
+        }
+        w.contentViewController = hosting
+        #if DEBUG
+        if AppModel.isSafeUIPreviewRoot(model.store.paths.root, environment: ProcessInfo.processInfo.environment) {
+            switch ProcessInfo.processInfo.environment["CCH_PREVIEW_APPEARANCE"] {
+            case "dark": w.appearance = NSAppearance(named: .darkAqua)
+            case "light": w.appearance = NSAppearance(named: .aqua)
+            default: break
+            }
+        }
+        #endif
         if let frame = model.global.windowFrame { w.setFrame(from: frame) } else { w.center() }
         w.setFrameAutosaveName("cchouse.main")
         window = w
@@ -220,11 +245,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         NSApp.activate(ignoringOtherApps: true)
         // A menu action can present its own sheet immediately after showing the window.
         DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
+        #if DEBUG
+        if model.isUIPreviewMode && ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak w] in
+                guard let w else { return }
+                Self.openPreviewMoreMenu(in: w)
+            }
+        }
+        #endif
     }
+
+    #if DEBUG
+    private static func openPreviewMoreMenu(in window: NSWindow) {
+        guard let items = window.toolbar?.items else { return }
+        for item in items.reversed() {
+            if let menu = item.menuFormRepresentation?.submenu, let view = item.view {
+                NSApp.activate(ignoringOtherApps: true)
+                let pt = NSPoint(x: 0, y: view.isFlipped ? view.bounds.maxY + 4 : -4)
+                menu.popUp(positioning: nil, at: pt, in: view)
+                return
+            }
+        }
+    }
+    #endif
 
     public func windowWillClose(_ notification: Notification) {
         model.global.windowFrame = window?.frameDescriptor
+        #if DEBUG
+        if !model.isUIPreviewMode { model.store.saveState(model.global) }
+        #else
         model.store.saveState(model.global)
+        #endif
     }
 
     // MARK: main menu
@@ -413,7 +464,6 @@ public func runCCHouse() {
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.regular)
-    app.appearance = NSAppearance(named: .aqua) // the design is light-only
     withExtendedLifetime(delegate) { app.run() }
 }
 

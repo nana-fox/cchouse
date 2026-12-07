@@ -93,6 +93,10 @@ if [ "${1:-}" = --dev ]; then OUT="$APP_DIR/build/cchouse-dev.app"; fi
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/bin" "$OUT/Contents/Resources/guest"
 cp "$BIN/cchouse" "$OUT/Contents/MacOS/cchouse"
+sdk_ver="$(xcrun --show-sdk-version)"
+xcrun vtool -set-build-version macos 14.0 "$sdk_ver" -replace -output "$OUT/Contents/MacOS/cchouse" "$OUT/Contents/MacOS/cchouse"
+otool -l "$OUT/Contents/MacOS/cchouse" | awk '/cmd LC_BUILD_VERSION/,/ntools/' | grep -q "sdk $sdk_ver" \
+  || die "binary SDK stamp mismatch (expected sdk $sdk_ver)"
 cp "$APP_DIR/Resources/Info.plist" "$OUT/Contents/Info.plist"
 if [ "${1:-}" = --release ] && [ -n "${CCH_RELEASE_VERSION:-}" ]; then
   /usr/bin/plutil -replace CFBundleShortVersionString -string "$CCH_RELEASE_VERSION" "$OUT/Contents/Info.plist"

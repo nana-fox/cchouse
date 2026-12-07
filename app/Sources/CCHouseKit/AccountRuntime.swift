@@ -1282,9 +1282,29 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         statusTimer = mainTimer(withTimeInterval: 90, repeats: true) { [weak self] _ in self?.refreshClaudeStatus() }
     }
 
+    #if DEBUG
+    private(set) var isUIPreviewAccount = false
+
+    func applyUIPreviewState(mode: NetworkMode, claude: ClaudeStatus?) {
+        isUIPreviewAccount = true
+        vmState = .running
+        bootedMode = mode
+        netConnected = mode == .fixedNode
+        guiReady = true
+        bootText = nil
+        guestStartup = .ready
+        if let claude {
+            self.claude = claude
+        }
+    }
+    #endif
+
     /// Reads login + quota; retries quickly while booting so the overview never sits on
     /// 「正在读取登录状态…」 for minutes, and surfaces a clear message if guestd can't answer.
     func refreshClaudeStatus() {
+        #if DEBUG
+        if isUIPreviewAccount, claude != nil { return }
+        #endif
         guard guest.isConnected else { return }
         guest.send(.claudeStatus, timeout: 8) { [weak self] r in
             guard let self else { return }

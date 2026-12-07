@@ -715,6 +715,160 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(Set(controls), ["LiquidGlassSegmentedControl", "CCSegmented"])
     }
 
+    /// 8. Native macOS 26/27 adaptive chrome & SDK stamping (docs/ux/README.md §10).
+    func testSourceLintNativeAdaptiveChrome() throws {
+        let appDelegate = try source("AppDelegate.swift")
+        XCTAssertTrue(appDelegate.contains("NSHostingController("), "use NSHostingController for unified toolbar bridging")
+        XCTAssertTrue(appDelegate.contains("sceneBridgingOptions"), "bridge SwiftUI toolbars & title")
+        XCTAssertTrue(appDelegate.contains("toolbarStyle = .unified"))
+
+        // Strip `#if DEBUG ... #endif` blocks before checking for hardcoded light appearance.
+        let debugBlock = try NSRegularExpression(pattern: #"#if DEBUG[\s\S]*?#endif"#)
+        let nonDebugAppDelegate = debugBlock.stringByReplacingMatches(
+            in: appDelegate, range: NSRange(location: 0, length: (appDelegate as NSString).length), withTemplate: "")
+        XCTAssertFalse(nonDebugAppDelegate.contains("NSAppearance(named: .aqua)"),
+                       "AppDelegate must follow system Light/Dark appearance outside #if DEBUG preview")
+
+        for (name, text) in try uiSources() {
+            let nonDebugText = debugBlock.stringByReplacingMatches(
+                in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+            XCTAssertFalse(nonDebugText.contains("NSAppearance(named: .aqua)"), "\(name): no hardcoded .aqua appearance")
+            XCTAssertFalse(nonDebugText.contains(".environment(\\.colorScheme, .light)"),
+                           "\(name): popovers and views must adapt to system color scheme")
+        }
+
+        let rootView = try source("UI/RootView.swift")
+        XCTAssertTrue(rootView.contains("NavigationSplitView("), "RootView must use native NavigationSplitView")
+        XCTAssertTrue(rootView.contains(".listStyle(.sidebar)"))
+        let moreMenuSection = rootView.components(separatedBy: "struct MoreMenu:").last ?? ""
+        let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
+        XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
+        XCTAssertFalse(triggerSection.contains(".popover("), "MoreMenu trigger must not fall back to fake .popover")
+        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item)"), "native Menu items surface disabled reasons & code subtitles")
+
+        let entrySheet = try source("UI/AccountEntrySheet.swift")
+        let entryTrailing = entrySheet
+            .components(separatedBy: "trailingAccessory: {").dropFirst().first?
+            .components(separatedBy: ".onChange(").first ?? ""
+        XCTAssertFalse(entryTrailing.contains("restoreLink"),
+                       "AccountEntrySheet places 恢复备份 in bottom-left footer, not header trailingAccessory")
+
+        let buildScript = try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("../../scripts/build-app.sh").standardizedFileURL,
+            encoding: .utf8
+        )
+        XCTAssertTrue(buildScript.contains("vtool -set-build-version macos"), "build-app.sh must stamp actual macOS SDK version")
+        XCTAssertTrue(buildScript.contains("otool -l"), "build-app.sh must verify LC_BUILD_VERSION sdk stamp")
+    }
+
+    func testWorkspaceViewOwnsLiveToolbarAndTitles() throws {
+        let rootView = try source("UI/RootView.swift")
+        let rootBody = rootView.components(separatedBy: "struct SidebarView: View").first ?? ""
+        XCTAssertFalse(rootBody.contains(".toolbar { workspaceToolbar }"), "RootView must not host rt-dependent toolbar outside WorkspaceView")
+        let workspaceSection = rootView.components(separatedBy: "struct WorkspaceView: View").last?
+            .components(separatedBy: "struct ToolbarView: View").first ?? ""
+        XCTAssertTrue(workspaceSection.contains(".navigationTitle(rt.config.displayName)"))
+        XCTAssertTrue(workspaceSection.contains(".navigationSubtitle(rt.workspaceToolbarStatus)"))
+        XCTAssertTrue(workspaceSection.contains(".toolbar { workspaceToolbar }"))
+
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        XCTAssertEqual(rt.workspaceToolbarStatus, "已关机")
+        XCTAssertNil(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal))
+
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
+        defer { rt.finishOperation(permit) }
+        XCTAssertNotNil(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal))
+        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: rt.lifecycleRefusal, sheetOpen: false))
+    }
+
+    func testPreviewModeRejectsNonTempRoots() throws {
+        let env = ["CCH_UI_PREVIEW": "1"]
+        let fm = FileManager.default
+        let releaseHome = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse")
+        let devHome = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse-dev")
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(releaseHome, environment: env, devBuild: true))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(devHome, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: releaseHome, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: devHome, environment: env, devBuild: true))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: releaseHome, environment: [:], devBuild: true))
+
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/cchouse-ux-audit-safe-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // Plain temp directory without explicit opt-in marker must be rejected.
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Symlink marker must also be rejected.
+        let outsideMarker = URL(fileURLWithPath: "/private/tmp/cchouse-marker-target-\(UUID().uuidString)")
+        try AppModel.uiPreviewMarkerContent.write(to: outsideMarker, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: outsideMarker) }
+        let markerURL = tmpRoot.appendingPathComponent(AppModel.uiPreviewMarkerName)
+        try fm.createSymbolicLink(at: markerURL, withDestinationURL: outsideMarker)
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Regular marker passes only in devBuild with CCH_UI_PREVIEW=1 and clean tree.
+        try fm.removeItem(at: markerURL)
+        try (AppModel.uiPreviewMarkerContent + "\n").write(to: markerURL, atomically: true, encoding: .utf8)
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: false))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: [:], devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: false))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: [:], devBuild: true))
+        XCTAssertTrue(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Real secrets/ directory under temp must be rejected.
+        let secretsDir = tmpRoot.appendingPathComponent("secrets")
+        try fm.createDirectory(at: secretsDir, withIntermediateDirectories: true)
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Real accounts/*/disk.raw under temp must be rejected.
+        try fm.removeItem(at: secretsDir)
+        let acctDir = tmpRoot.appendingPathComponent("accounts/cc01")
+        try fm.createDirectory(at: acctDir, withIntermediateDirectories: true)
+        try Data([0]).write(to: acctDir.appendingPathComponent("disk.raw"))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+    }
+
+    func testNativeMoreMenuSubtitlesAndDisabledReasons() {
+        let stoppedIdle = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
+                                              cliInstalled: false, attachCommand: "cch attach cc01",
+                                              showsDefaultControls: true, isDefault: false,
+                                              baseAvailable: true, baseWorking: false)
+        let restartIdle = stoppedIdle.entries.compactMap { entry -> MoreMenuSpec.Item? in
+            if case .item(let i) = entry, i.action == .restart { return i }
+            return nil
+        }.first
+        XCTAssertEqual(restartIdle.flatMap(MoreMenu.menuSubtitle(for:)), "已关机")
+
+        let busy = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: "正在重置账号环境", operationStatus: "正在重置…",
+                                       cliInstalled: false, attachCommand: "cch attach cc01",
+                                       showsDefaultControls: true, isDefault: false,
+                                       baseAvailable: true, baseWorking: false)
+        let deleteItem = busy.entries.compactMap { entry -> MoreMenuSpec.Item? in
+            if case .item(let i) = entry, i.action == .delete { return i }
+            return nil
+        }.first
+        XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境")
+
+        let cliReady = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
+                                           cliInstalled: true, attachCommand: "cch attach claude",
+                                           showsDefaultControls: false, isDefault: false,
+                                           baseAvailable: true, baseWorking: false)
+        let copyItem = cliReady.entries.compactMap { entry -> MoreMenuSpec.Item? in
+            if case .item(let i) = entry, i.action == .copyCommand { return i }
+            return nil
+        }.first
+        XCTAssertEqual(copyItem.flatMap(MoreMenu.menuSubtitle(for:)), "cch attach claude")
+    }
+
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
     func testRenderPreferencesUpdateRateLimited() throws {

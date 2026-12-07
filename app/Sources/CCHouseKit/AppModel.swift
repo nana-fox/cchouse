@@ -139,19 +139,27 @@ final class AppModel: ObservableObject {
         // instance's Xray children (it throws InstanceLock.Busy and AppDelegate quits).
         instanceLock = try InstanceLock.acquire(paths.runDir.appendingPathComponent("app.lock"))
         try store.ensureLayout()
-        // Before any account starts: kill Xray children orphaned by a crashed previous instance.
-        XraySupervisor.reapOrphans(runDir: paths.runDir)
-        BaseSetup.cleanStaging(in: paths)
-        store.cleanBackupStaging()
-        let recovery = store.recoverInterruptedTransactions()
+        #if DEBUG
+        let previewRoot = Self.isSafeUIPreviewRoot(paths.root, environment: ProcessInfo.processInfo.environment)
+        let recovery = previewRoot ? AccountStore.Recovery() : Self.performStartupRecovery(paths: paths, store: store)
+        #else
+        let recovery = Self.performStartupRecovery(paths: paths, store: store)
+        #endif
         global = store.loadState()
         maintenance = MaintenanceCenter(paths: paths)
         claudeCache = makeClaudeCache?(paths) ?? ClaudeCache(paths: paths)
         baseInfo = store.baseInfo
         var loaded = store.loadAllReporting()
         var clipboardMigrationError: Error?
+        #if DEBUG
+        if !previewRoot {
+            do { global = try store.migrateClipboardOptOut(global, accounts: &loaded) }
+            catch { clipboardMigrationError = error }
+        }
+        #else
         do { global = try store.migrateClipboardOptOut(global, accounts: &loaded) }
         catch { clipboardMigrationError = error }
+        #endif
         let legacyClipboardDisabled = !global.clipboardSync
         runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store, legacyClipboardDisabled: legacyClipboardDisabled) }
         runtimes.forEach(wire)
@@ -212,6 +220,28 @@ final class AppModel: ObservableObject {
             }
         }
         NSLog("cchouse: data \(paths.root.path); node secrets: \(store.secrets.kind.label)")
+        #if DEBUG
+        if !previewRoot { startRuntimeServices(paths: paths) }
+        #else
+        startRuntimeServices(paths: paths)
+        #endif
+        maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        claudeSink = claudeCache.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        claudeCache.refresh()
+        #if DEBUG
+        applyUIPreviewStateIfRequested()
+        #endif
+    }
+
+    private static func performStartupRecovery(paths: CCHPaths, store: AccountStore) -> AccountStore.Recovery {
+        // Before any account starts: kill Xray children orphaned by a crashed previous instance.
+        XraySupervisor.reapOrphans(runDir: paths.runDir)
+        BaseSetup.cleanStaging(in: paths)
+        store.cleanBackupStaging()
+        return store.recoverInterruptedTransactions()
+    }
+
+    private func startRuntimeServices(paths: CCHPaths) {
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
         clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
@@ -221,10 +251,83 @@ final class AppModel: ObservableObject {
             MainActor.assumeIsolated { self?.runtimes.forEach { $0.syncGuestClock() } }
         }
         netWatcher.start()
-        maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-        claudeSink = claudeCache.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-        claudeCache.refresh()
     }
+
+    #if DEBUG
+    static let uiPreviewMarkerName = ".cch-ui-preview-fixture"
+    static let uiPreviewMarkerContent = "cch-ui-preview-fixture"
+
+    private(set) var isUIPreviewMode = false
+
+    static func isSafeUIPreviewRoot(_ root: URL, environment: [String: String], devBuild: Bool = AppDelegate.isDevBuild()) -> Bool {
+        guard environment["CCH_UI_PREVIEW"] == "1", devBuild else { return false }
+        let fm = FileManager.default
+        let resolvedURL = root.resolvingSymlinksInPath()
+        let resolved = resolvedURL.path
+        let tempRoot = fm.temporaryDirectory.resolvingSymlinksInPath().path
+        let normalizedTemp = tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/"
+        let privateTemp = normalizedTemp.hasPrefix("/private/") ? normalizedTemp : "/private" + normalizedTemp
+        let inTemp = resolved.hasPrefix("/private/tmp/")
+            || resolved.hasPrefix("/tmp/")
+            || resolved.hasPrefix(normalizedTemp)
+            || resolved.hasPrefix(privateTemp)
+        guard inTemp else { return false }
+        let marker = resolvedURL.appendingPathComponent(uiPreviewMarkerName)
+        guard let attrs = try? fm.attributesOfItem(atPath: marker.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let content = try? String(contentsOf: marker, encoding: .utf8),
+              content.trimmingCharacters(in: .whitespacesAndNewlines) == uiPreviewMarkerContent else {
+            return false
+        }
+        if fm.fileExists(atPath: resolvedURL.appendingPathComponent("secrets").path) { return false }
+        let accountsDir = resolvedURL.appendingPathComponent("accounts")
+        if let children = try? fm.contentsOfDirectory(at: accountsDir, includingPropertiesForKeys: nil) {
+            for child in children {
+                if fm.fileExists(atPath: child.appendingPathComponent("disk.raw").path) { return false }
+            }
+        }
+        return true
+    }
+
+    private func applyUIPreviewStateIfRequested() {
+        let env = ProcessInfo.processInfo.environment
+        guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
+        isUIPreviewMode = true
+        if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
+            let status = ClaudeStatus(
+                loggedIn: true,
+                email: "cc01@example.com",
+                plan: "Max",
+                rate5hPct: 28,
+                rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
+                rate7dPct: 44,
+                rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
+                source: "preview",
+                fetchedAt: Date()
+            )
+            cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
+        }
+        if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
+            local.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        }
+        if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
+            selectedID = rt.id
+        }
+        if let tabRaw = env["CCH_PREVIEW_TAB"], let targetTab = Tab(rawValue: tabRaw) {
+            tab = targetTab
+        }
+        if let sheetKind = env["CCH_PREVIEW_SHEET"] {
+            switch sheetKind {
+            case "newAccount":
+                sheet = .accountEntry(.new, prefill: nil)
+            case "preferences":
+                sheet = .preferences
+            default:
+                break
+            }
+        }
+    }
+    #endif
     private var maintenanceSink: AnyCancellable?
     private var claudeSink: AnyCancellable?
     private var baseSetupSink: AnyCancellable?
@@ -254,7 +357,11 @@ final class AppModel: ObservableObject {
         imeVisible = false
         if tab != .overview, selected?.lifecycleRefusal != nil { tab = .overview }
         global.selectedAccount = selectedID
+        #if DEBUG
+        if !isUIPreviewMode { store.saveState(global) }
+        #else
         store.saveState(global)
+        #endif
         anyChange.send()
     }
 

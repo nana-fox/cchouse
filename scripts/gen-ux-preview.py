@@ -41,7 +41,7 @@ SHOTS = [
      "check": ["失败页说明已下载的部分已保留", "源域名与状态码位于详细原因"]},
     {"shot": "node-fixed-default", "label": "新建账号 · 绑定固定节点（默认）", "group": "新建账号",
      "matrix": "node-sheet", "match": {"flavor": "new", "netMode": "fixed_node", "phase": "edit", "duplicateIP": False},
-     "check": ["默认选中「固定节点」", "网络选项顺序为固定节点、本机网络、离线", "「恢复备份」在顶栏，底栏只显示检测"]},
+     "check": ["默认选中「固定节点」", "网络选项顺序为固定节点、本机网络、离线", "「恢复备份」在底栏左侧，主按钮「检测」在右侧"]},
     {"shot": "node-fixed-advanced", "label": "新建账号 · 两跳高级选项展开", "group": "新建账号",
      "matrix": "node-sheet", "match": {"flavor": "new", "netMode": "fixed_node", "phase": "edit", "duplicateIP": False},
      "check": ["展开后弹窗变高，标题与底栏不被裁切", "高度 ≤ 700pt（离屏布局测试断言）"]},

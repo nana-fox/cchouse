@@ -3,34 +3,45 @@ import CCHCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// "Apple Sequoia Cool Mist" color tokens (docs/ux/README.md).
+/// Adaptive macOS design tokens (Light / Dark).
 enum Palette {
-    static let ink = Color(hex: 0x1D1D1F)
-    static let ink2 = Color(hex: 0x5E6673)
-    static let ink3 = Color(hex: 0x8D96A4)
-    static let hairline = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.08)
-    static let hairline2 = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.13)
-    static let planBadge = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.06)
-    static let segmentedTrack = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.055)
-    static let accent = Color(hex: 0x007AFF)
-    static let accentHover = Color(hex: 0x0066D6)
-    static let accentSoft = Color(hex: 0x007AFF).opacity(0.11)
-    static let green = Color(hex: 0x28CD41)
-    static let red = Color(hex: 0xE53935)
-    static let amber = Color(hex: 0xB45309)
-    static let amberSoft = Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255).opacity(0.12)
-    static let grayDot = Color(hex: 0xA3ACB9)
-    static let canvas = Color(hex: 0xF5F6F9)
+    static let ink = Color(nsColor: .labelColor)
+    static let ink2 = Color(nsColor: .secondaryLabelColor)
+    static let ink3 = Color.dynamic(light: 0x646D7A, dark: 0x9AA3B2)
+    static let hairline = Color.dynamic(light: 0x0F172A, lightAlpha: 0.08, dark: 0xFFFFFF, darkAlpha: 0.09)
+    static let hairline2 = Color.dynamic(light: 0x0F172A, lightAlpha: 0.13, dark: 0xFFFFFF, darkAlpha: 0.15)
+    static let planBadge = Color.dynamic(light: 0x0F172A, lightAlpha: 0.06, dark: 0xFFFFFF, darkAlpha: 0.10)
+    static let segmentedTrack = Color.dynamic(light: 0x0F172A, lightAlpha: 0.055, dark: 0xFFFFFF, darkAlpha: 0.08)
+    static let accent = Color.accentColor
+    static let accentHover = Color.accentColor.opacity(0.86)
+    static let accentSoft = Color.accentColor.opacity(0.14)
+    static let green = Color(nsColor: .systemGreen)
+    static let greenText = Color.dynamic(light: 0x15803D, dark: 0x4ADE80)
+    static let red = Color(nsColor: .systemRed)
+    static let amber = Color.dynamic(light: 0xB45309, dark: 0xFBBF24)
+    static let amberSoft = Color.dynamic(light: 0xF59E0B, lightAlpha: 0.12, dark: 0xF59E0B, darkAlpha: 0.18)
+    static let grayDot = Color(nsColor: .tertiaryLabelColor)
+    static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x151619)
+    static let cardSurface = Color.dynamic(light: 0xFFFFFF, dark: 0x1D1F24)
+    static let controlSurface = Color.dynamic(light: 0x0F172A, lightAlpha: 0.045, dark: 0xFFFFFF, darkAlpha: 0.07)
+    static let pillSurface = Color.dynamic(light: 0xF1F5F9, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let sidebar = Color(red: 236 / 255, green: 241 / 255, blue: 249 / 255).opacity(0.68)
     static let warn = Color(hex: 0xF59E0B)
     /// `--amber-dot`: host_direct (本机网络) status dot.
     static let amberDot = Color(hex: 0xF59E0B)
     /// Amber warning icon / nat banner.
     static let amberButton = Color(hex: 0xD97706)
-    static let natBg = Color(hex: 0xFFFBEB)
-    static let natBorder = Color(hex: 0xFDE68A)
-    static let natText = Color(hex: 0x92400E)
-    static let natStrong = Color(hex: 0x78350F)
+    static let dangerBg = Color.dynamic(light: 0xFEF2F2, dark: 0x3A1718)
+    static let dangerBorder = Color.dynamic(light: 0xFECACA, dark: 0x7F1D1D)
+    static let dangerText = Color.dynamic(light: 0x991B1B, dark: 0xFCA5A5)
+    static let dangerStrong = Color.dynamic(light: 0x7F1D1D, dark: 0xFECACA)
+    static let infoBg = Color.dynamic(light: 0xEFF6FF, dark: 0x172540)
+    static let infoBorder = Color.dynamic(light: 0xBFDBFE, dark: 0x1E3A8A)
+    static let infoText = Color.dynamic(light: 0x1E40AF, dark: 0x93C5FD)
+    static let natBg = Color.dynamic(light: 0xFFFBEB, dark: 0x2F2411)
+    static let natBorder = Color.dynamic(light: 0xFDE68A, dark: 0x78350F)
+    static let natText = Color.dynamic(light: 0x92400E, dark: 0xFDE68A)
+    static let natStrong = Color.dynamic(light: 0x78350F, dark: 0xFEF3C7)
 
     static let redNS = NSColor(srgbRed: 0xE5 / 255, green: 0x39 / 255, blue: 0x35 / 255, alpha: 1)
     static let greenNS = NSColor(srgbRed: 0x28 / 255, green: 0xCD / 255, blue: 0x41 / 255, alpha: 1)
@@ -42,16 +53,33 @@ extension Color {
     init(hex: UInt32) {
         self.init(.sRGB, red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
+
+    static func dynamic(light: UInt32, lightAlpha: CGFloat = 1, dark: UInt32, darkAlpha: CGFloat = 1) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            let alpha = isDark ? darkAlpha : lightAlpha
+            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                           green: CGFloat((hex >> 8) & 0xFF) / 255,
+                           blue: CGFloat(hex & 0xFF) / 255,
+                           alpha: alpha)
+        })
+    }
 }
 
 struct StatusDot: View {
     var color: Color
     var size: CGFloat = 7.5
     var halo: Bool = false
+    var ring: Color? = nil
 
     var body: some View {
         ZStack {
-            if halo {
+            if let ring {
+                Circle()
+                    .stroke(ring, lineWidth: 1)
+                    .frame(width: size + 2, height: size + 2)
+            } else if halo {
                 Circle()
                     .fill(color.opacity(0.20))
                     .frame(width: size + 5, height: size + 5)
@@ -121,6 +149,7 @@ struct CCButtonStyle: ButtonStyle {
 
 private struct CCButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hovered = false
     let configuration: ButtonStyle.Configuration
     let kind: CCButtonStyle.Kind
@@ -136,35 +165,64 @@ private struct CCButtonBody: View {
 
         switch kind {
         case .normal:
-            bg = pressed ? Color(hex: 0xEEF1F5) : (activeHover ? Color(hex: 0xF6F8FB) : .white)
+            bg = pressed || activeHover ? Palette.controlSurface : Palette.cardSurface
             fg = Palette.ink
-            shadowColor = Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(isEnabled ? 0.05 : 0)
+            shadowColor = colorScheme == .light ? Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(isEnabled ? 0.05 : 0) : .clear
         case .primary:
-            bg = pressed ? Color(hex: 0x0055B8) : (activeHover ? Palette.accentHover : Palette.accent)
+            bg = pressed ? Palette.accent.opacity(0.82) : (activeHover ? Palette.accentHover : Palette.accent)
             fg = .white
             shadowColor = Palette.accent.opacity(isEnabled ? 0.22 : 0)
         }
 
-        return configuration.label
+        let label = configuration.label
+            .labelStyle(CCButtonLabelStyle())
             .font(.system(size: large ? 13 : 12, weight: .medium))
             .foregroundStyle(fg)
             .lineLimit(1)
-            .padding(.horizontal, large ? 14 : 11)
             .frame(height: large ? 36 : 26)
-            .background(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(bg)
-                    .shadow(color: shadowColor, radius: kind == .normal ? 0.5 : 1.5, x: 0, y: 0.5)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10), lineWidth: 0.5)
-            )
-            .scaleEffect(pressed ? 0.98 : 1)
-            .opacity(isEnabled ? 1.0 : 0.42)
-            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .onHover { hovered = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovered)
+
+        return Group {
+            if #available(macOS 26.0, *) {
+                label
+                    .padding(.horizontal, large ? 18 : 13)
+                    .background(
+                        Capsule()
+                            .fill(bg)
+                            .shadow(color: shadowColor, radius: kind == .normal ? 0.5 : 1.5, x: 0, y: 0.5)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(kind == .normal ? Palette.hairline2 : Color.white.opacity(0.14), lineWidth: 0.5)
+                    )
+                    .contentShape(Capsule())
+            } else {
+                label
+                    .padding(.horizontal, large ? 14 : 11)
+                    .background(
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .fill(bg)
+                            .shadow(color: shadowColor, radius: kind == .normal ? 0.5 : 1.5, x: 0, y: 0.5)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10), lineWidth: 0.5)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            }
+        }
+        .scaleEffect(pressed ? 0.98 : 1)
+        .opacity(isEnabled ? 1.0 : 0.42)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+private struct CCButtonLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon.font(.system(size: 11, weight: .medium))
+            configuration.title
+        }
     }
 }
 
@@ -233,34 +291,40 @@ struct SidebarAddButtonStyle: ButtonStyle {
 }
 
 private struct SidebarAddButtonBody: View {
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovered = false
     let configuration: ButtonStyle.Configuration
 
     var body: some View {
-        let bgOpacity: Double = configuration.isPressed ? 0.84 : (hovered ? 0.96 : 0.72)
-        configuration.label
+        let activeHover = hovered && isEnabled
+        let label = configuration.label
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(Palette.ink)
             .frame(maxWidth: .infinity)
             .frame(height: 32)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(bgOpacity))
-                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.05), radius: 2, x: 0, y: 1)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Palette.hairline2, lineWidth: 0.5)
-            )
-            .overlay(alignment: .top) {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.85), lineWidth: 0.5)
-                    .mask(alignment: .top) { Rectangle().frame(height: 1) }
+
+        Group {
+            if #available(macOS 26.0, *) {
+                label
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .contentShape(Capsule())
+            } else {
+                label
+                    .background(
+                        Capsule()
+                            .fill(configuration.isPressed || activeHover ? AnyShapeStyle(Palette.controlSurface) : AnyShapeStyle(.regularMaterial))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Palette.hairline, lineWidth: 0.5)
+                    )
+                    .contentShape(Capsule())
             }
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .onHover { hovered = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovered)
+        }
+        .scaleEffect(configuration.isPressed ? 0.985 : 1)
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
     }
 }
 
@@ -281,17 +345,31 @@ private struct IconButtonBody: View {
 
     var body: some View {
         let lit = (hovered || active) && isEnabled
-        configuration.label
+        let icon = configuration.label
             .foregroundStyle(lit ? Palette.ink : Palette.ink2)
-            .frame(width: 28, height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(configuration.isPressed ? 0.09 : (lit ? 0.06 : 0)))
-            )
-            .opacity(isEnabled ? 1 : 0.4)
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .onHover { hovered = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovered)
+
+        Group {
+            if #available(macOS 26.0, *) {
+                icon
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle()
+                            .fill(lit || configuration.isPressed ? Palette.hairline2 : Palette.controlSurface)
+                    )
+                    .contentShape(Circle())
+            } else {
+                icon
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(lit || configuration.isPressed ? Palette.controlSurface : .clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+        }
+        .opacity(isEnabled ? 1 : 0.4)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
     }
 }
 
@@ -314,9 +392,9 @@ struct NoteBox: View {
 
     private var colors: (bg: Color, fg: Color, border: Color) {
         switch tone {
-        case .red: return (Color(hex: 0xFEF2F2), Color(hex: 0x991B1B), Color(hex: 0xFECACA))
+        case .red: return (Palette.dangerBg, Palette.dangerText, Palette.dangerBorder)
         case .amber: return (Palette.natBg, Palette.natText, Palette.natBorder)
-        case .neutral: return (Color(hex: 0xF4F6F9), Palette.ink2, Palette.hairline)
+        case .neutral: return (Palette.controlSurface, Palette.ink2, Palette.hairline)
         }
     }
 
@@ -373,7 +451,7 @@ struct ErrorNote: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(text)
                 .font(.system(size: 12.5))
-                .foregroundStyle(Color(hex: 0x991B1B))
+                .foregroundStyle(Palette.dangerText)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -389,7 +467,7 @@ struct ErrorNote: View {
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color(hex: 0xFEF2F2)))
+        .background(RoundedRectangle(cornerRadius: 8).fill(Palette.dangerBg))
         .onChange(of: text) { copied = false }
     }
 }
