@@ -10,7 +10,7 @@ usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
   echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
   echo '       [--tier heavy | --tier light --reason REASON] [--run-tests]'
-  echo '       [--evidence-timeout SECONDS (default 3600)]'
+  echo '       [--m1-nodes FILE] [--evidence-timeout SECONDS (default 3600)]'
   echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR --notes-file FILE'
 }
 
@@ -19,16 +19,21 @@ case "$1" in -h|--help) usage; exit 0 ;; esac
 version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
-mode="" out="" evidence="" notes="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
+mode="" out="" evidence="" notes="" m1_nodes="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
 tier_reason="" run_tests=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
       [ -z "$mode" ] || die 'select one release mode'
       mode="$1"; shift ;;
-    --out|--m1-evidence|--notes-file)
+    --out|--m1-evidence|--notes-file|--m1-nodes)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a path"
-      case "$1" in --out) out="$2" ;; --m1-evidence) evidence="$2" ;; --notes-file) notes="$2" ;; esac
+      case "$1" in
+        --out) out="$2" ;;
+        --m1-evidence) evidence="$2" ;;
+        --notes-file) notes="$2" ;;
+        --m1-nodes) m1_nodes="$2" ;;
+      esac
       shift 2 ;;
     --wait-for-m1) wait_for_m1=yes; shift ;;
     --evidence-timeout)
@@ -59,6 +64,7 @@ esac
 case "$out" in ''|/*) ;; *) out="$PWD/$out" ;; esac
 case "$evidence" in ''|/*) ;; *) evidence="$PWD/$evidence" ;; esac
 case "$notes" in ''|/*) ;; *) notes="$PWD/$notes" ;; esac
+case "$m1_nodes" in ''|/*) ;; *) m1_nodes="$PWD/$m1_nodes" ;; esac
 
 cd "$ROOT"
 . "$ROOT/scripts/dmg-package.sh"
@@ -123,10 +129,15 @@ if [ "$mode" = --publish ]; then
   identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}"
   check_signing_identity "$identity"
   [ -n "$profile" ] || die 'NOTARY_PROFILE is required'
+  if [ -n "$m1_nodes" ]; then
+    [[ "$m1_nodes" != *"Application Support/cchouse"* && "$m1_nodes" != *cchouse-cli* ]] ||
+      die '--m1-nodes cannot point inside a cchouse data directory'
+    [ -f "$m1_nodes" ] && [ -r "$m1_nodes" ] || die "--m1-nodes must be a readable file: $m1_nodes"
+  fi
 else
-  [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
-    { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
-    die 'resume and abort use the saved evidence, notes and tier'
+  [ -z "$evidence$notes$requested_tier$m1_nodes" ] && [ "$wait_for_m1" = no ] ||
+    { [ "$mode" = --dry-run ] && [ -z "$evidence$m1_nodes" ] && [ "$wait_for_m1" = no ]; } ||
+    die 'resume, abort and dry-run do not accept publish-only M1 options'
   [ "$recovery" = no ] || [ "$run_tests" = no ] || die '--run-tests requires a new build'
 fi
 if [ "$publish" = yes ]; then
@@ -171,7 +182,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-locked_promotion=no checkpoint_ready=no
+locked_promotion=no checkpoint_ready=no guest_pid="" smoke_pid="" l2_pid=""
 release_log="" phase=preflight phase_start=$started phase_times=""
 lock_candidate() {
   # Bash keeps the directory descriptor open after the Python child takes the lease.
@@ -273,8 +284,14 @@ rollback() {
 }
 
 cleanup() {
-  local status=$? mounts
+  local status=$? mounts bg
   trap '' HUP INT TERM
+  for bg in "$guest_pid" "$smoke_pid" "$l2_pid"; do
+    if [ -n "$bg" ] && kill -0 "$bg" 2>/dev/null; then
+      kill "$bg" 2>/dev/null || true
+      wait "$bg" 2>/dev/null || true
+    fi
+  done
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -444,14 +461,23 @@ if [ "$recovery" = no ]; then
   export RUSTC="$(command -v rustc)"
   rust_version="$("$RUSTC" --version)"
   cargo_pin="$(sha256 "$ROOT/rust/Cargo.lock")"
-  CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
-    --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins
   guest_flags="$(printf '%s\037%s\037%s\037%s\037%s\037%s' '-Dwarnings' '-Clinker=rust-lld' \
     "--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$ROOT=/src" \
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps" "--remap-path-prefix=$build_work=/release")"
+  guest_log="$build_work/guest-rust.log"
   CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" \
     cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-unknown-linux-musl \
-      --target-dir "$rust_target/linux" --package cch-guestd --bins
+      --target-dir "$rust_target/linux" --package cch-guestd --bins >"$guest_log" 2>&1 &
+  guest_pid=$!
+  host_rc=0
+  CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
+    --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins || host_rc=$?
+  guest_rc=0
+  wait "$guest_pid" || guest_rc=$?
+  guest_pid=""
+  if [ -s "$guest_log" ]; then cat "$guest_log"; fi
+  [ "$host_rc" -eq 0 ] || exit "$host_rc"
+  [ "$guest_rc" -eq 0 ] || exit "$guest_rc"
   export CCH_GATEWAY_LIB_DIR="$rust_target/aarch64-apple-darwin/release"
   export CCH_GUESTD_DIR="$rust_target/linux/aarch64-unknown-linux-musl/release"
   export CCH_RELEASE_BUILD_MARKER="$marker_file"
@@ -512,25 +538,47 @@ hdiutil detach "$mnt" -quiet
 mnt=""
 
 if [ "$recovery" = no ]; then
+  if [ "$publish" = yes ]; then
+    if [ "$tier" = heavy ]; then
+      evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
+      [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
+      python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
+        "$work/runtime-manifest.json" "$work/bundle.plist"
+      cp "$out/round.json" "$evidence/round.json"
+    else
+      evidence=""
+    fi
+  fi
+  printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
   begin_phase runtime-smoke
   bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
-    --receipt "$artifacts/release-smoke.json" 2>&1 | tee "$artifacts/release-smoke.log"
-fi
-printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
-if [ "$publish" = yes ] && [ "$recovery" = no ]; then
-  if [ "$tier" = heavy ]; then
-    evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
-    [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
-    python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
-      "$work/runtime-manifest.json" "$work/bundle.plist"
-    cp "$out/round.json" "$evidence/round.json"
-  else
-    evidence=""
+    --receipt "$artifacts/release-smoke.json" >"$artifacts/release-smoke.log" 2>&1 &
+  smoke_pid=$!
+  if [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes" ]; then
+    CCH_GATE_DMG="$dmg" CCH_GATE_NODES="$m1_nodes" CCH_GATE_REPORT_DIR="$evidence" \
+      bash "$ROOT/scripts/m1-gate.sh" L2 >"$work/m1-gate-run.log" 2>&1 &
+    l2_pid=$!
   fi
-  printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
-    "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"
-  mv "$work/release-state" "$out/release-state"
-  checkpoint_ready=yes
+  smoke_rc=0
+  wait "$smoke_pid" || smoke_rc=$?
+  smoke_pid=""
+  l2_rc=0
+  if [ -n "$l2_pid" ]; then
+    wait "$l2_pid" || l2_rc=$?
+    l2_pid=""
+  fi
+  if [ -s "$artifacts/release-smoke.log" ]; then cat "$artifacts/release-smoke.log"; fi
+  if [ -s "$work/m1-gate-run.log" ]; then cat "$work/m1-gate-run.log"; fi
+  [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
+  [ "$l2_rc" -eq 0 ] || die 'automatic M1 L2 gate failed'
+  if [ "$publish" = yes ]; then
+    printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
+      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"
+    mv "$work/release-state" "$out/release-state"
+    checkpoint_ready=yes
+  fi
+else
+  printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 fi
 acceptance=(--tier "$tier" --smoke-dir "$artifacts")
 if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi

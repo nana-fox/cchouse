@@ -342,6 +342,7 @@ if [ "$platform" = aarch64-apple-darwin ]; then
   chmod +x "$artifacts/cch-nethelper"
   echo built-rust
 else
+  if [ "$CASE" = guest-rust-fails ]; then echo "guest-rust-build-failed" >&2; exit 1; fi
   [ "$CCH_GUESTD_BUILD" = "$EXPECTED_GUEST_BUILD" ]
   [[ "$CARGO_ENCODED_RUSTFLAGS" == *"-Clinker=rust-lld"* && "$CARGO_ENCODED_RUSTFLAGS" == *"=/src"* ]] || exit 1
   [[ "$*" == *"--package cch-guestd --bins"* ]] || exit 1
@@ -397,6 +398,17 @@ else
   printf '%s\n' "$MOCK_SMOKE_RECEIPT" >"$4"
 fi
 echo "PASS packaged runtime smoke"
+''')
+    script("scripts/m1-gate.sh", r'''
+[ "$1" = L2 ]
+[ -f "$CCH_GATE_DMG" ] && [ -f "$CCH_GATE_NODES" ]
+[ -f "$CCH_GATE_REPORT_DIR/round.json" ]
+if [ "$CASE" = auto-l2-fails ]; then
+  echo "m1-gate: failed" >&2
+  exit 1
+fi
+python3 -I -c 'import json, os, pathlib, sys; d = pathlib.Path(sys.argv[1]); r = json.loads((d / "round.json").read_text())["round"]; data = json.loads(sys.argv[2]); data["round"] = r; (d / "m1-result.md").write_text(sys.argv[3]); p = d / "m1-result.json"; p.write_text(json.dumps(data)); os.chmod(p, 0o600)' "$CCH_GATE_REPORT_DIR" "$MOCK_M1_RESULT" "$MOCK_M1_REPORT"
+echo "m1-gate: PASS"
 ''')
 
     def run(case, publish=False, evidence=True, wait_for_m1=True, version_tag=tag, recovery_mode=None, extra_flags=(), **overrides):
@@ -462,6 +474,7 @@ echo "PASS packaged runtime smoke"
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_SMOKE_RECEIPT=json.dumps(smoke),
+                   MOCK_M1_RESULT=json.dumps(data), MOCK_M1_REPORT=report or "",
                    EXPECTED_GUEST_BUILD=commit)
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
@@ -507,7 +520,7 @@ echo "PASS packaged runtime smoke"
             temporary.rename(round_dir / "m1-result.json")
 
         writer = None
-        if publish and report is not None:
+        if publish and report is not None and "--m1-nodes" not in extra_flags:
             writer = threading.Thread(target=write_evidence, daemon=True)
             writer.start()
         result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env,
@@ -741,6 +754,21 @@ echo "PASS packaged runtime smoke"
     override, output, _, _ = run("light-override", extra_flags=("--tier", "light", "--reason", "display-only change"))
     assert override.returncode == 0, override
     assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
+    nodes_file = root / "nodes.conf"
+    nodes_file.write_text("exit=socks5://192.0.2.1:1080\n")
+    nodes_file.chmod(0o600)
+    auto_l2, output, _, remote = run("auto-l2-success", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))
+    assert auto_l2.returncode == 0 and remote["public"] and "m1-gate: PASS" in auto_l2.stdout, (auto_l2, remote)
+    assert "nodes.conf" not in (output / "release-state").read_text()
+    auto_l2_fail, _, events, state = run("auto-l2-fails", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))
+    assert auto_l2_fail.returncode != 0 and not state["public"] and not git_mutations(events), auto_l2_fail
+    assert run("guest-rust-fails", publish=True)[0].returncode != 0
+    assert run("nodes-dry-run", publish=False, extra_flags=("--m1-nodes", str(nodes_file)))[0].returncode != 0
+    assert run("nodes-missing", publish=True, extra_flags=("--m1-nodes", str(root / "missing.conf")))[0].returncode != 0
+    bad_nodes = root / "Library/Application Support/cchouse/nodes.conf"
+    bad_nodes.parent.mkdir(parents=True)
+    bad_nodes.write_text("exit=socks5://192.0.2.1:1080\n")
+    assert run("nodes-data-root", publish=True, extra_flags=("--m1-nodes", str(bad_nodes)))[0].returncode != 0
     print("PASS automatic smoke, L2 polling and timeout, light override reason and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)

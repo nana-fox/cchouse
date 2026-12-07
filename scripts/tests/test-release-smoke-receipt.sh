@@ -48,7 +48,19 @@ if home.name == "old":
         (home / "sentinel").write_text("changed")
     print("refusing data root", flush=True)
 else:
-    assert not list(home.iterdir())
+    if os.getenv("EXPECT_SEEDED"):
+        want_sha = hashlib.sha256(b"Claude").hexdigest()
+        assert (home / "layout-version").read_text() == "3\n"
+        assert (home / "downloads/sha256" / want_sha).read_bytes() == b"Claude"
+        assert sorted(p.name for p in (home / "downloads/sha256").iterdir()) == [want_sha]
+    else:
+        assert not list(home.iterdir())
+        if os.getenv("WRITE_DOWNLOAD"):
+            want_sha = hashlib.sha256(b"Claude").hexdigest()
+            dl = home / "downloads/sha256"
+            dl.mkdir(parents=True)
+            (dl / want_sha).write_bytes(b"Claude")
+            (dl / ("f" * 64)).write_bytes(b"unpinned")
     if os.getenv("FAIL_SETUP"):
         print("cchouse: runtime preparation failed: fixture source unreachable", flush=True)
         while True:
@@ -97,3 +109,37 @@ printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
 ! smoke evidence/wrong-guest.json
 [ "$(find evidence -type f | wc -l | tr -d ' ')" = 1 ]
 echo 'PASS packaged runtime smoke binds digest, guestd, disk identity and both launch scenarios'
+
+# Restore valid guestd fixture for download cache tests.
+python3 - <<'PY'
+from pathlib import Path
+Path("fixture.app/Contents/Resources/guest/cch-guestd").write_bytes(b"a" * 40)
+PY
+dl_cache="$work/dl-cache"
+mkdir -p "$dl_cache/sha256"
+chmod 700 "$dl_cache" "$dl_cache/sha256"
+CCH_RELEASE_DL_CACHE="$dl_cache" WRITE_DOWNLOAD=1 smoke evidence/cache-write.json
+python3 - <<'PY'
+from pathlib import Path
+import hashlib
+cache = Path("dl-cache/sha256")
+want = hashlib.sha256(b"Claude").hexdigest()
+assert (cache / want).read_bytes() == b"Claude"
+assert not (cache / ("f" * 64)).exists()
+(cache / want).write_bytes(b"corrupt")
+(cache / ("e" * 64)).write_bytes(b"extra")
+PY
+# Corrupted/unpinned entries are ignored so fresh stays empty
+CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-corrupt.json
+# Valid pinned entry is seeded and verified
+python3 - <<'PY'
+from pathlib import Path
+import hashlib
+cache = Path("dl-cache/sha256")
+(cache / hashlib.sha256(b"Claude").hexdigest()).write_bytes(b"Claude")
+PY
+CCH_RELEASE_DL_CACHE="$dl_cache" EXPECT_SEEDED=1 smoke evidence/cache-hit.json
+! CCH_RELEASE_DL_CACHE="/tmp/Library/Application Support/cchouse/dl" smoke evidence/cache-bad-root.json
+chmod 755 "$dl_cache"
+! CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-bad-perm.json
+echo 'PASS release-smoke verified download cache seeding, write-back and safety guards'
