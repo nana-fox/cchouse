@@ -586,8 +586,9 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
-    /// 概览「Claude 账号」card (docs/ux/README.md「概览 Claude 卡片」, Issue #161): Claude Code wins, a browser
-    /// session shows only while running, and neither a stopped nor an offline account loses its gate.
+    /// 概览「Claude 账号」card (docs/ux/README.md「概览 Claude 卡片」, Issues #161 / #169): Claude Code wins, a
+    /// browser session (with its email and plan when guestd could verify them) shows only while running, and
+    /// neither a stopped nor an offline account loses its gate.
     func testClaudeCardMatrix() throws {
         struct Row: Encodable {
             let id: String
@@ -595,13 +596,25 @@ final class UXMatrixTests: XCTestCase {
             let vmState: String
             let loggedIn: String
             let browserLoggedIn: String
+            let header: String
             let text: String
+            let badge: String
             let login: Bool
         }
+        let alice = "alice@example.invalid"
         let statuses: [(String, ClaudeStatus?)] = [
             ("nil", nil),
             ("cc", ClaudeStatus(loggedIn: true, email: "user@example.invalid", plan: "Max 5x")),
+            // Browser fields never surface beside a Claude Code login.
+            ("cc+browser", ClaudeStatus(loggedIn: true, email: "user@example.invalid", plan: "Max 5x",
+                                        browserLoggedIn: true, browserEmail: alice, browserPlan: "Pro")),
             ("browser", ClaudeStatus(loggedIn: false, browserLoggedIn: true)),
+            ("browser-email-max", ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: alice, browserPlan: "Max")),
+            ("browser-email-free", ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: alice, browserPlan: "Free")),
+            ("browser-email", ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: alice)),
+            ("browser-plan", ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserPlan: "Team")),
+            // A dead browser session's leftovers are never shown.
+            ("browser-off", ClaudeStatus(loggedIn: false, browserLoggedIn: false, browserEmail: alice, browserPlan: "Max")),
             ("none", ClaudeStatus(loggedIn: false)),
         ]
         let gates: [(String, NetworkMode, Bool)] = [
@@ -620,7 +633,8 @@ final class UXMatrixTests: XCTestCase {
                     rows.append(Row(id: "\(gate)-\(state)-\(name)", gate: gate, vmState: state,
                                     loggedIn: status.map { $0.loggedIn ? "1" : "0" } ?? "—",
                                     browserLoggedIn: status.map { $0.browserLoggedIn ? "1" : "0" } ?? "—",
-                                    text: spec.text, login: spec.login))
+                                    header: spec.header ?? "—", text: spec.text, badge: spec.badge ?? "—",
+                                    login: spec.login))
                     let gated = mode == .offline || needsBinding
                     if gated {
                         XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.offlineHint), login: false))
@@ -632,7 +646,16 @@ final class UXMatrixTests: XCTestCase {
                     }
                     XCTAssertEqual(spec.body == .browserSession,
                                    !gated && vmState == .running && status?.loggedIn == false && status?.browserLoggedIn == true)
-                    if spec.body == .browserSession { XCTAssertFalse(spec.login) }
+                    if spec.body == .browserSession, let status {
+                        XCTAssertFalse(spec.login)
+                        XCTAssertEqual(spec.text, status.browserEmail ?? ClaudeCardSpec.browserSession)
+                        XCTAssertEqual(spec.header, status.browserEmail == nil ? nil : ClaudeCardSpec.browserSession)
+                        XCTAssertEqual(spec.badge, status.browserPlan)
+                    } else {
+                        XCTAssertNil(spec.header)
+                        XCTAssertNil(spec.badge)
+                        XCTAssertFalse(spec.text.contains(alice))
+                    }
                 }
             }
         }
@@ -641,11 +664,15 @@ final class UXMatrixTests: XCTestCase {
         }
         XCTAssertEqual(fixed(nil, nil), .init(body: .note("正在读取…"), login: false))
         XCTAssertEqual(fixed(nil, "读取失败"), .init(body: .note("读取失败"), login: false))
-        XCTAssertEqual(fixed(statuses[2].1, nil), .init(body: .browserSession, login: false))
-        XCTAssertEqual(fixed(statuses[3].1, nil), .init(body: .note("未登录"), login: true))
+        XCTAssertEqual(fixed(statuses[3].1, nil), .init(body: .browserSession, login: false))
+        XCTAssertEqual(fixed(statuses[4].1, nil), .init(body: .browserSession, login: false,
+                                                        browserEmail: alice, browserPlan: "Max"))
+        XCTAssertEqual(fixed(statuses[8].1, nil), .init(body: .note("未登录"), login: true))
+        XCTAssertEqual(fixed(statuses[9].1, nil), .init(body: .note("未登录"), login: true))
         try assertSheetMatrix("claude-card", title: "概览 · Claude 卡片", rows: rows,
-                              headers: ["状态", "门控", "虚拟机", "CC 登录", "浏览器登录", "卡片主体", "登录按钮"]) {
-            [$0.id, $0.gate, $0.vmState, $0.loggedIn, $0.browserLoggedIn, $0.text, bit($0.login)]
+                              headers: ["状态", "门控", "虚拟机", "CC 登录", "浏览器登录", "右上角", "卡片主体", "档位胶囊",
+                                        "登录按钮"]) {
+            [$0.id, $0.gate, $0.vmState, $0.loggedIn, $0.browserLoggedIn, $0.header, $0.text, $0.badge, bit($0.login)]
         }
     }
 

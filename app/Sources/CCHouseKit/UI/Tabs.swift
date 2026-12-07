@@ -151,6 +151,9 @@ struct ClaudeCard: View {
             if spec.body == .account, let s {
                 Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
                     .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+            } else if let header = spec.header {
+                // Same place as the timestamp, so it reads as where this account comes from.
+                Text(header).font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
         } content: {
             switch spec.body {
@@ -163,9 +166,7 @@ struct ClaudeCard: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if let plan = s.plan {
-                            Text(plan).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.ink2)
-                                .padding(.horizontal, 8).frame(height: 20)
-                                .background(Capsule().fill(Palette.planBadge))
+                            PlanBadge(plan: plan)
                         }
                         Spacer(minLength: 0)
                     }
@@ -186,9 +187,18 @@ struct ClaudeCard: View {
                 }
             case .browserSession:
                 // Display only: Claude Code stays logged out, so nothing here prompts an authorization.
-                Text(ClaudeCardSpec.browserSession)
-                    .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
-                    .foregroundStyle(Palette.ink)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(spec.text)
+                        .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let plan = spec.badge {
+                        // The capsule keeps its width; a long email is the one that truncates.
+                        PlanBadge(plan: plan).layoutPriority(1)
+                    }
+                    Spacer(minLength: 0)
+                }
             case .note(let text):
                 // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 HStack {
@@ -202,6 +212,17 @@ struct ClaudeCard: View {
                 }
             }
         }
+    }
+}
+
+/// The plan capsule shared by Claude Code and browser accounts.
+struct PlanBadge: View {
+    var plan: String
+
+    var body: some View {
+        Text(plan).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.ink2)
+            .padding(.horizontal, 8).frame(height: 20)
+            .background(Capsule().fill(Palette.planBadge))
     }
 }
 

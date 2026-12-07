@@ -254,6 +254,66 @@ final class GuestProtocolTests: XCTestCase {
         XCTAssertFalse(ClaudeStatus(loggedIn: false).browserLoggedIn)
     }
 
+    /// Issue #169: the browser account is display-only, decoded strictly and only for a browser-only session,
+    /// and never feeds `loggedIn` / `email` / `plan` (which `watchOAuth` and diagnostics read).
+    func testClaudeStatusBrowserAccountIsStrict() throws {
+        func status(_ fields: String) throws -> ClaudeStatus {
+            let json = #"{"id":"1","ok":true,"# + fields + "}"
+            guard case .response(_, true, let body)? = GuestProtocol.decode(line: Data(json.utf8)) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return ClaudeStatus(body: body)
+        }
+        let live = #""logged_in":false,"browser_logged_in":true"#
+        let full = try status(live + #","browser_email":"alice@example.invalid","browser_plan":"Max""#)
+        XCTAssertEqual(full.browserEmail, "alice@example.invalid")
+        XCTAssertEqual(full.browserPlan, "Max")
+        XCTAssertFalse(full.loggedIn)
+        XCTAssertNil(full.email)
+        XCTAssertNil(full.plan)
+        for plan in ["Free", "Pro", "Max", "Max 5x", "Max 20x", "Team", "Enterprise"] {
+            XCTAssertEqual(try status(live + #","browser_plan":"\#(plan)""#).browserPlan, plan)
+        }
+
+        // Gated on a browser-only session.
+        for gate in [#""logged_in":true,"browser_logged_in":true"#, #""logged_in":false,"browser_logged_in":false"#,
+                     #""logged_in":false"#, #""browser_logged_in":true,"logged_in":"false""#] {
+            let s = try status(gate + #","browser_email":"alice@example.invalid","browser_plan":"Max""#)
+            XCTAssertNil(s.browserEmail, gate)
+            XCTAssertNil(s.browserPlan, gate)
+        }
+
+        // Only JSON strings, never coerced numbers, and only values guestd itself would send.
+        let invalidEmails = [
+            #""browser_email":42"#, #""browser_email":true"#, #""browser_email":null"#,
+            #""browser_email":["a@example.invalid"]"#, #""browser_email":"""#,
+            #""browser_email":"no-at.invalid""#, #""browser_email":"a@b@example.invalid""#,
+            #""browser_email":"@example.invalid""#, #""browser_email":"a@""#,
+            #""browser_email":"a b@example.invalid""#, #""browser_email":"a\t@example.invalid""#,
+            #""browser_email":"a\u0000@example.invalid""#, #""browser_email":"a\u0085@example.invalid""#,
+            #""browser_email":"a\u3000@example.invalid""#, #""browser_email":"a\u2028@example.invalid""#,
+            #""browser_email":"a\u202e@example.invalid""#, #""browser_email":"a\u2066@example.invalid""#,
+            #""browser_email":"a\u061c@example.invalid""#, #""browser_email":"a\u200f@example.invalid""#,
+            #""browser_email":"\#(String(repeating: "a", count: 305))@example.invalid""#,
+        ]
+        for field in invalidEmails {
+            XCTAssertNil(try status(live + "," + field).browserEmail, field)
+        }
+        XCTAssertEqual(try status(live + #","browser_email":"\#(String(repeating: "a", count: 304))@example.invalid""#)
+            .browserEmail?.utf8.count, 320)
+        XCTAssertEqual(try status(live + #","browser_email":"ü@例え.テスト""#).browserEmail, "ü@例え.テスト")
+        for plan in [#"5"#, #"true"#, #""free""#, #""max""#, #""Max 10x""#, #""Claude Pro""#, #""Pro ""#, #""""#] {
+            XCTAssertNil(try status(live + #","browser_plan":"# + plan).browserPlan, plan)
+        }
+
+        // Each snapshot replaces the last: an account the newer one omits is gone.
+        XCTAssertEqual(full.browserEmail, "alice@example.invalid")
+        let later = try status(live)
+        XCTAssertNil(later.browserEmail)
+        XCTAssertNil(later.browserPlan)
+        XCTAssertTrue(later.browserLoggedIn)
+    }
+
     func testLineSplitter() {
         var s = LineSplitter(maxLine: 8)
         XCTAssertEqual(s.feed(Data("ab\r\ncd".utf8)), [Data("ab".utf8)])

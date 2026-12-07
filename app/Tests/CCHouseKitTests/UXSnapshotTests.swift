@@ -1013,7 +1013,8 @@ final class UXSnapshotTests: XCTestCase {
     private static let usageFixture = MaintenanceCenter.DiskReport(
         base: 2_400_000_000, downloads: 718_000_000, accounts: [(name: "示例账号", bytes: 1_200_000_000)])
 
-    /// 概览 for a bound fixed node, its browser-only Claude session, and one still waiting for its node (Issue #150 O1, #161).
+    /// 概览 for a bound fixed node, its browser-only Claude session (with the account guestd read offline, #169),
+    /// and one still waiting for its node (Issue #150 O1, #161).
     func testRenderOverviewShots() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
@@ -1022,11 +1023,31 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: fixed)
         defer { dispose(model, root) }
         try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: Self.pageCanvas)
-        // Issue #161: Claude Code logged out while the account's browser holds a claude.ai session.
+        // Issues #161 / #169: Claude Code logged out while the account's browser holds a claude.ai session.
+        let browser = ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Max")
         try shot("overview-browser-session",
-                 OverviewView(rt: try XCTUnwrap(model.selected),
-                              claudePreview: .init(vmState: .running, status: ClaudeStatus(loggedIn: false, browserLoggedIn: true))),
+                 OverviewView(rt: try XCTUnwrap(model.selected), claudePreview: .init(vmState: .running, status: browser)),
                  model: model, canvas: Self.pageCanvas)
+        // The other browser sub-states in the narrow 2+1 card: a long email truncates in the middle while the
+        // capsule keeps its width; email only; plan only; and nothing verified (the #161 fallback).
+        let rt = try XCTUnwrap(model.selected)
+        let longEmail = "alice.with.a.very.long.mailbox.name@subdomain.example.invalid"
+        let states = [
+            ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: longEmail, browserPlan: "Max 20x"),
+            ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Free"),
+            ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid"),
+            ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserPlan: "Team"),
+            ClaudeStatus(loggedIn: false, browserLoggedIn: true),
+        ]
+        try shot("claude-card-browser-states",
+                 VStack(spacing: 12) {
+                     ForEach(states.indices, id: \.self) { index in
+                         ClaudeCard(rt: rt, compact: true, preview: .init(vmState: .running, status: states[index]))
+                             .fixedSize(horizontal: false, vertical: true)
+                     }
+                 }
+                 .frame(width: 318).padding(16).background(Palette.canvas),
+                 model: model)
 
         // Restored from a backup whose node was dropped, and the restore did not finish.
         var pending = fixtureAccount(.fixedNode)
