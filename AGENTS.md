@@ -10,12 +10,12 @@ Apple Silicon Mac 多账号 Claude 隔离客户端。
 
 ## 协作与验收
 
-- `main` 主工作区仅用于只读排查、调研、复盘和发版，禁止直接修改代码或提交。所有改动都在本仓可见的独立 Orca worktree 与分支（`fix/...`、`feat/...`、`docs/...`、`release/...`）实施。功能、Bug 或架构改动须先建/关联 Issue（挂目标 Milestone）；仅纯文档、纯文案或测试脚本微调免建单，可直接小 PR。
+- `main` 主工作区仅用于只读排查、调研、复盘和发版，禁止直接修改代码或提交。所有改动都在本仓可见的独立 Orca worktree 与分支（`fix/...`、`feat/...`、`docs/...`、`release/...`）实施。最多三条无文件冲突并行开发线，子任务仅在当前独立任务分支内完成，PR 合并或关闭后立即清理对应 worktree 与分支。
 - 每单由一位处理人查证根因，选最小处置（修、删、归并或关闭），负责实施、CI、合流和原单证据；审查分歧先与审稿人核证。同一版本只设一位总控定归属、划文件边界、排合流顺序、裁决真实阻塞并请求维护者授权，有阻塞或待裁决时再简报。
-- 最多三条无文件冲突并行开发线，子任务仅在当前独立任务分支内完成。PR 合并或关闭后立即清理对应 Orca worktree 与分支。
 - 采用主干合流：PR 直接合入 `main`，每次合并保持 `main` 可编译且 CI 绿；不建长期 release 集成分支（紧急补丁确需时可从发布 tag 临时拉分支），版本范围由 GitHub Milestone 管理。
-- Bug 先红后绿。UI 按[规格](docs/ux/README.md)先确认设计再实现，并更新 L2 矩阵 golden；凡改动界面或交互的 PR 须同步刷新受影响的 L3 渲染截图与预览页并核验，不再延迟到发版前；冻结项经作者批准。
-- 文档与官网同步：凡新增、修改或删除用户可见功能、交互路径、界面外观、网络/安全边界或支持的平台能力且与对外文档不一致时，须同步检查并更新 `README.md`、`README.en.md`、`docs/screenshots/{overview,terminal}.png`（可用 `scripts/capture-showcase.sh` 重拍）及官网仓 `cchouse-service` 文案与视觉素材，不在发版后再补。
-- 常规改动：按当前 PR SHA 做一次合前独立审查，编译零警告、`scripts/privacy-audit.sh` 零发现、CI 绿即可合并关单。
-- 改动核心底线模块（网络隔离、凭据存储、数据布局、VM 状态机、发布与门禁脚本）时，另需跨模型复审，合并后由另一位按实际合并 SHA 验收，注明真机、真组件或替身再关单；拆成多个 PR 的大单，验收集中到最后一个 PR。P0/P1 修复后只复核受影响部分。
-- 发版：版本号、清单与文档可随最后一个 PR 一起改，不必单独提封板 PR。`main` 的 `push` CI 全绿后再走 `scripts/release.sh`，按[发布手册](docs/releases/README.md)验收最终 DMG。
+- 分级验收：
+  - **T1 轻量**（纯文档/文案、CI 或测试脚本微调）：免建单，独立分支 + PR + `scripts/privacy-audit.sh` 零发现 + CI 绿 + 自查后即可合并关单。
+  - **T2 常规**（普通 UI 交互/弹窗、一般功能与 Bug、普通 CLI）：建/关联 Issue（挂目标 Milestone）+ 先红后绿测试 + PR + 按当前 PR SHA 一次独立审查 + 编译零警告、`scripts/privacy-audit.sh` 零发现、CI 绿（改界面布局或交互时按[规格](docs/ux/README.md)确认设计、更新 L2 矩阵 golden 与受影响的 L3 渲染截图/预览页；冻结项经作者批准），合并即关单，不再强制第二人合并后验收。
+  - **T3 核心底线**（网络隔离 `rust/`、凭据存储、数据布局守卫、VM 状态机、签名/公证/核心发布门禁脚本）：建/关联 Issue（挂目标 Milestone）+ 完整测试 + 跨模型合前复审 + CI 绿 + 合并后由另一位按实际合并 SHA 独立验收（注明真机、真组件或替身证据）再关单；拆成多个 PR 的大单，验收集中到最后一个 PR。P0/P1 修复后只复核受影响部分。
+- 文档与官网同步：凡新增、修改或删除用户可见功能、交互路径、界面外观、网络/安全边界或支持的平台能力且与对外文档不一致时，须同步检查并更新 `README.md`、`README.en.md`、`docs/screenshots/{overview,terminal}.png`（可用 `scripts/capture-showcase.sh` 重拍）及官方网站文案与视觉素材，不在发版后再补。
+- 发版：日常本机自测使用 `scripts/dev-run.sh`；正式发版由总控按 Milestone 攒批统一收口，允许在合入前由总控统一提一个薄封板 PR（仅改 `app/Resources/Info.plist` 版本号，配合 CI `version-bump` 快速通道），待 `main` 的 `push` CI 全绿后再走 `scripts/release.sh`，按[发布手册](docs/releases/README.md)验收最终 DMG。
