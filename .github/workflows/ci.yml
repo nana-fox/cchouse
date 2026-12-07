@@ -27,31 +27,84 @@ jobs:
           fetch-depth: 0
       - name: Audit the worktree
         run: scripts/privacy-audit.sh
-      - &pr_scope
-        name: Determine PR test scope
+      - &test_scope
+        name: Determine test scope
         id: scope
-        if: github.event_name == 'pull_request'
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           python3 -I - <<'PY' >>"$GITHUB_OUTPUT"
           import os
+          import plistlib
           import re
           import subprocess
           from pathlib import PurePosixPath
+          from xml.parsers.expat import ExpatError
+
+          INFO_PLIST = "app/Resources/Info.plist"
+          RELEASE_BUNDLE_ID = "com.cchouse.app"
+          HEX40 = re.compile(r"^[a-f0-9]{40}$")
+          VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?$")
+          BUILD_RE = re.compile(r"^[1-9][0-9]*$")
+
+          class UniquePlistDict(dict):
+              def __setitem__(self, key, value):
+                  if key in self:
+                      raise ValueError("duplicate plist key")
+                  super().__setitem__(key, value)
+
+          def version_only(base, head):
+              try:
+                  def nonversion_fields(revision):
+                      raw = subprocess.check_output(
+                          ["git", "show", f"{revision}:{INFO_PLIST}"],
+                          stderr=subprocess.DEVNULL,
+                          timeout=30,
+                      )
+                      fields = plistlib.loads(raw, dict_type=UniquePlistDict)
+                      if fields.get("CFBundleIdentifier") != RELEASE_BUNDLE_ID:
+                          raise ValueError("unexpected bundle identifier")
+                      short_ver = fields.pop("CFBundleShortVersionString", None)
+                      build_ver = fields.pop("CFBundleVersion", None)
+                      if not isinstance(short_ver, str) or not VERSION_RE.fullmatch(short_ver):
+                          raise ValueError("invalid CFBundleShortVersionString")
+                      if not isinstance(build_ver, str) or not BUILD_RE.fullmatch(build_ver):
+                          raise ValueError("invalid CFBundleVersion")
+                      return plistlib.dumps(fields, fmt=plistlib.FMT_BINARY)
+
+                  return nonversion_fields(base) == nonversion_fields(head)
+              except (ValueError, KeyError, AttributeError, TypeError, ExpatError,
+                      plistlib.InvalidFileException, subprocess.SubprocessError):
+                  return False
 
           def scope():
-              base, head = (os.environ[key] for key in ("PR_BASE", "PR_HEAD"))
-              if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (base, head)):
-                  return "full"
+              event_name = os.environ.get("EVENT_NAME", "")
               try:
-                  bases = subprocess.check_output(["git", "merge-base", "--all", base, head]).splitlines()
-                  if len(bases) != 1:
+                  if event_name == "pull_request":
+                      pr_base = os.environ.get("PR_BASE", "")
+                      pr_head = os.environ.get("PR_HEAD", "")
+                      if not (HEX40.fullmatch(pr_base) and HEX40.fullmatch(pr_head)):
+                          return "full"
+                      bases = subprocess.check_output(["git", "merge-base", "--all", pr_base, pr_head]).splitlines()
+                      if len(bases) != 1:
+                          return "full"
+                      base, head = bases[0].decode(), pr_head
+                  elif event_name == "push":
+                      base = os.environ.get("PUSH_BEFORE", "")
+                      head = os.environ.get("PUSH_AFTER", "")
+                      if not (HEX40.fullmatch(base) and HEX40.fullmatch(head)) or base == "0" * 40:
+                          return "full"
+                      subprocess.check_call(["git", "merge-base", "--is-ancestor", base, head], stderr=subprocess.DEVNULL)
+                  else:
                       return "full"
+
                   raw = subprocess.check_output(
                       ["git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-                       "--raw", "-z", bases[0].decode(), head, "--"]
+                       "--raw", "-z", base, head, "--"]
                   )
                   fields = raw.split(b"\0")[:-1]
                   if not fields or any(
@@ -71,7 +124,9 @@ jobs:
 
               if all(map(is_doc, paths)):
                   return "docs"
-              if all(path.endswith(".swift") and path.startswith(
+              if INFO_PLIST in paths and all(path == INFO_PLIST or is_doc(path) for path in paths) and version_only(base, head):
+                  return "version-bump"
+              if event_name == "pull_request" and all(path.endswith(".swift") and path.startswith(
                   ("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/")
               ) for path in paths):
                   return "swift"
@@ -87,8 +142,11 @@ jobs:
         run: |
           tier="$(scripts/release-tier.sh --head "$PR_HEAD")"
           printf '%s\n' "$tier" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Validate Info.plist
+        if: steps.scope.outputs.kind == 'version-bump'
+        run: /usr/bin/plutil -lint app/Resources/Info.plist
       - name: Run shell tests
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         env:
           CCH_HOSTILE: '1'
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -96,10 +154,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           command -v zstd >/dev/null || brew install zstd
-          for test in scripts/tests/test-*.sh guest-image/tests/test-*.sh; do
-            echo "=== Running $test ==="
-            bash "$test"
-          done
+          python3 -I scripts/run-shell-tests.py scripts/tests/test-*.sh guest-image/tests/test-*.sh
 
   native:
     name: Rust, App and CLI
@@ -112,10 +167,10 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - *checkout
-      - *pr_scope
+      - *test_scope
       - name: Select toolchains and fingerprint their build identities
         id: toolchain
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         env:
           PR_SCOPE: ${{ steps.scope.outputs.kind }}
         run: |
@@ -133,7 +188,7 @@ jobs:
           fingerprint="$( { xcodebuild -version; swift --version; sw_vers -buildVersion; rustc -Vv; } | shasum -a 256 )"
           echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
       - name: Cache Rust dependencies and workspace artifacts
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
         with:
           workspaces: rust -> target
@@ -141,7 +196,7 @@ jobs:
           cache-workspace-crates: 'true'
       - name: Cache App SwiftPM
         id: app-cache
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: app/.build
@@ -150,14 +205,14 @@ jobs:
           restore-keys: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-
       - name: Cache CLI SwiftPM
         id: cli-cache
-        if: steps.scope.outputs.kind != 'docs'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: cli/.build
           key: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-${{ hashFiles('app/Sources/CCHCore/**', 'cli/Sources/**', 'cli/Tests/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}
           restore-keys: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-
       - name: Build and test from the checked-in lockfiles
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'swift'
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}

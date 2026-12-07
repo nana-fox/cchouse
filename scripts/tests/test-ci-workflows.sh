@@ -21,14 +21,18 @@ require_check(concurrency.fetch('group').include?('|| github.run_id') &&
 require_check(daily.fetch('jobs').values.all? { |job| job['runs-on'] == 'macos-15' }, 'daily runner is not macos-15')
 daily_steps = daily.fetch('jobs').values.flat_map { |job| job.fetch('steps') }
 daily_commands = daily_steps.map { |step| step['run'] }.compact.join("\n")
-require_check(daily_commands.include?('scripts/privacy-audit.sh') && daily_commands.include?('scripts/tests/test-*.sh'), 'missing fast scripts/privacy layer')
+require_check(daily_commands.include?('scripts/privacy-audit.sh') && daily_commands.include?('scripts/run-shell-tests.py') && daily_commands.include?('scripts/tests/test-*.sh'), 'missing fast scripts/privacy layer')
 audit = daily_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
-require_check(audit && !audit.key?('if'), 'docs bypass worktree privacy audit')
+require_check(audit && !audit.key?('if'), 'docs or version bumps bypass worktree privacy audit')
 scope = daily_steps.select { |step| step['id'] == 'scope' }
-require_check(scope.length == 2 && scope.all? { |step| step['if'] == "github.event_name == 'pull_request'" },
-              'PR scope leaks into main push checks')
+require_check(scope.length == 2 && scope.all? { |step| !step.key?('if') },
+              'scope must run on both PRs and main pushes')
+validate_plist = daily_steps.find { |step| step['name'] == 'Validate Info.plist' }
+require_check(validate_plist && validate_plist['if'] == "steps.scope.outputs.kind == 'version-bump'" &&
+              validate_plist['run'] == '/usr/bin/plutil -lint app/Resources/Info.plist',
+              'version-bump Info.plist lint check is missing')
 full = daily_steps.find { |step| step['run'] == 'bash scripts/ci-native.sh test' }
-require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'swift'",
+require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'swift'",
               'main pushes do not always reach full native tests')
 swift = daily_steps.find { |step| step['if'] == "steps.scope.outputs.kind == 'swift'" }.fetch('run')
 require_check(swift.include?('cargo build') && swift.include?('--exclude cch-guestd') &&
@@ -36,7 +40,7 @@ require_check(swift.include?('cargo build') && swift.include?('--exclude cch-gue
               swift.include?('with-case-sensitive-apfs.sh') && !swift.match?(/cargo (clippy|test)/),
               'Swift-only checks must build host Rust and run only Swift tests')
 shell_tests = daily_steps.find { |step| step['name'] == 'Run shell tests' }
-require_check(shell_tests.fetch('if') == "steps.scope.outputs.kind != 'docs'", 'docs needlessly run shell tests')
+require_check(shell_tests.fetch('if') == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'", 'docs or version bumps needlessly run shell tests')
 require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('Swatinem/rust-cache@') }, 'Rust cache is missing')
 %w[app cli].each do |package|
   require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('actions/cache@') && step.dig('with', 'path') == "#{package}/.build" }, "#{package}/.build has no cache")
@@ -68,11 +72,44 @@ Dir.mktmpdir do |repo|
       git('commit', '-qm', 'change path')
       git('rev-parse', 'HEAD')
     end
+    def write_plist(short_ver, build_ver, bundle_id: 'com.cchouse.app', extra: '')
+      path = 'app/Resources/Info.plist'
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, <<~XML)
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleIdentifier</key>
+          <string>#{bundle_id}</string>
+          <key>CFBundleShortVersionString</key>
+          <string>#{short_ver}</string>
+          <key>CFBundleVersion</key>
+          <string>#{build_ver}</string>
+          #{extra}
+        </dict>
+        </plist>
+      XML
+      git('add', '--', path)
+      git('commit', '-qm', 'update plist')
+      git('rev-parse', 'HEAD')
+    end
     git('init', '-q')
     git('config', 'user.name', 'Fixture')
     git('config', 'user.email', 'fixture')
-    origin = add('README.md')
+    add('README.md')
+    origin = write_plist('0.1.12', '13')
     base = add('rust/base-only.rs')
+
+    def check_scope(repo, script, env, expected, label)
+      output = File.join(repo, 'scope.txt')
+      File.write(output, '')
+      _, status = Open3.capture2(env.merge('GITHUB_OUTPUT' => output), 'bash', '-e', '-c', script)
+      actual = File.read(output).strip
+      require_check(status.success? && actual == "kind=#{expected}", "wrong scope for #{label}: got #{actual.inspect}, expected kind=#{expected}")
+    end
+
+    scope_script = scope.first.fetch('run')
     {
       "docs/中文\n名称.md" => 'docs', 'docs/screenshots/product.png' => 'docs',
       'docs/releases/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'README.en.md' => 'full',
@@ -81,15 +118,43 @@ Dir.mktmpdir do |repo|
     }.each do |path, expected|
       git('checkout', '--quiet', '--detach', origin)
       head = add(path)
-      output = File.join(repo, 'scope.txt')
-      File.write(output, '')
-      _, status = Open3.capture2({'PR_BASE' => base, 'PR_HEAD' => head, 'GITHUB_OUTPUT' => output},
-                                'bash', '-e', '-c', scope.first.fetch('run'))
-      require_check(status.success? && File.read(output).strip == "kind=#{expected}", "wrong scope for #{path.inspect}")
+      check_scope(repo, scope_script, {'EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => head}, expected, "PR #{path.inspect}")
     end
+
+    git('checkout', '--quiet', '--detach', origin)
+    ver_head = write_plist('0.1.13', '14')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => ver_head}, 'version-bump', 'PR version-bump')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => origin, 'PUSH_AFTER' => ver_head}, 'version-bump', 'push version-bump')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => '0' * 40, 'PUSH_AFTER' => ver_head}, 'full', 'push zero before')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => ver_head}, 'full', 'push non-ancestor')
+
+    git('checkout', '--quiet', '--detach', origin)
+    doc_head = add('docs/release-note.md')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => origin, 'PUSH_AFTER' => doc_head}, 'docs', 'push docs')
+
+    git('checkout', '--quiet', '--detach', origin)
+    swift_head = add('app/Sources/CCHCore/Core.swift')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => origin, 'PUSH_AFTER' => swift_head}, 'full', 'push swift stays full')
+
+    git('checkout', '--quiet', '--detach', origin)
+    bad_id = write_plist('0.1.13', '14', bundle_id: 'com.example.other')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => bad_id}, 'full', 'plist bundle id change')
+
+    git('checkout', '--quiet', '--detach', origin)
+    extra_key = write_plist('0.1.13', '14', extra: '<key>ExtraKey</key><string>1</string>')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => origin, 'PUSH_AFTER' => extra_key}, 'full', 'plist extra key')
+
+    git('checkout', '--quiet', '--detach', origin)
+    bad_ver = write_plist('bad', '14')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'push', 'PUSH_BEFORE' => origin, 'PUSH_AFTER' => bad_ver}, 'full', 'plist invalid version')
+
+    git('checkout', '--quiet', '--detach', origin)
+    write_plist('0.1.13', '14')
+    mixed = add('app/Sources/CCHCore/Core.swift')
+    check_scope(repo, scope_script, {'EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => mixed}, 'full', 'plist mixed with swift')
   end
 end
-puts 'ci-workflows: required checks, PR path scopes, main push checks, caches and scheduled verification passed'
+puts 'ci-workflows: required checks, PR/push path scopes, version-bump checks, caches and scheduled verification passed'
 RUBY
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT

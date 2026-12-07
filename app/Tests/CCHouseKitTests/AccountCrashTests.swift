@@ -25,51 +25,107 @@ final class AccountCrashTests: XCTestCase {
 
     private let id = AccountID("crash-account")!
 
+    private struct Failure: Error {
+        let message: String
+    }
+
+    private func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        if !condition() { throw Failure(message: message) }
+    }
+
+    private func requireEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
+        if actual != expected { throw Failure(message: "\(message): \(actual) != \(expected)") }
+    }
+
     func testEveryAccountDiskCheckpointSurvivesProcessDeath() throws {
+        let workers = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 6))
+        let semaphore = DispatchSemaphore(value: workers)
+        let queue = DispatchQueue(label: "cchouse.crash-tests", qos: .userInitiated, attributes: .concurrent)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var summaries: [(Operation, String)] = []
+        var failures: [String] = []
+
         for operation in Operation.allCases {
-            try withRoot { root in
-                try seed(root, for: operation)
-                XCTAssertEqual(try child(root, operation, mode: "operate").terminationStatus, 0)
-                let steps = try checkpoints(in: root, mode: "operate")
-                XCTAssertTrue(expectedBoundaries(operation).isSubset(of: steps), operation.rawValue)
-                var recoveryCuts = 0
-                for (index, step) in steps.enumerated() {
-                    let point = step
-                    try withRoot { cut in
-                        try seed(cut, for: operation)
-                        let crashed = try child(cut, operation, mode: "operate", step: index + 1)
-                        assertKill(crashed, "\(operation.rawValue) / \(point)")
-                        let recoverySteps = try withCopy(of: cut) { copy in
-                            try assertRecovery(copy, operation, point: point)
-                            return try checkpoints(in: copy, mode: "recover")
-                        }
-                        // Start each replay from the same first crash state. Kill recovery itself,
-                        // then recover from that cut in another fresh process, with identical expectations.
-                        for (retryIndex, recoveryPoint) in recoverySteps.enumerated() {
-                            try withCopy(of: cut) { copy in
-                                let replay = try child(copy, operation, mode: "recover", step: retryIndex + 1, point: point)
-                                assertKill(replay, "\(operation.rawValue) / \(point) / \(recoveryPoint)")
-                                try assertRecovery(copy, operation, point: point)
-                            }
-                        }
-                        recoveryCuts += recoverySteps.count
-                    }
+            group.enter()
+            queue.async {
+                semaphore.wait()
+                defer {
+                    semaphore.signal()
+                    group.leave()
                 }
-                print("Crash coverage \(operation.rawValue): \(steps.count) operation cuts, \(recoveryCuts) recovery cuts")
+                do {
+                    let summary = try self.runOperation(operation)
+                    lock.lock()
+                    summaries.append((operation, summary))
+                    lock.unlock()
+                } catch let error as Failure {
+                    lock.lock()
+                    failures.append(error.message)
+                    lock.unlock()
+                } catch {
+                    lock.lock()
+                    failures.append("\(operation.rawValue): \(error)")
+                    lock.unlock()
+                }
             }
+        }
+        group.wait()
+
+        let order = Dictionary(uniqueKeysWithValues: Operation.allCases.enumerated().map { ($1, $0) })
+        for (_, line) in summaries.sorted(by: { (order[$0.0] ?? 0) < (order[$1.0] ?? 0) }) {
+            print(line)
+        }
+        for message in failures {
+            XCTFail(message)
         }
     }
 
-    private func assertKill(_ process: Process, _ context: String) {
-        XCTAssertEqual(process.terminationReason, .uncaughtSignal, context)
-        XCTAssertEqual(process.terminationStatus, SIGKILL, context)
+    private func runOperation(_ operation: Operation) throws -> String {
+        var summary = ""
+        try withRoot { root in
+            try seed(root, for: operation)
+            try requireEqual(try child(root, operation, mode: "operate").terminationStatus, 0, "\(operation.rawValue) operate")
+            let steps = try checkpoints(in: root, mode: "operate")
+            try require(expectedBoundaries(operation).isSubset(of: steps), operation.rawValue)
+            var recoveryCuts = 0
+            for (index, step) in steps.enumerated() {
+                let point = step
+                try withRoot { cut in
+                    try seed(cut, for: operation)
+                    let crashed = try child(cut, operation, mode: "operate", step: index + 1)
+                    try assertKill(crashed, "\(operation.rawValue) / \(point)")
+                    let recoverySteps = try withCopy(of: cut) { copy in
+                        try assertRecovery(copy, operation, point: point)
+                        return try checkpoints(in: copy, mode: "recover")
+                    }
+                    // Start each replay from the same first crash state. Kill recovery itself,
+                    // then recover from that cut in another fresh process, with identical expectations.
+                    for (retryIndex, recoveryPoint) in recoverySteps.enumerated() {
+                        try withCopy(of: cut) { copy in
+                            let replay = try child(copy, operation, mode: "recover", step: retryIndex + 1, point: point)
+                            try assertKill(replay, "\(operation.rawValue) / \(point) / \(recoveryPoint)")
+                            try assertRecovery(copy, operation, point: point)
+                        }
+                    }
+                    recoveryCuts += recoverySteps.count
+                }
+            }
+            summary = "Crash coverage \(operation.rawValue): \(steps.count) operation cuts, \(recoveryCuts) recovery cuts"
+        }
+        return summary
+    }
+
+    private func assertKill(_ process: Process, _ context: String) throws {
+        try requireEqual(process.terminationReason, .uncaughtSignal, context)
+        try requireEqual(process.terminationStatus, SIGKILL, context)
     }
 
     private func assertRecovery(_ root: URL, _ operation: Operation, point: String) throws {
         let recovered = try child(root, operation, mode: "recover", point: point)
         if recovered.terminationStatus != 0 {
             let log = try String(contentsOf: root.appendingPathComponent("recover.log"), encoding: .utf8)
-            XCTFail("\(operation.rawValue) / \(point): \(log)")
+            throw Failure(message: "\(operation.rawValue) / \(point): \(log)")
         }
     }
 
@@ -156,7 +212,7 @@ final class AccountCrashTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         if step == nil, mode == "operate", process.terminationStatus != 0 {
-            XCTFail(try String(contentsOf: log, encoding: .utf8))
+            throw Failure(message: try String(contentsOf: log, encoding: .utf8))
         }
         return process
     }
@@ -275,13 +331,19 @@ final class AccountCrashTests: XCTestCase {
 
     private func recover(_ store: AccountStore, expected: ExpectedState) throws {
         if expected.mustAlreadyBeLocked {
-            XCTAssertTrue(store.isFixedNodeLocked(id), "I3 a previously durable lock survives before any recovery load")
+            try require(store.isFixedNodeLocked(id), "I3 a previously durable lock survives before any recovery load")
         }
         if store.isFixedNodeLocked(id), store.bindingPending(id) {
-            XCTAssertThrowsError(try store.load(id), "I3 a pending binding cannot expose the old host_direct config")
+            do {
+                _ = try store.load(id)
+                throw Failure(message: "I3 a pending binding cannot expose the old host_direct config")
+            } catch is Failure {
+                throw Failure(message: "I3 a pending binding cannot expose the old host_direct config")
+            } catch {}
         }
         let result = store.recoverInterruptedTransactions()
-        XCTAssertTrue(result.failed.isEmpty && result.bindingFailed.isEmpty && result.resetFailed.isEmpty && result.cleanupFailures.isEmpty)
+        try require(result.failed.isEmpty && result.bindingFailed.isEmpty && result.resetFailed.isEmpty && result.cleanupFailures.isEmpty,
+                    "recovery errors: failed=\(result.failed) binding=\(result.bindingFailed) reset=\(result.resetFailed) cleanup=\(result.cleanupFailures)")
 
         let fm = FileManager.default
         let account = store.paths.accountDir(id)
@@ -289,39 +351,39 @@ final class AccountCrashTests: XCTestCase {
         let secretsDirectory = FileSecretStore(root: store.paths.root).directory
         let secretNames = fm.fileExists(atPath: secretsDirectory.path)
             ? try fm.contentsOfDirectory(atPath: secretsDirectory.path) : []
-        XCTAssertEqual(names, expected.present ? [id.rawValue] : [], "I1/I5 account visibility and no orphan directories")
+        try requireEqual(names, expected.present ? [id.rawValue] : [], "I1/I5 account visibility and no orphan directories")
         guard expected.present else {
-            XCTAssertTrue(secretNames.isEmpty, "I5 absent account may not own a secret")
+            try require(secretNames.isEmpty, "I5 absent account may not own a secret")
             return
         }
 
         // Inspect raw artifacts first. A normal load can repair a missing lock and mask a bad replay.
-        XCTAssertEqual(store.isFixedNodeLocked(id), expected.network == .fixedNode, "I3 persistent lock before load")
+        try requireEqual(store.isFixedNodeLocked(id), expected.network == .fixedNode, "I3 persistent lock before load")
         let config = try AccountConfig.decode(Data(contentsOf: store.paths.configFile(id)))
-        XCTAssertEqual(config.network, expected.network, "I3 recovered network mode")
-        XCTAssertEqual(fm.fileExists(atPath: account.appendingPathComponent("nat-marker").path),
-                       expected.network == .hostDirect, "NAT marker follows the recovered mode")
-        if let original = expected.config { XCTAssertEqual(config, original, "I2 expected phase configuration") }
-        XCTAssertEqual(config.baseVersion, expected.version, "I2 expected disk generation")
-        XCTAssertEqual(config.baseDiskSHA256, digest(Data(("disk-" + expected.version).utf8)))
-        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), Data(("disk-" + expected.version).utf8), "I2 disk bytes")
+        try requireEqual(config.network, expected.network, "I3 recovered network mode")
+        try requireEqual(fm.fileExists(atPath: account.appendingPathComponent("nat-marker").path),
+                         expected.network == .hostDirect, "NAT marker follows the recovered mode")
+        if let original = expected.config { try requireEqual(config, original, "I2 expected phase configuration") }
+        try requireEqual(config.baseVersion, expected.version, "I2 expected disk generation")
+        try requireEqual(config.baseDiskSHA256, digest(Data(("disk-" + expected.version).utf8)), "I2 base disk digest")
+        try requireEqual(try Data(contentsOf: store.paths.disk(id)), Data(("disk-" + expected.version).utf8), "I2 disk bytes")
         if expected.hasEFI {
-            XCTAssertEqual(try Data(contentsOf: store.paths.efi(id)), Data(("efi-" + expected.version).utf8), "I2 EFI bytes")
+            try requireEqual(try Data(contentsOf: store.paths.efi(id)), Data(("efi-" + expected.version).utf8), "I2 EFI bytes")
         } else {
-            XCTAssertFalse(fm.fileExists(atPath: store.paths.efi(id).path), "I2 initial absence of EFI")
+            try require(!fm.fileExists(atPath: store.paths.efi(id).path), "I2 initial absence of EFI")
         }
         let loaded = store.loadAllReporting()
-        XCTAssertNil(loaded.enumerationError, "I1 account enumeration")
-        XCTAssertEqual(loaded.configs, [config], "I1 recoverable cuts must load, without quarantine")
-        XCTAssertTrue(loaded.failures.isEmpty, "I1 no silent refusal")
+        try require(loaded.enumerationError == nil, "I1 account enumeration")
+        try requireEqual(loaded.configs, [config], "I1 recoverable cuts must load, without quarantine")
+        try require(loaded.failures.isEmpty, "I1 no silent refusal")
         let secret = try store.secrets.load(id)
-        XCTAssertEqual(secret, expected.secret, "I4 phase selects the exact expected credential")
+        try requireEqual(secret, expected.secret, "I4 phase selects the exact expected credential")
         if let secret {
             let node = try NodeURI.parse(secret.exit).get()
-            XCTAssertEqual(config.proxy, AccountStore.proxyBlock(id: id, node: node, secret: secret),
-                           "I4 configuration and secret describe the same node")
+            try requireEqual(config.proxy, AccountStore.proxyBlock(id: id, node: node, secret: secret),
+                             "I4 configuration and secret describe the same node")
         }
-        XCTAssertEqual(secretNames, secret == nil ? [] : ["\(id.rawValue).json"], "I5 no orphan secrets")
-        XCTAssertFalse(fm.fileExists(atPath: account.appendingPathComponent("recovery").path), "I5 recovery backups removed")
+        try requireEqual(secretNames, secret == nil ? [] : ["\(id.rawValue).json"], "I5 no orphan secrets")
+        try require(!fm.fileExists(atPath: account.appendingPathComponent("recovery").path), "I5 recovery backups removed")
     }
 }
