@@ -8,6 +8,7 @@ import SwiftUI
 struct OverviewView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    var claudePreview: ClaudeCard.Preview?
 
     var body: some View {
         ScrollView {
@@ -18,7 +19,7 @@ struct OverviewView: View {
                 if rt.restorePending {
                     NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
-                ClaudeCard(rt: rt)
+                ClaudeCard(rt: rt, preview: claudePreview)
                 NodeCard(rt: rt)
                 FoldersCard(rt: rt)
             }
@@ -116,40 +117,51 @@ struct Card<Content: View, Actions: View>: View {
 struct ClaudeCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    /// Snapshot tests render a running account's card without booting a VM.
+    var preview: Preview?
 
-    static let offlineHint = "绑定节点后可登录"
+    struct Preview {
+        var vmState: AccountRuntime.VMState
+        var status: ClaudeStatus?
+    }
 
     var body: some View {
-        let s = rt.claude
+        let s = preview?.status ?? rt.claude
+        let spec = ClaudeCardSpec.derive(status: s, vmState: preview?.vmState ?? rt.vmState, mode: rt.mode,
+                                         needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
         Card(label: "Claude 账号") {
-            if let plan = s?.plan, s?.loggedIn == true {
+            if spec.body == .account, let plan = s?.plan {
                 Text(plan).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Palette.ink)
                     .padding(.horizontal, 9).frame(height: 22)
                     .background(Capsule().fill(Palette.planBadge))
             }
         } content: {
-            if let s, s.loggedIn {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(s.email ?? "已登录").font(.system(size: 16, weight: .semibold)).tracking(-0.2).lineLimit(1)
-                    Spacer()
-                    Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
-                        .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+            switch spec.body {
+            case .account:
+                if let s {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(s.email ?? "已登录").font(.system(size: 16, weight: .semibold)).tracking(-0.2).lineLimit(1)
+                        Spacer()
+                        Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
+                            .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    }
+                    // Usage is reported by Claude Code itself: until it has run once both bars read 「—」.
+                    HStack(spacing: 20) {
+                        QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
+                        QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
+                    }
+                    .padding(.top, 16)
                 }
-                // Usage is reported by Claude Code itself: until it has run once both bars read 「—」.
-                HStack(spacing: 20) {
-                    QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
-                    QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
-                }
-                .padding(.top, 16)
-            } else if rt.mode == .offline || NodeWizard.needsBinding(rt) {
+            case .browserSession:
+                // Display only: Claude Code stays logged out, so nothing here prompts an authorization.
+                Text(ClaudeCardSpec.browserSession).font(.system(size: 16, weight: .semibold)).tracking(-0.2)
+                    .foregroundStyle(Palette.ink)
+            case .note(let text):
                 // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
-                Text(Self.offlineHint).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
-            } else {
                 HStack {
-                    Text(rt.vmState == .running ? (s == nil ? (rt.claudeStatusError ?? "正在读取…") : "未登录") : "已关机")
-                        .font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
+                    Text(text).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
                     Spacer()
-                    if s?.loggedIn == false || rt.vmState == .stopped {
+                    if spec.login {
                         // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
                         Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
                             .gated(.login, by: rt.overview)

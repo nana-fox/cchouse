@@ -99,6 +99,10 @@ flowchart TD
 
 离线、本机网络和尚未绑定节点的固定节点账号，网络卡片按钮统一为「绑定节点」，打开「绑定固定节点」向导；只有待绑定的固定节点账号（不绑定无法启动）用主按钮。已绑定的固定节点为「更换」。离线和待绑定账号的状态只在网络卡片说一次，Claude 卡片提示「绑定节点后可登录」，不再给「登录」。待绑定账号的浏览器与终端关机页显示「待绑定节点」与主按钮「绑定节点」（启动会被拒绝）。[终端待绑定快照](shots/terminal-pending.png)[按钮矩阵](matrix/overview-actions.md) · [固定节点快照](shots/overview-fixed.png) · [待绑定快照](shots/overview-pending.png)
 
+### 概览 Claude 卡片
+
+Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue #161）。离线或待绑定节点时一律只显示「绑定节点后可登录」（13.5pt `ink2`），无按钮。其后 Claude Code 已登录显示邮箱（16pt semibold，缺省「已登录」）、套餐胶囊、5h/7d 额度与更新时间；已关机（含停机后仍缓存着浏览器会话）显示「已关机」与主按钮「登录」（兼作启动）。运行中：读取中为「正在读取…」或错误；仅浏览器有未过期 `claude.ai` 会话时显示「已在浏览器登录」（16pt semibold `ink`），无胶囊、额度、时间戳和按钮，纯状态展示、不催授权，也不触发登录等待回终端；均未登录为「未登录」（13.5pt `ink2`）与主按钮「登录」。启动/关机过渡沿用「已关机」。[状态矩阵](matrix/claude-card.md) · [浏览器会话快照](shots/overview-browser-session.png)
+
 ### 检查 App 更新
 
 偏好设置中 App 自身一行标题为「cchouse」，与 Claude Code 一行的「检查更新」按钮不重名。检查遇到 GitHub 限流时，用户可以直接打开发布页。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
