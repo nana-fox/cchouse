@@ -293,22 +293,42 @@ final class AppModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
         isUIPreviewMode = true
-        if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
-            let status = ClaudeStatus(
-                loggedIn: true,
-                email: "cc01@example.com",
-                plan: "Max",
-                rate5hPct: 28,
-                rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
-                rate7dPct: 44,
-                rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
-                source: "preview",
-                fetchedAt: Date()
-            )
-            cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
-        }
-        if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
-            local.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        if env["CCH_PREVIEW_SHOWCASE"] == "1" {
+            if let work = runtimes.first(where: { $0.id.rawValue == "work" }) {
+                let status = ClaudeStatus(
+                    loggedIn: true,
+                    email: "alex@example.com",
+                    plan: "Max",
+                    rate5hPct: 28,
+                    rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
+                    rate7dPct: 44,
+                    rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
+                    source: "preview",
+                    fetchedAt: Date()
+                )
+                work.applyUIPreviewState(mode: .fixedNode, claude: status, externalSessions: 1, showcase: true)
+            }
+            if let sandbox = runtimes.first(where: { $0.id.rawValue == "sandbox" }) {
+                sandbox.applyUIPreviewState(mode: .hostDirect, claude: nil)
+            }
+        } else {
+            if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
+                let status = ClaudeStatus(
+                    loggedIn: true,
+                    email: "cc01@example.com",
+                    plan: "Max",
+                    rate5hPct: 28,
+                    rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
+                    rate7dPct: 44,
+                    rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
+                    source: "preview",
+                    fetchedAt: Date()
+                )
+                cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
+            }
+            if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
+                local.applyUIPreviewState(mode: .hostDirect, claude: nil)
+            }
         }
         if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
             selectedID = rt.id

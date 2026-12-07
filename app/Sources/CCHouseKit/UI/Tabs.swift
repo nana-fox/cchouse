@@ -501,11 +501,24 @@ struct FolderRow: View {
 
     private var guestPath: String { FolderPolicy.guestDisplay(folder.guestMount) }
 
+    private var hostDisplayPath: String {
+        #if DEBUG
+        if model.isUIPreviewMode {
+            let prefix = model.store.paths.root.resolvingSymlinksInPath().path + "/demo-projects/"
+            let resolved = URL(fileURLWithPath: folder.hostPath).resolvingSymlinksInPath().path
+            if resolved.hasPrefix(prefix) {
+                return "~/projects/" + resolved.dropFirst(prefix.count)
+            }
+        }
+        #endif
+        return FolderPolicy.display(folder.hostPath)
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 9) {
                 FolderIcon()
-                Text(FolderPolicy.display(folder.hostPath))
+                Text(hostDisplayPath)
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.middle)
