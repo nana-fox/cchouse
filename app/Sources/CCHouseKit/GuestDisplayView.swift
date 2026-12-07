@@ -205,7 +205,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     private func routeHostShortcut(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown,
               Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) else { return false }
-        hostKeyCodes.insert(event.keyCode)
+        claimHostKey(event)
         _ = NSApp.mainMenu?.performKeyEquivalent(with: event)
         return true
     }
@@ -224,11 +224,12 @@ final class GuestDisplayView: VZVirtualMachineView {
             return false
         case ("i", [.command, .shift]):
             // Host IME bar: no transition of this press reaches the guest (its repeats stop at hostKeyCodes).
-            hostKeyCodes.insert(event.keyCode)
+            claimHostKey(event)
             toggleIMEAction()
             return true
         case ("v", .command):
-            // Its repeats go out as plain HID behind it, never re-pushing. The clipboard push holds the input queue: the ⌘ release, V's keyUp and later keys all wait behind V.
+            // Its repeats go out as plain HID behind it, never re-pushing. The clipboard push holds the input queue:
+            // the ⌘ release, V's keyUp and later keys all wait behind V.
             hostKeyCodes.remove(event.keyCode)
             suppressedKeyCodes.remove(event.keyCode)
             pressedHIDKeyCodes.insert(event.keyCode)
@@ -237,6 +238,22 @@ final class GuestDisplayView: VZVirtualMachineView {
         default:
             return false
         }
+    }
+
+    /// A fresh press the host takes. A guest press of the same key still outstanding (its keyUp went to another window,
+    /// or its keyDown is still queued behind an `ime_*` request or a paste) is released first, in queue order, so the
+    /// guest never keeps it stuck down.
+    private func claimHostKey(_ event: NSEvent) {
+        if pressedHIDKeyCodes.remove(event.keyCode) != nil, inputRuntime != nil,
+           let up = NSEvent.keyEvent(with: .keyUp, location: event.locationInWindow, modifierFlags: [],
+                                     timestamp: event.timestamp, windowNumber: event.windowNumber, context: nil,
+                                     characters: event.characters ?? "",
+                                     charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+                                     isARepeat: false, keyCode: event.keyCode) {
+            runQueuedActions(inputQueue.enqueueHIDKeyUp(up))
+        }
+        suppressedKeyCodes.remove(event.keyCode)
+        hostKeyCodes.insert(event.keyCode)
     }
 
     /// A key is owned by exactly one side: hostKeyCodes and pressedHIDKeyCodes never share a key code.

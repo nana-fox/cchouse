@@ -777,6 +777,42 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertFalse(h.view.performKeyEquivalent(with: cgKey(18, .maskCommand)))
     }
 
+    /// Codex P2 (round 5) on #160: a host shortcut taking a key the guest still holds (its keyDown queued behind an
+    /// ime_* request, or its keyUp lost to another window) releases that guest press first, in order.
+    func testHostShortcutRetiresAnOutstandingGuestPressOfTheSameKey() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+
+        // 2-down queued behind an in-flight commit, then ⌘2 claims 2.
+        h.rt.applyIMEState(editable)
+        h.view.insertText("你", replacementRange: none)
+        h.rt.applyIMEState(.inactive)
+        h.view.keyDown(with: cgKey(19))
+        h.view.keyDown(with: cgKey(19, .maskCommand))
+        h.view.keyUp(with: cgKey(19, .maskCommand, down: false))
+        XCTAssertTrue(h.hid.isEmpty, "everything waits behind the commit")
+        h.answer(try XCTUnwrap(h.guestd.imeRequests(1).first))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp], "the queued 2-down is retired, ⌘2 adds nothing")
+        XCTAssertEqual(h.hid.map(\.1), [19, 19])
+
+        // A guest `i` whose keyUp went to another window, then ⇧⌘I claims it.
+        h.view.keyDown(with: cgKey(34))
+        h.view.keyDown(with: cgKey(34, [.maskCommand, .maskShift]))
+        h.view.keyUp(with: cgKey(34, [.maskCommand, .maskShift], down: false))
+        XCTAssertEqual(toggles, 1)
+        XCTAssertEqual(h.hid.dropFirst(2).map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.dropFirst(2).map(\.1), [34, 34])
+
+        // Nothing is left owned: the next plain presses reach the guest down and up.
+        h.view.keyDown(with: cgKey(19))
+        h.view.keyUp(with: cgKey(19, down: false))
+        h.view.keyDown(with: cgKey(34))
+        h.view.keyUp(with: cgKey(34, down: false))
+        XCTAssertEqual(h.hid.dropFirst(4).map(\.0), [.keyDown, .keyUp, .keyDown, .keyUp])
+        XCTAssertEqual(h.hid.dropFirst(4).map(\.1), [19, 19, 34, 34])
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {
