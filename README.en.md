@@ -7,7 +7,7 @@
 Built natively for Apple Silicon Macs (macOS 14+). 100% local — no cloud account, no sign-up, no tracking.
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="cchouse overview showing multiple isolated Claude accounts, quotas, exit IP, and shared folders" width="900">
+  <img src="docs/screenshots/overview.png" alt="cchouse overview with macOS Liquid Glass sidebar, Claude account & quotas, isolated exit IP, and shared project folders" width="900">
 </p>
 
 ---
@@ -28,7 +28,7 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 
 1. **One account, one clean room.** Every account gets its own isolated Linux environment, its own built-in browser, and its own terminal. Switching accounts never mixes cookies, logins, or history.
 2. **Zero IP leaks when using a fixed node.** Bind an account to a fixed residential or proxy node and all traffic stays locked inside it. An explicit disconnect, proxy process exit, or node switch tears down flows within one second. A silent upstream stall can take up to about 23 seconds for the health check to cut connectivity. Traffic never falls back to your Mac’s direct connection.
-3. **100% local, zero cloud strings attached.** Everything runs on your Mac. Your credentials stay in local files on your disk, and each account can only see the exact project folders you choose to share.
+3. **100% local & portable.** Everything runs on your Mac with zero cloud tracking. Export an encrypted backup anytime (fixed-node credentials are automatically encrypted with it) and restore on another Mac via **+** or `⌘⇧R`.
 
 ---
 
@@ -37,14 +37,15 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 ### Step 1 — Prepare the runtime environment (one-time)
 On first launch, **Preparing cchouse** automatically downloads and verifies the locked components, then provisions the system disk offline. Claude Code is prepared in parallel. Each account clones the shared system disk and uses the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
 
-### Step 2 — Create your first account
-Give your account a name (supports English or Chinese) and choose how it connects:
-- **No proxy node yet?** Choose **Use Mac's Network** to try everything right away. You can bind a **Fixed Node** anytime later.
-- **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, or `ss://` link and let cchouse verify it automatically.
+### Step 2 — Create or restore an account
+Click **+** at the bottom of the sidebar (you can create a new account or switch with `⌘⇧R` to restore from an encrypted backup), name your account (English or Chinese), and pick how it connects:
+- **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, `ss://`, or two-hop chain link and let cchouse verify connectivity and exit location. Exporting a fixed-node backup automatically packs its encrypted node credentials too.
+- **No proxy node yet?** Choose **Local Network** to try everything right away, and bind a **Fixed Node** anytime later.
+- **Need an air-gapped workspace?** Choose **Offline** — the VM gets no external network route or DNS.
 
-### Step 3 — Sign in to Claude Code in Terminal & start coding
-1. Open the **Terminal** tab and run `claude`. Claude Code starts from the host’s read-only cache and opens the isolated browser for sign-in. If the guest says the host cache is missing, open **Preferences (偏好设置, `⌘,`)** and click **Download (下载)** in the **Claude Code** row. If the download fails, click **Retry (重试)**. Once the download finishes, run `claude` again in Terminal.
-2. Add a project folder on the **Overview** tab (`~/projects` → `~/share/projects`) to code directly inside your isolated environment.
+### Step 3 — Sign in to Claude & start coding
+1. Open the **Terminal** tab and run `claude` (starts Claude Code from the host’s read-only cache and opens the isolated browser for OAuth sign-in). If only the built-in browser is signed in so far, Overview automatically shows that browser session state until CLI sign-in completes. If the host cache is missing, open **Preferences (`⌘,`)** and click **Download** in the **Claude Code** row.
+2. Add project folders on the **Overview** tab (`~/projects` → `~/share/projects`) to code directly inside your isolated environment. Even when the VM has focus, `⌘1`/`⌘2`/`⌘3` tab switching, `⌘V` paste, and CJK IME work seamlessly.
 
 <p align="center">
   <img src="docs/screenshots/terminal.png" alt="cchouse built-in terminal running Claude Code inside an isolated account" width="900">
@@ -88,7 +89,7 @@ cch claude       # Run Claude Code in the current project folder
 
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
-| **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | Single-window UI (`Overview \| Browser \| Terminal`), VM lifecycle, VirtioFS folder sharing, clipboard & IME bridge |
+| **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | macOS native Liquid Glass single-window UI (`Overview \| Browser \| Terminal`), VM lifecycle, VirtioFS folder sharing, clipboard & IME bridge |
 | **Zero-Direct Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), single `VZFileHandleNetworkDeviceAttachment` NIC, controlled flow teardown |
 | **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
 | **Guest OS** | Debian 13 ARM64 + Chromium | Per-account APFS `clonefile` VM; public base image contains zero proprietary binaries |

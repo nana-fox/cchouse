@@ -47,6 +47,9 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private var size = (cols: 120, rows: 36)
     /// Typed into the next session once it opens. Internal for tests.
     private(set) var pendingInput: Data?
+    #if DEBUG
+    private var previewSeeded = false
+    #endif
 
     lazy var view: TerminalView = {
         let v = TerminalView(frame: NSRect(x: 0, y: 0, width: 900, height: 560),
@@ -64,6 +67,12 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
 
     /// Opens a PTY in `cwd` (guest path) if none is live.
     func ensureOpen(cwd: String?) {
+        #if DEBUG
+        if runtime?.isUIPreviewAccount == true {
+            seedPreviewTranscriptIfNeeded(cwd: cwd)
+            return
+        }
+        #endif
         guard !isLive, !connecting, let runtime, runtime.lifecycleRefusal == nil, let vm = runtime.vm, runtime.vmState == .running else { return }
         connecting = true
         self.cwd = cwd
@@ -228,4 +237,49 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     func kittyClipboardRead(source: TerminalView, location: KittyClipboardLocation, mimeType: String) -> KittyClipboardReadResult? { nil }
     func kittyClipboardWrite(source: TerminalView, location: KittyClipboardLocation, content: KittyClipboardWriteContent) -> KittyClipboardWriteResult { .unsupported }
     func kittyClipboardRequestPermission(source: TerminalView, request: KittyClipboardPermissionRequest) -> KittyClipboardPermissionResult { .deny }
+
+    #if DEBUG
+    private func seedPreviewTranscriptIfNeeded(cwd: String?) {
+        let dir: String
+        if let first = runtime?.config.sharedFolders.first?.guestMount, cwd == nil || cwd == FolderPolicy.guestShareRoot {
+            dir = first
+        } else {
+            dir = cwd ?? FolderPolicy.guestShareRoot + "/web-app"
+        }
+        self.cwd = dir
+        guard !previewSeeded else { return }
+        previewSeeded = true
+        let shortDir = FolderPolicy.guestDisplay(dir)
+        let innerWidth = 57
+        func boxLine(_ plain: String, _ styled: String) -> String {
+            let pad = max(1, innerWidth - 1 - plain.count)
+            return "\u{1b}[38;5;244m│\u{1b}[0m \(styled)\(String(repeating: " ", count: pad))\u{1b}[38;5;244m│\u{1b}[0m\r\n"
+        }
+        let headerPlain = "Claude Code v2.1.334 · work (203.0.113.19 · Tokyo)"
+        let headerStyled = "\u{1b}[1mClaude Code\u{1b}[0m \u{1b}[38;5;245mv2.1.334 · work (203.0.113.19 · Tokyo)\u{1b}[0m"
+        let cwdPlain = "cwd: \(shortDir) · isolated gateway active"
+        let cwdStyled = "\u{1b}[38;5;245mcwd: \(shortDir) · isolated gateway active\u{1b}[0m"
+        let border = String(repeating: "─", count: innerWidth)
+        let lines = [
+            "\u{1b}[38;5;75m\(shortDir)\u{1b}[0m \u{1b}[2m$\u{1b}[0m claude\r\n",
+            "\r\n",
+            "\u{1b}[38;5;244m╭\(border)╮\u{1b}[0m\r\n",
+            boxLine(headerPlain, headerStyled),
+            boxLine(cwdPlain, cwdStyled),
+            "\u{1b}[38;5;244m╰\(border)╯\u{1b}[0m\r\n",
+            "\r\n",
+            "\u{1b}[1m>\u{1b}[0m Refactor the retry loop in api_client.ts and add unit tests\r\n",
+            "\r\n",
+            "\u{1b}[32m●\u{1b}[0m \u{1b}[1mRead\u{1b}[0m src/api_client.ts (142 lines)\r\n",
+            "\u{1b}[32m●\u{1b}[0m \u{1b}[1mUpdate\u{1b}[0m src/api_client.ts (+18, -27)\r\n",
+            "\u{1b}[32m●\u{1b}[0m \u{1b}[1mBash\u{1b}[0m npm test -- api_client.test.ts\r\n",
+            "  \u{1b}[32m✓\u{1b}[0m 4 passed (118ms)\r\n",
+            "\r\n",
+            "Simplified the retry loop with exponential backoff and verified all 4 tests pass.\r\n",
+            "\r\n",
+            "\u{1b}[38;5;75m>\u{1b}[0m ",
+        ]
+        view.feed(text: lines.joined())
+    }
+    #endif
 }

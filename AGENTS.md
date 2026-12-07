@@ -15,6 +15,7 @@ Apple Silicon Mac 多账号 Claude 隔离客户端。
 - 最多三条无文件冲突并行开发线，子任务仅在当前独立任务分支内完成。PR 合并或关闭后立即清理对应 Orca worktree 与分支。
 - 采用主干合流：PR 直接合入 `main`，每次合并保持 `main` 可编译且 CI 绿；不建长期 release 集成分支（紧急补丁确需时可从发布 tag 临时拉分支），版本范围由 GitHub Milestone 管理。
 - Bug 先红后绿。UI 按[规格](docs/ux/README.md)先确认设计再实现，并更新 L2 矩阵 golden；凡改动界面或交互的 PR 须同步刷新受影响的 L3 渲染截图与预览页并核验，不再延迟到发版前；冻结项经作者批准。
+- 文档与官网同步：凡新增、修改或删除用户可见功能、交互路径、界面外观、网络/安全边界或支持的平台能力且与对外文档不一致时，须同步检查并更新 `README.md`、`README.en.md`、`docs/screenshots/{overview,terminal}.png`（可用 `scripts/capture-showcase.sh` 重拍）及官网仓 `cchouse-service` 文案与视觉素材，不在发版后再补。
 - 常规改动：按当前 PR SHA 做一次合前独立审查，编译零警告、`scripts/privacy-audit.sh` 零发现、CI 绿即可合并关单。
 - 改动核心底线模块（网络隔离、凭据存储、数据布局、VM 状态机、发布与门禁脚本）时，另需跨模型复审，合并后由另一位按实际合并 SHA 验收，注明真机、真组件或替身再关单；拆成多个 PR 的大单，验收集中到最后一个 PR。P0/P1 修复后只复核受影响部分。
 - 发版：版本号、清单与文档可随最后一个 PR 一起改，不必单独提封板 PR。`main` 的 `push` CI 全绿后再走 `scripts/release.sh`，按[发布手册](docs/releases/README.md)验收最终 DMG。

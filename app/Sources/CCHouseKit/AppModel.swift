@@ -293,10 +293,10 @@ final class AppModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
         isUIPreviewMode = true
-        if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
+        if let primary = runtimes.first(where: { $0.id.rawValue == "cc01" || $0.id.rawValue == "work" }) {
             let status = ClaudeStatus(
                 loggedIn: true,
-                email: "cc01@example.com",
+                email: "alex@example.com",
                 plan: "Max",
                 rate5hPct: 28,
                 rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
@@ -305,9 +305,9 @@ final class AppModel: ObservableObject {
                 source: "preview",
                 fetchedAt: Date()
             )
-            cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
+            primary.applyUIPreviewState(mode: .fixedNode, claude: status)
         }
-        if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
+        if let local = runtimes.first(where: { $0.id.rawValue == "local" || $0.id.rawValue == "sandbox" }) {
             local.applyUIPreviewState(mode: .hostDirect, claude: nil)
         }
         if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {

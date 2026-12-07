@@ -1293,6 +1293,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guiReady = true
         bootText = nil
         guestStartup = .ready
+        externalSessions = mode == .fixedNode ? 1 : 0
         if let claude {
             self.claude = claude
         }

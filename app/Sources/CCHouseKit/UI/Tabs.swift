@@ -499,7 +499,13 @@ struct FolderRow: View {
                         .strokeBorder(Palette.hairline, lineWidth: 0.5))
                     .fixedSize()
                 if !FileManager.default.fileExists(atPath: folder.hostPath) {
+                    #if DEBUG
+                    if !model.isUIPreviewMode {
+                        Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
+                    }
+                    #else
                     Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
+                    #endif
                 } else if let issue = rt.folderIssues[folder.id] {
                     Text("需重新授权").font(.system(size: 11)).foregroundStyle(Palette.red).help(issue).fixedSize()
                 }

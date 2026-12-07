@@ -7,7 +7,7 @@
 专为 M 系列芯片 Mac（M1 / M2 / M3 / M4，macOS 14+）打造。纯本地运行，免费开源，不用注册，不上传任何数据。
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="cchouse 主界面：多账号状态、Claude 额度、独立 IP 与共享项目文件夹" width="900">
+  <img src="docs/screenshots/overview.png" alt="cchouse 主界面：macOS Liquid Glass 侧边栏、Claude 账号与额度、独立节点出口 IP 与共享项目文件夹" width="900">
 </p>
 
 ---
@@ -39,14 +39,15 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ### 第 1 步：准备运行环境（仅第一次）
 第一次打开 **cchouse**，主页面显示 **正在准备 cchouse**，自动下载并校验清单内的组件，在本机离线装盘，并行准备 Claude Code。所有账号从公共盘克隆，使用宿主 Claude Code 只读缓存。准备期间等进度完成即可。如果下载中断，可在同一页面重试。
 
-### 第 2 步：新建账号
-给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
-- **没有代理节点？** 直接选 **先用本机网络**，立刻就能用上全部功能；以后有了节点随时可以一键绑定。
-- **有独立代理节点？** 选 **绑定固定节点（更安全）**，把你的节点链接（`vless://`、`trojan://`、`ss://`、`socks5://`）粘进去即可。软件会自动检测网络是否通畅、会不会漏本机 IP。
+### 第 2 步：新建或恢复账号
+点侧边栏底部的 **+**（可在同一弹窗内新建账号，或通过 `⌘⇧R` 切换到从加密备份恢复），给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
+- **有独立代理节点？** 选 **绑定固定节点（更安全）**，粘入节点链接（`vless://`、`trojan://`、`ss://`、`socks5://` 或两跳链路），软件会自动验证连通性与出口位置；导出账号备份时固定节点凭据也会自动一并加密打包。
+- **没有代理节点？** 先选 **本机网络**，立刻就能用上全部功能；以后有了节点随时可以一键升级为固定节点。
+- **仅作隔离备份或暂不联网？** 选 **离线**，客机不配置外网通道与 DNS。
 
-### 第 3 步：在终端登录 Claude Code，开始写代码
-1. 打开 **终端** 标签页，输入 `claude` 回车。Claude Code 从宿主只读缓存启动，并在内置隔离浏览器中打开授权页面。如果客机提示宿主尚未准备好 Claude Code，请打开 **偏好设置（`⌘,`）**，在 **Claude Code** 一行点 **下载**。如果下载失败，点 **重试**。下载完成后回到终端再运行 `claude`。
-2. 在 **概览** 页点 **项目文件夹 → 添加**，选你要写代码的本机项目文件夹，即可在终端里直接读写。
+### 第 3 步：登录 Claude，开始写代码
+1. 打开 **终端** 标签页输入 `claude` 回车（从宿主只读缓存启动并拉起内置浏览器授权）；如果暂时只登录了内置浏览器、还没登录 Claude Code CLI，概览页也会自动显示「已在浏览器登录」。若客机提示缺少 Claude Code，可按 `⌘,` 打开 **偏好设置**，在 **Claude Code** 一行点 **下载**。
+2. 在 **概览** 页点 **项目文件夹 → + 添加**，选要授权的项目文件夹，即可在终端里读写；切换到客机窗口时仍可用 `⌘1` / `⌘2` / `⌘3` 切页、用 `⌘V` 粘贴及直接输入中文。
 
 <p align="center">
   <img src="docs/screenshots/terminal.png" alt="cchouse 内置终端运行 Claude Code" width="900">
@@ -66,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 1. **彻底不串号**：工作号、个人号、备用号同时开，每个账号都在独立小环境里，浏览器登录态和终端完全隔离。
 2. **断线不漏真实 IP**：绑定固定节点后，显式断网、代理进程退出或换节点会在 1 秒内撤流。上游静默卡死由健康探测触发断网，最长约 23 秒。整个过程绝不回退到本机直连。
 3. **不碰你电脑里的其他文件**：你只授权哪几个项目文件夹，Claude 就只能看到哪几个，电脑上的个人文档、相册完全看不到。
-4. **纯本地运行**：没有云端服务器，没有订阅费，你的账号和节点信息只存在自己电脑上。
+4. **纯本地运行与加密迁移**：没有云端服务器，没有统计追踪；设口令即可将账号与固定节点凭据一并加密导出备份，在新 Mac 点 **+** 或按 `⌘⇧R` 即可一键恢复（备份节点不可用时自动保留安全态并在恢复后重新绑定）。
 
 ---
 
@@ -94,7 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 
 | 模块 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | 单窗口一体化界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
+| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | macOS 原生 Liquid Glass 单窗口界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
 | **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、受控撤流 |
 | **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
 | **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公共运行环境不含任何专有软件或凭据 |

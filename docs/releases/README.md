@@ -19,7 +19,7 @@
 | light | 从最终 DMG 启动真实 App，验证空目录冷启与布局 2 拒启 | 取决于组件下载速度 |
 | heavy | 运行上述实测，加实体 Mac 的三网络模式 L2 | 取决于组件下载与 L2 用时 |
 
-验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。网络或节点改动另跑真实节点 L1。 [用户 README](../../README.md)
+验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官网仓 `cchouse-service`，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。 [用户 README](../../README.md)
 
 ## 启动与提交证据
 
