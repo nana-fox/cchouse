@@ -531,6 +531,110 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertEqual(target.fired.count, 3)
     }
 
+    // MARK: Guest ⌘ shortcuts reaching keyDown (Issue #158)
+
+    /// Native ⌘ key events as a real VM view's key monitor delivers them: straight to keyDown / keyUp.
+    private func cmdKey(_ code: CGKeyCode, shift: Bool = false, down: Bool = true, repeat isARepeat: Bool = false) -> NSEvent {
+        let cg = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        cg.flags = shift ? [.maskCommand, .maskShift] : .maskCommand
+        if isARepeat { cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        return NSEvent(cgEvent: cg)!
+    }
+
+    func testShiftCommandIOnKeyDownTogglesTheIMEBarAndNeverReachesTheGuest() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+        h.view.keyDown(with: cmdKey(34, shift: true))
+        h.view.keyDown(with: cmdKey(34, shift: true, repeat: true))
+        h.view.keyUp(with: cmdKey(34, shift: true, down: false))
+        XCTAssertEqual(toggles, 1, "auto-repeat does not toggle again")
+        XCTAssertTrue(h.hid.isEmpty, "no I transition reaches the guest")
+    }
+
+    func testCommandVOnKeyDownPushesTheClipboardBeforeThePaste() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { rt, done in
+            XCTAssertTrue(rt === h.rt)
+            XCTAssertTrue(h.hid.isEmpty, "the push starts before the guest sees V")
+            pushes.append(done)
+        }
+        h.view.keyDown(with: cmdKey(9))
+        XCTAssertEqual(pushes.count, 1)
+        XCTAssertTrue(h.hid.isEmpty)
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown])
+        // Held: repeats go out as HID without another push.
+        h.view.keyDown(with: cmdKey(9, repeat: true))
+        XCTAssertEqual(pushes.count, 1)
+        h.view.keyUp(with: cmdKey(9, down: false))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp])
+        XCTAssertEqual(Set(h.hid.map(\.1)), [9])
+    }
+
+    func testCommandVReleasedBeforeThePushLandsStillReachesTheGuestDownThenUp() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        h.view.keyDown(with: cmdKey(9, repeat: true))
+        h.view.keyUp(with: cmdKey(9, down: false))
+        // A second quick press while the push is still in flight is folded into the waiting paste.
+        h.view.keyDown(with: cmdKey(9))
+        h.view.keyUp(with: cmdKey(9, down: false))
+        XCTAssertEqual(pushes.count, 1)
+        XCTAssertTrue(h.hid.isEmpty, "nothing overtakes the clipboard push")
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp], "never inverted, never stuck down")
+        XCTAssertEqual(h.hid.map(\.1), [9, 9])
+        // The next press pushes again.
+        h.view.keyDown(with: cmdKey(9))
+        XCTAssertEqual(pushes.count, 2)
+    }
+
+    func testCommandVDropsThePasteWhenFocusLeftBeforeThePushLanded() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        _ = h.view.resignFirstResponder()
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertTrue(h.hid.isEmpty, "a stale paste is not injected after focus left")
+        // The rest of that held press stays off the guest too: no repeat, no orphan keyUp, no new push.
+        h.view.keyDown(with: cmdKey(9, repeat: true))
+        h.view.keyUp(with: cmdKey(9, down: false))
+        XCTAssertTrue(h.hid.isEmpty)
+        XCTAssertEqual(pushes.count, 1)
+    }
+
+    func testCommandLOnKeyDownMovesTheAnchorAndReachesTheGuest() throws {
+        let h = try makeHarness()
+        let before = h.view.caretInvalidations
+        h.view.keyDown(with: cmdKey(37))
+        h.view.keyUp(with: cmdKey(37, down: false))
+        XCTAssertEqual(h.view.caretAnchor, NSRect(x: 160, y: 752, width: 2, height: 20))
+        XCTAssertEqual(h.view.caretInvalidations, before + 1)
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [37, 37])
+    }
+
+    func testCommandKeyOnKeyDownEndsTheCompositionBeforeReachingTheGuest() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.keyDown(with: cmdKey(0)) // ⌘A
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertTrue(h.hid.isEmpty, "⌘A waits behind the reset")
+        h.answer(try XCTUnwrap(reset.first))
+        h.view.keyUp(with: cmdKey(0, down: false))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [0, 0])
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {

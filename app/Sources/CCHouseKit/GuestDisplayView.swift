@@ -58,6 +58,12 @@ final class GuestDisplayView: VZVirtualMachineView {
     var inputRuntimeOverride: AccountRuntime?
     /// Tests only: receives the HID events that would otherwise go to the VM.
     var hidEventSink: ((NSEvent) -> Void)?
+    /// Pushes the host clipboard to the guest, then calls back (tests stand in for AppModel and the vsock round trip).
+    var pushClipboard: (AccountRuntime, @escaping () -> Void) -> Void = { rt, done in
+        if let model = AppModel.shared { model.pushHostClipboard(to: rt, completion: done) } else { done() }
+    }
+    /// Opens / closes the native IME bar (tests count the calls).
+    var toggleIMEAction: () -> Void = { AppModel.shared?.toggleIME() }
     /// How often the candidate-window position was invalidated (tests observe it).
     private(set) var caretInvalidations = 0
 
@@ -85,6 +91,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         suppressedKeyCodes.removeAll()
         pressedHIDKeyCodes.removeAll()
         heldHIDKeys.removeAll()
+        pendingPaste = nil
     }
 
     // Real input in this view is the user gesture that re-enables host→guest clipboard sync after a
@@ -107,6 +114,9 @@ final class GuestDisplayView: VZVirtualMachineView {
     private var pressedHIDKeyCodes: Set<UInt16> = []
     /// keyDowns already sent as HID whose keyUp has not been sent yet.
     private var heldHIDKeys: [UInt16: NSEvent] = [:]
+    /// ⌘V waiting for the host clipboard push: its keyDown goes to the guest once the push lands, and a keyUp that
+    /// arrives first waits behind it so the guest never sees V released before it was pressed (or stuck down).
+    private var pendingPaste: (down: NSEvent, up: NSEvent?)?
     private var lastCapsLockOn = false
     private var lastIMEState = GuestIMEState.inactive
 
@@ -142,6 +152,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         guard let rt = inputRuntime else { return }
         noteGesture()
         let flags = event.modifierFlags
+        if flags.contains(.command), handleGuestCommandKey(event, runtime: rt) { return }
         let wasMarked = hasMarkedText()
         if GuestIME.shouldBypassIME(hasMarkedText: wasMarked, hasCommand: flags.contains(.command), hasControl: flags.contains(.control))
             || !GuestIME.shouldUseIMEForCurrentState(imeState: rt.imeState, hasMarkedText: wasMarked) {
@@ -180,6 +191,49 @@ final class GuestDisplayView: VZVirtualMachineView {
         return true
     }
 
+    /// The guest ⌘ shortcuts that need host work first. They arrive here, not in performKeyEquivalent, because a real
+    /// VM view's key monitor hands ⌘ keys straight to keyDown. Returns true when the key is handled (or held back);
+    /// false sends it on as HID (⌘C/L/T/W/R/A/Z/F… → guest Ctrl via xkb altwin:ctrl_win).
+    private func handleGuestCommandKey(_ event: NSEvent, runtime rt: AccountRuntime) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if hasMarkedText() { discardComposition() }
+        switch (key, mods) {
+        case ("l", .command):
+            // Chromium focuses the address bar; the candidate window follows it until the guest reports a caret.
+            setCaretAnchor(NSRect(x: min(160, bounds.width / 4), y: max(0, bounds.height - 48), width: 2, height: 20))
+            return false
+        case ("i", [.command, .shift]):
+            // Host IME bar: neither transition of I reaches the guest, and auto-repeat does not flicker the bar.
+            suppressedKeyCodes.insert(event.keyCode)
+            if !event.isARepeat { toggleIMEAction() }
+            return true
+        case ("v", .command):
+            if pendingPaste != nil {
+                // Repeat (or a second press) while the push is in flight: the one paste already waiting is enough.
+                return true
+            }
+            if event.isARepeat {
+                // Held after the paste went out: the guest repeats it like a native paste; never re-push per repeat.
+                if pressedHIDKeyCodes.contains(event.keyCode) { return false }
+                suppressedKeyCodes.insert(event.keyCode) // the paste was dropped (focus left): keep its keyUp too
+                return true
+            }
+            pendingPaste = (event, nil)
+            let epoch = inputEpoch
+            pushClipboard(rt) { [weak self] in
+                guard let self, self.inputEpoch == epoch, self.inputRuntime === rt,
+                      let paste = self.pendingPaste, paste.down === event else { return }
+                self.pendingPaste = nil
+                self.forwardHIDKeyDown(paste.down)
+                if let up = paste.up { self.keyUp(with: up) }
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     private func forwardHIDKeyDown(_ event: NSEvent) {
         suppressedKeyCodes.remove(event.keyCode)
         pressedHIDKeyCodes.insert(event.keyCode)
@@ -188,6 +242,11 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     override func keyUp(with event: NSEvent) {
         guard inputRuntime != nil else { return }
+        if let paste = pendingPaste, paste.down.keyCode == event.keyCode {
+            // Released before the clipboard push landed: sent right after the paste's keyDown.
+            if paste.up == nil { pendingPaste?.up = event }
+            return
+        }
         if pressedHIDKeyCodes.remove(event.keyCode) != nil {
             // The guest saw this key go down: its release must follow, even if the input method ate later repeats.
             suppressedKeyCodes.remove(event.keyCode)
@@ -406,31 +465,11 @@ final class GuestDisplayView: VZVirtualMachineView {
         guard isFocused, event.type == .keyDown, event.modifierFlags.contains(.command) else {
             return super.performKeyEquivalent(with: event)
         }
-        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        let shift = event.modifierFlags.contains(.shift)
-        if Self.isHostShortcut(key: key, modifiers: event.modifierFlags) {
+        if Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) {
             return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复账号
         }
-        guard let runtime = inputRuntime else { return false }
-        noteGesture()
-        if hasMarkedText() { discardComposition() }
-        if key == "l" && !shift {
-            // Chromium focuses the address bar; the candidate window follows it until the guest reports a caret.
-            setCaretAnchor(NSRect(x: min(160, bounds.width / 4), y: max(0, bounds.height - 48), width: 2, height: 20))
-        }
-        if shift && key == "i" {
-            AppModel.shared?.toggleIME()
-            return true
-        }
-        if key == "v" && !shift, let model = AppModel.shared {
-            let epoch = inputEpoch
-            model.pushHostClipboard(to: runtime) { [weak self] in
-                guard let self, self.inputEpoch == epoch else { return }
-                self.keyDown(with: event)
-            }
-            return true
-        }
-        keyDown(with: event) // ⌘C/L/T/W/R/A/Z/F… → guest (Ctrl via xkb altwin:ctrl_win)
+        guard inputRuntime != nil else { return false }
+        keyDown(with: event) // one path for every guest ⌘ key, whichever way AppKit delivered it
         return true
     }
 
