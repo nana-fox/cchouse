@@ -44,6 +44,10 @@ got_sha="$(/usr/bin/plutil -extract CCHGitCommit raw "$APP/Contents/Info.plist" 
   echo "capture-showcase: stale app bundle ($got_sha != $want_sha); rerun without --no-build" >&2
   exit 1
 }
+python3 -I -c 'import sys; sys.exit(0 if b"cch-ui-preview-fixture" in open(sys.argv[1], "rb").read() else 1)' "$BIN" || {
+  echo "capture-showcase: $BIN lacks Debug UI preview support; rerun without --no-build" >&2
+  exit 1
+}
 
 raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-showcase.XXXXXX")"
 chmod 0700 "$raw_home"
@@ -73,7 +77,6 @@ from pathlib import Path
 
 home = Path(sys.argv[1])
 root = Path(sys.argv[2])
-st = os.stat(root)
 now_iso = "2026-12-07T09:10:00Z"
 
 marker = home / ".cch-ui-preview-fixture"
@@ -114,8 +117,14 @@ accounts_dir = home / "accounts"
 accounts_dir.mkdir(parents=True, exist_ok=True)
 os.chmod(accounts_dir, 0o700)
 
-# Synthetic home paths only render as ~/projects/... via FolderPolicy, never exposing OS username.
-host_home = Path.home()
+# Real temporary directories under HOME_DIR (Tabs maps demo-projects/<name> to ~/projects/<name> in preview).
+demo_web = home / "demo-projects" / "web-app"
+demo_api = home / "demo-projects" / "api-server"
+demo_web.mkdir(parents=True, exist_ok=True)
+demo_api.mkdir(parents=True, exist_ok=True)
+st_web = os.stat(demo_web)
+st_api = os.stat(demo_api)
+
 accounts = [
     {
         "id": "work",
@@ -140,19 +149,19 @@ accounts = [
         "shared_folders": [
             {
                 "id": "f1",
-                "host_path": str(host_home / "projects" / "web-app"),
+                "host_path": str(demo_web),
                 "guest_mount": "/home/claude/share/web-app",
                 "read_only": False,
-                "host_dev": st.st_dev,
-                "host_ino": st.st_ino,
+                "host_dev": st_web.st_dev,
+                "host_ino": st_web.st_ino,
             },
             {
                 "id": "f2",
-                "host_path": str(host_home / "projects" / "api-server"),
+                "host_path": str(demo_api),
                 "guest_mount": "/home/claude/share/api-server",
                 "read_only": False,
-                "host_dev": st.st_dev,
-                "host_ino": st.st_ino,
+                "host_dev": st_api.st_dev,
+                "host_ino": st_api.st_ino,
             },
         ],
         "clipboard_sync": True,
@@ -238,6 +247,7 @@ capture_and_frame() {
   env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE \
     CCHOUSE_HOME="$HOME_DIR" \
     CCH_UI_PREVIEW=1 \
+    CCH_PREVIEW_SHOWCASE=1 \
     CCH_PREVIEW_APPEARANCE=light \
     CCH_PREVIEW_ACCOUNT=work \
     CCH_PREVIEW_TAB="$tab" \

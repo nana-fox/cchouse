@@ -41,7 +41,7 @@ On first launch, **Preparing cchouse** automatically downloads and verifies the 
 Click **+** at the bottom of the sidebar (you can create a new account or switch with `⌘⇧R` to restore from an encrypted backup), name your account (English or Chinese), and pick how it connects:
 - **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, `ss://`, or two-hop chain link and let cchouse verify connectivity and exit location. Exporting a fixed-node backup automatically packs its encrypted node credentials too.
 - **No proxy node yet?** Choose **Local Network** to try everything right away, and bind a **Fixed Node** anytime later.
-- **Need an air-gapped workspace?** Choose **Offline** — the VM gets no external network route or DNS.
+- **Need an air-gapped workspace?** Choose **Offline** — the VM NIC stays attached to a paused isolated gateway that blocks all outbound traffic and DNS resolution.
 
 ### Step 3 — Sign in to Claude & start coding
 1. Open the **Terminal** tab and run `claude` (starts Claude Code from the host’s read-only cache and opens the isolated browser for OAuth sign-in). If only the built-in browser is signed in so far, Overview automatically shows that browser session state until CLI sign-in completes. If the host cache is missing, open **Preferences (`⌘,`)** and click **Download** in the **Claude Code** row.

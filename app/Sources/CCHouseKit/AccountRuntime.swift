@@ -1285,7 +1285,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     #if DEBUG
     private(set) var isUIPreviewAccount = false
 
-    func applyUIPreviewState(mode: NetworkMode, claude: ClaudeStatus?) {
+    func applyUIPreviewState(mode: NetworkMode, claude: ClaudeStatus?, externalSessions: Int = 0) {
         isUIPreviewAccount = true
         vmState = .running
         bootedMode = mode
@@ -1293,7 +1293,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guiReady = true
         bootText = nil
         guestStartup = .ready
-        externalSessions = mode == .fixedNode ? 1 : 0
+        self.externalSessions = externalSessions
         if let claude {
             self.claude = claude
         }
