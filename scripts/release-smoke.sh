@@ -165,7 +165,6 @@ def has_data_root_markers(anc: Path) -> bool:
 def is_protected_data_root(resolved: Path) -> bool:
     work_res = work.resolve(strict=False)
     skip_paths = {Path("/"), Path.home().resolve(strict=False), work_res, *work_res.parents}
-    skip_lowers = {str(p).lower().rstrip("/") or "/" for p in skip_paths}
     skip_inodes = set()
     for p in skip_paths:
         ident = dir_identity(p)
@@ -202,7 +201,7 @@ def is_protected_data_root(resolved: Path) -> bool:
         anc_ident = dir_identity(anc)
         if anc_ident is not None and anc_ident in protected_inodes:
             return True
-        if anc_low in skip_lowers or (anc_ident is not None and anc_ident in skip_inodes):
+        if anc in skip_paths or (anc_ident is not None and anc_ident in skip_inodes):
             continue
         if has_data_root_markers(anc):
             return True
