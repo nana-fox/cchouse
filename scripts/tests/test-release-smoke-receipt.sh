@@ -179,6 +179,36 @@ chmod 700 "$payload_parent" "$payload_parent/sha256"
 printf '2\n' >"$payload_parent/sha256/layout-version"
 expect_fail env CCH_RELEASE_CALLER_HOME="$payload_parent/sha256" CCH_RELEASE_DL_CACHE="$payload_parent" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-payload-protected.json
 [ "$(ls -A "$payload_parent/sha256")" = "layout-version" ]
+# Case-variant APFS inode alias and unrelated-name legacy cchouse-cli root (front.env + <acct>/instance.env) must be refused intact.
+case_home="$work/case-home"
+legacy_as="$case_home/Library/Application Support/cchouse"
+mkdir -p "$legacy_as/acct"
+chmod 700 "$case_home" "$case_home/Library" "$case_home/Library/Application Support" "$legacy_as" "$legacy_as/acct"
+printf 'front=vless://example\n' >"$legacy_as/front.env"
+printf 'port=1080\n' >"$legacy_as/acct/instance.env"
+expect_fail env HOME="$case_home" CCH_RELEASE_CALLER_HOME="$legacy_as" CCH_RELEASE_DL_CACHE="$case_home/Library/Application Support/CCHOUSE/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-case-alias.json
+[ ! -e "$legacy_as/dl" ] || { echo "legacy_as dl leaked" >&2; exit 1; }
+custom_case="$work/customcaseroot"
+mkdir -p "$custom_case"
+chmod 700 "$custom_case"
+expect_fail env CCH_RELEASE_CALLER_HOME="$custom_case" CCH_RELEASE_DL_CACHE="$work/CUSTOMCASEROOT/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-custom-case.json
+[ ! -e "$custom_case/dl" ] || { echo "custom_case dl leaked" >&2; exit 1; }
+legacy_unnamed="$work/legacy-unnamed"
+mkdir -p "$legacy_unnamed/acct"
+chmod 700 "$legacy_unnamed" "$legacy_unnamed/acct"
+printf 'front=vless://example\n' >"$legacy_unnamed/front.env"
+printf 'port=1080\n' >"$legacy_unnamed/acct/instance.env"
+expect_fail env CCH_RELEASE_DL_CACHE="$legacy_unnamed" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-legacy-root.json
+expect_fail env CCH_RELEASE_DL_CACHE="$legacy_unnamed/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-legacy-child.json
+[ ! -e "$legacy_unnamed/sha256" ] || { echo "legacy_unnamed sha256 leaked" >&2; exit 1; }
+[ ! -e "$legacy_unnamed/dl" ] || { echo "legacy_unnamed dl leaked" >&2; exit 1; }
+# Also test unrelated legacy root with ONLY <acct>/instance.env (no front.env).
+legacy_inst="$work/legacy-inst-only"
+mkdir -p "$legacy_inst/acct"
+chmod 700 "$legacy_inst" "$legacy_inst/acct"
+printf 'port=1080\n' >"$legacy_inst/acct/instance.env"
+expect_fail env CCH_RELEASE_DL_CACHE="$legacy_inst/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-legacy-inst.json
+[ ! -e "$legacy_inst/dl" ] || { echo "legacy_inst dl leaked" >&2; exit 1; }
 sym_target="$work/sym-target"
 mkdir -p "$sym_target"
 chmod 755 "$sym_target"

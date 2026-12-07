@@ -72,7 +72,7 @@ pin = json.loads(sys.argv[3])
 manifest = json.loads((app / "Contents/Resources/runtime-manifest.json").read_bytes())
 binary = (app / "Contents/MacOS/cchouse").resolve()
 
-REFUSED_ROOTS = ("Application Support/cchouse", "cchouse-cli")
+REFUSED_ROOTS = ("application support/cchouse", "cchouse-cli")
 HEX64 = re.compile(r"^[a-f0-9]{64}$")
 cancelled = False
 cancel_code = 0
@@ -127,9 +127,50 @@ def ensure_strict_dir(path: Path) -> bool:
     return strict_user_dir(path)
 
 
+def dir_identity(path: Path):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def has_data_root_markers(anc: Path) -> bool:
+    if (
+        os.path.lexists(anc / "layout-version")
+        or os.path.lexists(anc / "front.env")
+        or os.path.lexists(anc / "instance.env")
+        or (anc / "accounts").is_dir()
+        or (anc / "secrets").is_dir()
+        or (anc / "base" / "manifest.json").is_file()
+    ):
+        return True
+    try:
+        st = os.lstat(anc)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        with os.scandir(anc) as it:
+            for entry in it:
+                try:
+                    if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                        if os.path.lexists(Path(entry.path) / "instance.env"):
+                            return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
 def is_protected_data_root(resolved: Path) -> bool:
     work_res = work.resolve(strict=False)
-    skip_ancestors = {Path("/"), Path.home().resolve(strict=False), work_res, *work_res.parents}
+    skip_paths = {Path("/"), Path.home().resolve(strict=False), work_res, *work_res.parents}
+    skip_lowers = {str(p).lower().rstrip("/") or "/" for p in skip_paths}
+    skip_inodes = set()
+    for p in skip_paths:
+        ident = dir_identity(p)
+        if ident is not None:
+            skip_inodes.add(ident)
     protected_roots = [
         (Path.home() / "Library" / "Application Support" / "cchouse").resolve(strict=False),
         (Path.home() / "Library" / "Application Support" / "cchouse-dev").resolve(strict=False),
@@ -139,23 +180,31 @@ def is_protected_data_root(resolved: Path) -> bool:
         if not val:
             continue
         p = Path(val).resolve(strict=False)
+        p_ident = dir_identity(p)
         if env_key == "CCHOUSE_HOME" and (p == work_res or work_res in p.parents):
             continue
+        if env_key == "CCHOUSE_HOME" and p_ident is not None and p_ident == dir_identity(work_res):
+            continue
         protected_roots.append(p)
+    protected_lowers = {str(p).lower().rstrip("/") for p in protected_roots}
+    protected_inodes = set()
+    for p in protected_roots:
+        ident = dir_identity(p)
+        if ident is not None:
+            protected_inodes.add(ident)
     target = resolved.resolve(strict=False)
     for anc in (target, *target.parents):
-        if any(bad in str(anc) for bad in REFUSED_ROOTS):
+        anc_low = str(anc).lower().rstrip("/") or "/"
+        if any(bad in anc_low for bad in REFUSED_ROOTS):
             return True
-        if any(anc == root or root in anc.parents for root in protected_roots):
+        if any(anc_low == r or anc_low.startswith(r + "/") for r in protected_lowers):
             return True
-        if anc in skip_ancestors:
+        anc_ident = dir_identity(anc)
+        if anc_ident is not None and anc_ident in protected_inodes:
+            return True
+        if anc_low in skip_lowers or (anc_ident is not None and anc_ident in skip_inodes):
             continue
-        if (
-            os.path.lexists(anc / "layout-version")
-            or (anc / "accounts").is_dir()
-            or (anc / "secrets").is_dir()
-            or (anc / "base" / "manifest.json").is_file()
-        ):
+        if has_data_root_markers(anc):
             return True
     return False
 
@@ -165,7 +214,7 @@ def resolve_dl_cache():
     if raw in ("off", "none"):
         return None, False, None
     if raw:
-        if any(bad in raw for bad in REFUSED_ROOTS):
+        if any(bad in raw.lower() for bad in REFUSED_ROOTS):
             sys.exit("release-smoke: refusing CCH_RELEASE_DL_CACHE inside cchouse data directory")
         path = Path(raw)
         if os.path.lexists(path) and path.is_symlink():
