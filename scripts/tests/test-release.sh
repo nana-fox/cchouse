@@ -335,13 +335,29 @@ esac
 while [ "$1" != --target-dir ]; do shift; done
 target="$2"
 [ ! -e "$target" ]
+case "$platform" in
+  aarch64-apple-darwin) [[ "$target" == */target/host ]] || exit 1; sleep 0.15 ;;
+  aarch64-unknown-linux-musl) [[ "$target" == */target/linux ]] || exit 1 ;;
+esac
 artifacts="$target/$platform/release"
 mkdir -p "$artifacts"
+if [ -n "${CARGO_CHILD_PID_FILE:-}" ]; then
+  sleep 60 &
+  printf '%s\n' "$!" >>"$CARGO_CHILD_PID_FILE"
+  wait
+  exit 0
+fi
 if [ "$platform" = aarch64-apple-darwin ]; then
+  if [ "$CASE" = host-slow-guest-fail ]; then
+    trap 'exit 143' TERM
+    sleep 10
+    exit 0
+  fi
   touch "$artifacts/libcch_gateway.a" "$artifacts/cch-nethelper"
   chmod +x "$artifacts/cch-nethelper"
   echo built-rust
 else
+  if [ "$CASE" = guest-rust-fails ] || [ "$CASE" = host-slow-guest-fail ]; then echo "guest-rust-build-failed" >&2; exit 1; fi
   [ "$CCH_GUESTD_BUILD" = "$EXPECTED_GUEST_BUILD" ]
   [[ "$CARGO_ENCODED_RUSTFLAGS" == *"-Clinker=rust-lld"* && "$CARGO_ENCODED_RUSTFLAGS" == *"=/src"* ]] || exit 1
   [[ "$*" == *"--package cch-guestd --bins"* ]] || exit 1
@@ -462,6 +478,7 @@ echo "PASS packaged runtime smoke"
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_SMOKE_RECEIPT=json.dumps(smoke),
+                   MOCK_M1_RESULT=json.dumps(data), MOCK_M1_REPORT=report or "",
                    EXPECTED_GUEST_BUILD=commit)
         env.pop("CCH_ALLOW_ADHOC", None)
         env.update(overrides)
@@ -726,6 +743,7 @@ echo "PASS packaged runtime smoke"
     assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS packaged runtime smoke"
     reviewed, _, _, remote = run("review", publish=True, wait_for_m1=True)
     assert reviewed.returncode == 0 and remote["public"] and "Waiting for heavy evidence" in reviewed.stderr, (reviewed, remote)
+    assert "Evidence dir " in reviewed.stdout and "SHA-256 " in reviewed.stdout, reviewed.stdout
     late, _, _, remote = run("late-evidence", publish=True)
     assert late.returncode == 0 and remote["public"], late
     for case in ("light-wrong-pin", "light-missing-scenario", "light-wrong-dmg", "light-duplicate"):
@@ -741,6 +759,113 @@ echo "PASS packaged runtime smoke"
     override, output, _, _ = run("light-override", extra_flags=("--tier", "light", "--reason", "display-only change"))
     assert override.returncode == 0, override
     assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
+    assert run("guest-rust-fails", publish=True)[0].returncode != 0
+    t0 = time.monotonic()
+    fast_guest = run("host-slow-guest-fail", publish=True)[0]
+    assert fast_guest.returncode != 0 and time.monotonic() - t0 < 5.0, fast_guest
+    empty_ps = root / "empty-ps"
+    empty_ps.mkdir()
+    (empty_ps / "ps").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (empty_ps / "ps").chmod(0o755)
+    slow_ps = root / "slow-ps"
+    slow_ps.mkdir()
+    (slow_ps / "ps").write_text("#!/usr/bin/env bash\nsleep 5\nexec /bin/ps \"$@\"\n")
+    (slow_ps / "ps").chmod(0o755)
+    for ps_dir in (empty_ps, slow_ps):
+        t0 = time.monotonic()
+        res = run(f"host-slow-guest-fail-{ps_dir.name}", publish=True,
+                  CASE="host-slow-guest-fail",
+                  PATH=f"{ps_dir}:{root}/tools:{os.environ['PATH']}")[0]
+        assert res.returncode != 0 and time.monotonic() - t0 < 4.0, (ps_dir.name, res)
+    # SIGTERM during parallel Rust build reaps grandchild cargo descendants promptly even with slow ps.
+    term_pid_file = root / "cargo-children.pids"
+    term_out = root / "cargo-term-out"
+    term_notes = root / "notes.md"
+    term_proof = root / "proof"
+    term_notes.write_text("release notes\n")
+    term_proof.mkdir(exist_ok=True, mode=0o700)
+    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString=tag[1:])))
+    term_env = dict(os.environ, PATH=f"{slow_ps}:{root}/tools:{os.environ['PATH']}", CASE="cargo-term", FINAL_OUT=str(term_out),
+                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
+                    STATE=str(root / "cargo-term-state.json"), EVENTS=str(root / "cargo-term-events.jsonl"),
+                    TEST_TAG=tag, TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
+                    MOCK_SMOKE_RECEIPT=json.dumps({"dmg_sha256": "0" * 64, "app_commit": commit, "runtime": dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit), "kind": "packaged-runtime-smoke", "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}),
+                    MOCK_M1_RESULT="{}", MOCK_M1_REPORT="report", EXPECTED_GUEST_BUILD=commit, CARGO_CHILD_PID_FILE=str(term_pid_file))
+    (root / "cargo-term-state.json").write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False, fetches=0)))
+    (root / "cargo-term-events.jsonl").write_text("")
+    t_term0 = time.monotonic()
+    term_proc = subprocess.Popen(["bash", root / "scripts/release.sh", tag, "--dry-run", "--out", term_out],
+                                 stdin=subprocess.DEVNULL, env=term_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if term_pid_file.exists() and len(term_pid_file.read_text().splitlines()) >= 2:
+            break
+        time.sleep(0.05)
+    child_pids = [int(line) for line in term_pid_file.read_text().splitlines() if line.strip()]
+    assert len(child_pids) >= 2, child_pids
+    t_kill = time.monotonic()
+    term_proc.terminate()
+    term_proc.wait(timeout=12)
+    assert term_proc.returncode != 0 and time.monotonic() - t_kill < 4.0, (term_proc.returncode, time.monotonic() - t_kill)
+    for cpid in child_pids:
+        for _ in range(20):
+            try:
+                os.kill(cpid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"grandchild cargo PID {cpid} survived SIGTERM")
+    # Failure to spawn host Cargo (e.g. EAGAIN) after guest starts must reap guest cleanly.
+    eagain_bin = root / "eagain-bin"
+    eagain_bin.mkdir()
+    eagain_pid_file = root / "eagain-guest.pids"
+    eagain_py = eagain_bin / "python3"
+    eagain_py.write_text(
+        f"#!/usr/bin/env bash\nREAL_PYTHON={json.dumps(sys.executable)}\n"
+        + r'''if [ "${INJECT_SECOND_CARGO_EAGAIN:-}" = "1" ] && [ "${1:-}" = "-I" ] && [ "${2:-}" = "-" ] && [ "$#" -ge 3 ]; then
+  shift 2
+  code="$(cat)"
+  exec "$REAL_PYTHON" -I -c '
+import errno, os, subprocess, sys, time
+code = sys.argv[1]
+sys.argv = ["-"] + sys.argv[2:]
+real_popen = subprocess.Popen
+cargo_calls = 0
+def patched_popen(cmd, *args, **kwargs):
+    global cargo_calls
+    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "cargo":
+        cargo_calls += 1
+        if cargo_calls == 2:
+            pid_file = os.environ.get("CARGO_CHILD_PID_FILE", "")
+            deadline = time.monotonic() + 3.0
+            while pid_file and time.monotonic() < deadline and not (os.path.exists(pid_file) and open(pid_file).read().strip()):
+                time.sleep(0.05)
+            raise OSError(errno.EAGAIN, "injected host cargo EAGAIN")
+    return real_popen(cmd, *args, **kwargs)
+subprocess.Popen = patched_popen
+exec(compile(code, "<rust-supervisor>", "exec"), {"__name__": "__main__"})
+' "$code" "$@"
+fi
+exec "$REAL_PYTHON" "$@"
+'''
+    )
+    eagain_py.chmod(0o755)
+    eagain_res = run("host-spawn-eagain", publish=True,
+                     INJECT_SECOND_CARGO_EAGAIN="1",
+                     CARGO_CHILD_PID_FILE=str(eagain_pid_file),
+                     PATH=f"{eagain_bin}:{root}/tools:{os.environ['PATH']}")[0]
+    assert eagain_res.returncode != 0 and "injected host cargo EAGAIN" in eagain_res.stderr, eagain_res
+    eagain_pids = [int(line) for line in eagain_pid_file.read_text().splitlines() if line.strip()]
+    assert len(eagain_pids) == 1, eagain_pids
+    for _ in range(20):
+        try:
+            os.kill(eagain_pids[0], 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"started guest cargo PID {eagain_pids[0]} survived host spawn EAGAIN")
     print("PASS automatic smoke, L2 polling and timeout, light override reason and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)

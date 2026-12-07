@@ -5,6 +5,7 @@ umask 077
 started=$SECONDS
 started_at="$(date -u +%FT%TZ)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+caller_cchouse_home="${CCHOUSE_HOME:-}"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
@@ -28,7 +29,11 @@ while [ "$#" -gt 0 ]; do
       mode="$1"; shift ;;
     --out|--m1-evidence|--notes-file)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a path"
-      case "$1" in --out) out="$2" ;; --m1-evidence) evidence="$2" ;; --notes-file) notes="$2" ;; esac
+      case "$1" in
+        --out) out="$2" ;;
+        --m1-evidence) evidence="$2" ;;
+        --notes-file) notes="$2" ;;
+      esac
       shift 2 ;;
     --wait-for-m1) wait_for_m1=yes; shift ;;
     --evidence-timeout)
@@ -126,7 +131,7 @@ if [ "$mode" = --publish ]; then
 else
   [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
     { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
-    die 'resume and abort use the saved evidence, notes and tier'
+    die 'resume, abort and dry-run do not accept publish-only M1 options'
   [ "$recovery" = no ] || [ "$run_tests" = no ] || die '--run-tests requires a new build'
 fi
 if [ "$publish" = yes ]; then
@@ -171,7 +176,96 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-locked_promotion=no checkpoint_ready=no
+locked_promotion=no checkpoint_ready=no rust_pid="" smoke_pid=""
+start_pgroup() {
+  exec python3 -I -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+terminate_pgroups() {
+  local grace="$1" pids=() p
+  shift
+  for p in "$@"; do
+    [ -n "$p" ] && pids+=("$p")
+  done
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  python3 -I - "$grace" "${pids[@]}" <<'PY' || true
+import os
+import signal
+import subprocess
+import sys
+import time
+
+grace = float(sys.argv[1])
+pids = []
+for raw in sys.argv[2:]:
+    try:
+        pids.append(int(raw))
+    except ValueError:
+        pass
+
+def send_one(pid, sig):
+    try:
+        os.killpg(pid, sig)
+        return
+    except OSError:
+        pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+def non_zombie_query(flag, pid):
+    try:
+        res = subprocess.run(["ps", "-o", "state=", flag, str(pid)], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if res.returncode != 0:
+        return True
+    states = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not states:
+        return True
+    return any(not s.startswith("Z") for s in states)
+
+def alive(pid):
+    pg_ok = False
+    try:
+        os.killpg(pid, 0)
+        pg_ok = True
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return True
+    except OSError:
+        pass
+    if pg_ok and non_zombie_query("-g", pid):
+        return True
+    try:
+        os.kill(pid, 0)
+        return non_zombie_query("-p", pid)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+for pid in pids:
+    send_one(pid, signal.SIGTERM)
+deadline = time.monotonic() + grace
+while time.monotonic() < deadline and any(alive(pid) for pid in pids):
+    time.sleep(0.2)
+for pid in pids:
+    if alive(pid):
+        send_one(pid, signal.SIGKILL)
+PY
+  for p in "${pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+}
 release_log="" phase=preflight phase_start=$started phase_times=""
 lock_candidate() {
   # Bash keeps the directory descriptor open after the Python child takes the lease.
@@ -273,8 +367,10 @@ rollback() {
 }
 
 cleanup() {
-  local status=$? mounts
+  local status=$? mounts term_grace=10
   trap '' HUP INT TERM
+  terminate_pgroups "$term_grace" "$rust_pid" "$smoke_pid"
+  rust_pid="" smoke_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -444,15 +540,133 @@ if [ "$recovery" = no ]; then
   export RUSTC="$(command -v rustc)"
   rust_version="$("$RUSTC" --version)"
   cargo_pin="$(sha256 "$ROOT/rust/Cargo.lock")"
-  CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
-    --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins
   guest_flags="$(printf '%s\037%s\037%s\037%s\037%s\037%s' '-Dwarnings' '-Clinker=rust-lld' \
     "--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$ROOT=/src" \
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps" "--remap-path-prefix=$build_work=/release")"
-  CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" \
-    cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-unknown-linux-musl \
-      --target-dir "$rust_target/linux" --package cch-guestd --bins
-  export CCH_GATEWAY_LIB_DIR="$rust_target/aarch64-apple-darwin/release"
+  guest_log="$build_work/guest-rust.log"
+  host_log="$build_work/host-rust.log"
+  start_pgroup python3 -I - "$ROOT" "$commit" "$rust_target" "$encoded_flags" "$guest_flags" "$host_log" "$guest_log" <<'PY' &
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+root, commit, rust_target = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+encoded_flags, guest_flags = sys.argv[4], sys.argv[5]
+host_log, guest_log = Path(sys.argv[6]), Path(sys.argv[7])
+
+cancelled = False
+cancel_code = 143
+
+
+def on_signal(signum, _frame):
+    global cancelled, cancel_code
+    cancelled = True
+    cancel_code = 128 + signum
+
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+
+def pgroup_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def stop_many(procs, grace=5.0):
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None and not pgroup_exists(proc.pid) for proc in procs):
+            return
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None or pgroup_exists(proc.pid):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if proc.poll() is None:
+            proc.wait()
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline and any(pgroup_exists(proc.pid) for proc in procs):
+        time.sleep(0.05)
+
+
+manifest = str(root / "rust/Cargo.toml")
+guest_env = dict(os.environ, CCH_GUESTD_BUILD=commit, CARGO_ENCODED_RUSTFLAGS=guest_flags)
+host_env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=encoded_flags)
+with guest_log.open("wb") as g_stream, host_log.open("wb") as h_stream:
+    launched = []
+    try:
+        guest = subprocess.Popen(
+            [
+                "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
+                "--target", "aarch64-unknown-linux-musl", "--target-dir", str(rust_target / "linux"),
+                "--package", "cch-guestd", "--bins",
+            ],
+            env=guest_env, stdout=g_stream, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        launched.append(guest)
+        host = subprocess.Popen(
+            [
+                "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
+                "--target", "aarch64-apple-darwin", "--target-dir", str(rust_target / "host"),
+                "--package", "cch-gateway", "--package", "cch-nethelper", "--lib", "--bins",
+            ],
+            env=host_env, stdout=h_stream, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        launched.append(host)
+        failed_rc = None
+        while not cancelled:
+            h_rc = host.poll()
+            g_rc = guest.poll()
+            if h_rc is not None and g_rc is not None:
+                if h_rc != 0:
+                    failed_rc = h_rc
+                elif g_rc != 0:
+                    failed_rc = g_rc
+                break
+            if h_rc is not None and h_rc != 0:
+                failed_rc = h_rc
+                stop_many([guest])
+                break
+            if g_rc is not None and g_rc != 0:
+                failed_rc = g_rc
+                stop_many([host])
+                break
+            time.sleep(0.05)
+        if cancelled:
+            stop_many(launched)
+            sys.exit(cancel_code)
+        sys.exit(failed_rc or 0)
+    finally:
+        strays = [proc for proc in launched if proc.poll() is None or pgroup_exists(proc.pid)]
+        if strays:
+            stop_many(strays)
+PY
+  rust_pid=$!
+  rust_rc=0
+  wait "$rust_pid" || rust_rc=$?
+  rust_pid=""
+  if [ -s "$host_log" ]; then cat "$host_log"; fi
+  if [ -s "$guest_log" ]; then cat "$guest_log"; fi
+  [ "$rust_rc" -eq 0 ] || exit "$rust_rc"
+  export CCH_GATEWAY_LIB_DIR="$rust_target/host/aarch64-apple-darwin/release"
   export CCH_GUESTD_DIR="$rust_target/linux/aarch64-unknown-linux-musl/release"
   export CCH_RELEASE_BUILD_MARKER="$marker_file"
   export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
@@ -512,25 +726,38 @@ hdiutil detach "$mnt" -quiet
 mnt=""
 
 if [ "$recovery" = no ]; then
-  begin_phase runtime-smoke
-  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
-    --receipt "$artifacts/release-smoke.json" 2>&1 | tee "$artifacts/release-smoke.log"
-fi
-printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
-if [ "$publish" = yes ] && [ "$recovery" = no ]; then
-  if [ "$tier" = heavy ]; then
-    evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
-    [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
-    python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
-      "$work/runtime-manifest.json" "$work/bundle.plist"
-    cp "$out/round.json" "$evidence/round.json"
-  else
-    evidence=""
+  if [ "$publish" = yes ]; then
+    if [ "$tier" = heavy ]; then
+      evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
+      [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
+      python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
+        "$work/runtime-manifest.json" "$work/bundle.plist"
+      cp "$out/round.json" "$evidence/round.json"
+    else
+      evidence=""
+    fi
   fi
-  printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
-    "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"
-  mv "$work/release-state" "$out/release-state"
-  checkpoint_ready=yes
+  printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
+  if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
+    printf 'Evidence dir %s\n' "$evidence"
+  fi
+  begin_phase runtime-smoke
+  start_pgroup env CCH_RELEASE_CALLER_HOME="$caller_cchouse_home" bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
+    --receipt "$artifacts/release-smoke.json" >"$artifacts/release-smoke.log" 2>&1 &
+  smoke_pid=$!
+  smoke_rc=0
+  wait "$smoke_pid" || smoke_rc=$?
+  smoke_pid=""
+  if [ -s "$artifacts/release-smoke.log" ]; then cat "$artifacts/release-smoke.log"; fi
+  [ "$smoke_rc" -eq 0 ] || exit "$smoke_rc"
+  if [ "$publish" = yes ]; then
+    printf '%s\n' "$tag" "$commit" "$digest" "$marker" "$classification" "$requested_tier" \
+      "$rust_version" "$cargo_pin" "$evidence" "$tier_reason" >"$work/release-state"
+    mv "$work/release-state" "$out/release-state"
+    checkpoint_ready=yes
+  fi
+else
+  printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
 fi
 acceptance=(--tier "$tier" --smoke-dir "$artifacts")
 if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
