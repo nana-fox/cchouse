@@ -35,7 +35,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     static func uiPreviewRefusal(root: URL, environment: [String: String], devBuild: Bool = isDevBuild()) -> String? {
         guard environment["CCH_UI_PREVIEW"] == "1" else { return nil }
         guard !AppModel.isSafeUIPreviewRoot(root, environment: environment, devBuild: devBuild) else { return nil }
-        return "CCH_UI_PREVIEW=1 仅允许在临时隔离目录中运行（拒绝访问 \(root.path)）"
+        return "CCH_UI_PREVIEW=1 仅允许在带 \(AppModel.uiPreviewMarkerName) 标记的干净临时目录中运行（拒绝访问 \(root.path)）"
     }
     #endif
     nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
@@ -245,7 +245,80 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         NSApp.activate(ignoringOtherApps: true)
         // A menu action can present its own sheet immediately after showing the window.
         DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
+        #if DEBUG
+        if model.isUIPreviewMode && ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak w] in
+                guard let w else { return }
+                Self.openPreviewMoreMenu(in: w)
+            }
+        }
+        #endif
     }
+
+    #if DEBUG
+    private static func openPreviewMoreMenu(in window: NSWindow) {
+        if let items = window.toolbar?.items {
+            for item in items.reversed() {
+                if let view = item.view {
+                    if let target = findMoreMenuControl(in: view) {
+                        triggerMenuControl(target)
+                        return
+                    }
+                }
+            }
+        }
+        if let frameView = window.contentView?.superview {
+            if let target = findMoreMenuControl(in: frameView) {
+                triggerMenuControl(target)
+                return
+            }
+            if let axEl = findMoreMenuAccessibilityElement(in: frameView) {
+                _ = axEl.accessibilityPerformPress()
+            }
+        }
+    }
+
+    private static func triggerMenuControl(_ view: NSView) {
+        if let control = view as? NSControl {
+            control.performClick(nil)
+        } else {
+            _ = view.accessibilityPerformPress()
+        }
+    }
+
+    private static func findMoreMenuControl(in view: NSView) -> NSView? {
+        if (view.accessibilityLabel() == "更多" || view.toolTip == "更多"),
+           (view is NSControl || view is NSPopUpButton || view.isAccessibilityElement()) {
+            return view
+        }
+        for subview in view.subviews.reversed() {
+            if let match = findMoreMenuControl(in: subview) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    private static func findMoreMenuAccessibilityElement(in element: AnyObject) -> NSAccessibilityProtocol? {
+        if let axEl = element as? NSAccessibilityProtocol,
+           (axEl.accessibilityLabel() == "更多" || axEl.accessibilityHelp() == "更多") {
+            return axEl
+        }
+        let children: [Any]? = if let view = element as? NSView {
+            view.accessibilityChildren() ?? view.subviews
+        } else if let axEl = element as? NSAccessibilityProtocol {
+            axEl.accessibilityChildren()
+        } else {
+            nil
+        }
+        for child in (children ?? []).reversed() {
+            if let match = findMoreMenuAccessibilityElement(in: child as AnyObject) {
+                return match
+            }
+        }
+        return nil
+    }
+    #endif
 
     public func windowWillClose(_ notification: Notification) {
         model.global.windowFrame = window?.frameDescriptor

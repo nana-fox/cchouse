@@ -784,22 +784,57 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: rt.lifecycleRefusal, sheetOpen: false))
     }
 
-    func testPreviewModeRejectsNonTempRoots() {
+    func testPreviewModeRejectsNonTempRoots() throws {
         let env = ["CCH_UI_PREVIEW": "1"]
-        let releaseHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse")
-        let devHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse-dev")
-        let tmpRoot = URL(fileURLWithPath: "/private/tmp/cchouse-ux-audit-safe")
+        let fm = FileManager.default
+        let releaseHome = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse")
+        let devHome = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse-dev")
         XCTAssertFalse(AppModel.isSafeUIPreviewRoot(releaseHome, environment: env, devBuild: true))
         XCTAssertFalse(AppModel.isSafeUIPreviewRoot(devHome, environment: env, devBuild: true))
-        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: false))
-        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: [:], devBuild: true))
-        XCTAssertTrue(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
-
         XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: releaseHome, environment: env, devBuild: true))
         XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: devHome, environment: env, devBuild: true))
-        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: false))
-        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
         XCTAssertNil(AppDelegate.uiPreviewRefusal(root: releaseHome, environment: [:], devBuild: true))
+
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/cchouse-ux-audit-safe-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // Plain temp directory without explicit opt-in marker must be rejected.
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Symlink marker must also be rejected.
+        let outsideMarker = URL(fileURLWithPath: "/private/tmp/cchouse-marker-target-\(UUID().uuidString)")
+        try AppModel.uiPreviewMarkerContent.write(to: outsideMarker, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: outsideMarker) }
+        let markerURL = tmpRoot.appendingPathComponent(AppModel.uiPreviewMarkerName)
+        try fm.createSymbolicLink(at: markerURL, withDestinationURL: outsideMarker)
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Regular marker passes only in devBuild with CCH_UI_PREVIEW=1 and clean tree.
+        try fm.removeItem(at: markerURL)
+        try (AppModel.uiPreviewMarkerContent + "\n").write(to: markerURL, atomically: true, encoding: .utf8)
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: false))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: [:], devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: false))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: [:], devBuild: true))
+        XCTAssertTrue(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Real secrets/ directory under temp must be rejected.
+        let secretsDir = tmpRoot.appendingPathComponent("secrets")
+        try fm.createDirectory(at: secretsDir, withIntermediateDirectories: true)
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+
+        // Real accounts/*/disk.raw under temp must be rejected.
+        try fm.removeItem(at: secretsDir)
+        let acctDir = tmpRoot.appendingPathComponent("accounts/cc01")
+        try fm.createDirectory(at: acctDir, withIntermediateDirectories: true)
+        try Data([0]).write(to: acctDir.appendingPathComponent("disk.raw"))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
     }
 
     func testNativeMoreMenuSubtitlesAndDisabledReasons() {

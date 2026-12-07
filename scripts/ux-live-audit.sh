@@ -37,32 +37,6 @@ expected=(
   08-main-dark.png
 )
 
-raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
-chmod 0700 "$raw_home"
-HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
-LAUNCHED_PID=""
-
-kill_tracked_app() {
-  if [ -n "${LAUNCHED_PID:-}" ]; then
-    kill -KILL "$LAUNCHED_PID" 2>/dev/null || true
-    wait "$LAUNCHED_PID" 2>/dev/null || true
-    LAUNCHED_PID=""
-  fi
-}
-
-cleanup() {
-  if [ "$KEEP_OPEN" -eq 0 ]; then
-    kill_tracked_app
-    rm -rf "$HOME_DIR"
-  fi
-}
-trap cleanup EXIT
-
-mkdir -p "$OUT_DIR"
-for f in "${expected[@]}"; do
-  rm -f "$OUT_DIR/$f"
-done
-
 if [ "$NO_BUILD" -eq 0 ]; then
   target="$ROOT/rust/target/dev"
   if [ ! -f "$target/release/libcch_gateway.a" ] || [ ! -x "$target/release/cch-nethelper" ] ||
@@ -90,6 +64,32 @@ got_sha="$(/usr/bin/plutil -extract CCHGitCommit raw "$APP/Contents/Info.plist" 
   exit 1
 }
 
+raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
+chmod 0700 "$raw_home"
+HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
+LAUNCHED_PID=""
+
+kill_tracked_app() {
+  if [ -n "${LAUNCHED_PID:-}" ]; then
+    kill -KILL "$LAUNCHED_PID" 2>/dev/null || true
+    wait "$LAUNCHED_PID" 2>/dev/null || true
+    LAUNCHED_PID=""
+  fi
+}
+
+cleanup() {
+  if [ "$KEEP_OPEN" -eq 0 ]; then
+    kill_tracked_app
+    rm -rf "$HOME_DIR"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$OUT_DIR"
+for f in "${expected[@]}"; do
+  rm -f "$OUT_DIR/$f"
+done
+
 python3 - "$HOME_DIR" "$ROOT" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
@@ -99,7 +99,11 @@ root = Path(sys.argv[2])
 st = os.stat(root)
 now_iso = "2026-12-07T04:10:00Z"
 
-# 1. Synthetic self-contained layout, base disk metadata, and claude binary fixture (never reads real home).
+# 1. Explicit opt-in preview fixture marker + synthetic self-contained layout (never reads real home).
+marker = home / ".cch-ui-preview-fixture"
+marker.write_text("cch-ui-preview-fixture\n")
+os.chmod(marker, 0o600)
+
 layout = home / "layout-version"
 layout.write_text("3\n")
 os.chmod(layout, 0o600)
@@ -255,6 +259,9 @@ wait_and_capture() {
   if [ -n "$sheet" ]; then
     launch_env+=("CCH_PREVIEW_SHEET=$sheet")
   fi
+  if [ "$capture_mode" = "menu" ]; then
+    launch_env+=("CCH_PREVIEW_MENU=1")
+  fi
 
   "${launch_env[@]}" "$BIN" >/dev/null 2>&1 &
   LAUNCHED_PID="$!"
@@ -356,23 +363,23 @@ if mode == "main" {
     }
     runCapture(["-l", "\(s)", outFile])
 } else if mode == "menu" {
-    let pt = CGPoint(x: mainWin.bounds.maxX - 30, y: mainWin.bounds.minY + 26)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-    Thread.sleep(forTimeInterval: 0.6)
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var menuWid: Int?
-    for w in list {
-        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
-              let layer = w[kCGWindowLayer as String] as? Int, layer > 0,
-              let wid = w[kCGWindowNumber as String] as? Int else { continue }
-        let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
-        let width = (b["Width"] as? Double) ?? 0
-        let height = (b["Height"] as? Double) ?? 0
-        if width > 80, width < 380, height > 80 {
-            menuWid = wid
-            break
+    for _ in 0..<25 {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list {
+            guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
+                  let layer = w[kCGWindowLayer as String] as? Int, layer > 0,
+                  let wid = w[kCGWindowNumber as String] as? Int else { continue }
+            let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+            let width = (b["Width"] as? Double) ?? 0
+            let height = (b["Height"] as? Double) ?? 0
+            if width > 80, width < 380, height > 80 {
+                menuWid = wid
+                break
+            }
         }
+        if menuWid != nil { break }
+        Thread.sleep(forTimeInterval: 0.15)
     }
     guard let mw = menuWid else {
         fputs("ux-live-audit: native menu window did not open for \(outFile)\n", stderr)
