@@ -816,6 +816,56 @@ echo "PASS packaged runtime smoke"
             time.sleep(0.1)
         else:
             raise AssertionError(f"grandchild cargo PID {cpid} survived SIGTERM")
+    # Failure to spawn host Cargo (e.g. EAGAIN) after guest starts must reap guest cleanly.
+    eagain_bin = root / "eagain-bin"
+    eagain_bin.mkdir()
+    eagain_pid_file = root / "eagain-guest.pids"
+    eagain_py = eagain_bin / "python3"
+    eagain_py.write_text(
+        f"#!/usr/bin/env bash\nREAL_PYTHON={json.dumps(sys.executable)}\n"
+        + r'''if [ "${INJECT_SECOND_CARGO_EAGAIN:-}" = "1" ] && [ "${1:-}" = "-I" ] && [ "${2:-}" = "-" ] && [ "$#" -ge 3 ]; then
+  shift 2
+  code="$(cat)"
+  exec "$REAL_PYTHON" -I -c '
+import errno, os, subprocess, sys, time
+code = sys.argv[1]
+sys.argv = ["-"] + sys.argv[2:]
+real_popen = subprocess.Popen
+cargo_calls = 0
+def patched_popen(cmd, *args, **kwargs):
+    global cargo_calls
+    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "cargo":
+        cargo_calls += 1
+        if cargo_calls == 2:
+            pid_file = os.environ.get("CARGO_CHILD_PID_FILE", "")
+            deadline = time.monotonic() + 3.0
+            while pid_file and time.monotonic() < deadline and not (os.path.exists(pid_file) and open(pid_file).read().strip()):
+                time.sleep(0.05)
+            raise OSError(errno.EAGAIN, "injected host cargo EAGAIN")
+    return real_popen(cmd, *args, **kwargs)
+subprocess.Popen = patched_popen
+exec(compile(code, "<rust-supervisor>", "exec"), {"__name__": "__main__"})
+' "$code" "$@"
+fi
+exec "$REAL_PYTHON" "$@"
+'''
+    )
+    eagain_py.chmod(0o755)
+    eagain_res = run("host-spawn-eagain", publish=True,
+                     INJECT_SECOND_CARGO_EAGAIN="1",
+                     CARGO_CHILD_PID_FILE=str(eagain_pid_file),
+                     PATH=f"{eagain_bin}:{root}/tools:{os.environ['PATH']}")[0]
+    assert eagain_res.returncode != 0 and "injected host cargo EAGAIN" in eagain_res.stderr, eagain_res
+    eagain_pids = [int(line) for line in eagain_pid_file.read_text().splitlines() if line.strip()]
+    assert len(eagain_pids) == 1, eagain_pids
+    for _ in range(20):
+        try:
+            os.kill(eagain_pids[0], 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"started guest cargo PID {eagain_pids[0]} survived host spawn EAGAIN")
     print("PASS automatic smoke, L2 polling and timeout, light override reason and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)

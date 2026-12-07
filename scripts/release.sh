@@ -611,48 +611,53 @@ manifest = str(root / "rust/Cargo.toml")
 guest_env = dict(os.environ, CCH_GUESTD_BUILD=commit, CARGO_ENCODED_RUSTFLAGS=guest_flags)
 host_env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=encoded_flags)
 with guest_log.open("wb") as g_stream, host_log.open("wb") as h_stream:
-    guest = subprocess.Popen(
-        [
-            "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
-            "--target", "aarch64-unknown-linux-musl", "--target-dir", str(rust_target / "linux"),
-            "--package", "cch-guestd", "--bins",
-        ],
-        env=guest_env, stdout=g_stream, stderr=subprocess.STDOUT, start_new_session=True,
-    )
-    host = subprocess.Popen(
-        [
-            "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
-            "--target", "aarch64-apple-darwin", "--target-dir", str(rust_target / "host"),
-            "--package", "cch-gateway", "--package", "cch-nethelper", "--lib", "--bins",
-        ],
-        env=host_env, stdout=h_stream, stderr=subprocess.STDOUT, start_new_session=True,
-    )
-    failed_rc = None
-    while not cancelled:
-        h_rc = host.poll()
-        g_rc = guest.poll()
-        if h_rc is not None and g_rc is not None:
-            if h_rc != 0:
+    launched = []
+    try:
+        guest = subprocess.Popen(
+            [
+                "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
+                "--target", "aarch64-unknown-linux-musl", "--target-dir", str(rust_target / "linux"),
+                "--package", "cch-guestd", "--bins",
+            ],
+            env=guest_env, stdout=g_stream, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        launched.append(guest)
+        host = subprocess.Popen(
+            [
+                "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
+                "--target", "aarch64-apple-darwin", "--target-dir", str(rust_target / "host"),
+                "--package", "cch-gateway", "--package", "cch-nethelper", "--lib", "--bins",
+            ],
+            env=host_env, stdout=h_stream, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        launched.append(host)
+        failed_rc = None
+        while not cancelled:
+            h_rc = host.poll()
+            g_rc = guest.poll()
+            if h_rc is not None and g_rc is not None:
+                if h_rc != 0:
+                    failed_rc = h_rc
+                elif g_rc != 0:
+                    failed_rc = g_rc
+                break
+            if h_rc is not None and h_rc != 0:
                 failed_rc = h_rc
-            elif g_rc != 0:
+                stop_many([guest])
+                break
+            if g_rc is not None and g_rc != 0:
                 failed_rc = g_rc
-            break
-        if h_rc is not None and h_rc != 0:
-            failed_rc = h_rc
-            stop_many([guest])
-            break
-        if g_rc is not None and g_rc != 0:
-            failed_rc = g_rc
-            stop_many([host])
-            break
-        time.sleep(0.05)
-    if cancelled:
-        stop_many([host, guest])
-        sys.exit(cancel_code)
-    strays = [proc for proc in (host, guest) if pgroup_exists(proc.pid)]
-    if strays:
-        stop_many(strays)
-    sys.exit(failed_rc or 0)
+                stop_many([host])
+                break
+            time.sleep(0.05)
+        if cancelled:
+            stop_many(launched)
+            sys.exit(cancel_code)
+        sys.exit(failed_rc or 0)
+    finally:
+        strays = [proc for proc in launched if proc.poll() is None or pgroup_exists(proc.pid)]
+        if strays:
+            stop_many(strays)
 PY
   rust_pid=$!
   rust_rc=0
