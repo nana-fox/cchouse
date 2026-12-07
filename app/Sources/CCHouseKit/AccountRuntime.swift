@@ -1283,7 +1283,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     #if DEBUG
+    private(set) var isUIPreviewAccount = false
+
     func applyUIPreviewState(mode: NetworkMode, claude: ClaudeStatus?) {
+        isUIPreviewAccount = true
         vmState = .running
         bootedMode = mode
         netConnected = mode == .fixedNode
@@ -1300,7 +1303,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// 「正在读取登录状态…」 for minutes, and surfaces a clear message if guestd can't answer.
     func refreshClaudeStatus() {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["CCH_UI_PREVIEW"] == "1", claude != nil { return }
+        if isUIPreviewAccount, claude != nil { return }
         #endif
         guard guest.isConnected else { return }
         guest.send(.claudeStatus, timeout: 8) { [weak self] r in

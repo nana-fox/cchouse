@@ -794,6 +794,12 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: false))
         XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: [:], devBuild: true))
         XCTAssertTrue(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: releaseHome, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: devHome, environment: env, devBuild: true))
+        XCTAssertNotNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: false))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: tmpRoot, environment: env, devBuild: true))
+        XCTAssertNil(AppDelegate.uiPreviewRefusal(root: releaseHome, environment: [:], devBuild: true))
     }
 
     func testNativeMoreMenuSubtitlesAndDisabledReasons() {

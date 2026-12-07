@@ -31,6 +31,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     nonisolated static func isDevBuild(bundleID: String? = Bundle.main.bundleIdentifier) -> Bool {
         bundleID == DevBuild.bundleID
     }
+    #if DEBUG
+    static func uiPreviewRefusal(root: URL, environment: [String: String], devBuild: Bool = isDevBuild()) -> String? {
+        guard environment["CCH_UI_PREVIEW"] == "1" else { return nil }
+        guard !AppModel.isSafeUIPreviewRoot(root, environment: environment, devBuild: devBuild) else { return nil }
+        return "CCH_UI_PREVIEW=1 仅允许在临时隔离目录中运行（拒绝访问 \(root.path)）"
+    }
+    #endif
     nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
 
     public override init() {
@@ -43,6 +50,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         signal(SIGPIPE, SIG_IGN)
         // Old cchouse-cli data (or any unmarked, non-empty root) is never read or written: refuse to start.
         let paths = CCHPaths.resolve()
+        #if DEBUG
+        if let previewRefusal = Self.uiPreviewRefusal(root: paths.root, environment: ProcessInfo.processInfo.environment) {
+            refuseDataRoot(paths, DevRootRefusal(description: previewRefusal))
+            return
+        }
+        #endif
         if let refusal = CCHPaths.devRootRefusal() {
             refuseDataRoot(paths, DevRootRefusal(description: refusal))
             return

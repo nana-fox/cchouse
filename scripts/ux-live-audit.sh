@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Captures an 8-screen real-window visual audit pack from cchouse-dev.app in a fresh private temp home.
-# Never touches ~/Library/Application Support/cchouse, ~/Library/Application Support/cchouse-dev, or
-# any unrelated running dev session. Fail-closed on any missing or failed screenshot.
+# Self-contained synthetic seeding: never reads ~/Library/Application Support/cchouse or kills unrelated
+# dev sessions. Enforces exact HEAD SHA match (even with --no-build) and fails closed on any missing shot.
 # Usage: bash scripts/ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build]
 set -euo pipefail
 
@@ -26,6 +26,17 @@ APP="$ROOT/app/build/cchouse-dev.app"
 BIN="$APP/Contents/MacOS/cchouse"
 OFFICIAL_HOME="$HOME/Library/Application Support/cchouse"
 
+expected=(
+  01-main-light.png
+  02-toolbar-seam-2x.png
+  03-menu-open.png
+  04-sheet-new-account.png
+  05-sheet-preferences.png
+  06-stopped-browser.png
+  07-stopped-terminal.png
+  08-main-dark.png
+)
+
 raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
 chmod 0700 "$raw_home"
 HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
@@ -48,34 +59,78 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$OUT_DIR"
-rm -f "$OUT_DIR"/0[1-8]-*.png
+for f in "${expected[@]}"; do
+  rm -f "$OUT_DIR/$f"
+done
 
 if [ "$NO_BUILD" -eq 0 ]; then
-  if [ ! -f "$ROOT/rust/target/dev/release/libcch_gateway.a" ] || [ ! -x "$ROOT/rust/target/dev/linux/aarch64-unknown-linux-musl/release/cch-guestd" ]; then
-    bash "$ROOT/scripts/dev-run.sh" --home "$HOME_DIR" --no-launch
-  else
-    CCH_GATEWAY_LIB_DIR="$ROOT/rust/target/dev/release" \
-    CCH_GUESTD_DIR="$ROOT/rust/target/dev/linux/aarch64-unknown-linux-musl/release" \
-    CCH_DEV_CONFIGURATION=debug \
-    bash "$ROOT/app/scripts/build-app.sh" --dev
+  target="$ROOT/rust/target/dev"
+  if [ ! -f "$target/release/libcch_gateway.a" ] || [ ! -x "$target/release/cch-nethelper" ] ||
+     [ ! -x "$target/linux/aarch64-unknown-linux-musl/release/cch-guestd" ] ||
+     [ ! -x "$target/linux/aarch64-unknown-linux-musl/release/cch-open-url" ]; then
+    command -v cargo >/dev/null || { echo "ux-live-audit: cargo is required" >&2; exit 1; }
+    rust_env=(env -u RUSTFLAGS -u CCH_GUESTD_BUILD CARGO_TERM_COLOR=never MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none)
+    cargo_args=(--manifest-path "$ROOT/rust/Cargo.toml" --locked --release)
+    "${rust_env[@]}" CARGO_ENCODED_RUSTFLAGS= cargo build "${cargo_args[@]}" --target-dir "$target" \
+      --package cch-gateway --package cch-nethelper --lib --bins
+    "${rust_env[@]}" CARGO_ENCODED_RUSTFLAGS=-Clinker=rust-lld cargo build "${cargo_args[@]}" \
+      --target aarch64-unknown-linux-musl --target-dir "$target/linux" --package cch-guestd --bins
   fi
+  CCH_GATEWAY_LIB_DIR="$target/release" \
+  CCH_GUESTD_DIR="$target/linux/aarch64-unknown-linux-musl/release" \
+  CCH_DEV_CONFIGURATION=debug \
+  bash "$ROOT/app/scripts/build-app.sh" --dev
 fi
 
 [ -x "$BIN" ] || { echo "ux-live-audit: missing $BIN" >&2; exit 1; }
-
-if [ ! -f "$HOME_DIR/layout-version" ]; then
-  bash "$ROOT/scripts/dev-run.sh" --home "$HOME_DIR" --no-build --no-launch
-fi
+want_sha="$(git -C "$ROOT" rev-parse --verify HEAD)"
+got_sha="$(/usr/bin/plutil -extract CCHGitCommit raw "$APP/Contents/Info.plist" 2>/dev/null || true)"
+[ "$got_sha" = "$want_sha" ] || {
+  echo "ux-live-audit: stale app bundle ($got_sha != $want_sha); rerun without --no-build" >&2
+  exit 1
+}
 
 python3 - "$HOME_DIR" "$ROOT" <<'PY'
-import json, os, sys
+import hashlib, json, os, sys
 from pathlib import Path
 
 home = Path(sys.argv[1])
-sample_dir = Path(sys.argv[2])
-st = os.stat(sample_dir)
+root = Path(sys.argv[2])
+st = os.stat(root)
 now_iso = "2026-12-07T04:10:00Z"
 
+# 1. Synthetic self-contained layout, base disk metadata, and claude binary fixture (never reads real home).
+layout = home / "layout-version"
+layout.write_text("3\n")
+os.chmod(layout, 0o600)
+
+runtime_manifest = json.loads((root / "app" / "Resources" / "runtime-manifest.json").read_text())
+media_bytes = b"ux-live-audit-fixture"
+media_hash = hashlib.sha256(media_bytes).hexdigest()
+
+base_dir = home / "base"
+base_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(base_dir, 0o700)
+(base_dir / "debian13-arm64.raw").write_bytes(media_bytes)
+(base_dir / "debian13-arm64.efi").write_bytes(media_bytes)
+base_manifest = {
+    "version": runtime_manifest["version"],
+    "built_at": now_iso,
+    "disk_id": runtime_manifest["disk_id"],
+    "disk": {"sha256": media_hash, "size_bytes": len(media_bytes)},
+    "efi": {"sha256": media_hash},
+}
+(base_dir / "manifest.json").write_text(json.dumps(base_manifest, indent=2) + "\n")
+
+claude_ver = "2.1.334"
+claude_bin_dir = home / "claude-bin" / "versions" / claude_ver
+claude_bin_dir.mkdir(parents=True, exist_ok=True)
+claude_exe = claude_bin_dir / "claude"
+claude_exe.write_bytes(b"#!/bin/sh\nexit 0\n")
+os.chmod(claude_exe, 0o700)
+(home / "claude-bin" / "current").write_text(claude_ver + "\n")
+
+# 2. Sample accounts (RFC 5737 IPs / RFC 2606 example domains only).
 accounts_dir = home / "accounts"
 accounts_dir.mkdir(parents=True, exist_ok=True)
 os.chmod(accounts_dir, 0o700)
@@ -116,7 +171,7 @@ accounts = [
         "shared_folders": [
             {
                 "id": "f1",
-                "host_path": str(sample_dir),
+                "host_path": str(root),
                 "guest_mount": "/home/claude/share/cchouse",
                 "read_only": False,
                 "host_dev": st.st_dev,
@@ -319,11 +374,11 @@ if mode == "main" {
             break
         }
     }
-    guard menuWid != nil else {
+    guard let mw = menuWid else {
         fputs("ux-live-audit: native menu window did not open for \(outFile)\n", stderr)
         exit(1)
     }
-    runCapture(["-R", "\(Int(mainWin.bounds.maxX - 300)),\(Int(mainWin.bounds.minY)),320,300", outFile])
+    runCapture(["-l", "\(mw)", outFile])
 }
 SWIFT
 }
@@ -343,7 +398,7 @@ guard let data = rep.representation(using: .png, properties: [:]) else { exit(1)
 try data.write(to: URL(fileURLWithPath: dst))
 SWIFT
 
-# 3. Native ... Menu open (captures main window region showing button + menu)
+# 3. Native ... Menu window (direct window capture, unclipped, zero desktop pixels)
 wait_and_capture "$OUT_DIR/03-menu-open.png" menu light cc01 overview
 
 # 4. New Account sheet
@@ -361,16 +416,6 @@ wait_and_capture "$OUT_DIR/07-stopped-terminal.png" main light work-jp terminal
 # 8. Dark mode main (cc01, 2+1 equal-height Bento grid)
 wait_and_capture "$OUT_DIR/08-main-dark.png" main dark cc01 overview
 
-expected=(
-  01-main-light.png
-  02-toolbar-seam-2x.png
-  03-menu-open.png
-  04-sheet-new-account.png
-  05-sheet-preferences.png
-  06-stopped-browser.png
-  07-stopped-terminal.png
-  08-main-dark.png
-)
 for f in "${expected[@]}"; do
   [ -s "$OUT_DIR/$f" ] || { echo "ux-live-audit: missing or empty $OUT_DIR/$f" >&2; exit 1; }
 done
