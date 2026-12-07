@@ -1,6 +1,73 @@
 [
   {
-    "id" : "form",
+    "id" : "fixedNode-form",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "nodeNote" : "备份包含固定节点连接信息，并使用此口令加密。",
+      "primaryTitle" : "导出…"
+    }
+  },
+  {
+    "id" : "fixedNode-busy",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "nodeNote" : "备份包含固定节点连接信息，并使用此口令加密。",
+      "primaryTitle" : "导出…",
+      "refusal" : "正在重置"
+    }
+  },
+  {
+    "id" : "fixedNode-stopping",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "nodeNote" : "备份包含固定节点连接信息，并使用此口令加密。",
+      "primaryTitle" : "导出…",
+      "refusal" : "账号正在关机，请稍候。"
+    }
+  },
+  {
+    "id" : "fixedNode-working",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "fixedNode-failed",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "fixedNode-done",
+    "mode" : "fixed_node",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
+    "id" : "pendingFixedNode-form",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
@@ -8,7 +75,9 @@
     }
   },
   {
-    "id" : "busy",
+    "id" : "pendingFixedNode-busy",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
@@ -17,7 +86,9 @@
     }
   },
   {
-    "id" : "stopping",
+    "id" : "pendingFixedNode-stopping",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
@@ -26,14 +97,18 @@
     }
   },
   {
-    "id" : "working",
+    "id" : "pendingFixedNode-working",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
     "spec" : {
       "hasCancel" : true,
       "isWorking" : true
     }
   },
   {
-    "id" : "failed",
+    "id" : "pendingFixedNode-failed",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
     "spec" : {
       "hasCancel" : false,
       "isWorking" : false,
@@ -41,7 +116,133 @@
     }
   },
   {
-    "id" : "done",
+    "id" : "pendingFixedNode-done",
+    "mode" : "fixed_node",
+    "needsBinding" : true,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
+    "id" : "hostDirect-form",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…"
+    }
+  },
+  {
+    "id" : "hostDirect-busy",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…",
+      "refusal" : "正在重置"
+    }
+  },
+  {
+    "id" : "hostDirect-stopping",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…",
+      "refusal" : "账号正在关机，请稍候。"
+    }
+  },
+  {
+    "id" : "hostDirect-working",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "hostDirect-failed",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "hostDirect-done",
+    "mode" : "host_direct",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "完成",
+      "secondaryTitle" : "在访达中显示"
+    }
+  },
+  {
+    "id" : "offline-form",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…"
+    }
+  },
+  {
+    "id" : "offline-busy",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…",
+      "refusal" : "正在重置"
+    }
+  },
+  {
+    "id" : "offline-stopping",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : false,
+      "primaryTitle" : "导出…",
+      "refusal" : "账号正在关机，请稍候。"
+    }
+  },
+  {
+    "id" : "offline-working",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : true,
+      "isWorking" : true
+    }
+  },
+  {
+    "id" : "offline-failed",
+    "mode" : "offline",
+    "needsBinding" : false,
+    "spec" : {
+      "hasCancel" : false,
+      "isWorking" : false,
+      "primaryTitle" : "返回"
+    }
+  },
+  {
+    "id" : "offline-done",
+    "mode" : "offline",
+    "needsBinding" : false,
     "spec" : {
       "hasCancel" : false,
       "isWorking" : false,

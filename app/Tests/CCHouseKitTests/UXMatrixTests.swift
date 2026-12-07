@@ -407,6 +407,8 @@ final class UXMatrixTests: XCTestCase {
     func testExportMatrix() throws {
         struct Row: Encodable {
             let id: String
+            let mode: NetworkMode
+            let needsBinding: Bool
             let spec: ExportSheetSpec
         }
         let states: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
@@ -415,12 +417,30 @@ final class UXMatrixTests: XCTestCase {
             ("failed", .failed("导出失败"), nil, false),
             ("done", .done(URL(fileURLWithPath: "/tmp/example.cchbackup")), nil, false),
         ]
-        let rows = states.map { name, phase, refusal, stopping in
-            Row(id: name, spec: .derive(phase: phase, lifecycleRefusal: refusal, stopping: stopping))
+        let networks: [(String, NetworkMode, Bool)] = [
+            ("fixedNode", .fixedNode, false), ("pendingFixedNode", .fixedNode, true),
+            ("hostDirect", .hostDirect, false), ("offline", .offline, false),
+        ]
+        var rows: [Row] = []
+        for (net, mode, needsBinding) in networks {
+            for (name, phase, refusal, stopping) in states {
+                let spec = ExportSheetSpec.derive(phase: phase, mode: mode, needsBinding: needsBinding,
+                                                  lifecycleRefusal: refusal, stopping: stopping)
+                // Issue #176: only a bound fixed node carries connection details into the backup, and only the form says so.
+                let carriesNode = mode == .fixedNode && !needsBinding
+                XCTAssertEqual(ExportSheetSpec.includesNodeSecret(mode: mode, needsBinding: needsBinding), carriesNode, net)
+                if case .form = phase, carriesNode {
+                    XCTAssertEqual(spec.nodeNote, ExportSheetSpec.nodeSecretNote, "\(net)-\(name)")
+                } else {
+                    XCTAssertNil(spec.nodeNote, "\(net)-\(name)")
+                }
+                rows.append(Row(id: "\(net)-\(name)", mode: mode, needsBinding: needsBinding, spec: spec))
+            }
         }
         try assertSheetMatrix("export", title: "导出备份", rows: rows,
-                              headers: ["阶段", "主动作", "次动作", "取消", "禁用原因"]) {
-            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—"]
+                              headers: ["状态", "主动作", "次动作", "取消", "禁用原因", "备份内容提示"]) {
+            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—",
+             $0.spec.nodeNote ?? "—"]
         }
     }
 

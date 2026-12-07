@@ -29,15 +29,16 @@ struct ExportBackupSheet: View {
         self._phase = State(initialValue: previewPhase ?? .form)
     }
 
-    /// The form's one sentence (docs/ux/README.md §8).
+    /// The form's standing note (docs/ux/README.md §8).
     static let browserPauseNote = "导出期间内置浏览器会短时暂停。"
 
     private var hasExportableSecret: Bool {
-        rt.mode == .fixedNode && !NodeWizard.needsBinding(rt)
+        ExportSheetSpec.includesNodeSecret(mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt))
     }
 
     private var spec: ExportSheetSpec {
-        .derive(phase: phase, lifecycleRefusal: rt.lifecycleRefusal, stopping: rt.vmState == .stopping)
+        .derive(phase: phase, mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt),
+                lifecycleRefusal: rt.lifecycleRefusal, stopping: rt.vmState == .stopping)
     }
 
     private var normalizedPassphrase: String {
@@ -88,6 +89,10 @@ struct ExportBackupSheet: View {
                 .foregroundStyle(Palette.ink)
 
             NoteBox(tone: .neutral, text: Self.browserPauseNote)
+
+            if let nodeNote = spec.nodeNote {
+                NoteBox(tone: .neutral, text: nodeNote)
+            }
 
             if let refusal = spec.refusal {
                 NoteBox(tone: .amber, text: refusal)
