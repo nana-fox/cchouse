@@ -131,8 +131,9 @@ public enum GuestIME {
     }
 }
 
-/// Serializes `ime_*` requests and HID key events: an IME request holds the queue until guestd answers, so a preedit,
-/// commit, reset and the keys typed after them reach the guest in the order they happened.
+/// Serializes `ime_*` requests and HID key events: an IME request (or a paste waiting for the host clipboard) holds the
+/// queue until guestd answers, so a preedit, commit, reset, paste and the keys typed after them reach the guest in the
+/// order they happened.
 public struct GuestInputQueue<Event> {
     public enum Action {
         case preedit(text: String, cursorBegin: Int, cursorEnd: Int, generation: UInt64)
@@ -140,10 +141,13 @@ public struct GuestInputQueue<Event> {
         case reset(generation: UInt64)
         case hidKeyDown(Event)
         case hidKeyUp(Event)
+        /// ⌘V: push the host clipboard, then send this keyDown. Everything after it (the ⌘ release, V's keyUp,
+        /// later keys) waits until `requestDidFinish`, or the guest would see a plain `v` instead of a paste.
+        case paste(Event)
 
-        var isIMERequest: Bool {
+        var holdsQueue: Bool {
             switch self {
-            case .preedit, .commit, .reset: return true
+            case .preedit, .commit, .reset, .paste: return true
             case .hidKeyDown, .hidKeyUp: return false
             }
         }
@@ -196,7 +200,12 @@ public struct GuestInputQueue<Event> {
         return drainReady()
     }
 
-    /// The in-flight `ime_*` request was answered (or failed): release what waited behind it.
+    public mutating func enqueuePaste(_ event: Event) -> [Action] {
+        pending.append(.paste(event))
+        return drainReady()
+    }
+
+    /// The in-flight `ime_*` request or paste was answered (or failed): release what waited behind it.
     public mutating func requestDidFinish() -> [Action] {
         inFlight = false
         return drainReady()
@@ -213,7 +222,7 @@ public struct GuestInputQueue<Event> {
         while !pending.isEmpty {
             let next = pending.removeFirst()
             ready.append(next)
-            if next.isIMERequest {
+            if next.holdsQueue {
                 inFlight = true
                 break
             }

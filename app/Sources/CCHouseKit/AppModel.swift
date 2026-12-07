@@ -118,6 +118,8 @@ final class AppModel: ObservableObject {
     private var toastTimer: Timer?
     private var clipboardTimer: Timer?
     private var clipboard = ClipboardBridge()
+    /// Completions waiting on a `clipboard_set` guestd has not answered yet, per account and pasteboard changeCount.
+    private var hostPushWaiters: [AccountID: [Int: [() -> Void]]] = [:]
     private var oauthTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     /// Fires whenever any runtime changes (menu bar extra, sidebar dots).
@@ -736,14 +738,23 @@ final class AppModel: ObservableObject {
         switch clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
                                   changeCount: changeCount, text: readText) {
         case .none:
-            completion?()
+            // This pasteboard state is already on its way (focus push, timer tick): a ⌘V must not overtake it.
+            if let completion, hostPushWaiters[rt.id]?[changeCount] != nil {
+                hostPushWaiters[rt.id]?[changeCount]?.append(completion)
+            } else {
+                completion?()
+            }
         case .tooLarge:
             showToast("剪贴板内容编码后超过 1 MiB，未同步到账号环境"); completion?()
         case .send(let req):
             let id = rt.id
+            hostPushWaiters[id, default: [:]][changeCount, default: []] += completion.map { [$0] } ?? []
             rt.guest.send(req, timeout: 2) { [weak self] result in
-                if case .failure = result { self?.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
-                completion?()
+                guard let self else { completion?(); return }
+                if case .failure = result { self.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
+                let waiters = self.hostPushWaiters[id]?.removeValue(forKey: changeCount) ?? []
+                if self.hostPushWaiters[id]?.isEmpty == true { self.hostPushWaiters.removeValue(forKey: id) }
+                waiters.forEach { $0() }
             }
         }
     }

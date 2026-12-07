@@ -531,6 +531,313 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertEqual(target.fired.count, 3)
     }
 
+    // MARK: Guest ⌘ shortcuts reaching keyDown (Issue #158)
+
+    /// Native ⌘ key events as a real VM view's key monitor delivers them: straight to keyDown / keyUp.
+    private func cmdKey(_ code: CGKeyCode, shift: Bool = false, down: Bool = true, repeat isARepeat: Bool = false) -> NSEvent {
+        let cg = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        cg.flags = shift ? [.maskCommand, .maskShift] : .maskCommand
+        if isARepeat { cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        return NSEvent(cgEvent: cg)!
+    }
+
+    func testShiftCommandIOnKeyDownTogglesTheIMEBarAndNeverReachesTheGuest() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+        h.view.keyDown(with: cmdKey(34, shift: true))
+        h.view.keyDown(with: cmdKey(34, shift: true, repeat: true))
+        h.view.keyUp(with: cmdKey(34, shift: true, down: false))
+        XCTAssertEqual(toggles, 1, "auto-repeat does not toggle again")
+        XCTAssertTrue(h.hid.isEmpty, "no I transition reaches the guest")
+    }
+
+    func testCommandVOnKeyDownPushesTheClipboardBeforeThePaste() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { rt, done in
+            XCTAssertTrue(rt === h.rt)
+            XCTAssertTrue(h.hid.isEmpty, "the push starts before the guest sees V")
+            pushes.append(done)
+        }
+        h.view.keyDown(with: cmdKey(9))
+        XCTAssertEqual(pushes.count, 1)
+        XCTAssertTrue(h.hid.isEmpty)
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown])
+        // Held: repeats go out as HID without another push.
+        h.view.keyDown(with: cmdKey(9, repeat: true))
+        XCTAssertEqual(pushes.count, 1)
+        h.view.keyUp(with: cmdKey(9, down: false))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp])
+        XCTAssertEqual(Set(h.hid.map(\.1)), [9])
+    }
+
+    func testCommandVReleasedBeforeThePushLandsStillReachesTheGuestDownThenUp() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        h.view.keyDown(with: cmdKey(9, repeat: true))
+        h.view.keyUp(with: cmdKey(9, down: false))
+        // A second quick press while the first push is still in flight waits behind it as its own paste.
+        h.view.keyDown(with: cmdKey(9))
+        h.view.keyUp(with: cmdKey(9, down: false))
+        XCTAssertEqual(pushes.count, 1)
+        XCTAssertTrue(h.hid.isEmpty, "nothing overtakes the clipboard push")
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp], "never inverted, never stuck down")
+        XCTAssertEqual(pushes.count, 2, "the second paste pushes once the first is out")
+        pushes[1]()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp, .keyDown, .keyUp])
+        XCTAssertEqual(Set(h.hid.map(\.1)), [9])
+    }
+
+    /// Codex P1 on #160: letting go of ⌘ (or a V repeat without ⌘) while the push is in flight must not reach the guest
+    /// before V goes down, or Chromium types a plain `v` instead of pasting.
+    func testCommandReleaseDuringTheClipboardPushWaitsBehindThePaste() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        let release = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false)!
+        release.type = .flagsChanged
+        release.flags = []
+        h.view.flagsChanged(with: NSEvent(cgEvent: release)!)
+        let plainRepeat = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true)!
+        plainRepeat.flags = []
+        plainRepeat.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        h.view.keyDown(with: NSEvent(cgEvent: plainRepeat)!)
+        let plainUp = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false)!
+        plainUp.flags = []
+        h.view.keyUp(with: NSEvent(cgEvent: plainUp)!)
+        XCTAssertTrue(h.hid.isEmpty, "the ⌘ release and the plain V wait for the paste")
+        XCTAssertEqual(pushes.count, 1)
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .flagsChanged, .keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [9, 55, 9, 9])
+    }
+
+    /// Codex P2 on #160: ⇧ let go while I is still held turns the repeats and the release into plain ⌘I / I events;
+    /// they belong to the host's ⇧⌘I press all the same.
+    func testShiftReleasedWhileShiftCommandIIsHeldKeepsTheRestOfThePressOffTheGuest() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+        h.view.keyDown(with: cmdKey(34, shift: true))
+        let shiftUp = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false)!
+        shiftUp.type = .flagsChanged
+        shiftUp.flags = .maskCommand
+        h.view.flagsChanged(with: NSEvent(cgEvent: shiftUp)!)
+        h.view.keyDown(with: cmdKey(34, repeat: true))
+        h.view.keyUp(with: cmdKey(34, down: false))
+        XCTAssertEqual(toggles, 1)
+        XCTAssertFalse(h.hid.contains { $0.1 == 34 }, "no I transition reaches the guest")
+        // The next ordinary ⌘I press is the guest's again.
+        h.view.keyDown(with: cmdKey(34))
+        XCTAssertEqual(h.hid.last?.0, .keyDown)
+        XCTAssertEqual(h.hid.last?.1, 34)
+    }
+
+    func testCommandVDropsThePasteWhenFocusLeftBeforeThePushLanded() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        _ = h.view.resignFirstResponder()
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertTrue(h.hid.isEmpty, "a stale paste is not injected after focus left")
+        // The rest of that held press stays off the guest too: no repeat, no orphan keyUp, no new push.
+        h.view.keyDown(with: cmdKey(9, repeat: true))
+        h.view.keyUp(with: cmdKey(9, down: false))
+        XCTAssertTrue(h.hid.isEmpty)
+        XCTAssertEqual(pushes.count, 1)
+    }
+
+    func testCommandLOnKeyDownMovesTheAnchorAndReachesTheGuest() throws {
+        let h = try makeHarness()
+        let before = h.view.caretInvalidations
+        h.view.keyDown(with: cmdKey(37))
+        h.view.keyUp(with: cmdKey(37, down: false))
+        XCTAssertEqual(h.view.caretAnchor, NSRect(x: 160, y: 752, width: 2, height: 20))
+        XCTAssertEqual(h.view.caretInvalidations, before + 1)
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [37, 37])
+    }
+
+    func testCommandKeyOnKeyDownEndsTheCompositionBeforeReachingTheGuest() throws {
+        let h = try makeHarness()
+        h.rt.applyIMEState(editable)
+        h.view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        try h.answerNext()
+        h.view.keyDown(with: cmdKey(0)) // ⌘A
+        XCTAssertFalse(h.view.hasMarkedText())
+        let reset = h.guestd.imeRequests(1)
+        XCTAssertEqual(reset.first?["op"] as? String, "ime_reset")
+        XCTAssertTrue(h.hid.isEmpty, "⌘A waits behind the reset")
+        h.answer(try XCTUnwrap(reset.first))
+        h.view.keyUp(with: cmdKey(0, down: false))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [0, 0])
+    }
+
+    /// Any key as the VM view's key monitor delivers it, with exactly these modifiers.
+    private func cgKey(_ code: CGKeyCode, _ flags: CGEventFlags = [], down: Bool = true, repeat isARepeat: Bool = false) -> NSEvent {
+        let cg = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        cg.flags = flags
+        if isARepeat { cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        return NSEvent(cgEvent: cg)!
+    }
+
+    /// Codex P2 (round 3) on #160: a paste canceled with the focus, V still held when the view gets it back: neither the
+    /// plain V repeats nor the orphan keyUp reach the guest, and the next fresh press is the guest's again.
+    func testCanceledPasteKeepsTheRestOfItsPressOffTheGuestAfterRefocus() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        _ = h.view.resignFirstResponder()
+        _ = h.view.becomeFirstResponder()
+        h.view.flagsChanged(with: {
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false)!
+            up.type = .flagsChanged
+            up.flags = []
+            return NSEvent(cgEvent: up)!
+        }())
+        h.view.keyDown(with: cgKey(9, repeat: true))
+        h.view.keyDown(with: cgKey(9, repeat: true))
+        h.view.keyUp(with: cgKey(9, down: false))
+        try XCTUnwrap(pushes.first, "no clipboard push")() // the canceled push answering late changes nothing
+        XCTAssertFalse(h.hid.contains { $0.1 == 9 }, "no V transition of the canceled press reaches the guest")
+
+        h.view.keyDown(with: cgKey(9))
+        h.view.keyUp(with: cgKey(9, down: false))
+        XCTAssertEqual(h.hid.filter { $0.1 == 9 }.map(\.0), [.keyDown, .keyUp])
+    }
+
+    /// Codex P2 (round 3) on #160: a held `i` / `1` that the guest owns keeps going to the guest when ⇧⌘ / ⌘ joins
+    /// mid-press, and its keyUp still releases it there (no host IME bar, no menu, nothing stuck down).
+    func testGuestOwnedPressKeepsItsOwnerWhenHostShortcutModifiersJoinMidPress() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+        for (code, flags) in [(CGKeyCode(34), CGEventFlags([.maskCommand, .maskShift])), (18, .maskCommand)] {
+            h.view.keyDown(with: cgKey(code))
+            h.view.keyDown(with: cgKey(code, flags, repeat: true))
+            h.view.keyUp(with: cgKey(code, flags, down: false))
+            XCTAssertEqual(h.hid.filter { $0.1 == UInt16(code) }.map(\.0), [.keyDown, .keyDown, .keyUp])
+        }
+        XCTAssertEqual(toggles, 0)
+    }
+
+    /// Codex P2 (round 4) on #160: an orphan repeat whose keyUp went to another window leaves no mark on the next press.
+    func testFreshPressAfterAnOrphanRepeatReachesTheGuestDownAndUp() throws {
+        let h = try makeHarness()
+        h.view.keyDown(with: cgKey(9, repeat: true)) // its keyDown and keyUp belong to another window
+        XCTAssertTrue(h.hid.isEmpty)
+        h.view.keyDown(with: cgKey(9))
+        h.view.keyUp(with: cgKey(9, down: false))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [9, 9])
+    }
+
+    /// Codex P2 (round 4) on #160: AppKit may offer the ⌘1 repeat of a guest-owned `1` as a key equivalent; it stays
+    /// the guest's instead of switching the host tab, and its keyUp releases it in the guest.
+    func testGuestOwnedRepeatOfferedAsKeyEquivalentNeverReachesTheMenu() throws {
+        final class Target: NSObject {
+            var fired = 0
+            @objc func run(_ sender: NSMenuItem) { fired += 1 }
+        }
+        let target = Target()
+        let menu = NSMenu(), sub = NSMenu(), top = NSMenuItem()
+        let item = sub.addItem(withTitle: "概览", action: #selector(Target.run(_:)), keyEquivalent: "1")
+        item.keyEquivalentModifierMask = .command
+        item.target = target
+        top.submenu = sub
+        menu.addItem(top)
+        let app = NSApplication.shared, saved = app.mainMenu
+        app.mainMenu = menu
+        defer { app.mainMenu = saved }
+
+        let h = try makeHarness()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+
+        h.view.keyDown(with: cgKey(18))
+        XCTAssertTrue(h.view.performKeyEquivalent(with: cgKey(18, .maskCommand, repeat: true)))
+        h.view.keyUp(with: cgKey(18, .maskCommand, down: false))
+        XCTAssertEqual(target.fired, 0, "no 视图 tab switch for a guest-owned press")
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [18, 18, 18])
+
+        // A fresh ⌘1 is still the host's.
+        XCTAssertFalse(h.view.performKeyEquivalent(with: cgKey(18, .maskCommand)))
+    }
+
+    /// Codex P2 (round 5) on #160: a host shortcut taking a key the guest still holds (its keyDown queued behind an
+    /// ime_* request, or its keyUp lost to another window) releases that guest press first, in order.
+    func testHostShortcutRetiresAnOutstandingGuestPressOfTheSameKey() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+
+        // 2-down queued behind an in-flight commit, then ⌘2 claims 2.
+        h.rt.applyIMEState(editable)
+        h.view.insertText("你", replacementRange: none)
+        h.rt.applyIMEState(.inactive)
+        h.view.keyDown(with: cgKey(19))
+        h.view.keyDown(with: cgKey(19, .maskCommand))
+        h.view.keyUp(with: cgKey(19, .maskCommand, down: false))
+        XCTAssertTrue(h.hid.isEmpty, "everything waits behind the commit")
+        h.answer(try XCTUnwrap(h.guestd.imeRequests(1).first))
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp], "the queued 2-down is retired, ⌘2 adds nothing")
+        XCTAssertEqual(h.hid.map(\.1), [19, 19])
+
+        // A guest `i` whose keyUp went to another window, then ⇧⌘I claims it.
+        h.view.keyDown(with: cgKey(34))
+        h.view.keyDown(with: cgKey(34, [.maskCommand, .maskShift]))
+        h.view.keyUp(with: cgKey(34, [.maskCommand, .maskShift], down: false))
+        XCTAssertEqual(toggles, 1)
+        XCTAssertEqual(h.hid.dropFirst(2).map(\.0), [.keyDown, .keyUp])
+        XCTAssertEqual(h.hid.dropFirst(2).map(\.1), [34, 34])
+
+        // Nothing is left owned: the next plain presses reach the guest down and up.
+        h.view.keyDown(with: cgKey(19))
+        h.view.keyUp(with: cgKey(19, down: false))
+        h.view.keyDown(with: cgKey(34))
+        h.view.keyUp(with: cgKey(34, down: false))
+        XCTAssertEqual(h.hid.dropFirst(4).map(\.0), [.keyDown, .keyUp, .keyDown, .keyUp])
+        XCTAssertEqual(h.hid.dropFirst(4).map(\.1), [19, 19, 34, 34])
+    }
+
+    /// Codex P2 (round 5) on #160: when AppKit delivers a fresh host shortcut through performKeyEquivalent while a
+    /// guest press of the same key is still queued (behind an in-flight paste), claimHostKey retires the guest press
+    /// in FIFO order and swallows later repeats of that host press.
+    func testHostShortcutViaKeyEquivalentRetiresGuestPressAndSwallowsRepeats() throws {
+        let h = try makeHarness()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(h.view)
+        defer { h.view.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(h.view))
+
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        h.view.keyDown(with: cgKey(19)) // queued behind the in-flight paste
+
+        XCTAssertFalse(h.view.performKeyEquivalent(with: cgKey(19, .maskCommand)))
+        XCTAssertTrue(h.view.performKeyEquivalent(with: cgKey(19, .maskCommand, repeat: true)))
+        h.view.keyUp(with: cgKey(19, .maskCommand, down: false))
+
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp], "queued 2-down retired cleanly, repeat adds nothing")
+        XCTAssertEqual(h.hid.map(\.1), [9, 19, 19])
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {
