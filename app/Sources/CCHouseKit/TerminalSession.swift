@@ -68,7 +68,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     /// Opens a PTY in `cwd` (guest path) if none is live.
     func ensureOpen(cwd: String?) {
         #if DEBUG
-        if runtime?.isUIPreviewAccount == true {
+        if runtime?.isShowcasePreviewAccount == true {
             seedPreviewTranscriptIfNeeded(cwd: cwd)
             return
         }

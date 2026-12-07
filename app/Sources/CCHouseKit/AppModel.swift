@@ -306,7 +306,7 @@ final class AppModel: ObservableObject {
                     source: "preview",
                     fetchedAt: Date()
                 )
-                work.applyUIPreviewState(mode: .fixedNode, claude: status, externalSessions: 1)
+                work.applyUIPreviewState(mode: .fixedNode, claude: status, externalSessions: 1, showcase: true)
             }
             if let sandbox = runtimes.first(where: { $0.id.rawValue == "sandbox" }) {
                 sandbox.applyUIPreviewState(mode: .hostDirect, claude: nil)

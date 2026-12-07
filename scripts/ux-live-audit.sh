@@ -241,7 +241,7 @@ wait_and_capture() {
   kill_tracked_app
 
   local launch_env=(
-    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE
+    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE
     "CCHOUSE_HOME=$HOME_DIR"
     "CCH_UI_PREVIEW=1"
   )
@@ -447,7 +447,7 @@ done
 
 if [ "$KEEP_OPEN" -eq 1 ]; then
   kill_tracked_app
-  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE \
+  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE \
     CCHOUSE_HOME="$HOME_DIR" CCH_UI_PREVIEW=1 \
     "$BIN" >/dev/null 2>&1 &
   LAUNCHED_PID="$!"
