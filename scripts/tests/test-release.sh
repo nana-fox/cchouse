@@ -335,8 +335,18 @@ esac
 while [ "$1" != --target-dir ]; do shift; done
 target="$2"
 [ ! -e "$target" ]
+case "$platform" in
+  aarch64-apple-darwin) [[ "$target" == */target/host ]] || exit 1; sleep 0.15 ;;
+  aarch64-unknown-linux-musl) [[ "$target" == */target/linux ]] || exit 1 ;;
+esac
 artifacts="$target/$platform/release"
 mkdir -p "$artifacts"
+if [ -n "${CARGO_CHILD_PID_FILE:-}" ]; then
+  sleep 60 &
+  printf '%s\n' "$!" >>"$CARGO_CHILD_PID_FILE"
+  wait
+  exit 0
+fi
 if [ "$platform" = aarch64-apple-darwin ]; then
   touch "$artifacts/libcch_gateway.a" "$artifacts/cch-nethelper"
   chmod +x "$artifacts/cch-nethelper"
@@ -401,7 +411,8 @@ echo "PASS packaged runtime smoke"
 ''')
     script("scripts/m1-gate.sh", r'''
 [ "$1" = L2 ]
-[ -f "$CCH_GATE_DMG" ] && [ -f "$CCH_GATE_NODES" ]
+[ -f "$CCH_GATE_DMG" ] && [ -f "$CCH_GATE_NODES" ] && [ ! -L "$CCH_GATE_NODES" ]
+[ "$(stat -f %Lp "$CCH_GATE_NODES")" = "600" ]
 [ -f "$CCH_GATE_REPORT_DIR/round.json" ]
 if [ "$CASE" = auto-l2-fails ]; then
   echo "m1-gate: failed" >&2
@@ -759,6 +770,7 @@ echo "m1-gate: PASS"
     nodes_file.chmod(0o600)
     auto_l2, output, _, remote = run("auto-l2-success", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))
     assert auto_l2.returncode == 0 and remote["public"] and "m1-gate: PASS" in auto_l2.stdout, (auto_l2, remote)
+    assert "Evidence dir " in auto_l2.stdout and auto_l2.stdout.index("Evidence dir ") < auto_l2.stdout.index("m1-gate: PASS")
     assert "nodes.conf" not in (output / "release-state").read_text()
     auto_l2_fail, _, events, state = run("auto-l2-fails", publish=True, extra_flags=("--m1-nodes", str(nodes_file)))
     assert auto_l2_fail.returncode != 0 and not state["public"] and not git_mutations(events), auto_l2_fail
@@ -769,6 +781,71 @@ echo "m1-gate: PASS"
     bad_nodes.parent.mkdir(parents=True)
     bad_nodes.write_text("exit=socks5://192.0.2.1:1080\n")
     assert run("nodes-data-root", publish=True, extra_flags=("--m1-nodes", str(bad_nodes)))[0].returncode != 0
+    nodes_link = root / "nodes-link.conf"
+    nodes_link.symlink_to(nodes_file)
+    res = run("nodes-symlink", publish=True, extra_flags=("--m1-nodes", str(nodes_link)))[0]
+    assert res.returncode != 0 and "built-rust" not in res.stdout, res
+    nodes_644 = root / "nodes-644.conf"
+    nodes_644.write_text("exit=socks5://192.0.2.1:1080\n")
+    nodes_644.chmod(0o644)
+    res = run("nodes-bad-perm", publish=True, extra_flags=("--m1-nodes", str(nodes_644)))[0]
+    assert res.returncode != 0 and "built-rust" not in res.stdout, res
+    nodes_bad_fmt = root / "nodes-bad-fmt.conf"
+    nodes_bad_fmt.write_text("exit=socks5://192.0.2.1:1080\nunknown_key=foo\n")
+    nodes_bad_fmt.chmod(0o600)
+    res = run("nodes-bad-format", publish=True, extra_flags=("--m1-nodes", str(nodes_bad_fmt)))[0]
+    assert res.returncode != 0 and "built-rust" not in res.stdout, res
+    custom_home = root / "custom-data-root"
+    (custom_home / "sub").mkdir(parents=True)
+    (custom_home / "layout-version").write_text("2\n")
+    custom_nodes = custom_home / "sub/nodes.conf"
+    custom_nodes.write_text("exit=socks5://192.0.2.1:1080\n")
+    custom_nodes.chmod(0o600)
+    res = run("nodes-custom-layout", publish=True, extra_flags=("--m1-nodes", str(custom_nodes)), CCHOUSE_HOME=str(custom_home))[0]
+    assert res.returncode != 0 and "built-rust" not in res.stdout, res
+    cred_arg = "vless://secret-token-no-echo@198.51.100.2:443#node"
+    res = run("nodes-cred-arg", publish=True, extra_flags=("--m1-nodes", cred_arg))[0]
+    assert res.returncode != 0 and "secret-token-no-echo" not in res.stderr and "built-rust" not in res.stdout, res
+    res = run("light-nodes-rejected", publish=True, version_tag="v0.1.9",
+              extra_flags=("--tier", "light", "--reason", "display-only change", "--m1-nodes", str(nodes_file)))[0]
+    assert res.returncode != 0 and "--m1-nodes is only valid for heavy releases" in res.stderr and "built-rust" not in res.stdout, res
+    # SIGTERM during parallel Rust build reaps grandchild cargo descendants promptly.
+    term_pid_file = root / "cargo-children.pids"
+    term_out = root / "cargo-term-out"
+    term_notes = root / "notes.md"
+    term_proof = root / "proof"
+    term_notes.write_text("release notes\n")
+    term_proof.mkdir(exist_ok=True, mode=0o700)
+    (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString=tag[1:])))
+    term_env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE="cargo-term", FINAL_OUT=str(term_out),
+                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
+                    STATE=str(root / "cargo-term-state.json"), EVENTS=str(root / "cargo-term-events.jsonl"),
+                    TEST_TAG=tag, TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
+                    MOCK_SMOKE_RECEIPT=json.dumps({"dmg_sha256": "0" * 64, "app_commit": commit, "runtime": dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit), "kind": "packaged-runtime-smoke", "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}),
+                    MOCK_M1_RESULT="{}", MOCK_M1_REPORT="report", EXPECTED_GUEST_BUILD=commit, CARGO_CHILD_PID_FILE=str(term_pid_file))
+    (root / "cargo-term-state.json").write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False, fetches=0)))
+    (root / "cargo-term-events.jsonl").write_text("")
+    term_proc = subprocess.Popen(["bash", root / "scripts/release.sh", tag, "--dry-run", "--out", term_out],
+                                 stdin=subprocess.DEVNULL, env=term_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if term_pid_file.exists() and len(term_pid_file.read_text().splitlines()) >= 2:
+            break
+        time.sleep(0.05)
+    child_pids = [int(line) for line in term_pid_file.read_text().splitlines() if line.strip()]
+    assert len(child_pids) >= 2, child_pids
+    term_proc.terminate()
+    term_proc.wait(timeout=12)
+    assert term_proc.returncode != 0
+    for cpid in child_pids:
+        for _ in range(20):
+            try:
+                os.kill(cpid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"grandchild cargo PID {cpid} survived SIGTERM")
     print("PASS automatic smoke, L2 polling and timeout, light override reason and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)

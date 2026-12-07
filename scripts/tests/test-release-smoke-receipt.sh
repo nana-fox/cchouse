@@ -65,6 +65,10 @@ else:
         print("cchouse: runtime preparation failed: fixture source unreachable", flush=True)
         while True:
             time.sleep(0.1)
+    if os.getenv("HANG_APP"):
+        (fixture / "app.pid").write_text(str(os.getpid()))
+        while True:
+            time.sleep(0.1)
     (home / "layout-version").write_text("3\n")
     base = home / "base"
     base.mkdir()
@@ -118,7 +122,8 @@ PY
 dl_cache="$work/dl-cache"
 mkdir -p "$dl_cache/sha256"
 chmod 700 "$dl_cache" "$dl_cache/sha256"
-CCH_RELEASE_DL_CACHE="$dl_cache" WRITE_DOWNLOAD=1 smoke evidence/cache-write.json
+CCH_RELEASE_DL_CACHE="$dl_cache" WRITE_DOWNLOAD=1 smoke evidence/cache-write.json >write.out
+grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' write.out
 python3 - <<'PY'
 from pathlib import Path
 import hashlib
@@ -130,7 +135,8 @@ assert not (cache / ("f" * 64)).exists()
 (cache / ("e" * 64)).write_bytes(b"extra")
 PY
 # Corrupted/unpinned entries are ignored so fresh stays empty
-CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-corrupt.json
+CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-corrupt.json >corrupt.out
+grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' corrupt.out
 # Valid pinned entry is seeded and verified
 python3 - <<'PY'
 from pathlib import Path
@@ -138,8 +144,62 @@ import hashlib
 cache = Path("dl-cache/sha256")
 (cache / hashlib.sha256(b"Claude").hexdigest()).write_bytes(b"Claude")
 PY
-CCH_RELEASE_DL_CACHE="$dl_cache" EXPECT_SEEDED=1 smoke evidence/cache-hit.json
+CCH_RELEASE_DL_CACHE="$dl_cache" EXPECT_SEEDED=1 smoke evidence/cache-hit.json >hit.out
+grep -Fxq 'PASS cache-seeded setup produced verified layout 3 media and pinned Claude Code' hit.out
 ! CCH_RELEASE_DL_CACHE="/tmp/Library/Application Support/cchouse/dl" smoke evidence/cache-bad-root.json
+
+# Custom layout-2 caller home and symlink child cache guards must refuse without mutating targets.
+custom_home="$work/custom-layout2"
+mkdir -p "$custom_home"
+printf '2\n' >"$custom_home/layout-version"
+! CCH_RELEASE_CALLER_HOME="$custom_home" CCH_RELEASE_DL_CACHE="$custom_home/dl" WRITE_DOWNLOAD=1 smoke evidence/cache-caller.json
+[ ! -e "$custom_home/dl" ]
+sym_target="$work/sym-target"
+mkdir -p "$sym_target"
+chmod 755 "$sym_target"
+sym_cache="$work/dl-sym"
+mkdir -p "$sym_cache"
+chmod 700 "$sym_cache"
+ln -s "$sym_target" "$sym_cache/sha256"
+! CCH_RELEASE_DL_CACHE="$sym_cache" smoke evidence/cache-sym.json
+[ "$(stat -f %Lp "$sym_target")" = 755 ]
+
+# Explicit 0500 and 0755 cache directories are refused; default cache bootstraps under isolated HOME.
+chmod 500 "$dl_cache"
+! CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-0500.json
 chmod 755 "$dl_cache"
 ! CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-bad-perm.json
+chmod 700 "$dl_cache"
+iso_home="$work/iso-home"
+mkdir -p "$iso_home/Library/Caches"
+chmod 700 "$iso_home" "$iso_home/Library" "$iso_home/Library/Caches"
+HOME="$iso_home" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-default.json
+[ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate")" = 700 ]
+[ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate/downloads")" = 700 ]
+[ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate/downloads/sha256")" = 700 ]
+
+# Staggered concurrent attachment of a real scratch UDZO DMG succeeds without Resource busy.
+real_src="$work/real-src"
+mkdir -p "$real_src" "$work/real-mnt-l2"
+cp -R "$work/fixture.app" "$real_src/cchouse.app"
+real_dmg="$work/real-candidate.dmg"
+/usr/bin/hdiutil create -volname "cchouse-test" -srcfolder "$real_src" -ov -format UDZO "$real_dmg" >/dev/null
+/usr/bin/hdiutil attach "$real_dmg" -readonly -nobrowse -noautoopen -mountpoint "$work/real-mnt-l2" -quiet
+PATH="/usr/bin:/bin:/usr/sbin:/sbin" CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$real_dmg" --receipt evidence/real-concurrent.json
+/usr/bin/hdiutil detach "$work/real-mnt-l2" -quiet
+
+# SIGTERM cancels smoke promptly and reaps the child App process group.
+HANG_APP=1 bash -c '
+  work="$1"; root="$2"
+  export FIXTURE="$work" PATH="$work/tools:$PATH" RECORD_PID=1
+  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/term.json" >/dev/null 2>&1 &
+  spid=$!
+  for _ in $(seq 1 50); do [ -s "$work/app.pid" ] && break; sleep 0.1; done
+  [ -s "$work/app.pid" ]
+  apid="$(cat "$work/app.pid")"
+  kill -TERM "$spid"
+  wait "$spid" && exit 1 || true
+  for _ in $(seq 1 30); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
+  ! kill -0 "$apid" 2>/dev/null
+' _ "$work" "$ROOT"
 echo 'PASS release-smoke verified download cache seeding, write-back and safety guards'

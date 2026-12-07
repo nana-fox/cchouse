@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "release-smoke: $*" >&2; exit 1; }
-dmg="" receipt="" mounted=""
+dmg="" receipt="" mounted="" py_pid=""
 case "$#" in
   1) app="$1" ;;
   4) [ "$1" = --dmg ] && [ "$3" = --receipt ] ||
@@ -15,8 +15,20 @@ esac
 work="$(mktemp -d /tmp/cch-release-smoke.XXXXXX)"
 work="$(cd "$work" && pwd -P)"
 cleanup() {
-  local rc=$? mounts
+  local rc=$? mounts deadline
   trap '' HUP INT TERM
+  if [ -n "$py_pid" ] && kill -0 "$py_pid" 2>/dev/null; then
+    kill -TERM "$py_pid" 2>/dev/null || true
+    deadline=$((SECONDS + 6))
+    while kill -0 "$py_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+      sleep 0.2
+    done
+    if kill -0 "$py_pid" 2>/dev/null; then
+      kill -KILL "$py_pid" 2>/dev/null || true
+    fi
+    wait "$py_pid" 2>/dev/null || true
+    py_pid=""
+  fi
   if [ -n "$mounted" ] && ! hdiutil detach "$mounted" -quiet; then
     mounts="$(mount)" || die 'could not inspect mounts; retained scratch'
     [[ "$mounts" != *" on $mounted ("* ]] || die 'could not detach DMG; retained scratch'
@@ -31,13 +43,17 @@ trap 'exit 143' TERM HUP
 sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
 if [ -n "$dmg" ]; then
   digest="$(sha256 "$dmg")"
+  smoke_dmg="$work/$(basename "$dmg")"
+  cp -c "$dmg" "$smoke_dmg" 2>/dev/null || cp "$dmg" "$smoke_dmg"
+  chmod a-w "$smoke_dmg"
+  [ "$(sha256 "$smoke_dmg")" = "$digest" ] || die 'DMG changed during smoke'
   mounted="$work/volume"
   mkdir "$mounted"
-  hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mounted" -quiet
+  hdiutil attach "$smoke_dmg" -readonly -nobrowse -noautoopen -mountpoint "$mounted" -quiet
   app="$mounted/cchouse.app"
 fi
 pin="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$app")"
-python3 -I - "$app" "$work" "$pin" <<'PY'
+python3 -I - "$app" "$work" "$pin" <<'PY' &
 import hashlib
 import json
 import os
@@ -45,6 +61,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,51 +74,118 @@ binary = (app / "Contents/MacOS/cchouse").resolve()
 
 REFUSED_ROOTS = ("Application Support/cchouse", "cchouse-cli")
 HEX64 = re.compile(r"^[a-f0-9]{64}$")
+cancelled = False
+
+
+def handle_signal(signum, _frame):
+    global cancelled
+    cancelled = True
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, handle_signal)
+signal.signal(signal.SIGINT, handle_signal)
+
+
+def strict_user_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and not stat.S_ISLNK(st.st_mode)
+        and st.st_uid == os.getuid()
+        and stat.S_IMODE(st.st_mode) == 0o700
+    )
+
+
+def ensure_strict_dir(path: Path) -> bool:
+    if os.path.lexists(path):
+        return strict_user_dir(path)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        return strict_user_dir(path)
+    except OSError:
+        return False
+    return strict_user_dir(path)
+
+
+def is_protected_data_root(resolved: Path) -> bool:
+    work_res = work.resolve(strict=False)
+    skip_ancestors = {Path("/"), Path.home().resolve(strict=False), work_res, *work_res.parents}
+    protected_roots = [
+        (Path.home() / "Library" / "Application Support" / "cchouse").resolve(strict=False),
+        (Path.home() / "Library" / "Application Support" / "cchouse-dev").resolve(strict=False),
+    ]
+    for env_key in ("CCH_RELEASE_CALLER_HOME", "CCHOUSE_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if not val:
+            continue
+        p = Path(val).resolve(strict=False)
+        if env_key == "CCHOUSE_HOME" and (p == work_res or work_res in p.parents):
+            continue
+        protected_roots.append(p)
+    target = resolved.resolve(strict=False)
+    for anc in (target, *target.parents):
+        if any(bad in str(anc) for bad in REFUSED_ROOTS):
+            return True
+        if any(anc == root or root in anc.parents for root in protected_roots):
+            return True
+        if anc in skip_ancestors:
+            continue
+        if (
+            os.path.lexists(anc / "layout-version")
+            or (anc / "accounts").is_dir()
+            or (anc / "secrets").is_dir()
+            or (anc / "base" / "manifest.json").is_file()
+        ):
+            return True
+    return False
+
 
 def resolve_dl_cache():
     raw = os.environ.get("CCH_RELEASE_DL_CACHE", "").strip()
     if raw in ("off", "none"):
-        return None
+        return None, False, None
     if raw:
         if any(bad in raw for bad in REFUSED_ROOTS):
             sys.exit("release-smoke: refusing CCH_RELEASE_DL_CACHE inside cchouse data directory")
         path = Path(raw)
+        if os.path.lexists(path) and path.is_symlink():
+            sys.exit("release-smoke: CCH_RELEASE_DL_CACHE cannot be a symlink")
         try:
             parent = path.parent.resolve(strict=True)
         except OSError:
             sys.exit("release-smoke: CCH_RELEASE_DL_CACHE parent directory does not exist")
         resolved = parent / path.name
-        if any(bad in str(resolved) for bad in REFUSED_ROOTS):
+        if is_protected_data_root(resolved):
             sys.exit("release-smoke: refusing CCH_RELEASE_DL_CACHE inside cchouse data directory")
-        if path.is_symlink():
-            sys.exit("release-smoke: CCH_RELEASE_DL_CACHE cannot be a symlink")
-        if resolved.exists():
-            st = resolved.lstat()
-            if not resolved.is_dir() or resolved.is_symlink() or st.st_uid != os.getuid() or (st.st_mode & 0o077):
-                sys.exit("release-smoke: unsafe CCH_RELEASE_DL_CACHE directory")
-        else:
-            os.makedirs(resolved, mode=0o700, exist_ok=True)
-        return resolved
+        if os.path.lexists(resolved) and not strict_user_dir(resolved):
+            sys.exit("release-smoke: unsafe CCH_RELEASE_DL_CACHE directory")
+        sha_dir = resolved / "sha256"
+        if os.path.lexists(sha_dir) and not strict_user_dir(sha_dir):
+            sys.exit("release-smoke: unsafe CCH_RELEASE_DL_CACHE directory")
+        return resolved, True, None
 
-    gate_root = Path.home() / "Library" / "Caches" / "cchouse-gate"
+    caches_dir = Path.home() / "Library" / "Caches"
+    if not caches_dir.exists() or caches_dir.is_symlink() or not caches_dir.is_dir():
+        return None, False, None
     try:
-        st = gate_root.lstat()
+        if caches_dir.lstat().st_uid != os.getuid():
+            return None, False, None
     except OSError:
-        return None
-    if not gate_root.is_dir() or gate_root.is_symlink() or st.st_uid != os.getuid() or (st.st_mode & 0o077):
-        return None
+        return None, False, None
+    gate_root = caches_dir / "cchouse-gate"
     candidate = gate_root / "downloads"
-    if candidate.exists():
-        cst = candidate.lstat()
-        if not candidate.is_dir() or candidate.is_symlink() or cst.st_uid != os.getuid() or (cst.st_mode & 0o077):
-            return None
-    return candidate
-
-def safe_user_dir(path: Path) -> bool:
-    if not path.exists():
-        return False
-    st = path.lstat()
-    return path.is_dir() and not path.is_symlink() and st.st_uid == os.getuid() and not (st.st_mode & 0o077)
+    sha_dir = candidate / "sha256"
+    for p in (gate_root, candidate, sha_dir):
+        if os.path.lexists(p) and not strict_user_dir(p):
+            return None, False, None
+    if is_protected_data_root(candidate):
+        return None, False, None
+    return candidate, False, gate_root
 
 def clone_or_copy(src: Path, dst: Path):
     if subprocess.run(["cp", "-c", str(src), str(dst)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
@@ -135,14 +219,20 @@ def await_launch(home, name, check, timeout):
                 time.sleep(0.25)
         finally:
             if process.poll() is None:
-                process.terminate()
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
             try:
-                status = process.wait(25)
+                status = process.wait(5 if cancelled else 25)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 process.wait()
                 sys.exit(f"release-smoke: {name} did not drain before exit")
-            if name == "fresh" and status != 0:
+            if not cancelled and name == "fresh" and status != 0:
                 sys.exit(f"release-smoke: fresh App exited with status {status}")
 
 def digest(path):
@@ -166,24 +256,37 @@ print("PASS layout-version=2 refused with original files intact", flush=True)
 
 home = work / "fresh"
 home.mkdir()
-dl_cache = resolve_dl_cache()
+dl_cache, cache_explicit, gate_root = resolve_dl_cache()
 pinned_digests = collect_pinned_digests()
-if dl_cache is not None:
+seeded = 0
+if dl_cache is not None and not is_protected_data_root(dl_cache):
     cache_sha256 = dl_cache / "sha256"
-    if safe_user_dir(cache_sha256):
+    if strict_user_dir(dl_cache) and strict_user_dir(cache_sha256):
         dest_dir = home / "downloads" / "sha256"
-        seeded = 0
         for entry in cache_sha256.iterdir():
-            if entry.name not in pinned_digests or entry.is_symlink() or not entry.is_file():
+            if entry.name not in pinned_digests or entry.is_symlink():
                 continue
-            if digest(entry) != entry.name:
+            try:
+                est = os.lstat(entry)
+            except OSError:
                 continue
-            if seeded == 0:
-                os.makedirs(dest_dir, mode=0o700, exist_ok=True)
-                os.chmod(home / "downloads", 0o700)
-                os.chmod(dest_dir, 0o700)
-            clone_or_copy(entry, dest_dir / entry.name)
-            seeded += 1
+            if not stat.S_ISREG(est.st_mode):
+                continue
+            fd, staged_name = tempfile.mkstemp(prefix=".seed-", dir=str(work))
+            os.close(fd)
+            staged = Path(staged_name)
+            try:
+                clone_or_copy(entry, staged)
+                if digest(staged) != entry.name:
+                    continue
+                if seeded == 0:
+                    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+                os.chmod(staged, 0o600)
+                os.replace(staged, dest_dir / entry.name)
+                seeded += 1
+            finally:
+                if os.path.lexists(staged):
+                    staged.unlink()
         if seeded > 0:
             layout_file = home / "layout-version"
             layout_file.write_bytes(b"3\n")
@@ -204,35 +307,67 @@ if (digest(base / "debian13-arm64.raw") != local["disk"]["sha256"]
 if list((home / "run").glob("base-staging-*")):
     sys.exit("release-smoke: provisioner staging survived shutdown")
 if dl_cache is not None and (home / "downloads" / "sha256").is_dir():
-    os.makedirs(dl_cache, mode=0o700, exist_ok=True)
-    os.chmod(dl_cache, 0o700)
-    cache_sha256 = dl_cache / "sha256"
-    os.makedirs(cache_sha256, mode=0o700, exist_ok=True)
-    os.chmod(cache_sha256, 0o700)
-    if safe_user_dir(dl_cache) and safe_user_dir(cache_sha256):
-        stored = 0
-        for entry in (home / "downloads" / "sha256").iterdir():
-            if entry.name not in pinned_digests or entry.is_symlink() or not entry.is_file():
-                continue
-            target = cache_sha256 / entry.name
-            if target.exists() and not target.is_symlink() and target.is_file() and digest(target) == entry.name:
-                continue
-            if digest(entry) != entry.name:
-                continue
-            fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(cache_sha256))
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            try:
-                clone_or_copy(entry, tmp_path)
-                os.replace(tmp_path, target)
-                stored += 1
-            finally:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-        if stored > 0:
-            print(f"Cached {stored} verified download(s) for future releases", flush=True)
-print("PASS empty-root setup produced verified layout 3 media and pinned Claude Code")
+    if is_protected_data_root(dl_cache):
+        if cache_explicit:
+            sys.exit("release-smoke: refusing CCH_RELEASE_DL_CACHE inside cchouse data directory")
+    else:
+        cache_sha256 = dl_cache / "sha256"
+        dirs_ok = True
+        if gate_root is not None:
+            dirs_ok = ensure_strict_dir(gate_root)
+        if dirs_ok:
+            dirs_ok = ensure_strict_dir(dl_cache) and ensure_strict_dir(cache_sha256)
+        if not dirs_ok:
+            if cache_explicit:
+                sys.exit("release-smoke: unsafe CCH_RELEASE_DL_CACHE directory")
+        else:
+            stored = 0
+            for entry in (home / "downloads" / "sha256").iterdir():
+                if entry.name not in pinned_digests or entry.is_symlink():
+                    continue
+                try:
+                    est = os.lstat(entry)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(est.st_mode):
+                    continue
+                target = cache_sha256 / entry.name
+                if os.path.lexists(target):
+                    if target.is_symlink():
+                        continue
+                    try:
+                        tst = os.lstat(target)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(tst.st_mode) and digest(target) == entry.name:
+                        continue
+                    if not stat.S_ISREG(tst.st_mode):
+                        continue
+                fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(cache_sha256))
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    clone_or_copy(entry, tmp_path)
+                    if digest(tmp_path) != entry.name:
+                        continue
+                    os.chmod(tmp_path, 0o600)
+                    os.replace(tmp_path, target)
+                    stored += 1
+                finally:
+                    if os.path.lexists(tmp_path):
+                        tmp_path.unlink()
+            if stored > 0:
+                print(f"Cached {stored} verified download(s) for future releases", flush=True)
+if seeded > 0:
+    print("PASS cache-seeded setup produced verified layout 3 media and pinned Claude Code")
+else:
+    print("PASS empty-root setup produced verified layout 3 media and pinned Claude Code")
 PY
+py_pid=$!
+py_rc=0
+wait "$py_pid" || py_rc=$?
+py_pid=""
+[ "$py_rc" -eq 0 ] || exit "$py_rc"
 if [ -n "$dmg" ]; then
   hdiutil detach "$mounted" -quiet || die 'could not detach candidate'
   mounted=""

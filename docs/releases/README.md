@@ -35,7 +35,7 @@ scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence" 
 # scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence" --notes-file "$NOTES" --out "$OUT"
 ```
 
-两个档位都在发布机生成 `release-smoke.json`。`release-smoke.sh` 默认复用本机已通过清单摘要校验的 `~/Library/Caches/cchouse-gate/downloads`（APFS 克隆，可用 `CCH_RELEASE_DL_CACHE` 覆盖或设为 `off` 禁用）；首次完整下载校验后自动回写缓存以加速后续发版。heavy 在公证通过后即生成候选 `DMG` 和证据子目录 `ROUND`，若未传 `--m1-nodes`，则在同提交的 Apple Silicon Mac 上用隔离数据目录并行或随后跑 L2。若跨机器，先将本轮 `round.json` 放入权限为 0700 的证据目录。保留 `m1-result.json`、`m1-result.md` 的修改时间传回发布机。
+两个档位都在发布机生成 `release-smoke.json`。`release-smoke.sh` 默认在 `~/Library/Caches/cchouse-gate/downloads`（`0700`）复用或自动创建经清单摘要校验的 downloads 缓存（APFS 克隆，日志区分缓存命中与空目录冷启；需纯冷启校验空目录布局初始化时传 `CCH_RELEASE_DL_CACHE=off`）。heavy 在公证通过后即生成候选 `DMG` 和证据子目录 `ROUND`，并在启动 smoke 前打印 `Candidate`、`SHA-256` 与 `Evidence dir`；若未传 `--m1-nodes`（仅 heavy 可用，须为非符号链接的 `0600` 私有常规文件且不在 cchouse 数据目录内），则在同提交的 Apple Silicon Mac 上用隔离数据目录并行或随后跑 L2。若跨机器，先将本轮 `round.json` 放入权限为 0700 的证据目录。保留 `m1-result.json`、`m1-result.md` 的修改时间传回发布机。
 
 ```bash
 CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \

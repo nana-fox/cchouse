@@ -5,6 +5,7 @@ umask 077
 started=$SECONDS
 started_at="$(date -u +%FT%TZ)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+caller_cchouse_home="${CCHOUSE_HOME:-}"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
@@ -120,6 +121,104 @@ if [[ "$version" = *-* ]]; then prerelease=(--prerelease); make_latest=false; fi
 private_dir() {
   [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%Lp:%u' "$1")" = "700:$(id -u)" ]
 }
+validate_m1_nodes() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import ipaddress
+import os
+from pathlib import Path
+import stat
+import sys
+
+raw, caller_home, snapshot_out = sys.argv[1:4]
+REFUSED_ROOTS = ("Application Support/cchouse", "cchouse-cli")
+if any(bad in raw for bad in REFUSED_ROOTS):
+    sys.exit("release: --m1-nodes cannot point inside a cchouse data directory")
+path = Path(raw)
+if os.path.islink(path):
+    sys.exit("release: --m1-nodes cannot be a symlink")
+try:
+    parent = path.parent.resolve(strict=True)
+except OSError:
+    sys.exit("release: --m1-nodes must be a private (0600) regular file")
+resolved = parent / path.name
+protected = [
+    (Path.home() / "Library" / "Application Support" / "cchouse").resolve(strict=False),
+    (Path.home() / "Library" / "Application Support" / "cchouse-dev").resolve(strict=False),
+]
+if caller_home.strip():
+    protected.append(Path(caller_home.strip()).resolve(strict=False))
+skip = {Path("/"), Path.home().resolve(strict=False)}
+for anc in (resolved, *resolved.parents):
+    if any(bad in str(anc) for bad in REFUSED_ROOTS):
+        sys.exit("release: --m1-nodes cannot point inside a cchouse data directory")
+    if any(anc == root or root in anc.parents for root in protected):
+        sys.exit("release: --m1-nodes cannot point inside a cchouse data directory")
+    if anc in skip:
+        continue
+    if (
+        os.path.lexists(anc / "layout-version")
+        or (anc / "accounts").is_dir()
+        or (anc / "secrets").is_dir()
+        or (anc / "base" / "manifest.json").is_file()
+    ):
+        sys.exit("release: --m1-nodes cannot point inside a cchouse data directory")
+
+try:
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit("release: --m1-nodes must be a private (0600) regular file")
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0 or (st.st_mode & 0o400) == 0:
+        sys.exit("release: --m1-nodes must be a private (0600) regular file")
+    with os.fdopen(fd, "rb") as stream:
+        fd = -1
+        raw_bytes = stream.read(65537)
+finally:
+    if fd >= 0:
+        os.close(fd)
+
+if len(raw_bytes) > 65536:
+    sys.exit("release: --m1-nodes has invalid format")
+try:
+    text = raw_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit("release: --m1-nodes has invalid format")
+
+seen = set()
+parsed = {}
+for line in text.splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    key, sep, val = line.partition("=")
+    key = key.strip()
+    val = val.strip()
+    if not sep or key not in ("exit", "front", "expect_ip") or key in seen:
+        sys.exit("release: --m1-nodes has invalid format")
+    seen.add(key)
+    if key in ("exit", "front") and val:
+        if "://" not in val or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            sys.exit("release: --m1-nodes has invalid format")
+    elif key == "expect_ip" and val:
+        try:
+            ipaddress.ip_address(val)
+        except ValueError:
+            sys.exit("release: --m1-nodes has invalid format")
+    parsed[key] = val
+
+if not parsed.get("exit"):
+    sys.exit("release: --m1-nodes has invalid format")
+
+if snapshot_out:
+    out_fd = os.open(snapshot_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(out_fd, "w", encoding="utf-8") as dst:
+        for key in ("exit", "front", "expect_ip"):
+            if parsed.get(key):
+                dst.write(f"{key}={parsed[key]}\n")
+PY
+}
 if [ "$mode" = --publish ]; then
   [ "$wait_for_m1" = yes ] || die '--publish requires --wait-for-m1'
   [ -n "$notes" ] || die '--publish requires --notes-file'
@@ -130,9 +229,7 @@ if [ "$mode" = --publish ]; then
   check_signing_identity "$identity"
   [ -n "$profile" ] || die 'NOTARY_PROFILE is required'
   if [ -n "$m1_nodes" ]; then
-    [[ "$m1_nodes" != *"Application Support/cchouse"* && "$m1_nodes" != *cchouse-cli* ]] ||
-      die '--m1-nodes cannot point inside a cchouse data directory'
-    [ -f "$m1_nodes" ] && [ -r "$m1_nodes" ] || die "--m1-nodes must be a readable file: $m1_nodes"
+    validate_m1_nodes "$m1_nodes" "$caller_cchouse_home" ""
   fi
 else
   [ -z "$evidence$notes$requested_tier$m1_nodes" ] && [ "$wait_for_m1" = no ] ||
@@ -182,7 +279,71 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-locked_promotion=no checkpoint_ready=no guest_pid="" smoke_pid="" l2_pid=""
+locked_promotion=no checkpoint_ready=no host_pid="" guest_pid="" smoke_pid="" l2_pid=""
+start_pgroup() {
+  exec python3 -I -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+terminate_pgroups() {
+  local pids=() p
+  for p in "$@"; do
+    [ -n "$p" ] && pids+=("$p")
+  done
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  python3 -I - "${pids[@]}" <<'PY' || true
+import os
+import signal
+import sys
+import time
+
+pids = []
+for raw in sys.argv[1:]:
+    try:
+        pids.append(int(raw))
+    except ValueError:
+        pass
+
+def send_one(pid, sig):
+    try:
+        os.killpg(pid, sig)
+        return
+    except OSError:
+        pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+def alive(pid):
+    for fn in (os.killpg, os.kill):
+        try:
+            fn(pid, 0)
+            return True
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return True
+        except OSError:
+            pass
+    return False
+
+for pid in pids:
+    send_one(pid, signal.SIGTERM)
+deadline = time.monotonic() + 6.0
+while time.monotonic() < deadline and any(alive(pid) for pid in pids):
+    time.sleep(0.2)
+for pid in pids:
+    if alive(pid):
+        send_one(pid, signal.SIGKILL)
+PY
+  for p in "${pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+}
 release_log="" phase=preflight phase_start=$started phase_times=""
 lock_candidate() {
   # Bash keeps the directory descriptor open after the Python child takes the lease.
@@ -284,14 +445,10 @@ rollback() {
 }
 
 cleanup() {
-  local status=$? mounts bg
+  local status=$? mounts
   trap '' HUP INT TERM
-  for bg in "$guest_pid" "$smoke_pid" "$l2_pid"; do
-    if [ -n "$bg" ] && kill -0 "$bg" 2>/dev/null; then
-      kill "$bg" 2>/dev/null || true
-      wait "$bg" 2>/dev/null || true
-    fi
-  done
+  terminate_pgroups "$host_pid" "$guest_pid" "$smoke_pid" "$l2_pid"
+  host_pid="" guest_pid="" smoke_pid="" l2_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -375,6 +532,14 @@ else
 fi
 tier="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tier"])' <<<"$classification")"
 case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
+m1_nodes_snapshot=""
+if [ "$tier" = light ] && [ -n "$m1_nodes" ]; then
+  die '--m1-nodes is only valid for heavy releases'
+fi
+if [ "$recovery" = no ] && [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes" ]; then
+  m1_nodes_snapshot="$work/m1-nodes.env"
+  validate_m1_nodes "$m1_nodes" "$caller_cchouse_home" "$m1_nodes_snapshot"
+fi
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
 tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
 if [ "$recovery" = yes ]; then
@@ -465,20 +630,32 @@ if [ "$recovery" = no ]; then
     "--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$ROOT=/src" \
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps" "--remap-path-prefix=$build_work=/release")"
   guest_log="$build_work/guest-rust.log"
-  CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" \
+  host_log="$build_work/host-rust.log"
+  start_pgroup env CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" \
     cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-unknown-linux-musl \
       --target-dir "$rust_target/linux" --package cch-guestd --bins >"$guest_log" 2>&1 &
   guest_pid=$!
+  start_pgroup env CARGO_ENCODED_RUSTFLAGS="$encoded_flags" \
+    cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
+      --target-dir "$rust_target/host" --package cch-gateway --package cch-nethelper --lib --bins >"$host_log" 2>&1 &
+  host_pid=$!
   host_rc=0
-  CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
-    --target-dir "$rust_target" --package cch-gateway --package cch-nethelper --lib --bins || host_rc=$?
+  wait "$host_pid" || host_rc=$?
+  host_pid=""
+  if [ "$host_rc" -ne 0 ] && [ -n "$guest_pid" ]; then
+    terminate_pgroups "$guest_pid"
+    guest_pid=""
+  fi
   guest_rc=0
-  wait "$guest_pid" || guest_rc=$?
-  guest_pid=""
+  if [ -n "$guest_pid" ]; then
+    wait "$guest_pid" || guest_rc=$?
+    guest_pid=""
+  fi
+  if [ -s "$host_log" ]; then cat "$host_log"; fi
   if [ -s "$guest_log" ]; then cat "$guest_log"; fi
   [ "$host_rc" -eq 0 ] || exit "$host_rc"
   [ "$guest_rc" -eq 0 ] || exit "$guest_rc"
-  export CCH_GATEWAY_LIB_DIR="$rust_target/aarch64-apple-darwin/release"
+  export CCH_GATEWAY_LIB_DIR="$rust_target/host/aarch64-apple-darwin/release"
   export CCH_GUESTD_DIR="$rust_target/linux/aarch64-unknown-linux-musl/release"
   export CCH_RELEASE_BUILD_MARKER="$marker_file"
   export CCH_NETHELPER="$CCH_GATEWAY_LIB_DIR/cch-nethelper"
@@ -550,18 +727,25 @@ if [ "$recovery" = no ]; then
     fi
   fi
   printf 'Candidate %s\nSHA-256 %s\n' "$dmg" "$digest"
+  if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
+    printf 'Evidence dir %s\n' "$evidence"
+  fi
   begin_phase runtime-smoke
-  bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
+  start_pgroup env CCH_RELEASE_CALLER_HOME="$caller_cchouse_home" bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
     --receipt "$artifacts/release-smoke.json" >"$artifacts/release-smoke.log" 2>&1 &
   smoke_pid=$!
-  if [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes" ]; then
-    CCH_GATE_DMG="$dmg" CCH_GATE_NODES="$m1_nodes" CCH_GATE_REPORT_DIR="$evidence" \
+  if [ "$publish" = yes ] && [ "$tier" = heavy ] && [ -n "$m1_nodes_snapshot" ]; then
+    start_pgroup env CCH_GATE_DMG="$dmg" CCH_GATE_NODES="$m1_nodes_snapshot" CCH_GATE_REPORT_DIR="$evidence" \
       bash "$ROOT/scripts/m1-gate.sh" L2 >"$work/m1-gate-run.log" 2>&1 &
     l2_pid=$!
   fi
   smoke_rc=0
   wait "$smoke_pid" || smoke_rc=$?
   smoke_pid=""
+  if [ "$smoke_rc" -ne 0 ] && [ -n "$l2_pid" ]; then
+    terminate_pgroups "$l2_pid"
+    l2_pid=""
+  fi
   l2_rc=0
   if [ -n "$l2_pid" ]; then
     wait "$l2_pid" || l2_rc=$?
