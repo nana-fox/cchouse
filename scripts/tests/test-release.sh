@@ -763,7 +763,21 @@ echo "PASS packaged runtime smoke"
     t0 = time.monotonic()
     fast_guest = run("host-slow-guest-fail", publish=True)[0]
     assert fast_guest.returncode != 0 and time.monotonic() - t0 < 5.0, fast_guest
-    # SIGTERM during parallel Rust build reaps grandchild cargo descendants promptly.
+    empty_ps = root / "empty-ps"
+    empty_ps.mkdir()
+    (empty_ps / "ps").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (empty_ps / "ps").chmod(0o755)
+    slow_ps = root / "slow-ps"
+    slow_ps.mkdir()
+    (slow_ps / "ps").write_text("#!/usr/bin/env bash\nsleep 5\nexec /bin/ps \"$@\"\n")
+    (slow_ps / "ps").chmod(0o755)
+    for ps_dir in (empty_ps, slow_ps):
+        t0 = time.monotonic()
+        res = run(f"host-slow-guest-fail-{ps_dir.name}", publish=True,
+                  CASE="host-slow-guest-fail",
+                  PATH=f"{ps_dir}:{root}/tools:{os.environ['PATH']}")[0]
+        assert res.returncode != 0 and time.monotonic() - t0 < 4.0, (ps_dir.name, res)
+    # SIGTERM during parallel Rust build reaps grandchild cargo descendants promptly even with slow ps.
     term_pid_file = root / "cargo-children.pids"
     term_out = root / "cargo-term-out"
     term_notes = root / "notes.md"
@@ -771,7 +785,7 @@ echo "PASS packaged runtime smoke"
     term_notes.write_text("release notes\n")
     term_proof.mkdir(exist_ok=True, mode=0o700)
     (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString=tag[1:])))
-    term_env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE="cargo-term", FINAL_OUT=str(term_out),
+    term_env = dict(os.environ, PATH=f"{slow_ps}:{root}/tools:{os.environ['PATH']}", CASE="cargo-term", FINAL_OUT=str(term_out),
                     CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                     STATE=str(root / "cargo-term-state.json"), EVENTS=str(root / "cargo-term-events.jsonl"),
                     TEST_TAG=tag, TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
@@ -779,6 +793,7 @@ echo "PASS packaged runtime smoke"
                     MOCK_M1_RESULT="{}", MOCK_M1_REPORT="report", EXPECTED_GUEST_BUILD=commit, CARGO_CHILD_PID_FILE=str(term_pid_file))
     (root / "cargo-term-state.json").write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False, fetches=0)))
     (root / "cargo-term-events.jsonl").write_text("")
+    t_term0 = time.monotonic()
     term_proc = subprocess.Popen(["bash", root / "scripts/release.sh", tag, "--dry-run", "--out", term_out],
                                  stdin=subprocess.DEVNULL, env=term_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.monotonic() + 10
@@ -788,9 +803,10 @@ echo "PASS packaged runtime smoke"
         time.sleep(0.05)
     child_pids = [int(line) for line in term_pid_file.read_text().splitlines() if line.strip()]
     assert len(child_pids) >= 2, child_pids
+    t_kill = time.monotonic()
     term_proc.terminate()
     term_proc.wait(timeout=12)
-    assert term_proc.returncode != 0
+    assert term_proc.returncode != 0 and time.monotonic() - t_kill < 4.0, (term_proc.returncode, time.monotonic() - t_kill)
     for cpid in child_pids:
         for _ in range(20):
             try:

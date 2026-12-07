@@ -176,7 +176,7 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-locked_promotion=no checkpoint_ready=no host_pid="" guest_pid="" smoke_pid=""
+locked_promotion=no checkpoint_ready=no rust_pid="" smoke_pid=""
 start_pgroup() {
   exec python3 -I -c 'import os, sys
 try:
@@ -264,45 +264,6 @@ for pid in pids:
 PY
   for p in "${pids[@]}"; do
     wait "$p" 2>/dev/null || true
-  done
-}
-pid_finished() {
-  local st
-  if st="$(ps -o state= -p "$1" 2>/dev/null)"; then
-    [ -z "$st" ] || [[ "$st" == Z* ]]
-    return
-  fi
-  ! kill -0 "$1" 2>/dev/null
-}
-wait_pair() {
-  local grace_a="$1" grace_b="$2" pid_a="$3" pid_b="$4"
-  local alive_a=1 alive_b=1
-  pair_rc_a=0 pair_rc_b=0
-  pair_terminated_a=0 pair_terminated_b=0
-  while [ "$alive_a" -eq 1 ] || [ "$alive_b" -eq 1 ]; do
-    if [ "$alive_a" -eq 1 ] && pid_finished "$pid_a"; then
-      wait "$pid_a" || pair_rc_a=$?
-      alive_a=0
-      if [ "$pair_rc_a" -ne 0 ] && [ "$alive_b" -eq 1 ]; then
-        terminate_pgroups "$grace_b" "$pid_b"
-        pair_terminated_b=1
-        alive_b=0
-        break
-      fi
-    fi
-    if [ "$alive_b" -eq 1 ] && pid_finished "$pid_b"; then
-      wait "$pid_b" || pair_rc_b=$?
-      alive_b=0
-      if [ "$pair_rc_b" -ne 0 ] && [ "$alive_a" -eq 1 ]; then
-        terminate_pgroups "$grace_a" "$pid_a"
-        pair_terminated_a=1
-        alive_a=0
-        break
-      fi
-    fi
-    if [ "$alive_a" -eq 1 ] || [ "$alive_b" -eq 1 ]; then
-      sleep 0.1
-    fi
   done
 }
 release_log="" phase=preflight phase_start=$started phase_times=""
@@ -406,11 +367,10 @@ rollback() {
 }
 
 cleanup() {
-  local status=$? mounts term_grace=6
+  local status=$? mounts term_grace=10
   trap '' HUP INT TERM
-  if [ -n "$smoke_pid" ]; then term_grace=10; fi
-  terminate_pgroups "$term_grace" "$host_pid" "$guest_pid" "$smoke_pid"
-  host_pid="" guest_pid="" smoke_pid=""
+  terminate_pgroups "$term_grace" "$rust_pid" "$smoke_pid"
+  rust_pid="" smoke_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -585,23 +545,122 @@ if [ "$recovery" = no ]; then
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps" "--remap-path-prefix=$build_work=/release")"
   guest_log="$build_work/guest-rust.log"
   host_log="$build_work/host-rust.log"
-  start_pgroup env CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" \
-    cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-unknown-linux-musl \
-      --target-dir "$rust_target/linux" --package cch-guestd --bins >"$guest_log" 2>&1 &
-  guest_pid=$!
-  start_pgroup env CARGO_ENCODED_RUSTFLAGS="$encoded_flags" \
-    cargo build --manifest-path "$ROOT/rust/Cargo.toml" --locked --release --target aarch64-apple-darwin \
-      --target-dir "$rust_target/host" --package cch-gateway --package cch-nethelper --lib --bins >"$host_log" 2>&1 &
-  host_pid=$!
-  wait_pair 6 6 "$host_pid" "$guest_pid"
-  host_pid="" guest_pid=""
-  host_rc="$pair_rc_a"
-  guest_rc="$pair_rc_b"
+  start_pgroup python3 -I - "$ROOT" "$commit" "$rust_target" "$encoded_flags" "$guest_flags" "$host_log" "$guest_log" <<'PY' &
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+root, commit, rust_target = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+encoded_flags, guest_flags = sys.argv[4], sys.argv[5]
+host_log, guest_log = Path(sys.argv[6]), Path(sys.argv[7])
+
+cancelled = False
+cancel_code = 143
+
+
+def on_signal(signum, _frame):
+    global cancelled, cancel_code
+    cancelled = True
+    cancel_code = 128 + signum
+
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+
+def pgroup_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def stop_many(procs, grace=5.0):
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None and not pgroup_exists(proc.pid) for proc in procs):
+            return
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None or pgroup_exists(proc.pid):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if proc.poll() is None:
+            proc.wait()
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline and any(pgroup_exists(proc.pid) for proc in procs):
+        time.sleep(0.05)
+
+
+manifest = str(root / "rust/Cargo.toml")
+guest_env = dict(os.environ, CCH_GUESTD_BUILD=commit, CARGO_ENCODED_RUSTFLAGS=guest_flags)
+host_env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=encoded_flags)
+with guest_log.open("wb") as g_stream, host_log.open("wb") as h_stream:
+    guest = subprocess.Popen(
+        [
+            "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
+            "--target", "aarch64-unknown-linux-musl", "--target-dir", str(rust_target / "linux"),
+            "--package", "cch-guestd", "--bins",
+        ],
+        env=guest_env, stdout=g_stream, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    host = subprocess.Popen(
+        [
+            "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
+            "--target", "aarch64-apple-darwin", "--target-dir", str(rust_target / "host"),
+            "--package", "cch-gateway", "--package", "cch-nethelper", "--lib", "--bins",
+        ],
+        env=host_env, stdout=h_stream, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    failed_rc = None
+    while not cancelled:
+        h_rc = host.poll()
+        g_rc = guest.poll()
+        if h_rc is not None and g_rc is not None:
+            if h_rc != 0:
+                failed_rc = h_rc
+            elif g_rc != 0:
+                failed_rc = g_rc
+            break
+        if h_rc is not None and h_rc != 0:
+            failed_rc = h_rc
+            stop_many([guest])
+            break
+        if g_rc is not None and g_rc != 0:
+            failed_rc = g_rc
+            stop_many([host])
+            break
+        time.sleep(0.05)
+    if cancelled:
+        stop_many([host, guest])
+        sys.exit(cancel_code)
+    strays = [proc for proc in (host, guest) if pgroup_exists(proc.pid)]
+    if strays:
+        stop_many(strays)
+    sys.exit(failed_rc or 0)
+PY
+  rust_pid=$!
+  rust_rc=0
+  wait "$rust_pid" || rust_rc=$?
+  rust_pid=""
   if [ -s "$host_log" ]; then cat "$host_log"; fi
   if [ -s "$guest_log" ]; then cat "$guest_log"; fi
-  if [ "$pair_terminated_a" -eq 1 ] && [ "$guest_rc" -ne 0 ]; then exit "$guest_rc"; fi
-  [ "$host_rc" -eq 0 ] || exit "$host_rc"
-  [ "$guest_rc" -eq 0 ] || exit "$guest_rc"
+  [ "$rust_rc" -eq 0 ] || exit "$rust_rc"
   export CCH_GATEWAY_LIB_DIR="$rust_target/host/aarch64-apple-darwin/release"
   export CCH_GUESTD_DIR="$rust_target/linux/aarch64-unknown-linux-musl/release"
   export CCH_RELEASE_BUILD_MARKER="$marker_file"
