@@ -6,6 +6,8 @@ pub mod claude;
 pub mod protocol;
 
 #[cfg(any(test, target_os = "linux"))]
+mod bounded;
+#[cfg(any(test, target_os = "linux"))]
 mod clock;
 #[cfg(all(test, unix, not(target_os = "linux")))]
 #[path = "linux/ime.rs"]

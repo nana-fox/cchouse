@@ -4,11 +4,12 @@ use std::{
     os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 
 use nix::unistd::{User, getgrouplist};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::process::Command;
+
+pub(crate) use crate::bounded::bounded_output;
 
 pub(crate) struct GuestUser {
     uid: u32,
@@ -164,27 +165,4 @@ pub(crate) struct Spawn {
     pub(crate) pty: bool,
     pub(crate) offline: bool,
     pub(crate) cwd: Option<PathBuf>,
-}
-
-pub(crate) async fn bounded_output(
-    mut command: Command,
-    max: usize,
-    duration: Duration,
-) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
-    command.stdout(Stdio::piped());
-    let mut child = command.spawn()?;
-    let out = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing child stdout"))?;
-    timeout(duration, async {
-        let mut output = Vec::new();
-        out.take((max + 1) as u64).read_to_end(&mut output).await?;
-        if output.len() > max {
-            return Err(io::Error::other("guest subprocess output exceeds limit"));
-        }
-        Ok((child.wait().await?, output))
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "guest subprocess timed out"))?
 }

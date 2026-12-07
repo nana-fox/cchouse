@@ -9,7 +9,20 @@ use std::{
 };
 
 /// Constant query: never interpolate external input and never select cookie contents.
-pub const SQL: &str = "SELECT EXISTS(SELECT 1 FROM cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' AND expires_utc > (CAST(strftime('%s','now') AS INTEGER)+11644473600)*1000000);";
+/// `cookies` is only read when it is a real base table in `main` whose three queried columns are
+/// plain stored columns; a view, virtual table or generated column yields `-1` (unknown) instead,
+/// without the `FROM cookies` subquery ever running.
+pub const SQL: &str = "SELECT CASE WHEN \
+    (SELECT count(*) FROM pragma_table_list('cookies') WHERE schema = 'main' AND name = 'cookies' AND type = 'table') = 1 \
+    AND (SELECT count(*) FROM pragma_table_xinfo('cookies') WHERE name IN ('host_key','name','expires_utc') AND hidden = 0) = 3 \
+    THEN EXISTS(SELECT 1 FROM cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' \
+    AND expires_utc > (CAST(strftime('%s','now') AS INTEGER)+11644473600)*1000000) \
+    ELSE -1 END;";
+
+/// `1`/`0` plus a newline; anything longer is not a valid answer.
+pub const OUTPUT_LIMIT: usize = 64;
+/// Stays under the 2 s auth command that bounds `claude_status`.
+pub const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 const PROFILE_DIRS: [&str; 4] = [".config", "chromium", "Default", "Network"];
 
@@ -70,6 +83,21 @@ pub fn sqlite_args(uri: &str) -> [&str; 7] {
     ]
 }
 
+/// Runs a prepared `sqlite3` command (already dropped to the guest user on Linux) against `uri`
+/// within [`OUTPUT_LIMIT`] and [`TIMEOUT`]. Any spawn error, timeout, oversized output, non-zero
+/// exit or unexpected answer is `None`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) async fn query(mut command: tokio::process::Command, uri: &str) -> Option<bool> {
+    command.args(sqlite_args(uri));
+    let (status, text) = crate::bounded::bounded_output(command, OUTPUT_LIMIT, TIMEOUT)
+        .await
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    parse(&text)
+}
+
 /// Accepts only an exact `1` or `0`; anything else is treated as unknown.
 pub fn parse(output: &[u8]) -> Option<bool> {
     match std::str::from_utf8(output).ok()?.trim() {
@@ -123,17 +151,37 @@ mod tests {
         fn probe(&self) -> Option<bool> {
             let path = cookie_db(&self.0, uid()).ok()?;
             let uri = sqlite_uri(&path)?;
-            let output = Command::new("sqlite3")
-                .args(sqlite_args(&uri))
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            parse(&output.stdout)
+            run(sqlite3(), &uri)
         }
+    }
+
+    /// Mirrors `GuestUser::command`: no stdin/stderr and the child dies with its handle.
+    fn command(program: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    fn sqlite3() -> tokio::process::Command {
+        command("sqlite3")
+    }
+
+    fn shell(script: &str) -> tokio::process::Command {
+        let mut command = command("/bin/sh");
+        command.arg("-c").arg(script);
+        command
+    }
+
+    /// The same bounded path as the guest probe, on a test runtime.
+    fn run(command: tokio::process::Command, uri: &str) -> Option<bool> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(query(command, uri))
     }
 
     impl Drop for Home {
@@ -206,6 +254,119 @@ mod tests {
         )
         .unwrap();
         assert_eq!(home.probe(), None);
+    }
+
+    #[test]
+    fn views_virtual_tables_and_generated_columns_are_unknown() {
+        // Generated columns must be deterministic, so expiry is a literal in the year ~5000.
+        const FAR: &str = "99999999999999999";
+        let insert = |table: &str| {
+            format!(
+                "INSERT INTO {table}(host_key,name,expires_utc) VALUES('.claude.ai','sessionKey',{FAR});"
+            )
+        };
+        let real = format!(
+            "CREATE TABLE real(host_key TEXT, name TEXT, expires_utc INTEGER);{}",
+            insert("real")
+        );
+        let mut setups = vec![
+            (
+                "view",
+                format!("{real}CREATE VIEW cookies AS SELECT * FROM real;"),
+            ),
+            (
+                "fts5",
+                format!(
+                    "CREATE VIRTUAL TABLE cookies USING fts5(host_key, name, expires_utc);{}",
+                    insert("cookies")
+                ),
+            ),
+        ];
+        for kind in ["VIRTUAL", "STORED"] {
+            for (column, expr) in [
+                ("host_key", "'.claude.ai'"),
+                ("name", "'sessionKey'"),
+                ("expires_utc", FAR),
+            ] {
+                let columns = [
+                    "host_key TEXT",
+                    "name TEXT",
+                    "expires_utc INTEGER",
+                    "seed TEXT",
+                ]
+                .map(|def| {
+                    if def.starts_with(&format!("{column} ")) {
+                        format!("{def} GENERATED ALWAYS AS ({expr}) {kind}")
+                    } else {
+                        def.to_string()
+                    }
+                })
+                .join(",");
+                let values: Vec<_> = [
+                    ("host_key", "'.claude.ai'".to_string()),
+                    ("name", "'sessionKey'".to_string()),
+                    ("expires_utc", FAR.to_string()),
+                ]
+                .into_iter()
+                .filter(|(name, _)| *name != column)
+                .collect();
+                let names = values.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(",");
+                let exprs = values
+                    .iter()
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                setups.push((
+                    "generated",
+                    format!(
+                        "CREATE TABLE cookies({columns});INSERT INTO cookies(seed,{names}) VALUES('x',{exprs});"
+                    ),
+                ));
+            }
+        }
+        let unguarded = SQL
+            .split("THEN ")
+            .nth(1)
+            .unwrap()
+            .split(" ELSE")
+            .next()
+            .unwrap();
+        for (kind, setup) in setups {
+            let home = Home::new();
+            home.db(&setup);
+            // Each fixture would match if read: the schema checks alone must reject it.
+            let raw = Command::new("sqlite3")
+                .arg(home.network().join("Cookies"))
+                .arg(format!("SELECT {unguarded};"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&raw.stdout).trim(),
+                "1",
+                "{kind}: {setup}"
+            );
+            assert_eq!(home.probe(), None, "{kind}: {setup}");
+        }
+    }
+
+    #[test]
+    fn slow_command_is_killed_at_the_deadline() {
+        let started = std::time::Instant::now();
+        assert_eq!(run(shell("sleep 5; echo 1"), "file:/x"), None);
+        assert!(started.elapsed() < TIMEOUT * 3, "{:?}", started.elapsed());
+        assert_eq!(run(shell("sleep 0.1; echo 1"), "file:/x"), Some(true));
+    }
+
+    #[test]
+    fn output_over_the_limit_is_unknown() {
+        // Padded `1` lines that `parse` alone would accept once trimmed.
+        let padded = |width: usize| shell(&format!("printf '%{width}s\\n' 1"));
+        assert_eq!(run(padded(OUTPUT_LIMIT - 1), "file:/x"), Some(true));
+        assert_eq!(run(padded(OUTPUT_LIMIT), "file:/x"), None);
+        assert_eq!(
+            parse(format!("{:>1$}\n", 1, OUTPUT_LIMIT).as_bytes()),
+            Some(true)
+        );
     }
 
     #[test]
