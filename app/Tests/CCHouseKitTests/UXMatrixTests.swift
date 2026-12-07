@@ -564,7 +564,9 @@ final class UXMatrixTests: XCTestCase {
             let title = NodeSheetSpec.derive(.init(flavor: flavor, netMode: .fixedNode, phase: .edit)).title
             return Row(id: name, mode: config.network, action: OverviewSpec.networkAction(mode: config.network, needsBinding: needsBinding),
                        wizardFlavor: "\(flavor)", wizardTitle: title,
-                       claudeCard: config.network == .offline || needsBinding ? ClaudeCard.offlineHint : "登录",
+                       claudeCard: { spec in spec.login ? "登录" : spec.text }(
+                           ClaudeCardSpec.derive(status: nil, vmState: .stopped, mode: config.network,
+                                                 needsBinding: needsBinding, loadError: nil)),
                        stoppedPage: "\(StoppedPage.title(needsBinding: needsBinding)) · \(StoppedPage.button(needsBinding: needsBinding))")
         }
         for row in rows {
@@ -583,6 +585,69 @@ final class UXMatrixTests: XCTestCase {
         try assertSheetMatrix("overview-actions", title: "概览 · 网络卡片按钮", rows: rows,
                               headers: ["状态", "网络模式", "按钮", "主按钮", "向导", "向导标题", "Claude 卡片提示"]) {
             [$0.id, $0.mode.rawValue, $0.action.title, bit($0.action.primary), $0.wizardFlavor, $0.wizardTitle, $0.claudeCard]
+        }
+    }
+
+    /// 概览「Claude 账号」card (docs/ux/README.md「概览 Claude 卡片」, Issue #161): Claude Code wins, a browser
+    /// session shows only while running, and neither a stopped nor an offline account loses its gate.
+    func testClaudeCardMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let gate: String
+            let vmState: String
+            let loggedIn: String
+            let browserLoggedIn: String
+            let text: String
+            let login: Bool
+        }
+        let statuses: [(String, ClaudeStatus?)] = [
+            ("nil", nil),
+            ("cc", ClaudeStatus(loggedIn: true, email: "user@example.invalid", plan: "Max 5x")),
+            ("browser", ClaudeStatus(loggedIn: false, browserLoggedIn: true)),
+            ("none", ClaudeStatus(loggedIn: false)),
+        ]
+        let gates: [(String, NetworkMode, Bool)] = [
+            ("fixedNode", .fixedNode, false), ("hostDirect", .hostDirect, false),
+            ("offline", .offline, false), ("pendingFixedNode", .fixedNode, true),
+        ]
+        let states: [(String, AccountRuntime.VMState)] = [
+            ("stopped", .stopped), ("starting", .starting), ("running", .running), ("stopping", .stopping),
+        ]
+        var rows: [Row] = []
+        for (gate, mode, needsBinding) in gates {
+            for (state, vmState) in states {
+                for (name, status) in statuses {
+                    let spec = ClaudeCardSpec.derive(status: status, vmState: vmState, mode: mode,
+                                                     needsBinding: needsBinding, loadError: nil)
+                    rows.append(Row(id: "\(gate)-\(state)-\(name)", gate: gate, vmState: state,
+                                    loggedIn: status.map { $0.loggedIn ? "1" : "0" } ?? "—",
+                                    browserLoggedIn: status.map { $0.browserLoggedIn ? "1" : "0" } ?? "—",
+                                    text: spec.text, login: spec.login))
+                    let gated = mode == .offline || needsBinding
+                    if gated {
+                        XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.offlineHint), login: false))
+                    } else if status?.loggedIn == true {
+                        XCTAssertEqual(spec, .init(body: .account, login: false))
+                    } else if vmState == .stopped {
+                        // A cached browser session must never hide the button that boots a stopped account.
+                        XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.stopped), login: true))
+                    }
+                    XCTAssertEqual(spec.body == .browserSession,
+                                   !gated && vmState == .running && status?.loggedIn == false && status?.browserLoggedIn == true)
+                    if spec.body == .browserSession { XCTAssertFalse(spec.login) }
+                }
+            }
+        }
+        let fixed = { (status: ClaudeStatus?, error: String?) in
+            ClaudeCardSpec.derive(status: status, vmState: .running, mode: .fixedNode, needsBinding: false, loadError: error)
+        }
+        XCTAssertEqual(fixed(nil, nil), .init(body: .note("正在读取…"), login: false))
+        XCTAssertEqual(fixed(nil, "读取失败"), .init(body: .note("读取失败"), login: false))
+        XCTAssertEqual(fixed(statuses[2].1, nil), .init(body: .browserSession, login: false))
+        XCTAssertEqual(fixed(statuses[3].1, nil), .init(body: .note("未登录"), login: true))
+        try assertSheetMatrix("claude-card", title: "概览 · Claude 卡片", rows: rows,
+                              headers: ["状态", "门控", "虚拟机", "CC 登录", "浏览器登录", "卡片主体", "登录按钮"]) {
+            [$0.id, $0.gate, $0.vmState, $0.loggedIn, $0.browserLoggedIn, $0.text, bit($0.login)]
         }
     }
 

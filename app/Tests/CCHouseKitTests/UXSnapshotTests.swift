@@ -857,7 +857,7 @@ final class UXSnapshotTests: XCTestCase {
     private static let usageFixture = MaintenanceCenter.DiskReport(
         base: 2_400_000_000, downloads: 718_000_000, accounts: [(name: "示例账号", bytes: 1_200_000_000)])
 
-    /// 概览 for a bound fixed node and for one still waiting for its node (Issue #150 O1).
+    /// 概览 for a bound fixed node, its browser-only Claude session, and one still waiting for its node (Issue #150 O1, #161).
     func testRenderOverviewShots() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
@@ -866,6 +866,11 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: fixed)
         defer { dispose(model, root) }
         try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: Self.pageCanvas)
+        // Issue #161: Claude Code logged out while the account's browser holds a claude.ai session.
+        try shot("overview-browser-session",
+                 OverviewView(rt: try XCTUnwrap(model.selected),
+                              claudePreview: .init(vmState: .running, status: ClaudeStatus(loggedIn: false, browserLoggedIn: true))),
+                 model: model, canvas: Self.pageCanvas)
 
         // Restored from a backup whose node was dropped, and the restore did not finish.
         var pending = fixtureAccount(.fixedNode)

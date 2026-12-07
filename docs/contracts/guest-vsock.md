@@ -29,7 +29,7 @@
 | `ime_reset` | `generation: uint64` | 清空指定世代的预编辑 |
 | `open_url` | `url: string`（仅允许 `http://` 或 `https://`） | 在客机 Chromium 中打开新标签页 |
 | `drop_caches` | 无 | 执行 `sync` + `echo 2 > /proc/sys/vm/drop_caches`，消除 VirtioFS 1.1 s 缓存延迟 |
-| `claude_status` | 无 | 只读采集：`claude auth status --json`（降级读 `~/.claude.json` `oauthAccount`）+ 被动读本地 statusline / 插件缓存里的 5h/7d 额度，返回 `{id, ok:true, logged_in:bool, email?, plan?, rate_5h_pct?, rate_5h_reset?, rate_7d_pct?, rate_7d_reset?, source}`；**禁止**主动发消耗额度的 API 请求 |
+| `claude_status` | 无 | 只读采集：`claude auth status --json`（降级读 `~/.claude.json` `oauthAccount`）+ 被动读本地 statusline / 插件缓存里的 5h/7d 额度，返回 `{id, ok:true, logged_in:bool, email?, plan?, rate_5h_pct?, rate_5h_reset?, rate_7d_pct?, rate_7d_reset?, source, browser_logged_in?:bool}`；**禁止**主动发消耗额度的 API 请求。`browser_logged_in` 仅表示客机内置 Chromium `Default` Profile 的 `~/.config/chromium/Default/Network/Cookies` 存在未过期（`expires_utc` 非 0 且晚于当前，Chromium 1601 纪元微秒）的 `host_key` ∈ {`.claude.ai`,`claude.ai`}、`name='sessionKey'` Cookie，不保证服务端会话仍有效；`logged_in:true` 时不下发，探测失败（路径非属主真实目录/普通文件、符号链接、缺 `sqlite3`、缺表、库损坏、非 `0`/`1` 输出、非零退出、超 1 s）时缺省，旧版 guestd 亦缺省，宿主一律按 `false`。探测只读 `host_key`/`name`/`expires_utc` 三列，SQL 为常量且**严禁**出现 `value`/`encrypted_value`；以降权客机用户、`offline:true`（独立网络命名空间）运行 `sqlite3 -readonly`，URI `?mode=ro&immutable=1` 不取锁、不碰 `-wal`/`-journal`、不复制 Cookie 库，与另两项读取并行，不拉长最坏耗时 |
 
 IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 Unicode 标量计数，从零开始，满足 `cursor_begin <= cursor_end <= text.chars().count()`。宿主仅为活跃的普通输入焦点发送 IME 请求，并携带该焦点的 `ime_state.generation`（≥1）。客机桥在应用每条命令前检查焦点世代和输入用途。世代不匹配、焦点不活跃或处于密码用途时返回 `"IME focus changed"`，保持当前输入上下文。`ping.ime_bridge` 和 `ime_state.available` 表示运行时可用性，IBus 不可用或中途崩溃时宿主回落到原始 HID 输入。
 

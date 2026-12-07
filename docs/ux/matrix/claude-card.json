@@ -1,0 +1,578 @@
+[
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopped-nil",
+    "loggedIn" : "—",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopped-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopped-browser",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopped-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-starting-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-starting-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-starting-browser",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-starting-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-running-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "正在读取…",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-running-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-running-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "已在浏览器登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-running-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "未登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopping-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopping-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopping-browser",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "fixedNode",
+    "id" : "fixedNode-stopping-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopped-nil",
+    "loggedIn" : "—",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopped-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopped-browser",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopped-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-starting-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-starting-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-starting-browser",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-starting-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-running-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "正在读取…",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-running-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-running-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "已在浏览器登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-running-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "未登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopping-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopping-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "Claude Code 账号",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopping-browser",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "hostDirect",
+    "id" : "hostDirect-stopping-none",
+    "loggedIn" : "0",
+    "login" : true,
+    "text" : "已关机",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "offline",
+    "id" : "offline-stopped-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-stopped-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "offline",
+    "id" : "offline-stopped-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-stopped-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "offline",
+    "id" : "offline-starting-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-starting-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "offline",
+    "id" : "offline-starting-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-starting-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "offline",
+    "id" : "offline-running-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-running-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "offline",
+    "id" : "offline-running-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-running-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "offline",
+    "id" : "offline-stopping-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-stopping-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "offline",
+    "id" : "offline-stopping-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "offline",
+    "id" : "offline-stopping-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopped-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopped-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopped-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopped-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopped"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-starting-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-starting-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-starting-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-starting-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "starting"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-running-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-running-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-running-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-running-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "running"
+  },
+  {
+    "browserLoggedIn" : "—",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopping-nil",
+    "loggedIn" : "—",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopping-cc",
+    "loggedIn" : "1",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "1",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopping-browser",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  },
+  {
+    "browserLoggedIn" : "0",
+    "gate" : "pendingFixedNode",
+    "id" : "pendingFixedNode-stopping-none",
+    "loggedIn" : "0",
+    "login" : false,
+    "text" : "绑定节点后可登录",
+    "vmState" : "stopping"
+  }
+]

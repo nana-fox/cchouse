@@ -234,6 +234,26 @@ final class GuestProtocolTests: XCTestCase {
         if case .event(.oauthURL)? = GuestProtocol.decode(line: Data(#"{"event":"oauth_url","url":"https://claude.ai/oauth"}"#.utf8)) {} else { XCTFail() }
     }
 
+    /// Issue #161: older guestd omits `browser_logged_in`; a browser session never counts as a Claude Code
+    /// login, so `watchOAuth` (which waits on `loggedIn`) neither returns to the terminal nor toasts 已登录.
+    func testClaudeStatusBrowserSession() throws {
+        func status(_ json: String) throws -> ClaudeStatus {
+            guard case .response(_, true, let body)? = GuestProtocol.decode(line: Data(json.utf8)) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return ClaudeStatus(body: body)
+        }
+        XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":false}"#).browserLoggedIn)
+        XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":true,"email":"a@example.invalid"}"#).browserLoggedIn)
+        XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":false}"#).browserLoggedIn)
+        XCTAssertFalse(try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":"yes"}"#).browserLoggedIn)
+        let browser = try status(#"{"id":"1","ok":true,"logged_in":false,"browser_logged_in":true,"source":"claude_auth_status"}"#)
+        XCTAssertTrue(browser.browserLoggedIn)
+        XCTAssertFalse(browser.loggedIn)
+        XCTAssertNil(browser.email)
+        XCTAssertFalse(ClaudeStatus(loggedIn: false).browserLoggedIn)
+    }
+
     func testLineSplitter() {
         var s = LineSplitter(maxLine: 8)
         XCTAssertEqual(s.feed(Data("ab\r\ncd".utf8)), [Data("ab".utf8)])

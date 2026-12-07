@@ -1,3 +1,4 @@
+mod browser_session;
 mod chromium_pause;
 mod control;
 mod desktop;
