@@ -8,21 +8,29 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Constant query: never interpolate external input and never select cookie contents.
-/// `cookies` is only read when it is a real base table in `main` whose three queried columns are
-/// plain stored columns; a view, virtual table or generated column yields `-1` (unknown) instead,
-/// without the `FROM cookies` subquery ever running.
-pub const SQL: &str = "SELECT CASE WHEN \
-    (SELECT count(*) FROM pragma_table_list('cookies') WHERE schema = 'main' AND name = 'cookies' AND type = 'table') = 1 \
-    AND (SELECT count(*) FROM pragma_table_xinfo('cookies') WHERE name IN ('host_key','name','expires_utc') AND hidden = 0) = 3 \
-    THEN EXISTS(SELECT 1 FROM cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' \
+/// Step 1, unshadowable schema check. Statement-level `PRAGMA main.table_list` / `table_xinfo`
+/// are grammar, not `FROM` lookups, so no user table, view or virtual table can stand in for them.
+/// Read with `-json`; see [`schema_ok`].
+pub const SCHEMA_SQL: &str = "PRAGMA trusted_schema = OFF; PRAGMA main.table_list('cookies'); PRAGMA main.table_xinfo('cookies');";
+
+/// Step 2, constant session query: never interpolate external input and never select cookie
+/// contents. It only runs after [`schema_ok`]; the reserved `main.sqlite_master` re-check yields
+/// `-1` (unknown) if `cookies` stopped being a plain table in between.
+pub const SQL: &str = "PRAGMA trusted_schema = OFF; SELECT CASE WHEN \
+    (SELECT count(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'cookies' \
+    AND sql NOT LIKE 'CREATE VIRTUAL%') = 1 \
+    THEN EXISTS(SELECT 1 FROM main.cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' \
     AND expires_utc > (CAST(strftime('%s','now') AS INTEGER)+11644473600)*1000000) \
     ELSE -1 END;";
 
+/// The two pragma results for a Chromium-sized table fit comfortably.
+pub const SCHEMA_LIMIT: usize = 8192;
 /// `1`/`0` plus a newline; anything longer is not a valid answer.
 pub const OUTPUT_LIMIT: usize = 64;
-/// Stays under the 2 s auth command that bounds `claude_status`.
+/// One deadline shared by both steps; stays under the 2 s auth command that bounds `claude_status`.
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+const COLUMNS: [&str; 3] = ["host_key", "name", "expires_utc"];
 
 const PROFILE_DIRS: [&str; 4] = [".config", "chromium", "Default", "Network"];
 
@@ -71,31 +79,78 @@ pub fn sqlite_uri(path: &Path) -> Option<String> {
 }
 
 /// Arguments for the `sqlite3` CLI; `-init /dev/null` skips the user-controlled `~/.sqliterc`.
-pub fn sqlite_args(uri: &str) -> [&str; 7] {
-    [
-        "-init",
-        "/dev/null",
-        "-readonly",
-        "-batch",
-        "-noheader",
-        uri,
-        SQL,
-    ]
+pub fn sqlite_args<'a>(uri: &'a str, mode: &'a str, sql: &'a str) -> [&'a str; 7] {
+    ["-init", "/dev/null", "-readonly", "-batch", mode, uri, sql]
 }
 
-/// Runs a prepared `sqlite3` command (already dropped to the guest user on Linux) against `uri`
-/// within [`OUTPUT_LIMIT`] and [`TIMEOUT`]. Any spawn error, timeout, oversized output, non-zero
-/// exit or unexpected answer is `None`.
+/// Accepts exactly the two `-json` arrays of [`SCHEMA_SQL`]: one `main` base table named `cookies`
+/// (not a view or virtual table), and each queried column present once as a plain column
+/// (`hidden == 0`, so neither hidden nor generated).
+pub fn schema_ok(output: &[u8]) -> bool {
+    use serde_json::Value;
+    let Ok(results) = serde_json::Deserializer::from_slice(output)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let [Value::Array(tables), Value::Array(columns)] = results.as_slice() else {
+        return false;
+    };
+    let table = matches!(tables.as_slice(), [t]
+        if t["schema"] == "main" && t["name"] == "cookies" && t["type"] == "table");
+    table
+        && COLUMNS.iter().all(|column| {
+            let mut found = columns.iter().filter(|c| c["name"] == *column);
+            matches!((found.next(), found.next()), (Some(c), None) if c["hidden"] == 0)
+        })
+}
+
+/// Runs the two-step probe against `uri`, each step in a fresh command from `command` (already
+/// dropped to the guest user on Linux), within one [`TIMEOUT`]. Step 2 never starts unless step 1
+/// proves the schema. Any spawn error, timeout, oversized output, non-zero exit, rejected schema
+/// or unexpected answer is `None`.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) async fn query(mut command: tokio::process::Command, uri: &str) -> Option<bool> {
-    command.args(sqlite_args(uri));
-    let (status, text) = crate::bounded::bounded_output(command, OUTPUT_LIMIT, TIMEOUT)
-        .await
-        .ok()?;
-    if !status.success() {
+pub(crate) async fn query(
+    mut command: impl FnMut() -> Option<tokio::process::Command>,
+    uri: &str,
+) -> Option<bool> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let schema = bounded(
+        command()?,
+        sqlite_args(uri, "-json", SCHEMA_SQL),
+        SCHEMA_LIMIT,
+        deadline,
+    )
+    .await?;
+    if !schema_ok(&schema) {
         return None;
     }
-    parse(&text)
+    let answer = bounded(
+        command()?,
+        sqlite_args(uri, "-noheader", SQL),
+        OUTPUT_LIMIT,
+        deadline,
+    )
+    .await?;
+    parse(&answer)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn bounded(
+    mut command: tokio::process::Command,
+    args: [&str; 7],
+    limit: usize,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|left| !left.is_zero())?;
+    command.args(args);
+    let (status, text) = crate::bounded::bounded_output(command, limit, remaining)
+        .await
+        .ok()?;
+    status.success().then_some(text)
 }
 
 /// Accepts only an exact `1` or `0`; anything else is treated as unknown.
@@ -151,7 +206,24 @@ mod tests {
         fn probe(&self) -> Option<bool> {
             let path = cookie_db(&self.0, uid()).ok()?;
             let uri = sqlite_uri(&path)?;
-            run(sqlite3(), &uri)
+            run(|| Some(sqlite3()), &uri)
+        }
+
+        /// The session query without its guard: proves a fixture would match if it were read.
+        fn unguarded(&self) -> String {
+            let sql = SQL
+                .split("THEN ")
+                .nth(1)
+                .unwrap()
+                .split(" ELSE")
+                .next()
+                .unwrap();
+            let raw = Command::new("sqlite3")
+                .arg(self.network().join("Cookies"))
+                .arg(format!("SELECT {sql};"))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&raw.stdout).trim().to_string()
         }
     }
 
@@ -169,19 +241,53 @@ mod tests {
         command("sqlite3")
     }
 
-    fn shell(script: &str) -> tokio::process::Command {
-        let mut command = command("/bin/sh");
-        command.arg("-c").arg(script);
-        command
-    }
-
-    /// The same bounded path as the guest probe, on a test runtime.
-    fn run(command: tokio::process::Command, uri: &str) -> Option<bool> {
+    /// The same two-step bounded path as the guest probe, on a test runtime.
+    fn run(command: impl FnMut() -> Option<tokio::process::Command>, uri: &str) -> Option<bool> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(query(command, uri))
+    }
+
+    /// Runs `query` with one shell script per step (extra sqlite3 arguments land in `$0..`, unused)
+    /// and returns the answer and how many steps were started. Scripts that may be killed must
+    /// `exec` their last command, so no grandchild outlives the shell.
+    fn scripted(steps: &[&str]) -> (Option<bool>, usize) {
+        let mut started = 0;
+        let answer = run(
+            || {
+                let script = steps.get(started)?;
+                started += 1;
+                let mut command = command("/bin/sh");
+                command.arg("-c").arg(script);
+                Some(command)
+            },
+            "file:/x",
+        );
+        (answer, started)
+    }
+
+    const SCHEMA_JSON: &str = r#"[{"schema":"main","name":"cookies","type":"table"}]
+[{"name":"host_key","hidden":0},{"name":"name","hidden":0},{"name":"expires_utc","hidden":0}]"#;
+
+    fn print_schema() -> String {
+        format!("printf '%s\\n' '{SCHEMA_JSON}'")
+    }
+
+    /// The first virtual-table module this sqlite3 build has (macOS 15 lacks fts5).
+    fn fts_module() -> &'static str {
+        ["fts5", "fts4", "fts3"]
+            .into_iter()
+            .find(|module| {
+                Command::new("sqlite3")
+                    .arg(":memory:")
+                    .arg(format!("CREATE VIRTUAL TABLE t USING {module}(a);"))
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
+            .expect("sqlite3 has no fts5/fts4/fts3 module")
     }
 
     impl Drop for Home {
@@ -275,9 +381,10 @@ mod tests {
                 format!("{real}CREATE VIEW cookies AS SELECT * FROM real;"),
             ),
             (
-                "fts5",
+                "virtual",
                 format!(
-                    "CREATE VIRTUAL TABLE cookies USING fts5(host_key, name, expires_utc);{}",
+                    "CREATE VIRTUAL TABLE cookies USING {}(host_key, name, expires_utc);{}",
+                    fts_module(),
                     insert("cookies")
                 ),
             ),
@@ -324,45 +431,127 @@ mod tests {
                 ));
             }
         }
-        let unguarded = SQL
-            .split("THEN ")
-            .nth(1)
-            .unwrap()
-            .split(" ELSE")
-            .next()
-            .unwrap();
         for (kind, setup) in setups {
             let home = Home::new();
             home.db(&setup);
             // Each fixture would match if read: the schema checks alone must reject it.
-            let raw = Command::new("sqlite3")
-                .arg(home.network().join("Cookies"))
-                .arg(format!("SELECT {unguarded};"))
-                .output()
-                .unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&raw.stdout).trim(),
-                "1",
-                "{kind}: {setup}"
-            );
+            assert_eq!(home.unguarded(), "1", "{kind}: {setup}");
             assert_eq!(home.probe(), None, "{kind}: {setup}");
         }
     }
 
     #[test]
-    fn slow_command_is_killed_at_the_deadline() {
-        let started = std::time::Instant::now();
-        assert_eq!(run(shell("sleep 5; echo 1"), "file:/x"), None);
-        assert!(started.elapsed() < TIMEOUT * 3, "{:?}", started.elapsed());
-        assert_eq!(run(shell("sleep 0.1; echo 1"), "file:/x"), Some(true));
+    fn user_tables_named_like_pragmas_cannot_vouch_for_cookies() {
+        let module = fts_module();
+        // Forged answers for the table-valued `pragma_table_list` / `pragma_table_xinfo` lookups.
+        let shadows = format!(
+            "CREATE VIRTUAL TABLE pragma_table_list USING {module}(schema, name, type, ncol, wr, strict);\
+             INSERT INTO pragma_table_list VALUES('main','cookies','table',3,0,0);\
+             CREATE VIRTUAL TABLE pragma_table_xinfo USING {module}(cid, name, type, hidden);\
+             INSERT INTO pragma_table_xinfo VALUES(0,'host_key','TEXT',0),(1,'name','TEXT',0),(2,'expires_utc','INTEGER',0);"
+        );
+        let real = "CREATE TABLE real(host_key TEXT, name TEXT, expires_utc INTEGER);\
+                    INSERT INTO real VALUES('.claude.ai','sessionKey',99999999999999999);";
+        for (kind, cookies) in [
+            ("view", format!("{real}CREATE VIEW cookies AS SELECT * FROM real;")),
+            (
+                "generated",
+                "CREATE TABLE cookies(host_key TEXT, name TEXT GENERATED ALWAYS AS ('sessionKey') VIRTUAL, \
+                 expires_utc INTEGER);INSERT INTO cookies VALUES('.claude.ai',99999999999999999);"
+                    .to_string(),
+            ),
+        ] {
+            let home = Home::new();
+            home.db(&format!("{shadows}{cookies}"));
+            assert_eq!(home.unguarded(), "1", "{kind}");
+            assert_eq!(home.probe(), None, "{kind}");
+        }
     }
 
     #[test]
-    fn output_over_the_limit_is_unknown() {
-        // Padded `1` lines that `parse` alone would accept once trimmed.
-        let padded = |width: usize| shell(&format!("printf '%{width}s\\n' 1"));
-        assert_eq!(run(padded(OUTPUT_LIMIT - 1), "file:/x"), Some(true));
-        assert_eq!(run(padded(OUTPUT_LIMIT), "file:/x"), None);
+    fn schema_output_is_parsed_strictly() {
+        assert!(schema_ok(SCHEMA_JSON.as_bytes()));
+        let table = r#"[{"schema":"main","name":"cookies","type":"table"}]"#;
+        let columns = r#"[{"name":"host_key","hidden":0},{"name":"name","hidden":0},{"name":"expires_utc","hidden":0}]"#;
+        for bad in [
+            String::new(),
+            table.to_string(),
+            format!("{table}{columns}{columns}"),
+            format!("{columns}{table}"),
+            format!("{table}{columns} trailing"),
+            format!("{}\n{columns}", table.replace("table\"}", "view\"}")),
+            format!("{}\n{columns}", table.replace("table\"}", "virtual\"}")),
+            format!("{}\n{columns}", table.replace("main", "temp")),
+            format!("[{0},{0}]\n{columns}", &table[1..table.len() - 1]),
+            format!(
+                "{table}\n{}",
+                columns.replace(r#""name","hidden":0"#, r#""name","hidden":2"#)
+            ),
+            format!(
+                "{table}\n{}",
+                columns.replace(r#""expires_utc","hidden":0"#, r#""expires_utc","hidden":3"#)
+            ),
+            format!(
+                "{table}\n{}",
+                columns.replace(r#",{"name":"name","hidden":0}"#, "")
+            ),
+            format!(
+                "{table}\n{}",
+                columns.replace("]", r#",{"name":"host_key","hidden":0}]"#)
+            ),
+            format!(
+                "{table}\n{}",
+                columns.replace(r#""hidden":0"#, r#""hidden":"0""#)
+            ),
+        ] {
+            assert!(!schema_ok(bad.as_bytes()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rejected_schema_never_runs_the_session_query() {
+        let view = print_schema().replace("table\"}", "view\"}");
+        assert_eq!(scripted(&[&view, "echo 1"]), (None, 1));
+        assert_eq!(scripted(&["exit 1", "echo 1"]), (None, 1));
+        assert_eq!(scripted(&[&print_schema(), "echo 1"]), (Some(true), 2));
+        assert_eq!(scripted(&[&print_schema(), "echo 0"]), (Some(false), 2));
+        assert_eq!(scripted(&[&print_schema(), "echo -1"]), (None, 2));
+    }
+
+    #[test]
+    fn slow_steps_are_killed_at_one_shared_deadline() {
+        let started = std::time::Instant::now();
+        assert_eq!(scripted(&["exec sleep 5", "echo 1"]), (None, 1));
+        assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
+
+        // Each step alone fits in TIMEOUT; together they must not get a second budget.
+        let started = std::time::Instant::now();
+        let slow_schema = format!("sleep 0.7; {}", print_schema());
+        assert_eq!(scripted(&[&slow_schema, "exec sleep 5"]), (None, 2));
+        let elapsed = started.elapsed();
+        assert!(elapsed < TIMEOUT + TIMEOUT / 2, "{elapsed:?}");
+
+        let quick_schema = format!("sleep 0.2; {}", print_schema());
+        assert_eq!(scripted(&[&quick_schema, "echo 1"]), (Some(true), 2));
+    }
+
+    #[test]
+    fn output_over_either_limit_is_unknown() {
+        // Valid answers padded with whitespace that the parsers alone would accept.
+        let schema = |pad: usize| format!("printf '%s%{pad}s\\n' '{SCHEMA_JSON}' ''");
+        let fits = SCHEMA_LIMIT - SCHEMA_JSON.len() - 1;
+        assert_eq!(scripted(&[&schema(fits), "echo 1"]), (Some(true), 2));
+        assert_eq!(scripted(&[&schema(fits + 1), "echo 1"]), (None, 1));
+
+        let answer = |width: usize| format!("printf '%{width}s\\n' 1");
+        assert_eq!(
+            scripted(&[&print_schema(), &answer(OUTPUT_LIMIT - 1)]),
+            (Some(true), 2)
+        );
+        assert_eq!(
+            scripted(&[&print_schema(), &answer(OUTPUT_LIMIT)]),
+            (None, 2)
+        );
         assert_eq!(
             parse(format!("{:>1$}\n", 1, OUTPUT_LIMIT).as_bytes()),
             Some(true)
@@ -439,8 +628,10 @@ mod tests {
 
     #[test]
     fn query_never_reads_cookie_contents() {
-        let sql = SQL.to_ascii_lowercase();
-        assert!(!sql.contains("value"));
-        assert!(!sql.contains("encrypted"));
+        for sql in [SCHEMA_SQL, SQL] {
+            let sql = sql.to_ascii_lowercase();
+            assert!(!sql.contains("value"));
+            assert!(!sql.contains("encrypted"));
+        }
     }
 }

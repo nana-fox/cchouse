@@ -8,14 +8,15 @@ pub(crate) async fn probe(user: &GuestUser) -> Option<bool> {
     let uri = sqlite_uri(&path)?;
     // Absolute path: the guest PATH starts with the user-writable ~/.local/bin.
     // Drop privileges and isolate the network before sqlite3 opens a user-controlled file.
-    let command = user
-        .command(
+    let command = || {
+        user.command(
             "/usr/bin/sqlite3",
             Spawn {
                 offline: true,
                 ..Spawn::default()
             },
         )
-        .ok()?;
+        .ok()
+    };
     query(command, &uri).await
 }
