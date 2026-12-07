@@ -247,7 +247,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
         #if DEBUG
         if model.isUIPreviewMode && ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] == "1" {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak w] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak w] in
                 guard let w else { return }
                 Self.openPreviewMoreMenu(in: w)
             }
@@ -257,66 +257,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     #if DEBUG
     private static func openPreviewMoreMenu(in window: NSWindow) {
-        if let items = window.toolbar?.items {
-            for item in items.reversed() {
-                if let view = item.view {
-                    if let target = findMoreMenuControl(in: view) {
-                        triggerMenuControl(target)
-                        return
-                    }
-                }
-            }
-        }
-        if let frameView = window.contentView?.superview {
-            if let target = findMoreMenuControl(in: frameView) {
-                triggerMenuControl(target)
+        guard let items = window.toolbar?.items else { return }
+        for item in items.reversed() {
+            if let menu = item.menuFormRepresentation?.submenu, let view = item.view {
+                NSApp.activate(ignoringOtherApps: true)
+                let pt = NSPoint(x: 0, y: view.isFlipped ? view.bounds.maxY + 4 : -4)
+                menu.popUp(positioning: nil, at: pt, in: view)
                 return
             }
-            if let axEl = findMoreMenuAccessibilityElement(in: frameView) {
-                _ = axEl.accessibilityPerformPress()
-            }
         }
-    }
-
-    private static func triggerMenuControl(_ view: NSView) {
-        if let control = view as? NSControl {
-            control.performClick(nil)
-        } else {
-            _ = view.accessibilityPerformPress()
-        }
-    }
-
-    private static func findMoreMenuControl(in view: NSView) -> NSView? {
-        if (view.accessibilityLabel() == "更多" || view.toolTip == "更多"),
-           (view is NSControl || view is NSPopUpButton || view.isAccessibilityElement()) {
-            return view
-        }
-        for subview in view.subviews.reversed() {
-            if let match = findMoreMenuControl(in: subview) {
-                return match
-            }
-        }
-        return nil
-    }
-
-    private static func findMoreMenuAccessibilityElement(in element: AnyObject) -> NSAccessibilityProtocol? {
-        if let axEl = element as? NSAccessibilityProtocol,
-           (axEl.accessibilityLabel() == "更多" || axEl.accessibilityHelp() == "更多") {
-            return axEl
-        }
-        let children: [Any]? = if let view = element as? NSView {
-            view.accessibilityChildren() ?? view.subviews
-        } else if let axEl = element as? NSAccessibilityProtocol {
-            axEl.accessibilityChildren()
-        } else {
-            nil
-        }
-        for child in (children ?? []).reversed() {
-            if let match = findMoreMenuAccessibilityElement(in: child as AnyObject) {
-                return match
-            }
-        }
-        return nil
     }
     #endif
 
