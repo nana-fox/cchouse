@@ -23,6 +23,7 @@ private struct NodeRow: Encodable {
     let accountMode: NetworkMode?
     let phase: String
     let willRestart: Bool
+    let hasExitText: Bool
     let duplicateIP: Bool
     let spec: NodeSheetSpec
 }
@@ -60,13 +61,21 @@ private enum UXMatrix {
             let phases = entry + (checksNode ? check : [("failed", .failed("创建失败"))]) + (flavor == .new ? create : [])
             return phases.flatMap { phaseName, phase in
                 let restartStates = flavor == .upgrade && phase == .passed ? [false, true] : [false]
-                let duplicates = checksNode && (phase == .edit || phase == .passed) ? [false, true] : [false]
+                // Keep (hasExitText: false, duplicateIP: false) first so preview matching hits the empty-input state.
+                let combos: [(hasExitText: Bool, duplicateIP: Bool)]
+                if checksNode && phase == .edit {
+                    combos = [(false, false), (true, false), (true, true)]
+                } else if checksNode && phase == .passed {
+                    combos = [(false, false), (false, true)]
+                } else {
+                    combos = [(false, false)]
+                }
                 return restartStates.flatMap { willRestart in
-                    duplicates.map { duplicateIP in
+                    combos.map { hasExitText, duplicateIP in
                         NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
-                                phase: phaseName, willRestart: willRestart, duplicateIP: duplicateIP,
+                                phase: phaseName, willRestart: willRestart, hasExitText: hasExitText, duplicateIP: duplicateIP,
                                 spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase, willRestart: willRestart,
-                                                    duplicateName: duplicateIP ? "已有账号" : nil)))
+                                                    duplicateName: duplicateIP ? "已有账号" : nil, hasExitText: hasExitText)))
                     }
                 }
             }
@@ -120,15 +129,16 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 标题 | 显示模式选择 | 提示 | 同 IP 提示 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 已填节点 | 标题 | 显示模式选择 | 提示 | 同 IP 提示 | 获取节点 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let spec = row.spec
             let columns = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—", row.phase, bit(row.willRestart),
-                           spec.title, bit(spec.showModePicker),
-                           spec.warning ?? "—", spec.duplicateNote ?? "—", spec.checkTitle ?? "—", spec.applyTitle ?? "—",
+                           bit(row.hasExitText), spec.title, bit(spec.showModePicker),
+                           spec.warning ?? "—", spec.duplicateNote ?? "—", spec.getNodeLinkTitle ?? "—",
+                           spec.checkTitle ?? "—", spec.applyTitle ?? "—",
                            spec.secondaryTitle ?? "—", spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
             markdown += "| " + columns.joined(separator: " | ") + " |\n"
         }
@@ -818,6 +828,33 @@ final class UXInvariantTests: XCTestCase {
     private func encodedSpec(_ spec: some Encodable) throws -> [String: Any] {
         let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(spec))
         return try XCTUnwrap(json as? [String: Any])
+    }
+
+    func testNodeSheetGetNodeLinkVisibility() {
+        let flavors: [NodeWizard.Flavor] = [.new, .replace, .upgrade, .configure]
+        let phases: [NodeWizard.Phase] = [
+            .edit, .checking, .failed("失败"), .passed, .building(0.5, ""), .ready(AccountID("a")!),
+        ]
+        for flavor in flavors {
+            for netMode in NetworkMode.allCases {
+                for hasExitText in [false, true] {
+                    for phase in phases {
+                        let spec = NodeSheetSpec.derive(.init(flavor: flavor, netMode: netMode, phase: phase,
+                                                              hasExitText: hasExitText))
+                        let expectsLink = phase == .edit && (flavor != .new || netMode == .fixedNode) && !hasExitText
+                        XCTAssertEqual(spec.getNodeLinkTitle, expectsLink ? "获取独享节点" : nil,
+                                       "\(flavor)/\(netMode.rawValue)/\(phase)/hasExitText=\(hasExitText)")
+                    }
+                }
+            }
+        }
+        let url = NodeSheetSpec.cloudNodesURL
+        XCTAssertEqual(url.absoluteString, "https://cchouse.app/cloud")
+        XCTAssertEqual(url.scheme, "https")
+        XCTAssertEqual(url.host, "cchouse.app")
+        XCTAssertEqual(url.path, "/cloud")
+        XCTAssertNil(url.query)
+        XCTAssertNil(url.fragment)
     }
 
     @MainActor func testFrozenDefaults() async throws {
