@@ -55,8 +55,9 @@ print(row[0])
 pub const PYTHON: &str = "/usr/bin/python3";
 /// `1`/`0` plus a newline; anything longer is not a valid answer.
 pub const OUTPUT_LIMIT: usize = 64;
-/// Stays under the 2 s auth command that bounds `claude_status`.
-pub const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Matches the 2 s auth command that bounds `claude_status`, so the joined worst case stays 2 s
+/// while a cold `python3` start still fits.
+pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const PROFILE_DIRS: [&str; 4] = [".config", "chromium", "Default", "Network"];
 
@@ -143,6 +144,9 @@ mod tests {
     };
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    /// Starts the interpreter once before parallel probes, so they do not all pay (and race) a
+    /// cold `/usr/bin/python3` shim start against `TIMEOUT` on CI runners.
+    static WARM_PYTHON: std::sync::Once = std::sync::Once::new();
 
     struct Home(PathBuf);
 
@@ -179,6 +183,13 @@ mod tests {
         }
 
         fn probe_with(&self, script: &str) -> Option<bool> {
+            WARM_PYTHON.call_once(|| {
+                let _ = Command::new(PYTHON)
+                    .args(["-I", "-c", "import sqlite3"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
             let path = cookie_db(&self.0, uid()).ok()?;
             let uri = sqlite_uri(&path)?;
             let mut command = command(PYTHON);
