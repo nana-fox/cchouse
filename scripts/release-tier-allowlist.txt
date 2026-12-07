@@ -11,6 +11,10 @@ app/Sources/CCHouseKit/UI/RootView.swift
 app/Sources/CCHouseKit/UI/Tabs.swift
 app/Sources/CCHouseKit/UI/Theme.swift
 app/Sources/CCHouseKit/UI/BaseSetupView.swift
+app/Sources/CCHouseKit/UI/SheetChrome.swift
+app/Sources/CCHouseKit/UI/Dialogs.swift
+app/Sources/CCHouseKit/UI/PreferencesSheet.swift
+app/Sources/CCHouseKit/UI/AccountEntrySheet.swift
 app/Sources/CCHouseKit/UI/Specs/*
 app/Resources/AppIcon.icns
 app/Resources/Info.plist
