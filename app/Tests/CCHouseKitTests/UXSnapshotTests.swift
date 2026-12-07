@@ -741,9 +741,10 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(rootView.contains("NavigationSplitView("), "RootView must use native NavigationSplitView")
         XCTAssertTrue(rootView.contains(".listStyle(.sidebar)"))
         let moreMenuSection = rootView.components(separatedBy: "struct MoreMenu:").last ?? ""
-        let triggerSection = moreMenuSection.components(separatedBy: "private static func symbol").first ?? ""
+        let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
         XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
         XCTAssertFalse(triggerSection.contains(".popover("), "MoreMenu trigger must not fall back to fake .popover")
+        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item)"), "native Menu items surface disabled reasons & code subtitles")
 
         let entrySheet = try source("UI/AccountEntrySheet.swift")
         let entryTrailing = entrySheet
@@ -759,6 +760,72 @@ final class UXSnapshotTests: XCTestCase {
         )
         XCTAssertTrue(buildScript.contains("vtool -set-build-version macos"), "build-app.sh must stamp actual macOS SDK version")
         XCTAssertTrue(buildScript.contains("otool -l"), "build-app.sh must verify LC_BUILD_VERSION sdk stamp")
+    }
+
+    func testWorkspaceViewOwnsLiveToolbarAndTitles() throws {
+        let rootView = try source("UI/RootView.swift")
+        let rootBody = rootView.components(separatedBy: "struct SidebarView: View").first ?? ""
+        XCTAssertFalse(rootBody.contains(".toolbar { workspaceToolbar }"), "RootView must not host rt-dependent toolbar outside WorkspaceView")
+        let workspaceSection = rootView.components(separatedBy: "struct WorkspaceView: View").last?
+            .components(separatedBy: "struct ToolbarView: View").first ?? ""
+        XCTAssertTrue(workspaceSection.contains(".navigationTitle(rt.config.displayName)"))
+        XCTAssertTrue(workspaceSection.contains(".navigationSubtitle(rt.workspaceToolbarStatus)"))
+        XCTAssertTrue(workspaceSection.contains(".toolbar { workspaceToolbar }"))
+
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        XCTAssertEqual(rt.workspaceToolbarStatus, "已关机")
+        XCTAssertNil(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal))
+
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
+        defer { rt.finishOperation(permit) }
+        XCTAssertNotNil(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal))
+        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: rt.lifecycleRefusal, sheetOpen: false))
+    }
+
+    func testPreviewModeRejectsNonTempRoots() {
+        let env = ["CCH_UI_PREVIEW": "1"]
+        let releaseHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse")
+        let devHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/cchouse-dev")
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/cchouse-ux-audit-safe")
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(releaseHome, environment: env, devBuild: true))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(devHome, environment: env, devBuild: true))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: false))
+        XCTAssertFalse(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: [:], devBuild: true))
+        XCTAssertTrue(AppModel.isSafeUIPreviewRoot(tmpRoot, environment: env, devBuild: true))
+    }
+
+    func testNativeMoreMenuSubtitlesAndDisabledReasons() {
+        let stoppedIdle = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
+                                              cliInstalled: false, attachCommand: "cch attach cc01",
+                                              showsDefaultControls: true, isDefault: false,
+                                              baseAvailable: true, baseWorking: false)
+        let restartIdle = stoppedIdle.entries.compactMap { entry -> MoreMenuSpec.Item? in
+            if case .item(let i) = entry, i.action == .restart { return i }
+            return nil
+        }.first
+        XCTAssertEqual(restartIdle.flatMap(MoreMenu.menuSubtitle(for:)), "已关机")
+
+        let busy = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: "正在重置账号环境", operationStatus: "正在重置…",
+                                       cliInstalled: false, attachCommand: "cch attach cc01",
+                                       showsDefaultControls: true, isDefault: false,
+                                       baseAvailable: true, baseWorking: false)
+        let deleteItem = busy.entries.compactMap { entry -> MoreMenuSpec.Item? in
+            if case .item(let i) = entry, i.action == .delete { return i }
+            return nil
+        }.first
+        XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境")
+
+        let cliReady = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
+                                           cliInstalled: true, attachCommand: "cch attach claude",
+                                           showsDefaultControls: false, isDefault: false,
+                                           baseAvailable: true, baseWorking: false)
+        let copyItem = cliReady.entries.compactMap { entry -> MoreMenuSpec.Item? in
+            if case .item(let i) = entry, i.action == .copyCommand { return i }
+            return nil
+        }.first
+        XCTAssertEqual(copyItem.flatMap(MoreMenu.menuSubtitle(for:)), "cch attach claude")
     }
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)

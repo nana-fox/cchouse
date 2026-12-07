@@ -230,8 +230,19 @@ final class AppModel: ObservableObject {
     }
 
     #if DEBUG
+    private(set) var isUIPreviewMode = false
+
+    static func isSafeUIPreviewRoot(_ root: URL, environment: [String: String], devBuild: Bool = AppDelegate.isDevBuild()) -> Bool {
+        guard environment["CCH_UI_PREVIEW"] == "1", devBuild else { return false }
+        let resolved = root.resolvingSymlinksInPath().path
+        let tempRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        return resolved.hasPrefix("/private/tmp/") || resolved.hasPrefix(tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/")
+    }
+
     private func applyUIPreviewStateIfRequested() {
-        guard ProcessInfo.processInfo.environment["CCH_UI_PREVIEW"] == "1", AppDelegate.isDevBuild() else { return }
+        let env = ProcessInfo.processInfo.environment
+        guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
+        isUIPreviewMode = true
         if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
             let status = ClaudeStatus(
                 loggedIn: true,
@@ -249,7 +260,6 @@ final class AppModel: ObservableObject {
         if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
             local.applyUIPreviewState(mode: .hostDirect, claude: nil)
         }
-        let env = ProcessInfo.processInfo.environment
         if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
             selectedID = rt.id
         }
@@ -297,7 +307,11 @@ final class AppModel: ObservableObject {
         imeVisible = false
         if tab != .overview, selected?.lifecycleRefusal != nil { tab = .overview }
         global.selectedAccount = selectedID
+        #if DEBUG
+        if !isUIPreviewMode { store.saveState(global) }
+        #else
         store.saveState(global)
+        #endif
         anyChange.send()
     }
 

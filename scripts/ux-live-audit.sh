@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Captures an 8-screen real-window visual audit pack from cchouse-dev.app in an isolated temp home
-# (/tmp/cchouse-ux-audit-home). Never touches ~/Library/Application Support/cchouse or the release app.
+# Captures an 8-screen real-window visual audit pack from cchouse-dev.app in a fresh private temp home.
+# Never touches ~/Library/Application Support/cchouse, ~/Library/Application Support/cchouse-dev, or
+# any unrelated running dev session. Fail-closed on any missing or failed screenshot.
 # Usage: bash scripts/ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build]
 set -euo pipefail
 
@@ -21,11 +22,33 @@ for arg in "$@"; do
   esac
 done
 
-HOME_DIR="/tmp/cchouse-ux-audit-home"
 APP="$ROOT/app/build/cchouse-dev.app"
 BIN="$APP/Contents/MacOS/cchouse"
+OFFICIAL_HOME="$HOME/Library/Application Support/cchouse"
+
+raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
+chmod 0700 "$raw_home"
+HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
+LAUNCHED_PID=""
+
+kill_tracked_app() {
+  if [ -n "${LAUNCHED_PID:-}" ]; then
+    kill -KILL "$LAUNCHED_PID" 2>/dev/null || true
+    wait "$LAUNCHED_PID" 2>/dev/null || true
+    LAUNCHED_PID=""
+  fi
+}
+
+cleanup() {
+  if [ "$KEEP_OPEN" -eq 0 ]; then
+    kill_tracked_app
+    rm -rf "$HOME_DIR"
+  fi
+}
+trap cleanup EXIT
 
 mkdir -p "$OUT_DIR"
+rm -f "$OUT_DIR"/0[1-8]-*.png
 
 if [ "$NO_BUILD" -eq 0 ]; then
   if [ ! -f "$ROOT/rust/target/dev/release/libcch_gateway.a" ] || [ ! -x "$ROOT/rust/target/dev/linux/aarch64-unknown-linux-musl/release/cch-guestd" ]; then
@@ -40,7 +63,7 @@ fi
 
 [ -x "$BIN" ] || { echo "ux-live-audit: missing $BIN" >&2; exit 1; }
 
-if [ ! -f "$HOME_DIR/layout-version" ] || [ ! -d "$HOME_DIR/base" ]; then
+if [ ! -f "$HOME_DIR/layout-version" ]; then
   bash "$ROOT/scripts/dev-run.sh" --home "$HOME_DIR" --no-build --no-launch
 fi
 
@@ -150,14 +173,6 @@ state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 os.chmod(state_file, 0o600)
 PY
 
-kill_audit_app() {
-  pkill -KILL -f "$BIN" || true
-  for _ in $(seq 1 30); do
-    pgrep -f "$BIN" >/dev/null 2>&1 || return 0
-    sleep 0.1
-  done
-}
-
 wait_and_capture() {
   local out_file="$1"
   local capture_mode="$2" # main | sheet | menu
@@ -166,27 +181,36 @@ wait_and_capture() {
   local tab="${5:-}"
   local sheet="${6:-}"
 
-  kill_audit_app
+  kill_tracked_app
 
-  local env_args=(--env "CCHOUSE_HOME=$HOME_DIR" --env "CCH_UI_PREVIEW=1")
+  local launch_env=(
+    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE
+    "CCHOUSE_HOME=$HOME_DIR"
+    "CCH_UI_PREVIEW=1"
+  )
   if [ "$appearance" != "auto" ]; then
-    env_args+=(--env "CCH_PREVIEW_APPEARANCE=$appearance")
+    launch_env+=("CCH_PREVIEW_APPEARANCE=$appearance")
   fi
   if [ -n "$acct" ]; then
-    env_args+=(--env "CCH_PREVIEW_ACCOUNT=$acct")
+    launch_env+=("CCH_PREVIEW_ACCOUNT=$acct")
   fi
   if [ -n "$tab" ]; then
-    env_args+=(--env "CCH_PREVIEW_TAB=$tab")
+    launch_env+=("CCH_PREVIEW_TAB=$tab")
   fi
   if [ -n "$sheet" ]; then
-    env_args+=(--env "CCH_PREVIEW_SHEET=$sheet")
+    launch_env+=("CCH_PREVIEW_SHEET=$sheet")
   fi
 
-  /usr/bin/open -n "${env_args[@]}" -a "$APP"
-  sleep 1.4
-  local pid
-  pid="$(pgrep -n -f "$BIN")"
-  swift - "$pid" "$out_file" "$capture_mode" <<'SWIFT'
+  "${launch_env[@]}" "$BIN" >/dev/null 2>&1 &
+  LAUNCHED_PID="$!"
+  sleep 1.2
+
+  if ! kill -0 "$LAUNCHED_PID" 2>/dev/null; then
+    echo "ux-live-audit: launched process exited unexpectedly before capturing $out_file" >&2
+    exit 1
+  fi
+
+  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" <<'SWIFT'
 import Cocoa
 import Quartz
 
@@ -227,9 +251,8 @@ func findSheetWindow(excluding mainWid: Int) -> Int? {
     return nil
 }
 
-// Wait up to 4s for Stage Manager to settle full main window
 var win: (wid: Int, bounds: CGRect)?
-for _ in 0..<20 {
+for _ in 0..<25 {
     Thread.sleep(forTimeInterval: 0.2)
     if let candidate = findMainWindow() {
         win = candidate
@@ -248,8 +271,17 @@ func runCapture(_ args: [String]) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     p.arguments = ["-x"] + args
-    try? p.run()
-    p.waitUntilExit()
+    do {
+        try p.run()
+        p.waitUntilExit()
+    } catch {
+        fputs("ux-live-audit: screencapture launch failed: \(error)\n", stderr)
+        exit(1)
+    }
+    guard p.terminationStatus == 0 else {
+        fputs("ux-live-audit: screencapture failed (\(p.terminationStatus)) for \(outFile)\n", stderr)
+        exit(1)
+    }
 }
 
 if mode == "main" {
@@ -273,12 +305,10 @@ if mode == "main" {
     CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
     CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
     Thread.sleep(forTimeInterval: 0.6)
-    // Capture the popup NSMenu window directly if visible, else fallback to top-right region.
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var menuWid: Int?
     for w in list {
-        guard let owner = w[kCGWindowOwnerName as String] as? String,
-              owner == "cchouse Dev",
+        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
               let layer = w[kCGWindowLayer as String] as? Int, layer > 0,
               let wid = w[kCGWindowNumber as String] as? Int else { continue }
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
@@ -289,11 +319,11 @@ if mode == "main" {
             break
         }
     }
-    if let mw = menuWid {
-        runCapture(["-l", "\(mw)", outFile])
-    } else {
-        runCapture(["-R", "\(Int(mainWin.bounds.maxX - 300)),\(Int(mainWin.bounds.minY)),320,300", outFile])
+    guard menuWid != nil else {
+        fputs("ux-live-audit: native menu window did not open for \(outFile)\n", stderr)
+        exit(1)
     }
+    runCapture(["-R", "\(Int(mainWin.bounds.maxX - 300)),\(Int(mainWin.bounds.minY)),320,300", outFile])
 }
 SWIFT
 }
@@ -309,10 +339,11 @@ guard let img = NSImage(contentsOfFile: src),
       let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
       let sub = cg.cropping(to: CGRect(x: 110, y: 70, width: cg.width - 220, height: 240)) else { exit(1) }
 let rep = NSBitmapImageRep(cgImage: sub)
-try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dst))
+guard let data = rep.representation(using: .png, properties: [:]) else { exit(1) }
+try data.write(to: URL(fileURLWithPath: dst))
 SWIFT
 
-# 3. Native ... Menu open
+# 3. Native ... Menu open (captures main window region showing button + menu)
 wait_and_capture "$OUT_DIR/03-menu-open.png" menu light cc01 overview
 
 # 4. New Account sheet
@@ -330,15 +361,29 @@ wait_and_capture "$OUT_DIR/07-stopped-terminal.png" main light work-jp terminal
 # 8. Dark mode main (cc01, 2+1 equal-height Bento grid)
 wait_and_capture "$OUT_DIR/08-main-dark.png" main dark cc01 overview
 
+expected=(
+  01-main-light.png
+  02-toolbar-seam-2x.png
+  03-menu-open.png
+  04-sheet-new-account.png
+  05-sheet-preferences.png
+  06-stopped-browser.png
+  07-stopped-terminal.png
+  08-main-dark.png
+)
+for f in "${expected[@]}"; do
+  [ -s "$OUT_DIR/$f" ] || { echo "ux-live-audit: missing or empty $OUT_DIR/$f" >&2; exit 1; }
+done
+
 if [ "$KEEP_OPEN" -eq 1 ]; then
-  kill_audit_app
-  CCHOUSE_HOME="$HOME_DIR" CCH_UI_PREVIEW=1 \
-    /usr/bin/open -n --env CCHOUSE_HOME="$HOME_DIR" --env CCH_UI_PREVIEW=1 -a "$APP"
+  kill_tracked_app
+  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE \
+    CCHOUSE_HOME="$HOME_DIR" CCH_UI_PREVIEW=1 \
+    "$BIN" >/dev/null 2>&1 &
+  LAUNCHED_PID="$!"
   sleep 1.4
-  PID="$(pgrep -n -f "$BIN")"
-  swift -e "import Cocoa; NSRunningApplication(processIdentifier: $PID)?.activate(options: [.activateAllWindows])"
-else
-  kill_audit_app
+  swift -e "import Cocoa; NSRunningApplication(processIdentifier: $LAUNCHED_PID)?.activate(options: [.activateAllWindows])"
+  echo "ux-live-audit: kept open PID=$LAUNCHED_PID HOME=$HOME_DIR"
 fi
 
 ls -lh "$OUT_DIR"/*.png

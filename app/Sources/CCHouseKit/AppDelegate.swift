@@ -213,7 +213,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         w.contentViewController = hosting
         #if DEBUG
-        if Self.isDevBuild(), ProcessInfo.processInfo.environment["CCH_UI_PREVIEW"] == "1" {
+        if AppModel.isSafeUIPreviewRoot(model.store.paths.root, environment: ProcessInfo.processInfo.environment) {
             switch ProcessInfo.processInfo.environment["CCH_PREVIEW_APPEARANCE"] {
             case "dark": w.appearance = NSAppearance(named: .darkAqua)
             case "light": w.appearance = NSAppearance(named: .aqua)
@@ -236,7 +236,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     public func windowWillClose(_ notification: Notification) {
         model.global.windowFrame = window?.frameDescriptor
+        #if DEBUG
+        if !model.isUIPreviewMode { model.store.saveState(model.global) }
+        #else
         model.store.saveState(model.global)
+        #endif
     }
 
     // MARK: main menu

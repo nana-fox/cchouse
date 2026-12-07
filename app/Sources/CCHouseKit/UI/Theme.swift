@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 enum Palette {
     static let ink = Color(nsColor: .labelColor)
     static let ink2 = Color(nsColor: .secondaryLabelColor)
-    static let ink3 = Color(nsColor: .tertiaryLabelColor)
+    static let ink3 = Color.dynamic(light: 0x646D7A, dark: 0x9AA3B2)
     static let hairline = Color.dynamic(light: 0x0F172A, lightAlpha: 0.08, dark: 0xFFFFFF, darkAlpha: 0.09)
     static let hairline2 = Color.dynamic(light: 0x0F172A, lightAlpha: 0.13, dark: 0xFFFFFF, darkAlpha: 0.15)
     static let planBadge = Color.dynamic(light: 0x0F172A, lightAlpha: 0.06, dark: 0xFFFFFF, darkAlpha: 0.10)

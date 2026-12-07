@@ -14,9 +14,6 @@ struct RootView: View {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Palette.canvas)
-                .navigationTitle(model.selected?.config.displayName ?? "cchouse")
-                .navigationSubtitle(model.selected?.workspaceToolbarStatus ?? "")
-                .toolbar { workspaceToolbar }
         }
         .overlay(alignment: .top) { ToastView() }
         .sheet(item: $model.sheet) { sheet in
@@ -38,59 +35,12 @@ struct RootView: View {
             WorkspaceView(rt: rt).id(rt.id)
         } else if model.showsSetupPage {
             BaseSetupView(setup: model.baseSetup)
+                .navigationTitle("cchouse")
+                .navigationSubtitle("")
         } else {
             WelcomeView()
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var workspaceToolbar: some ToolbarContent {
-        if let rt = model.selected {
-            ToolbarItem(placement: .principal) {
-                Picker("", selection: Binding(
-                    get: { AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal) },
-                    set: { tab in
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
-                    }
-                )) {
-                    ForEach(AppModel.Tab.allCases) { tab in
-                        Text(tab.title).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(rt.lifecycleRefusal != nil)
-            }
-
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 6) {
-                    if model.showsDefaultControls, model.isDefault(rt) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Palette.accent)
-                            .help("cch claude 使用此账号")
-                    }
-                    let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
-                    Toggle("", isOn: Binding(get: { rt.vmState == .running || rt.vmState == .starting },
-                                             set: { _ in model.powerToggle(rt) }))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .tint(Palette.green)
-                        .labelsHidden()
-                        .disabled(powerRefusal != nil)
-                        .help(powerRefusal ?? PowerControlSpec.title(rt.vmState))
-                        .accessibilityLabel(PowerControlSpec.title(rt.vmState))
-                }
-                .padding(.horizontal, 4)
-            }
-
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
-
-            ToolbarItem(placement: .primaryAction) {
-                MoreMenu(rt: rt, inToolbar: true)
-            }
+                .navigationTitle("cchouse")
+                .navigationSubtitle("")
         }
     }
 }
@@ -249,6 +199,58 @@ struct WorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .navigationTitle(rt.config.displayName)
+        .navigationSubtitle(rt.workspaceToolbarStatus)
+        .toolbar { workspaceToolbar }
+    }
+
+    @ToolbarContentBuilder
+    private var workspaceToolbar: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Picker("", selection: Binding(
+                get: { AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal) },
+                set: { tab in
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
+                }
+            )) {
+                ForEach(AppModel.Tab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(rt.lifecycleRefusal != nil)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 6) {
+                if model.showsDefaultControls, model.isDefault(rt) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.accent)
+                        .help("cch claude 使用此账号")
+                }
+                let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
+                Toggle("", isOn: Binding(get: { rt.vmState == .running || rt.vmState == .starting },
+                                         set: { _ in model.powerToggle(rt) }))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(Palette.green)
+                    .labelsHidden()
+                    .disabled(powerRefusal != nil)
+                    .help(powerRefusal ?? PowerControlSpec.title(rt.vmState))
+                    .accessibilityLabel(PowerControlSpec.title(rt.vmState))
+            }
+            .padding(.horizontal, 4)
+        }
+
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            MoreMenu(rt: rt, inToolbar: true)
+        }
     }
 
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
@@ -398,10 +400,9 @@ struct MoreMenu: View {
                     Button(role: item.danger ? .destructive : nil) {
                         perform(item.action)
                     } label: {
-                        if let code = item.code {
-                            Label("\(item.title)  \(code)", systemImage: Self.symbol(for: item.action))
-                        } else {
-                            Label(item.title, systemImage: Self.symbol(for: item.action))
+                        Text(item.title)
+                        if let subtitle = Self.menuSubtitle(for: item) {
+                            Text(subtitle)
                         }
                     }
                     .disabled(!item.isEnabled)
@@ -415,15 +416,8 @@ struct MoreMenu: View {
         .accessibilityLabel("更多")
     }
 
-    private static func symbol(for action: MoreMenuSpec.Action) -> String {
-        switch action {
-        case .copyCommand: return "terminal"
-        case .setDefault: return "star"
-        case .restart: return "arrow.clockwise"
-        case .exportBackup: return "square.and.arrow.up"
-        case .reset: return "arrow.counterclockwise"
-        case .delete: return "trash"
-        }
+    static func menuSubtitle(for item: MoreMenuSpec.Item) -> String? {
+        !item.isEnabled ? item.disabledReason : item.code
     }
 
     private var spec: MoreMenuSpec {
