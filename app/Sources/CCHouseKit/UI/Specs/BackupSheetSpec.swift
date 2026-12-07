@@ -1,3 +1,5 @@
+import CCHCore
+
 enum AccountEntryMode {
     case new, restore
 }
@@ -41,17 +43,27 @@ struct RestoreSheetSpec: Encodable {
 }
 
 struct ExportSheetSpec: Encodable {
+    /// Issue #176: what a bound fixed-node backup carries, said before the passphrase is chosen.
+    static let nodeSecretNote = "备份包含固定节点连接信息，并使用此口令加密。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
     var isWorking = false
     var refusal: String? = nil
+    var nodeNote: String? = nil
 
-    static func derive(phase: ExportBackupSheet.Phase, lifecycleRefusal: String?, stopping: Bool) -> Self {
+    /// Only a bound fixed node has connection details to export; pending binding, host-direct and offline do not.
+    static func includesNodeSecret(mode: NetworkMode, needsBinding: Bool) -> Bool {
+        mode == .fixedNode && !needsBinding
+    }
+
+    static func derive(phase: ExportBackupSheet.Phase, mode: NetworkMode, needsBinding: Bool,
+                       lifecycleRefusal: String?, stopping: Bool) -> Self {
         switch phase {
         case .form:
             return .init(primaryTitle: "导出…", hasCancel: true,
-                         refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil))
+                         refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil),
+                         nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil)
         case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
         case .failed: return .init(primaryTitle: "返回")
         case .done: return .init(primaryTitle: "完成", secondaryTitle: "在访达中显示")
