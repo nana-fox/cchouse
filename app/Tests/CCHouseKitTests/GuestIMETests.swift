@@ -681,6 +681,55 @@ final class GuestDisplayViewIMETests: XCTestCase {
         XCTAssertEqual(h.hid.map(\.1), [0, 0])
     }
 
+    /// Any key as the VM view's key monitor delivers it, with exactly these modifiers.
+    private func cgKey(_ code: CGKeyCode, _ flags: CGEventFlags = [], down: Bool = true, repeat isARepeat: Bool = false) -> NSEvent {
+        let cg = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        cg.flags = flags
+        if isARepeat { cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        return NSEvent(cgEvent: cg)!
+    }
+
+    /// Codex P2 (round 3) on #160: a paste canceled with the focus, V still held when the view gets it back: neither the
+    /// plain V repeats nor the orphan keyUp reach the guest, and the next fresh press is the guest's again.
+    func testCanceledPasteKeepsTheRestOfItsPressOffTheGuestAfterRefocus() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
+        h.view.keyDown(with: cmdKey(9))
+        _ = h.view.resignFirstResponder()
+        _ = h.view.becomeFirstResponder()
+        h.view.flagsChanged(with: {
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false)!
+            up.type = .flagsChanged
+            up.flags = []
+            return NSEvent(cgEvent: up)!
+        }())
+        h.view.keyDown(with: cgKey(9, repeat: true))
+        h.view.keyDown(with: cgKey(9, repeat: true))
+        h.view.keyUp(with: cgKey(9, down: false))
+        try XCTUnwrap(pushes.first, "no clipboard push")() // the canceled push answering late changes nothing
+        XCTAssertFalse(h.hid.contains { $0.1 == 9 }, "no V transition of the canceled press reaches the guest")
+
+        h.view.keyDown(with: cgKey(9))
+        h.view.keyUp(with: cgKey(9, down: false))
+        XCTAssertEqual(h.hid.filter { $0.1 == 9 }.map(\.0), [.keyDown, .keyUp])
+    }
+
+    /// Codex P2 (round 3) on #160: a held `i` / `1` that the guest owns keeps going to the guest when ⇧⌘ / ⌘ joins
+    /// mid-press, and its keyUp still releases it there (no host IME bar, no menu, nothing stuck down).
+    func testGuestOwnedPressKeepsItsOwnerWhenHostShortcutModifiersJoinMidPress() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+        for (code, flags) in [(CGKeyCode(34), CGEventFlags([.maskCommand, .maskShift])), (18, .maskCommand)] {
+            h.view.keyDown(with: cgKey(code))
+            h.view.keyDown(with: cgKey(code, flags, repeat: true))
+            h.view.keyUp(with: cgKey(code, flags, down: false))
+            XCTAssertEqual(h.hid.filter { $0.1 == UInt16(code) }.map(\.0), [.keyDown, .keyDown, .keyUp])
+        }
+        XCTAssertEqual(toggles, 0)
+    }
+
     // MARK: P2-6 NUL
 
     func testCommitWithNULEndsTheGuestPreeditInstead() throws {

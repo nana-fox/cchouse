@@ -148,12 +148,26 @@ final class GuestDisplayView: VZVirtualMachineView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if routeHostShortcut(event) { return }
-        if event.isARepeat, hostKeyCodes.contains(event.keyCode) { return }
+        if event.isARepeat {
+            // A repeat continues its press and keeps that press's owner, whatever modifiers are down by now: ⇧⌘ added
+            // to a held `i` never turns it into the host's ⇧⌘I, and ⇧ let go never hands ⇧⌘I to the guest.
+            if hostKeyCodes.contains(event.keyCode) { return }
+            if !pressedHIDKeyCodes.contains(event.keyCode) && !suppressedKeyCodes.contains(event.keyCode) {
+                // Its keyDown never reached this view, or was dropped with the focus (a canceled paste): the rest
+                // of the press, keyUp included, stays off the guest. The next fresh keyDown is the guest's again.
+                hostKeyCodes.insert(event.keyCode)
+                return
+            }
+        } else if routeHostShortcut(event) {
+            return
+        }
         guard let rt = inputRuntime else { return }
         noteGesture()
         let flags = event.modifierFlags
-        if flags.contains(.command), handleGuestCommandKey(event, runtime: rt) { return }
+        if flags.contains(.command) {
+            if hasMarkedText() { discardComposition() }
+            if !event.isARepeat, handleGuestCommandKey(event, runtime: rt) { return }
+        }
         let wasMarked = hasMarkedText()
         if GuestIME.shouldBypassIME(hasMarkedText: wasMarked, hasCommand: flags.contains(.command), hasControl: flags.contains(.control))
             || !GuestIME.shouldUseIMEForCurrentState(imeState: rt.imeState, hasMarkedText: wasMarked) {
@@ -192,31 +206,25 @@ final class GuestDisplayView: VZVirtualMachineView {
         return true
     }
 
-    /// The guest ⌘ shortcuts that need host work first. They arrive here, not in performKeyEquivalent, because a real
-    /// VM view's key monitor hands ⌘ keys straight to keyDown. Returns true when the key is handled (or held back);
+    /// The guest ⌘ shortcuts that need host work first (fresh presses only: a repeat keeps its press's owner). They
+    /// arrive here, not in performKeyEquivalent, because a real VM view's key monitor hands ⌘ keys straight to keyDown.
+    /// Returns true when the key is handled (or held back);
     /// false sends it on as HID (⌘C/L/T/W/R/A/Z/F… → guest Ctrl via xkb altwin:ctrl_win).
     private func handleGuestCommandKey(_ event: NSEvent, runtime rt: AccountRuntime) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if hasMarkedText() { discardComposition() }
         switch (key, mods) {
         case ("l", .command):
             // Chromium focuses the address bar; the candidate window follows it until the guest reports a caret.
             setCaretAnchor(NSRect(x: min(160, bounds.width / 4), y: max(0, bounds.height - 48), width: 2, height: 20))
             return false
         case ("i", [.command, .shift]):
-            // Host IME bar: neither transition of I reaches the guest, and auto-repeat does not flicker the bar.
+            // Host IME bar: no transition of this press reaches the guest (its repeats stop at hostKeyCodes).
             hostKeyCodes.insert(event.keyCode)
-            if !event.isARepeat { toggleIMEAction() }
+            toggleIMEAction()
             return true
         case ("v", .command):
-            if event.isARepeat {
-                // Held: the guest repeats the paste like a native one (queued behind it while the push is in flight).
-                if pressedHIDKeyCodes.contains(event.keyCode) { return false }
-                hostKeyCodes.insert(event.keyCode) // its paste was dropped (focus left): the rest of the press too
-                return true
-            }
-            // The clipboard push holds the input queue: the ⌘ release, V's keyUp and later keys all wait behind V.
+            // Its repeats go out as plain HID behind it, never re-pushing. The clipboard push holds the input queue: the ⌘ release, V's keyUp and later keys all wait behind V.
             suppressedKeyCodes.remove(event.keyCode)
             pressedHIDKeyCodes.insert(event.keyCode)
             runQueuedActions(inputQueue.enqueuePaste(event))
@@ -235,12 +243,10 @@ final class GuestDisplayView: VZVirtualMachineView {
     override func keyUp(with event: NSEvent) {
         guard inputRuntime != nil else { return }
         if hostKeyCodes.remove(event.keyCode) != nil { return }
-        if pressedHIDKeyCodes.remove(event.keyCode) != nil {
-            // The guest saw this key go down: its release must follow, even if the input method ate later repeats.
-            suppressedKeyCodes.remove(event.keyCode)
-        } else if suppressedKeyCodes.remove(event.keyCode) != nil {
-            return
-        }
+        suppressedKeyCodes.remove(event.keyCode)
+        // Only a key the guest saw go down is released there, even if the input method ate its later repeats.
+        // An orphan keyUp (pressed before this view had the input, or dropped with the focus) stays off the guest.
+        guard pressedHIDKeyCodes.remove(event.keyCode) != nil else { return }
         runQueuedActions(inputQueue.enqueueHIDKeyUp(event))
     }
 
