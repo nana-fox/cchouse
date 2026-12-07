@@ -1,6 +1,6 @@
 # cchouse
 
-[中文](README.md)
+[Website (cchouse.app)](https://cchouse.app) · [中文](README.md)
 
 **Run multiple Claude accounts side-by-side on your Mac — each in its own clean, isolated room with its own browser, terminal, and IP.**
 
