@@ -19,9 +19,9 @@ use serde_json::Value;
 ///
 /// Both stages read one `Default` profile directory, opened from `home` with `O_NOFOLLOW` and
 /// `fstat` before the gate. The gate opens `Network/Cookies` (or, only when that or `Network`
-/// does not exist, `Cookies`) relative to it, requires `argv[1]` to be the URI for that file,
-/// and checks that its path still names the same profile and file (`st_dev`, `st_ino`) before
-/// the connection and after it closes.
+/// does not exist, `Cookies`) relative to it and requires `argv[1]` to be the URI for that file.
+/// SQLite then opens the verified descriptor (`/proc/self/fd/N`, `/dev/fd/N` on macOS), never the
+/// path, and every descriptor it opened must be that file (`st_dev`, `st_ino`).
 ///
 /// Cookie gate (between the `# cookie probe:` markers), one `immutable=1` SQLite connection so
 /// nothing reopens the user-controlled file between the schema checks and the query:
@@ -2303,12 +2303,12 @@ mod tests {
 
     #[test]
     fn the_cookie_gate_and_metadata_read_one_pinned_profile() {
-        // The gate's file is swapped for another (live) database after it was opened by fd, before
-        // or after the query: the path no longer names the pinned file.
-        for pattern in [
-            "if bound() != pinned:\n",
-            "if bound() != pinned or identity",
-        ] {
+        // The gate's file is swapped for another (live) database after it was opened by fd and
+        // before SQLite connects: the connection reads the pinned (expired) file, or, where SQLite
+        // resolves `/proc/self/fd/N` back to the path, the descriptor check refuses it. The live
+        // database is never believed.
+        let connect = "    conn = sqlite3.connect(\"file:%s/%d?mode=ro&immutable=1\" % (FD_DIR, cookie_fd), uri=True)\n";
+        let swapped = |connect_line: &str| {
             let home = Home::new();
             home.db(&cookie(".claude.ai", "sessionKey", PAST))
                 .local_storage(&pointers())
@@ -2316,16 +2316,35 @@ mod tests {
             let live = Home::new();
             live.live();
             let script = PROBE_SCRIPT.replacen(
-                pattern,
-                &format!("os.rename(sys.argv[4], cookie_path)\n{pattern}"),
+                connect,
+                &format!("    os.rename(sys.argv[4], cookie_path)\n{connect_line}"),
                 1,
             );
-            assert_eq!(
-                home.session_with(&script, &[live.cookies().to_str().unwrap()]),
-                None,
-                "{pattern}"
-            );
+            assert_ne!(script, PROBE_SCRIPT);
+            home.session_with(&script, &[live.cookies().to_str().unwrap()])
+        };
+        let result = swapped(connect);
+        if cfg!(target_os = "linux") {
+            assert!(matches!(
+                result,
+                None | Some(BrowserSession {
+                    logged_in: false,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(result, Some(BrowserSession::default()));
         }
+        // SQLite opening the path instead (as it would after resolving a symlink): refused.
+        let by_path = "    conn = sqlite3.connect(uri, uri=True)\n";
+        assert_eq!(swapped(by_path), None);
+        // The same by-path connection to the untouched, verified file passes the check.
+        let home = Home::new();
+        home.standard();
+        assert_eq!(
+            home.patched(connect, by_path),
+            found(Some(EMAIL), Some("Max 20x"))
+        );
 
         // The profile moved away and replaced (by another account's) right after the gate: the
         // metadata stage keeps reading the directory the gate used.

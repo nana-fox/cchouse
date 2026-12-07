@@ -41,7 +41,8 @@ pub(crate) struct Partial {
 }
 
 /// Like [`bounded_output`], but a deadline or an oversized output keeps the first `max` bytes
-/// the child already wrote instead of discarding them.
+/// the child already wrote instead of discarding them. A child that did not exit is killed and
+/// reaped in the background, so one stuck in the kernel cannot hold the caller past `duration`.
 pub(crate) async fn bounded_partial_output(
     mut command: Command,
     max: usize,
@@ -64,9 +65,12 @@ pub(crate) async fn bounded_partial_output(
         Ok(Err(error)) => return Err(error),
         Err(_) => End::TimedOut,
     };
+    drop(out);
     if !matches!(end, End::Exited(_)) {
         let _ = child.start_kill();
-        let _ = child.wait().await;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
     }
     Ok(Partial { end, output })
 }
@@ -124,6 +128,52 @@ mod tests {
         let big = run("printf 'abcdef'; exec sleep 5", 4, 2000).unwrap();
         assert!(matches!(big.end, End::Overflow));
         assert_eq!(big.output, b"abcd");
+    }
+
+    #[test]
+    fn a_killed_child_is_reaped_without_holding_the_caller() {
+        let dir = std::env::temp_dir().join(format!("cch-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let alive = |pid: &str| {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Ignores SIGTERM and never exits on its own.
+                let script = format!(
+                    "echo $$ > '{}'; trap '' TERM; printf 'a\\n'; exec sleep 30",
+                    pid_file.display()
+                );
+                let started = std::time::Instant::now();
+                let run = bounded_partial_output(sh(&script), 16, Duration::from_millis(300))
+                    .await
+                    .unwrap();
+                assert!(matches!(run.end, End::TimedOut));
+                assert_eq!(run.output, b"a\n");
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "{:?}",
+                    started.elapsed()
+                );
+                // The background reaper still kills and collects it.
+                let pid = std::fs::read_to_string(&pid_file).unwrap();
+                let pid = pid.trim();
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                while alive(pid) && std::time::Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(!alive(pid), "child {pid} still running");
+            });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

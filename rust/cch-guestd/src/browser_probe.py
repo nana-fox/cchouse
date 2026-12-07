@@ -82,8 +82,7 @@ if network is not None:
 if cookie_fd is None:
     cookie_fd, cookie_info = open_file(PROFILE, "Cookies", UID)
     relative = "Cookies"
-# SQLite opens by path, so that path must still name the fd-verified profile and file, before
-# the connection and after it closes; argv[1] must be the URI the host built for the same file.
+# argv[1] must be the URI the host built for the same file; SQLite itself never opens that path.
 profile_path = HOME.rstrip("/") + "/" + "/".join(PROFILE_DIRS)
 cookie_path = profile_path + "/" + relative
 uri = "file:" + "".join(
@@ -92,49 +91,63 @@ uri = "file:" + "".join(
 ) + "?mode=ro&immutable=1"
 if sys.argv[1] != uri:
     sys.exit(5)
-pinned = (identity(os.fstat(PROFILE)), identity(cookie_info))
+pinned = identity(cookie_info)
+FD_DIR = "/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd"
 
 
-def bound():
-    return (
-        identity(os.stat(profile_path, follow_symlinks=False)),
-        identity(os.stat(cookie_path, follow_symlinks=False)),
-    )
+def opened():
+    """(st_dev, st_ino) of every descriptor this process holds."""
+    result = {}
+    for name in os.listdir(FD_DIR):
+        try:
+            result[int(name)] = identity(os.fstat(int(name)))
+        except OSError:
+            pass
+    return result
 
 
-if bound() != pinned:
-    sys.exit(5)
-conn = sqlite3.connect(uri, uri=True)
-conn.execute("PRAGMA trusted_schema = OFF")
-# schema checks
-tables = conn.execute("PRAGMA main.table_list('cookies')").fetchall()
-if len(tables) != 1 or tables[0][:3] != ("main", "cookies", "table"):
-    sys.exit(2)
-columns = conn.execute("PRAGMA main.table_xinfo('cookies')").fetchall()
-for column in COLUMNS:
-    found = [row for row in columns if row[1] == column]
-    if len(found) != 1 or found[0][6] != 0:
-        sys.exit(3)
-# authorizer
-def auth(action, arg1, arg2, db, source):
-    if action == sqlite3.SQLITE_READ:
-        allowed = db == "main" and arg1 == "cookies" and arg2 in COLUMNS
-        return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
-    if action == sqlite3.SQLITE_SELECT:
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_FUNCTION:
-        return sqlite3.SQLITE_OK if arg2 == "strftime" else sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_DENY
-conn.set_authorizer(auth)
-row = conn.execute(QUERY).fetchone()
-if not row or row[0] not in (0, 1):
-    sys.exit(4)
-conn.close()
+def sqlite_reads_pinned(before):
+    # SQLite resolves symlinks in the name it is given (`/proc/self/fd/N` is one), so the
+    # descriptors it opened are checked too: each must be the verified file, and one must exist.
+    fresh = [ident for fd, ident in opened().items() if before.get(fd) != ident]
+    if not fresh or any(ident != pinned for ident in fresh):
+        sys.exit(5)
+
+
+# The connection reads the already verified descriptor, never the user-controlled path.
+try:
+    before = opened()
+    conn = sqlite3.connect("file:%s/%d?mode=ro&immutable=1" % (FD_DIR, cookie_fd), uri=True)
+    sqlite_reads_pinned(before)
+    conn.execute("PRAGMA trusted_schema = OFF")
+    # schema checks
+    tables = conn.execute("PRAGMA main.table_list('cookies')").fetchall()
+    if len(tables) != 1 or tables[0][:3] != ("main", "cookies", "table"):
+        sys.exit(2)
+    columns = conn.execute("PRAGMA main.table_xinfo('cookies')").fetchall()
+    for column in COLUMNS:
+        found = [row for row in columns if row[1] == column]
+        if len(found) != 1 or found[0][6] != 0:
+            sys.exit(3)
+    # authorizer
+    def auth(action, arg1, arg2, db, source):
+        if action == sqlite3.SQLITE_READ:
+            allowed = db == "main" and arg1 == "cookies" and arg2 in COLUMNS
+            return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_SELECT:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION:
+            return sqlite3.SQLITE_OK if arg2 == "strftime" else sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_DENY
+    conn.set_authorizer(auth)
+    row = conn.execute(QUERY).fetchone()
+    if not row or row[0] not in (0, 1):
+        sys.exit(4)
+    conn.close()
+finally:
+    os.close(cookie_fd)
 LOGGED_IN = row[0] == 1
 del conn, row
-if bound() != pinned or identity(os.fstat(cookie_fd)) != pinned[1]:
-    sys.exit(5)
-os.close(cookie_fd)
 # cookie probe: end
 # Metadata: runs only after the gate above found an unexpired session, never reopens that
 # database, and degrades any failure to the bare session line.
