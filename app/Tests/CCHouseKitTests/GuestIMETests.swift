@@ -580,17 +580,63 @@ final class GuestDisplayViewIMETests: XCTestCase {
         h.view.keyDown(with: cmdKey(9))
         h.view.keyDown(with: cmdKey(9, repeat: true))
         h.view.keyUp(with: cmdKey(9, down: false))
-        // A second quick press while the push is still in flight is folded into the waiting paste.
+        // A second quick press while the first push is still in flight waits behind it as its own paste.
         h.view.keyDown(with: cmdKey(9))
         h.view.keyUp(with: cmdKey(9, down: false))
         XCTAssertEqual(pushes.count, 1)
         XCTAssertTrue(h.hid.isEmpty, "nothing overtakes the clipboard push")
         try XCTUnwrap(pushes.first, "no clipboard push")()
-        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyUp], "never inverted, never stuck down")
-        XCTAssertEqual(h.hid.map(\.1), [9, 9])
-        // The next press pushes again.
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp], "never inverted, never stuck down")
+        XCTAssertEqual(pushes.count, 2, "the second paste pushes once the first is out")
+        pushes[1]()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .keyDown, .keyUp, .keyDown, .keyUp])
+        XCTAssertEqual(Set(h.hid.map(\.1)), [9])
+    }
+
+    /// Codex P1 on #160: letting go of ⌘ (or a V repeat without ⌘) while the push is in flight must not reach the guest
+    /// before V goes down, or Chromium types a plain `v` instead of pasting.
+    func testCommandReleaseDuringTheClipboardPushWaitsBehindThePaste() throws {
+        let h = try makeHarness()
+        var pushes: [() -> Void] = []
+        h.view.pushClipboard = { _, done in pushes.append(done) }
         h.view.keyDown(with: cmdKey(9))
-        XCTAssertEqual(pushes.count, 2)
+        let release = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false)!
+        release.type = .flagsChanged
+        release.flags = []
+        h.view.flagsChanged(with: NSEvent(cgEvent: release)!)
+        let plainRepeat = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true)!
+        plainRepeat.flags = []
+        plainRepeat.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        h.view.keyDown(with: NSEvent(cgEvent: plainRepeat)!)
+        let plainUp = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false)!
+        plainUp.flags = []
+        h.view.keyUp(with: NSEvent(cgEvent: plainUp)!)
+        XCTAssertTrue(h.hid.isEmpty, "the ⌘ release and the plain V wait for the paste")
+        XCTAssertEqual(pushes.count, 1)
+        try XCTUnwrap(pushes.first, "no clipboard push")()
+        XCTAssertEqual(h.hid.map(\.0), [.keyDown, .flagsChanged, .keyDown, .keyUp])
+        XCTAssertEqual(h.hid.map(\.1), [9, 55, 9, 9])
+    }
+
+    /// Codex P2 on #160: ⇧ let go while I is still held turns the repeats and the release into plain ⌘I / I events;
+    /// they belong to the host's ⇧⌘I press all the same.
+    func testShiftReleasedWhileShiftCommandIIsHeldKeepsTheRestOfThePressOffTheGuest() throws {
+        let h = try makeHarness()
+        var toggles = 0
+        h.view.toggleIMEAction = { toggles += 1 }
+        h.view.keyDown(with: cmdKey(34, shift: true))
+        let shiftUp = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false)!
+        shiftUp.type = .flagsChanged
+        shiftUp.flags = .maskCommand
+        h.view.flagsChanged(with: NSEvent(cgEvent: shiftUp)!)
+        h.view.keyDown(with: cmdKey(34, repeat: true))
+        h.view.keyUp(with: cmdKey(34, down: false))
+        XCTAssertEqual(toggles, 1)
+        XCTAssertFalse(h.hid.contains { $0.1 == 34 }, "no I transition reaches the guest")
+        // The next ordinary ⌘I press is the guest's again.
+        h.view.keyDown(with: cmdKey(34))
+        XCTAssertEqual(h.hid.last?.0, .keyDown)
+        XCTAssertEqual(h.hid.last?.1, 34)
     }
 
     func testCommandVDropsThePasteWhenFocusLeftBeforeThePushLanded() throws {

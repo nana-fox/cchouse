@@ -91,7 +91,7 @@ final class GuestDisplayView: VZVirtualMachineView {
         suppressedKeyCodes.removeAll()
         pressedHIDKeyCodes.removeAll()
         heldHIDKeys.removeAll()
-        pendingPaste = nil
+        hostKeyCodes.removeAll()
     }
 
     // Real input in this view is the user gesture that re-enables host→guest clipboard sync after a
@@ -114,9 +114,9 @@ final class GuestDisplayView: VZVirtualMachineView {
     private var pressedHIDKeyCodes: Set<UInt16> = []
     /// keyDowns already sent as HID whose keyUp has not been sent yet.
     private var heldHIDKeys: [UInt16: NSEvent] = [:]
-    /// ⌘V waiting for the host clipboard push: its keyDown goes to the guest once the push lands, and a keyUp that
-    /// arrives first waits behind it so the guest never sees V released before it was pressed (or stuck down).
-    private var pendingPaste: (down: NSEvent, up: NSEvent?)?
+    /// Keys whose press the host took (⇧⌘I, a menu shortcut, a dropped paste): their repeats and keyUp stay off the
+    /// guest until release, even once a modifier was let go while the key was still held.
+    private var hostKeyCodes: Set<UInt16> = []
     private var lastCapsLockOn = false
     private var lastIMEState = GuestIMEState.inactive
 
@@ -149,6 +149,7 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     override func keyDown(with event: NSEvent) {
         if routeHostShortcut(event) { return }
+        if event.isARepeat, hostKeyCodes.contains(event.keyCode) { return }
         guard let rt = inputRuntime else { return }
         noteGesture()
         let flags = event.modifierFlags
@@ -186,7 +187,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     private func routeHostShortcut(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown,
               Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) else { return false }
-        suppressedKeyCodes.insert(event.keyCode)
+        hostKeyCodes.insert(event.keyCode)
         _ = NSApp.mainMenu?.performKeyEquivalent(with: event)
         return true
     }
@@ -205,29 +206,20 @@ final class GuestDisplayView: VZVirtualMachineView {
             return false
         case ("i", [.command, .shift]):
             // Host IME bar: neither transition of I reaches the guest, and auto-repeat does not flicker the bar.
-            suppressedKeyCodes.insert(event.keyCode)
+            hostKeyCodes.insert(event.keyCode)
             if !event.isARepeat { toggleIMEAction() }
             return true
         case ("v", .command):
-            if pendingPaste != nil {
-                // Repeat (or a second press) while the push is in flight: the one paste already waiting is enough.
-                return true
-            }
             if event.isARepeat {
-                // Held after the paste went out: the guest repeats it like a native paste; never re-push per repeat.
+                // Held: the guest repeats the paste like a native one (queued behind it while the push is in flight).
                 if pressedHIDKeyCodes.contains(event.keyCode) { return false }
-                suppressedKeyCodes.insert(event.keyCode) // the paste was dropped (focus left): keep its keyUp too
+                hostKeyCodes.insert(event.keyCode) // its paste was dropped (focus left): the rest of the press too
                 return true
             }
-            pendingPaste = (event, nil)
-            let epoch = inputEpoch
-            pushClipboard(rt) { [weak self] in
-                guard let self, self.inputEpoch == epoch, self.inputRuntime === rt,
-                      let paste = self.pendingPaste, paste.down === event else { return }
-                self.pendingPaste = nil
-                self.forwardHIDKeyDown(paste.down)
-                if let up = paste.up { self.keyUp(with: up) }
-            }
+            // The clipboard push holds the input queue: the ⌘ release, V's keyUp and later keys all wait behind V.
+            suppressedKeyCodes.remove(event.keyCode)
+            pressedHIDKeyCodes.insert(event.keyCode)
+            runQueuedActions(inputQueue.enqueuePaste(event))
             return true
         default:
             return false
@@ -242,11 +234,7 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     override func keyUp(with event: NSEvent) {
         guard inputRuntime != nil else { return }
-        if let paste = pendingPaste, paste.down.keyCode == event.keyCode {
-            // Released before the clipboard push landed: sent right after the paste's keyDown.
-            if paste.up == nil { pendingPaste?.up = event }
-            return
-        }
+        if hostKeyCodes.remove(event.keyCode) != nil { return }
         if pressedHIDKeyCodes.remove(event.keyCode) != nil {
             // The guest saw this key go down: its release must follow, even if the input method ate later repeats.
             suppressedKeyCodes.remove(event.keyCode)
@@ -272,8 +260,9 @@ final class GuestDisplayView: VZVirtualMachineView {
         var finishedSynchronously = false
     }
 
-    /// Runs queue output in order. An `ime_*` request holds the queue until guestd answers; GuestChannel may answer
-    /// synchronously (validation, not connected), which is handled by looping here, never by recursion.
+    /// Runs queue output in order. An `ime_*` request or a paste's clipboard push holds the queue until it is answered;
+    /// either may answer synchronously (validation, not connected, nothing to push), which is handled by looping here,
+    /// never by recursion.
     private func runQueuedActions(_ actions: [GuestInputQueue<NSEvent>.Action]) {
         var batch = actions
         while !batch.isEmpty {
@@ -283,7 +272,8 @@ final class GuestDisplayView: VZVirtualMachineView {
             }
             var next: [GuestInputQueue<NSEvent>.Action] = []
             for action in batch {
-                let request: GuestProtocol.Request
+                let request: GuestProtocol.Request?
+                var pasteKey: NSEvent?
                 switch action {
                 case .hidKeyDown(let e):
                     if e.type != .flagsChanged { heldHIDKeys[e.keyCode] = e }
@@ -299,14 +289,18 @@ final class GuestDisplayView: VZVirtualMachineView {
                     request = .imeCommit(text, generation: generation)
                 case .reset(let generation):
                     request = .imeReset(generation: generation)
+                case .paste(let e):
+                    request = nil
+                    pasteKey = e
                 }
                 let state = SyncSendState()
                 let epoch = inputEpoch
-                rt.guest.send(request) { [weak self] r in
+                let finish = { [weak self] in
                     guard let self, self.inputEpoch == epoch else { return }
-                    if case .imeCommit = request, case .failure(let e) = r,
-                       let message = GuestIME.commitErrorToast(for: "\(e)") {
-                        AppModel.shared?.showToast(message)
+                    if let e = pasteKey, self.inputRuntime === rt {
+                        // The host clipboard reached the guest (or could not): now the paste itself.
+                        self.heldHIDKeys[e.keyCode] = e
+                        self.sendHID(e)
                     }
                     if state.sending {
                         state.finishedSynchronously = true
@@ -314,8 +308,19 @@ final class GuestDisplayView: VZVirtualMachineView {
                         self.finishInFlightRequest()
                     }
                 }
+                if let request {
+                    rt.guest.send(request) { [weak self] r in
+                        if let self, self.inputEpoch == epoch, case .imeCommit = request, case .failure(let e) = r,
+                           let message = GuestIME.commitErrorToast(for: "\(e)") {
+                            AppModel.shared?.showToast(message)
+                        }
+                        finish()
+                    }
+                } else {
+                    pushClipboard(rt, finish)
+                }
                 state.sending = false
-                // The queue stops after an IME request, so this is the last action of the batch.
+                // The queue stops after a request or paste, so this is the last action of the batch.
                 if state.finishedSynchronously, inputEpoch == epoch { next = inputQueue.requestDidFinish() }
             }
             batch = next

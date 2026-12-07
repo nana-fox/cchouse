@@ -368,6 +368,22 @@ final class GuestIMETests: XCTestCase {
         XCTAssertEqual(queue.requestDidFinish(), [])
     }
 
+    func testGuestInputQueuePasteHoldsLaterKeysUntilItsClipboardPushFinishes() {
+        var queue = GuestInputQueue<String>()
+        XCTAssertEqual(queue.enqueueHIDKeyDown("CmdDown"), [.hidKeyDown("CmdDown")])
+        XCTAssertEqual(queue.enqueuePaste("VDown"), [.paste("VDown")])
+        // The ⌘ release, V's keyUp and an IME request typed meanwhile all wait for the paste.
+        XCTAssertEqual(queue.enqueueHIDKeyDown("CmdUp"), [])
+        XCTAssertEqual(queue.enqueueHIDKeyUp("VUp"), [])
+        XCTAssertEqual(queue.enqueueCommit("你", generation: 2), [])
+        XCTAssertEqual(queue.requestDidFinish(), [.hidKeyDown("CmdUp"), .hidKeyUp("VUp"), .commit(text: "你", generation: 2)])
+        // A paste behind an in-flight IME request waits its turn too.
+        XCTAssertEqual(queue.enqueuePaste("VDown2"), [])
+        XCTAssertEqual(queue.requestDidFinish(), [.paste("VDown2")])
+        queue.reset()
+        XCTAssertEqual(queue.enqueueHIDKeyDown("A"), [.hidKeyDown("A")], "reset drops the pending paste barrier")
+    }
+
     func testGuestInputQueueCoalescesWaitingPreeditsPerGeneration() {
         var queue = GuestInputQueue<String>()
         XCTAssertEqual(queue.enqueuePreedit(text: "n", cursorBegin: 1, cursorEnd: 1, generation: 4),
