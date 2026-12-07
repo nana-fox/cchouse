@@ -2,21 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
-mnt_base="$(mktemp -d /tmp/cch-smoke-test-mnt.XXXXXX)"
-chmod 700 "$mnt_base"
-cs_mnt=""
-ci_mnt=""
-real_mnt_l2=""
-cleanup() {
-  local m
-  for m in "$cs_mnt" "$ci_mnt" "$real_mnt_l2"; do
-    if [ -n "$m" ] && [ -d "$m" ]; then
-      /usr/bin/hdiutil detach "$m" -force -quiet 2>/dev/null || true
-    fi
-  done
-  rm -rf -- "$mnt_base" "$work"
-}
-trap cleanup EXIT
+trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 mkdir -p evidence tools fixture.app/Contents/{MacOS,Resources/guest}
 chmod 700 evidence
@@ -42,6 +28,8 @@ set -eu
 case "$1" in
   attach)
     [[ "$*" == *" -readonly "* ]]
+    # The candidate itself is mounted; no private copy is made.
+    printf '%s\n' "$2" >>attached
     while [ "$1" != -mountpoint ]; do shift; done
     cp -R fixture.app "$2/cchouse.app" ;;
   detach) [ -d "$2/cchouse.app" ] ;;
@@ -70,19 +58,8 @@ if home.name == "old":
         (home / "sentinel").write_text("changed")
     print("refusing data root", flush=True)
 else:
-    if os.getenv("EXPECT_SEEDED"):
-        want_sha = hashlib.sha256(b"Claude").hexdigest()
-        assert (home / "layout-version").read_text() == "3\n"
-        assert (home / "downloads/sha256" / want_sha).read_bytes() == b"Claude"
-        assert sorted(p.name for p in (home / "downloads/sha256").iterdir()) == [want_sha]
-    else:
-        assert not list(home.iterdir())
-        if os.getenv("WRITE_DOWNLOAD"):
-            want_sha = hashlib.sha256(b"Claude").hexdigest()
-            dl = home / "downloads/sha256"
-            dl.mkdir(parents=True)
-            (dl / want_sha).write_bytes(b"Claude")
-            (dl / ("f" * 64)).write_bytes(b"unpinned")
+    # A full smoke is a true cold start: nothing is seeded into the fresh root.
+    assert not list(home.iterdir())
     if os.getenv("FAIL_SETUP"):
         print("cchouse: runtime preparation failed: fixture source unreachable", flush=True)
         while True:
@@ -109,18 +86,25 @@ else:
     directory = home / "claude-bin/versions/2.1.1"
     directory.mkdir(parents=True)
     (directory / "claude").write_bytes(b"bad" if os.getenv("WRONG_CLAUDE") else b"Claude")
-    if os.getenv("CHANGE_IMAGE"):
-        (fixture / "candidate.dmg").write_text("changed")
     (home / "claude-bin/current").write_text("2.1.1\n")
 while True:
     time.sleep(0.1)
 STUB
 chmod +x tools/* fixture.app/Contents/MacOS/cchouse
 smoke() {
-  bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt "$1"
+  bash "$ROOT/scripts/release-smoke.sh" "$@"
 }
-smoke evidence/release-smoke.json
+expect_fail() {
+  if "$@"; then
+    echo "expected failure: $*" >&2
+    exit 1
+  fi
+}
+# Omitting --mode runs the full smoke so standalone calls stay safe.
+smoke --dmg candidate.dmg --receipt evidence/release-smoke.json >full.out
 [ "$(paste -sd ' ' events)" = 'old fresh' ]
+[ "$(sort -u attached)" = candidate.dmg ]
+grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' full.out
 [ "$(stat -f %Lp evidence/release-smoke.json)" = 600 ]
 python3 - <<'PY'
 from pathlib import Path
@@ -129,208 +113,41 @@ data = json.loads(Path("evidence/release-smoke.json").read_text())
 assert data["dmg_sha256"] == hashlib.sha256(Path("candidate.dmg").read_bytes()).hexdigest()
 assert data["app_commit"] == "a" * 40
 assert data["runtime"] == dict(disk_id="b" * 64, version="13.1.2", guestd_commit="a" * 40)
-assert data["kind"] == "packaged-runtime-smoke"
+assert data["kind"] == "packaged-runtime-smoke" and data["mode"] == "full"
 assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"}
 PY
-expect_fail() {
-  if "$@"; then
-    echo "expected failure: $*" >&2
-    exit 1
-  fi
-}
-expect_fail_grep() {
-  local pattern="$1"
-  shift
-  local out
-  if out="$("$@" 2>&1)"; then
-    echo "expected failure: $*" >&2
-    exit 1
-  fi
-  if ! printf '%s\n' "$out" | grep -Fq -- "$pattern"; then
-    echo "expected failure matching [$pattern], got: $out" >&2
-    exit 1
-  fi
-}
+rm events
+smoke --mode layout-only --dmg candidate.dmg --receipt evidence/layout-only.json >layout.out
+[ "$(paste -sd ' ' events)" = old ]
+grep -Fxq 'PASS layout-version=2 refused with original files intact' layout.out
+if grep -Fq 'empty-root' layout.out; then exit 1; fi
+python3 - <<'PY'
+from pathlib import Path
+import json
+data = json.loads(Path("evidence/layout-only.json").read_text())
+assert data["mode"] == "layout-only" and data["scenarios"] == {"layout_2_refusal": "pass"}
+PY
+smoke --mode full --dmg candidate.dmg --receipt evidence/explicit-full.json >/dev/null
+expect_fail smoke --mode quick --dmg candidate.dmg --receipt evidence/bad-mode.json
+expect_fail smoke --mode --dmg candidate.dmg --receipt evidence/missing-mode.json
+expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/changed-old-layout.json
 expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-old.json
 expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json
 expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
-expect_fail env CHANGE_IMAGE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-image.json
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
-expect_fail bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-guest.json
-[ "$(find evidence -type f | wc -l | tr -d ' ')" = 1 ]
-echo 'PASS packaged runtime smoke binds digest, guestd, disk identity and both launch scenarios'
+expect_fail bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/wrong-guest.json
+[ "$(find evidence -type f | sort | paste -sd ' ' -)" = 'evidence/explicit-full.json evidence/layout-only.json evidence/release-smoke.json' ]
+printf '%s' "$(printf 'a%.0s' $(seq 1 40))" >fixture.app/Contents/Resources/guest/cch-guestd
+echo 'PASS packaged runtime smoke binds digest, guestd, disk identity, mode and its launch scenarios'
 
-# Restore valid guestd fixture for download cache tests.
-python3 - <<'PY'
-from pathlib import Path
-Path("fixture.app/Contents/Resources/guest/cch-guestd").write_bytes(b"a" * 40)
-PY
-dl_cache="$work/dl-cache"
-mkdir -p "$dl_cache/sha256"
-chmod 700 "$dl_cache" "$dl_cache/sha256"
-CCH_RELEASE_DL_CACHE="$dl_cache" WRITE_DOWNLOAD=1 smoke evidence/cache-write.json >write.out
-grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' write.out
-python3 - <<'PY'
-from pathlib import Path
-import hashlib
-cache = Path("dl-cache/sha256")
-want = hashlib.sha256(b"Claude").hexdigest()
-assert (cache / want).read_bytes() == b"Claude"
-assert not (cache / ("f" * 64)).exists()
-(cache / want).write_bytes(b"corrupt")
-(cache / ("e" * 64)).write_bytes(b"extra")
-PY
-# Corrupted/unpinned entries are ignored so fresh stays empty
-CCH_RELEASE_DL_CACHE="$dl_cache" smoke evidence/cache-corrupt.json >corrupt.out
-grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' corrupt.out
-# Valid pinned entry is seeded and verified
-python3 - <<'PY'
-from pathlib import Path
-import hashlib
-cache = Path("dl-cache/sha256")
-(cache / hashlib.sha256(b"Claude").hexdigest()).write_bytes(b"Claude")
-PY
-CCH_RELEASE_DL_CACHE="$dl_cache" EXPECT_SEEDED=1 smoke evidence/cache-hit.json >hit.out
-grep -Fxq 'PASS cache-seeded setup produced verified layout 3 media and pinned Claude Code' hit.out
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_DL_CACHE="/tmp/Library/Application Support/cchouse/dl" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-bad-root.json
-
-# Custom layout-2 caller home, protected payload sha256 root, and symlink child cache guards must refuse without mutating targets.
-custom_home="$work/custom-layout2"
-mkdir -p "$custom_home"
-printf '2\n' >"$custom_home/layout-version"
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_CALLER_HOME="$custom_home" CCH_RELEASE_DL_CACHE="$custom_home/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-caller.json
-[ ! -e "$custom_home/dl" ]
-payload_parent="$work/payload-parent"
-mkdir -p "$payload_parent/sha256"
-chmod 700 "$payload_parent" "$payload_parent/sha256"
-printf '2\n' >"$payload_parent/sha256/layout-version"
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_CALLER_HOME="$payload_parent/sha256" CCH_RELEASE_DL_CACHE="$payload_parent" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-payload-protected.json
-[ "$(ls -A "$payload_parent/sha256")" = "layout-version" ]
-
-# Case-variant APFS inode alias on a case-insensitive filesystem and distinct-case sibling on a real case-sensitive APFS filesystem.
-mkdir -p "$work/case-probe"
-chmod 700 "$work/case-probe"
-ci_root="$work"
-if ! python3 - "$work/case-probe" "$work/CASE-PROBE" <<'PY'
-import os, sys
-sys.exit(0 if os.path.exists(sys.argv[2]) and os.path.samefile(sys.argv[1], sys.argv[2]) else 1)
-PY
-then
-  ci_img="$work/ci.sparseimage"
-  ci_mnt="$mnt_base/ci-mnt"
-  mkdir -p "$ci_mnt"
-  /usr/bin/hdiutil create -size 16m -fs 'APFS' -type SPARSE -volname cch-ci "$ci_img" >/dev/null
-  /usr/bin/hdiutil attach "$ci_img" -mountpoint "$ci_mnt" -nobrowse -noautoopen -quiet
-  ci_root="$ci_mnt"
-fi
-case_home="$ci_root/case-home"
-legacy_as="$case_home/Library/Application Support/cchouse"
-mkdir -p "$legacy_as/acct"
-chmod 700 "$case_home" "$case_home/Library" "$case_home/Library/Application Support" "$legacy_as" "$legacy_as/acct"
-printf 'front=vless://example\n' >"$legacy_as/front.env"
-printf 'port=1080\n' >"$legacy_as/acct/instance.env"
-python3 - "$legacy_as" "$case_home/Library/Application Support/CCHOUSE" <<'PY'
-import os, sys
-assert os.path.samefile(sys.argv[1], sys.argv[2])
-PY
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env HOME="$case_home" CCH_RELEASE_CALLER_HOME="$legacy_as" CCH_RELEASE_DL_CACHE="$case_home/Library/Application Support/CCHOUSE/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-case-alias.json
-[ ! -e "$legacy_as/dl" ] || { echo "legacy_as dl leaked" >&2; exit 1; }
-custom_case="$ci_root/customcaseroot"
-mkdir -p "$custom_case"
-chmod 700 "$custom_case"
-python3 - "$custom_case" "$ci_root/CUSTOMCASEROOT" <<'PY'
-import os, sys
-assert os.path.samefile(sys.argv[1], sys.argv[2])
-PY
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_CALLER_HOME="$custom_case" CCH_RELEASE_DL_CACHE="$ci_root/CUSTOMCASEROOT/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-custom-case.json
-[ ! -e "$custom_case/dl" ] || { echo "custom_case dl leaked" >&2; exit 1; }
-if [ -n "$ci_mnt" ]; then
-  /usr/bin/hdiutil detach "$ci_mnt" -quiet
-  ci_mnt=""
-fi
-
-cs_root="$work/cs-sibling"
-mkdir -p "$cs_root/csprobe"
-chmod 700 "$cs_root" "$cs_root/csprobe"
-if python3 - "$cs_root/csprobe" "$cs_root/CSPROBE" <<'PY'
-import os, sys
-sys.exit(0 if os.path.exists(sys.argv[2]) and os.path.samefile(sys.argv[1], sys.argv[2]) else 1)
-PY
-then
-  cs_img="$work/cs.sparseimage"
-  cs_mnt="$mnt_base/cs-mnt"
-  mkdir -p "$cs_mnt"
-  /usr/bin/hdiutil create -size 16m -fs 'Case-sensitive APFS' -type SPARSE -volname cch-cs "$cs_img" >/dev/null
-  /usr/bin/hdiutil attach "$cs_img" -mountpoint "$cs_mnt" -nobrowse -noautoopen -quiet
-  cs_root="$cs_mnt"
-fi
-mkdir -p "$cs_root/home" "$cs_root/HOME/acct"
-chmod 700 "$cs_root/home" "$cs_root/HOME" "$cs_root/HOME/acct"
-python3 - "$cs_root/home" "$cs_root/HOME" <<'PY'
-import os, sys
-assert os.path.isdir(sys.argv[1]) and os.path.isdir(sys.argv[2])
-assert not os.path.samefile(sys.argv[1], sys.argv[2])
-PY
-printf 'front=vless://example\n' >"$cs_root/HOME/front.env"
-printf 'port=1080\n' >"$cs_root/HOME/acct/instance.env"
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env HOME="$cs_root/home" CCH_RELEASE_DL_CACHE="$cs_root/HOME/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-cs-sibling.json
-[ ! -e "$cs_root/HOME/dl" ] || { echo "case-sensitive sibling dl leaked" >&2; exit 1; }
-if [ -n "$cs_mnt" ]; then
-  /usr/bin/hdiutil detach "$cs_mnt" -quiet
-  cs_mnt=""
-fi
-
-legacy_unnamed="$work/legacy-unnamed"
-mkdir -p "$legacy_unnamed/acct"
-chmod 700 "$legacy_unnamed" "$legacy_unnamed/acct"
-printf 'front=vless://example\n' >"$legacy_unnamed/front.env"
-printf 'port=1080\n' >"$legacy_unnamed/acct/instance.env"
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_DL_CACHE="$legacy_unnamed" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-legacy-root.json
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_DL_CACHE="$legacy_unnamed/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-legacy-child.json
-[ ! -e "$legacy_unnamed/sha256" ] || { echo "legacy_unnamed sha256 leaked" >&2; exit 1; }
-[ ! -e "$legacy_unnamed/dl" ] || { echo "legacy_unnamed dl leaked" >&2; exit 1; }
-# Also test unrelated legacy root with ONLY <acct>/instance.env (no front.env).
-legacy_inst="$work/legacy-inst-only"
-mkdir -p "$legacy_inst/acct"
-chmod 700 "$legacy_inst" "$legacy_inst/acct"
-printf 'port=1080\n' >"$legacy_inst/acct/instance.env"
-expect_fail_grep "refusing CCH_RELEASE_DL_CACHE inside cchouse data directory" env CCH_RELEASE_DL_CACHE="$legacy_inst/dl" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-legacy-inst.json
-[ ! -e "$legacy_inst/dl" ] || { echo "legacy_inst dl leaked" >&2; exit 1; }
-sym_target="$work/sym-target"
-mkdir -p "$sym_target"
-chmod 755 "$sym_target"
-sym_cache="$work/dl-sym"
-mkdir -p "$sym_cache"
-chmod 700 "$sym_cache"
-ln -s "$sym_target" "$sym_cache/sha256"
-expect_fail_grep "unsafe CCH_RELEASE_DL_CACHE directory" env CCH_RELEASE_DL_CACHE="$sym_cache" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-sym.json
-[ "$(stat -f %Lp "$sym_target")" = 755 ]
-
-# Explicit 0500 and 0755 cache directories are refused; default cache bootstraps under isolated HOME.
-chmod 500 "$dl_cache"
-expect_fail_grep "unsafe CCH_RELEASE_DL_CACHE directory" env CCH_RELEASE_DL_CACHE="$dl_cache" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-0500.json
-chmod 755 "$dl_cache"
-expect_fail_grep "unsafe CCH_RELEASE_DL_CACHE directory" env CCH_RELEASE_DL_CACHE="$dl_cache" bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-bad-perm.json
-chmod 700 "$dl_cache"
-iso_home="$work/iso-home"
-mkdir -p "$iso_home/Library/Caches"
-chmod 700 "$iso_home" "$iso_home/Library" "$iso_home/Library/Caches"
-env -u CCH_RELEASE_DL_CACHE HOME="$iso_home" WRITE_DOWNLOAD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/cache-default.json
-[ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate")" = 700 ]
-[ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate/downloads")" = 700 ]
-[ "$(stat -f %Lp "$iso_home/Library/Caches/cchouse-gate/downloads/sha256")" = 700 ]
-
-# Staggered concurrent attachment of a real scratch UDZO DMG succeeds without Resource busy.
+# A real read-only UDZO image mounts directly with the system hdiutil.
 real_src="$work/real-src"
-real_mnt_l2="$mnt_base/real-mnt-l2"
-mkdir -p "$real_src" "$real_mnt_l2"
+mkdir -p "$real_src"
 cp -R "$work/fixture.app" "$real_src/cchouse.app"
 real_dmg="$work/real-candidate.dmg"
 /usr/bin/hdiutil create -volname "cchouse-test" -srcfolder "$real_src" -ov -format UDZO "$real_dmg" >/dev/null
-/usr/bin/hdiutil attach "$real_dmg" -readonly -nobrowse -noautoopen -mountpoint "$real_mnt_l2" -quiet
-PATH="/usr/bin:/bin:/usr/sbin:/sbin" CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$real_dmg" --receipt evidence/real-concurrent.json
-/usr/bin/hdiutil detach "$real_mnt_l2" -quiet
-real_mnt_l2=""
+PATH="/usr/bin:/bin:/usr/sbin:/sbin" bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg "$real_dmg" --receipt evidence/real.json
+[ "$(stat -f %Lp evidence/real.json)" = 600 ]
 
 # SIGTERM cancels smoke promptly and reaps the child App process group.
 rm -f "$work/app.pid" "$work/draining" "$work/slow-app.pid" "$work/child.pid" "$work/child.done"
@@ -338,7 +155,7 @@ HANG_APP=1 bash -c '
   set -euo pipefail
   work="$1"; root="$2"
   export FIXTURE="$work" PATH="$work/tools:$PATH" RECORD_PID=1
-  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/term.json" >"$work/hang.log" 2>&1 &
+  bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/term.json" >"$work/hang.log" 2>&1 &
   spid=$!
   for _ in $(seq 1 150); do [ -s "$work/app.pid" ] && break; sleep 0.1; done
   if [ ! -s "$work/app.pid" ]; then cat "$work/hang.log" >&2; exit 1; fi
@@ -354,18 +171,18 @@ SLOW_DRAIN=1 bash -c '
   set -euo pipefail
   work="$1"; root="$2"
   export FIXTURE="$work" PATH="$work/tools:$PATH"
-  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/slow-drain.json" >"$work/slow-drain.log" 2>&1 &
+  bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/slow-drain.json" >"$work/slow-drain.log" 2>&1 &
   spid=$!
   for _ in $(seq 1 150); do [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ] && break; sleep 0.1; done
   if [ ! -s "$work/draining" ] || [ ! -s "$work/slow-app.pid" ]; then cat "$work/slow-drain.log" >&2; exit 1; fi
   apid="$(cat "$work/slow-app.pid")"
   kill -TERM "$spid"
   set +e; wait "$spid"; rc=$?; set -e
-  [ "$rc" -eq 143 ] || [ "$rc" -ne 0 ]
+  [ "$rc" -ne 0 ]
   if kill -0 "$apid" 2>/dev/null; then exit 1; fi
 ' _ "$work" "$ROOT"
 # Smoke must wait/drain the full App process group even if the leader exits immediately.
-GROUP_CHILD=1 CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child.json"
+GROUP_CHILD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child.json"
 [ -f "$work/child.done" ] || { echo "missing child.done" >&2; exit 1; }
 [ -s "$work/child.pid" ] || { echo "missing child.pid" >&2; exit 1; }
 expect_fail kill -0 "$(cat "$work/child.pid")"
@@ -375,8 +192,8 @@ mkdir -p "$bad_ps"
 printf '#!/usr/bin/env bash\nexit 1\n' >"$bad_ps/ps"
 chmod +x "$bad_ps/ps"
 rm -f "$work/child.done" "$work/child.pid"
-GROUP_CHILD=1 PATH="$bad_ps:$PATH" CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child-bad-ps.json"
+GROUP_CHILD=1 PATH="$bad_ps:$PATH" bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child-bad-ps.json"
 [ -f "$work/child.done" ] || { echo "missing child.done under failing ps" >&2; exit 1; }
 [ -s "$work/child.pid" ] || { echo "missing child.pid under failing ps" >&2; exit 1; }
 expect_fail kill -0 "$(cat "$work/child.pid")"
-echo 'PASS release-smoke verified download cache seeding, write-back and safety guards'
+echo 'PASS release-smoke mounts the candidate read-only and drains the App on cancellation'

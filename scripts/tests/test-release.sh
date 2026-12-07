@@ -33,7 +33,6 @@ state = json.loads(state_path.read_text())
 commit, oid = "1" * 40, "2" * 40
 tag = os.environ["TEST_TAG"]
 ref = f"refs/tags/{tag}"
-promotion_ref = "refs/notes/cchouse-latest-lock"
 with open(os.environ["EVENTS"], "a") as out:
     print(json.dumps([tool, *args]), file=out)
 
@@ -54,8 +53,7 @@ if tool == "git":
         assert args == ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]
         save(fetches=state.get("fetches", 0) + 1)
     elif args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
-        moved = case == "not-main" or (case == "main-moved-before-tag" and state["fetches"] == 2)
-        print("3" * 40 if moved else commit)
+        print("3" * 40 if case == "not-main" else commit)
     elif args == [f"show", f"{'4' * 40}:app/Resources/Info.plist"]:
         print(Path("app/Resources/Info.plist").read_text())
     elif args == ["rev-parse", "--verify", ref]:
@@ -67,18 +65,6 @@ if tool == "git":
         print("https://github.com/" + ("fixture/elsewhere" if case == "wrong-origin" else "nana-fox/cchouse.git"))
     elif args == ["show-ref", "--verify", "--quiet", ref]:
         sys.exit(0 if state["local"] else 1)
-    elif args == ["ls-remote", "--exit-code", "--refs", "origin", promotion_ref]:
-        if state.get("promotion_lock"):
-            print(f"{state['promotion_lock']}\t{promotion_ref}")
-        else:
-            sys.exit(2)
-    elif args == ["push", "--no-follow-tags", f"--force-with-lease={promotion_ref}:", "origin", f"{oid}:{promotion_ref}"]:
-        if state.get("promotion_lock"):
-            sys.exit(1)
-        save(promotion_lock=oid)
-    elif args == ["push", "--no-follow-tags", f"--force-with-lease={promotion_ref}:{oid}", "origin", f":{promotion_ref}"]:
-        assert state["promotion_lock"] == oid
-        save(promotion_lock=None)
     elif args == ["ls-remote", "--exit-code", "--tags", "--refs", "origin", ref]:
         if state["remote"]:
             wrong = case == "wrong-tag-after-push" and not state.get("read_pushed_tag")
@@ -113,13 +99,12 @@ elif tool == "gh":
                               "--branch", "main", "--event", "push", "--commit", commit, "--limit", "1"]
         assert "--json" in args
         status = "in_progress" if case == "ci-pending" else "completed"
-        failure = case == "ci-failure" or (case == "ci-failed-before-tag" and state["fetches"] == 2)
-        # Return malformed fields despite correct request filters, only on the pre-tag query.
-        second = state["fetches"] == 2
-        sha = "3" * 40 if second and case == "ci-wrong-sha" else commit
-        branch = "feature" if second and case == "ci-wrong-branch" else "main"
-        event = "pull_request" if second and case == "ci-wrong-event" else "push"
-        extra = " trailing" if second and case == "ci-extra-field" else ""
+        failure = case == "ci-failure"
+        # Return malformed fields despite correct request filters.
+        sha = "3" * 40 if case == "ci-wrong-sha" else commit
+        branch = "feature" if case == "ci-wrong-branch" else "main"
+        event = "pull_request" if case == "ci-wrong-event" else "push"
+        extra = " trailing" if case == "ci-extra-field" else ""
         print(f"12345 {sha} {branch} {event} {status} {'failure' if failure else 'success'}{extra}")
     elif args[:2] == ["api", "--hostname"]:
         assert args[2] == "github.com"
@@ -149,11 +134,11 @@ elif tool == "gh":
                 if args[-1] == ".[].name":
                     print(path.name)
                 else:
-                    print(f"{path.name}\tsha256:{hashlib.sha256(path.read_bytes()).hexdigest()}\tuploaded")
+                    data = path.read_bytes() + (b" corruption" if case == f"bad-asset-{path.name}" else b"")
+                    print(f"{path.name}\tsha256:{hashlib.sha256(data).hexdigest()}\tuploaded")
         elif args[3:6] == ["--method", "PATCH", "repos/nana-fox/cchouse/releases/42"]:
             latest = "false" if "-" in tag else "true"
             assert args[6:10] == ["-F", "draft=false", "-f", f"make_latest={latest}"] and state["draft"]
-            assert latest != "true" or state["promotion_lock"] == oid
             if case == "promotion-fails":
                 sys.exit(1)
             save(draft=False, public=True)
@@ -181,16 +166,6 @@ elif tool == "gh":
                 sys.exit(1)
             if case == "upload-fails" or (case in ("recovery-interrupt", "abort-interrupt") and not state.get("resume")):
                 sys.exit(1)
-        elif args[1] == "download":
-            assert state["draft"] and not state["public"]
-            uploaded = state_path.parent / "uploaded"
-            files = sorted(args[i+1] for i, arg in enumerate(args) if arg == "--pattern")
-            assert files == sorted(p.name for p in uploaded.iterdir())
-            for file in files:
-                data = (uploaded / file).read_bytes()
-                if case == f"bad-download-{file}":
-                    data += b" corruption"
-                (Path(args[4]) / file).write_bytes(data)
         else:
             sys.exit(97)
 elif tool == "hdiutil":
@@ -377,6 +352,7 @@ fi
 ''')
     script("app/scripts/build-app.sh", '''
 [ "$1" = --release ]
+[ -z "$CCH_RELEASE_VERSION" ]
 test -f "$CCH_RELEASE_BUILD_MARKER"
 test -f "$CCH_GATEWAY_LIB_DIR/libcch_gateway.a"
 test -x "$CCH_GATEWAY_LIB_DIR/cch-nethelper"
@@ -393,9 +369,6 @@ cp app/Resources/Info.plist "$app/"
 cp app/Resources/{runtime-manifest.json,Packages.gz} "$app/Resources/"
 cp -R guest-image/files "$app/Resources/guest-files"
 if [ "$CASE" = invalid-runtime ]; then echo '{}' >"$app/Resources/runtime-manifest.json"; fi
-if [ -n "$CCH_RELEASE_VERSION" ]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CCH_RELEASE_VERSION" "$app/Info.plist"
-fi
 touch "$app/MacOS/cchouse" "$app/Resources/bin/"{cch,cch-nethelper,xray}
 if [ "$CASE" = stale-commit ]; then
   /usr/libexec/PlistBuddy -c 'Set :CCHGitCommit 1111111' "$app/Info.plist"
@@ -405,24 +378,29 @@ if [ "$CASE" = wrong-bundle ]; then
 fi
 ''')
     script("scripts/release-smoke.sh", '''
-[ "$1" = --dmg ] && [ -f "$2" ] && [ "$3" = --receipt ]
+[ "$1" = --mode ] && [ "$2" = "$EXPECTED_SMOKE_MODE" ] && [ "$3" = --dmg ] && [ -f "$4" ] && [ "$5" = --receipt ]
 [ "$CASE" != smoke-fails ]
 if [ "$CASE" = light-duplicate ]; then
-  printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_SMOKE_RECEIPT:1}" >"$4"
+  printf '{"app_commit":"synthetic private data",%s\n' "${MOCK_SMOKE_RECEIPT:1}" >"$6"
 else
-  printf '%s\n' "$MOCK_SMOKE_RECEIPT" >"$4"
+  printf '%s\n' "$MOCK_SMOKE_RECEIPT" >"$6"
 fi
 echo "PASS packaged runtime smoke"
 ''')
 
-    def run(case, publish=False, evidence=True, wait_for_m1=True, version_tag=tag, recovery_mode=None, extra_flags=(), **overrides):
+    def run(case, publish=False, evidence=True, m1_evidence=None, wait_for_m1=None, version_tag=tag,
+            recovery_mode=None, extra_flags=(), receipt_mode=None, **overrides):
+        light = case.startswith("light-")
+        # Light publication needs no M1 options; heavy publication passes both by default.
+        m1_evidence = (not light) if m1_evidence is None else m1_evidence
+        wait_for_m1 = (not light) if wait_for_m1 is None else wait_for_m1
+        smoke_mode = "full" if not light or "--with-smoke" in extra_flags else "layout-only"
         shutil.rmtree(root / "app/build", ignore_errors=True)
         shutil.rmtree(root / "staged.app", ignore_errors=True)
         area = root / case
         area.mkdir()
         state = area / "state.json"
-        state.write_text(json.dumps(dict(local=case == "local", remote=case == "remote", draft=False, public=False,
-                                         promotion_lock="9" * 40 if case == "promotion-lock-held" else None)))
+        state.write_text(json.dumps(dict(local=case == "local", remote=case == "remote", draft=False, public=False)))
         events = area / "events.jsonl"
         events.touch()
         output = area / "output"
@@ -435,13 +413,16 @@ echo "PASS packaged runtime smoke"
         else:
             notes.write_text("## Release fixture\n\n- Tested candidate\n")
         pin = dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit)
+        receipt_mode = receipt_mode or smoke_mode
+        scenarios = dict(layout_2_refusal="pass")
+        if receipt_mode == "full":
+            scenarios["fresh_install"] = "pass"
         smoke = dict(dmg_sha256=digest if publish else hashlib.sha256(b"dmg").hexdigest(), app_commit=commit, runtime=pin,
-                     kind="packaged-runtime-smoke",
-                     scenarios=dict(fresh_install="pass", layout_2_refusal="pass"))
+                     kind="packaged-runtime-smoke", mode=receipt_mode, scenarios=scenarios)
         if evidence:
             proof.mkdir(mode=0o700)
         report = data = None
-        if evidence and not case.startswith("light-"):
+        if evidence and not light:
             evidence_commit = "3" * 40 if case == "wrong-evidence-commit" else commit
             evidence_digest = "c" * 64 if case == "wrong-digest" else digest
             verdict = {"blocked-result": "BLOCKED", "failed-result": "FAIL"}.get(case, "PASS")
@@ -449,10 +430,7 @@ echo "PASS packaged runtime smoke"
             base_version = runtime["manifest_version"]
             disk_sha = "e" * 64
             report = (f"# M1 gate report fixture\n- levels: L2\n- 候选 App 提交：{evidence_commit}\n"
-                      f"- 候选 DMG SHA-256：{evidence_digest}\n- 运行环境 disk_id：{evidence_base}\n- guestd 提交：{commit}\n"
-                      f"- 公共盘 SHA-256：{disk_sha}\n- 运行环境清单：{base_version}\n"
-                      f"- 通过 31 · 失败 {int(verdict == 'FAIL')} · "
-                      f"阻塞 {int(verdict == 'BLOCKED')}\n- 报告明文凭据扫描：0 命中\n- 结果：**{verdict}**\n")
+                      f"- 结果：**{verdict}**\n")
             data = dict(dmg_sha256=evidence_digest, app_commit=evidence_commit, levels="L2", verdict=verdict,
                         passes=31, fails=int(verdict == "FAIL"), blocked=int(verdict == "BLOCKED"),
                         report_sha256=hashlib.sha256(report.encode()).hexdigest(),
@@ -471,18 +449,20 @@ echo "PASS packaged runtime smoke"
             external = (proof / "release-smoke.json")
             external.write_text('{"caller_supplied":true}')
             external.chmod(0o600)
-        source_version = "0.1.6" if case.startswith("light-") else version_tag[1:]
+        source_version = "0.1.6" if case == "light-stale-version" else version_tag[1:]
         (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(
             dict(info, CFBundleShortVersionString=source_version)))
         env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE=case, FINAL_OUT=str(output),
                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
                    STATE=str(state), EVENTS=str(events), TEST_TAG=version_tag,
                    TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"), MOCK_SMOKE_RECEIPT=json.dumps(smoke),
-                   MOCK_M1_RESULT=json.dumps(data), MOCK_M1_REPORT=report or "",
-                   EXPECTED_GUEST_BUILD=commit)
+                   EXPECTED_SMOKE_MODE=smoke_mode, EXPECTED_GUEST_BUILD=commit)
         env.pop("CCH_ALLOW_ADHOC", None)
+        env.pop("CCH_RELEASE_VERSION", None)
         env.update(overrides)
-        flags = ["--publish", "--m1-evidence", proof] if publish else (["--dry-run"] if case in ("explicit", "light-dry-run") else [])
+        flags = ["--publish"] if publish else (["--dry-run"] if case in ("explicit", "light-dry-run") else [])
+        if publish and m1_evidence:
+            flags += ["--m1-evidence", proof]
         if publish and case != "missing-notes":
             flags += ["--notes-file", notes]
         command = ["bash", root / "scripts/release.sh", version_tag, "--out", output, *flags, *extra_flags]
@@ -492,35 +472,22 @@ echo "PASS packaged runtime smoke"
 
         def write_evidence():
             while not stop.is_set():
-                rounds = list(proof.glob("cch-proof.*/round.json"))
+                rounds = [path for path in proof.glob("cch-proof.*") if path.is_dir()]
                 if not rounds:
                     stop.wait(0.02)
                     continue
-                try:
-                    round_info = json.loads(rounds[0].read_text())
-                except ValueError:
-                    stop.wait(0.02)
-                    continue
-                round_dir = rounds[0].parent
                 if case in ("missing-l2", "resume-evidence"):
                     return
                 if case == "late-evidence" and stop.wait(0.5):
                     return
-                save_evidence(round_dir, round_info)
+                save_evidence(rounds[0])
                 return
 
-        def save_evidence(round_dir, round_info):
-            if case != "missing-report":
-                report_path = round_dir / "m1-result.md"
-                report_path.write_text(report if case != "altered-report" else report + "changed")
-            result_data = dict(data, round=round_info["round"])
-            if case == "foreign-round":
-                result_data["round"] = "0" * 32
+        def save_evidence(round_dir):
+            (round_dir / "m1-result.md").write_text(report)
             temporary = round_dir / "result.tmp"
-            temporary.write_text(json.dumps(result_data))
-            temporary.chmod(0o600)
-            if case == "stale-l2":
-                os.utime(temporary, (1, 1))
+            temporary.write_text(json.dumps(data))
+            temporary.chmod(0o644 if case == "public-l2" else 0o600)
             temporary.rename(round_dir / "m1-result.json")
 
         writer = None
@@ -537,8 +504,8 @@ echo "PASS packaged runtime smoke"
             prior_events = events.read_text().splitlines()
             before = json.loads(state.read_text())
             if case == "resume-evidence":
-                round_file, = proof.glob("cch-proof.*/round.json")
-                save_evidence(round_file.parent, json.loads(round_file.read_text()))
+                round_dir, = proof.glob("cch-proof.*")
+                save_evidence(round_dir)
             if case in ("recovery-interrupt", "recovery-kill", "abort-interrupt"):
                 assert before["draft"] and before["local"] and before["remote"], before
             state.write_text(json.dumps(dict(before, resume=True)))
@@ -550,6 +517,9 @@ echo "PASS packaged runtime smoke"
             assert not any(e[:2] == ["hdiutil", "create"] for e in recovery_events), recovery_events
             assert result.returncode == 0, (case, result)
         activity = [json.loads(line) for line in events.read_text().splitlines()]
+        # Single-maintainer publishing: no cross-host lock ref, no asset download readback.
+        assert not any("refs/notes" in " ".join(e) for e in activity), activity
+        assert not any(e[:3] == ["gh", "release", "download"] for e in activity), activity
         return result, output, activity, json.loads(state.read_text())
 
     def git_mutations(events):
@@ -582,10 +552,10 @@ echo "PASS packaged runtime smoke"
     ci_field_cases = ("ci-wrong-sha", "ci-wrong-branch", "ci-wrong-event", "ci-extra-field")
 
     def assert_ci_field(case):
-        result, _, events, state = run(case, publish=True)
+        result, output, events, state = run(case, publish=True)
         assert result.returncode != 0 and "no matching ci.yml push run" in result.stderr, (case, result)
-        assert state["fetches"] == 2 and not git_mutations(events), events
-        print(f"PASS second CI field guard {case}")
+        assert state["fetches"] == 1 and not git_mutations(events) and not output.exists(), events
+        print(f"PASS CI field guard {case}")
 
     specific_ci_field = os.environ.get("TEST_RELEASE_CI_FIELD")
     if specific_ci_field:
@@ -603,19 +573,13 @@ echo "PASS packaged runtime smoke"
         result, _, events, state = run("latest-during-notes", publish=True)
         assert result.returncode != 0 and not state["public"], result
         assert not any("PATCH" in event for event in events), events
-        print("PASS later Latest published during draft readback is never replaced")
+        print("PASS later Latest published during draft verification is never replaced")
         sys.exit(0)
     if review == "private":
         result, output, events, state = run("success", publish=True)
         assert result.returncode == 0 and state["public"], result
         assert set(p.name for p in (output.parent / "uploaded").iterdir()) == {name, "SHA256SUMS"}
         print("PASS uploaded draft contains only DMG and checksum")
-        sys.exit(0)
-    if review == "stale":
-        result, _, events, state = run("stale-l2", publish=True)
-        assert result.returncode != 0 and not state["public"], result
-        assert not git_mutations(events), events
-        print("PASS stale L2 evidence cannot approve a candidate")
         sys.exit(0)
     if review == "retained":
         result, output, events, state = run("missing-l2", publish=True)
@@ -628,9 +592,9 @@ echo "PASS packaged runtime smoke"
         result, output, _, state = run("light-success", publish=True, version_tag="v0.1.8")
         assert result.returncode == 0 and state["public"], result
         record = json.loads((output / "release-acceptance.json").read_text())
-        assert record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="not-covered")
-        assert record["release_smoke"]["kind"] == "packaged-runtime-smoke"
-        print("PASS light receipt states cold launch and refusal scope")
+        assert record["real_mac"] == dict(fresh_install="not-covered", layout_2_refusal="pass", m1_l2="not-covered")
+        assert record["release_smoke"]["mode"] == "layout-only"
+        print("PASS light receipt states layout-only refusal scope")
         sys.exit(0)
 
     for case in ("default", "explicit", "light-dry-run"):
@@ -643,11 +607,13 @@ echo "PASS packaged runtime smoke"
         assert (output / dev).read_bytes() == b"dmg"
         record = json.loads((output / "release-acceptance.json").read_text())
         assert record["result"] == "dry-run" and record["signing_team"] is None
-        assert record["real_mac"]["m1_l2"] == ("not-covered" if case == "light-dry-run" else "pending")
-        assert record["release_smoke"]["scenarios"] == dict(fresh_install="pass", layout_2_refusal="pass")
-    print("PASS default and explicit dry-run avoid remote writes and notarization")
+        light = case == "light-dry-run"
+        assert record["real_mac"]["m1_l2"] == ("not-covered" if light else "pending")
+        assert record["release_smoke"]["mode"] == ("layout-only" if light else "full")
+        assert record["real_mac"]["fresh_install"] == ("not-covered" if light else "pass")
+    print("PASS default and explicit dry-run avoid remote writes and notarization; smoke mode follows the tier")
 
-    for case, message, overrides in [
+    for case, message, kwargs in [
         ("local", "local tag already exists", {}),
         ("remote", "remote tag already exists", {}),
         ("unavailable", "unable to check remote tags", {}),
@@ -655,7 +621,9 @@ echo "PASS packaged runtime smoke"
         ("adhoc", "CCH_ALLOW_ADHOC is forbidden", {"CCH_ALLOW_ADHOC": "1"}),
         ("no-identity", "must select a Developer ID", {"CODESIGN_IDENTITY": "-"}),
         ("no-profile", "NOTARY_PROFILE is required", {"NOTARY_PROFILE": ""}),
-        ("absent-proof", "private M1 evidence directory", {}),
+        ("absent-proof", "--m1-evidence requires a private directory", {"evidence": False}),
+        ("heavy-no-proof", "heavy --publish requires a private M1 evidence directory", {"m1_evidence": False}),
+        ("no-wait", "heavy --publish requires --wait-for-m1", {"wait_for_m1": False}),
         ("not-main", "candidate must equal origin/main", {}),
         ("ci-failure", "CI conclusion is not success", {}),
         ("ci-pending", "CI run has not completed", {}),
@@ -664,84 +632,83 @@ echo "PASS packaged runtime smoke"
         ("missing-notes", "requires --notes-file", {}),
         ("empty-notes", "must be a non-empty text file", {}),
         ("private-notes", "release notes privacy audit failed", {}),
+        ("light-stale-version", "Info.plist version must be 0.1.7", {}),
     ]:
-        result, output, events, _ = run(case, publish=True, evidence=case != "absent-proof", **overrides)
-        assert result.returncode != 0 and message in result.stderr, result
+        result, output, events, _ = run(case, publish=True, **kwargs)
+        assert result.returncode != 0 and message in result.stderr, (case, result)
         assert not output.exists() and not git_mutations(events) and "built-rust" not in result.stdout, result
-    result, output, events, _ = run("no-wait", publish=True, wait_for_m1=False)
-    assert result.returncode != 0 and "requires --wait-for-m1" in result.stderr, result
-    assert not output.exists() and not git_mutations(events)
-    print("PASS publish preflight refuses wrong main, CI, versions, missing proof options and signing configuration")
+    print("PASS publish preflight refuses wrong main, CI, versions, missing heavy proof options and signing configuration")
 
     evidence_refusals = {
         "blocked-result": "M1 L2 must be PASS",
         "failed-result": "M1 L2 must be PASS",
-        "missing-report": "missing regular evidence file: m1-result.md",
-        "altered-report": "M1 report SHA-256 does not match",
         "wrong-evidence-commit": "M1 result does not match",
+        "wrong-digest": "M1 result does not match",
         "wrong-evidence-base": "M1 runtime disk ID, version or guestd commit does not match",
         "missing-l2": "missing regular evidence file: m1-result.json",
-        "foreign-round": "belongs to another evidence round",
-        "stale-l2": "predates this release round",
+        "public-l2": "M1 result must have mode 0600",
+        "incomplete-evidence": "M1 L2 must be PASS",
+        "heavy-layout-only-smoke": "heavy release requires a full smoke",
     }
     for case in ci_field_cases:
         assert_ci_field(case)
 
     for case in ("dirty-before-sign", "head-before-sign", "bad-chain", "no-ticket", "gatekeeper-fails",
-                 "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", "wrong-digest", "incomplete-evidence",
-                 *evidence_refusals, "main-moved-before-tag", "ci-failed-before-tag"):
-        result, output, events, _ = run(case, publish=True)
+                 "stale-commit", "wrong-bundle", "smoke-fails", "invalid-runtime", "missing-musl", *evidence_refusals):
+        kwargs = {"receipt_mode": "layout-only"} if case == "heavy-layout-only-smoke" else {}
+        result, output, events, _ = run(case, publish=True, **kwargs)
         assert result.returncode != 0 and not git_mutations(events), (case, result)
         if case in evidence_refusals:
-            assert evidence_refusals[case] in result.stderr, result
+            assert evidence_refusals[case] in result.stderr, (case, result)
         if case in ("dirty-before-sign", "head-before-sign"):
             assert not any(e[:2] == ["codesign", "--force"] for e in events), events
-    print("PASS changed checkout, signer, bundle, commit, runtime and digest-bound M1 gates")
+    print("PASS changed checkout, signer, bundle, commit, runtime, smoke mode and digest-bound M1 gates")
 
     for case in guards:
         assert_guard(case)
 
-    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion", "notes-readback", "latest-during-notes", *(f"bad-download-{a}" for a in assets)):
+    for case in ("tag-response-lost", "push-response-lost", "upload-fails", "promotion-fails", "latest-moved-before-promotion",
+                 "notes-readback", "latest-during-notes", *(f"bad-asset-{a}" for a in assets)):
         result, output, events, state = run(case, publish=True)
         assert result.returncode != 0 and output.exists() and git_mutations(events), (case, result)
         assert not any(state[k] for k in ("local", "remote", "draft", "public")), (case, state, result)
         assert any(e[:2] == ["git", "update-ref"] for e in events), events
         if case not in ("tag-response-lost", "push-response-lost"):
             assert any("DELETE" in e for e in events), events
-    print("PASS failed push, upload, readback of each asset, and promotion roll back")
+        if case.startswith("bad-asset-"):
+            assert "draft assets must be exactly the verified DMG and SHA256SUMS digests" in result.stderr, result
+    print("PASS failed push, upload, asset digest of each file, notes readback and promotion roll back")
 
-    result, _, events, state = run("promotion-lock-held", publish=True)
-    assert result.returncode != 0 and state["promotion_lock"] == "9" * 40 and not state["public"], result
-    assert not any("PATCH" in event for event in events), events
     result, output, events, state = run("success", publish=True)
     assert result.returncode == 0 and state["local"] and state["remote"] and state["public"] and not state["draft"], (result, state)
-    assert {p.name for p in output.iterdir()} >= {*assets, "release.log", "m1-gate.md", "release-acceptance.json"}
+    assert {p.name for p in output.iterdir()} >= {*assets, "release.log", "release-acceptance.json", "release-smoke.json"}
     assert {p.name for p in (output.parent / "uploaded").iterdir()} == set(assets)
     log = (output / "release.log").read_text()
-    assert "Release tier" in log and "START draft-readback" in log and "END promotion" in log and "TOTAL " in log
+    assert "Release tier" in log and "START draft-verify" in log and "END promotion" in log and "TOTAL " in log
     assert "cleaned-swift-products" in result.stdout and "reached-tests" not in result.stdout, result
     assert "Skipping duplicate tests after successful main push CI 12345" in log
     assert not list((root / "docs/releases").iterdir())
-    forced, _, _, remote = run("requested-tests", publish=True, extra_flags=("--run-tests",))
-    assert forced.returncode == 0 and remote["public"] and "reached-tests" in forced.stdout, forced
-    steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"], ["gh", "release", "download"],
+    steps = [["git", "tag"], ["git", "push"], ["gh", "release", "create"],
+             ["gh", "api", "--hostname", "github.com", "repos/nana-fox/cchouse/releases/42/assets"],
              ["gh", "api", "--hostname", "github.com", "--method", "PATCH"]]
     positions = [next(i for i, event in enumerate(events) if event[:len(step)] == step) for step in steps]
     assert positions == sorted(positions), events
     record = json.loads((output / "release-acceptance.json").read_text())
     assert record["commit"] == commit and record["dmg_sha256"] == digest
-    assert record["real_mac"]["m1_l2"] == "pass"
-    assert record["ci_run_id"] == 12345 and state["fetches"] == 2
-    assert record["m1_gate"]["report_sha256"] == hashlib.sha256((output / "m1-gate.md").read_bytes()).hexdigest()
-    assert record["m1_gate"]["disk_id"] == runtime["disk_id"]
+    assert record["ci_run_id"] == 12345 and state["fetches"] == 1
+    assert record["m1_gate"]["verdict"] == "PASS" and record["m1_gate"]["disk_id"] == runtime["disk_id"]
+    assert record["m1_gate"]["report_sha256"]
     assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
+    assert record["release_smoke"]["mode"] == "full"
     assert record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="pass")
     assert record["signing_team"] == "LTLULSL8A2" and record["bundle_identifier"] == info["CFBundleIdentifier"]
     assert record["pins"]["cargo_lock_sha256"] == hashlib.sha256(lock.read_bytes()).hexdigest()
     assert record["pins"]["xray_sha256"] == info["CCHXraySHA256"] and record["pins"]["runtime"]["disk_id"] == runtime["disk_id"]
     assert (output / "SHA256SUMS").read_text() == f"{digest}  {name}\n"
     assert (output / "release-smoke.log").read_text().splitlines()[-1] == "PASS packaged runtime smoke"
-    reviewed, _, _, remote = run("review", publish=True, wait_for_m1=True)
+    forced, _, _, remote = run("requested-tests", publish=True, extra_flags=("--run-tests",))
+    assert forced.returncode == 0 and remote["public"] and "reached-tests" in forced.stdout, forced
+    reviewed, _, _, remote = run("review", publish=True)
     assert reviewed.returncode == 0 and remote["public"] and "Waiting for heavy evidence" in reviewed.stderr, (reviewed, remote)
     assert "Evidence dir " in reviewed.stdout and "SHA-256 " in reviewed.stdout, reviewed.stdout
     late, _, _, remote = run("late-evidence", publish=True)
@@ -752,10 +719,20 @@ echo "PASS packaged runtime smoke"
         assert result.returncode != 0 and "release evidence:" in result.stderr, result
     light, output, events, remote = run("light-success", publish=True, version_tag="v0.1.8")
     assert light.returncode == 0 and remote["public"] and "reached-tests" not in light.stdout, light
+    assert "cleaned-swift-products" not in light.stdout and "keeps incremental Swift products" in light.stdout, light
+    assert "Evidence dir " not in light.stdout and "Waiting for heavy evidence" not in light.stderr, light
     record = json.loads((output / "release-acceptance.json").read_text())
-    assert record["tier"] == "light" and record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="not-covered")
+    assert record["tier"] == "light" and record["m1_gate"] is None
+    assert record["real_mac"] == dict(fresh_install="not-covered", layout_2_refusal="pass", m1_l2="not-covered")
     assert record["release_smoke"] == json.loads((output / "release-smoke.json").read_text())
+    assert record["release_smoke"]["mode"] == "layout-only"
     assert not (output / "m1-gate.md").exists()
+    full, output, _, remote = run("light-with-smoke", publish=True, version_tag="v0.1.8",
+                                  extra_flags=("--with-smoke", "--clean"))
+    assert full.returncode == 0 and remote["public"] and "cleaned-swift-products" in full.stdout, full
+    record = json.loads((output / "release-acceptance.json").read_text())
+    assert record["release_smoke"]["mode"] == "full"
+    assert record["real_mac"] == dict(fresh_install="pass", layout_2_refusal="pass", m1_l2="not-covered")
     override, output, _, _ = run("light-override", extra_flags=("--tier", "light", "--reason", "display-only change"))
     assert override.returncode == 0, override
     assert json.loads((output / "release-acceptance.json").read_text())["tier_reason"] == "display-only change"
@@ -763,37 +740,17 @@ echo "PASS packaged runtime smoke"
     t0 = time.monotonic()
     fast_guest = run("host-slow-guest-fail", publish=True)[0]
     assert fast_guest.returncode != 0 and time.monotonic() - t0 < 5.0, fast_guest
-    empty_ps = root / "empty-ps"
-    empty_ps.mkdir()
-    (empty_ps / "ps").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (empty_ps / "ps").chmod(0o755)
-    slow_ps = root / "slow-ps"
-    slow_ps.mkdir()
-    (slow_ps / "ps").write_text("#!/usr/bin/env bash\nsleep 5\nexec /bin/ps \"$@\"\n")
-    (slow_ps / "ps").chmod(0o755)
-    for ps_dir in (empty_ps, slow_ps):
-        t0 = time.monotonic()
-        res = run(f"host-slow-guest-fail-{ps_dir.name}", publish=True,
-                  CASE="host-slow-guest-fail",
-                  PATH=f"{ps_dir}:{root}/tools:{os.environ['PATH']}")[0]
-        assert res.returncode != 0 and time.monotonic() - t0 < 4.0, (ps_dir.name, res)
-    # SIGTERM during parallel Rust build reaps grandchild cargo descendants promptly even with slow ps.
+    assert "guest-rust-build-failed" in fast_guest.stdout, fast_guest
+    # SIGTERM during the parallel Rust build reaps grandchild cargo descendants promptly.
     term_pid_file = root / "cargo-children.pids"
     term_out = root / "cargo-term-out"
-    term_notes = root / "notes.md"
-    term_proof = root / "proof"
-    term_notes.write_text("release notes\n")
-    term_proof.mkdir(exist_ok=True, mode=0o700)
     (root / "app/Resources/Info.plist").write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString=tag[1:])))
-    term_env = dict(os.environ, PATH=f"{slow_ps}:{root}/tools:{os.environ['PATH']}", CASE="cargo-term", FINAL_OUT=str(term_out),
-                    CODESIGN_IDENTITY="Developer ID Application: Fixture", NOTARY_PROFILE="fixture-notary",
+    term_env = dict(os.environ, PATH=f"{root}/tools:{os.environ['PATH']}", CASE="cargo-term", FINAL_OUT=str(term_out),
                     STATE=str(root / "cargo-term-state.json"), EVENTS=str(root / "cargo-term-events.jsonl"),
                     TEST_TAG=tag, TEST_PRIVACY_AUDIT=str(source / "scripts/privacy-audit.py"),
-                    MOCK_SMOKE_RECEIPT=json.dumps({"dmg_sha256": "0" * 64, "app_commit": commit, "runtime": dict(disk_id=runtime["disk_id"], version=runtime["manifest_version"], guestd_commit=commit), "kind": "packaged-runtime-smoke", "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}),
-                    MOCK_M1_RESULT="{}", MOCK_M1_REPORT="report", EXPECTED_GUEST_BUILD=commit, CARGO_CHILD_PID_FILE=str(term_pid_file))
+                    EXPECTED_GUEST_BUILD=commit, CARGO_CHILD_PID_FILE=str(term_pid_file))
     (root / "cargo-term-state.json").write_text(json.dumps(dict(local=False, remote=False, draft=False, public=False, fetches=0)))
     (root / "cargo-term-events.jsonl").write_text("")
-    t_term0 = time.monotonic()
     term_proc = subprocess.Popen(["bash", root / "scripts/release.sh", tag, "--dry-run", "--out", term_out],
                                  stdin=subprocess.DEVNULL, env=term_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.monotonic() + 10
@@ -816,62 +773,11 @@ echo "PASS packaged runtime smoke"
             time.sleep(0.1)
         else:
             raise AssertionError(f"grandchild cargo PID {cpid} survived SIGTERM")
-    # Failure to spawn host Cargo (e.g. EAGAIN) after guest starts must reap guest cleanly.
-    eagain_bin = root / "eagain-bin"
-    eagain_bin.mkdir()
-    eagain_pid_file = root / "eagain-guest.pids"
-    eagain_py = eagain_bin / "python3"
-    eagain_py.write_text(
-        f"#!/usr/bin/env bash\nREAL_PYTHON={json.dumps(sys.executable)}\n"
-        + r'''if [ "${INJECT_SECOND_CARGO_EAGAIN:-}" = "1" ] && [ "${1:-}" = "-I" ] && [ "${2:-}" = "-" ] && [ "$#" -ge 3 ]; then
-  shift 2
-  code="$(cat)"
-  exec "$REAL_PYTHON" -I -c '
-import errno, os, subprocess, sys, time
-code = sys.argv[1]
-sys.argv = ["-"] + sys.argv[2:]
-real_popen = subprocess.Popen
-cargo_calls = 0
-def patched_popen(cmd, *args, **kwargs):
-    global cargo_calls
-    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "cargo":
-        cargo_calls += 1
-        if cargo_calls == 2:
-            pid_file = os.environ.get("CARGO_CHILD_PID_FILE", "")
-            deadline = time.monotonic() + 3.0
-            while pid_file and time.monotonic() < deadline and not (os.path.exists(pid_file) and open(pid_file).read().strip()):
-                time.sleep(0.05)
-            raise OSError(errno.EAGAIN, "injected host cargo EAGAIN")
-    return real_popen(cmd, *args, **kwargs)
-subprocess.Popen = patched_popen
-exec(compile(code, "<rust-supervisor>", "exec"), {"__name__": "__main__"})
-' "$code" "$@"
-fi
-exec "$REAL_PYTHON" "$@"
-'''
-    )
-    eagain_py.chmod(0o755)
-    eagain_res = run("host-spawn-eagain", publish=True,
-                     INJECT_SECOND_CARGO_EAGAIN="1",
-                     CARGO_CHILD_PID_FILE=str(eagain_pid_file),
-                     PATH=f"{eagain_bin}:{root}/tools:{os.environ['PATH']}")[0]
-    assert eagain_res.returncode != 0 and "injected host cargo EAGAIN" in eagain_res.stderr, eagain_res
-    eagain_pids = [int(line) for line in eagain_pid_file.read_text().splitlines() if line.strip()]
-    assert len(eagain_pids) == 1, eagain_pids
-    for _ in range(20):
-        try:
-            os.kill(eagain_pids[0], 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        raise AssertionError(f"started guest cargo PID {eagain_pids[0]} survived host spawn EAGAIN")
-    print("PASS automatic smoke, L2 polling and timeout, light override reason and local timing log")
+    print("PASS automatic smoke, L2 polling and timeout, light scope and flags, fail-fast Rust and local timing log")
     recovered, _, _, remote = run("promotion-response-lost", publish=True)
     assert recovered.returncode == 0 and remote["public"] and remote["local"] and remote["remote"], (recovered, remote)
     preview, _, _, remote = run("preview", publish=True, version_tag="v0.1.7-rc.1")
     assert preview.returncode == 0 and remote["public"], (preview, remote)
-    assert not remote.get("promotion_lock")
     for case in ("recovery-interrupt", "recovery-kill"):
         assert run(case, publish=True, recovery_mode="--resume")[3]["public"]
     # A kill before upload leaves no tag; the same signed image accepts delayed heavy evidence.

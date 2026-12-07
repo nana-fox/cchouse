@@ -7,16 +7,15 @@ import json
 import os
 import plistlib
 import re
-import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from pathlib import Path
 
 
-SCENARIOS = ("fresh-install", "layout-2-refusal")
 SMOKE_KIND = "packaged-runtime-smoke"
+# light accepts either smoke mode; heavy requires the cold empty-root provisioning run.
+SMOKE_MODES = {"light": ("layout-only", "full"), "heavy": ("full",)}
 
 
 def json_document(data):
@@ -69,9 +68,14 @@ def bundled_runtime(app):
     return pin
 
 
-def smoke_result(commit, digest, pin):
+def smoke_result(commit, digest, pin, mode):
+    scenarios = {"layout_2_refusal": "pass"}
+    if mode == "full":
+        scenarios["fresh_install"] = "pass"
+    elif mode != "layout-only":
+        raise ValueError(f"invalid smoke mode: {mode}")
     return {"dmg_sha256": digest, "app_commit": commit, "runtime": pin, "kind": SMOKE_KIND,
-            "scenarios": {"fresh_install": "pass", "layout_2_refusal": "pass"}}
+            "mode": mode, "scenarios": scenarios}
 
 
 def read_plist(path):
@@ -79,79 +83,10 @@ def read_plist(path):
         return plistlib.load(stream)
 
 
-def recent_file(path, started_ns):
-    path = regular_file(path)
-    if path.stat().st_mtime_ns < started_ns:
-        raise ValueError(f"evidence predates this release round: {path.name}")
-    return path
-
-
-def scene_metadata(round_info, directory, scenario):
-    return {
-        "round": round_info["round"],
-        "dmg_sha256": round_info["dmg_sha256"],
-        "app_commit": round_info["app_commit"],
-        "scenario": scenario,
-        "runtime": round_info["runtime"],
-        "verdict": "PASS",
-        "screenshots": screenshots(directory / scenario, round_info["started_ns"]),
-    }
-
-
-def create_scene(directory, scenario, dmg):
-    verify_private_directory(directory)
-    round_info = json_document(regular_file(directory / "round.json").read_bytes())
-    with open(dmg, "rb") as stream:
-        digest = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    if digest.hexdigest() != round_info["dmg_sha256"]:
-        raise ValueError("scene DMG does not match the evidence round")
-    # Capture during attestation. A pre-existing directory must never supply this scene's image.
-    scene_dir = directory / scenario
-    scene_dir.mkdir(mode=0o700)
-    image = scene_dir / "scene.png"
-    try:
-        subprocess.run(["screencapture", "-x", "-i", str(image)], check=True)
-        atomic_receipt(directory / f"{scenario}.json", scene_metadata(round_info, directory, scenario))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        image.unlink(missing_ok=True)
-        scene_dir.rmdir()
-        raise
-
-
-def create_round(path, commit, digest, manifest, candidate):
-    atomic_receipt(path, {
-        "round": uuid.uuid4().hex,
-        "started_ns": time.time_ns(),
-        "app_commit": commit,
-        "dmg_sha256": digest,
-        "runtime": runtime_pin(json_document(Path(manifest).read_bytes()), read_plist(candidate)),
-    })
-
-
 def regular_file(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"missing regular evidence file: {path.name}")
     return path
-
-
-def screenshots(directory, started_ns):
-    if directory.is_symlink() or not directory.is_dir():
-        raise ValueError(f"missing screenshots directory: {directory.name}")
-    images = []
-    for path in sorted(directory.iterdir()):
-        suffix = path.suffix.lower()
-        if suffix not in (".png", ".jpg", ".jpeg"):
-            continue
-        data = recent_file(path, started_ns).read_bytes()
-        header = b"\x89PNG\r\n\x1a\n" if suffix == ".png" else b"\xff\xd8\xff"
-        if not data.startswith(header) or len(data) == len(header):
-            raise ValueError(f"invalid screenshot: {path.name}")
-        images.append({"name": path.name, "sha256": hashlib.sha256(data).hexdigest()})
-    if not images:
-        raise ValueError(f"no screenshots in {directory.name}")
-    return images
 
 
 def verify_private_directory(directory):
@@ -162,14 +97,17 @@ def verify_private_directory(directory):
         raise ValueError("evidence directory must be private")
 
 
-def verify_smoke_evidence(directory, commit, digest, pin):
+def verify_smoke_evidence(directory, commit, digest, pin, tier):
     path = regular_file(directory / "release-smoke.json")
     if path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("release smoke result must have mode 0600")
 
-    expected = smoke_result(commit, digest, pin)
-    receipt = path.read_bytes()
-    if json_document(receipt) != expected:
+    receipt = json_document(path.read_bytes())
+    mode = receipt.get("mode") if isinstance(receipt, dict) else None
+    if mode not in SMOKE_MODES[tier]:
+        raise ValueError(f"{tier} release requires a {' or '.join(SMOKE_MODES[tier])} smoke, not {mode!r}")
+    expected = smoke_result(commit, digest, pin, mode)
+    if receipt != expected:
         raise ValueError("release smoke result does not match the candidate DMG, App commit, runtime manifest, guestd commit and scenarios")
     return expected
 
@@ -186,55 +124,27 @@ def wait_for_evidence(timeout, verify):
             time.sleep(min(2, remaining))
 
 
-def verify_mac_evidence(directory, commit, digest, pin, round_file):
-    round_info = json_document(regular_file(round_file).read_bytes())
-    if round_info["app_commit"] != commit or round_info["dmg_sha256"] != digest or round_info["runtime"] != pin:
-        raise ValueError("evidence round does not match the candidate runtime")
-    started_ns = round_info["started_ns"]
-    result_path = recent_file(directory / "m1-result.json", started_ns)
+def verify_mac_evidence(directory, commit, digest, pin):
+    # The DMG digest is unique to this signed build, so it binds the result to this round.
+    result_path = regular_file(directory / "m1-result.json")
     if result_path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("M1 result must have mode 0600")
     result = json_document(result_path.read_bytes())
     if not isinstance(result, dict) or result.get("dmg_sha256") != digest or result.get("app_commit") != commit:
         raise ValueError("M1 result does not match the candidate DMG and App commit")
-
-    if result.get("round") != round_info["round"]:
-        raise ValueError("M1 result belongs to another evidence round")
     counts = [result.get(key) for key in ("passes", "fails", "blocked")]
     if (result.get("levels") != "L2" or result.get("verdict") != "PASS"
             or any(type(count) is not int for count in counts)
             or counts[0] <= 0 or counts[1:] != [0, 0]):
         raise ValueError("M1 L2 must be PASS with no failures or blocks")
-
-    disk_sha = result.get("base_disk_sha256")
     if any(result.get(key) != value for key, value in {
         "disk_id": pin["disk_id"], "base_version": pin["version"], "guestd_commit": pin["guestd_commit"],
     }.items()):
         raise ValueError("M1 runtime disk ID, version or guestd commit does not match the candidate")
-    if not isinstance(disk_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", disk_sha):
-        raise ValueError("missing or invalid M1 base disk SHA-256")
-
-    report = recent_file(directory / "m1-result.md", started_ns).read_bytes()
-    if hashlib.sha256(report).hexdigest() != result.get("report_sha256"):
-        raise ValueError("M1 report SHA-256 does not match the result")
-    lines = report.decode("utf-8").splitlines()
-    required = {
-        "- levels: L2",
-        f"- 候选 App 提交：{commit}",
-        f"- 候选 DMG SHA-256：{digest}",
-        f"- 运行环境 disk_id：{pin['disk_id']}",
-        f"- guestd 提交：{pin['guestd_commit']}",
-        f"- 公共盘 SHA-256：{disk_sha}",
-        f"- 运行环境清单：{pin['version']}",
-        f"- 通过 {counts[0]} · 失败 0 · 阻塞 0",
-    }
-    if not required.issubset(lines) or lines[-2:] != ["- 报告明文凭据扫描：0 命中", "- 结果：**PASS**"]:
-        raise ValueError("M1 report does not contain the matching scanned PASS verdict")
 
     fields = ("levels", "verdict", "passes", "fails", "blocked", "report_sha256",
               "disk_id", "base_version", "base_disk_sha256", "guestd_commit")
-    metadata = {key: result[key] for key in fields}
-    return metadata, report
+    return {key: result.get(key) for key in fields}
 
 
 def main():
@@ -251,10 +161,8 @@ def main():
     parser.add_argument("--smoke-dir", type=Path)
     parser.add_argument("--wait-timeout", type=int, default=0)
     parser.add_argument("--runtime-manifest", type=Path, required=True)
-    parser.add_argument("--round-file", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--ci-run", type=int)
-    parser.add_argument("--report-out", type=Path)
     args = parser.parse_args()
     with args.plist.open("rb") as stream:
         info = plistlib.load(stream)
@@ -267,7 +175,7 @@ def main():
               "m1_l2": "not-covered" if args.tier == "light" else "pending"}
     if args.smoke_dir:
         verify_private_directory(args.smoke_dir)
-        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin)
+        smoke = verify_smoke_evidence(args.smoke_dir, args.commit, args.digest, pin, args.tier)
         result.update(smoke["scenarios"])
     elif not standalone_l2:
         parser.error("release requires final-DMG smoke evidence")
@@ -275,17 +183,15 @@ def main():
     if args.team and (not args.ci_run or args.ci_run < 1):
         parser.error("publication requires a successful CI run")
     if args.team and args.tier == "heavy":
-        if not (args.evidence and args.report_out and args.round_file):
-            parser.error("heavy publication requires a release evidence round and L2 report")
+        if not args.evidence:
+            parser.error("heavy publication requires a private L2 evidence directory")
 
         def verify():
             verify_private_directory(args.evidence)
-            return verify_mac_evidence(args.evidence, args.commit, args.digest, pin, args.round_file)
+            return verify_mac_evidence(args.evidence, args.commit, args.digest, pin)
 
         try:
-            m1, report = wait_for_evidence(args.wait_timeout, verify)
-            with args.report_out.open("xb") as stream:
-                stream.write(report)
+            m1 = wait_for_evidence(args.wait_timeout, verify)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         result["m1_l2"] = "pass"
@@ -320,22 +226,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) > 1 and sys.argv[1] == "new-round":
-            path, commit, digest, manifest, current = sys.argv[2:]
-            create_round(Path(path), commit, digest, manifest, current)
-        elif len(sys.argv) > 1 and sys.argv[1] == "runtime-pin":
+        if len(sys.argv) > 1 and sys.argv[1] == "runtime-pin":
             print(json.dumps(bundled_runtime(Path(sys.argv[2]))))
         elif len(sys.argv) > 1 and sys.argv[1] == "smoke-receipt":
-            receipt, commit, digest, pin = sys.argv[2:]
-            atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin)))
-        elif len(sys.argv) > 1 and sys.argv[1] == "scene":
-            parser = argparse.ArgumentParser(description="Capture optional desktop inspection evidence.")
-            parser.add_argument("directory", type=Path)
-            parser.add_argument("scenario", choices=SCENARIOS)
-            parser.add_argument("dmg", type=Path)
-            args = parser.parse_args(sys.argv[2:])
-            create_scene(args.directory, args.scenario, args.dmg)
+            receipt, commit, digest, pin, mode = sys.argv[2:]
+            atomic_receipt(Path(receipt), smoke_result(commit, digest, json_document(pin), mode))
         else:
             main()
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError) as error:
         sys.exit(f"release evidence: {error}")

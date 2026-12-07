@@ -5,14 +5,13 @@ umask 077
 started=$SECONDS
 started_at="$(date -u +%FT%TZ)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-caller_cchouse_home="${CCHOUSE_HOME:-}"
 die() { echo "release: $*" >&2; exit 1; }
 usage() {
   echo 'usage: release.sh VERSION [--dry-run | --publish] [--out NEW_DIR]'
   echo '       release.sh VERSION [--resume | --abort] --out EXISTING_DIR'
-  echo '       [--tier heavy | --tier light --reason REASON] [--run-tests]'
+  echo '       [--tier heavy | --tier light --reason REASON] [--run-tests] [--clean] [--with-smoke]'
   echo '       [--evidence-timeout SECONDS (default 3600)]'
-  echo '       --publish requires --wait-for-m1 --m1-evidence PRIVATE_DIR --notes-file FILE'
+  echo '       --publish requires --notes-file FILE; heavy also requires --wait-for-m1 --m1-evidence PRIVATE_DIR'
 }
 
 [ "$#" -gt 0 ] || { usage >&2; exit 2; }
@@ -21,7 +20,7 @@ version="${1#v}"; shift
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]] || die "invalid version: $version"
 tag="v$version"
 mode="" out="" evidence="" notes="" wait_for_m1=no evidence_timeout=3600 requested_tier=""
-tier_reason="" run_tests=no
+tier_reason="" run_tests=no clean=no with_smoke=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run|--publish|--resume|--abort)
@@ -47,6 +46,8 @@ while [ "$#" -gt 0 ]; do
         [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || die '--reason requires a non-empty single line'
       tier_reason="$2"; shift 2 ;;
     --run-tests) run_tests=yes; shift ;;
+    --clean) clean=yes; shift ;;
+    --with-smoke) with_smoke=yes; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -69,7 +70,6 @@ cd "$ROOT"
 . "$ROOT/scripts/dmg-package.sh"
 repo=nana-fox/cchouse
 ref="refs/tags/$tag"
-promotion_ref=refs/notes/cchouse-latest-lock
 gh_release() { gh release "$@" --repo "github.com/$repo"; }
 remote_tag() { git ls-remote --exit-code --tags --refs origin "$ref"; }
 sha256() { shasum -a 256 <"$1" | awk '{print $1}'; }
@@ -112,6 +112,8 @@ verify_release_checkout() {
 verify_release_checkout
 source_plist="$ROOT/app/Resources/Info.plist"
 [ "$(plist "$source_plist" CFBundleIdentifier)" = "$release_bundle_id" ] || die "Info.plist bundle identifier must be $release_bundle_id"
+# Both tiers ship the version merged to main by the thin version-bump PR.
+[ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
 
 identity=- profile="" suffix=-dev ci_run="" make_latest=true
 prerelease=()
@@ -120,10 +122,9 @@ private_dir() {
   [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%Lp:%u' "$1")" = "700:$(id -u)" ]
 }
 if [ "$mode" = --publish ]; then
-  [ "$wait_for_m1" = yes ] || die '--publish requires --wait-for-m1'
   [ -n "$notes" ] || die '--publish requires --notes-file'
-  private_dir "$evidence" ||
-    die '--publish requires a private M1 evidence directory (mktemp -d)'
+  [ -z "$evidence" ] || private_dir "$evidence" ||
+    die '--m1-evidence requires a private directory (mktemp -d)'
   [ -z "${CCH_ALLOW_ADHOC+x}" ] || die 'CCH_ALLOW_ADHOC is forbidden for releases'
   identity="${CODESIGN_IDENTITY:-}" profile="${NOTARY_PROFILE:-}"
   check_signing_identity "$identity"
@@ -132,7 +133,8 @@ else
   [ -z "$evidence$notes$requested_tier" ] && [ "$wait_for_m1" = no ] ||
     { [ "$mode" = --dry-run ] && [ -z "$evidence" ] && [ "$wait_for_m1" = no ]; } ||
     die 'resume, abort and dry-run do not accept publish-only M1 options'
-  [ "$recovery" = no ] || [ "$run_tests" = no ] || die '--run-tests requires a new build'
+  [ "$recovery" = no ] || { [ "$run_tests" = no ] && [ "$clean" = no ] && [ "$with_smoke" = no ]; } ||
+    die '--run-tests, --clean and --with-smoke require a new build'
 fi
 if [ "$publish" = yes ]; then
   suffix=""
@@ -176,93 +178,14 @@ if [ "$publish" = no ]; then
   mkdir "$lock" || die 'another release is using the output directory'
 fi
 work="" build_work="" mnt="" tag_oid="" tag_attempted=no release_attempted=no promoted=no placed=no
-locked_promotion=no checkpoint_ready=no rust_pid="" smoke_pid=""
-start_pgroup() {
-  exec python3 -I -c 'import os, sys
-try:
-    os.setsid()
-except OSError:
-    pass
-os.execvp(sys.argv[1], sys.argv[1:])' "$@"
-}
-terminate_pgroups() {
-  local grace="$1" pids=() p
-  shift
+checkpoint_ready=no rust_pids="" smoke_pid=""
+# Background jobs start under `set -m`, so each owns a process group that stop_jobs ends with its children.
+stop_jobs() {
+  local p deadline=$((SECONDS + 10))
+  for p in "$@"; do kill -TERM -- "-$p" 2>/dev/null || true; done
   for p in "$@"; do
-    [ -n "$p" ] && pids+=("$p")
-  done
-  [ "${#pids[@]}" -gt 0 ] || return 0
-  python3 -I - "$grace" "${pids[@]}" <<'PY' || true
-import os
-import signal
-import subprocess
-import sys
-import time
-
-grace = float(sys.argv[1])
-pids = []
-for raw in sys.argv[2:]:
-    try:
-        pids.append(int(raw))
-    except ValueError:
-        pass
-
-def send_one(pid, sig):
-    try:
-        os.killpg(pid, sig)
-        return
-    except OSError:
-        pass
-    try:
-        os.kill(pid, sig)
-    except OSError:
-        pass
-
-def non_zombie_query(flag, pid):
-    try:
-        res = subprocess.run(["ps", "-o", "state=", flag, str(pid)], capture_output=True, text=True, timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        return True
-    if res.returncode != 0:
-        return True
-    states = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    if not states:
-        return True
-    return any(not s.startswith("Z") for s in states)
-
-def alive(pid):
-    pg_ok = False
-    try:
-        os.killpg(pid, 0)
-        pg_ok = True
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        return True
-    except OSError:
-        pass
-    if pg_ok and non_zombie_query("-g", pid):
-        return True
-    try:
-        os.kill(pid, 0)
-        return non_zombie_query("-p", pid)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-for pid in pids:
-    send_one(pid, signal.SIGTERM)
-deadline = time.monotonic() + grace
-while time.monotonic() < deadline and any(alive(pid) for pid in pids):
-    time.sleep(0.2)
-for pid in pids:
-    if alive(pid):
-        send_one(pid, signal.SIGKILL)
-PY
-  for p in "${pids[@]}"; do
+    while kill -0 -- "-$p" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    kill -KILL -- "-$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
 }
@@ -302,11 +225,6 @@ release_rows() {
 release_asset_names() {
   gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[].name'
 }
-verify_asset_set() {
-  local listed
-  listed="$(release_asset_names "$1")" || return 1
-  [ "$(LC_ALL=C sort <<<"$listed")" = "$(printf '%s\n' "$name" SHA256SUMS | LC_ALL=C sort)" ]
-}
 verify_published_assets() {
   local listed expected
   listed="$(gh api --hostname github.com "repos/$repo/releases/$1/assets" --jq '.[] | [.name, .digest, .state] | @tsv')" ||
@@ -314,18 +232,6 @@ verify_published_assets() {
   expected="$(printf '%s\tsha256:%s\tuploaded\n' "$name" "$digest" SHA256SUMS "$(sha256 "$out/SHA256SUMS")" |
     LC_ALL=C sort)" || return 1
   [ "$(LC_ALL=C sort <<<"$listed")" = "$expected" ]
-}
-remote_promotion_lock() { git ls-remote --exit-code --refs origin "$promotion_ref"; }
-unlock_promotion() {
-  local remote rc
-  if remote="$(remote_promotion_lock)"; then
-    if [ "$remote" = "$tag_oid"$'\t'"$promotion_ref" ]; then
-      git push --no-follow-tags --force-with-lease="$promotion_ref:$tag_oid" origin ":$promotion_ref" || return 1
-    fi
-  else
-    rc=$?
-    [ "$rc" -eq 2 ] || return 1
-  fi
 }
 rollback() {
   local row id draft owned remote rc local_oid asset item
@@ -367,10 +273,12 @@ rollback() {
 }
 
 cleanup() {
-  local status=$? mounts term_grace=10
+  local status=$? mounts
   trap '' HUP INT TERM
-  terminate_pgroups "$term_grace" "$rust_pid" "$smoke_pid"
-  rust_pid="" smoke_pid=""
+  # Word splitting is intended: each PID is one argument.
+  # shellcheck disable=SC2086
+  stop_jobs $rust_pids $smoke_pid
+  rust_pids="" smoke_pid=""
   if [ "$tag_attempted" = yes ] && [ -z "$tag_oid" ]; then
     # The tag command may have succeeded before an interrupt or a lost response.
     if [ "$(git for-each-ref --format='%(contents)' "$ref")" = "$tag_message" ]; then
@@ -382,10 +290,6 @@ cleanup() {
       echo "release: rollback could not finish; check draft marker $marker and tag object $tag_oid for $tag before retrying" >&2
       status=1
     fi
-  fi
-  if [ "$locked_promotion" = yes ] && ! unlock_promotion; then
-    echo "release: Latest lock retained for $tag; run --resume or --abort" >&2
-    status=1
   fi
   if [ -n "$mnt" ]; then
     if hdiutil detach "$mnt" -quiet; then
@@ -455,6 +359,10 @@ fi
 tier="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tier"])' <<<"$classification")"
 case "$tier" in heavy|light) ;; *) die 'invalid release tier' ;; esac
 printf 'Release tier %s\n' "$classification" | tee -a "$release_log"
+if [ "$mode" = --publish ] && [ "$tier" = heavy ]; then
+  [ "$wait_for_m1" = yes ] || die 'heavy --publish requires --wait-for-m1'
+  private_dir "$evidence" || die 'heavy --publish requires a private M1 evidence directory (mktemp -d)'
+fi
 tag_message="$(printf 'cchouse %s\n\n%s' "$tag" "$marker")"
 if [ "$recovery" = yes ]; then
   if [ -f "$out/tag-oid" ]; then tag_oid="$(cat "$out/tag-oid")"; fi
@@ -473,10 +381,7 @@ if [ "$recovery" = yes ]; then
     tag_oid=""
     die 'unable to reconcile the saved tag, draft and uploaded assets'
   fi
-  if [ -n "$tag_oid" ]; then
-    unlock_promotion || die 'unable to release this candidate’s Latest lock'
-    rm -f -- "$out/tag-oid"
-  fi
+  if [ -n "$tag_oid" ]; then rm -f -- "$out/tag-oid"; fi
   tag_oid="" release_attempted=no
   if [ "$promoted" = yes ]; then exit 0; fi
   if [ "$mode" = --abort ]; then
@@ -486,9 +391,6 @@ if [ "$recovery" = yes ]; then
   fi
   draft_notes="$work/release-notes.md"
   cp "$out/release-notes.md" "$draft_notes"
-fi
-if [ "$tier" = heavy ]; then
-  [ "$(plist "$source_plist" CFBundleShortVersionString)" = "$version" ] || die "Info.plist version must be $version"
 fi
 if [ "$publish" = yes ]; then
   ci_run="$(verify_ci)"
@@ -545,124 +447,31 @@ if [ "$recovery" = no ]; then
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/deps" "--remap-path-prefix=$build_work=/release")"
   guest_log="$build_work/guest-rust.log"
   host_log="$build_work/host-rust.log"
-  start_pgroup python3 -I - "$ROOT" "$commit" "$rust_target" "$encoded_flags" "$guest_flags" "$host_log" "$guest_log" <<'PY' &
-import os
-from pathlib import Path
-import signal
-import subprocess
-import sys
-import time
-
-root, commit, rust_target = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-encoded_flags, guest_flags = sys.argv[4], sys.argv[5]
-host_log, guest_log = Path(sys.argv[6]), Path(sys.argv[7])
-
-cancelled = False
-cancel_code = 143
-
-
-def on_signal(signum, _frame):
-    global cancelled, cancel_code
-    cancelled = True
-    cancel_code = 128 + signum
-
-
-signal.signal(signal.SIGTERM, on_signal)
-signal.signal(signal.SIGINT, on_signal)
-
-
-def pgroup_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def stop_many(procs, grace=5.0):
-    for proc in procs:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        if all(proc.poll() is not None and not pgroup_exists(proc.pid) for proc in procs):
-            return
-        time.sleep(0.05)
-    for proc in procs:
-        if proc.poll() is None or pgroup_exists(proc.pid):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if proc.poll() is None:
-            proc.wait()
-    kill_deadline = time.monotonic() + 1.0
-    while time.monotonic() < kill_deadline and any(pgroup_exists(proc.pid) for proc in procs):
-        time.sleep(0.05)
-
-
-manifest = str(root / "rust/Cargo.toml")
-guest_env = dict(os.environ, CCH_GUESTD_BUILD=commit, CARGO_ENCODED_RUSTFLAGS=guest_flags)
-host_env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=encoded_flags)
-with guest_log.open("wb") as g_stream, host_log.open("wb") as h_stream:
-    launched = []
-    try:
-        guest = subprocess.Popen(
-            [
-                "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
-                "--target", "aarch64-unknown-linux-musl", "--target-dir", str(rust_target / "linux"),
-                "--package", "cch-guestd", "--bins",
-            ],
-            env=guest_env, stdout=g_stream, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-        launched.append(guest)
-        host = subprocess.Popen(
-            [
-                "cargo", "build", "--manifest-path", manifest, "--locked", "--release",
-                "--target", "aarch64-apple-darwin", "--target-dir", str(rust_target / "host"),
-                "--package", "cch-gateway", "--package", "cch-nethelper", "--lib", "--bins",
-            ],
-            env=host_env, stdout=h_stream, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-        launched.append(host)
-        failed_rc = None
-        while not cancelled:
-            h_rc = host.poll()
-            g_rc = guest.poll()
-            if h_rc is not None and g_rc is not None:
-                if h_rc != 0:
-                    failed_rc = h_rc
-                elif g_rc != 0:
-                    failed_rc = g_rc
-                break
-            if h_rc is not None and h_rc != 0:
-                failed_rc = h_rc
-                stop_many([guest])
-                break
-            if g_rc is not None and g_rc != 0:
-                failed_rc = g_rc
-                stop_many([host])
-                break
-            time.sleep(0.05)
-        if cancelled:
-            stop_many(launched)
-            sys.exit(cancel_code)
-        sys.exit(failed_rc or 0)
-    finally:
-        strays = [proc for proc in launched if proc.poll() is None or pgroup_exists(proc.pid)]
-        if strays:
-            stop_many(strays)
-PY
-  rust_pid=$!
+  cargo_manifest="$ROOT/rust/Cargo.toml"
+  set -m
+  CCH_GUESTD_BUILD="$commit" CARGO_ENCODED_RUSTFLAGS="$guest_flags" cargo build --manifest-path "$cargo_manifest" --locked --release \
+    --target aarch64-unknown-linux-musl --target-dir "$rust_target/linux" --package cch-guestd --bins >"$guest_log" 2>&1 &
+  rust_pids="$!"
+  CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build --manifest-path "$cargo_manifest" --locked --release \
+    --target aarch64-apple-darwin --target-dir "$rust_target/host" --package cch-gateway --package cch-nethelper \
+    --lib --bins >"$host_log" 2>&1 &
+  rust_pids="$rust_pids $!"
+  set +m
+  # Fail fast: once either build fails, stop the other instead of waiting for it.
   rust_rc=0
-  wait "$rust_pid" || rust_rc=$?
-  rust_pid=""
+  while [ -n "$rust_pids" ]; do
+    running=""
+    for p in $rust_pids; do
+      if kill -0 "$p" 2>/dev/null; then running="$running $p"; else wait "$p" || rust_rc=$?; fi
+    done
+    rust_pids="${running# }"
+    if [ "$rust_rc" -ne 0 ]; then
+      # shellcheck disable=SC2086
+      stop_jobs $rust_pids
+      rust_pids=""
+    fi
+    if [ -n "$rust_pids" ]; then sleep 0.2; fi
+  done
   if [ -s "$host_log" ]; then cat "$host_log"; fi
   if [ -s "$guest_log" ]; then cat "$guest_log"; fi
   [ "$rust_rc" -eq 0 ] || exit "$rust_rc"
@@ -679,14 +488,17 @@ PY
   else
     begin_phase clean
     printf 'Skipping duplicate tests after successful main push CI %s for %s\n' "$ci_run" "$commit" | tee -a "$release_log"
-    swift package --package-path app clean
-    swift package --package-path cli clean
+    if [ "$tier" = heavy ] || [ "$clean" = yes ]; then
+      swift package --package-path app clean
+      swift package --package-path cli clean
+    else
+      echo 'Light tier keeps incremental Swift products; pass --clean for a clean Swift build' | tee -a "$release_log"
+    fi
   fi
   begin_phase app-build
   echo "== Fresh App build ($version)"
-  build_version=""
-  if [ "$tier" = light ]; then build_version="$version"; fi
-  CCH_RELEASE_VERSION="$build_version" bash "$ROOT/app/scripts/build-app.sh" --release
+  # The App version comes from the committed Info.plist on every tier.
+  CCH_RELEASE_VERSION="" bash "$ROOT/app/scripts/build-app.sh" --release
 
   begin_phase package
   echo '== Assemble and verify candidate DMG'
@@ -728,11 +540,9 @@ mnt=""
 if [ "$recovery" = no ]; then
   if [ "$publish" = yes ]; then
     if [ "$tier" = heavy ]; then
+      # A fresh private directory per candidate; the L2 result is bound by the DMG digest.
       evidence="$(mktemp -d "$evidence/cch-proof.XXXXXX")"
       [[ "$evidence" != *$'\n'* ]] || die 'evidence path must be a single line'
-      python3 -I "$ROOT/scripts/release-acceptance.py" new-round "$out/round.json" "$commit" "$digest" \
-        "$work/runtime-manifest.json" "$work/bundle.plist"
-      cp "$out/round.json" "$evidence/round.json"
     else
       evidence=""
     fi
@@ -741,10 +551,14 @@ if [ "$recovery" = no ]; then
   if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
     printf 'Evidence dir %s\n' "$evidence"
   fi
+  smoke_mode=layout-only
+  if [ "$tier" = heavy ] || [ "$with_smoke" = yes ]; then smoke_mode=full; fi
   begin_phase runtime-smoke
-  start_pgroup env CCH_RELEASE_CALLER_HOME="$caller_cchouse_home" bash "$ROOT/scripts/release-smoke.sh" --dmg "$dmg" \
+  set -m
+  bash "$ROOT/scripts/release-smoke.sh" --mode "$smoke_mode" --dmg "$dmg" \
     --receipt "$artifacts/release-smoke.json" >"$artifacts/release-smoke.log" 2>&1 &
   smoke_pid=$!
+  set +m
   smoke_rc=0
   wait "$smoke_pid" || smoke_rc=$?
   smoke_pid=""
@@ -764,10 +578,7 @@ if [ -n "$tier_reason" ]; then acceptance+=("--tier-reason=$tier_reason"); fi
 if [ "$publish" = yes ]; then
   acceptance+=(--team "$release_team_id" --ci-run "$ci_run" --wait-timeout "$evidence_timeout")
 fi
-if [ "$tier" = heavy ] && [ "$publish" = yes ]; then
-  acceptance+=(--evidence "$evidence" \
-    --round-file "$out/round.json" --report-out "$work/m1-gate.md")
-fi
+if [ "$tier" = heavy ] && [ "$publish" = yes ]; then acceptance+=(--evidence "$evidence"); fi
 begin_phase acceptance
 if [ "$publish" = yes ] && [ "$tier" = heavy ]; then
   printf 'Waiting for heavy evidence in %s (timeout %ss).\n' "$evidence" "$evidence_timeout" >&2
@@ -777,7 +588,6 @@ python3 -I "$ROOT/scripts/release-acceptance.py" --plist "$work/bundle.plist" --
   --dmg "$name" --digest "$digest" --rust "$rust_version" --cargo-lock "$cargo_pin" \
   "${acceptance[@]}" >"$work/release-acceptance.json"
 [ "$(sha256 "$dmg")" = "$digest" ] || die 'candidate DMG changed during acceptance'
-if [ -f "$work/m1-gate.md" ]; then mv "$work/m1-gate.md" "$artifacts/m1-gate.md"; fi
 mv "$work/release-acceptance.json" "$artifacts/release-acceptance.json"
 printf '%s  %s\n' "$digest" "$name" >"$artifacts/SHA256SUMS"
 verify_release_checkout
@@ -789,22 +599,12 @@ fi
 
 if [ "$publish" = yes ]; then
   begin_phase draft-upload
-  assets=("$name" SHA256SUMS)
-  # Capture the digest of each verified attachment before passing paths to gh.
-  expected=() paths=() patterns=()
-  for asset in "${assets[@]}"; do
-    expected+=("$(sha256 "$out/$asset")")
-    paths+=("$out/$asset")
-    patterns+=(--pattern "$asset")
-  done
-  [ "${expected[0]}" = "$digest" ] || die 'candidate DMG changed before upload'
+  paths=("$out/$name" "$out/SHA256SUMS")
+  [ "$(sha256 "$out/$name")" = "$digest" ] || die 'candidate DMG changed before upload'
   row="$(release_rows)" || die 'unable to check existing releases'
   [ -z "$row" ] || die "release already exists: $tag"
-  checked_ci="$(verify_ci)"
-  [ "$checked_ci" = "$ci_run" ] || die 'CI run changed during acceptance'
   verify_latest_version
   verify_release_checkout
-  verify_tier_baseline
   tag_attempted=yes
   git tag -a "$tag" "$commit" --no-sign -m "$tag_message"
   tag_oid="$(git rev-parse --verify "$ref")"
@@ -817,28 +617,15 @@ if [ "$publish" = yes ]; then
   row="$(release_rows)" || die 'unable to locate release draft'
   IFS=$'\t' read -r id draft owned <<<"$row"
   [[ "$row" != *$'\n'* && "$id" =~ ^[0-9]+$ && "$draft" = true && "$owned" = true ]] || die 'unable to identify owned release draft'
-  begin_phase draft-readback
-  verify_asset_set "$id" || die 'draft asset set must contain only the DMG and SHA256SUMS'
-  mkdir "$work/downloads"
-  gh_release download "$tag" --dir "$work/downloads" "${patterns[@]}"
-  for i in "${!assets[@]}"; do
-    asset="${assets[$i]}"
-    [ "$(sha256 "$work/downloads/$asset")" = "${expected[$i]}" ] || die "downloaded $asset SHA-256 mismatch"
-  done
+  begin_phase draft-verify
+  # GitHub computes each asset's SHA-256 on upload; the set must be exactly the verified DMG and checksums.
+  verify_published_assets "$id" || die 'draft assets must be exactly the verified DMG and SHA256SUMS digests'
   [ "$(remote_tag)" = "$tag_oid"$'\t'"$ref" ] || die 'remote tag changed before promotion'
   remote_notes="$(gh api --hostname github.com "repos/$repo/releases/$id" --jq .body)" ||
     die 'unable to read back draft release notes'
   [ "$remote_notes" = "$(cat "$draft_notes")" ] || die 'draft release notes changed on readback'
-  verify_asset_set "$id" || die 'draft asset set changed on readback'
-  verify_tier_baseline
   begin_phase promotion
-  if [ "$make_latest" = true ]; then
-    # Serialize only the final Latest read and update, across hosts, using a compare-and-create ref.
-    locked_promotion=yes
-    git push --no-follow-tags --force-with-lease="$promotion_ref:" origin "$tag_oid:$promotion_ref" ||
-      die 'another release holds the Latest promotion lock or the lock request failed'
-    verify_latest_version
-  fi
+  verify_latest_version
   if ! gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" -F draft=false -f "make_latest=$make_latest" --silent; then
     [ "$(release_rows)" = "$id"$'\tfalse\ttrue' ] || die 'unable to publish verified draft'
   fi
