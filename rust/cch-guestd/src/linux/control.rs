@@ -16,6 +16,7 @@ use tokio::{
 };
 
 use super::{
+    browser_session,
     chromium_pause::DEFAULT_PAUSE_TTL_SECS,
     desktop::{Desktop, Geometry},
     ime::{ImeBridge, ImeState},
@@ -387,16 +388,18 @@ async fn claude_status(user: &GuestUser) -> Value {
         std::path::PathBuf::from,
     );
     let local_json = user.home.join(".claude.json");
-    let (auth, fallback, cache) = tokio::join!(
+    // Probes run concurrently so the worst case stays bounded by the 2 s auth command.
+    let (auth, fallback, cache, browser) = tokio::join!(
         read_auth_command(user),
         read_guest_json(user, &local_json),
-        read_guest_json(user, &rate_cache)
+        read_guest_json(user, &rate_cache),
+        browser_session::probe(user)
     );
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    claude::status(auth, fallback, cache, now)
+    claude::status(auth, fallback, cache, browser, now)
 }
 
 async fn read_auth_command(user: &GuestUser) -> Option<Value> {

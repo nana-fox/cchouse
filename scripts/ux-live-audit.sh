@@ -425,9 +425,24 @@ for f in "${expected[@]}"; do
   [ -s "$STAGE_DIR/$f" ] || { echo "ux-live-audit: missing or empty $STAGE_DIR/$f" >&2; exit 1; }
 done
 
+if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
+  echo "ux-live-audit: output path $OUT_DIR is not a directory" >&2
+  exit 1
+fi
+for f in "${expected[@]}"; do
+  if [ -L "$OUT_DIR/$f" ] || { [ -e "$OUT_DIR/$f" ] && [ ! -f "$OUT_DIR/$f" ]; }; then
+    echo "ux-live-audit: refusing to replace non-regular destination $OUT_DIR/$f" >&2
+    exit 1
+  fi
+done
+
 mkdir -p "$OUT_DIR"
 for f in "${expected[@]}"; do
   mv -f "$STAGE_DIR/$f" "$OUT_DIR/$f"
+  [ ! -L "$OUT_DIR/$f" ] && [ -f "$OUT_DIR/$f" ] && [ -s "$OUT_DIR/$f" ] || {
+    echo "ux-live-audit: failed to write regular file $OUT_DIR/$f" >&2
+    exit 1
+  }
 done
 
 if [ "$KEEP_OPEN" -eq 1 ]; then

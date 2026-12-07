@@ -274,13 +274,16 @@ public struct ClaudeStatus: Equatable, Sendable {
     public var rate7dPct: Double?
     public var rate7dReset: String?
     public var source: String?
+    /// Built-in Chromium holds an unexpired claude.ai session; display only, never implies `loggedIn`.
+    public var browserLoggedIn: Bool
     public var fetchedAt: Date
 
     public init(loggedIn: Bool, email: String? = nil, plan: String? = nil, rate5hPct: Double? = nil, rate5hReset: String? = nil,
-                rate7dPct: Double? = nil, rate7dReset: String? = nil, source: String? = nil, fetchedAt: Date = Date()) {
+                rate7dPct: Double? = nil, rate7dReset: String? = nil, source: String? = nil, browserLoggedIn: Bool = false,
+                fetchedAt: Date = Date()) {
         self.loggedIn = loggedIn; self.email = email; self.plan = plan; self.rate5hPct = rate5hPct
         self.rate5hReset = rate5hReset; self.rate7dPct = rate7dPct; self.rate7dReset = rate7dReset
-        self.source = source; self.fetchedAt = fetchedAt
+        self.source = source; self.browserLoggedIn = browserLoggedIn; self.fetchedAt = fetchedAt
     }
 
     public init(body: [String: SendableJSON], fetchedAt: Date = Date()) {
@@ -292,6 +295,7 @@ public struct ClaudeStatus: Equatable, Sendable {
         self.init(loggedIn: body["logged_in"]?.bool ?? false, email: str("email"), plan: str("plan"),
                   rate5hPct: body["rate_5h_pct"]?.double, rate5hReset: str("rate_5h_reset"),
                   rate7dPct: body["rate_7d_pct"]?.double, rate7dReset: str("rate_7d_reset"),
-                  source: str("source"), fetchedAt: fetchedAt)
+                  source: str("source"), browserLoggedIn: body["browser_logged_in"]?.bool ?? false,
+                  fetchedAt: fetchedAt)
     }
 }
