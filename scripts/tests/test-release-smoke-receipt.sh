@@ -2,6 +2,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
+mnt_base="$(mktemp -d /tmp/cch-smoke-test-mnt.XXXXXX)"
+chmod 700 "$mnt_base"
 cs_mnt=""
 ci_mnt=""
 real_mnt_l2=""
@@ -12,7 +14,7 @@ cleanup() {
       /usr/bin/hdiutil detach "$m" -force -quiet 2>/dev/null || true
     fi
   done
-  rm -rf -- "$work"
+  rm -rf -- "$mnt_base" "$work"
 }
 trap cleanup EXIT
 cd "$work"
@@ -215,7 +217,7 @@ sys.exit(0 if os.path.exists(sys.argv[2]) and os.path.samefile(sys.argv[1], sys.
 PY
 then
   ci_img="$work/ci.sparseimage"
-  ci_mnt="$work/ci-mnt"
+  ci_mnt="$mnt_base/ci-mnt"
   mkdir -p "$ci_mnt"
   /usr/bin/hdiutil create -size 16m -fs 'APFS' -type SPARSE -volname cch-ci "$ci_img" >/dev/null
   /usr/bin/hdiutil attach "$ci_img" -mountpoint "$ci_mnt" -nobrowse -noautoopen -quiet
@@ -256,7 +258,7 @@ sys.exit(0 if os.path.exists(sys.argv[2]) and os.path.samefile(sys.argv[1], sys.
 PY
 then
   cs_img="$work/cs.sparseimage"
-  cs_mnt="$work/cs-mnt"
+  cs_mnt="$mnt_base/cs-mnt"
   mkdir -p "$cs_mnt"
   /usr/bin/hdiutil create -size 16m -fs 'Case-sensitive APFS' -type SPARSE -volname cch-cs "$cs_img" >/dev/null
   /usr/bin/hdiutil attach "$cs_img" -mountpoint "$cs_mnt" -nobrowse -noautoopen -quiet
@@ -320,7 +322,7 @@ env -u CCH_RELEASE_DL_CACHE HOME="$iso_home" WRITE_DOWNLOAD=1 bash "$ROOT/script
 
 # Staggered concurrent attachment of a real scratch UDZO DMG succeeds without Resource busy.
 real_src="$work/real-src"
-real_mnt_l2="$work/real-mnt-l2"
+real_mnt_l2="$mnt_base/real-mnt-l2"
 mkdir -p "$real_src" "$real_mnt_l2"
 cp -R "$work/fixture.app" "$real_src/cchouse.app"
 real_dmg="$work/real-candidate.dmg"
