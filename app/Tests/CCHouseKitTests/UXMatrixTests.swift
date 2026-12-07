@@ -365,8 +365,7 @@ final class UXMatrixTests: XCTestCase {
         let spec: RestoreSheetSpec
         var nodeLine: String? = nil
         var duplicateNote: String? = nil
-        var skipBackupNodeTitle: String? = nil
-        var skipByDefault: Bool? = nil
+        var failedNodeNote: String? = nil
     }
 
     private var restoreRows: [RestoreRow] {
@@ -382,12 +381,11 @@ final class UXMatrixTests: XCTestCase {
             .init(id: "preview-no-secret", spec: preview),
         ] + probes.map { id, state in
             .init(id: id, spec: preview, nodeLine: state.nodeLine(endpoint: inspected.endpointPreview),
-                  skipBackupNodeTitle: RestoreSheetSpec.skipBackupNodeTitle, skipByDefault: state.failed)
+                  failedNodeNote: state.failed ? RestoreSheetSpec.failedNodeNote : nil)
         } + [
             .init(id: "preview-duplicate", spec: preview,
                   nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
-                  duplicateNote: NodeSheetSpec.duplicateNote("已有账号"),
-                  skipBackupNodeTitle: RestoreSheetSpec.skipBackupNodeTitle, skipByDefault: false),
+                  duplicateNote: NodeSheetSpec.duplicateNote("已有账号")),
             .init(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
             .init(id: "failed-inspect", spec: .derive(phase: .failed("口令错误或备份文件已损坏", nil))),
             .init(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
@@ -400,9 +398,9 @@ final class UXMatrixTests: XCTestCase {
 
     func testRestoreMatrix() throws {
         try assertSheetMatrix("restore", title: "恢复备份", rows: restoreRows,
-                              headers: ["阶段", "主动作", "次动作", "取消", "节点行", "同 IP 提示", "重新绑定", "浏览器提示"]) {
+                              headers: ["阶段", "主动作", "次动作", "取消", "节点行", "同 IP 提示", "失效处理", "浏览器提示"]) {
             [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.nodeLine ?? "—",
-             $0.duplicateNote ?? "—", $0.skipByDefault.map { $0 ? "默认勾选" : "可勾选" } ?? "—", $0.spec.browserNote ?? "—"]
+             $0.duplicateNote ?? "—", $0.failedNodeNote != nil ? "恢复后重绑" : "—", $0.spec.browserNote ?? "—"]
         }
     }
 

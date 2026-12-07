@@ -455,11 +455,6 @@ final class UXSnapshotTests: XCTestCase {
                 return true
             }
             XCTAssertEqual(flow.skipBackupNode, !passes)
-            if !passes {
-                flow.skipBackupNode = false
-                XCTAssertFalse(flow.skipBackupNode, "The user can opt back into the backup node")
-                flow.skipBackupNode = true
-            }
             flow.displayName = passes ? "Valid Node" : "Invalid Node"
             let id = try XCTUnwrap(flow.accountID)
             XCTAssertEqual(id.rawValue, passes ? "valid-node" : "invalid-node")
@@ -760,6 +755,13 @@ final class UXSnapshotTests: XCTestCase {
         )
         XCTAssertTrue(buildScript.contains("vtool -set-build-version macos"), "build-app.sh must stamp actual macOS SDK version")
         XCTAssertTrue(buildScript.contains("otool -l"), "build-app.sh must verify LC_BUILD_VERSION sdk stamp")
+    }
+
+    func testSourceLintBackupRemovesManualNodeToggles() throws {
+        let backupSheets = try source("UI/BackupSheets.swift")
+        XCTAssertFalse(backupSheets.contains("包含节点凭据"))
+        XCTAssertFalse(backupSheets.contains("不使用备份中的节点"))
+        XCTAssertTrue(backupSheets.contains("RestoreSheetSpec.failedNodeNote"))
     }
 
     func testWorkspaceViewOwnsLiveToolbarAndTitles() throws {

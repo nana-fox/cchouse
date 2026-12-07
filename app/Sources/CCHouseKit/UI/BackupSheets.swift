@@ -20,7 +20,6 @@ struct ExportBackupSheet: View {
     @State private var confirmPassphrase = ""
     @State private var showPassphrase = false
     @State private var copiedPassphrase = false
-    @State private var includeProxySecret = true
     @State private var phase: Phase
     @State private var activeTask: Task<Void, Never>?
 
@@ -125,12 +124,6 @@ struct ExportBackupSheet: View {
                 }
             }
 
-            if hasExportableSecret {
-                Toggle("包含节点凭据", isOn: $includeProxySecret)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-            }
-
         case .working(let progress):
             Text(progress.label)
                 .font(.system(size: 13, weight: .medium))
@@ -204,7 +197,7 @@ struct ExportBackupSheet: View {
 
     private func startExport(to url: URL) {
         guard activeTask == nil, canStartExport else { return }
-        let includeSecret = hasExportableSecret && includeProxySecret
+        let includeSecret = hasExportableSecret
         let secretPassphrase = normalizedPassphrase
         let store = model.store
         phase = .working(.init(stage: .preparingVM))
@@ -326,9 +319,9 @@ struct RestoreBackupSheet {
             if let name = flow.duplicateAccountName {
                 NoteBox(tone: .amber, text: NodeSheetSpec.duplicateNote(name))
             }
-            Toggle(RestoreSheetSpec.skipBackupNodeTitle, isOn: $flow.skipBackupNode)
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
+            if flow.probeState.failed {
+                NoteBox(tone: .amber, text: RestoreSheetSpec.failedNodeNote)
+            }
         }
 
         if m.account.network == .hostDirect, !inspected.restoresFixedNode {
@@ -494,7 +487,6 @@ final class RestoreFlow: ObservableObject {
     @Published var claudeOnlyOverride = false
     @Published private(set) var phase: Phase
     @Published private(set) var probeState: ProbeState
-    @Published private var skipNodeOverride: Bool?
 
     private let probeNode: ProbeNode
     private var activeTask: Task<Void, Never>?
@@ -509,10 +501,7 @@ final class RestoreFlow: ObservableObject {
         self.probeNode = probeNode
     }
 
-    var skipBackupNode: Bool {
-        get { skipNodeOverride ?? probeState.failed }
-        set { skipNodeOverride = newValue }
-    }
+    var skipBackupNode: Bool { probeState.failed }
 
     var spec: RestoreSheetSpec {
         let pending: Bool
@@ -579,7 +568,6 @@ final class RestoreFlow: ObservableObject {
         )
         allowHostDirect = false
         claudeOnlyOverride = false
-        skipNodeOverride = nil
         showPreview(inspected)
     }
 
