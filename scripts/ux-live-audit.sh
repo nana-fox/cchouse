@@ -67,6 +67,8 @@ got_sha="$(/usr/bin/plutil -extract CCHGitCommit raw "$APP/Contents/Info.plist" 
 raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
 chmod 0700 "$raw_home"
 HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit-stage.XXXXXX")"
+chmod 0700 "$STAGE_DIR"
 LAUNCHED_PID=""
 
 kill_tracked_app() {
@@ -78,17 +80,13 @@ kill_tracked_app() {
 }
 
 cleanup() {
+  rm -rf "${STAGE_DIR:-}"
   if [ "$KEEP_OPEN" -eq 0 ]; then
     kill_tracked_app
     rm -rf "$HOME_DIR"
   fi
 }
 trap cleanup EXIT
-
-mkdir -p "$OUT_DIR"
-for f in "${expected[@]}"; do
-  rm -f "$OUT_DIR/$f"
-done
 
 python3 - "$HOME_DIR" "$ROOT" <<'PY'
 import hashlib, json, os, sys
@@ -391,10 +389,10 @@ SWIFT
 }
 
 # 1. Light mode main (cc01, 2+1 equal-height Bento grid)
-wait_and_capture "$OUT_DIR/01-main-light.png" main light cc01 overview
+wait_and_capture "$STAGE_DIR/01-main-light.png" main light cc01 overview
 
 # 2. Zoomed top-left seam & full top toolbar strip
-swift - "$OUT_DIR/01-main-light.png" "$OUT_DIR/02-toolbar-seam-2x.png" <<'SWIFT'
+swift - "$STAGE_DIR/01-main-light.png" "$STAGE_DIR/02-toolbar-seam-2x.png" <<'SWIFT'
 import Cocoa
 let src = CommandLine.arguments[1], dst = CommandLine.arguments[2]
 guard let img = NSImage(contentsOfFile: src),
@@ -406,25 +404,30 @@ try data.write(to: URL(fileURLWithPath: dst))
 SWIFT
 
 # 3. Native ... Menu window (direct window capture, unclipped, zero desktop pixels)
-wait_and_capture "$OUT_DIR/03-menu-open.png" menu light cc01 overview
+wait_and_capture "$STAGE_DIR/03-menu-open.png" menu light cc01 overview
 
 # 4. New Account sheet
-wait_and_capture "$OUT_DIR/04-sheet-new-account.png" sheet light cc01 overview newAccount
+wait_and_capture "$STAGE_DIR/04-sheet-new-account.png" sheet light cc01 overview newAccount
 
 # 5. Preferences sheet
-wait_and_capture "$OUT_DIR/05-sheet-preferences.png" sheet light cc01 overview preferences
+wait_and_capture "$STAGE_DIR/05-sheet-preferences.png" sheet light cc01 overview preferences
 
 # 6. Stopped Browser state
-wait_and_capture "$OUT_DIR/06-stopped-browser.png" main light work-jp browser
+wait_and_capture "$STAGE_DIR/06-stopped-browser.png" main light work-jp browser
 
 # 7. Stopped Terminal state
-wait_and_capture "$OUT_DIR/07-stopped-terminal.png" main light work-jp terminal
+wait_and_capture "$STAGE_DIR/07-stopped-terminal.png" main light work-jp terminal
 
 # 8. Dark mode main (cc01, 2+1 equal-height Bento grid)
-wait_and_capture "$OUT_DIR/08-main-dark.png" main dark cc01 overview
+wait_and_capture "$STAGE_DIR/08-main-dark.png" main dark cc01 overview
 
 for f in "${expected[@]}"; do
-  [ -s "$OUT_DIR/$f" ] || { echo "ux-live-audit: missing or empty $OUT_DIR/$f" >&2; exit 1; }
+  [ -s "$STAGE_DIR/$f" ] || { echo "ux-live-audit: missing or empty $STAGE_DIR/$f" >&2; exit 1; }
+done
+
+mkdir -p "$OUT_DIR"
+for f in "${expected[@]}"; do
+  mv -f "$STAGE_DIR/$f" "$OUT_DIR/$f"
 done
 
 if [ "$KEEP_OPEN" -eq 1 ]; then
