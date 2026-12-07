@@ -18,7 +18,7 @@ struct AccountEntrySpec: Encodable {
 }
 
 struct RestoreSheetSpec: Encodable {
-    static let skipBackupNodeTitle = "不使用备份中的节点（恢复后重新绑定）"
+    static let failedNodeNote = "备份节点不可用，恢复后需重新绑定节点。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false

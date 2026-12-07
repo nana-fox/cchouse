@@ -127,7 +127,7 @@ SHOTS = [
      "check": ["显示安全标签、地区、延迟以及备份元信息", "账号 ID 从名称派生"]},
     {"shot": "restore-preview-failed", "label": "恢复备份 · 节点检测失败", "group": "弹窗",
      "matrix": "restore", "match": {"id": "preview-failed"},
-     "check": ["显示简洁失败原因", "默认勾选恢复后重新绑定"]},
+     "check": ["显示简洁失败原因", "提示备份节点不可用，恢复后自动进入待绑定状态"]},
     {"shot": "restore-done-pending", "label": "恢复备份 · 等待绑定节点", "group": "弹窗",
      "matrix": "restore", "match": {"id": "done-pending"},
      "check": ["绑定节点直达绑定向导", "浏览器登录态已恢复时显示站点验证提醒"]},

@@ -29,8 +29,6 @@
   {
     "id" : "preview-checking",
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测中…",
-    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
-    "skipByDefault" : false,
     "spec" : {
       "canGoToNew" : false,
       "hasCancel" : false,
@@ -42,8 +40,6 @@
   {
     "id" : "preview-ok",
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
-    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
-    "skipByDefault" : false,
     "spec" : {
       "canGoToNew" : false,
       "hasCancel" : false,
@@ -53,10 +49,9 @@
     }
   },
   {
+    "failedNodeNote" : "备份节点不可用，恢复后需重新绑定节点。",
     "id" : "preview-failed",
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：节点认证失败",
-    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
-    "skipByDefault" : true,
     "spec" : {
       "canGoToNew" : false,
       "hasCancel" : false,
@@ -69,8 +64,6 @@
     "duplicateNote" : "与「已有账号」IP 相同",
     "id" : "preview-duplicate",
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
-    "skipBackupNodeTitle" : "不使用备份中的节点（恢复后重新绑定）",
-    "skipByDefault" : false,
     "spec" : {
       "canGoToNew" : false,
       "hasCancel" : false,
