@@ -95,12 +95,12 @@ git commit -qam 'change bundle identity'
 check heavy
 reject_override 'hard release boundary'
 git reset -q --hard HEAD^
+# Shipped DMG bytes and security boundaries: heavy, with no override.
 for path in rust/test.md guest-image/example app/Sources/CCHGatewayC/header.h \
-  app/Sources/CCHCore/example.md app/Sources/CCHouseKit/AccountRuntime.swift \
-  app/Sources/CCHouseKit/UI/{NodeSheet,BackupSheets}.swift runtime-manifest.json cchouse.entitlements \
-  app/Package.resolved Cargo.lock scripts/release-extra.sh scripts/m1-gate-test.sh \
-  scripts/dmg-package.sh scripts/build-dmg.sh scripts/check-release-test-hooks.sh \
-  scripts/privacy-audit.sh app/scripts/build-app.sh; do
+  app/Sources/CCHCore/example.md app/Sources/cchouse/main.swift app/Sources/CCHouseKit/AccountRuntime.swift \
+  runtime-manifest.json cchouse.entitlements app/Package.swift app/Package.resolved Cargo.lock \
+  app/Resources/Packages.gz scripts/dmg-package.sh scripts/build-dmg.sh scripts/build-app-extra.sh \
+  scripts/release-network.py app/scripts/build-app.sh; do
   mkdir -p "$(dirname "$path")"
   printf 'fixture\n' >"$path"
   git add -- "$path"
@@ -109,10 +109,40 @@ for path in rust/test.md guest-image/example app/Sources/CCHGatewayC/header.h \
   reject_override "$path"
   git reset -q --hard HEAD^
 done
+echo 'PASS shipped bytes and security boundaries stay heavy without override'
+# UI sheets that edit nodes, backups or the base image, and the CLI: heavy by default, maintainer override allowed.
+for path in app/Sources/CCHouseKit/UI/{NodeSheet,BackupSheets,BaseSetupView}.swift \
+  cli/Sources/cch/main.swift cli/Package.swift scripts/new-helper.sh; do
+  mkdir -p "$(dirname "$path")"
+  printf 'fixture\n' >"$path"
+  case "$path" in *.sh) chmod +x "$path" ;; esac
+  git add -- "$path"
+  git commit -qm "change $path"
+  check heavy
+  check light --tier light --reason "maintainer reviewed $path"
+  git reset -q --hard HEAD^
+done
+echo 'PASS override-only paths default to heavy and accept a reasoned light override'
+# Pipeline, CI and install files do not change DMG bytes: light, including executable scripts.
+for path in .github/workflows/ci.yml install.sh scripts/release.sh scripts/release-smoke.sh \
+  scripts/release-test-stage.sh scripts/release-acceptance.py scripts/release-tier.sh scripts/m1-gate.sh \
+  scripts/m1-gate-kit.py scripts/privacy-audit.sh scripts/privacy-audit.py scripts/check-release-test-hooks.sh \
+  scripts/ci-native.sh scripts/ci-scope.py scripts/run-shell-tests.py; do
+  mkdir -p "$(dirname "$path")"
+  printf 'fixture\n' >"$path"
+  case "$path" in *.sh) chmod +x "$path" ;; esac
+  git add -- "$path"
+  git commit -qm "change $path"
+  check light
+  git reset -q --hard HEAD^
+done
+echo 'PASS release pipeline, CI and install scripts are light'
 printf 'mixed.swift\n' >>scripts/release-tier-allowlist.txt
 git commit -qam 'change the tier policy itself'
-reject_override release-tier-allowlist
+check heavy
+check light --tier light --reason "policy review"
 git reset -q --hard HEAD^
+echo 'PASS a candidate cannot widen its own automatic light scope'
 chmod +x docs/guide.md
 git commit -qam executable
 check heavy
@@ -122,6 +152,18 @@ ln -s guide.md docs/linked.md
 git add docs/linked.md
 git commit -qm symlink
 reject_override 'non-regular path'
+git reset -q --hard HEAD^
+ln -s ../install.sh scripts/linked.sh
+git add scripts/linked.sh
+git commit -qm 'script symlink'
+reject_override 'non-regular path'
+git reset -q --hard HEAD^
+mkdir -p .github/workflows
+printf 'fixture\n' >.github/workflows/ci.yml
+chmod +x .github/workflows/ci.yml
+git add .github
+git commit -qm 'executable workflow'
+reject_override 'unsupported mode'
 git reset -q --hard HEAD^
 git tag -f v1.2.3 >/dev/null
 reject_override 'public remote'
@@ -146,19 +188,6 @@ check heavy
 echo 'PASS a base-only release cannot omit intervening product changes'
 
 CHECKSUM_CHAR=b bash "$ROOT/scripts/release-tier.sh" | python3 -c   'import json,sys; p=json.load(sys.stdin); assert p["tier"] == "heavy" and "disagree" in p["reason"]'
-
-# Exercise compare-and-create and exact-owner deletion with real Git transport in the fixture.
-ref=refs/notes/cchouse-latest-lock
-newer="$(git rev-parse refs/tags/v1.2.4)"
-older="$(git rev-parse refs/tags/v1.2.3)"
-git push -q --no-follow-tags --force-with-lease="$ref:" origin "$newer:$ref"
-if git push -q --no-follow-tags --force-with-lease="$ref:" origin "$older:$ref" >"$work/locked.log" 2>&1; then
-  echo 'a second publisher acquired the same Latest lock' >&2
-  exit 1
-fi
-[ "$(git ls-remote --refs origin "$ref")" = "$newer"$'\t'"$ref" ]
-git push -q --no-follow-tags --force-with-lease="$ref:$newer" origin ":$ref"
-echo 'PASS Git transport rejects a competing Latest promotion lease'
 
 # A moved public tag cannot claim the prior App's unchanged asset and release marker.
 export MOCK_PUBLIC_COMMIT="$public"

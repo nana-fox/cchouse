@@ -28,17 +28,15 @@ def command(*argv):
     return subprocess.check_output(argv, timeout=30, stderr=subprocess.DEVNULL)
 
 
+# Paths that change the shipped DMG bytes or a security boundary. No maintainer override.
 HARD_PATHS = (
     "rust/*", "guest-image/*", "app/Sources/CCHCore/*", "app/Sources/CCHGateway*",
-    "app/Sources/cchouse/*", "app/Sources/CCHouseKit/UI/NodeSheet.swift",
-    "app/Sources/CCHouseKit/UI/BackupSheets.swift", "app/scripts/*", "cli/Sources/*",
-    "cli/scripts/*", "app/Package.swift", "cli/Package.swift", "app/Resources/Packages.gz",
-    ".github/workflows/*", "scripts/release*", "scripts/dmg-package*", "scripts/build-dmg*",
-    "scripts/build-app*", "scripts/check-release-test-hooks*",
-    "scripts/privacy-audit*", "scripts/m1-gate*", "scripts/ci-native.sh", "install.sh",
+    "app/Sources/cchouse/*", "app/Package.swift", "app/Resources/Packages.gz", "app/scripts/*",
+    "scripts/dmg-package*", "scripts/build-dmg*", "scripts/build-app*", "scripts/release-network.py",
 )
 HARD_NAMES = {"runtime-manifest.json", "cchouse.entitlements", "Package.resolved", "Cargo.lock"}
 INFO_PLIST = "app/Resources/Info.plist"
+ALLOWLIST = "scripts/release-tier-allowlist.txt"
 
 
 class UniquePlistDict(dict):
@@ -124,18 +122,20 @@ def classify():
     fields = raw.split(b"\0")[:-1]
     if not fields:
         return "no changed paths since the public release"
-    allowlist = "scripts/release-tier-allowlist.txt"
     paths = [path.decode() for path in fields[1::2]]
     for metadata, path in zip(fields[::2], paths):
         if hard_path(path, base, head):
             return f"hard release boundary: {path!r}"
         old, new = metadata[1:].split()[:2]
         modes = {old, new} - {b"000000"}
-        if modes != {b"100644"} and not (modes == {b"100755"} and path.startswith("scripts/tests/")):
+        executable = path.startswith("scripts/") or path == "install.sh"
+        if modes != {b"100644"} and not (modes == {b"100755"} and executable):
             return f"non-regular path or unsupported mode in the diff: {path!r}"
-    allowed = [line for line in command("git", "show", f"{head}:{allowlist}").decode().splitlines()
+    allowed = [line for line in command("git", "show", f"{head}:{ALLOWLIST}").decode().splitlines()
                if line and not line.startswith("#")]
-    outside = [path for path in paths if not any(fnmatchcase(path, rule) for rule in allowed)]
+    # A candidate cannot widen its own automatic light scope; a policy edit needs an explicit tier.
+    outside = [path for path in paths
+               if path == ALLOWLIST or not any(fnmatchcase(path, rule) for rule in allowed)]
     if args.tier == "heavy":
         return "operator required heavy"
     if args.tier == "light":

@@ -8,45 +8,55 @@
 
 正式发版由总控按 GitHub Milestone 攒批统一收口：允许在合入前由总控统一提一个薄封板 PR（仅改 `app/Resources/Info.plist` 版本号，配合 CI `version-bump` 快速通道），待 `main` 的 `push` CI 全绿后，在独立的 `release/vX.Y.Z` worktree 里后台跑下文的 `scripts/release.sh`，不占用日常开发的工作区。门禁与验收一项不减。
 
-`scripts/release-tier.sh` 比较最近一次交付 arm64 App 的公开 Release 与候选提交。白名单上已有的纯文档、测试、展示资源或纯 UI 界面文件可走 light。可用 `--tier heavy` 升档。
+`scripts/release-tier.sh` 比较最近一次交付 arm64 App 的公开 Release 与候选提交，判定 light 或 heavy。可用 `--tier heavy` 升档。
 
 基线取与远端一致的注释 tag 所指提交，同时核对已发布 DMG 的摘要与 `SHA256SUMS`。发布说明或标签中的提交 marker 可选，存在时须与 tag 一致。
 
-- 变动全部匹配路径规则时自动走 light。新增和删除的普通文件也按路径判断。App 的 `Info.plist` 仅限版本键变化。 [light 白名单](../../scripts/release-tier-allowlist.txt)
-- 白名单外的变动默认走 heavy。维护者确认变动未触及硬底线后，可传 `--tier light --reason "理由"`，理由写入本地 `release-acceptance.json`。
-- 触及网络、VM、存储、凭据、运行环境清单、依赖锁文件或发布门禁等硬底线时强制 heavy。基线无法核验时也强制 heavy。
+- 变动全部匹配 [light 白名单](../../scripts/release-tier-allowlist.txt) 时自动走 light。白名单含纯文档、测试、展示资源、纯 UI 界面文件，以及不改变 DMG 字节的 CI、发布门禁、审计与 `install.sh` 脚本。新增和删除的普通文件也按路径判断，`scripts/` 与 `install.sh` 允许可执行权限。App 的 `Info.plist` 仅限版本键变化。改动白名单本身不会自动走 light。
+- 白名单外的变动默认走 heavy，例如节点、备份与底包设置弹窗和 `cli/`。维护者确认变动未触及硬底线后，可传 `--tier light --reason "理由"`，理由写入本地 `release-acceptance.json`。
+- 改变交付字节或安全边界的路径强制 heavy，不可覆盖：`rust/`、`guest-image/`、`CCHCore`、`CCHGateway*`、`app/Sources/cchouse/`、非 UI 的 `CCHouseKit`、`app/Package.swift` 与各类锁文件、`runtime-manifest.json`、`cchouse.entitlements`、`Packages.gz`、`app/scripts/`、打包签名公证脚本，以及非版本号的 `Info.plist` 变更。符号链接、意外的文件权限或无法核验的基线也强制 heavy。
 
-| 档位 | 验收 | 预计耗时 |
-| --- | --- | --- |
-| light | 从最终 DMG 启动真实 App，验证空目录冷启与布局 2 拒启 | 取决于组件下载速度 |
-| heavy | 运行上述实测，加实体 Mac 的三网络模式 L2 | 取决于组件下载与 L2 用时 |
+| 档位 | 最终 DMG 实启 | 实机 L2 | Swift 构建 | 预计耗时 |
+| --- | --- | --- | --- | --- |
+| light | `layout-only`：签名公证后的 App 启动并拒绝布局 2 目录，约 5–10 秒；加 `--with-smoke` 改跑 `full` | 不要求 | 增量，加 `--clean` 全量清理 | 约 5 分钟 |
+| heavy | `full`：无缓存空目录真冷启，校验系统盘与 Claude Code 摘要，再验布局 2 拒启 | 实体 Mac 三网络模式 L2 | 全量清理 | 取决于组件下载与 L2 用时 |
 
-验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
+验收记录绑定最终 DMG SHA-256、App 与 guestd 提交及内置 `runtime-manifest.json` 的 `disk_id`。`release-smoke.json` 记录 `mode`；heavy 只接受 `full`，light 接受 `layout-only` 或 `full`。大版本或架构大改时按需抽查代码盲审和陌生人演练，演练从最终 DMG 和用户 README 起步。发版前核对 [用户 README](../../README.md)、[英文 README](../../README.en.md)、`docs/screenshots/` 与官方网站，确保截图与文案已覆盖本版本全部用户可见变更。网络或节点改动另跑真实节点 L1。
 
 ## 启动与提交证据
 
-配置 Developer ID `CODESIGN_IDENTITY` 和钥匙串 `NOTARY_PROFILE`，准备版本 `VERSION`、发布说明 `NOTES` 和新的输出目录 `OUT`。发版前通过薄封板 PR 仅更新 `app/Resources/Info.plist` 版本号并合入 `main`。开发演练用 `--dry-run`。构建需要当前 Rust 工具链装有 `aarch64-unknown-linux-musl` target 与 `rust-lld`。
+配置 Developer ID `CODESIGN_IDENTITY` 和钥匙串 `NOTARY_PROFILE`，准备版本 `VERSION`、发布说明 `NOTES` 和新的输出目录 `OUT`。两个档位都先通过薄封板 PR 仅把 `app/Resources/Info.plist` 版本号改为 `VERSION` 并合入 `main`；脚本要求 `CFBundleShortVersionString` 等于 `VERSION`，不再在构建时注入版本。开发演练用 `--dry-run`。构建需要当前 Rust 工具链装有 `aarch64-unknown-linux-musl` target 与 `rust-lld`。
 
-两个档位的正式发布均要求候选等于 `origin/main`，且同一 SHA 的 GitHub `push` CI 已全量通过。发布脚本清理本地 Swift 构建产物并复用 CI 测试结果。需要再跑本地测试时传 `--run-tests`，`--dry-run` 默认执行测试。正式 DMG 仍需签名、公证、成品与发布说明隐私审计，以及对成品运行自动首启和布局 2 拒启 smoke。
+两个档位的正式发布都要求干净工作区、候选等于 `origin/main`、同一 SHA 的 GitHub `push` CI 已全量通过，并对工作区、发布说明和 DMG 内 App 各跑一次隐私审计。脚本复用 CI 测试结果，需要再跑本地测试时传 `--run-tests`，`--dry-run` 默认执行测试。宿主与客机 Rust 每次都在私有目录并行全新编译，任一失败立即中止另一个。正式 DMG 须通过 Developer ID 签名与 `-R` 要求校验、Apple 公证、`stapler` 与 `spctl`，并核对 plist 版本、提交、bundle id、`runtime-manifest.json` 与 guestd。
+
+light：
+
+```bash
+scripts/release.sh "$VERSION" --publish --notes-file "$NOTES" --out "$OUT"
+```
+
+heavy：
 
 ```bash
 evidence="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-release-evidence.XXXXXX")"
 scripts/release.sh "$VERSION" --publish --wait-for-m1 --m1-evidence "$evidence" --notes-file "$NOTES" --out "$OUT"
 ```
 
-两个档位都在发布机生成 `release-smoke.json`。`release-smoke.sh` 默认在 `~/Library/Caches/cchouse-gate/downloads`（`0700`）复用或自动创建经清单摘要校验的 downloads 缓存（APFS 克隆，日志区分缓存命中与空目录冷启；需纯冷启校验空目录布局初始化时传 `CCH_RELEASE_DL_CACHE=off`）。heavy 在公证通过后即生成候选 `DMG` 和证据子目录 `ROUND`，并在启动 smoke 前打印 `Candidate`、`SHA-256` 与 `Evidence dir`；因为 smoke 会以私有只读克隆挂载候选 DMG，可在见到 `Evidence dir` 后立即在同提交的另一台或本机隔离终端并行启动下文 `m1-gate.sh L2`（无需等 smoke 结束）。若跨机器，先将本轮 `round.json` 放入权限为 0700 的证据目录。保留 `m1-result.json`、`m1-result.md` 的修改时间传回发布机。
+heavy 在公证通过后打印 `Candidate`、`SHA-256` 与证据子目录 `Evidence dir`（下称 `ROUND`），随后在本机跑 `full` smoke。L2 可在另一台 Mac 上立即并行启动；在同一台 Mac 上，同一 DMG 不能同时挂载两次，可等 smoke 结束，或先用 `cp -c "$DMG" "$ROUND/candidate.dmg"` 克隆一份再指向克隆：
 
 ```bash
 CCH_GATE_DMG="$DMG" CCH_GATE_NODES="$NODES" \
   CCH_GATE_REPORT_DIR="$ROUND" scripts/m1-gate.sh L2
 ```
 
-`NODES` 是私有节点文件。L2 从隔离数据目录验证固定节点、离线、本机网络的出口和隔离。默认复用 `~/Library/Caches/cchouse-gate/base/<disk_id>/` 下的公共盘。缓存缺失或校验失败时重新执行宿主首启准备，通过清单与 raw、EFI SHA-256 校验后才写入缓存。也可用 `CCH_GATE_BASE` 显式指定已匹配清单的公共盘目录，或用 `CCH_GATE_DL_CACHE` 提供已下载的 `downloads/` 目录。L2 拒绝使用 cchouse 用户数据目录。
+`NODES` 是私有节点文件。L2 从隔离数据目录验证固定节点、离线、本机网络的出口和隔离。默认复用 `~/Library/Caches/cchouse-gate/base/<disk_id>/` 下的公共盘。缓存缺失或校验失败时重新执行宿主首启准备，通过清单与 raw、EFI SHA-256 校验后才写入缓存。也可用 `CCH_GATE_BASE` 显式指定已匹配清单的公共盘目录，或用 `CCH_GATE_DL_CACHE` 提供已下载的 `downloads/` 目录。L2 拒绝使用 cchouse 用户数据目录。跨机器时把 `m1-result.json`（权限 0600）与 `m1-result.md` 传回发布机的 `ROUND`。
 
-发布机收到通过校验的 L2 回执后自动续跑，默认等待 3600 秒，可用 `--evidence-timeout` 调整。公开附件只有 DMG 和 SHA256SUMS。其余材料留在私有目录。
+发布机等待 `m1-result.json`：其 DMG 摘要、App 提交、运行环境须与候选一致，且 `verdict` 为 `PASS`、失败与阻塞均为 0。默认等待 3600 秒，可用 `--evidence-timeout` 调整。
+
+通过验收后脚本推送注释 tag，创建只含 DMG 与 `SHA256SUMS` 的草稿，核对 GitHub 计算的附件 SHA-256 与发布说明回读，确认候选版本仍新于当前 Latest 后再公开。其余材料留在私有目录。
 
 ## 中断恢复
 
-- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或回读中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
+- 保留 `OUT` 和本轮证据目录。回执迟到、GitHub 上传或核对中断时，从原候选提交运行 `scripts/release.sh "$VERSION" --resume --out "$OUT"`。未公开且仍归属本次的 tag 与草稿会先对账、回滚，再用原 DMG 继续。操作中止用同样参数换成 `--abort`，清理可确认归属的远端状态并保留本地产物。
 - 如果公证提交结果不明，按日志中的上传文件名和候选 SHA-256 查 `notarytool history`，拿到 ID 后用 `notarytool info` 对账。此时尚未生成可续跑的已验证候选，重传由操作者决定。
 - 清理演练目录和挂载。各轮的阶段耗时写入私有输出目录的 `release.log`。
