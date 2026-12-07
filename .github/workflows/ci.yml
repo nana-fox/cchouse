@@ -7,6 +7,7 @@ name: CI
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   # A newer PR run can supersede an older one. Every main push gets its own group.
@@ -36,104 +37,10 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
-        run: |
-          python3 -I - <<'PY' >>"$GITHUB_OUTPUT"
-          import os
-          import plistlib
-          import re
-          import subprocess
-          from pathlib import PurePosixPath
-          from xml.parsers.expat import ExpatError
-
-          INFO_PLIST = "app/Resources/Info.plist"
-          RELEASE_BUNDLE_ID = "com.cchouse.app"
-          HEX40 = re.compile(r"^[a-f0-9]{40}$")
-          VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?$")
-          BUILD_RE = re.compile(r"^[1-9][0-9]*$")
-
-          class UniquePlistDict(dict):
-              def __setitem__(self, key, value):
-                  if key in self:
-                      raise ValueError("duplicate plist key")
-                  super().__setitem__(key, value)
-
-          def version_only(base, head):
-              try:
-                  def nonversion_fields(revision):
-                      raw = subprocess.check_output(
-                          ["git", "show", f"{revision}:{INFO_PLIST}"],
-                          stderr=subprocess.DEVNULL,
-                          timeout=30,
-                      )
-                      fields = plistlib.loads(raw, dict_type=UniquePlistDict)
-                      if fields.get("CFBundleIdentifier") != RELEASE_BUNDLE_ID:
-                          raise ValueError("unexpected bundle identifier")
-                      short_ver = fields.pop("CFBundleShortVersionString", None)
-                      build_ver = fields.pop("CFBundleVersion", None)
-                      if not isinstance(short_ver, str) or not VERSION_RE.fullmatch(short_ver):
-                          raise ValueError("invalid CFBundleShortVersionString")
-                      if not isinstance(build_ver, str) or not BUILD_RE.fullmatch(build_ver):
-                          raise ValueError("invalid CFBundleVersion")
-                      return plistlib.dumps(fields, fmt=plistlib.FMT_BINARY)
-
-                  return nonversion_fields(base) == nonversion_fields(head)
-              except (ValueError, KeyError, AttributeError, TypeError, ExpatError,
-                      plistlib.InvalidFileException, subprocess.SubprocessError):
-                  return False
-
-          def scope():
-              event_name = os.environ.get("EVENT_NAME", "")
-              try:
-                  if event_name == "pull_request":
-                      pr_base = os.environ.get("PR_BASE", "")
-                      pr_head = os.environ.get("PR_HEAD", "")
-                      if not (HEX40.fullmatch(pr_base) and HEX40.fullmatch(pr_head)):
-                          return "full"
-                      bases = subprocess.check_output(["git", "merge-base", "--all", pr_base, pr_head]).splitlines()
-                      if len(bases) != 1:
-                          return "full"
-                      base, head = bases[0].decode(), pr_head
-                  elif event_name == "push":
-                      base = os.environ.get("PUSH_BEFORE", "")
-                      head = os.environ.get("PUSH_AFTER", "")
-                      if not (HEX40.fullmatch(base) and HEX40.fullmatch(head)) or base == "0" * 40:
-                          return "full"
-                      subprocess.check_call(["git", "merge-base", "--is-ancestor", base, head], stderr=subprocess.DEVNULL)
-                  else:
-                      return "full"
-
-                  raw = subprocess.check_output(
-                      ["git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-                       "--raw", "-z", base, head, "--"]
-                  )
-                  fields = raw.split(b"\0")[:-1]
-                  if not fields or any(
-                      set(metadata.split()[:2]) - {b":000000", b":100644", b"000000", b"100644"}
-                      for metadata in fields[::2]
-                  ):
-                      return "full"
-                  paths = [path.decode() for path in fields[1::2]]
-              except (OSError, ValueError, subprocess.SubprocessError):
-                  return "full"
-
-              def is_doc(path):
-                  return (not PurePosixPath(path).name.startswith("README")
-                          and not path.startswith("docs/ux/")
-                          and (path.startswith("docs/") and path.endswith((".md", ".html", ".png"))
-                               or "/" not in path and path.endswith(".md")))
-
-              if all(map(is_doc, paths)):
-                  return "docs"
-              if INFO_PLIST in paths and all(path == INFO_PLIST or is_doc(path) for path in paths) and version_only(base, head):
-                  return "version-bump"
-              if event_name == "pull_request" and all(path.endswith(".swift") and path.startswith(
-                  ("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/")
-              ) for path in paths):
-                  return "swift"
-              return "full"
-
-          print(f"kind={scope()}")
-          PY
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: python3 -I "${GITHUB_WORKSPACE:-$PWD}/scripts/ci-scope.py" >>"$GITHUB_OUTPUT"
       - name: Print release tier for the PR candidate
         if: github.event_name == 'pull_request'
         env:

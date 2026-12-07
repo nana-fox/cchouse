@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Run cchouse shell test suites in parallel with deterministic output ordering."""
+"""Run cchouse shell test suites in parallel while isolating shared M1 gate cleanups."""
+
+from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 
 HEAVY_TESTS = {
     "test-release.sh": 0,
-    "test-install-sh.sh": 1,
+    "test-install-sh.sh": 2,
 }
+M1_GATE_MARKERS = ("m1-gate.sh", "m1-gate-kit.py", "cch-m1-gate")
 
 
 def worker_count() -> int:
@@ -28,9 +32,35 @@ def worker_count() -> int:
     return max(2, min(cpus, 4))
 
 
-def schedule_order(path: str) -> tuple[int, str]:
+def is_m1_gate_test(path: str) -> bool:
     name = Path(path).name
-    return (HEAVY_TESTS.get(name, 2), path)
+    if name.startswith("test-m1-gate-") or name == "test-release-base-cache.sh":
+        return True
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return any(marker in text for marker in M1_GATE_MARKERS)
+
+
+def build_lanes(paths: list[str]) -> list[list[str]]:
+    """Group scripts sharing /tmp/cch-m1-gate.* cleanup scope into one serial lane."""
+    m1_lane: list[str] = []
+    standalone: list[str] = []
+    for path in sorted(paths):
+        if is_m1_gate_test(path):
+            m1_lane.append(path)
+        else:
+            standalone.append(path)
+
+    lanes: list[tuple[int, str, list[str]]] = []
+    for path in standalone:
+        priority = HEAVY_TESTS.get(Path(path).name, 3)
+        lanes.append((priority, path, [path]))
+    if m1_lane:
+        lanes.append((1, m1_lane[0], m1_lane))
+    lanes.sort(key=lambda item: (item[0], item[1]))
+    return [lane for _, _, lane in lanes]
 
 
 def run_script(path: str) -> tuple[str, int, float, str]:
@@ -46,6 +76,19 @@ def run_script(path: str) -> tuple[str, int, float, str]:
     return path, proc.returncode, elapsed, proc.stdout
 
 
+def run_lane(lane: list[str], print_lock: threading.Lock) -> list[tuple[str, int, float]]:
+    results: list[tuple[str, int, float]] = []
+    for path in lane:
+        _, code, elapsed, output = run_script(path)
+        results.append((path, code, elapsed))
+        status = "PASS" if code == 0 else f"FAIL({code})"
+        with print_lock:
+            print(f"=== {status} {path} ({elapsed:.1f}s) ===", flush=True)
+            if output:
+                print(output, end="" if output.endswith("\n") else "\n", flush=True)
+    return results
+
+
 def main(argv: list[str]) -> int:
     paths = [arg for arg in argv if arg]
     if not paths:
@@ -58,30 +101,31 @@ def main(argv: list[str]) -> int:
             print(f"missing test script: {path}", file=sys.stderr)
         return 2
 
-    ordered = sorted(paths, key=schedule_order)
-    jobs = min(worker_count(), len(ordered))
-    print(f"Running {len(ordered)} shell test(s) across {jobs} worker(s)", flush=True)
+    lanes = build_lanes(paths)
+    jobs = min(worker_count(), len(lanes))
+    m1_count = sum(len(lane) for lane in lanes if len(lane) > 1 or is_m1_gate_test(lane[0]))
+    print(
+        f"Running {len(paths)} shell test(s) across {jobs} worker(s) "
+        f"({m1_count} M1-gate cleanup test(s) serialized)",
+        flush=True,
+    )
 
-    results: list[tuple[str, int, float, str]] = []
+    all_results: list[tuple[str, int, float]] = []
+    print_lock = threading.Lock()
     started_all = time.monotonic()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(run_script, path): path for path in ordered}
+        futures = [pool.submit(run_lane, lane, print_lock) for lane in lanes]
         for future in as_completed(futures):
-            path, code, elapsed, output = future.result()
-            results.append((path, code, elapsed, output))
-            status = "PASS" if code == 0 else f"FAIL({code})"
-            print(f"=== {status} {path} ({elapsed:.1f}s) ===", flush=True)
-            if output:
-                print(output, end="" if output.endswith("\n") else "\n", flush=True)
+            all_results.extend(future.result())
 
-    failed = [item for item in results if item[1] != 0]
+    failed = [item for item in all_results if item[1] != 0]
     total_elapsed = time.monotonic() - started_all
     print(
-        f"Summary: {len(results) - len(failed)}/{len(results)} passed in {total_elapsed:.1f}s",
+        f"Summary: {len(all_results) - len(failed)}/{len(all_results)} passed in {total_elapsed:.1f}s",
         flush=True,
     )
     if failed:
-        for path, code, elapsed, _ in sorted(failed):
+        for path, code, elapsed in sorted(failed):
             print(f"FAILED: {path} (exit {code}, {elapsed:.1f}s)", file=sys.stderr)
         return 1
     return 0
