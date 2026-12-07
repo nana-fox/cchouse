@@ -101,7 +101,18 @@ flowchart TD
 
 ### 概览 Claude 卡片
 
-Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue #161）。离线或待绑定节点时一律只显示「绑定节点后可登录」（13.5pt `ink2`），无按钮。其后 Claude Code 已登录显示邮箱（16pt semibold，缺省「已登录」）、套餐胶囊、5h/7d 额度与更新时间；已关机（含停机后仍缓存着浏览器会话）显示「已关机」与主按钮「登录」（兼作启动）。运行中：读取中为「正在读取…」或错误；仅浏览器有未过期 `claude.ai` 会话时显示「已在浏览器登录」（16pt semibold `ink`），无胶囊、额度、时间戳和按钮，纯状态展示、不催授权，也不触发登录等待回终端；均未登录为「未登录」（13.5pt `ink2`）与主按钮「登录」。启动/关机过渡沿用「已关机」。[状态矩阵](matrix/claude-card.md) · [浏览器会话快照](shots/overview-browser-session.png)
+Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue #161）。离线或待绑定节点时一律只显示「绑定节点后可登录」（13.5pt `ink2`），无按钮。其后 Claude Code 已登录显示邮箱（16pt semibold，缺省「已登录」）、套餐胶囊、5h/7d 额度与更新时间；已关机（含停机后仍缓存着浏览器会话）显示「已关机」与主按钮「登录」（兼作启动）。运行中：读取中为「正在读取…」或错误；均未登录为「未登录」（13.5pt `ink2`）与主按钮「登录」。启动/关机过渡沿用「已关机」。
+
+仅浏览器有未过期 `claude.ai` 会话（`!loggedIn && browserLoggedIn`）时为浏览器登录态，客机离线只读核验得到的邮箱/档位（Issue #169，见 [guest-vsock §2.1](../contracts/guest-vsock.md)）按以下 4 个子状态展示；主行一律 `compact ? 15.5 : 16` pt semibold `ink`、单行；所有子状态都**无额度条、无时间戳、无任何按钮**，纯状态展示、不催授权，也不触发登录等待回终端：
+
+| 子状态 | 右上角（与「刚刚更新」同位，11.5pt `ink3`） | 主行 | 档位胶囊（11pt semibold `ink2` + `Capsule().fill(planBadge)`） |
+|---|---|---|---|
+| 有邮箱 + 有档位 | 「已在浏览器登录」 | 邮箱（中间省略） | 有；窄宽度下胶囊保持完整（`layoutPriority(1)`），只截断邮箱 |
+| 只有邮箱 | 「已在浏览器登录」 | 邮箱（中间省略） | 无 |
+| 只有档位 | 留空 | 「已在浏览器登录」 | 有 |
+| 均无（旧客机、IndexedDB 未落盘/压实中、前端结构变化等降级） | 留空 | 「已在浏览器登录」（同 #161） | 无 |
+
+档位只显示白名单 `Free` / `Pro` / `Max` / `Max 5x` / `Max 20x` / `Team` / `Enterprise`：`Free` 与其余档位一样显示为胶囊；未知或无法核验的档位一律省略，绝不默认显示 `Free`。[状态矩阵](matrix/claude-card.md) · [浏览器会话快照](shots/overview-browser-session.png) · [子状态快照](shots/claude-card-browser-states.png)
 
 ### 检查 App 更新
 

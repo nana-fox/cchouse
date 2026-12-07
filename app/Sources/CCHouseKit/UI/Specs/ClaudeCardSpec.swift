@@ -9,7 +9,8 @@ struct ClaudeCardSpec: Equatable {
         case note(String)
         /// Claude Code account: email, plan capsule, quota bars and timestamp.
         case account
-        /// 16pt semibold `ink`, with nothing else beside it.
+        /// The browser's account email (or 已在浏览器登录 without one) plus an optional plan capsule;
+        /// never quota bars, a timestamp or a button.
         case browserSession
     }
 
@@ -22,6 +23,9 @@ struct ClaudeCardSpec: Equatable {
     let body: Body
     /// The primary 登录 button, which also boots a stopped account.
     let login: Bool
+    /// Set only for `.browserSession`, from the guestd snapshot (#169).
+    var browserEmail: String? = nil
+    var browserPlan: String? = nil
 
     static func derive(status: ClaudeStatus?, vmState: AccountRuntime.VMState, mode: NetworkMode,
                        needsBinding: Bool, loadError: String?) -> Self {
@@ -32,7 +36,10 @@ struct ClaudeCardSpec: Equatable {
             return .init(body: .note(stopped), login: true)
         case .running:
             guard let status else { return .init(body: .note(loadError ?? loading), login: false) }
-            if status.browserLoggedIn { return .init(body: .browserSession, login: false) }
+            if status.browserLoggedIn {
+                return .init(body: .browserSession, login: false,
+                             browserEmail: status.browserEmail, browserPlan: status.browserPlan)
+            }
             return .init(body: .note(loggedOut), login: true)
         case .starting, .stopping:
             return .init(body: .note(stopped), login: status?.loggedIn == false)
@@ -44,7 +51,18 @@ struct ClaudeCardSpec: Equatable {
         switch body {
         case .note(let text): return text
         case .account: return "Claude Code 账号"
-        case .browserSession: return Self.browserSession
+        case .browserSession: return browserEmail ?? Self.browserSession
         }
+    }
+
+    /// The browser session's header note: 已在浏览器登录 moves up there once the email takes the main line.
+    /// (A Claude Code account's header is its 刚刚更新 timestamp, drawn by the view.)
+    var header: String? {
+        body == .browserSession && browserEmail != nil ? Self.browserSession : nil
+    }
+
+    /// The browser session's plan capsule; `Free` is shown like any other plan, an unknown plan never is.
+    var badge: String? {
+        body == .browserSession ? browserPlan : nil
     }
 }

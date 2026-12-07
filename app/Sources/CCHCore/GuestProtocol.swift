@@ -276,14 +276,33 @@ public struct ClaudeStatus: Equatable, Sendable {
     public var source: String?
     /// Built-in Chromium holds an unexpired claude.ai session; display only, never implies `loggedIn`.
     public var browserLoggedIn: Bool
+    /// The browser session's account, read offline by guestd (#169); display only, like `browserLoggedIn`.
+    public var browserEmail: String?
+    public var browserPlan: String?
     public var fetchedAt: Date
 
     public init(loggedIn: Bool, email: String? = nil, plan: String? = nil, rate5hPct: Double? = nil, rate5hReset: String? = nil,
                 rate7dPct: Double? = nil, rate7dReset: String? = nil, source: String? = nil, browserLoggedIn: Bool = false,
-                fetchedAt: Date = Date()) {
+                browserEmail: String? = nil, browserPlan: String? = nil, fetchedAt: Date = Date()) {
         self.loggedIn = loggedIn; self.email = email; self.plan = plan; self.rate5hPct = rate5hPct
         self.rate5hReset = rate5hReset; self.rate7dPct = rate7dPct; self.rate7dReset = rate7dReset
-        self.source = source; self.browserLoggedIn = browserLoggedIn; self.fetchedAt = fetchedAt
+        self.source = source; self.browserLoggedIn = browserLoggedIn
+        self.browserEmail = browserEmail; self.browserPlan = browserPlan; self.fetchedAt = fetchedAt
+    }
+
+    /// Plan labels guestd may report for a browser session; anything else is dropped.
+    public static let browserPlans: Set<String> = ["Free", "Pro", "Max", "Max 5x", "Max 20x", "Team", "Enterprise"]
+
+    /// Same rule as guestd: one `@` between non-empty parts, at most 320 UTF-8 bytes, and no whitespace,
+    /// control or bidi formatting characters.
+    public static func isValidBrowserEmail(_ email: String) -> Bool {
+        // Scalars, not characters: a combining mark after `@` must not hide it inside one grapheme.
+        let parts = email.unicodeScalars.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, email.utf8.count <= 320 else { return false }
+        let bidi: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+        return !email.unicodeScalars.contains {
+            $0.properties.isWhitespace || $0.properties.generalCategory == .control || bidi.contains($0.value)
+        }
     }
 
     public init(body: [String: SendableJSON], fetchedAt: Date = Date()) {
@@ -292,10 +311,17 @@ public struct ClaudeStatus: Equatable, Sendable {
             if let d = body[k]?.double { return String(Int(d)) }
             return nil
         }
-        self.init(loggedIn: body["logged_in"]?.bool ?? false, email: str("email"), plan: str("plan"),
+        let loggedIn = body["logged_in"]?.bool ?? false
+        let browserLoggedIn = body["browser_logged_in"]?.bool ?? false
+        // Only real JSON strings, only for a browser-only session (an explicit `logged_in: false`), and only
+        // when they pass guestd's own checks.
+        let browser = body["logged_in"]?.bool == false && browserLoggedIn
+        let browserEmail = browser ? body["browser_email"]?.string.flatMap { Self.isValidBrowserEmail($0) ? $0 : nil } : nil
+        let browserPlan = browser ? body["browser_plan"]?.string.flatMap { Self.browserPlans.contains($0) ? $0 : nil } : nil
+        self.init(loggedIn: loggedIn, email: str("email"), plan: str("plan"),
                   rate5hPct: body["rate_5h_pct"]?.double, rate5hReset: str("rate_5h_reset"),
                   rate7dPct: body["rate_7d_pct"]?.double, rate7dReset: str("rate_7d_reset"),
-                  source: str("source"), browserLoggedIn: body["browser_logged_in"]?.bool ?? false,
-                  fetchedAt: fetchedAt)
+                  source: str("source"), browserLoggedIn: browserLoggedIn,
+                  browserEmail: browserEmail, browserPlan: browserPlan, fetchedAt: fetchedAt)
     }
 }
