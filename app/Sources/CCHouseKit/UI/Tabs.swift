@@ -11,8 +11,11 @@ struct OverviewView: View {
     @State private var canvasWidth: CGFloat = 900
     var claudePreview: ClaudeCard.Preview?
 
+    /// From this canvas width the node and Claude cards sit side by side at equal height (2+1).
+    static let twoColumnMinWidth: CGFloat = 760
+
     var body: some View {
-        let twoColumn = canvasWidth >= 760
+        let twoColumn = canvasWidth >= Self.twoColumnMinWidth
         ScrollView {
             VStack(spacing: 16) {
                 if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseSetup.isWorking {

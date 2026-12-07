@@ -1023,11 +1023,14 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: fixed)
         defer { dispose(model, root) }
         try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: Self.pageCanvas)
-        // Issues #161 / #169: Claude Code logged out while the account's browser holds a claude.ai session.
+        // Issues #161 / #169: Claude Code logged out while the account's browser holds a claude.ai session, in the
+        // wide 2+1 layout so the browser card is shown at equal height beside the node card.
         let browser = ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Max")
+        let wide = CGSize(width: 900, height: 600)
+        XCTAssertGreaterThanOrEqual(wide.width, OverviewView.twoColumnMinWidth)
         try shot("overview-browser-session",
                  OverviewView(rt: try XCTUnwrap(model.selected), claudePreview: .init(vmState: .running, status: browser)),
-                 model: model, canvas: Self.pageCanvas)
+                 model: model, canvas: wide)
         // The other browser sub-states in the narrow 2+1 card: a long email truncates in the middle while the
         // capsule keeps its width; email only; plan only; and nothing verified (the #161 fallback).
         let rt = try XCTUnwrap(model.selected)

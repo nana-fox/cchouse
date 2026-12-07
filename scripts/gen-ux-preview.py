@@ -83,7 +83,7 @@ SHOTS = [
     {"shot": "overview-fixed", "label": "概览 · 固定节点", "group": "已有账号",
      "matrix": "overview-actions", "match": {"id": "fixedNode"},
      "check": ["网络卡片显示出口 IP、地区与「更换」"]},
-    {"shot": "overview-browser-session", "label": "概览 · 仅浏览器已登录（邮箱 + 档位）", "group": "已有账号",
+    {"shot": "overview-browser-session", "label": "概览 · 仅浏览器已登录（邮箱 + 档位，2+1 宽布局）", "group": "已有账号",
      "matrix": "claude-card", "match": {"id": "fixedNode-running-browser-email-max"},
      "check": ["右上角「已在浏览器登录」（11.5pt ink3），与 Claude Code 态的更新时间同位",
                "主行为浏览器账号邮箱 + 「Max」档位胶囊", "无额度条、无时间戳、无任何按钮"]},

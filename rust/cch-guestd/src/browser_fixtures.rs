@@ -156,7 +156,7 @@ pub fn internal_key(key: &[u8], sequence: u64, put: bool) -> Vec<u8> {
     out
 }
 
-fn block(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub fn block(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut restarts = Vec::new();
     let mut last: &[u8] = &[];
@@ -203,11 +203,20 @@ fn put_block(file: &mut Vec<u8>, contents: &[u8], compress: bool) -> Vec<u8> {
 
 /// A table file over internal-key entries, split into several small data blocks.
 pub fn table(entries: &[(Vec<u8>, Vec<u8>)], compress: bool) -> Vec<u8> {
+    let blocks: Vec<_> = entries
+        .chunks(3)
+        .map(|chunk| (chunk.last().unwrap().0.clone(), block(chunk)))
+        .collect();
+    raw_table(&blocks, compress)
+}
+
+/// A table over ready-made data block contents, each indexed by its last internal key.
+pub fn raw_table(blocks: &[(Vec<u8>, Vec<u8>)], compress: bool) -> Vec<u8> {
     let mut file = Vec::new();
     let mut index = Vec::new();
-    for chunk in entries.chunks(3) {
-        let handle = put_block(&mut file, &block(chunk), compress);
-        index.push((chunk.last().unwrap().0.clone(), handle));
+    for (last, contents) in blocks {
+        let handle = put_block(&mut file, contents, compress);
+        index.push((last.clone(), handle));
     }
     let meta = put_block(&mut file, &block(&[]), false);
     let index = put_block(&mut file, &block(&index), compress);
@@ -534,8 +543,9 @@ impl V {
                 out.push(b'a');
                 varint(out, u64::from(*length));
                 for (key, value) in fields {
-                    match key.parse::<u32>() {
-                        Ok(index) => V::Uint(index).write(out),
+                    // V8 writes index keys as Smis.
+                    match key.parse::<i32>() {
+                        Ok(index) => V::Int(index).write(out),
                         Err(_) => s(key).write(out),
                     }
                     value.write(out);
@@ -565,9 +575,14 @@ fn varint_len(value: u64) -> usize {
 
 /// Blink wire format 21 (with the trailer-offset header) around a V8 version 15 value.
 pub fn ssv(value: &V) -> Vec<u8> {
+    ssv_version(value, 0x0F)
+}
+
+/// The same around any V8 format version (Chromium 156 writes 16).
+pub fn ssv_version(value: &V, version: u8) -> Vec<u8> {
     let mut out = vec![0xFF, 0x15, 0xFE];
     out.extend_from_slice(&[0; 12]);
-    out.extend_from_slice(&[0xFF, 0x0F]);
+    out.extend_from_slice(&[0xFF, version]);
     value.write(&mut out);
     out
 }
@@ -597,9 +612,18 @@ pub fn account(uuid: &str, email: V, orgs: Vec<V>) -> V {
 }
 
 pub fn rq_query(key: &str, uuid: &str, account: V) -> V {
+    rq_query_with(
+        V::Arr(vec![s(key), s(uuid)]),
+        &format!("[\"{key}\",\"{uuid}\"]"),
+        account,
+    )
+}
+
+/// A query with any `queryKey` value, e.g. the sparse array Chromium 156 actually writes.
+pub fn rq_query_with(query_key: V, hash: &str, account: V) -> V {
     obj(vec![
-        ("queryKey", V::Arr(vec![s(key), s(uuid)])),
-        ("queryHash", s(&format!("[\"{key}\",\"{uuid}\"]"))),
+        ("queryKey", query_key),
+        ("queryHash", s(hash)),
         (
             "state",
             obj(vec![

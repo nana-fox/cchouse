@@ -1,8 +1,110 @@
-import sqlite3, sys
+import json, os, re, sqlite3, stat, struct, sys, time
+
+START = time.monotonic()
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC
+HOME = sys.argv[2]
+UID = int(sys.argv[3])
+PROFILE_DIRS = (".config", "chromium", "Default")
+
+
+class Degrade(Exception):
+    pass
+
+
+def fail():
+    raise Degrade()
+
+
+# -- files: every component is opened relative to its parent with O_NOFOLLOW and checked by fstat
+
+
+def open_dir(parent, name, uid):
+    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        os.close(fd)
+        fail()
+    return fd
+
+
+def walk(root, names, uid):
+    fd = os.dup(root)
+    try:
+        for name in names:
+            child = open_dir(fd, name, uid)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_file(dfd, name, uid):
+    """A regular file owned by `uid` with a single link, or a failure."""
+    fd = os.open(name, FILE_FLAGS, dir_fd=dfd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
+        os.close(fd)
+        fail()
+    return fd, info
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino)
+
+
+# The one `Default` profile both stages read: opened before the cookie gate, never by path again.
+_root = os.open(HOME, DIR_FLAGS)
+if not stat.S_ISDIR(os.fstat(_root).st_mode):
+    fail()
+PROFILE = walk(_root, PROFILE_DIRS, UID)
+os.close(_root)
 # cookie probe: begin
 COLUMNS = ("host_key", "name", "expires_utc")
 QUERY = "SELECT EXISTS(SELECT 1 FROM main.cookies WHERE host_key IN ('.claude.ai','claude.ai') AND name='sessionKey' AND expires_utc > (CAST(strftime('%s','now') AS INTEGER)+11644473600)*1000000)"
-conn = sqlite3.connect(sys.argv[1], uri=True)
+# `Network/Cookies` wins; `Cookies` only when `Network` or `Network/Cookies` does not exist.
+cookie_fd = None
+try:
+    network = open_dir(PROFILE, "Network", UID)
+except FileNotFoundError:
+    network = None
+if network is not None:
+    try:
+        cookie_fd, cookie_info = open_file(network, "Cookies", UID)
+        relative = "Network/Cookies"
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(network)
+if cookie_fd is None:
+    cookie_fd, cookie_info = open_file(PROFILE, "Cookies", UID)
+    relative = "Cookies"
+# SQLite opens by path, so that path must still name the fd-verified profile and file, before
+# the connection and after it closes; argv[1] must be the URI the host built for the same file.
+profile_path = HOME.rstrip("/") + "/" + "/".join(PROFILE_DIRS)
+cookie_path = profile_path + "/" + relative
+uri = "file:" + "".join(
+    chr(b) if chr(b).isascii() and (chr(b).isalnum() or chr(b) in "-._~/") else "%%%02X" % b
+    for b in os.fsencode(cookie_path)
+) + "?mode=ro&immutable=1"
+if sys.argv[1] != uri:
+    sys.exit(5)
+pinned = (identity(os.fstat(PROFILE)), identity(cookie_info))
+
+
+def bound():
+    return (
+        identity(os.stat(profile_path, follow_symlinks=False)),
+        identity(os.stat(cookie_path, follow_symlinks=False)),
+    )
+
+
+if bound() != pinned:
+    sys.exit(5)
+conn = sqlite3.connect(uri, uri=True)
 conn.execute("PRAGMA trusted_schema = OFF")
 # schema checks
 tables = conn.execute("PRAGMA main.table_list('cookies')").fetchall()
@@ -30,12 +132,13 @@ if not row or row[0] not in (0, 1):
 conn.close()
 LOGGED_IN = row[0] == 1
 del conn, row
+if bound() != pinned or identity(os.fstat(cookie_fd)) != pinned[1]:
+    sys.exit(5)
+os.close(cookie_fd)
 # cookie probe: end
 # Metadata: runs only after the gate above found an unexpired session, never reopens that
-# database, and degrades any failure to `{"logged_in":true}`.
-import json, os, re, stat, struct, time
+# database, and degrades any failure to the bare session line.
 
-START = time.monotonic()
 BUDGET = 0.9
 OUTPUT_LIMIT = 1024
 MAX_ENTRIES = 512
@@ -53,17 +156,6 @@ BIDI = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 DB_FILE = re.compile(r"(?:CURRENT|MANIFEST-[0-9]{1,20}|[0-9]{1,20}\.(?:ldb|sst|log))\Z")
 HEX = re.compile(r"[0-9a-f]{1,16}\Z")
-O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | O_CLOEXEC
-FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC
-
-
-class Degrade(Exception):
-    pass
-
-
-def fail():
-    raise Degrade()
 
 
 class Limits:
@@ -89,11 +181,11 @@ class Limits:
         if self.inflated > MAX_INFLATE:
             fail()
 
-    def charge_node(self):
-        self.nodes += 1
+    def charge_node(self, count=1):
+        self.nodes += count
         if self.nodes > MAX_NODES:
             fail()
-        if not self.nodes & 1023:
+        if count > 1 or not self.nodes & 1023:
             self.tick()
 
 
@@ -211,31 +303,6 @@ def snappy(src):
     if len(out) != size:
         fail()
     return bytes(out)
-
-
-# -- files: every component is opened relative to its parent with O_NOFOLLOW and checked by fstat
-
-
-def open_dir(parent, name, uid):
-    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
-    info = os.fstat(fd)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
-        os.close(fd)
-        fail()
-    return fd
-
-
-def walk(root, names, uid):
-    fd = os.dup(root)
-    try:
-        for name in names:
-            child = open_dir(fd, name, uid)
-            os.close(fd)
-            fd = child
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
 
 
 def list_dir(fd):
@@ -381,18 +448,29 @@ def block_entries(block):
         fail()
     restarts = struct.unpack_from("<I", block, end - 4)[0]
     limit = end - 4 - 4 * restarts
-    if restarts < 1 or limit < 0:
+    # Each restart point starts a distinct entry, so there are never more of them than bytes.
+    if restarts < 1 or limit < 0 or restarts > limit + 1:
         fail()
-    points = struct.unpack_from("<%dI" % restarts, block, limit)
-    if points[0] != 0 or any(b <= a for a, b in zip(points, points[1:])) or points[-1] > limit:
+    LIMITS.charge_node(restarts)
+
+    def point(i):
+        return struct.unpack_from("<I", block, limit + 4 * i)[0]
+
+    # Restart points are matched in order against entry starts, without materializing them:
+    # one that is not an entry start, repeats or does not increase is passed over and fails.
+    if point(0) != 0:
         fail()
-    points = set(points)
-    starts = set()
+    matched = 0
     key = b""
     pos = 0
     while pos < limit:
-        starts.add(pos)
-        restart = pos in points
+        LIMITS.charge_node()
+        LIMITS.tick()
+        restart = matched < restarts and point(matched) == pos
+        if restart:
+            matched += 1
+        elif matched < restarts and point(matched) < pos:
+            fail()
         shared, pos = varint(block, pos, 32)
         unshared, pos = varint(block, pos, 32)
         size, pos = varint(block, pos, 32)
@@ -402,7 +480,8 @@ def block_entries(block):
         pos += unshared
         yield key, block[pos:pos + size]
         pos += size
-    if pos != limit or not points <= starts | {limit} or (limit in points and limit):
+    # An empty block has the single restart point 0; otherwise every point names an entry.
+    if pos != limit or (matched != restarts and (limit or restarts != 1)):
         fail()
 
 
@@ -539,6 +618,9 @@ def ls_key_variants(name):
     return (base + b"\x01" + name.encode("latin-1"), base + b"\x00" + name.encode("utf-16-le"))
 
 
+INVALID = object()
+
+
 def uuid_value(text):
     text = text.strip()
     if text.startswith('"'):
@@ -566,7 +648,13 @@ def local_storage(root, uid):
         name = keys[key]
         if name in result:
             fail()
-        result[name] = uuid_value(ls_string(raw))
+        value = uuid_value(ls_string(raw))
+        if value is None:
+            # A corrupt account pointer stops here; a corrupt org pointer only drops the plan.
+            if name != "shell:org":
+                fail()
+            value = INVALID
+        result[name] = value
     return tuple(result.get(name) for name in LS_KEYS)
 
 
@@ -646,10 +734,14 @@ def blob_infos(raw):
     infos = []
     pos = 0
     while pos < len(raw):
+        LIMITS.charge_node()
+        LIMITS.tick()
         if raw[pos] != 0:
             fail()
         number, pos = varint(raw, pos + 1)
         length, pos = varint(raw, pos, 32)
+        if pos + 2 * length > len(raw):
+            fail()
         pos += 2 * length
         size, pos = varint(raw, pos)
         infos.append((number, size))
@@ -706,7 +798,8 @@ def indexed_db(root, uid):
 
         def blob(size, index):
             infos = blob_infos(blobs.get((db, store), b""))
-            if index >= len(infos) or infos[index][1] != size:
+            # The wrapped value is always the last blob of its record (`idb_value_wrapping.cc`).
+            if not infos or index != len(infos) - 1 or infos[index][1] != size:
                 fail()
             number = infos[index][0]
             folder = walk(idb, ("https_claude.ai_0.indexeddb.blob", "%x" % db, "%02x" % ((number >> 8) & 0xFF)), uid)
@@ -854,6 +947,11 @@ class V8:
             self.properties(result, "@", depth + 1)
             if self.varint() != length:
                 fail()
+            # Chromium writes small arrays such as React Query's `queryKey` sparse; one holding
+            # exactly the indices 0..length-1 is that array, anything else stays a mapping.
+            if length <= MAX_NODES and len(result) == length and all(str(i) in result for i in range(length)):
+                LIMITS.charge_node(length)
+                result = [result[str(i)] for i in range(length)]
             self.objects[ident] = result
             return result
         if tag == "D":
@@ -899,7 +997,7 @@ def ssv_value(ssv):
         fail()
     reader = V8(ssv, pos + 1, end)
     version = reader.varint()
-    if not 13 <= version <= 15:
+    if not 13 <= version <= 16:
         fail()
     value = reader.value(0)
     if any(ssv[reader.pos:end]):
@@ -969,14 +1067,23 @@ def plan_of(org):
         or RAVEN.get(text(org.get("raven_type")) or "")
         or TIERS.get(tier or "")
     )
-    if plan is None and tier == "default_claude_ai" and "billing_type" in org and org["billing_type"] is None:
-        plan = "Free"
     capabilities = org.get("capabilities")
-    if plan is None and isinstance(capabilities, list):
+    capabilities = capabilities if isinstance(capabilities, list) else []
+    if plan is None:
         if "claude_max" in capabilities:
             plan = "Max"
         elif "claude_pro" in capabilities:
             plan = "Pro"
+    # Free only with no sign of any paid plan at all.
+    if (
+        plan is None
+        and tier == "default_claude_ai"
+        and "billing_type" in org
+        and org["billing_type"] is None
+        and org.get("raven_type") is None
+        and not any(paid in capabilities for paid in ("claude_pro", "claude_max", "raven"))
+    ):
+        plan = "Free"
     if plan == "Max" and tier in TIERS:
         plan = TIERS[tier]
     return plan if plan in PLANS else None
@@ -988,6 +1095,8 @@ def active_org(account, org_uuid):
         return None
     orgs = [m.get("organization") for m in memberships if isinstance(m, dict)]
     orgs = [o for o in orgs if isinstance(o, dict) and isinstance(o.get("uuid"), str)]
+    if org_uuid is INVALID:
+        return None
     if org_uuid is not None:
         matches = [o for o in orgs if o["uuid"] == org_uuid]
         return matches[0] if len(matches) == 1 else None
@@ -997,45 +1106,47 @@ def active_org(account, org_uuid):
     return chat[0] if len(chat) == 1 else None
 
 
-def account_from(cache, uuid):
-    if isinstance(cache, str):
-        cache = json.loads(cache)
-    queries = cache.get("clientState", {}).get("queries") if isinstance(cache, dict) else None
+def account_from(cache, uuid, org_uuid):
+    """The one `current_account` query whose `data.account.uuid` is `uuid`. claude.ai keys it by the
+    active organization (`["current_account", <shell:org>]`); a key by the account uuid is accepted
+    too. With a valid `shell:org` only those two keys count and the organization key settles a tie;
+    without one, the account's query must be unique whatever it is keyed by."""
+    # The persisted cache is a V8 object; nothing here parses JSON text out of it.
+    if not isinstance(cache, dict):
+        return None
+    state = cache.get("clientState")
+    queries = state.get("queries") if isinstance(state, dict) else None
     if not isinstance(queries, list):
         return None
-    matches = [q for q in queries if isinstance(q, dict) and q.get("queryKey") == ["current_account", uuid]]
-    if len(matches) != 1:
-        return None
-    state = matches[0].get("state")
-    data = state.get("data") if isinstance(state, dict) else None
-    account = data.get("account") if isinstance(data, dict) else None
-    if not isinstance(account, dict) or account.get("uuid") != uuid:
-        return None
-    return account
+    found = []
+    for query in queries:
+        key = query.get("queryKey") if isinstance(query, dict) else None
+        if not isinstance(key, list) or not key or key[0] != "current_account":
+            continue
+        state = query.get("state")
+        data = state.get("data") if isinstance(state, dict) else None
+        account = data.get("account") if isinstance(data, dict) else None
+        if isinstance(account, dict) and account.get("uuid") == uuid:
+            found.append((key[1] if len(key) == 2 and isinstance(key[1], str) else None, account))
+    if isinstance(org_uuid, str):
+        found = [entry for entry in found if entry[0] in (uuid, org_uuid)]
+        if len(found) > 1:
+            found = [entry for entry in found if entry[0] == org_uuid]
+    return found[0][1] if len(found) == 1 else None
 
 
-def account_metadata(home, uid):
-    root = os.open(home, DIR_FLAGS)
-    try:
-        if not stat.S_ISDIR(os.fstat(root).st_mode):
-            fail()
-        profile = walk(root, (".config", "chromium", "Default"), uid)
-        try:
-            before = local_storage(profile, uid)
-            confirmed, whose, org_uuid = before
-            if confirmed and whose and confirmed != whose:
-                return None
-            uuid = confirmed or whose
-            if uuid is None:
-                return None
-            ssv = indexed_db(profile, uid)
-            if ssv is None or local_storage(profile, uid) != before:
-                return None
-        finally:
-            os.close(profile)
-    finally:
-        os.close(root)
-    account = account_from(ssv_value(ssv), uuid)
+def account_metadata(profile, uid):
+    before = local_storage(profile, uid)
+    confirmed, whose, org_uuid = before
+    if confirmed and whose and confirmed != whose:
+        return None
+    uuid = confirmed or whose
+    if uuid is None:
+        return None
+    ssv = indexed_db(profile, uid)
+    if ssv is None or local_storage(profile, uid) != before:
+        return None
+    account = account_from(ssv_value(ssv), uuid, org_uuid)
     if account is None:
         return None
     LIMITS.tick()
@@ -1050,21 +1161,25 @@ def account_metadata(home, uid):
     return result
 
 
-def emit(result):
-    line = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(line) + 1 > OUTPUT_LIMIT:
-        line = b'{"logged_in":true}'
+def write(line):
     sys.stdout.buffer.write(line + b"\n")
+    sys.stdout.buffer.flush()
 
 
+# Line 1 is the gate's answer, flushed at once, so a crash or the host's hard timeout during the
+# metadata stage still leaves the confirmed session. Line 2, only with metadata, fits the limit.
 if not LOGGED_IN:
-    emit({"logged_in": False})
+    write(b'{"logged_in":false}')
     sys.exit(0)
-result = {"logged_in": True}
+GATE = b'{"logged_in":true}'
+write(GATE)
 try:
-    meta = account_metadata(sys.argv[2], int(sys.argv[3]))
+    meta = account_metadata(PROFILE, UID)
 except BaseException:
     meta = None
 if meta:
+    result = {"logged_in": True}
     result.update(meta)
-emit(result)
+    line = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(GATE) + 1 + len(line) + 1 <= OUTPUT_LIMIT:
+        write(line)

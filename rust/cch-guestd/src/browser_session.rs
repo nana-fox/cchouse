@@ -13,8 +13,15 @@ use std::{
 use serde_json::Value;
 
 /// The whole probe in one Python process. Takes the cookie database URI as `argv[1]`, the guest
-/// home as `argv[2]` and the guest uid as `argv[3]`; prints one JSON line and exits zero, while
-/// any cookie-gate failure exits non-zero.
+/// home as `argv[2]` and the guest uid as `argv[3]`. Any cookie-gate failure exits non-zero
+/// before printing; otherwise line 1 is the gate's answer, flushed at once, and line 2 (only for
+/// a live session with verified metadata) adds the account.
+///
+/// Both stages read one `Default` profile directory, opened from `home` with `O_NOFOLLOW` and
+/// `fstat` before the gate. The gate opens `Network/Cookies` (or, only when that or `Network`
+/// does not exist, `Cookies`) relative to it, requires `argv[1]` to be the URI for that file,
+/// and checks that its path still names the same profile and file (`st_dev`, `st_ino`) before
+/// the connection and after it closes.
 ///
 /// Cookie gate (between the `# cookie probe:` markers), one `immutable=1` SQLite connection so
 /// nothing reopens the user-controlled file between the schema checks and the query:
@@ -26,19 +33,19 @@ use serde_json::Value;
 ///   only `strftime`, so anything else the statement would touch fails to prepare.
 ///
 /// Metadata, only when the gate answered 1 and with the connection already closed: every
-/// directory and file below `home` is opened relative to its parent with `O_NOFOLLOW` and checked
+/// directory and file below the profile is opened relative to its parent with `O_NOFOLLOW` and checked
 /// by `fstat` (owner, type, single link); `LOCK` is never opened. A read-only LevelDB reader
 /// follows `CURRENT` -> `MANIFEST` -> live tables and logs, checks masked CRC32C everywhere and
 /// resolves sequence numbers and tombstones, then the Blink/V8 value of `react-query-cache` is
 /// cross-checked against the Local Storage account and organization. Any failure, a soft budget
-/// overrun or a file changing mid-read prints `{"logged_in":true}` alone.
+/// overrun or a file changing mid-read leaves line 1 alone.
 ///
 /// Constant text: no external input is interpolated.
 pub const PROBE_SCRIPT: &str = include_str!("browser_probe.py");
 
 /// Pinned interpreter: the guest PATH starts with the user-writable `~/.local/bin`.
 pub const PYTHON: &str = "/usr/bin/python3";
-/// One JSON line; the script itself falls back to `{"logged_in":true}` above this.
+/// Both lines together; the script leaves out line 2 rather than cross this.
 pub const OUTPUT_LIMIT: usize = 1024;
 /// Matches the 2 s auth command that bounds `claude_status`, so the joined worst case stays 2 s
 /// while a cold `python3` start still fits. The metadata stage stops itself well before this.
@@ -129,31 +136,68 @@ pub fn probe_args(uri: &str, home: &Path, uid: u32) -> Option<Vec<String>> {
 }
 
 /// Runs one probe process from `command` (already dropped to the guest user on Linux) within
-/// [`OUTPUT_LIMIT`] and [`TIMEOUT`]. Any spawn error, timeout, oversized output, non-zero exit or
-/// unexpected answer is `None`.
+/// [`OUTPUT_LIMIT`] and [`TIMEOUT`]. A clean exit is read by [`parse`]. A timeout, oversized
+/// output or non-zero exit keeps only a gate line the script had already flushed, by
+/// [`parse_interrupted`]; a spawn error or no such line is `None`.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) async fn query(
     mut command: tokio::process::Command,
     args: Vec<String>,
 ) -> Option<BrowserSession> {
     command.args(args);
-    let (status, text) = crate::bounded::bounded_output(command, OUTPUT_LIMIT, TIMEOUT)
+    let run = crate::bounded::bounded_partial_output(command, OUTPUT_LIMIT, TIMEOUT)
         .await
         .ok()?;
-    if !status.success() {
-        return None;
+    match run.end {
+        crate::bounded::End::Exited(status) if status.success() => parse(&run.output),
+        _ => parse_interrupted(&run.output),
     }
-    parse(&text)
 }
 
-/// Accepts one newline-terminated JSON object with a boolean `logged_in`. `email` and `plan` are
-/// kept only for a live session and only when they pass the same checks as the script's.
+/// Line 1 exactly as the script writes it.
+fn gate(line: &[u8]) -> Option<bool> {
+    match line {
+        br#"{"logged_in":true}"# => Some(true),
+        br#"{"logged_in":false}"# => Some(false),
+        _ => None,
+    }
+}
+
+/// A probe that exited cleanly: the gate line, then for a live session at most one metadata line,
+/// each newline-terminated and nothing else.
 pub fn parse(output: &[u8]) -> Option<BrowserSession> {
-    let line = std::str::from_utf8(output).ok()?.strip_suffix('\n')?;
-    if line.contains('\n') {
+    let text = output.strip_suffix(b"\n")?;
+    let mut lines = text.split(|&byte| byte == b'\n');
+    let logged_in = gate(lines.next()?)?;
+    let meta = lines.next();
+    if lines.next().is_some() {
         return None;
     }
-    let value: Value = serde_json::from_str(line).ok()?;
+    match (logged_in, meta) {
+        (false, None) => Some(BrowserSession::default()),
+        (true, None) => Some(BrowserSession {
+            logged_in,
+            ..BrowserSession::default()
+        }),
+        (true, Some(line)) => metadata(line),
+        (false, Some(_)) => None,
+    }
+}
+
+/// A probe that timed out, crashed or overflowed: only a complete gate line it had flushed counts,
+/// and anything after it (metadata still being read) is dropped.
+pub fn parse_interrupted(output: &[u8]) -> Option<BrowserSession> {
+    let end = output.iter().position(|&byte| byte == b'\n')?;
+    Some(BrowserSession {
+        logged_in: gate(&output[..end])?,
+        ..BrowserSession::default()
+    })
+}
+
+/// Line 2: a JSON object with `logged_in: true` and nothing beyond `email` and `plan`, which are
+/// kept only when they pass the same checks as the script's.
+fn metadata(line: &[u8]) -> Option<BrowserSession> {
+    let value: Value = serde_json::from_slice(line).ok()?;
     let object = value.as_object()?;
     if object
         .keys()
@@ -161,9 +205,8 @@ pub fn parse(output: &[u8]) -> Option<BrowserSession> {
     {
         return None;
     }
-    let logged_in = object.get("logged_in")?.as_bool()?;
-    if !logged_in {
-        return Some(BrowserSession::default());
+    if !object.get("logged_in")?.as_bool()? || object.len() < 2 {
+        return None;
     }
     let field = |key: &str, valid: fn(&str) -> bool| {
         object
@@ -173,7 +216,7 @@ pub fn parse(output: &[u8]) -> Option<BrowserSession> {
             .map(str::to_owned)
     };
     Some(BrowserSession {
-        logged_in,
+        logged_in: true,
         email: field("email", crate::claude::valid_browser_email),
         plan: field("plan", crate::claude::valid_browser_plan),
     })
@@ -595,7 +638,66 @@ mod tests {
         assert_eq!(scripted(&script), Some(true));
         assert_eq!(fs::read_to_string(&log).unwrap(), "run\n");
         assert_eq!(scripted("echo -1"), None);
-        assert_eq!(scripted("echo '{\"logged_in\":true}'; exit 4"), None);
+        assert_eq!(scripted("exit 4"), None);
+    }
+
+    #[test]
+    fn a_flushed_gate_line_survives_a_crash_or_the_deadline() {
+        let gate = r#"echo '{"logged_in":true}'"#;
+        let dead = r#"echo '{"logged_in":false}'"#;
+        let meta = r#"echo '{"logged_in":true,"email":"a@example.invalid"}'"#;
+        // Crash or kill after line 1: the confirmed answer stays, partial metadata never counts.
+        assert_eq!(scripted_session(&format!("{gate}; exit 4")), bare());
+        assert_eq!(scripted_session(&format!("{gate}; {meta}; exit 4")), bare());
+        assert_eq!(
+            scripted_session(&format!("{dead}; exit 4")),
+            Some(BrowserSession::default())
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(scripted_session(&format!("{gate}; exec sleep 5")), bare());
+        assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
+        assert_eq!(
+            scripted_session(&format!(
+                "{gate}; printf '{{\"logged_in\":true,'; exec sleep 5"
+            )),
+            bare()
+        );
+        // Nothing complete before the crash or the deadline: unknown.
+        assert_eq!(
+            scripted("printf '{\"logged_in\":true}'; exec sleep 5"),
+            None
+        );
+        assert_eq!(scripted("printf '{\"logged_in\":true}'; exit 4"), None);
+        assert_eq!(scripted("echo '{\"logged_in\":1}'; exit 4"), None);
+        // A clean exit still reads both lines.
+        assert_eq!(
+            scripted_session(&format!("{gate}; {meta}")),
+            found(Some("a@example.invalid"), None)
+        );
+    }
+
+    #[test]
+    fn the_real_probe_keeps_the_session_when_metadata_hangs_or_crashes() {
+        let entry = "def account_metadata(profile, uid):\n";
+        let home = Home::new();
+        home.standard();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            home.patched(entry, &format!("{entry}    time.sleep(5)\n")),
+            bare(),
+            "hard timeout during metadata"
+        );
+        assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
+        assert_eq!(
+            home.patched(entry, &format!("{entry}    os._exit(9)\n")),
+            bare(),
+            "crash during metadata"
+        );
+        // Before the gate has answered there is nothing to keep.
+        let end = "# cookie probe: end\n";
+        assert_eq!(home.patched(end, &format!("time.sleep(5)\n{end}")), None);
+        assert_eq!(home.patched(end, &format!("os._exit(9)\n{end}")), None);
+        assert_eq!(home.session(), found(Some(EMAIL), Some("Max 20x")));
     }
 
     #[test]
@@ -610,15 +712,18 @@ mod tests {
     }
 
     #[test]
-    fn output_over_the_limit_is_unknown() {
-        // Padded JSON lines that `parse` alone would accept.
-        let line = r#"{"logged_in":true}"#;
-        let padded = |width: usize| format!("printf '%{width}s\\n' '{line}'");
-        assert_eq!(scripted(&padded(OUTPUT_LIMIT - 1)), Some(true));
-        assert_eq!(scripted(&padded(OUTPUT_LIMIT)), None);
+    fn output_over_the_limit_keeps_only_the_gate_line() {
+        // A padded metadata line that `parse` alone would accept, filling the limit exactly.
+        let gate = r#"{"logged_in":true}"#;
+        let meta = r#"{"logged_in":true,"plan":"Pro"}"#;
+        let width = OUTPUT_LIMIT - gate.len() - 2;
+        let padded = |width: usize| format!("printf '%s\\n%{width}s\\n' '{gate}' '{meta}'");
+        assert_eq!(scripted_session(&padded(width)), found(None, Some("Pro")));
+        assert_eq!(scripted_session(&padded(width + 1)), bare());
+        // A gate line that does not fit at all is unknown.
         assert_eq!(
-            parse(format!("{line:>OUTPUT_LIMIT$}\n").as_bytes()).map(|s| s.logged_in),
-            Some(true)
+            scripted(&format!("printf '%{OUTPUT_LIMIT}s\\n' '{gate}'")),
+            None
         );
     }
 
@@ -785,25 +890,21 @@ mod tests {
             email: email.map(str::to_owned),
             plan: plan.map(str::to_owned),
         };
+        let gate = r#"{"logged_in":true}"#;
+        let two = |meta: &str| format!("{gate}\n{meta}\n").into_bytes();
         assert_eq!(parse(b"{\"logged_in\":true}\n"), Some(live(None, None)));
         assert_eq!(
             parse(b"{\"logged_in\":false}\n"),
             Some(BrowserSession::default())
         );
         assert_eq!(
-            parse(
-                br#"{"logged_in":true,"email":"a@example.invalid","plan":"Max 20x"}"#
-                    .iter()
-                    .chain(b"\n")
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .as_slice()
-            ),
+            parse(&two(
+                r#"{"logged_in":true,"email":"a@example.invalid","plan":"Max 20x"}"#
+            )),
             Some(live(Some("a@example.invalid"), Some("Max 20x")))
         );
-        let line = |text: &str| format!("{text}\n").into_bytes();
-        // Invalid metadata is dropped without losing the session.
-        for (text, email, plan) in [
+        // Invalid metadata values are dropped without losing the session.
+        for (meta, email, plan) in [
             (
                 r#"{"logged_in":true,"email":7,"plan":"Pro"}"#,
                 None,
@@ -825,30 +926,60 @@ mod tests {
                 None,
             ),
         ] {
-            assert_eq!(parse(&line(text)), Some(live(email, plan)), "{text}");
+            assert_eq!(parse(&two(meta)), Some(live(email, plan)), "{meta}");
         }
-        // A dead session never carries metadata.
-        assert_eq!(
-            parse(&line(
-                r#"{"logged_in":false,"email":"a@example.invalid","plan":"Max"}"#
-            )),
-            Some(BrowserSession::default())
-        );
         for output in [
             &b""[..],
             b"1\n",
             b"0\n",
             b"{\"logged_in\":true}",
             b"{\"logged_in\":true}\n{\"logged_in\":true}\n",
+            b"{\"logged_in\":true}\n{\"logged_in\":false,\"plan\":\"Pro\"}\n",
+            b"{\"logged_in\":true}\n{\"logged_in\":true,\"token\":\"x\"}\n",
+            b"{\"logged_in\":true}\n{\"logged_in\":true,\"plan\":\"Pro\"}",
+            b"{\"logged_in\":true}\n{\"plan\":\"Pro\"}\n{\"plan\":\"Pro\"}\n",
+            // A dead session never carries metadata, nor a single line its own.
+            b"{\"logged_in\":false}\n{\"logged_in\":true,\"plan\":\"Pro\"}\n",
+            b"{\"logged_in\":true,\"email\":\"a@example.invalid\"}\n",
+            b"{\"logged_in\":false,\"email\":\"a@example.invalid\"}\n",
+            b" {\"logged_in\":true}\n",
+            b"{\"logged_in\": true}\n",
             b"{\"logged_in\":1}\n",
             b"{\"logged_in\":\"true\"}\n",
-            b"{\"logged_in\":true,\"token\":\"x\"}\n",
             b"[true]\n",
             b"true\n",
             b"Error: malformed\n",
             b"\xff\n",
         ] {
             assert_eq!(parse(output), None, "{:?}", String::from_utf8_lossy(output));
+        }
+
+        // Interrupted: only a complete first line, exactly as the gate writes it.
+        assert_eq!(
+            parse_interrupted(b"{\"logged_in\":true}\n{\"logged_in\":tr"),
+            Some(live(None, None))
+        );
+        assert_eq!(
+            parse_interrupted(&two(r#"{"logged_in":true,"plan":"Pro"}"#)),
+            Some(live(None, None))
+        );
+        assert_eq!(
+            parse_interrupted(b"{\"logged_in\":false}\n"),
+            Some(BrowserSession::default())
+        );
+        for output in [
+            &b""[..],
+            b"{\"logged_in\":true}",
+            b"{\"logged_in\":true,\"plan\":\"Pro\"}\n",
+            b"{\"logged_in\":1}\n",
+            b"\n{\"logged_in\":true}\n",
+        ] {
+            assert_eq!(
+                parse_interrupted(output),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(output)
+            );
         }
     }
 
@@ -1068,8 +1199,8 @@ mod tests {
         let marked = |home: &Home| {
             let marker = home.0.join("entered");
             let script = PROBE_SCRIPT.replacen(
-                "def account_metadata(home, uid):\n",
-                "def account_metadata(home, uid):\n    open(sys.argv[4], \"w\").close()\n",
+                "def account_metadata(profile, uid):\n",
+                "def account_metadata(profile, uid):\n    open(sys.argv[4], \"w\").close()\n",
                 1,
             );
             let result = home.session_with(&script, &[marker.to_str().unwrap()]);
@@ -1354,9 +1485,9 @@ mod tests {
         // Local Storage switching accounts between the two reads around IndexedDB.
         let home = Home::new();
         home.standard();
-        let swap = "            ssv = indexed_db(profile, uid)\n";
+        let swap = "    ssv = indexed_db(profile, uid)\n";
         let mutation = format!(
-            "{swap}            _d = walk(profile, ('Local Storage', 'leveldb'), uid); _f = os.open('000005.log', os.O_WRONLY | os.O_TRUNC, dir_fd=_d); os.write(_f, open(sys.argv[4], 'rb').read()); os.close(_f); os.close(_d)\n"
+            "{swap}    _d = walk(profile, ('Local Storage', 'leveldb'), uid); _f = os.open('000005.log', os.O_WRONLY | os.O_TRUNC, dir_fd=_d); os.write(_f, open(sys.argv[4], 'rb').read()); os.close(_f); os.close(_d)\n"
         );
         let other_ls = Home::new();
         other_ls.local_storage(&[("rq-cache-confirmed-account", OTHER.into())]);
@@ -1421,9 +1552,14 @@ mod tests {
     }
 
     fn blob_home(blob: &[u8], declared: u64, wrapper: u64) -> Home {
+        blob_home_with(blob, blob_infos(&[(0x1a2, declared)]), blob_ref(wrapper, 0))
+    }
+
+    /// The blob file `1/01/1a2` with any blob-info list and wrapper.
+    fn blob_home_with(blob: &[u8], infos: Vec<u8>, wrapper: Vec<u8>) -> Home {
         let home = Home::new();
-        let mut entries = idb_entries(1, 1, &blob_ref(wrapper, 0));
-        entries.push(put(blob_key(1, 1, RQ), 5, blob_infos(&[(0x1a2, declared)])));
+        let mut entries = idb_entries(1, 1, &wrapper);
+        entries.push(put(blob_key(1, 1, RQ), 5, infos));
         home.live().local_storage(&pointers()).indexed_db(&entries);
         let dir = home.blob_dir().join("1/01");
         fs::create_dir_all(&dir).unwrap();
@@ -1534,11 +1670,12 @@ mod tests {
         ]);
         assert_eq!(with_cache(&value), found(Some(EMAIL), Some("Pro")));
 
-        // A JSON string holding the same cache.
+        // A JSON string holding the same cache is not what Chromium persists: it is never parsed.
         let json = r#"{"clientState":{"queries":[{"queryKey":["current_account","ACCOUNT"],"state":{"data":{"account":{"uuid":"ACCOUNT","email_address":"alice@example.invalid","memberships":[{"organization":{"uuid":"ORG","plan_display_name":"Team"}}]}}}}]}}"#
             .replace("ACCOUNT", ACCOUNT)
             .replace("ORG", ORG);
-        assert_eq!(with_cache(&s(&json)), found(Some(EMAIL), Some("Team")));
+        assert_eq!(with_cache(&s(&json)), bare());
+        assert_eq!(with_cache(&V::TwoByte(json)), bare());
     }
 
     #[test]
@@ -1839,6 +1976,47 @@ mod tests {
                 Some("Pro"),
             ),
             (vec![("capabilities", V::Arr(vec![s("chat")]))], None),
+            // A paid capability or Raven type always beats the free-tier fallback.
+            (
+                vec![
+                    ("rate_limit_tier", s("default_claude_ai")),
+                    ("billing_type", V::Null),
+                    ("capabilities", V::Arr(vec![s("chat"), s("claude_pro")])),
+                ],
+                Some("Pro"),
+            ),
+            (
+                vec![
+                    ("rate_limit_tier", s("default_claude_ai")),
+                    ("billing_type", V::Null),
+                    ("capabilities", V::Arr(vec![s("chat"), s("claude_max")])),
+                ],
+                Some("Max"),
+            ),
+            (
+                vec![
+                    ("rate_limit_tier", s("default_claude_ai")),
+                    ("billing_type", V::Null),
+                    ("capabilities", V::Arr(vec![s("chat"), s("raven")])),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("rate_limit_tier", s("default_claude_ai")),
+                    ("billing_type", V::Null),
+                    ("raven_type", s("classroom")),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("rate_limit_tier", s("default_claude_ai")),
+                    ("billing_type", V::Null),
+                    ("capabilities", V::Arr(vec![s("chat")])),
+                ],
+                Some("Free"),
+            ),
             (
                 vec![("analytics_subscription_plan", s("claude_ultra"))],
                 None,
@@ -1872,6 +2050,8 @@ mod tests {
             ("a\u{200f}@example.invalid", false),
             ("a\u{7f}@example.invalid", false),
             ("a@b@example.invalid", false),
+            ("a@\u{301}@example.invalid", false),
+            ("a@\u{301}example.invalid", true),
             ("@example.invalid", false),
             ("a@", false),
             ("", false),
@@ -1958,5 +2138,418 @@ mod tests {
             fs::write(home.ls_dir().join(format!("junk-{i}")), b"").unwrap();
         }
         assert_eq!(home.session(), bare(), "directory entries");
+    }
+
+    #[test]
+    fn the_wrapped_value_must_be_the_last_blob() {
+        let blob = compressed(&ssv(&standard_cache()));
+        let size = blob.len() as u64;
+        let last = blob_infos(&[(0x1a1, 7), (0x1a2, size)]);
+        assert_eq!(
+            blob_home_with(&blob, last.clone(), blob_ref(size, 1)).session(),
+            found(Some(EMAIL), Some("Max 20x"))
+        );
+        let first = blob_infos(&[(0x1a2, size), (0x1a1, 7)]);
+        assert_eq!(
+            blob_home_with(&blob, first, blob_ref(size, 0)).session(),
+            bare(),
+            "first of two"
+        );
+        assert_eq!(
+            blob_home_with(&blob, last, blob_ref(size, 2)).session(),
+            bare(),
+            "past the end"
+        );
+        assert_eq!(
+            blob_home_with(&blob, Vec::new(), blob_ref(size, 0)).session(),
+            bare(),
+            "no blob infos"
+        );
+    }
+
+    #[test]
+    fn crafted_blob_infos_fail_within_budget() {
+        let blob = compressed(&ssv(&standard_cache()));
+        let size = blob.len() as u64;
+        // A type string longer than the rest of the list.
+        let mut truncated = vec![0, 0xA2, 0x03];
+        varint(&mut truncated, 1 << 20);
+        truncated.extend_from_slice(b"\0t");
+        // More entries than the node budget, each four bytes.
+        let mut many = [0u8, 0, 0, 0].repeat(250_000);
+        many.extend_from_slice(&blob_infos(&[(0x1a2, size)]));
+        for (name, infos) in [("truncated type", truncated), ("too many", many)] {
+            let index = if name == "too many" { 250_000 } else { 0 };
+            let home = blob_home_with(&blob, infos, blob_ref(size, index));
+            let started = std::time::Instant::now();
+            assert_eq!(home.session(), bare(), "{name}");
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "{name}: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn crafted_restart_arrays_fail_within_budget() {
+        let entries = idb_entries(1, 1, &compressed(&ssv(&standard_cache())));
+        let good: Vec<_> = entries
+            .iter()
+            .map(|(key, sequence, value)| {
+                (internal_key(key, *sequence, true), value.clone().unwrap())
+            })
+            .collect();
+        let last = good.last().unwrap().0.clone();
+        let with_restarts = |region: usize, points: &[u32], count: u32| {
+            let mut block = vec![0u8; region];
+            for point in points {
+                block.extend_from_slice(&point.to_le_bytes());
+            }
+            block.extend_from_slice(&count.to_le_bytes());
+            block
+        };
+        let many: Vec<u32> = (0..300_000).collect();
+        // The well-formed block's entries (it has the single restart point 0).
+        let valid = block(&good);
+        let region = (valid.len() - 8) as u32;
+        let entries_with = |points: &[u32]| {
+            let mut block = valid[..region as usize].to_vec();
+            for point in points {
+                block.extend_from_slice(&point.to_le_bytes());
+            }
+            block.extend_from_slice(&(points.len() as u32).to_le_bytes());
+            block
+        };
+        let cases = [
+            // More restart points than the node budget, each a real offset into the block.
+            ("too many", with_restarts(300_000, &many, 300_000)),
+            // A count far beyond the block.
+            ("huge count", with_restarts(16, &[0], u32::MAX)),
+            // More restart points than entry bytes.
+            ("denser than bytes", with_restarts(1, &[0, 1, 2], 3)),
+            // Real entries with a point inside one, past them, repeated or not starting at 0.
+            ("inside an entry", entries_with(&[0, 2])),
+            ("past the entries", entries_with(&[0, region + 4])),
+            ("at the end", entries_with(&[0, region])),
+            ("repeated", entries_with(&[0, 0])),
+            ("not at 0", entries_with(&[1])),
+        ];
+        for (name, block) in cases {
+            let home = Home::new();
+            home.live().local_storage(&pointers());
+            let mut db = Db::new(b"idb_cmp1");
+            db.log_number = 7;
+            let blocks = vec![(last.clone(), block)];
+            db.tables
+                .push(("000005.ldb".into(), raw_table(&blocks, false)));
+            db.write(&home.idb_dir());
+            let started = std::time::Instant::now();
+            assert_eq!(home.session(), bare(), "{name}");
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "{name}: {:?}",
+                started.elapsed()
+            );
+        }
+        // The same entries in a well-formed block still read.
+        let home = Home::new();
+        home.live().local_storage(&pointers());
+        let mut db = Db::new(b"idb_cmp1");
+        db.log_number = 7;
+        let blocks = vec![(last, valid)];
+        db.tables
+            .push(("000005.ldb".into(), raw_table(&blocks, false)));
+        db.write(&home.idb_dir());
+        assert_eq!(home.session(), found(Some(EMAIL), Some("Max 20x")));
+    }
+
+    #[test]
+    fn corrupt_local_storage_pointers_are_never_guessed_around() {
+        let run = |pointers: &[(&str, String)], orgs: Vec<V>| {
+            let home = Home::new();
+            home.live().local_storage(pointers).indexed_db(&idb_entries(
+                1,
+                1,
+                &compressed(&ssv(&cache_for(ACCOUNT, s(EMAIL), orgs))),
+            ));
+            home.session()
+        };
+        let garbage = ["not-a-uuid", "\"not-a-uuid\"", "\"7\"", "\"", ""];
+        for bad in garbage {
+            for name in ["rq-cache-confirmed-account", "shell:whose"] {
+                let mut ls = pointers();
+                ls.iter_mut().find(|(n, _)| *n == name).unwrap().1 = bad.into();
+                assert_eq!(run(&ls, vec![max_org(ORG)]), bare(), "{name} = {bad:?}");
+            }
+            // A corrupt org keeps the verified email and never infers a plan, not even from
+            // the account's only membership.
+            let mut ls = pointers();
+            ls[2].1 = bad.into();
+            assert_eq!(
+                run(&ls, vec![max_org(ORG)]),
+                found(Some(EMAIL), None),
+                "shell:org = {bad:?}"
+            );
+        }
+        let mut ls = pointers();
+        ls.truncate(2);
+        assert_eq!(
+            run(&ls, vec![max_org(ORG)]),
+            found(Some(EMAIL), Some("Max 20x")),
+            "no shell:org"
+        );
+    }
+
+    #[test]
+    fn the_cookie_gate_and_metadata_read_one_pinned_profile() {
+        // The gate's file is swapped for another (live) database after it was opened by fd, before
+        // or after the query: the path no longer names the pinned file.
+        for pattern in [
+            "if bound() != pinned:\n",
+            "if bound() != pinned or identity",
+        ] {
+            let home = Home::new();
+            home.db(&cookie(".claude.ai", "sessionKey", PAST))
+                .local_storage(&pointers())
+                .indexed_db(&idb_entries(1, 1, &compressed(&ssv(&standard_cache()))));
+            let live = Home::new();
+            live.live();
+            let script = PROBE_SCRIPT.replacen(
+                pattern,
+                &format!("os.rename(sys.argv[4], cookie_path)\n{pattern}"),
+                1,
+            );
+            assert_eq!(
+                home.session_with(&script, &[live.cookies().to_str().unwrap()]),
+                None,
+                "{pattern}"
+            );
+        }
+
+        // The profile moved away and replaced (by another account's) right after the gate: the
+        // metadata stage keeps reading the directory the gate used.
+        let home = Home::new();
+        home.standard();
+        let other = Home::new();
+        other
+            .live()
+            .local_storage(&[("rq-cache-confirmed-account", OTHER.into())])
+            .indexed_db(&idb_entries(
+                1,
+                1,
+                &compressed(&ssv(&cache_for(
+                    OTHER,
+                    s("bob@example.invalid"),
+                    vec![plan_org(ORG, "Pro")],
+                ))),
+            ));
+        let end = "# cookie probe: end\n";
+        let script = PROBE_SCRIPT.replacen(
+            end,
+            &format!(
+                "{end}os.rename(profile_path, profile_path + '.moved')\nos.symlink(sys.argv[4], profile_path)\n"
+            ),
+            1,
+        );
+        assert_eq!(
+            home.session_with(&script, &[other.profile().to_str().unwrap()]),
+            found(Some(EMAIL), Some("Max 20x"))
+        );
+        assert!(home.0.join(".config/chromium/Default.moved").is_dir());
+
+        // `argv[1]` must name the file the script itself resolved.
+        let home = Home::new();
+        home.standard();
+        let decoy = Home::new();
+        decoy.live();
+        let uri = sqlite_uri(&decoy.cookies()).unwrap();
+        let mut args = probe_args(&uri, &home.0, uid()).unwrap();
+        assert_eq!(block_on(query(command(PYTHON), args.clone())), None);
+        args[3] = sqlite_uri(&home.cookies()).unwrap();
+        assert_eq!(
+            block_on(query(command(PYTHON), args)),
+            found(Some(EMAIL), Some("Max 20x"))
+        );
+
+        // A hard-linked cookie database is refused by the script itself.
+        let home = Home::new();
+        home.standard();
+        fs::hard_link(home.cookies(), home.0.join("cookie-link")).unwrap();
+        assert_eq!(home.session(), None);
+    }
+
+    /// `["current_account", <id>]` as Chromium 156 serializes it: a sparse array.
+    fn sparse_key(id: &str) -> V {
+        V::Sparse(
+            2,
+            vec![("0".into(), s("current_account")), ("1".into(), s(id))],
+        )
+    }
+
+    fn keyed(id: &str, account_uuid: &str, email: &str, orgs: Vec<V>) -> V {
+        rq_query_with(
+            sparse_key(id),
+            &format!("[\"current_account\",\"{id}\"]"),
+            account(account_uuid, s(email), orgs),
+        )
+    }
+
+    #[test]
+    fn v8_format_version_16_is_read() {
+        for (version, expected) in [
+            (13, found(Some(EMAIL), Some("Max 20x"))),
+            (15, found(Some(EMAIL), Some("Max 20x"))),
+            (16, found(Some(EMAIL), Some("Max 20x"))),
+            (12, bare()),
+            (17, bare()),
+        ] {
+            let home = Home::new();
+            home.live()
+                .local_storage(&pointers())
+                .indexed_db(&idb_entries(
+                    1,
+                    1,
+                    &compressed(&ssv_version(&standard_cache(), version)),
+                ));
+            assert_eq!(home.session(), expected, "V8 version {version}");
+        }
+    }
+
+    #[test]
+    fn contiguous_sparse_arrays_are_lists() {
+        // The query key as Chromium 156 writes it, keyed by the account.
+        let value = cache(vec![keyed(ACCOUNT, ACCOUNT, EMAIL, vec![max_org(ORG)])]);
+        assert_eq!(with_cache(&value), found(Some(EMAIL), Some("Max 20x")));
+        // Holes, extra or out-of-range indices keep it a mapping, which is never a query key.
+        for (name, key) in [
+            (
+                "hole",
+                V::Sparse(
+                    3,
+                    vec![("0".into(), s("current_account")), ("2".into(), s(ACCOUNT))],
+                ),
+            ),
+            (
+                "named property",
+                V::Sparse(
+                    2,
+                    vec![
+                        ("0".into(), s("current_account")),
+                        ("1".into(), s(ACCOUNT)),
+                        ("x".into(), s("y")),
+                    ],
+                ),
+            ),
+            (
+                "length beyond the entries",
+                V::Sparse(
+                    5,
+                    vec![("0".into(), s("current_account")), ("1".into(), s(ACCOUNT))],
+                ),
+            ),
+        ] {
+            let value = cache(vec![rq_query_with(
+                key,
+                "x",
+                account(ACCOUNT, s(EMAIL), vec![max_org(ORG)]),
+            )]);
+            assert_eq!(with_cache(&value), bare(), "{name}");
+        }
+    }
+
+    #[test]
+    fn current_account_may_be_keyed_by_the_active_organization() {
+        let run = |org: Option<&str>, queries: Vec<V>| {
+            let mut ls = vec![("rq-cache-confirmed-account", ACCOUNT.to_string())];
+            if let Some(org) = org {
+                ls.push(("shell:org", org.into()));
+            }
+            let home = Home::new();
+            home.live().local_storage(&ls).indexed_db(&idb_entries(
+                1,
+                1,
+                &compressed(&ssv(&cache(queries))),
+            ));
+            home.session()
+        };
+        let orgs = || vec![max_org(ORG), plan_org(ORG2, "Team")];
+        let bob = "bob@example.invalid";
+        // Real claude.ai: keyed by `shell:org`, the account found by `data.account.uuid`.
+        assert_eq!(
+            run(Some(ORG), vec![keyed(ORG, ACCOUNT, EMAIL, orgs())]),
+            found(Some(EMAIL), Some("Max 20x"))
+        );
+        // Keyed by the account uuid still works, with or without `shell:org`.
+        assert_eq!(
+            run(Some(ORG2), vec![keyed(ACCOUNT, ACCOUNT, EMAIL, orgs())]),
+            found(Some(EMAIL), Some("Team"))
+        );
+        // Without `shell:org`, the account's only query counts whatever it is keyed by.
+        assert_eq!(
+            run(None, vec![keyed(ORG, ACCOUNT, EMAIL, vec![max_org(ORG)])]),
+            found(Some(EMAIL), Some("Max 20x"))
+        );
+        // A key naming neither the account nor the active organization is not this session's.
+        assert_eq!(
+            run(Some(ORG2), vec![keyed(ORG, ACCOUNT, EMAIL, orgs())]),
+            bare()
+        );
+        // Another account under the active organization's key is never used.
+        assert_eq!(
+            run(Some(ORG), vec![keyed(ORG, OTHER, bob, orgs())]),
+            bare(),
+            "data.account.uuid"
+        );
+        // One query per organization: `shell:org` picks; without it the choice is ambiguous.
+        let both = || {
+            vec![
+                keyed(ORG, ACCOUNT, EMAIL, orgs()),
+                keyed(ORG2, ACCOUNT, bob, orgs()),
+            ]
+        };
+        assert_eq!(run(Some(ORG2), both()), found(Some(bob), Some("Team")));
+        assert_eq!(run(Some(ORG), both()), found(Some(EMAIL), Some("Max 20x")));
+        assert_eq!(run(None, both()), bare());
+        // Keyed by the account and by the organization: the organization's wins.
+        assert_eq!(
+            run(
+                Some(ORG2),
+                vec![
+                    keyed(ACCOUNT, ACCOUNT, EMAIL, orgs()),
+                    keyed(ORG2, ACCOUNT, bob, orgs())
+                ]
+            ),
+            found(Some(bob), Some("Team"))
+        );
+        // Two queries under the same key stay ambiguous.
+        assert_eq!(
+            run(
+                Some(ORG),
+                vec![
+                    keyed(ORG, ACCOUNT, EMAIL, orgs()),
+                    keyed(ORG, ACCOUNT, bob, orgs())
+                ]
+            ),
+            bare()
+        );
+        // A corrupt `shell:org` keeps the account's only query (email only, never a guessed plan).
+        let home = Home::new();
+        home.live()
+            .local_storage(&[
+                ("rq-cache-confirmed-account", ACCOUNT.into()),
+                ("shell:org", "not-a-uuid".into()),
+            ])
+            .indexed_db(&idb_entries(
+                1,
+                1,
+                &compressed(&ssv(&cache(vec![keyed(
+                    ORG,
+                    ACCOUNT,
+                    EMAIL,
+                    vec![max_org(ORG)],
+                )]))),
+            ));
+        assert_eq!(home.session(), found(Some(EMAIL), None));
     }
 }

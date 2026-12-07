@@ -306,6 +306,14 @@ final class GuestProtocolTests: XCTestCase {
             XCTAssertNil(try status(live + #","browser_plan":"# + plan).browserPlan, plan)
         }
 
+        // `@` is counted per Unicode scalar, as guestd does: a combining mark right after it cannot fold
+        // it into one grapheme to hide a second `@`, and is otherwise an ordinary domain character.
+        XCTAssertFalse(ClaudeStatus.isValidBrowserEmail("a@\u{0301}@b"))
+        XCTAssertFalse(ClaudeStatus.isValidBrowserEmail("a@\u{0301}@example.invalid"))
+        XCTAssertNil(try status(live + #","browser_email":"a@\u0301@b""#).browserEmail)
+        XCTAssertTrue(ClaudeStatus.isValidBrowserEmail("a@\u{0301}b"))
+        XCTAssertFalse(ClaudeStatus.isValidBrowserEmail("\u{0301}@b@c"))
+
         // Each snapshot replaces the last: an account the newer one omits is gone.
         XCTAssertEqual(full.browserEmail, "alice@example.invalid")
         let later = try status(live)

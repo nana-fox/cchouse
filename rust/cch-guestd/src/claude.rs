@@ -285,7 +285,14 @@ mod tests {
     #[test]
     fn browser_email_validation() {
         let long_local = "a".repeat(320 - "@example.invalid".len());
-        for email in ["a@example.invalid", "ü@例え.テスト", long_local.as_str()] {
+        // The `@` rule counts scalars, so a combining mark after it is just a domain character
+        // (the host app counts the same way).
+        for email in [
+            "a@example.invalid",
+            "ü@例え.テスト",
+            "a@\u{301}b",
+            long_local.as_str(),
+        ] {
             let email = if email == long_local {
                 format!("{email}@example.invalid")
             } else {
@@ -301,6 +308,7 @@ mod tests {
             "@example.invalid",
             "a@",
             "a@b@example.invalid",
+            "a@\u{301}@b",
             "a b@example.invalid",
             "a@example.invalid\n",
             "a\t@example.invalid",

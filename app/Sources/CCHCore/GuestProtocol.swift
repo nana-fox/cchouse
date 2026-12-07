@@ -296,7 +296,8 @@ public struct ClaudeStatus: Equatable, Sendable {
     /// Same rule as guestd: one `@` between non-empty parts, at most 320 UTF-8 bytes, and no whitespace,
     /// control or bidi formatting characters.
     public static func isValidBrowserEmail(_ email: String) -> Bool {
-        let parts = email.split(separator: "@", omittingEmptySubsequences: false)
+        // Scalars, not characters: a combining mark after `@` must not hide it inside one grapheme.
+        let parts = email.unicodeScalars.split(separator: "@", omittingEmptySubsequences: false)
         guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, email.utf8.count <= 320 else { return false }
         let bidi: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
         return !email.unicodeScalars.contains {
