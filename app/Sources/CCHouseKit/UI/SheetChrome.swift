@@ -9,7 +9,7 @@ enum SheetLayout {
     /// Room kept free above and below the sheet on short screens.
     static let screenMargin: CGFloat = 60
     static let horizontalPadding: CGFloat = 22
-    static let footerBackground = Color(hex: 0xF8F9FB)
+    static let footerBackground = Palette.controlSurface
 }
 
 /// The one sheet shell (docs/ux/README.md §6): header with title, optional accessory and ×; a top-aligned
@@ -73,8 +73,9 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
             if hasFooter {
                 HStack(spacing: 8) { footer }
                     .frame(minHeight: 28)
-                    .padding(.horizontal, SheetLayout.horizontalPadding).padding(.vertical, 12)
-                    .background(SheetLayout.footerBackground)
+                    .padding(.horizontal, SheetLayout.horizontalPadding)
+                    .padding(.top, 12)
+                    .padding(.bottom, 16)
                     .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
                     .reportHeight($footerHeight)
             }
@@ -82,7 +83,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
         .frame(width: SheetLayout.standardWidth)
         // While the window catches up with a shorter body, the content stays pinned to the top.
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color.white)
+        .background(Color(nsColor: .windowBackgroundColor))
         .background(SheetWindowSizer(height: shownBodyHeight.map { headerHeight + $0 + footerHeight } ?? 0,
                                      onLimit: { windowLimit = $0 }))
         .interactiveDismissDisabled(dismissDisabled)
@@ -338,14 +339,14 @@ struct CCTextField: View {
             }
             .padding(.leading, 11).padding(.trailing, trailingPadding).padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white)
-                    .shadow(color: isFocused ? Palette.accent.opacity(0.18) : .clear, radius: 3)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Palette.cardSurface)
+                    .shadow(color: isFocused ? Palette.accent.opacity(0.14) : .clear, radius: 4)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(isFocused ? Palette.accent : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
-                                  lineWidth: isFocused ? 1 : 0.5)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isFocused ? Palette.accent.opacity(0.85) : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
+                                  lineWidth: isFocused ? 1.5 : 0.5)
             )
             .animation(.easeOut(duration: 0.12), value: isFocused)
             if let error {
@@ -365,7 +366,7 @@ struct CCTextField: View {
     }
 
     /// Explicit soft gray: an inherited foreground style would draw the prompt as dark as typed text.
-    private var prompt: Text { Text(placeholder).foregroundStyle(Color(hex: 0x8F96A3)) }
+    private var prompt: Text { Text(placeholder).foregroundStyle(Palette.ink3) }
 
     private var font: Font {
         switch style {
@@ -409,7 +410,7 @@ struct CCSegmented<Value: Hashable>: View {
 
     var body: some View {
         let radius: CGFloat = size == .regular30 ? 7 : 5
-        HStack(spacing: 2) {
+        let segments = HStack(spacing: 2) {
             ForEach(options, id: \.value) { option in
                 let active = selection == option.value
                 Button {
@@ -421,12 +422,20 @@ struct CCSegmented<Value: Hashable>: View {
                         .frame(height: size == .regular30 ? 30 : 24)
                         .background {
                             if active {
-                                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                    .fill(Color.white)
-                                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.10), radius: 1.25, x: 0, y: 1)
-                                    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                        .strokeBorder(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.06), lineWidth: 0.5))
-                                    .matchedGeometryEffect(id: "segment", in: ns)
+                                if #available(macOS 26.0, *) {
+                                    Capsule()
+                                        .fill(Palette.cardSurface)
+                                        .shadow(color: Palette.hairline, radius: 1.5, x: 0, y: 1)
+                                        .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 0.5))
+                                        .matchedGeometryEffect(id: "segment", in: ns)
+                                } else {
+                                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                        .fill(Palette.cardSurface)
+                                        .shadow(color: Palette.hairline, radius: 1.25, x: 0, y: 1)
+                                        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                            .strokeBorder(Palette.hairline, lineWidth: 0.5))
+                                        .matchedGeometryEffect(id: "segment", in: ns)
+                                }
                             }
                         }
                         .contentShape(Rectangle())
@@ -438,7 +447,14 @@ struct CCSegmented<Value: Hashable>: View {
             }
         }
         .padding(Self.inset(size))
-        .background(RoundedRectangle(cornerRadius: radius + 2, style: .continuous).fill(Palette.segmentedTrack))
+
+        Group {
+            if #available(macOS 26.0, *) {
+                segments.background(Capsule().fill(Palette.segmentedTrack))
+            } else {
+                segments.background(RoundedRectangle(cornerRadius: radius + 2, style: .continuous).fill(Palette.segmentedTrack))
+            }
+        }
         .accessibilityElement(children: .contain)
     }
 }

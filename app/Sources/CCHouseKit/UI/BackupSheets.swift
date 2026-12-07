@@ -259,7 +259,7 @@ struct RestoreBackupSheet {
                 Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.controlSurface))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
 
             CCFormField("备份口令") {
@@ -364,9 +364,9 @@ struct RestoreBackupSheet {
     private func badge(_ title: String, included: Bool) -> some View {
         Text(title)
             .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(included ? Color(hex: 0x15803D) : Palette.ink3)
+            .foregroundStyle(included ? Palette.greenText : Palette.ink3)
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(included ? Palette.green.opacity(0.10) : Color(hex: 0xF1F5F9)))
+            .background(Capsule().fill(included ? Palette.green.opacity(0.12) : Palette.pillSurface))
     }
 
     @ViewBuilder

@@ -188,7 +188,7 @@ struct PreferencesSheet: View {
                         Button("管理员安装") { model.installCLIAsAdmin() }.buttonStyle(.ccLink)
                     }
                     .padding(.horizontal, 11).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xF7F8FA)))
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.controlSurface))
                 }
             }
         }

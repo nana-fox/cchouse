@@ -224,7 +224,50 @@ final class AppModel: ObservableObject {
         maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         claudeSink = claudeCache.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         claudeCache.refresh()
+        #if DEBUG
+        applyUIPreviewStateIfRequested()
+        #endif
     }
+
+    #if DEBUG
+    private func applyUIPreviewStateIfRequested() {
+        guard ProcessInfo.processInfo.environment["CCH_UI_PREVIEW"] == "1", AppDelegate.isDevBuild() else { return }
+        if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
+            let status = ClaudeStatus(
+                loggedIn: true,
+                email: "cc01@example.com",
+                plan: "Max",
+                rate5hPct: 28,
+                rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
+                rate7dPct: 44,
+                rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
+                source: "preview",
+                fetchedAt: Date()
+            )
+            cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
+        }
+        if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
+            local.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
+            selectedID = rt.id
+        }
+        if let tabRaw = env["CCH_PREVIEW_TAB"], let targetTab = Tab(rawValue: tabRaw) {
+            tab = targetTab
+        }
+        if let sheetKind = env["CCH_PREVIEW_SHEET"] {
+            switch sheetKind {
+            case "newAccount":
+                sheet = .accountEntry(.new, prefill: nil)
+            case "preferences":
+                sheet = .preferences
+            default:
+                break
+            }
+        }
+    }
+    #endif
     private var maintenanceSink: AnyCancellable?
     private var claudeSink: AnyCancellable?
     private var baseSetupSink: AnyCancellable?

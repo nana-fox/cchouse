@@ -539,15 +539,15 @@ private struct DialIPBox: View {
             HStack(alignment: .top, spacing: 8) {
                 Text("无法解析 \(host)")
                     .help(message)
-                    .font(.system(size: 12)).foregroundStyle(Color(hex: 0x991B1B))
+                    .font(.system(size: 12)).foregroundStyle(Palette.dangerText)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("重试", action: retry).buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0xFEF2F2)))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color(hex: 0xFECACA), lineWidth: 0.5))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.dangerBg))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.dangerBorder, lineWidth: 0.5))
         }
     }
 }
@@ -558,7 +558,7 @@ struct WizardProgressBar: View {
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color(hex: 0xE5E7EB))
+                Capsule().fill(Palette.hairline)
                 Capsule()
                     .fill(Palette.accent)
                     .frame(width: g.size.width * CGFloat(min(max(value, 0), 1)))
@@ -589,7 +589,7 @@ struct StepRow: View {
                     Text(state.label)
                         .fontWeight(.medium)
                         .monospacedDigit()
-                        .foregroundStyle(Color(hex: 0x15803D))
+                        .foregroundStyle(Palette.greenText)
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 13))
                         .foregroundStyle(Palette.green)
@@ -599,11 +599,11 @@ struct StepRow: View {
             }
         }
         .font(.system(size: 12.5))
-        .foregroundStyle(failed ? Color(hex: 0x991B1B) : Palette.ink)
+        .foregroundStyle(failed ? Palette.dangerText : Palette.ink)
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(failed ? Color(hex: 0xFEF2F2) : (passed ? Palette.green.opacity(0.08) : Color(hex: 0xF7F8FA)))
+                .fill(failed ? Palette.dangerBg : (passed ? Palette.green.opacity(0.10) : Palette.controlSurface))
         )
         .animation(.easeOut(duration: 0.15), value: state.label)
     }

@@ -715,6 +715,52 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(Set(controls), ["LiquidGlassSegmentedControl", "CCSegmented"])
     }
 
+    /// 8. Native macOS 26/27 adaptive chrome & SDK stamping (docs/ux/README.md §10).
+    func testSourceLintNativeAdaptiveChrome() throws {
+        let appDelegate = try source("AppDelegate.swift")
+        XCTAssertTrue(appDelegate.contains("NSHostingController("), "use NSHostingController for unified toolbar bridging")
+        XCTAssertTrue(appDelegate.contains("sceneBridgingOptions"), "bridge SwiftUI toolbars & title")
+        XCTAssertTrue(appDelegate.contains("toolbarStyle = .unified"))
+
+        // Strip `#if DEBUG ... #endif` blocks before checking for hardcoded light appearance.
+        let debugBlock = try NSRegularExpression(pattern: #"#if DEBUG[\s\S]*?#endif"#)
+        let nonDebugAppDelegate = debugBlock.stringByReplacingMatches(
+            in: appDelegate, range: NSRange(location: 0, length: (appDelegate as NSString).length), withTemplate: "")
+        XCTAssertFalse(nonDebugAppDelegate.contains("NSAppearance(named: .aqua)"),
+                       "AppDelegate must follow system Light/Dark appearance outside #if DEBUG preview")
+
+        for (name, text) in try uiSources() {
+            let nonDebugText = debugBlock.stringByReplacingMatches(
+                in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+            XCTAssertFalse(nonDebugText.contains("NSAppearance(named: .aqua)"), "\(name): no hardcoded .aqua appearance")
+            XCTAssertFalse(nonDebugText.contains(".environment(\\.colorScheme, .light)"),
+                           "\(name): popovers and views must adapt to system color scheme")
+        }
+
+        let rootView = try source("UI/RootView.swift")
+        XCTAssertTrue(rootView.contains("NavigationSplitView("), "RootView must use native NavigationSplitView")
+        XCTAssertTrue(rootView.contains(".listStyle(.sidebar)"))
+        let moreMenuSection = rootView.components(separatedBy: "struct MoreMenu:").last ?? ""
+        let triggerSection = moreMenuSection.components(separatedBy: "private static func symbol").first ?? ""
+        XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
+        XCTAssertFalse(triggerSection.contains(".popover("), "MoreMenu trigger must not fall back to fake .popover")
+
+        let entrySheet = try source("UI/AccountEntrySheet.swift")
+        let entryTrailing = entrySheet
+            .components(separatedBy: "trailingAccessory: {").dropFirst().first?
+            .components(separatedBy: ".onChange(").first ?? ""
+        XCTAssertFalse(entryTrailing.contains("restoreLink"),
+                       "AccountEntrySheet places 恢复备份 in bottom-left footer, not header trailingAccessory")
+
+        let buildScript = try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("../../scripts/build-app.sh").standardizedFileURL,
+            encoding: .utf8
+        )
+        XCTAssertTrue(buildScript.contains("vtool -set-build-version macos"), "build-app.sh must stamp actual macOS SDK version")
+        XCTAssertTrue(buildScript.contains("otool -l"), "build-app.sh must verify LC_BUILD_VERSION sdk stamp")
+    }
+
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
     func testRenderPreferencesUpdateRateLimited() throws {

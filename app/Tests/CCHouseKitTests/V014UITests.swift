@@ -85,9 +85,12 @@ final class V014UITests: XCTestCase {
 
     func testSourceLintSidebarRowIsANativeButton() throws {
         let src = try source("UI/RootView.swift")
+        let sidebar = try XCTUnwrap(src.components(separatedBy: "struct SidebarView: View").last?
+            .components(separatedBy: "struct SidebarRow: View").first)
+        XCTAssertTrue(sidebar.contains("List(selection: $model.selectedID)"), "native selectable sidebar list")
+        XCTAssertTrue(sidebar.contains(".listStyle(.sidebar)"))
         let row = try XCTUnwrap(src.components(separatedBy: "struct SidebarRow: View").last?
             .components(separatedBy: "struct WorkspaceView").first)
-        XCTAssertTrue(row.contains("Button { model.selectedID = rt.id }"), "a real button, not a tap gesture")
         XCTAssertFalse(row.contains(".onTapGesture"))
         XCTAssertTrue(row.contains(".accessibilityLabel(Self.accessibilityLabel("))
         XCTAssertTrue(row.contains(".accessibilityAddTraits(Self.accessibilityTraits(active: active))"))

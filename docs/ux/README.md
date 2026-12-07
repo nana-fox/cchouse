@@ -8,7 +8,7 @@
 > 1. **先设计确认**：先改本文件（L1 规格）或附交互稿，作者确认后再动代码。
 > 2. **按稿实现，同步 L2**：改了规格就用 `CCH_UPDATE_GOLDEN=1 swift test --package-path app --filter UXMatrixTests` 更新 `matrix` golden 并随 PR 提交；普通 `swift test --package-path app` 会比对 golden、跑离屏布局与源码门禁。
 > 3. **刷新 L3 并逐屏对照**：凡改动界面或交互的 PR，必须刷新受影响的真实渲染 PNG 与 `docs/ux/preview.html`（`CCH_UPDATE_SHOTS=1 swift test --package-path app --filter UXSnapshotTests`，再跑 `python3 scripts/gen-ux-preview.py`），并逐屏对照规格，不再延迟到发版前。
-> 4. **动态交互真机验真**：弹窗缩高、Esc、焦点、悬停等离屏快照看不到的行为，在真机上过一遍并在 PR 中注明。
+> 4. **快速真机交互验收**：运行 `bash scripts/ux-live-audit.sh` 在隔离数据目录自动截取深/浅色、原生 `Menu`、弹窗、接缝放大与关机态共 8 屏真机图，先逐张视觉审查无瑕疵再交维护者体验（弹窗缩高、Esc、焦点、悬停等离屏快照看不到的行为同步在真机核验并在 PR 中注明）。
 
 ---
 
@@ -84,8 +84,8 @@ flowchart TD
 
 ### 账号菜单（…）
 
-- 固定宽度 248pt（容纳 `cch attach <账号 ID>`，过长时中间省略，悬停显示全文），三组：「复制命令」（启用 CLI 时）｜「设为默认」「重启」「导出备份…」「重置…」｜「删除…」。组间一条分割线，首尾不出现分割线，也不会两条相邻。
-- 当前不能执行的项置灰并在悬停提示原因（例如「已关机」「正在重启账号环境」），不再隐藏；账号操作进行中时菜单顶部显示该操作。
+- 交互入口采用系统原生 `Menu`（`NSMenu`），自动跟随系统材质与深浅色；离屏契约测试继续保留分组结构：三组「复制命令」（启用 CLI 时）｜「设为默认」「重启」「导出备份…」「重置…」｜「删除…」，组间一条分割线，首尾不出现分割线，也不会两条相邻。
+- 当前不能执行的项禁用（置灰）并在提示中说明原因，不隐藏条目；账号操作进行中时菜单顶部显示该操作。
 - 侧栏右键「启动 / 关机」与工具栏开关共用门控：账号操作进行中或正在关机时禁用，右键菜单下方显示原因。
 - [账号菜单矩阵](matrix/more-menu.md) · [重启中快照](shots/account-menu-restarting.png)
 
@@ -128,8 +128,8 @@ flowchart TD
 
 | 层级 | 样式 | 用法 |
 |---|---|---|
-| Primary | `.ccPrimary` | 系统蓝实底。每个区域（底栏、卡片、横幅）最多 1 个，放在最右，绑定 `.keyboardShortcut(.defaultAction)` |
-| Secondary | `.cc` | 白底柔和原生描边，高 26pt。底栏与卡片的次要动作，例如「取消」「好」「返回」「在访达中显示」 |
+| Primary | `.ccPrimary` | 系统强调色实底（macOS 26+ 为胶囊，旧版圆角矩形）。每个区域（底栏、卡片、横幅）最多 1 个，放在最右，绑定 `.keyboardShortcut(.defaultAction)` |
+| Secondary | `.cc` | 自适应表面色 + 柔和细描边（macOS 26+ 为胶囊），高 26pt。底栏与卡片的次要动作，例如「恢复备份」「取消」「好」「返回」「在访达中显示」 |
 | Inline Link | `.ccLink` | 系统 `Palette.accent` 蓝字，可带 SF Symbol（`Label(title, systemImage:)`），无边框，悬停出现浅底与手形光标，禁用时降透明度。就地轻动作，例如「生成随机口令」「复制口令」「复制」「显示 / 隐藏」「检测」「+ 添加」「管理员安装」 |
 | Icon | `IconButtonStyle` | 28×28 图标按钮。必须带 `.help(...)` 与 `.accessibilityLabel(...)`；始终可见，**禁止** `.opacity(hover ? 1 : 0)` 一类悬停才出现的隐藏写法 |
 
@@ -144,16 +144,17 @@ flowchart TD
 所有弹窗（新建账号 / 换节点、导出备份、从备份恢复、偏好设置、运行环境）共用 `SheetChrome.swift` 里的 `CCSheet`：
 
 - **统一宽度 456pt**（`SheetLayout.standardWidth`）。
-- **Header**：16pt semibold 标题，右侧可放「↺ 恢复备份」，恢复入口的返回按钮放在标题左侧，最右是 `×`（`.help("关闭")`、`.accessibilityLabel("关闭")`）。
+- **Header**：16pt semibold 标题；恢复入口的返回按钮放在标题左侧，最右是圆形 `×`（`.help("关闭")`、`.accessibilityLabel("关闭")`），顶栏不再放「恢复备份」蓝色链接。
 - **Body**：顶部对齐。禁止用 `Spacer(minLength: 0)` 撑高，禁止用 `.fixedSize(vertical:)` 锁高。超过限高时正文在 `ScrollView` 中滚动，标题与底栏不动。
-- **Footer**：可选的固定底栏（`#F8F9FB` + 顶部细分隔线），主按钮在最右。
+- **Footer**：可选的统一底色底栏（顶部 `0.5pt` `Palette.hairline` 分隔线，不加厚灰底色块），次要入口（如「恢复备份」）在最左，主按钮在最右。
 - **Esc 永远有响应且只绑一处**：底栏有明确「取消」时 Esc 绑「取消」；否则绑右上 `×`。工作中（创建、导出、解析、恢复）`×` 禁用，且禁止下拉关闭（`interactiveDismissDisabled`）。
 - **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt)`，弹窗拖到其他显示器或显示器参数变化时重新计算。同一弹窗内从「固定节点」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
-- 表单输入统一用 `CCTextField`：`.text`（比例字体，账号名称）、`.mono`（等宽，节点链接与账号 ID）、`.secure`（等宽，口令，可带行内「显示 / 隐藏」）。圆角 8，聚焦时蓝色描边，错误提示在下方，12pt `Palette.red`。
+- 表单输入统一用 `CCTextField`：`.text`（比例字体，账号名称）、`.mono`（等宽，节点链接与账号 ID）、`.secure`（等宽，口令，可带行内「显示 / 隐藏」）。圆角 10，聚焦时柔和强调色描边，错误提示在下方，12pt `Palette.red`。
+- 分段控件 `CCSegmented` 在 macOS 26+ 采用同心胶囊造型，跟随深浅色自适应。
 
 ## 7. 新建与恢复账号（Direction B）
 
-- 新建编辑页的顶栏为「新建账号」和蓝字「↺ 恢复备份」。选择备份与建号前失败时，「恢复账号」左侧有返回新建按钮。两个入口在同一个弹窗内切换并保留输入，减少动态效果开启时直接切换。其余阶段顶栏只显示标题与关闭按钮。
+- 新建编辑页顶栏只放「新建账号」和关闭按钮；「↺ 恢复备份」作为 `.cc` 次按钮放在底栏左下角，与右下角「检测 / 创建」左右对齐。选择备份与建号前失败时，「恢复账号」左侧有返回新建按钮。两个入口在同一个弹窗内切换并保留输入，减少动态效果开启时直接切换。其余阶段顶栏只显示标题与关闭按钮。
 - 菜单栏「账号」提供「从备份恢复账号…」（⌘⇧R），与新建共用运行环境准入。
 - 节点检测中可「取消」，检测通过后可「返回」，两者都回到编辑并保留输入。
 - 恢复选文件页用「继续」。预览可编辑账号名称，ID 自动派生。预览显示备份时间与来源版本，固定节点凭据只显示安全标签和探活结果。同出口 IP 时提示，探活失败默认勾选「不使用备份中的节点（恢复后重新绑定）」。恢复预览主按钮为「恢复」。
@@ -181,3 +182,23 @@ flowchart TD
 | 通用错误弹窗标题 | 操作失败（正文写明哪个操作失败） |
 
 [术语矩阵](matrix/terminology.md) 由测试生成。源码门禁 `testSourceLintGlossary` 拦截已知错别字（如「原共有」），并要求「已暂停联网」只取自 `AccountPhase.pausedDisconnected.label`。
+
+---
+
+## 10. macOS 27 原生 Liquid Glass 架构、2+1 概览与快速真机验收
+
+以下基座规范由 `UXSnapshotTests.testSourceLintNativeAdaptiveChrome`、`app/scripts/build-app.sh` 与 `scripts/ux-live-audit.sh` 共同锁定：
+
+1. **原生窗口与侧栏骨架**：
+   - `AppDelegate` 使用 `NSHostingController`（开启 `sceneBridgingOptions = [.toolbars, .title]`），`toolbarStyle = .unified`、`titlebarSeparatorStyle = .none`，禁止使用无 toolbar 桥接的纯 `NSHostingView` 手画顶栏。
+   - `RootView` 使用原生 `NavigationSplitView` + `.listStyle(.sidebar)`，选区高亮与交通灯/侧栏折叠按钮交给系统。
+   - 工具栏分段器使用 `.pickerStyle(.segmented)`（不加固定死宽），右侧操作项彼此使用 `ToolbarSpacer(.fixed)` 分隔，下拉菜单必须用原生 `Menu`（禁止 `.popover` 假菜单）。
+2. **SDK 链接对齐**：
+   - `app/scripts/build-app.sh` 在签名之前以 `xcrun vtool -set-build-version` 写入当前 Xcode SDK 版本（macOS ≥ 26），并用 `otool -l` 机械校验，防止 SwiftPM 隐式写入旧 SDK（如 `14.0`）导致系统降级成兼容外观并出现接缝台阶。
+3. **深 / 浅色自适应 Token**：
+   - 禁止在生产路径硬编码 `.aqua` 或 `.environment(\.colorScheme, .light)`；全部表面色、分割线、状态底色均通过 `Palette` 语义与 `Color.dynamic(...)` 随系统深浅色切换（仅终端关机/运行页保留深色终端画布）。
+4. **概览响应式 2+1 等高 Bento 布局**：
+   - 详情区宽度 `≥ 760pt` 时，第一排为「网络出口」与「Claude 账号」并排 2 列，强制严格等高、顶栏等高对齐（`minHeight: 26`）；第二排为全宽「项目文件夹」。
+   - 详情区宽度 `< 760pt` 时自动退回单列堆叠，确保小窗与窄分屏零截断。
+5. **快速真机自检（`scripts/ux-live-audit.sh`）**：
+   - 所有界面/交互改动都直接先跑 `bash scripts/ux-live-audit.sh`（使用隔离的 `/tmp/cchouse-ux-audit-home`），自动采集主窗浅色、2× 顶栏接缝、原生菜单、新建/偏好弹窗、浏览器/终端关机态、主窗深色共 8 屏实机截图并先由 AI 逐张核查修正，确认无视觉瑕疵后再交维护者真机验真。

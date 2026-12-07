@@ -33,8 +33,18 @@ struct AccountEntrySheet: View {
             }
         } footer: {
             switch mode {
-            case .new: node.footer.transition(.opacity)
-            case .restore: restore.footer.transition(.opacity)
+            case .new:
+                if let restoreLink = spec.restoreLink {
+                    Button { switchMode(to: .restore) } label: {
+                        Label(restoreLink, systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.cc)
+                    .disabled(!model.canCreateAccount)
+                    .transition(.opacity)
+                }
+                node.footer.transition(.opacity)
+            case .restore:
+                restore.footer.transition(.opacity)
             }
         } leadingAccessory: {
             if let backLabel = spec.backLabel {
@@ -47,14 +57,7 @@ struct AccountEntrySheet: View {
                 .transition(.opacity)
             }
         } trailingAccessory: {
-            if let restoreLink = spec.restoreLink {
-                Button { switchMode(to: .restore) } label: {
-                    Label(restoreLink, systemImage: "arrow.counterclockwise")
-                }
-                .buttonStyle(.ccLink)
-                .disabled(!model.canCreateAccount)
-                .transition(.opacity)
-            }
+            EmptyView()
         }
         .onChange(of: model.accountEntryRestoreRequest) {
             // ⇧⌘R while the sheet is open: only the 新建 edit page (the one showing 恢复备份) switches.

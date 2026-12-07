@@ -8,24 +8,35 @@ import SwiftUI
 struct OverviewView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    @State private var canvasWidth: CGFloat = 900
 
     var body: some View {
+        let twoColumn = canvasWidth >= 760
         ScrollView {
-            VStack(spacing: 14) {
+            VStack(spacing: 16) {
                 if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseSetup.isWorking {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
                 if rt.restorePending {
                     NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
-                ClaudeCard(rt: rt)
-                NodeCard(rt: rt)
+                if twoColumn {
+                    HStack(alignment: .top, spacing: 16) {
+                        NodeCard(rt: rt, compact: true)
+                        ClaudeCard(rt: rt, compact: true)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    NodeCard(rt: rt, compact: false)
+                    ClaudeCard(rt: rt, compact: false)
+                }
                 FoldersCard(rt: rt)
             }
-            .frame(maxWidth: 660)
-            .padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 32)
+            .frame(maxWidth: twoColumn ? 860 : 700)
+            .padding(.horizontal, 36).padding(.top, 24).padding(.bottom, 36)
             .frame(maxWidth: .infinity)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .background(Palette.canvas)
         .onAppear { rt.refreshClaudeStatus() }
     }
@@ -67,8 +78,8 @@ struct ClaudeCodeBanner: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0xEEF5FF)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.accent.opacity(0.22), lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.infoBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.infoBorder, lineWidth: 0.5))
     }
 
     private var failed: Bool { if case .failed = cache.state { return true }; return false }
@@ -88,59 +99,80 @@ struct ClaudeCodeBanner: View {
 
 struct Card<Content: View, Actions: View>: View {
     var label: String
+    var fillHeight: Bool = false
     @ViewBuilder var actions: Actions
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink3)
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .tracking(0.2)
+                    .foregroundStyle(Palette.ink3)
                 Spacer()
                 actions
             }
-            .frame(minHeight: 22)
+            .frame(minHeight: 26)
             .padding(.bottom, 12)
             content
+            if fillHeight {
+                Spacer(minLength: 0)
+            }
         }
-        .padding(.horizontal, 20).padding(.vertical, 18)
+        .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
+        .padding(.horizontal, 22).padding(.vertical, 20)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.03), radius: 1.5, x: 0, y: 1)
-                .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.055), radius: 10, x: 0, y: 4)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Palette.cardSurface)
         )
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
     }
 }
 
 struct ClaudeCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    var compact: Bool = false
 
     static let offlineHint = "绑定节点后可登录"
 
     var body: some View {
         let s = rt.claude
-        Card(label: "Claude 账号") {
-            if let plan = s?.plan, s?.loggedIn == true {
-                Text(plan).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Palette.ink)
-                    .padding(.horizontal, 9).frame(height: 22)
-                    .background(Capsule().fill(Palette.planBadge))
+        Card(label: "Claude 账号", fillHeight: compact) {
+            if let s, s.loggedIn {
+                Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
             }
         } content: {
             if let s, s.loggedIn {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(s.email ?? "已登录").font(.system(size: 16, weight: .semibold)).tracking(-0.2).lineLimit(1)
-                    Spacer()
-                    Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
-                        .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(s.email ?? "已登录")
+                        .font(.system(size: compact ? 15.5 : 16, weight: .semibold))
+                        .tracking(-0.2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let plan = s.plan {
+                        Text(plan).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.ink2)
+                            .padding(.horizontal, 8).frame(height: 20)
+                            .background(Capsule().fill(Palette.planBadge))
+                    }
+                    Spacer(minLength: 0)
                 }
                 // Usage is reported by Claude Code itself: until it has run once both bars read 「—」.
-                HStack(spacing: 20) {
-                    QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
-                    QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
+                if compact {
+                    VStack(spacing: 12) {
+                        QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset, compact: true)
+                        QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset, compact: true)
+                    }
+                    .padding(.top, 16)
+                } else {
+                    HStack(spacing: 24) {
+                        QuotaBar(name: "5 小时额度", pct: s.rate5hPct, reset: s.rate5hReset)
+                        QuotaBar(name: "7 天额度", pct: s.rate7dPct, reset: s.rate7dReset)
+                    }
+                    .padding(.top, 16)
                 }
-                .padding(.top, 16)
             } else if rt.mode == .offline || NodeWizard.needsBinding(rt) {
                 // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 Text(Self.offlineHint).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
@@ -164,18 +196,26 @@ struct QuotaBar: View {
     var name: String
     var pct: Double?
     var reset: String?
+    var compact: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(name).foregroundStyle(Palette.ink2).font(.system(size: 12, weight: .medium))
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(name).foregroundStyle(Palette.ink2).font(.system(size: 12, weight: .medium))
+                if compact {
                     Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(Palette.ink)
                 }
                 Spacer(minLength: 8)
-                Text(Fmt.resetLabel(reset) ?? "").font(.system(size: 11)).foregroundStyle(Palette.ink3).lineLimit(1)
+                Text(Fmt.resetLabel(reset) ?? "").font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
+            }
+            if !compact {
+                Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
+                    .font(.system(size: 22, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(Palette.ink)
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {
@@ -202,11 +242,12 @@ struct QuotaBar: View {
 struct NodeCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    var compact: Bool = false
     var previewBinding = false
 
     var body: some View {
         if rt.isBindingFixedNode || previewBinding {
-            Card(label: "网络") {
+            Card(label: "网络出口", fillHeight: compact) {
                 ProgressView().controlSize(.small)
             } content: {
                 Text(AccountRuntime.fixedNodeBindingStatus).font(.system(size: 18, weight: .semibold))
@@ -231,7 +272,7 @@ struct NodeCard: View {
 
     /// Offline: the state in large type and one button.
     private var offlineCard: some View {
-        Card(label: "网络") {
+        Card(label: "网络出口", fillHeight: compact) {
             networkButton
         } content: {
             Text("未联网")
@@ -242,7 +283,7 @@ struct NodeCard: View {
 
     /// 本机网络 (VZNAT): a neutral state, with 绑定节点 one click away.
     private var hostDirectCard: some View {
-        Card(label: "网络") {
+        Card(label: "网络出口", fillHeight: compact) {
             networkButton
         } content: {
             Text("本机网络")
@@ -254,7 +295,7 @@ struct NodeCard: View {
     private var fixedCard: some View {
         let probe = rt.config.lastProbe
         let pending = NodeWizard.needsBinding(rt)
-        return Card(label: "网络") {
+        return Card(label: "网络出口", fillHeight: compact) {
             HStack(spacing: 8) {
                 if !pending {
                     Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测")
@@ -266,16 +307,100 @@ struct NodeCard: View {
         } content: {
             let detailTooltip = [rt.config.proxy?.endpointLabel, probe.map { "\($0.latencyMs)ms" }]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            VStack(alignment: .leading, spacing: 6) {
-                Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                    .font(.system(size: pending ? 18 : 24, weight: .semibold, design: pending ? .default : .monospaced))
-                    .tracking(pending ? -0.27 : -0.6)
-                    .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
-                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.system(size: 13)).foregroundStyle(Palette.ink2)
+            if compact {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                            .font(.system(size: pending ? 18 : 26, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                            .monospacedDigit()
+                            .tracking(pending ? -0.27 : -0.7)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
+                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
+                            .lineLimit(1)
+                    }
+                    if !pending, let probe, !rt.showsDisconnect {
+                        Spacer(minLength: 14)
+                        Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.bottom, 12)
+                        HStack(alignment: .center) {
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text("延迟").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                                Text("\(probe.latencyMs)")
+                                    .font(.system(size: 16, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                                Text("ms").font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
+                            }
+                            Spacer(minLength: 8)
+                            RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
+                        }
+                    }
+                }
+                .help(detailTooltip)
+            } else {
+                HStack(alignment: .center, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                            .font(.system(size: pending ? 18 : 30, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                            .monospacedDigit()
+                            .tracking(pending ? -0.27 : -0.8)
+                            .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
+                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
+                    }
+                    Spacer(minLength: 16)
+                    if !pending, let probe, !rt.showsDisconnect {
+                        VStack(alignment: .trailing, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                Text("\(probe.latencyMs)")
+                                    .font(.system(size: 22, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+                                Text("ms")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Palette.ink2)
+                            }
+                            RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
+                        }
+                    }
+                }
+                .help(detailTooltip)
             }
-            .help(detailTooltip)
+        }
+    }
+}
+
+private struct RouteHopsIndicator: View {
+    var twoHop: Bool
+    var active: Bool
+
+    private var stops: [String] { twoHop ? ["宿主", "中继", "出口"] : ["宿主", "出口"] }
+
+    var body: some View {
+        VStack(alignment: .center, spacing: 4) {
+            HStack(spacing: 0) {
+                ForEach(Array(stops.enumerated()), id: \.offset) { idx, _ in
+                    Circle()
+                        .fill(active ? (idx == stops.count - 1 ? Palette.green : Palette.ink2) : Palette.grayDot)
+                        .frame(width: 5, height: 5)
+                    if idx < stops.count - 1 {
+                        Rectangle()
+                            .fill(Palette.hairline2)
+                            .frame(width: 22, height: 1)
+                    }
+                }
+            }
+            HStack(spacing: twoHop ? 9 : 14) {
+                ForEach(stops, id: \.self) { label in
+                    Text(label)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.ink3)
+                }
+            }
         }
     }
 }
@@ -314,8 +439,13 @@ struct FoldersCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 2)
             } else {
-                VStack(spacing: 2) {
-                    ForEach(rt.config.sharedFolders) { f in FolderRow(folder: f, rt: rt) }
+                VStack(spacing: 0) {
+                    ForEach(Array(rt.config.sharedFolders.enumerated()), id: \.element.id) { idx, f in
+                        if idx > 0 {
+                            Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.horizontal, 10)
+                        }
+                        FolderRow(folder: f, rt: rt)
+                    }
                 }
                 .padding(.horizontal, -10)
             }
@@ -350,10 +480,10 @@ struct FolderRow: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Palette.ink2)
                     .lineLimit(1)
-                    .padding(.horizontal, 8).padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(hex: 0xF1F5F9)))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.pillSurface))
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.06), lineWidth: 0.5))
+                        .strokeBorder(Palette.hairline, lineWidth: 0.5))
                     .fixedSize()
                 if !FileManager.default.fileExists(atPath: folder.hostPath) {
                     Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
@@ -380,7 +510,7 @@ struct FolderRow: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 8.5)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(hover ? 0.035 : 0)))
+            .fill(hover ? Palette.controlSurface : .clear))
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.12), value: hover)
     }
@@ -389,10 +519,10 @@ struct FolderRow: View {
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: symbol == "xmark" ? 10.5 : 11, weight: .medium))
+                .font(.system(size: symbol == "xmark" ? 11 : 11.5, weight: .medium))
                 .frame(width: 24, height: 24)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(
-                    hovered.wrappedValue ? Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(hoverFill) : .clear))
+                    hovered.wrappedValue ? Palette.controlSurface : .clear))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -461,7 +591,7 @@ struct BrowserView: View {
                     .accessibilityHidden(true)
                     .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(hex: 0xFAF9F6))
+                .background(Palette.canvas)
             } else {
                 GuestDisplayRepresentable(rt: rt)
             }
@@ -475,7 +605,7 @@ struct BrowserView: View {
                 .allowsHitTesting(true)
             }
         }
-        .background(Color(hex: 0xFAF9F6))
+        .background(Palette.canvas)
         .safeAreaInset(edge: .top, spacing: 0) {
             if model.clipboardPaused.contains(rt.id), rt.clipboardSyncEnabled, !rt.showsDisconnect {
                 HStack(spacing: 6) {
@@ -518,9 +648,7 @@ struct BrowserView: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 12).padding(.vertical, 5)
-                .background(Capsule().fill(.regularMaterial))
-                .overlay(Capsule().strokeBorder(Palette.hairline2, lineWidth: 0.5))
-                .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.10), radius: 8, x: 0, y: 2)
+                .modifier(BrowserControlsPillModifier())
                 .padding(.bottom, 14).padding(.trailing, 14)
             }
         }
@@ -531,6 +659,19 @@ struct BrowserView: View {
 enum BrowserChrome {
     /// 剪贴板同步 / 中文输入 pill: only on a running VM whose page is not under the disconnect scrim.
     static func showsControls(vmRunning: Bool, disconnected: Bool) -> Bool { vmRunning && !disconnected }
+}
+
+private struct BrowserControlsPillModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: .capsule)
+        } else {
+            content
+                .background(Capsule().fill(.regularMaterial))
+                .overlay(Capsule().strokeBorder(Palette.hairline2, lineWidth: 0.5))
+                .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.10), radius: 8, x: 0, y: 2)
+        }
+    }
 }
 
 struct GuestDisplayRepresentable: NSViewRepresentable {
@@ -571,7 +712,7 @@ struct IMEBar: View {
                 .font(.system(size: 13.5))
                 .padding(.horizontal, 10)
                 .frame(height: 34)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white))
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.cardSurface))
                 .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.hairline2, lineWidth: 0.5))
                 .focused($focused)
                 .onSubmit {
@@ -592,7 +733,6 @@ struct IMEBar: View {
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(.regularMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.88)))
         )
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Palette.accent, lineWidth: 1))
         .shadow(color: Color(red: 15 / 255, green: 29 / 255, blue: 56 / 255).opacity(0.24), radius: 22, x: 0, y: 12)

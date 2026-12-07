@@ -202,13 +202,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = "cchouse"
-        w.appearance = NSAppearance(named: .aqua)
-        w.titlebarAppearsTransparent = true
-        w.titleVisibility = .hidden
+        w.toolbarStyle = .unified
+        w.titlebarSeparatorStyle = .none
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 940, height: 600)
         w.delegate = self
-        w.contentView = NSHostingView(rootView: RootView().environmentObject(model))
+        let hosting = NSHostingController(rootView: RootView().environmentObject(model))
+        if #available(macOS 15.0, *) {
+            hosting.sceneBridgingOptions = [.toolbars, .title]
+        }
+        w.contentViewController = hosting
+        #if DEBUG
+        if Self.isDevBuild(), ProcessInfo.processInfo.environment["CCH_UI_PREVIEW"] == "1" {
+            switch ProcessInfo.processInfo.environment["CCH_PREVIEW_APPEARANCE"] {
+            case "dark": w.appearance = NSAppearance(named: .darkAqua)
+            case "light": w.appearance = NSAppearance(named: .aqua)
+            default: break
+            }
+        }
+        #endif
         if let frame = model.global.windowFrame { w.setFrame(from: frame) } else { w.center() }
         w.setFrameAutosaveName("cchouse.main")
         window = w
@@ -413,7 +425,6 @@ public func runCCHouse() {
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.regular)
-    app.appearance = NSAppearance(named: .aqua) // the design is light-only
     withExtendedLifetime(delegate) { app.run() }
 }
 
