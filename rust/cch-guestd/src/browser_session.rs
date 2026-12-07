@@ -59,19 +59,34 @@ pub const OUTPUT_LIMIT: usize = 64;
 /// while a cold `python3` start still fits.
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-const PROFILE_DIRS: [&str; 4] = [".config", "chromium", "Default", "Network"];
+const PROFILE_DIRS: [&str; 3] = [".config", "chromium", "Default"];
 
 /// Returns the Default profile cookie database after checking that every component below
 /// `home` is a real directory (and the database a regular file) owned by `uid`.
+///
+/// Chromium keeps it at `Default/Cookies` (Debian's default) until `TriggerNetworkDataMigration`
+/// moves it to `Default/Network/Cookies`. The migrated one wins; the legacy one is used only when
+/// `Network` or `Network/Cookies` does not exist, never when either is unsafe.
 pub fn cookie_db(home: &Path, uid: u32) -> io::Result<PathBuf> {
-    let mut path = home.to_path_buf();
+    resolve(home, |path, dir| owned(path, uid, dir))
+}
+
+fn resolve(home: &Path, check: impl Fn(&Path, bool) -> io::Result<()>) -> io::Result<PathBuf> {
+    let mut profile = home.to_path_buf();
     for dir in PROFILE_DIRS {
-        path.push(dir);
-        owned(&path, uid, true)?;
+        profile.push(dir);
+        check(&profile, true)?;
     }
-    path.push("Cookies");
-    owned(&path, uid, false)?;
-    Ok(path)
+    let network = profile.join("Network");
+    let migrated = network.join("Cookies");
+    match check(&network, true).and_then(|()| check(&migrated, false)) {
+        Ok(()) => return Ok(migrated),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let legacy = profile.join("Cookies");
+    check(&legacy, false)?;
+    Ok(legacy)
 }
 
 fn owned(path: &Path, uid: u32, dir: bool) -> io::Result<()> {
@@ -148,10 +163,20 @@ mod tests {
     /// cold `/usr/bin/python3` shim start against `TIMEOUT` on CI runners.
     static WARM_PYTHON: std::sync::Once = std::sync::Once::new();
 
-    struct Home(PathBuf);
+    /// Debian's default layout, and the one `TriggerNetworkDataMigration` moves it to.
+    const LEGACY: &str = "Default/Cookies";
+    const MIGRATED: &str = "Default/Network/Cookies";
+    const LAYOUTS: [&str; 2] = [LEGACY, MIGRATED];
+
+    /// A temporary home whose fixtures go to the cookie database at `.config/chromium/<.1>`.
+    struct Home(PathBuf, &'static str);
 
     impl Home {
         fn new() -> Self {
+            Self::at(MIGRATED)
+        }
+
+        fn at(layout: &'static str) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "cch-browser-session-{}-{} dir?#%",
                 std::process::id(),
@@ -159,17 +184,30 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(path, layout)
+        }
+
+        fn profile(&self) -> PathBuf {
+            self.0.join(".config/chromium/Default")
         }
 
         fn network(&self) -> PathBuf {
-            self.0.join(".config/chromium/Default/Network")
+            self.profile().join("Network")
+        }
+
+        fn cookies(&self) -> PathBuf {
+            self.0.join(".config/chromium").join(self.1)
         }
 
         fn db(&self, setup: &str) -> &Self {
-            fs::create_dir_all(self.network()).unwrap();
+            self.db_at(self.1, setup)
+        }
+
+        fn db_at(&self, layout: &str, setup: &str) -> &Self {
+            let path = self.0.join(".config/chromium").join(layout);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             let status = Command::new("sqlite3")
-                .arg(self.network().join("Cookies"))
+                .arg(path)
                 .arg(setup)
                 .stdout(Stdio::null())
                 .status()
@@ -209,7 +247,7 @@ mod tests {
         /// The query without any guard: proves a fixture would match if it were read.
         fn unguarded(&self) -> String {
             let raw = Command::new("sqlite3")
-                .arg(self.network().join("Cookies"))
+                .arg(self.cookies())
                 .arg(format!("{};", query_sql()))
                 .output()
                 .unwrap();
@@ -291,12 +329,15 @@ mod tests {
 
     #[test]
     fn unexpired_session_cookie_on_either_host_is_detected() {
-        for host in [".claude.ai", "claude.ai"] {
-            let home = Home::new();
-            assert_eq!(
-                home.db(&cookie(host, "sessionKey", FUTURE)).probe(),
-                Some(true)
-            );
+        for layout in LAYOUTS {
+            for host in [".claude.ai", "claude.ai"] {
+                let home = Home::at(layout);
+                assert_eq!(
+                    home.db(&cookie(host, "sessionKey", FUTURE)).probe(),
+                    Some(true),
+                    "{layout} {host}"
+                );
+            }
         }
     }
 
@@ -311,12 +352,14 @@ mod tests {
             (".claude.ai", "sessionKeyX", FUTURE),
             (".claude.ai", "other", FUTURE),
         ] {
-            let home = Home::new();
-            assert_eq!(
-                home.db(&cookie(host, name, expires)).probe(),
-                Some(false),
-                "{host} {name} {expires}"
-            );
+            for layout in LAYOUTS {
+                let home = Home::at(layout);
+                assert_eq!(
+                    home.db(&cookie(host, name, expires)).probe(),
+                    Some(false),
+                    "{layout} {host} {name} {expires}"
+                );
+            }
         }
     }
 
@@ -327,17 +370,15 @@ mod tests {
         fs::create_dir_all(home.network()).unwrap();
         assert_eq!(home.probe(), None);
 
-        let home = Home::new();
-        assert_eq!(home.db("CREATE TABLE other(x);").probe(), None);
+        for layout in LAYOUTS {
+            let home = Home::at(layout);
+            assert_eq!(home.db("CREATE TABLE other(x);").probe(), None, "{layout}");
 
-        let home = Home::new();
-        fs::create_dir_all(home.network()).unwrap();
-        fs::write(
-            home.network().join("Cookies"),
-            b"not a sqlite database at all",
-        )
-        .unwrap();
-        assert_eq!(home.probe(), None);
+            let home = Home::at(layout);
+            fs::create_dir_all(home.cookies().parent().unwrap()).unwrap();
+            fs::write(home.cookies(), b"not a sqlite database at all").unwrap();
+            assert_eq!(home.probe(), None, "{layout}");
+        }
     }
 
     #[test]
@@ -410,11 +451,13 @@ mod tests {
             }
         }
         for (kind, setup) in setups {
-            let home = Home::new();
-            home.db(&setup);
-            // Each fixture would match if read: the schema checks alone must reject it.
-            assert_eq!(home.unguarded(), "1", "{kind}: {setup}");
-            assert_eq!(home.probe(), None, "{kind}: {setup}");
+            for layout in LAYOUTS {
+                let home = Home::at(layout);
+                home.db(&setup);
+                // Each fixture would match if read: the schema checks alone must reject it.
+                assert_eq!(home.unguarded(), "1", "{layout} {kind}: {setup}");
+                assert_eq!(home.probe(), None, "{layout} {kind}: {setup}");
+            }
         }
     }
 
@@ -536,7 +579,7 @@ mod tests {
             let home = Home::new();
             let mut parent = home.0.clone();
             let mut source = real.0.clone();
-            for component in PROFILE_DIRS {
+            for component in [".config", "chromium", "Default", "Network"] {
                 source.push(component);
                 if component == dir {
                     symlink(&source, parent.join(component)).unwrap();
@@ -559,10 +602,114 @@ mod tests {
     }
 
     #[test]
-    fn foreign_owner_is_rejected() {
-        let home = Home::new();
+    fn migrated_database_takes_precedence_over_the_legacy_one() {
+        let home = Home::at(LEGACY);
+        home.db_at(LEGACY, &cookie(".claude.ai", "sessionKey", FUTURE));
+        assert_eq!(home.probe(), Some(true));
+        home.db_at(MIGRATED, &cookie(".claude.ai", "sessionKey", PAST));
+        assert_eq!(
+            cookie_db(&home.0, uid()).unwrap(),
+            home.network().join("Cookies")
+        );
+        assert_eq!(home.probe(), Some(false));
+
+        let home = Home::at(MIGRATED);
+        home.db_at(LEGACY, &cookie(".claude.ai", "sessionKey", PAST));
+        home.db_at(MIGRATED, &cookie(".claude.ai", "sessionKey", FUTURE));
+        assert_eq!(home.probe(), Some(true));
+
+        // An empty `Network` directory (no database yet) still falls back.
+        let home = Home::at(LEGACY);
         home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
-        assert!(cookie_db(&home.0, uid().wrapping_add(1)).is_err());
+        fs::create_dir_all(home.network()).unwrap();
+        assert_eq!(home.probe(), Some(true));
+    }
+
+    #[test]
+    fn unsafe_migrated_path_never_falls_back_to_the_legacy_database() {
+        let real = Home::new();
+        real.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+
+        let home = Home::at(LEGACY);
+        home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+        assert_eq!(home.probe(), Some(true));
+        symlink(real.network(), home.network()).unwrap();
+        assert_eq!(home.probe(), None, "Network symlink");
+
+        let home = Home::at(LEGACY);
+        home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+        symlink(real.0.join("missing"), home.network()).unwrap();
+        assert_eq!(home.probe(), None, "dangling Network symlink");
+
+        let home = Home::at(LEGACY);
+        home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+        fs::create_dir_all(home.network()).unwrap();
+        symlink(real.cookies(), home.network().join("Cookies")).unwrap();
+        assert_eq!(home.probe(), None, "Network/Cookies symlink");
+
+        let home = Home::at(LEGACY);
+        home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+        fs::create_dir_all(home.network().join("Cookies")).unwrap();
+        assert_eq!(home.probe(), None, "Network/Cookies directory");
+
+        let home = Home::at(LEGACY);
+        home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+        fs::write(home.network(), b"").unwrap();
+        assert_eq!(home.probe(), None, "Network file");
+
+        let home = Home::new();
+        fs::create_dir_all(home.profile()).unwrap();
+        symlink(real.cookies(), home.profile().join("Cookies")).unwrap();
+        assert_eq!(home.probe(), None, "legacy Cookies symlink");
+    }
+
+    #[test]
+    fn foreign_owned_migrated_path_never_falls_back_to_the_legacy_database() {
+        let uid = uid();
+        let home = Home::at(LEGACY);
+        home.db_at(LEGACY, &cookie(".claude.ai", "sessionKey", FUTURE));
+        home.db_at(MIGRATED, &cookie(".claude.ai", "sessionKey", FUTURE));
+        let foreign = |target: PathBuf| {
+            resolve(&home.0, |path, dir| {
+                let owner = if path == target {
+                    uid.wrapping_add(1)
+                } else {
+                    uid
+                };
+                owned(path, owner, dir)
+            })
+        };
+        assert_eq!(
+            foreign(home.0.join("unrelated")).unwrap(),
+            home.network().join("Cookies")
+        );
+        for target in [home.network(), home.network().join("Cookies")] {
+            let error = foreign(target.clone()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{target:?}");
+        }
+        fs::remove_file(home.network().join("Cookies")).unwrap();
+        assert_eq!(
+            foreign(home.network()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            foreign(home.0.join("unrelated")).unwrap(),
+            home.profile().join("Cookies")
+        );
+        let error = foreign(home.profile().join("Cookies")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn foreign_owner_is_rejected() {
+        for layout in LAYOUTS {
+            let home = Home::at(layout);
+            home.db(&cookie(".claude.ai", "sessionKey", FUTURE));
+            assert!(
+                cookie_db(&home.0, uid().wrapping_add(1)).is_err(),
+                "{layout}"
+            );
+        }
     }
 
     #[test]
