@@ -114,7 +114,7 @@ os.chmod(base_dir, 0o700)
 (base_dir / "debian13-arm64.raw").write_bytes(media_bytes)
 (base_dir / "debian13-arm64.efi").write_bytes(media_bytes)
 base_manifest = {
-    "version": runtime_manifest["version"],
+    "version": runtime_manifest["manifest_version"],
     "built_at": now_iso,
     "disk_id": runtime_manifest["disk_id"],
     "disk": {"sha256": media_hash, "size_bytes": len(media_bytes)},
