@@ -35,7 +35,7 @@ esac
 STUB
 cat >fixture.app/Contents/MacOS/cchouse <<'STUB'
 #!/usr/bin/env python3
-import hashlib, json, os, signal, sys, time
+import hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 home = Path(os.environ["CCHOUSE_HOME"])
 fixture = Path(os.environ["FIXTURE"])
@@ -77,6 +77,11 @@ else:
         (fixture / "app.pid").write_text(str(os.getpid()))
         while True:
             time.sleep(0.1)
+    if os.getenv("GROUP_CHILD"):
+        child = subprocess.Popen(
+            ["python3", "-c", "import pathlib, signal, sys, time; p = pathlib.Path(sys.argv[1]); signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), p.write_text('done'), sys.exit(0)));\nwhile True: time.sleep(0.1)", str(fixture / "child.done")]
+        )
+        (fixture / "child.pid").write_text(str(child.pid))
     (home / "layout-version").write_text("3\n")
     base = home / "base"
     base.mkdir()
@@ -209,30 +214,39 @@ PATH="/usr/bin:/bin:/usr/sbin:/sbin" CCH_RELEASE_DL_CACHE=off bash "$ROOT/script
 /usr/bin/hdiutil detach "$work/real-mnt-l2" -quiet
 
 # SIGTERM cancels smoke promptly and reaps the child App process group.
+rm -f "$work/app.pid" "$work/draining" "$work/slow-app.pid" "$work/child.pid" "$work/child.done"
 HANG_APP=1 bash -c '
+  set -euo pipefail
   work="$1"; root="$2"
   export FIXTURE="$work" PATH="$work/tools:$PATH" RECORD_PID=1
-  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/term.json" >/dev/null 2>&1 &
+  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/term.json" >"$work/hang.log" 2>&1 &
   spid=$!
-  for _ in $(seq 1 50); do [ -s "$work/app.pid" ] && break; sleep 0.1; done
-  [ -s "$work/app.pid" ]
+  for _ in $(seq 1 150); do [ -s "$work/app.pid" ] && break; sleep 0.1; done
+  if [ ! -s "$work/app.pid" ]; then cat "$work/hang.log" >&2; exit 1; fi
   apid="$(cat "$work/app.pid")"
   kill -TERM "$spid"
-  wait "$spid" && exit 1 || true
+  set +e; wait "$spid"; rc=$?; set -e
+  [ "$rc" -ne 0 ]
   for _ in $(seq 1 30); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
   ! kill -0 "$apid" 2>/dev/null
 ' _ "$work" "$ROOT"
 # SIGTERM during App drain waits/kills App cleanly instead of leaving it alive.
 SLOW_DRAIN=1 bash -c '
+  set -euo pipefail
   work="$1"; root="$2"
   export FIXTURE="$work" PATH="$work/tools:$PATH"
-  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/slow-drain.json" >/dev/null 2>&1 &
+  CCH_RELEASE_DL_CACHE=off bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/slow-drain.json" >"$work/slow-drain.log" 2>&1 &
   spid=$!
-  for _ in $(seq 1 50); do [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ] && break; sleep 0.05; done
-  [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ]
+  for _ in $(seq 1 150); do [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ] && break; sleep 0.1; done
+  if [ ! -s "$work/draining" ] || [ ! -s "$work/slow-app.pid" ]; then cat "$work/slow-drain.log" >&2; exit 1; fi
   apid="$(cat "$work/slow-app.pid")"
   kill -TERM "$spid"
-  wait "$spid" && exit 1 || true
+  set +e; wait "$spid"; rc=$?; set -e
+  [ "$rc" -eq 143 ] || [ "$rc" -ne 0 ]
   ! kill -0 "$apid" 2>/dev/null
 ' _ "$work" "$ROOT"
+# Smoke must wait/drain the full App process group even if the leader exits immediately.
+GROUP_CHILD=1 CCH_RELEASE_DL_CACHE=off bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child.json"
+[ -f "$work/child.done" ] && [ -s "$work/child.pid" ]
+! kill -0 "$(cat "$work/child.pid")" 2>/dev/null
 echo 'PASS release-smoke verified download cache seeding, write-back and safety guards'

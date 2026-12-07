@@ -216,6 +216,22 @@ def collect_pinned_digests() -> set[str]:
     candidates.extend([claude_cfg.get("zst_sha256"), claude_cfg.get("raw_sha256")])
     return {item for item in candidates if isinstance(item, str) and HEX64.fullmatch(item)}
 
+def pgroup_alive(pgid: int) -> bool:
+    pg_ok = False
+    try:
+        os.killpg(pgid, 0)
+        pg_ok = True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    if pg_ok:
+        st = subprocess.run(["ps", "-o", "state=", "-g", str(pgid)], capture_output=True, text=True).stdout.splitlines()
+        return any(line.strip() and not line.strip().startswith("Z") for line in st)
+    return False
+
 def await_launch(home, name, check, timeout):
     global active_process, in_drain
     log = work / (name + ".log")
@@ -237,13 +253,12 @@ def await_launch(home, name, check, timeout):
         finally:
             in_drain = True
             try:
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 drain_deadline = time.monotonic() + 25.0
-                while process.poll() is None:
+                while process.poll() is None or pgroup_alive(process.pid):
                     effective = drain_deadline
                     if cancelled:
                         effective = min(drain_deadline, (cancel_at or time.monotonic()) + 5.0)
@@ -252,12 +267,18 @@ def await_launch(home, name, check, timeout):
                             os.killpg(process.pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
-                        process.wait()
+                        if process.poll() is None:
+                            process.wait()
+                        kill_deadline = time.monotonic() + 2.0
+                        while pgroup_alive(process.pid) and time.monotonic() < kill_deadline:
+                            time.sleep(0.05)
                         if not cancelled:
                             sys.exit(f"release-smoke: {name} did not drain before exit")
                         break
                     time.sleep(0.1)
-                status = process.returncode
+                status = process.returncode if process.poll() is not None else process.wait()
+                if not cancelled and pgroup_alive(process.pid):
+                    sys.exit(f"release-smoke: {name} child processes survived drain")
             finally:
                 active_process = None
                 in_drain = False
