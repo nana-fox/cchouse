@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Where a `cch` session starts (`attach.cwd`), and whether the host directory gets shared on the way.
@@ -38,13 +39,16 @@ public enum AttachCwd {
         case .host(let path):
             guard validAbsolutePath(path) else { return .unavailable }
             if share == .skip && tty { return .home(notice: skippedNotice) }
+            let verifiedFolders = folders.filter { folder in
+                guard let verified = try? FolderPolicy.verify(folder, home: home, dataRoot: dataRoot) else { return false }
+                return verified.utf8.elementsEqual(folder.hostPath.utf8)
+            }
+            guard !hasInvalidSharedTail(path, folders: verifiedFolders) else { return .unavailable }
             guard let snap = try? FolderPolicy.inspect(path), validAbsolutePath(snap.realPath),
                   FolderPolicy.isReadableDirectory(snap),
                   FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) == nil else { return .unavailable }
-            let candidates = folders.compactMap { folder -> (AccountConfig.SharedFolder, [String])? in
-                guard let parts = FolderPolicy.relativeComponents(of: snap.realPath, in: folder.hostPath),
-                      let verified = try? FolderPolicy.verify(folder, home: home, dataRoot: dataRoot),
-                      verified.utf8.elementsEqual(folder.hostPath.utf8) else { return nil }
+            let candidates = verifiedFolders.compactMap { folder -> (AccountConfig.SharedFolder, [String])? in
+                guard let parts = FolderPolicy.relativeComponents(of: snap.realPath, in: folder.hostPath) else { return nil }
                 return (folder, parts)
             }
             if let (folder, parts) = candidates.min(by: {
@@ -61,6 +65,29 @@ public enum AttachCwd {
             }
             return .ask(snap)
         }
+    }
+
+    private static func hasInvalidSharedTail(_ path: String, folders: [AccountConfig.SharedFolder]) -> Bool {
+        guard !folders.isEmpty else { return false }
+        let components = path.utf8.split(separator: 0x2F).map { String(decoding: $0, as: UTF8.self) }
+        var prefix = ""
+        for index in components.indices {
+            prefix += "/" + components[index]
+            // Resolve aliases above the share (such as /tmp), then check the original
+            // components below it. The guest opens those directories with O_NOFOLLOW.
+            guard var directory = FolderPolicy.realPath(prefix) else { break }
+            guard folders.contains(where: {
+                FolderPolicy.relativeComponents(of: directory, in: $0.hostPath) != nil
+            }) else { continue }
+            for component in components.dropFirst(index + 1) {
+                guard validComponent(component) else { return true }
+                directory += "/" + component
+                var metadata = stat()
+                guard lstat(directory, &metadata) == 0, (metadata.st_mode & S_IFMT) == S_IFDIR else { return true }
+            }
+            return false
+        }
+        return false
     }
 
     public enum Outcome: Equatable, Sendable {
