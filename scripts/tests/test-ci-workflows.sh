@@ -13,21 +13,24 @@ require_check(daily.fetch('on') == {'push' => {'branches' => ['main']}, 'pull_re
               'required checks must run for all PRs and main pushes')
 require_check(daily.fetch('permissions') == {'contents' => 'read', 'actions' => 'read'},
               'workflow must keep least-privilege read permissions for contents and actions')
-require_check(daily.fetch('jobs').values.map { |job| job['name'] } == ['Privacy and shell checks', 'Rust, App and CLI'],
-              'required check names changed')
-require_check(daily.fetch('jobs').values.none? { |job| job.key?('if') }, 'required check gated at job level')
+daily_jobs = daily.fetch('jobs')
+require_check(daily_jobs.transform_values { |job| job.values_at('name', 'runs-on') } == {
+                'scripts' => ['Privacy and shell checks', 'macos-15'],
+                'native' => ['Rust, App and CLI', 'macos-15'],
+                'guestd-linux' => ['Linux guest daemon', 'ubuntu-latest'],
+              }, 'required check names or runners changed')
+require_check(daily_jobs.values.none? { |job| job.key?('if') }, 'required check gated at job level')
 concurrency = daily.fetch('concurrency')
 require_check(concurrency.fetch('group').include?('|| github.run_id') &&
               concurrency.fetch('cancel-in-progress').include?("github.event_name == 'pull_request'"),
               'a later push could cancel a main CI run')
-require_check(daily.fetch('jobs').values.all? { |job| job['runs-on'] == 'macos-15' }, 'daily runner is not macos-15')
-daily_steps = daily.fetch('jobs').values.flat_map { |job| job.fetch('steps') }
+daily_steps = daily_jobs.values.flat_map { |job| job.fetch('steps') }
 daily_commands = daily_steps.map { |step| step['run'] }.compact.join("\n")
 require_check(daily_commands.include?('scripts/privacy-audit.sh') && daily_commands.include?('scripts/run-shell-tests.py') && daily_commands.include?('scripts/tests/test-*.sh'), 'missing fast scripts/privacy layer')
 audit = daily_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
 require_check(audit && !audit.key?('if'), 'docs or version bumps bypass worktree privacy audit')
 scope = daily_steps.select { |step| step['id'] == 'scope' }
-require_check(scope.length == 2 && scope.all? { |step| !step.key?('if') && step.fetch('run').include?('scripts/ci-scope.py') },
+require_check(scope.length == daily_jobs.length && scope.all? { |step| !step.key?('if') && step.fetch('run').include?('scripts/ci-scope.py') },
               'scope must run scripts/ci-scope.py on both PRs and main pushes')
 validate_plist = daily_steps.find { |step| step['name'] == 'Validate Info.plist' }
 require_check(validate_plist && validate_plist['if'] == "steps.scope.outputs.kind == 'version-bump'" &&
@@ -46,6 +49,17 @@ native_setup_if = "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kin
   step = daily_steps.find { |item| item['name'] == step_name }
   require_check(step && step['if'] == native_setup_if, "#{step_name} must skip docs, version-bump, and scripts")
 end
+linux_steps = daily_jobs.fetch('guestd-linux').fetch('steps')
+linux_test = linux_steps.find { |step| step['name'] == 'Test Linux guestd with systemd cgroup delegation' }
+require_check(linux_test && linux_test['if'] == native_setup_if &&
+              linux_test.fetch('run').include?('--property=Delegate=yes') &&
+              linux_test.fetch('run').include?('CCH_TEST_DELEGATED_CGROUP=1') &&
+              linux_test.fetch('run').include?('test --manifest-path rust/Cargo.toml -p cch-guestd --locked'),
+              'Linux guestd must run locked tests in a delegated cgroup outside fast scopes')
+linux_lint = linux_steps.find { |step| step['name'] == 'Lint Linux guestd and its tests' }
+require_check(linux_lint && linux_lint['if'] == native_setup_if &&
+              linux_lint.fetch('run').include?('clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings'),
+              'Linux guestd must run locked Clippy on all targets outside fast scopes')
 swift = daily_steps.find { |step| step['if'] == "steps.scope.outputs.kind == 'swift'" }.fetch('run')
 require_check(swift.include?('cargo build') && swift.include?('--exclude cch-guestd') &&
               swift.include?('--features tokio/process') &&
@@ -165,7 +179,7 @@ Dir.mktmpdir do |repo|
     api_port = api_io.gets&.strip
     require_check(api_port && api_port.match?(/\A[0-9]+\z/), 'failed to start mock GitHub API server')
 
-    def make_ci_state(anchor_sha, status: 'completed', conclusion: 'success', shell_conc: 'success', native_conc: 'success', branch: 'main', event: 'push')
+    def make_ci_state(anchor_sha, status: 'completed', conclusion: 'success', shell_conc: 'success', native_conc: 'success', linux_test_conc: 'success', linux_lint_conc: 'success', branch: 'main', event: 'push')
       {
         'runs' => {
           anchor_sha => {
@@ -181,7 +195,12 @@ Dir.mktmpdir do |repo|
               {'name' => 'Privacy and shell checks', 'status' => 'completed', 'conclusion' => 'success',
                'steps' => [{'name' => 'Run shell tests', 'status' => 'completed', 'conclusion' => shell_conc}]},
               {'name' => 'Rust, App and CLI', 'status' => 'completed', 'conclusion' => 'success',
-               'steps' => [{'name' => 'Build and test from the checked-in lockfiles', 'status' => 'completed', 'conclusion' => native_conc}]}
+               'steps' => [{'name' => 'Build and test from the checked-in lockfiles', 'status' => 'completed', 'conclusion' => native_conc}]},
+              {'name' => 'Linux guest daemon', 'status' => 'completed', 'conclusion' => 'success',
+               'steps' => [
+                 {'name' => 'Test Linux guestd with systemd cgroup delegation', 'status' => 'completed', 'conclusion' => linux_test_conc},
+                 {'name' => 'Lint Linux guestd and its tests', 'status' => 'completed', 'conclusion' => linux_lint_conc},
+               ]}
             ]
           }
         }
@@ -407,6 +426,12 @@ Dir.mktmpdir do |repo|
 
       File.write(api_state_file, JSON.generate(make_ci_state(base, native_conc: 'skipped')))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor native step skipped')
+
+      File.write(api_state_file, JSON.generate(make_ci_state(base, linux_test_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor Linux test step skipped')
+
+      File.write(api_state_file, JSON.generate(make_ci_state(base, linux_lint_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor Linux Clippy step skipped')
 
       File.write(api_state_file, JSON.generate({'runs' => {base => 500}, 'jobs' => {}}))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor API 500')

@@ -35,10 +35,12 @@ SCRIPT_EXACT_PATHS = frozenset({
 })
 FAST_PUSH_SCOPES = frozenset({"docs", "version-bump", "scripts"})
 
-REQUIRED_FULL_STEPS = {
-    "Privacy and shell checks": "Run shell tests",
-    "Rust, App and CLI": "Build and test from the checked-in lockfiles",
-}
+REQUIRED_FULL_STEPS = (
+    ("Privacy and shell checks", "Run shell tests"),
+    ("Rust, App and CLI", "Build and test from the checked-in lockfiles"),
+    ("Linux guest daemon", "Test Linux guestd with systemd cgroup delegation"),
+    ("Linux guest daemon", "Lint Linux guestd and its tests"),
+)
 
 
 class UniquePlistDict(dict):
@@ -273,7 +275,7 @@ def has_verified_full_main_ci(anchor_sha: str) -> bool:
                     and step.get("conclusion") == "success"
                     for step in (job.get("steps") or [])
                 )
-                for job_name, step_name in REQUIRED_FULL_STEPS.items()
+                for job_name, step_name in REQUIRED_FULL_STEPS
             ):
                 return True
         return False

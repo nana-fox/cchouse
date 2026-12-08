@@ -1,4 +1,4 @@
-# 宿主 ↔ 客机 vsock 协议契约（M1 冻结版）
+# 宿主 ↔ 客机 vsock 协议契约
 
 本契约定义宿主 App（`app/`）与客机守护进程 `cch-guestd`（`rust/cch-guestd/`）通过 `VZVirtioSocketDevice` 通信的端口分配与报文格式。
 
@@ -6,8 +6,8 @@
 
 | vsock 端口 | 方向（连接发起方） | 用途 |
 |---|---|---|
-| `1024` | 宿主 → 客机 | **控制与遥测长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新、Claude 状态查询） |
-| `1025` | 宿主 → 客机 | **交互式 PTY 会话**（每个终端标签或 `cch <账号>` 建立一条独立 vsock 连接） |
+| `1024` | 宿主 → 客机 | **控制长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新与共享代次栅栏、Claude 状态查询） |
+| `1025` | 宿主 → 客机 | **终端会话**（`OPEN` 交互式 PTY，`OPEN2` 严格 PTY 或独立 stdin/stdout/stderr 管道） |
 | `1026` | 宿主 → 客机 | **SSH TCP 透明转发**（`cch ssh-proxy <账号>` 透传至客机 `127.0.0.1:22`） |
 | `1028` | 预留 | 预留给后续「宿主机无缝切换客机 Claude Code」桥接通道，M1 暂不实现 |
 
@@ -21,7 +21,9 @@
 ### 2.1 宿主 → 客机请求（Request）
 | `op` | 参数 | 语义与返回 |
 |---|---|---|
-| `ping` | 无 | 返回 `{id, ok:true, version, gui_ready:bool, ime_bridge:bool, uptime_ms}`。`ime_bridge` 表示私有 IBus 桥已连接且就绪 |
+| `ping` | 无 | 返回 `{id, ok:true, version, build, gui_ready:bool, ime_bridge:bool, uptime_ms, guestd_boot_id, cgroup_reap:bool, capabilities:[string]}`。`ime_bridge` 表示私有 IBus 桥已连接且就绪。`guestd_boot_id` 每次启动随机生成，为 32 位小写十六进制字符串 |
+| `share_fence_begin` | `guestd_boot_id, tx_id: string`，`generation: uint64` | 关闭 `host_path` 准入，开始共享替换事务。成功回显三元组 |
+| `share_fence_commit` | 同 `begin`，另带 `expected_shares: [{share_name: string, host_ino?: uint64, require_new_inode?: bool, expected_btime_sec?: int64, expected_btime_nsec?: uint32}]` | 核验待决事务与实际目录，成功后开启该代次的准入并回显三元组 |
 | `clipboard_set` | `text: string`（≤1 MiB） | 写入客机 X11 `CLIPBOARD`（UTF8_STRING），不回推给宿主 |
 | `paste_text` | `text: string`（≤64 KiB） | `⌘⇧I` 中文输入：暂存原客机剪贴板 → 写入 `text` → `xdotool key --clearmodifiers ctrl+v` → 恢复原剪贴板 |
 | `ime_preedit` | `text: string`（≤64 KiB），`cursor_begin, cursor_end: uint32`，`generation: uint64` | 更新原生 IBus 预编辑及选区。空串清空预编辑 |
@@ -37,7 +39,18 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 `cch-guestd` 连接 `~claude/.cache/cchouse-ime/ime.sock` 前校验私有目录和 socket 的类型、属主及权限，并核对对端 UID。目录以 `0700` 创建，socket 以 `0600` 创建。连接拒绝符号链接、属主非 `claude` 的端点以及对同组或他人开放权限的端点。
 
-### 2.2 客机 → 宿主主动事件（Event）
+### 2.2 两阶段共享代次栅栏
+
+- 守护进程启动时栅栏关闭。`ping` 提供当前实例标识和诊断能力。固定能力为 `open2`、`pty_pipe`、`strict_cwd`、`window_flow`、`share_fence`。只有 systemd 实际委派 cgroup v2 且启动自检通过，才报告 `cgroup_reap: true` 和 `require_cgroup_reap` 能力。
+- 宿主分配递增的 `generation` 和 `tx_id`（1 至 128 UTF-8 字节，无控制字符），先发 `share_fence_begin`。客机核对实例标识，等待已经准入的 `host_path` 会话完成目录打开及启动，再独占栅栏并记录旧代次的客机 inode。旧快照结合此前提交的 inode 和当前对共享根的无跟链扫描，覆盖客机首次收到事务之前已经可见的共享。关栅后记录待决事务。宿主确认响应三个字段精确匹配后，才可替换共享挂载。
+- 宿主替换并复核共享后，以同一三元组提交 `share_fence_commit`。目录表最多 256 项，名称唯一。空串、`.`、`..`、含 `/` 或 NUL、超过 255 UTF-8 字节及内部备份共享 `__cchouse_transfer__` 均拒绝。空表可以提交，只允许该代次的空集合。
+- 客机在总计 2 秒的窗口内执行一次 `sync` 与 `drop_caches`，随后无跟链打开共享并核验完整快照。每个期望目录的设备须与共享根一致。旧快照中已移除的名称须返回 `ENOENT`。验证失败时保持关栅，控制面返回 `ok: false`。
+- `require_new_inode` 缺省为 `false`。若为 `true` 且旧快照中存在同名共享，当前客机 inode 必须与记录的旧 inode 不同。可选的 `host_ino` 仅用于已知客机可见 inode 的情况。Apple VirtioFS 分配自己的客机 inode，宿主 APFS inode 仅用于宿主授权检查。
+- `expected_btime_sec` 和 `expected_btime_nsec` 须成对提供或同时省略，纳秒须小于 1,000,000,000。传入时，客机对同一目录 fd 读取 `statx`，要求 `STATX_BTIME` 有效且秒和纳秒均精确匹配。将同名共享换至另一宿主目录时，宿主须要求新 inode 并提供可区分目标目录的创建时间。无法证明目标身份时保持关栅。
+- 全部检查通过后，客机发布该代次以及每个共享实际核验通过的客机 inode。此后每次 `host_path` 准入都核对已提交 inode，直到下一次 `begin`。
+- 三元组不匹配、确认丢失、控制连接中断或实例变化时，宿主作废旧事务，重新读取实例标识和共享快照，再执行完整的 `begin`、挂载复核和 `commit`。栅栏只约束新 `host_path` 启动，已有会话及旧 `OPEN` 继续按原契约执行。
+
+### 2.3 客机 → 宿主主动事件（Event）
 | `event` | 字段 | 触发时机 |
 |---|---|---|
 | `gui_ready` | `width, height` | X11/Openbox + Chromium 首窗映射完成 |
@@ -49,8 +62,11 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 在 IBus 报告普通可编辑上下文聚焦时 `active: true`。桥每次收到普通可编辑焦点进入回调或从密码用途切回普通输入时分配一个递增的 `generation`。当 `!available || !active || password` 时，`generation` 为 0。IBus 输入用途为 `8` 或 `9` 的聚焦上下文报告 `password: true`、`active: false`。客机依赖输入客户端上报的 IBus 用途。Chromium 的 X11/GTK 路径通过简单输入上下文处理密码框，忽略私有 IBus 的提交，且不发送密码用途。光标矩形以 X11 左上角为原点，单位为物理像素。客户端尚未送出坐标时报告四个零。桥断开后 `available`、`active`、`password` 全部重置为 `false`，世代和矩形字段全部为零。
 
-## 3. 端口 `1025`：交互式 PTY 协议（定长帧）
-每条连接对应一个独立 PTY 会话，帧格式：`[1 字节 type][4 字节 big-endian uint32 length][payload]`：
+## 3. 端口 `1025`：终端会话协议
+
+每条连接对应一个会话。帧格式为 `[1 字节 type][4 字节 big-endian uint32 length][payload]`，首帧上限 4 MiB。32 个会话槽已满时，客机从独立的 8 槽拒绝池返回 `ERROR {"code":"busy","message":"..."}` 并关闭连接。拒绝回复的绝对截止为 1 秒，拒绝池饱和时直接关闭新连接。
+
+### 3.1 `OPEN` 交互式 PTY 会话
 
 | `type` | 方向 | `payload` | 说明 |
 |---|---|---|---|
@@ -59,6 +75,64 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `0x03` `RESIZE` | 宿主 → 客机 | UTF-8 JSON：`{"cols":140,"rows":40}` | 触发 `TIOCSWINSZ` |
 | `0x04` `EXIT` | 客机 → 宿主 | UTF-8 JSON：`{"code":0}` | 进程退出后发送并关闭连接 |
 | `0x05` `ERROR` | 客机 → 宿主 | UTF-8 JSON：`{"message":"..."}` | 启动失败时发送并关闭连接 |
+
+| 状态 | 宿主可发送 | 客机响应与转移 |
+|---|---|---|
+| 建连 | `OPEN` | 成功后进入会话，失败时发送 `ERROR` 并关闭 |
+| 会话 | `DATA`、`RESIZE` | PTY 的 stdout/stderr 合流为 `DATA`。退出时发送 `EXIT` 并关闭 |
+
+旧 App 和 CLI 可继续直接发送 `OPEN`，该模式没有启动确认帧或输入信用窗口。
+
+### 3.2 `OPEN2` 严格会话
+
+首帧为 `0x0A OPEN2`，UTF-8 JSON 对象，未知字段拒绝。公共字段包括 `cols`、`rows`（`uint16`）、`cmd: [string]`、`tty: bool`、`cwd`、`required_caps: [string]`，以及可省略的 `env: {string: string}`。`tty: true` 时行列须非零，空 `cmd` 启动默认登录 shell。`tty: false` 时行列可为零，`cmd` 必须非空，`stdin` 仅接受字符串 `pipe` 或 `null`，省略时为 `pipe`。`tty: true` 时省略 `stdin` 字段。
+
+`cwd` 必须显式选择以下一种：
+
+| `kind` | 额外字段 | 客机检查 |
+|---|---|---|
+| `guest_home` | 无 | 降权后进入客机用户家目录，失败即拒绝 |
+| `guest_path` | `path: string` | 无 NUL 的绝对路径。降权后打开目录并对同一 fd 执行 `fchdir` |
+| `host_path` | `share_name: string`、`rel_components: [string]`、`expected_guestd_boot_id: string`、`expected_share_generation: uint64` | 实例和代次须精确匹配，且共享名在已提交表内。每个组件须是合法的单一文件名。降权后从已打开的共享根逐级使用 `openat(O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)`，对最终 fd 执行 `fchdir` |
+
+两种路径模式都拒绝内部备份共享 `__cchouse_transfer__`。客机在 `fork` 前校验请求、能力及共享代次。已提交共享根遇到瞬态 `ENOENT` 时可在总准入截止内短退避重试，重试窗口至多 2 秒。准入检查、目录打开与启动和栅栏切换互斥。降权、严格切换目录等启动步骤通过关闭时自动释放的 CLOEXEC 状态管道确认，目录切换失败时目标程序尚未执行，且不会回退到家目录。
+
+环境变量只接受 `CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、`MAX_THINKING_TOKENS`、`COLORTERM`、`FORCE_COLOR`、`NO_COLOR`、`LANG`、`LC_ALL`、`LC_CTYPE`，最多 16 项，键和值合计最多 4096 UTF-8 字节。拒绝重复键、NUL 和含 `=` 的键。客机清空继承环境，设 `LANG=C.UTF-8`，再应用白名单值，最后强制设置 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`DISPLAY`、`XAUTHORITY`、`BROWSER`。PTY 的 `TERM` 为 `xterm-256color`，管道为 `dumb`。拒绝消息和日志不含环境变量值。
+
+| 帧 | 方向 | 负载与语义 |
+|---|---|---|
+| `0x02 DATA` | 双向 | 宿主发输入原始字节，客机发 PTY 字节或管道 stdout |
+| `0x03 RESIZE` | 宿主 → 客机 | `{"cols":140,"rows":40}`，仅 PTY，行列须非零 |
+| `0x04 EXIT` | 客机 → 宿主 | `{"code":N}`，输出完整时发送，信号退出按 `128 + signal` |
+| `0x05 ERROR` | 客机 → 宿主 | `{"code":"...","message":"...","exit_code"?:N}`，发送后关闭 |
+| `0x06 STDERR` | 客机 → 宿主 | 管道 stderr 原始字节 |
+| `0x07 STDIN_EOF` | 宿主 → 客机 | 空负载，仅非 PTY。排在已接收 `DATA` 之后，关闭子进程 stdin。随后禁止再发 `DATA` 或 `STDIN_EOF` |
+| `0x08 SIGNAL` | 宿主 → 客机 | `{"sig":"INT"\|"TERM"\|"HUP"\|"QUIT"}`。立即向管道会话组或 PTY 前台组发温和信号，取不到可用 PTY 前台组时发往会话组 |
+| `0x09 WINDOW` | 客机 → 宿主 | `{"bytes":N}`，为两种模式增加输入信用，首个窗口为 `262144` 字节 |
+| `0x0A OPEN2` | 宿主 → 客机 | 上文定义的严格启动请求，只允许作为首帧 |
+| `0x0B OPENED` | 客机 → 宿主 | `{"caps":[...],"cgroup_reap":true,"guestd_boot_id":"..."}`，启动成功的第一帧。`cgroup_reap` 如实报告本会话是否使用委派的回收子组 |
+
+| 状态 | 宿主可发送 | 客机响应与转移 |
+|---|---|---|
+| 建连 | `OPEN2` | 拒绝时仅发 `ERROR`。成功时先发 `OPENED`，紧接初始 `WINDOW`，之后才发会话输出 |
+| PTY 会话 | `DATA`、`RESIZE`、`SIGNAL` | 客机发 `DATA` 及回补 `WINDOW` |
+| 管道会话 | `DATA`（仅 `stdin: pipe`）、`STDIN_EOF`、`SIGNAL` | 客机发 stdout `DATA`、`STDERR` 及回补 `WINDOW`。`stdin: null` 绑定 `/dev/null` |
+| 结束 | 无 | 清理会话后发送 `EXIT` 或 `ERROR` 并关闭。连接已断或写入超时时直接清理并结束 |
+
+`DATA` 必须非空且不超过剩余信用。启用信用后单帧与在途输入总量上限均为 256 KiB。消费或管道 `EPIPE` 后丢弃的字节在累计 64 KiB 或输入队列排空时回补，每字节最多回补一次。输入写入和控制帧分发独立进行。所有输出经单一写者按整帧发送，单帧写入超过 15 秒时直接断连。
+
+会话子进程在两种模式都创建新进程组，仅 PTY 设置控制终端。有可用委派时，子进程在降权前进入专属 cgroup v2 叶级子组。`SIGNAL` 始终使用温和的进程组信号。正常退出、启动失败、协议错误、断连及写超时均触发清理。委派模式杀死并移除整个会话子组，可回收已脱离进程组的后代。无委派时回收原进程组；要求完整进程树回收的客户端应在 `required_caps` 中声明 `require_cgroup_reap`。
+
+子进程退出后最多等待 2 秒排空输出。各输出都正常到达 EOF 时，客机发完已排队输出，随后发 `EXIT`。输出未到 EOF 时，停止读取并清理子树，随后发送 `output_incomplete`，即使子进程原本退出码是 `0`。
+
+| `ERROR.code` | 含义 |
+|---|---|
+| `protocol_error` | 请求格式、字段、环境、帧顺序或输入信用非法 |
+| `unsupported` | `required_caps` 包含当前实例不支持的能力 |
+| `busy` | 会话槽满或共享栅栏准入等待超时 |
+| `cwd_unavailable` | 实例、共享代次或目录核验失败，或降权后无法进入严格工作目录 |
+| `spawn_failed` | 会话创建或目标程序启动失败 |
+| `output_incomplete` | 进程退出后输出未完整交付。`exit_code` 仅是诊断数据 |
 
 ## 4. 端口 `1026`：SSH 转发协议
 - 纯裸字节流：宿主连接客机 vsock `1026`，`cch-guestd` 立即连接 `127.0.0.1:22` 并双向拷贝，任一端 EOF 则半关闭/释放。

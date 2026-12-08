@@ -15,39 +15,62 @@ use std::{
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, split, unix::AsyncFd},
-    process::Child,
-    time::timeout,
+    process::{Child, Command},
+    time::{Instant, timeout, timeout_at},
 };
 
-use super::user::{GuestUser, Spawn};
+use super::{
+    open2,
+    state::GuestState,
+    user::{GuestUser, Spawn},
+};
 use crate::protocol::{
-    DATA, Dimensions, ERROR, EXIT, OPEN, PtyOpen, RESIZE, invalid, read_frame, write_frame,
+    DATA, Dimensions, ERROR, EXIT, ErrorCode, MAX_FRAME, OPEN, OPEN2, OpenError, PtyOpen, RESIZE,
+    invalid, read_frame, read_frame_kind, read_frame_payload, write_frame,
 };
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const FINAL_OUTPUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn serve<S>(user: Arc<GuestUser>, stream: S) -> io::Result<()>
+pub(crate) async fn serve<S>(
+    user: Arc<GuestUser>,
+    state: Arc<GuestState>,
+    stream: S,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut reader, mut writer) = split(stream);
-    let initial = timeout(OPEN_TIMEOUT, async {
-        let Some(frame) = read_frame(&mut reader).await? else {
-            return Err(invalid("missing PTY OPEN"));
-        };
-        if frame.kind != OPEN {
-            return Err(invalid("first PTY frame must be OPEN"));
-        }
-        let open: PtyOpen = serde_json::from_slice(&frame.payload)?;
-        open.size.check()?;
-        Ok(open)
-    })
-    .await;
-    let open = match initial {
-        Ok(Ok(open)) => open,
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    let kind = match timeout_at(deadline, read_frame_kind(&mut reader)).await {
+        Ok(Ok(Some(kind @ (OPEN | OPEN2)))) => kind,
         _ => return error_frame(&mut writer, "invalid or missing PTY OPEN").await,
     };
+    let payload = match timeout_at(deadline, read_frame_payload(&mut reader, MAX_FRAME)).await {
+        Ok(Ok(payload)) => payload,
+        _ if kind == OPEN2 => {
+            return open2::refuse(
+                &mut writer,
+                OpenError::new(ErrorCode::ProtocolError, "invalid OPEN2 frame"),
+            )
+            .await;
+        }
+        _ => return error_frame(&mut writer, "invalid or missing PTY OPEN").await,
+    };
+    if kind == OPEN2 {
+        return open2::serve(user, state, &payload, &mut reader, &mut writer).await;
+    }
+    let initial: io::Result<PtyOpen> = (|| {
+        let open: PtyOpen = serde_json::from_slice(&payload)?;
+        open.size.check()?;
+        Ok(open)
+    })();
+    let open = match initial {
+        Ok(open) => open,
+        _ => return error_frame(&mut writer, "invalid or missing PTY OPEN").await,
+    };
+    #[cfg(test)]
+    state.count_spawn();
     let (master, mut child) = match spawn(&user, open) {
         Ok(session) => session,
         Err(_) => return error_frame(&mut writer, "PTY process could not start").await,
@@ -83,27 +106,14 @@ fn spawn(user: &GuestUser, open: PtyOpen) -> io::Result<(AsyncFd<OwnedFd>, Child
     let output = slave.try_clone()?;
     let options = Spawn {
         pty: true,
+        new_session: true,
         cwd: open
             .cwd
             .map(PathBuf::from)
             .filter(|path| path.is_absolute()),
         ..Spawn::default()
     };
-    let mut command = if let Some((program, args)) = open.cmd.split_first() {
-        let mut command = user.command(program, options)?;
-        command.args(args);
-        command
-    } else {
-        let mut command = user.command(&user.shell, options)?;
-        let name = user
-            .shell
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("sh"));
-        let mut login = std::ffi::OsString::from("-");
-        login.push(name);
-        command.as_std_mut().arg0(login);
-        command
-    };
+    let mut command = session_command(user, &open.cmd, options)?;
     command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
@@ -115,7 +125,29 @@ fn spawn(user: &GuestUser, open: PtyOpen) -> io::Result<(AsyncFd<OwnedFd>, Child
     Ok((master, child))
 }
 
-fn openpty(dimensions: &Dimensions) -> io::Result<(OwnedFd, OwnedFd)> {
+/// Runs `cmd`, or the user's login shell when it is empty.
+pub(super) fn session_command(
+    user: &GuestUser,
+    cmd: &[String],
+    options: Spawn,
+) -> io::Result<Command> {
+    if let Some((program, args)) = cmd.split_first() {
+        let mut command = user.command(program, options)?;
+        command.args(args);
+        return Ok(command);
+    }
+    let mut command = user.command(&user.shell, options)?;
+    let name = user
+        .shell
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("sh"));
+    let mut login = std::ffi::OsString::from("-");
+    login.push(name);
+    command.as_std_mut().arg0(login);
+    Ok(command)
+}
+
+pub(super) fn openpty(dimensions: &Dimensions) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut master = -1;
     let mut slave = -1;
     let initial = window_size(dimensions);
@@ -150,7 +182,7 @@ fn openpty(dimensions: &Dimensions) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-fn window_size(size: &Dimensions) -> libc::winsize {
+pub(super) fn window_size(size: &Dimensions) -> libc::winsize {
     libc::winsize {
         ws_row: size.rows,
         ws_col: size.cols,
@@ -216,6 +248,16 @@ async fn drive_output<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let mut buffer = [0; 16 * 1024];
     loop {
+        match read_pty(master, &mut buffer).await? {
+            0 => return Ok(()),
+            count => write_frame(writer, DATA, &buffer[..count]).await?,
+        }
+    }
+}
+
+/// Reads terminal output; 0 means every slave descriptor is closed.
+pub(super) async fn read_pty(master: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
         let mut ready = master.readable().await?;
         let result = ready.try_io(|fd| {
             // SAFETY: buffer is writable, and fd stays live through the call.
@@ -233,10 +275,9 @@ async fn drive_output<W: AsyncWrite + Unpin>(
             }
         });
         match result {
-            Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(count)) => write_frame(writer, DATA, &buffer[..count]).await?,
+            Ok(Ok(count)) => return Ok(count),
             // Linux PTYs report EIO when the last slave descriptor closes.
-            Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => return Ok(()),
+            Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => return Ok(0),
             Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {}
@@ -244,8 +285,16 @@ async fn drive_output<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn write_pty(master: &AsyncFd<OwnedFd>, mut bytes: &[u8]) -> io::Result<()> {
+pub(super) async fn write_pty(master: &AsyncFd<OwnedFd>, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
+        let count = write_pty_chunk(master, bytes).await?;
+        bytes = &bytes[count..];
+    }
+    Ok(())
+}
+
+pub(super) async fn write_pty_chunk(master: &AsyncFd<OwnedFd>, bytes: &[u8]) -> io::Result<usize> {
+    loop {
         let mut ready = master.writable().await?;
         let result = ready.try_io(|fd| {
             // SAFETY: bytes is readable, and fd stays live through the call.
@@ -260,13 +309,12 @@ async fn write_pty(master: &AsyncFd<OwnedFd>, mut bytes: &[u8]) -> io::Result<()
         });
         match result {
             Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(Ok(count)) => bytes = &bytes[count..],
+            Ok(Ok(count)) => return Ok(count),
             Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {}
         }
     }
-    Ok(())
 }
 
 async fn error_frame<W: AsyncWrite + Unpin>(

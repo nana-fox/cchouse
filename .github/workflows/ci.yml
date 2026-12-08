@@ -153,3 +153,33 @@ jobs:
             "${runner[@]}" test --package-path "$package" "${options[@]}"
             test "$(shasum -a 256 "$package/Package.resolved")" = "$before"
           done
+
+  guestd-linux:
+    name: Linux guest daemon
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - *checkout
+      - *test_scope
+      - name: Select the Rust toolchain
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
+        run: rustup toolchain install 1.93.1 --profile minimal --component clippy
+      - name: Test Linux guestd with systemd cgroup delegation
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
+        run: |
+          # Browser probe fixtures invoke the sqlite3 CLI. x11rb needs no system X11 libraries.
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends sqlite3
+          fi
+          sudo systemd-run --quiet --wait --pipe --collect \
+            --property=Delegate=yes --property="User=$(id -un)" --working-directory="$PWD" \
+            env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "RUSTFLAGS=$RUSTFLAGS" \
+            CCH_TEST_DELEGATED_CGROUP=1 \
+            cargo +1.93.1 test --manifest-path rust/Cargo.toml -p cch-guestd --locked
+      - name: Lint Linux guestd and its tests
+        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
+        run: cargo +1.93.1 clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings

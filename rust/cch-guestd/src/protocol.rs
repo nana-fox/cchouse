@@ -1,4 +1,4 @@
-use std::{io, num::NonZeroU64};
+use std::{collections::BTreeMap, fmt, io, num::NonZeroU64};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +75,45 @@ pub enum Operation {
         #[serde(deserialize_with = "lease_token")]
         lease_token: String,
     },
+    ShareFenceBegin {
+        guestd_boot_id: String,
+        #[serde(deserialize_with = "tx_id")]
+        tx_id: String,
+        generation: u64,
+    },
+    ShareFenceCommit {
+        guestd_boot_id: String,
+        #[serde(deserialize_with = "tx_id")]
+        tx_id: String,
+        generation: u64,
+        expected_shares: Vec<ExpectedShare>,
+    },
+}
+
+/// One user share the host expects at `/mnt/share/<share_name>` after a fence commit.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedShare {
+    pub share_name: String,
+    /// An exact guest-visible inode, when known in advance.
+    #[serde(default)]
+    pub host_ino: Option<u64>,
+    #[serde(default)]
+    pub require_new_inode: bool,
+    #[serde(default)]
+    pub expected_btime_sec: Option<i64>,
+    #[serde(default)]
+    pub expected_btime_nsec: Option<u32>,
+}
+
+fn tx_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let tx = String::deserialize(deserializer)?;
+    if tx.is_empty() || tx.len() > 128 || tx.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom(
+            "tx_id must be 1..=128 printable bytes",
+        ));
+    }
+    Ok(tx)
 }
 
 fn pause_ttl<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
@@ -92,7 +131,9 @@ fn pause_ttl<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option
 fn lease_token<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let token = String::deserialize(deserializer)?;
     if token.is_empty() || token.len() > 128 {
-        return Err(serde::de::Error::custom("lease_token must be 1..=128 bytes"));
+        return Err(serde::de::Error::custom(
+            "lease_token must be 1..=128 bytes",
+        ));
     }
     Ok(token)
 }
@@ -110,9 +151,32 @@ impl Operation {
                 ..
             } => validate_ime_preedit(text, *cursor_begin, *cursor_end),
             Operation::ImeCommit { text, .. } => validate_ime_commit(text),
+            Operation::ShareFenceCommit {
+                expected_shares, ..
+            } => validate_expected_shares(expected_shares),
             _ => Ok(()),
         }
     }
+}
+
+fn validate_expected_shares(shares: &[ExpectedShare]) -> io::Result<()> {
+    if shares.len() > MAX_SHARES {
+        return Err(invalid("too many shares"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for share in shares {
+        if !is_share_name(&share.share_name) {
+            return Err(invalid("invalid or reserved share name"));
+        }
+        if !names.insert(share.share_name.as_str()) {
+            return Err(invalid("duplicate share name"));
+        }
+        match (share.expected_btime_sec, share.expected_btime_nsec) {
+            (None, None) | (Some(_), Some(0..=999_999_999)) => {}
+            _ => return Err(invalid("invalid share creation time")),
+        }
+    }
+    Ok(())
 }
 
 fn validate_ime_preedit(text: &str, cursor_begin: u32, cursor_end: u32) -> io::Result<()> {
@@ -209,6 +273,44 @@ pub const DATA: u8 = 0x02;
 pub const RESIZE: u8 = 0x03;
 pub const EXIT: u8 = 0x04;
 pub const ERROR: u8 = 0x05;
+// The frames below are valid only in an OPEN2 session.
+pub const STDERR: u8 = 0x06;
+pub const STDIN_EOF: u8 = 0x07;
+pub const SIGNAL: u8 = 0x08;
+pub const WINDOW: u8 = 0x09;
+pub const OPEN2: u8 = 0x0A;
+pub const OPENED: u8 = 0x0B;
+
+/// Input credit granted when an OPEN2 session starts, and the most the host may have in flight.
+pub const INITIAL_WINDOW: u32 = 256 * 1024;
+/// Consumed input is returned as credit in batches of at least this size, or when idle.
+pub const WINDOW_RETURN: u32 = 64 * 1024;
+/// The internal backup share. It is never a user share or a working directory.
+pub const RESERVED_SHARE: &str = "__cchouse_transfer__";
+pub const MAX_SHARES: usize = 256;
+pub const REQUIRE_CGROUP_REAP: &str = "require_cgroup_reap";
+/// Capabilities every OPEN2-aware guestd supports; `require_cgroup_reap` depends on the host.
+pub const BASE_CAPS: [&str; 5] = [
+    "open2",
+    "pty_pipe",
+    "strict_cwd",
+    "window_flow",
+    "share_fence",
+];
+/// The only environment names the host may pass through, matched exactly.
+pub const ENV_ALLOWLIST: [&str; 9] = [
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "MAX_THINKING_TOKENS",
+    "COLORTERM",
+    "FORCE_COLOR",
+    "NO_COLOR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+];
+pub const MAX_ENV_ENTRIES: usize = 16;
+pub const MAX_ENV_BYTES: usize = 4096;
 
 pub struct Frame {
     pub kind: u8,
@@ -240,21 +342,276 @@ pub struct PtyOpen {
     pub cmd: Vec<String>,
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
-    let mut kind = [0; 1];
-    if reader.read(&mut kind).await? == 0 {
-        return Ok(None);
+/// The `code` of an OPEN2-era ERROR frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    CwdUnavailable,
+    Busy,
+    Unsupported,
+    ProtocolError,
+    SpawnFailed,
+    OutputIncomplete,
+}
+
+/// A refusal to start an OPEN2 session. Messages are fixed text and never echo request values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenError {
+    pub code: ErrorCode,
+    pub message: &'static str,
+}
+
+impl OpenError {
+    pub const fn new(code: ErrorCode, message: &'static str) -> Self {
+        Self { code, message }
     }
+
+    pub fn payload(&self) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"code": self.code, "message": self.message}))
+            .expect("fixed error payload serializes")
+    }
+}
+
+fn protocol_error(message: &'static str) -> OpenError {
+    OpenError::new(ErrorCode::ProtocolError, message)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StdinMode {
+    Pipe,
+    Null,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CwdSpec {
+    GuestHome {},
+    GuestPath {
+        path: String,
+    },
+    HostPath {
+        share_name: String,
+        rel_components: Vec<String>,
+        expected_guestd_boot_id: String,
+        expected_share_generation: u64,
+    },
+}
+
+/// The first frame of a strict session. Unknown fields fail closed, before any fork.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open2 {
+    pub cols: u16,
+    pub rows: u16,
+    pub cmd: Vec<String>,
+    pub tty: bool,
+    #[serde(default, deserialize_with = "stdin_mode")]
+    pub stdin: Option<StdinMode>,
+    pub cwd: CwdSpec,
+    pub required_caps: Vec<String>,
+    #[serde(default, deserialize_with = "environment")]
+    pub env: BTreeMap<String, String>,
+}
+
+fn stdin_mode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<StdinMode>, D::Error> {
+    StdinMode::deserialize(input).map(Some)
+}
+
+fn environment<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Environment;
+
+    impl<'de> serde::de::Visitor<'de> for Environment {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("an environment object with unique variable names")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut env = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if env.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate environment variable"));
+                }
+            }
+            validate_env(&env).map_err(|error| serde::de::Error::custom(error.message))?;
+            Ok(env)
+        }
+    }
+
+    input.deserialize_map(Environment)
+}
+
+impl Open2 {
+    pub fn parse(payload: &[u8]) -> Result<Self, OpenError> {
+        // serde messages can quote request values, so they are never forwarded.
+        serde_json::from_slice(payload).map_err(|_| protocol_error("invalid OPEN2 request"))
+    }
+
+    /// Checks everything that does not depend on the guest's share state.
+    pub fn validate(&self, supported_caps: &[&str]) -> Result<(), OpenError> {
+        if self
+            .required_caps
+            .iter()
+            .any(|cap| !supported_caps.contains(&cap.as_str()))
+        {
+            return Err(OpenError::new(
+                ErrorCode::Unsupported,
+                "a required capability is unavailable",
+            ));
+        }
+        if self.tty {
+            Dimensions {
+                cols: self.cols,
+                rows: self.rows,
+            }
+            .check()
+            .map_err(|_| protocol_error("PTY dimensions must be nonzero"))?;
+            if self.stdin.is_some() {
+                return Err(protocol_error("stdin mode applies only without a PTY"));
+            }
+        } else if self.cmd.is_empty() {
+            return Err(protocol_error("a command is required without a PTY"));
+        }
+        if self.cmd.first().is_some_and(|program| program.is_empty())
+            || self.cmd.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(protocol_error("invalid command"));
+        }
+        self.cwd.validate()
+    }
+
+    pub fn stdin_mode(&self) -> StdinMode {
+        self.stdin.unwrap_or(StdinMode::Pipe)
+    }
+}
+
+pub fn validate_env(env: &BTreeMap<String, String>) -> Result<(), OpenError> {
+    if env.len() > MAX_ENV_ENTRIES {
+        return Err(protocol_error("too many environment variables"));
+    }
+    let mut bytes = 0usize;
+    for (key, value) in env {
+        if !ENV_ALLOWLIST.contains(&key.as_str()) || value.contains('\0') {
+            return Err(protocol_error("environment variable not allowed"));
+        }
+        bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
+    }
+    if bytes > MAX_ENV_BYTES {
+        return Err(protocol_error("environment exceeds 4 KiB"));
+    }
+    Ok(())
+}
+
+/// A share name or relative path component: one real name, never empty, `.`, `..`, or NUL.
+pub fn is_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
+}
+
+pub fn is_share_name(name: &str) -> bool {
+    is_component(name) && name != RESERVED_SHARE
+}
+
+impl CwdSpec {
+    fn validate(&self) -> Result<(), OpenError> {
+        let unavailable = |message| Err(OpenError::new(ErrorCode::CwdUnavailable, message));
+        match self {
+            CwdSpec::GuestHome {} => Ok(()),
+            CwdSpec::GuestPath { path } => {
+                if !path.starts_with('/') || path.contains('\0') {
+                    return Err(protocol_error("guest_path must be absolute"));
+                }
+                if path.split('/').any(|part| part == RESERVED_SHARE) {
+                    return unavailable("the internal transfer share is not a working directory");
+                }
+                Ok(())
+            }
+            CwdSpec::HostPath {
+                share_name,
+                rel_components,
+                expected_guestd_boot_id,
+                ..
+            } => {
+                if share_name == RESERVED_SHARE {
+                    return unavailable("the internal transfer share is not a working directory");
+                }
+                if rel_components.iter().any(|part| part == RESERVED_SHARE) {
+                    return unavailable("the internal transfer share is not a working directory");
+                }
+                if !is_share_name(share_name)
+                    || !rel_components.iter().all(|part| is_component(part))
+                    || expected_guestd_boot_id.is_empty()
+                {
+                    return Err(protocol_error("invalid host_path"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum SignalName {
+    #[serde(rename = "INT")]
+    Int,
+    #[serde(rename = "TERM")]
+    Term,
+    #[serde(rename = "HUP")]
+    Hup,
+    #[serde(rename = "QUIT")]
+    Quit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalRequest {
+    pub sig: SignalName,
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
+    read_frame_with_limit(reader, MAX_FRAME).await
+}
+
+pub(crate) async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> io::Result<Option<Frame>> {
+    let Some(kind) = read_frame_kind(reader).await? else {
+        return Ok(None);
+    };
+    read_frame_payload(reader, limit)
+        .await
+        .map(|payload| Some(Frame { kind, payload }))
+}
+
+pub(crate) async fn read_frame_kind<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<u8>> {
+    let mut kind = [0; 1];
+    Ok((reader.read(&mut kind).await? != 0).then_some(kind[0]))
+}
+
+pub(crate) async fn read_frame_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let len = reader.read_u32().await? as usize;
-    if len > MAX_FRAME {
+    if len > limit {
         return Err(invalid("PTY frame too large"));
     }
     let mut payload = vec![0; len];
     reader.read_exact(&mut payload).await?;
-    Ok(Some(Frame {
-        kind: kind[0],
-        payload,
-    }))
+    Ok(payload)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(
@@ -274,6 +631,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::{
         io::{BufReader, duplex},
         try_join,
@@ -509,14 +867,18 @@ mod tests {
             serde_json::from_str(r#"{"id":"p2","op":"chromium_pause","ttl_secs":120}"#).unwrap();
         assert!(matches!(
             bounded_pause.operation,
-            Operation::ChromiumPause { ttl_secs: Some(120) }
+            Operation::ChromiumPause {
+                ttl_secs: Some(120)
+            }
         ));
 
         let longest_pause: Request =
             serde_json::from_str(r#"{"id":"p4","op":"chromium_pause","ttl_secs":900}"#).unwrap();
         assert!(matches!(
             longest_pause.operation,
-            Operation::ChromiumPause { ttl_secs: Some(900) }
+            Operation::ChromiumPause {
+                ttl_secs: Some(900)
+            }
         ));
 
         for bad_ttl in ["0", "9", "901", "-5", "\"120\""] {
@@ -524,10 +886,9 @@ mod tests {
             assert!(serde_json::from_str::<Request>(&wire).is_err(), "{bad_ttl}");
         }
 
-        let resume: Request = serde_json::from_str(
-            r#"{"id":"r1","op":"chromium_resume","lease_token":"deadbeef"}"#,
-        )
-        .unwrap();
+        let resume: Request =
+            serde_json::from_str(r#"{"id":"r1","op":"chromium_resume","lease_token":"deadbeef"}"#)
+                .unwrap();
         assert!(matches!(
             resume.operation,
             Operation::ChromiumResume { lease_token } if lease_token == "deadbeef"
@@ -539,5 +900,305 @@ mod tests {
         let long_resume =
             format!(r#"{{"id":"r3","op":"chromium_resume","lease_token":"{oversized_token}"}}"#);
         assert!(serde_json::from_str::<Request>(&long_resume).is_err());
+    }
+
+    const CAPS: [&str; 5] = BASE_CAPS;
+
+    fn open2(extra: Value) -> Value {
+        let mut base = json!({
+            "cols": 80, "rows": 24, "cmd": ["claude", "-p", "hi"], "tty": false,
+            "cwd": {"kind": "guest_home"}, "required_caps": ["open2"],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            base[key] = value.clone();
+        }
+        base
+    }
+
+    fn check(value: &Value) -> Result<Open2, OpenError> {
+        let open = Open2::parse(&serde_json::to_vec(value).unwrap())?;
+        open.validate(&CAPS)?;
+        Ok(open)
+    }
+
+    fn code(value: Value) -> ErrorCode {
+        check(&open2(value)).unwrap_err().code
+    }
+
+    #[test]
+    fn open2_accepts_each_cwd_kind_and_defaults_stdin_to_pipe() {
+        let open = check(&open2(json!({}))).unwrap();
+        assert_eq!(open.stdin_mode(), StdinMode::Pipe);
+        assert_eq!(open.cwd, CwdSpec::GuestHome {});
+        let open = check(&open2(json!({"stdin": "null", "cols": 0, "rows": 0}))).unwrap();
+        assert_eq!(open.stdin_mode(), StdinMode::Null);
+        let open = check(&open2(
+            json!({"cwd": {"kind": "guest_path", "path": "/srv/x"}}),
+        ))
+        .unwrap();
+        assert_eq!(
+            open.cwd,
+            CwdSpec::GuestPath {
+                path: "/srv/x".into()
+            }
+        );
+        let open = check(&open2(json!({"cwd": {
+            "kind": "host_path", "share_name": "repo", "rel_components": ["a", "b c"],
+            "expected_guestd_boot_id": "0123", "expected_share_generation": 7,
+        }})))
+        .unwrap();
+        assert!(matches!(
+            open.cwd,
+            CwdSpec::HostPath {
+                expected_share_generation: 7,
+                ..
+            }
+        ));
+        let open = check(&open2(
+            json!({"tty": true, "cmd": [], "cols": 10, "rows": 5}),
+        ))
+        .unwrap();
+        assert!(open.tty && open.cmd.is_empty());
+    }
+
+    #[test]
+    fn open2_rejects_unknown_or_malformed_fields_as_protocol_errors() {
+        assert_eq!(code(json!({"stdin": null})), ErrorCode::ProtocolError);
+        let duplicate_env = br#"{
+            "cols":0,"rows":0,"cmd":["true"],"tty":false,
+            "cwd":{"kind":"guest_home"},"required_caps":[],
+            "env":{"LANG":"\u0000","LANG":"C"}
+        }"#;
+        assert_eq!(
+            Open2::parse(duplicate_env).unwrap_err().code,
+            ErrorCode::ProtocolError
+        );
+        for bad in [
+            open2(json!({"attach": true})),
+            open2(json!({"cwd": {"kind": "guest_home", "path": "/"}})),
+            open2(json!({"cwd": {"kind": "elsewhere"}})),
+            open2(json!({"cwd": {
+                "kind": "host_path", "share_name": "repo", "rel_components": [],
+                "expected_guestd_boot_id": "b", "expected_share_generation": 1, "follow": true,
+            }})),
+            open2(
+                json!({"cwd": {"kind": "host_path", "share_name": "repo", "rel_components": []}}),
+            ),
+            open2(json!({"stdin": "tty"})),
+            open2(json!({"tty": "no"})),
+            json!({"cols": 80, "rows": 24, "cmd": ["x"], "tty": false, "cwd": {"kind": "guest_home"}}),
+        ] {
+            let error = check(&bad).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ProtocolError, "{bad}");
+        }
+        assert!(Open2::parse(b"{not json").is_err());
+    }
+
+    #[test]
+    fn open2_requires_supported_caps_before_anything_else() {
+        assert_eq!(
+            code(json!({"required_caps": ["open2", "teleport"]})),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            code(json!({"required_caps": [REQUIRE_CGROUP_REAP]})),
+            ErrorCode::Unsupported
+        );
+        let open = Open2::parse(
+            &serde_json::to_vec(&open2(json!({
+                "required_caps": [REQUIRE_CGROUP_REAP]
+            })))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(open.validate(&["open2", REQUIRE_CGROUP_REAP]).is_ok());
+        // Capability errors win even when the request is otherwise malformed.
+        assert_eq!(
+            code(json!({"required_caps": ["x"], "cmd": []})),
+            ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn open2_mode_rules() {
+        assert_eq!(code(json!({"cmd": []})), ErrorCode::ProtocolError);
+        assert_eq!(code(json!({"cmd": [""]})), ErrorCode::ProtocolError);
+        assert_eq!(
+            code(json!({"cmd": ["sh", "a\u{0}b"]})),
+            ErrorCode::ProtocolError
+        );
+        assert_eq!(
+            code(json!({"tty": true, "cols": 0})),
+            ErrorCode::ProtocolError
+        );
+        assert_eq!(
+            code(json!({"tty": true, "rows": 0})),
+            ErrorCode::ProtocolError
+        );
+        assert_eq!(
+            code(json!({"tty": true, "stdin": "pipe"})),
+            ErrorCode::ProtocolError
+        );
+        assert_eq!(
+            code(json!({"tty": true, "stdin": "null"})),
+            ErrorCode::ProtocolError
+        );
+    }
+
+    #[test]
+    fn open2_env_is_an_exact_bounded_allowlist_that_never_echoes_values() {
+        let secret = "fixture-untrusted-env-value";
+        let ok = check(&open2(
+            json!({"env": {"LANG": "en_US.UTF-8", "COLORTERM": "truecolor"}}),
+        ));
+        assert!(ok.is_ok());
+        for env in [
+            json!({"ANTHROPIC_API_KEY": secret}),
+            json!({"CLAUDE_CODE_OAUTH_TOKEN": secret}),
+            json!({"HTTPS_PROXY": secret}),
+            json!({"PATH": secret}),
+            json!({"HOME": secret}),
+            json!({"TERM": secret}),
+            json!({"lang": secret}),
+            json!({"LANG ": secret}),
+            json!({"LANG=x": secret}),
+            json!({"LANG": format!("{secret}\u{0}")}),
+            json!({"NODE_OPTIONS": secret}),
+            json!({"LD_PRELOAD": secret}),
+        ] {
+            let error = check(&open2(json!({"env": env}))).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ProtocolError, "{env}");
+            let payload = String::from_utf8(error.payload()).unwrap();
+            assert!(
+                !payload.contains(secret) && !payload.contains("ANTHROPIC"),
+                "{payload}"
+            );
+        }
+        let big = "x".repeat(MAX_ENV_BYTES);
+        assert_eq!(
+            code(json!({"env": {"LANG": big}})),
+            ErrorCode::ProtocolError
+        );
+        let fits = "x".repeat(MAX_ENV_BYTES - "LANG".len());
+        assert!(check(&open2(json!({"env": {"LANG": fits}}))).is_ok());
+        let mut many = BTreeMap::new();
+        for _ in 0..=MAX_ENV_ENTRIES {
+            many.insert(format!("K{}", many.len()), String::new());
+        }
+        assert!(validate_env(&many).is_err());
+    }
+
+    #[test]
+    fn open2_cwd_rejects_traversal_reserved_share_and_relative_guest_paths() {
+        let host = |share: &str, parts: Value| {
+            json!({"cwd": {
+                "kind": "host_path", "share_name": share, "rel_components": parts,
+                "expected_guestd_boot_id": "b", "expected_share_generation": 1,
+            }})
+        };
+        assert_eq!(
+            code(host(RESERVED_SHARE, json!([]))),
+            ErrorCode::CwdUnavailable
+        );
+        for (share, parts) in [
+            ("", json!([])),
+            (".", json!([])),
+            ("..", json!([])),
+            ("a/b", json!([])),
+            ("a\u{0}", json!([])),
+            ("repo", json!([""])),
+            ("repo", json!(["."])),
+            ("repo", json!([".."])),
+            ("repo", json!(["a/b"])),
+            ("repo", json!(["/etc"])),
+            ("repo", json!(["a\u{0}"])),
+        ] {
+            assert_eq!(
+                code(host(share, parts.clone())),
+                ErrorCode::ProtocolError,
+                "{share} {parts}"
+            );
+        }
+        let guest = |path: &str| json!({"cwd": {"kind": "guest_path", "path": path}});
+        assert_eq!(code(guest("relative")), ErrorCode::ProtocolError);
+        assert_eq!(code(guest("")), ErrorCode::ProtocolError);
+        assert_eq!(code(guest("/a\u{0}")), ErrorCode::ProtocolError);
+        assert_eq!(
+            code(guest("/mnt/share/__cchouse_transfer__/x")),
+            ErrorCode::CwdUnavailable
+        );
+    }
+
+    #[test]
+    fn signal_frames_accept_only_the_gentle_allowlist() {
+        for (wire, sig) in [
+            ("INT", SignalName::Int),
+            ("TERM", SignalName::Term),
+            ("HUP", SignalName::Hup),
+            ("QUIT", SignalName::Quit),
+        ] {
+            let request: SignalRequest = serde_json::from_value(json!({"sig": wire})).unwrap();
+            assert_eq!(request.sig, sig);
+        }
+        for bad in [
+            json!({"sig": "KILL"}),
+            json!({"sig": "int"}),
+            json!({"sig": 2}),
+            json!({"sig": "INT", "pid": 1}),
+            json!({}),
+        ] {
+            assert!(serde_json::from_value::<SignalRequest>(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn share_fence_requests_validate_names_and_transactions() {
+        let begin: Request = serde_json::from_value(json!({
+            "id": "1", "op": "share_fence_begin", "guestd_boot_id": "b", "tx_id": "t-1", "generation": 4,
+        }))
+        .unwrap();
+        assert!(matches!(
+            begin.operation,
+            Operation::ShareFenceBegin { generation: 4, .. }
+        ));
+        let commit = |shares: Value| {
+            serde_json::from_value::<Request>(json!({
+                "id": "2", "op": "share_fence_commit", "guestd_boot_id": "b", "tx_id": "t-1",
+                "generation": 4, "expected_shares": shares,
+            }))
+        };
+        let ok =
+            commit(json!([{"share_name": "repo", "host_ino": 9}, {"share_name": "w"}])).unwrap();
+        assert!(ok.operation.validate().is_ok());
+        let ok = commit(json!([{"share_name": "repo", "require_new_inode": true,
+            "expected_btime_sec": -1, "expected_btime_nsec": 999_999_999}]))
+        .unwrap();
+        assert!(ok.operation.validate().is_ok());
+        for shares in [
+            json!([{"share_name": RESERVED_SHARE}]),
+            json!([{"share_name": ""}]),
+            json!([{"share_name": ".."}]),
+            json!([{"share_name": "a/b"}]),
+            json!([{"share_name": "a"}, {"share_name": "a"}]),
+            json!([{"share_name": "repo", "expected_btime_sec": 12}]),
+            json!([{"share_name": "repo", "expected_btime_nsec": 34}]),
+            json!([{"share_name": "repo", "expected_btime_sec": 12, "expected_btime_nsec": 1_000_000_000}]),
+        ] {
+            assert!(
+                commit(shares.clone())
+                    .unwrap()
+                    .operation
+                    .validate()
+                    .is_err(),
+                "{shares}"
+            );
+        }
+        assert!(commit(json!([{"share_name": "a", "extra": 1}])).is_err());
+        assert!(commit(json!(["a"])).is_err());
+        for tx in [json!(""), json!("a\nb"), json!("x".repeat(129)), json!(7)] {
+            let wire = json!({"id": "3", "op": "share_fence_begin", "guestd_boot_id": "b",
+                "tx_id": tx, "generation": 1});
+            assert!(serde_json::from_value::<Request>(wire).is_err());
+        }
     }
 }

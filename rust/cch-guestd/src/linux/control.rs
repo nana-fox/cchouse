@@ -21,6 +21,7 @@ use super::{
     desktop::{Desktop, Geometry},
     ime::{ImeBridge, ImeState},
     scroll::ScrollDevice,
+    state::{self, GuestState},
     user::{GuestUser, Spawn, bounded_output},
 };
 use crate::{
@@ -32,6 +33,7 @@ use crate::{
 
 pub(crate) struct Control {
     desktop: Arc<Desktop>,
+    state: Arc<GuestState>,
     ime: Arc<ImeBridge>,
     started: Instant,
     scroll: Mutex<Option<ScrollDevice>>,
@@ -40,13 +42,14 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub(crate) fn new(user: Arc<GuestUser>) -> io::Result<Self> {
+    pub(crate) fn new(user: Arc<GuestUser>, state: Arc<GuestState>) -> io::Result<Self> {
         let ime = Arc::new(ImeBridge::new(
             user.home.join(".cache/cchouse-ime/ime.sock"),
             user.uid(),
         ));
         Ok(Self {
             desktop: Desktop::new(user)?,
+            state,
             ime,
             started: Instant::now(),
             scroll: Mutex::new(ScrollDevice::open().ok()),
@@ -147,6 +150,7 @@ impl Control {
                     self.desktop.ready.borrow().is_some(),
                     self.ime.is_available(),
                     self.started.elapsed().as_millis() as u64,
+                    &self.state,
                 ));
             }
             Operation::ClipboardSet { text } => self.desktop.set(text).await?,
@@ -178,15 +182,7 @@ impl Control {
             Operation::SyncTime { unix_secs } => {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
             }
-            Operation::DropCaches => {
-                tokio::task::spawn_blocking(|| {
-                    // SAFETY: sync() takes no pointer arguments.
-                    unsafe { libc::sync() };
-                    fs::write("/proc/sys/vm/drop_caches", b"2\n")
-                })
-                .await
-                .map_err(io::Error::other)??;
-            }
+            Operation::DropCaches => state::drop_caches().await?,
             Operation::ClaudeStatus => return Ok(claude_status(&self.desktop.user).await),
             Operation::ImePreedit {
                 text,
@@ -213,6 +209,27 @@ impl Control {
             }
             Operation::ChromiumResume { lease_token } => {
                 self.desktop.chromium_pause.resume(&lease_token).await?;
+            }
+            Operation::ShareFenceBegin {
+                guestd_boot_id,
+                tx_id,
+                generation,
+            } => {
+                return self
+                    .state
+                    .fence_begin(&guestd_boot_id, tx_id, generation)
+                    .await;
+            }
+            Operation::ShareFenceCommit {
+                guestd_boot_id,
+                tx_id,
+                generation,
+                expected_shares,
+            } => {
+                return self
+                    .state
+                    .fence_commit(&guestd_boot_id, tx_id, generation, expected_shares)
+                    .await;
             }
         }
         Ok(json!({}))
@@ -421,13 +438,16 @@ async fn read_auth_command(user: &GuestUser) -> Option<Value> {
     serde_json::from_slice(&text).ok()
 }
 
-fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64) -> Value {
+fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64, state: &GuestState) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": option_env!("CCH_GUESTD_BUILD").unwrap_or("dev"),
         "gui_ready": gui_ready,
         "ime_bridge": ime_bridge,
         "uptime_ms": uptime_ms,
+        "guestd_boot_id": state.boot_id(),
+        "cgroup_reap": state.cgroup_reap(),
+        "capabilities": state.caps(),
     })
 }
 
@@ -731,7 +751,8 @@ mod tests {
 
     #[test]
     fn ping_reports_the_compile_time_build_or_dev() {
-        let response = ping(true, true, 42);
+        let scratch = state::tests::Scratch::new("ping");
+        let response = ping(true, true, 42, &state::tests::state(&scratch.0));
         assert_eq!(
             response["build"],
             option_env!("CCH_GUESTD_BUILD").unwrap_or("dev")
@@ -740,6 +761,18 @@ mod tests {
         assert_eq!(response["gui_ready"], true);
         assert_eq!(response["ime_bridge"], true);
         assert_eq!(response["uptime_ms"], 42);
+        assert_eq!(response["guestd_boot_id"], state::tests::BOOT);
+        assert_eq!(response["cgroup_reap"], false);
+        assert_eq!(
+            response["capabilities"],
+            json!([
+                "open2",
+                "pty_pipe",
+                "strict_cwd",
+                "window_flow",
+                "share_fence"
+            ])
+        );
     }
 
     #[tokio::test]
