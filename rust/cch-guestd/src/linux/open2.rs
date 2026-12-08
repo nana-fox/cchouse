@@ -180,8 +180,16 @@ async fn start(
     let (cwd, admission) = match &open.cwd {
         CwdSpec::GuestHome {} => (StrictCwd::Home, None),
         CwdSpec::GuestPath { path } => {
-            let path = CString::new(path.as_str()).map_err(|_| CWD_UNAVAILABLE)?;
-            (StrictCwd::Path(path), None)
+            if path.len() >= libc::PATH_MAX as usize {
+                return Err(CWD_UNAVAILABLE);
+            }
+            let components = path
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .map(CString::new)
+                .collect::<Result<_, _>>()
+                .map_err(|_| CWD_UNAVAILABLE)?;
+            (StrictCwd::Path(components), None)
         }
         CwdSpec::HostPath {
             share_name,

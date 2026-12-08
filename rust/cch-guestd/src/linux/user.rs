@@ -224,14 +224,14 @@ fn enter(target: &StrictCwd, home: &CStr) -> io::Result<()> {
     match target {
         // SAFETY: home is NUL-terminated.
         StrictCwd::Home => checked(unsafe { libc::chdir(home.as_ptr()) }).map(drop),
-        StrictCwd::Path(path) => {
-            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-            // SAFETY: path is NUL-terminated; these flags take no mode.
-            let fd = checked(unsafe { libc::open(path.as_ptr(), flags) })?;
-            // SAFETY: fd was just opened and is closed exactly once.
-            let entered = checked(unsafe { libc::fchdir(fd) });
-            unsafe { libc::close(fd) };
-            entered.and_then(|_| check_guest_path())
+        StrictCwd::Path(components) => {
+            let mut current = open_dir(libc::AT_FDCWD, c"/")?;
+            for component in components {
+                current = open_dir(current.as_raw_fd(), component)?;
+            }
+            // SAFETY: current is an open directory descriptor.
+            checked(unsafe { libc::fchdir(current.as_raw_fd()) })?;
+            check_guest_path()
         }
         StrictCwd::Share {
             root,
@@ -260,7 +260,7 @@ fn enter(target: &StrictCwd, home: &CStr) -> io::Result<()> {
     }
 }
 
-/// Also rejects a guest_path alias that resolved into the internal transfer tree.
+/// Also rejects a directory moved into the internal transfer tree during the walk.
 fn check_guest_path() -> io::Result<()> {
     let mut path = [0u8; libc::PATH_MAX as usize];
     // SAFETY: the path is NUL-terminated and the output buffer is writable.
@@ -312,8 +312,8 @@ pub(crate) struct Spawn {
 
 pub(crate) enum StrictCwd {
     Home,
-    /// An absolute guest path, opened and entered through one descriptor.
-    Path(CString),
+    /// An absolute guest path pre-split for an allocation-free O_NOFOLLOW walk.
+    Path(Vec<CString>),
     /// A walk from an already-open share root, one O_NOFOLLOW component at a time.
     Share {
         root: OwnedFd,
