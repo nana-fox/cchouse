@@ -102,7 +102,9 @@ func runAttach(_ account: AccountID) -> Never {
                   !required.contains(AttachV2.requireCgroupReap) || reap else {
                 fail("cchouse 返回了不兼容的会话确认，请升级 cchouse 并重启账号。", code: 125)
             }
-            if let notice = response.notice, !notice.isEmpty { CLIOutput.diagnostic(notice) }
+            if let notice = response.notice, !notice.isEmpty, session.tty, isatty(STDERR_FILENO) == 1 {
+                CLIOutput.diagnostic(notice)
+            }
             let driver = AttachSession(socket: connection.fd, tty: session.tty, stdin: session.stdin)
             let result = withExtendedLifetime(connection) { driver.run() }
             exit(result)

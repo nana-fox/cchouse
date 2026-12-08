@@ -404,7 +404,15 @@ final class ControlServer {
             admitted = snapshot
             cwd = .hostPath(shareName: name, relativeComponents: parts, guestdBootID: snapshot.bootID,
                             generation: snapshot.generation)
-            shown = display; notice = nil
+            shown = display
+            if session.tty && !session.isVersionProbe {
+                let resolvedHostCwd = parts.isEmpty ? root.realPath : ([root.realPath] + parts).joined(separator: "/")
+                let mountedRoots = rt.config.sharedFolders.filter { snapshot.names.contains($0.shareName) }.map(\.hostPath)
+                notice = GitWorktreeDiagnostic.notice(hostCwd: resolvedHostCwd, sharedRoots: mountedRoots,
+                                                     samePathActive: false)
+            } else {
+                notice = nil
+            }
         case .ask, .changed, .unavailable:
             finish(fd, Self.cwdUnavailable); return
         }

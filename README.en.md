@@ -18,7 +18,7 @@ Requires an **Apple Silicon Mac (M1 / M2 / M3 / M4)** running **macOS 14+**.
 
 | Option 1: Download `.dmg` (Easiest) | Option 2: One-Line Command |
 | :--- | :--- |
-| **[Download latest `.dmg` from Releases →](https://github.com/nana-fox/cchouse/releases/latest)**<br><br>Open the `.dmg` and drag **cchouse** into **Applications**. Signed and Apple-notarized — no "unidentified developer" warning. | Run in Terminal (downloads, verifies SHA-256, installs the app, and optionally enables the `cch` CLI):<br><br>`curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh \| bash` |
+| **[Download latest `.dmg` from Releases →](https://github.com/nana-fox/cchouse/releases/latest)**<br><br>Open the `.dmg` and drag **cchouse** into **Applications**. Signed and Apple-notarized — no "unidentified developer" warning. | Run in Terminal (downloads the app, verifies SHA-256, and installs the app and both CLI links in `~/.local/bin`):<br><br>`curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh \| bash` |
 
 Quit cchouse with `⌘Q` before replacing the App or running the one-line installer to upgrade.
 
@@ -51,12 +51,29 @@ Click **+** at the bottom of the sidebar (you can create a new account or switch
   <img src="docs/screenshots/terminal.png" alt="cchouse built-in terminal running Claude Code inside an isolated account" width="900">
 </p>
 
-Want to launch from your own Mac terminal (iTerm2, Ghostty, Warp, Terminal.app)? Install the `cch` command in **Preferences (`⌘,`)**, then run:
+### Run Claude Code from your Mac terminal
+
+Install the CLI in **Preferences (`⌘,`)** to link `cch` and `cch-claude` in `/usr/local/bin` or `~/.local/bin`. From a shared project folder, run any of the following.
 
 ```bash
-cch use work     # Set your default account
-cch claude       # Run Claude Code in the current project folder
+cch use work                                  # Set your default account
+cch claude                                    # Start an interactive session
+cch claude -p "Summarize this project"          # Run a single prompt
+git diff | cch-claude -p "Review these changes" # Read from a pipe
+cch -T claude -p "Summarize this project" --output-format json
 ```
+
+Use pipe mode with `--output-format json` or `stream-json` to keep stdout and stderr separate and avoid PTY line endings (`\r\n`) and escape sequences. Use `cch -t` or `cch -T` to force terminal or pipe mode, or set `CCH_TTY=0` (pipe) or `CCH_TTY=1` (terminal) for either command. Non-interactive sessions require a shared working directory and exit with code `3` if it is unshared.
+
+### Connect a host AI client
+
+Set the custom Claude executable in Orca, Paseo, or T3 Code to `~/.local/bin/cch-claude` or `/usr/local/bin/cch-claude`. Set `CCH_ACCOUNT=<account-id>` per workspace or agent to run multiple isolated accounts concurrently. The host CLI consumes the override for that invocation and leaves the global default and guest environment unchanged.
+
+```bash
+CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
+```
+
+When the app or target guest is stopped, `cch-claude --version` reads the verified local Claude Code cache without starting either. A missing or invalid cache returns exit code `125`. For Git worktrees, share both the worktree and the main repository with the selected account.
 
 ---
 
@@ -77,7 +94,7 @@ cch claude       # Run Claude Code in the current project folder
 - **Clean uninstall**:
   1. Quit **cchouse** (`⌘Q`).
   2. Drag `/Applications/cchouse.app` (or `~/Applications/cchouse.app`) to the Trash.
-  3. To also delete all accounts and runtime data, remove `~/Library/Application Support/cchouse`, `~/.cchouse`, and `~/.local/bin/cch` (or `/usr/local/bin/cch`).
+  3. To also delete all accounts and runtime data, remove `~/Library/Application Support/cchouse` and `~/.cchouse`. If you installed the CLI, remove the `cch` and `cch-claude` links that cchouse installed in `~/.local/bin` or `/usr/local/bin`.
   - Your Mac project folders (`~/projects/...`) are **never deleted or modified** when uninstalling.
 
 ---
@@ -93,7 +110,7 @@ cch claude       # Run Claude Code in the current project folder
 | **Zero-Direct Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), single `VZFileHandleNetworkDeviceAttachment` NIC, controlled flow teardown |
 | **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
 | **Guest OS** | Debian 13 ARM64 + Chromium | Per-account APFS `clonefile` VM; public base image contains zero proprietary binaries |
-| **Host CLI** | Swift `cch` | Local Unix-socket client (`cch use`, `cch claude`, `cch ssh-proxy`), symlinks to `/usr/local/bin/cch` or falls back to `~/.local/bin/cch` |
+| **Host CLI** | Swift `cch` / `cch-claude` | Local Unix-socket client (`cch use`, `cch claude`, `cch ssh-proxy`). Both command names link to the same executable. |
 
 ### Security & Isolation Boundaries
 
@@ -102,6 +119,7 @@ cch claude       # Run Claude Code in the current project folder
   - **Fixed Node** enforces zero direct egress via `libcch_gateway.a`, pins domain `dial_ip` at setup (zero host DNS at runtime), and tears down flows within one second on explicit disconnect, proxy process exit, or node switch. A silent upstream stall can take up to about 23 seconds for the health check to cut connectivity. Traffic never falls back to a direct connection.
   - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Fixed Node at any time). Accounts using Local Network share the same macOS NAT subnet and can reach each other’s listening services.
 - **Writable Shared Folders** let the guest change files on the Mac. Files written by the guest, such as `.git/hooks`, `.envrc`, and `.vscode/tasks.json`, may run on the host when you use Git, load the directory environment, or run IDE tasks there.
+- **External terminal escapes**. TTY sessions strip guest-emitted `OSC 52`, kitty clipboard sequences (`OSC 5522` / `?5522`), `OSC 1337`, and `DCS` passthrough sequences. Non-TTY pipe mode forwards stdout and stderr bytes untouched.
 - **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.
 - **SSH Access**: The public base image ships with no build-host SSH public keys. Add your own public key to `~/.ssh/authorized_keys` inside the guest before using `cch ssh-proxy`.
 - **Data Directory Guard**: `~/Library/Application Support/cchouse/` uses `layout-version=3`. Layout 1, layout 2, unmarked non-empty directories and legacy `cchouse-cli` data are refused and preserved.

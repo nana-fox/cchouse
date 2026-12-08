@@ -179,11 +179,11 @@ with tempfile.TemporaryDirectory() as directory:
     # Redirect the system target so this test never reaches the host's /Applications.
     source = source.replace('applications=/Applications\n', 'applications="$TEST_APPLICATIONS"\n')
     # Inject a concurrent writer at the last possible point before moving the old entry.
-    move = 'unless (rename("cch", $previous)) {'
+    move = 'unless (rename($name, $previous)) {'
     assert source.count(move) == 1
-    script.write_text(source.replace(move, '''if ($ENV{TEST_RACING_CCH}) {
-    unlink("cch") or die $!;
-    open(my $foreign, ">", "cch") or die $!;
+    script.write_text(source.replace(move, '''if (($ENV{TEST_RACING_LINK} // "") eq $name) {
+    unlink($name) or die $!;
+    open(my $foreign, ">", $name) or die $!;
     print {$foreign} "concurrent command\\n";
     close($foreign) or die $!;
 }
@@ -214,11 +214,18 @@ with tempfile.TemporaryDirectory() as directory:
             bin_path = home / '.local/bin'
             bin_path.mkdir(parents=True)
             (bin_path / 'cch').write_text('preserve this command\n')
-        if case in ('current cch', 'managed cch', 'foreign cch symlink', 'racing cch'):
+        if case in ('current cch', 'managed cch', 'foreign cch symlink', 'racing cch',
+                    'foreign cch-claude', 'foreign cch-claude symlink', 'racing cch-claude'):
             bin_path = home / '.local/bin'
             bin_path.mkdir(parents=True)
             suffix = 'elsewhere' if case == 'foreign cch symlink' else 'cchouse.app/Contents/Resources/bin/cch'
             (bin_path / 'cch').symlink_to(applications / suffix)
+            if case == 'foreign cch-claude':
+                (bin_path / 'cch-claude').write_text('preserve the companion\n')
+            elif case == 'foreign cch-claude symlink':
+                (bin_path / 'cch-claude').symlink_to(applications / 'elsewhere')
+            elif case == 'racing cch-claude':
+                (bin_path / 'cch-claude').symlink_to(applications / suffix)
         if case in ('symlink local', 'symlink bin', 'symlink home'):
             outside = path / 'outside'
             outside.mkdir()
@@ -344,6 +351,7 @@ with tempfile.TemporaryDirectory() as directory:
     ]
     assert events[-3:] == ['attach', 'detach', 'open']
     assert (home / '.local/bin/cch').resolve() == (system / 'cchouse.app/Contents/Resources/bin/cch').resolve(), res.stderr
+    assert (home / '.local/bin/cch-claude').readlink() == system / 'cchouse.app/Contents/Resources/bin/cch'
     assert prompt not in res.stderr and res.stderr.splitlines()[-1].endswith(export)
     assert not (home / '.zprofile').exists()
 
@@ -400,6 +408,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert res.returncode == 0 and events[-1] == 'open', res.stderr
     assert prompt in res.stderr and res.stderr.splitlines()[-1].endswith(export)
     assert (home / '.local/bin/cch').readlink() == system / 'cchouse.app/Contents/Resources/bin/cch'
+    assert (home / '.local/bin/cch-claude').readlink() == (home / '.local/bin/cch').readlink()
     assert (home / '.local/bin/cch').is_file() and not (home / '.zprofile').exists()
 
     res, home, system, events = run('foreign cch')
@@ -419,9 +428,25 @@ with tempfile.TemporaryDirectory() as directory:
     res, home, _, _ = run('managed cch', TEST_DENY_SYSTEM='1')
     assert res.returncode == 0, res.stderr
     assert (home / '.local/bin/cch').readlink() == home / 'Applications/cchouse.app/Contents/Resources/bin/cch'
-    res, home, _, _ = run('racing cch', TEST_DENY_SYSTEM='1', TEST_RACING_CCH='1')
+    assert (home / '.local/bin/cch-claude').readlink() == (home / '.local/bin/cch').readlink()
+    for kind in ('foreign cch-claude', 'foreign cch-claude symlink'):
+        res, home, system, _ = run(kind, TEST_DENY_SYSTEM='1')
+        assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+        assert (home / '.local/bin/cch').readlink() == system / 'cchouse.app/Contents/Resources/bin/cch'
+        companion = home / '.local/bin/cch-claude'
+        if kind.endswith('symlink'):
+            assert companion.readlink() == system / 'elsewhere'
+        else:
+            assert companion.read_text() == 'preserve the companion\n'
+    res, home, _, _ = run('racing cch', TEST_DENY_SYSTEM='1', TEST_RACING_LINK='cch')
     assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
     assert (home / '.local/bin/cch').read_text() == 'concurrent command\n'
+    assert not (home / '.local/bin/cch-claude').is_symlink()
+    assert not list((home / '.local/bin').glob('.cch-link.*'))
+    res, home, system, _ = run('racing cch-claude', TEST_DENY_SYSTEM='1', TEST_RACING_LINK='cch-claude')
+    assert res.returncode == 0 and '已保留现有' in res.stderr, res.stderr
+    assert (home / '.local/bin/cch').readlink() == system / 'cchouse.app/Contents/Resources/bin/cch'
+    assert (home / '.local/bin/cch-claude').read_text() == 'concurrent command\n'
     assert not list((home / '.local/bin').glob('.cch-link.*'))
     for case in ('symlink local', 'symlink bin', 'symlink home'):
         res, home, system, events = run(case)

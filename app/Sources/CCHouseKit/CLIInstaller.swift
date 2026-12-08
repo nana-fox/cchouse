@@ -2,17 +2,16 @@ import AppKit
 import CCHCore
 import Foundation
 
-/// 偏好设置 → 「安装 cch 命令行工具」: a symlink to the `cch` inside this app bundle, in
+/// 偏好设置 → 「安装 cch 命令行工具」: two symlinks to the `cch` inside this app bundle, in
 /// `/usr/local/bin` when writable, else `~/.local/bin` (no admin needed; PATH hint shown).
-/// Only symlinks are ever created or removed. A regular file, or a symlink that does not point at a cchouse
-/// `cch`, at either path is a conflict: nothing is written and the user is told which path to clear.
+/// A regular file, directory, or foreign symlink at either path blocks installation.
 struct CLIInstaller {
     enum Status: Equatable {
         /// No bundled `cch` (running from `swift run`, not from cchouse.app).
         case unavailable
         case notInstalled
         case installed(String)
-        /// A link that points at another (moved / old) cchouse copy or at nothing: reinstall fixes it.
+        /// An incomplete pair or a link to another (moved / old) cchouse copy.
         case stale(String)
         /// Something that is not our symlink already sits at that path.
         case foreign(String)
@@ -22,6 +21,16 @@ struct CLIInstaller {
 
     static let systemLink = "/usr/local/bin/cch"
     static var userLink: String { NSHomeDirectory() + "/.local/bin/cch" }
+    static let systemClaudeLink = "/usr/local/bin/cch-claude"
+    static var userClaudeLink: String { NSHomeDirectory() + "/.local/bin/cch-claude" }
+
+    static func claudeLink(for cchLink: String) -> String {
+        ((cchLink as NSString).deletingLastPathComponent as NSString).appendingPathComponent("cch-claude")
+    }
+
+    static func pairedLinks(for links: [String]) -> [String] {
+        links.flatMap { [$0, claudeLink(for: $0)] }
+    }
 
     /// The executable to link to (nil outside an app bundle).
     var bundled: String?
@@ -33,7 +42,7 @@ struct CLIInstaller {
         return make(bundled: b.flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil })
     }
 
-    /// The dev bundle never links, repairs or removes the global `cch`: those links belong to the release.
+    /// The dev bundle never manages the CLI links installed by the release.
     static func make(bundled: String?, devBuild: Bool = DevBuild.current) -> CLIInstaller {
         CLIInstaller(bundled: devBuild ? nil : bundled, links: [systemLink, userLink])
     }
@@ -42,27 +51,33 @@ struct CLIInstaller {
         guard let bundled else { return .unavailable }
         var fallback: Status = .notInstalled
         for link in links {
-            switch Self.classify(link, bundled: bundled) {
-            case .ours: return .installed(link)
-            case .stale: if case .notInstalled = fallback { fallback = .stale(link) }
-            case .foreign: if case .notInstalled = fallback { fallback = .foreign(link) }
-            case .absent: break
+            let claude = Self.claudeLink(for: link)
+            let cchKind = Self.classify(link, bundled: bundled)
+            let claudeKind = Self.classify(claude, bundled: bundled)
+            if cchKind == .ours && claudeKind == .ours { return .installed(link) }
+            if case .notInstalled = fallback {
+                if cchKind == .foreign { fallback = .foreign(link) }
+                else if claudeKind == .foreign { fallback = .foreign(claude) }
+                else if cchKind != .absent || claudeKind != .absent { fallback = .stale(link) }
             }
         }
         return fallback
     }
 
-    /// Links `cch` into the first usable directory (an existing stale link is repaired in place).
-    /// Returns the link path.
+    /// Links both command names, repairing an existing installation first. Returns the `cch` path.
     @discardableResult
     func install() throws -> String {
         guard let bundled else { throw Failure(description: "只有从 cchouse.app 运行时才能安装 cch") }
         if case .installed(let at) = status { return at }
         if let conflict = Self.conflict(in: links, bundled: bundled) { throw conflict }
         let fm = FileManager.default
-        var targets = links.filter { Self.classify($0, bundled: bundled) == .stale }
-        targets += links.filter { Self.classify($0, bundled: bundled) == .absent }
-        for link in targets {
+        var repairs: [String] = [], fresh: [String] = []
+        for link in links {
+            let kinds = Self.pairedLinks(for: [link]).map { Self.classify($0, bundled: bundled) }
+            if kinds.contains(.ours) || kinds.contains(.stale) { repairs.append(link) }
+            else { fresh.append(link) }
+        }
+        for link in repairs + fresh {
             let dir = (link as NSString).deletingLastPathComponent
             if !fm.fileExists(atPath: dir) {
                 // Only our own per-user dir is created; /usr/local/bin is never created without admin rights.
@@ -70,10 +85,14 @@ struct CLIInstaller {
                 try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
             }
             guard access(dir, W_OK) == 0 else { continue }
-            // Atomic: a temporary link renamed over the old one (never a window without `cch`).
-            let tmp = dir + "/.cch-\(UUID().uuidString.prefix(8))"
-            guard symlink(bundled, tmp) == 0 else { continue }
-            guard rename(tmp, link) == 0 else { unlink(tmp); continue }
+            if let conflict = Self.conflict(in: [link], bundled: bundled) { throw conflict }
+            var st = stat()
+            let hadCch = lstat(link, &st) == 0
+            guard Self.publishLink(link, to: bundled, in: dir) else { continue }
+            guard Self.publishLink(Self.claudeLink(for: link), to: bundled, in: dir) else {
+                if !hadCch, (try? fm.destinationOfSymbolicLink(atPath: link)) == bundled { unlink(link) }
+                continue
+            }
             return link
         }
         throw Failure(description: "没有可写的安装目录（\(links.map { ($0 as NSString).deletingLastPathComponent }.joined(separator: "、"))）")
@@ -84,7 +103,7 @@ struct CLIInstaller {
     func uninstall() -> [String] {
         guard let bundled else { return [] }
         var left: [String] = []
-        for link in links where [.ours, .stale].contains(Self.classify(link, bundled: bundled)) {
+        for link in Self.pairedLinks(for: links) where [.ours, .stale].contains(Self.classify(link, bundled: bundled)) {
             if unlink(link) != 0 && errno != ENOENT { left.append(link) }
         }
         return left
@@ -92,24 +111,82 @@ struct CLIInstaller {
 
     /// The first path holding something that is not ours (a regular file, a directory, a foreign symlink).
     static func conflict(in links: [String], bundled: String) -> Failure? {
-        guard let at = links.first(where: { classify($0, bundled: bundled) == .foreign }) else { return nil }
+        guard let at = pairedLinks(for: links).first(where: { classify($0, bundled: bundled) == .foreign }) else { return nil }
         var st = stat()
         let what = lstat(at, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK ? "一个指向其他程序的符号链接" : "一个不属于 cchouse 的文件"
         return Failure(description: "无法安装：\(at) 已存在\(what)，为避免覆盖已保留原文件。请先手动移除或改名后重试")
     }
 
-    /// `/usr/local/bin/cch` through the standard administrator prompt (link or remove only, fixed command).
-    /// Linking refuses a foreign `cch` there both before asking and again inside the privileged shell.
-    static func runPrivileged(link bundled: String?) throws {
-        let cmd: String
-        if let bundled {
-            if let conflict = conflict(in: [systemLink], bundled: bundled) { throw conflict }
-            // Never `ln -sf` over a real file, even if one appeared after the check above.
-            cmd = "/bin/mkdir -p /usr/local/bin && { [ ! -e \(systemLink) ] || [ -L \(systemLink) ]; } && "
-                + "/bin/ln -sfn \(shellQuote(bundled)) \(systemLink)"
-        } else {
-            cmd = "[ ! -L \(systemLink) ] || /bin/rm -f \(systemLink)"
+    private static func publishLink(_ link: String, to bundled: String, in dir: String) -> Bool {
+        let temporary = dir + "/.cch-tmp-\(UUID().uuidString)"
+        guard symlink(bundled, temporary) == 0 else { return false }
+        if rename(temporary, link) == 0 { return true }
+        unlink(temporary)
+        return false
+    }
+
+    /// Verify both names after the administrator prompt and before publishing either link.
+    static func privilegedShellCommand(link bundled: String?,
+                                       systemLinks: [String] = [systemLink, systemClaudeLink]) -> String {
+        guard let first = systemLinks.first else { return ":" }
+        let paths = systemLinks.map(shellQuote).joined(separator: " ")
+        let readTarget = #"""
+        read_target() {
+            [ -L "$1" ] || return 1
+            target=$(/usr/bin/readlink -n "$1" && printf '.') || return 1
+            target=${target%.}
+            case "$target" in
+                /*) abs=$target ;;
+                *) abs="${1%/*}/$target" ;;
+            esac
         }
+        managed_target() {
+            case "$abs" in
+                */[Cc][Cc][Hh][Oo][Uu][Ss][Ee]*.[Aa][Pp][Pp]/Contents/Resources/bin/cch|*/cli/.build/*/cch) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        """#
+        guard let bundled else {
+            return """
+            set -e
+            \(readTarget)
+            for p in \(paths); do
+                if read_target "$p" && managed_target; then /bin/rm -f "$p"; fi
+            done
+            """
+        }
+        let dir = shellQuote((first as NSString).deletingLastPathComponent)
+        return """
+        set -e
+        \(readTarget)
+        bundled=\(shellQuote(bundled))
+        dir=\(dir)
+        /bin/mkdir -p "$dir"
+        for p in \(paths); do
+            if [ ! -e "$p" ] && [ ! -L "$p" ]; then continue; fi
+            read_target "$p" && { [ "$abs" = "$bundled" ] || managed_target; } || exit 17
+        done
+        stage=$(/usr/bin/mktemp -d "$dir/.cch-tmp-$$-XXXXXX")
+        trap '/bin/rm -rf "$stage"' EXIT
+        trap 'exit 1' HUP INT TERM
+        index=0
+        for p in \(paths); do
+            index=$((index + 1))
+            /bin/ln -s "$bundled" "$stage/$index"
+        done
+        index=0
+        for p in \(paths); do
+            index=$((index + 1))
+            /bin/mv -fh "$stage/$index" "$p"
+        done
+        """
+    }
+
+    /// Link or remove both system commands through the standard administrator prompt.
+    static func runPrivileged(link bundled: String?) throws {
+        if let bundled, let conflict = conflict(in: [systemLink], bundled: bundled) { throw conflict }
+        let cmd = privilegedShellCommand(link: bundled)
         let source = "do shell script \"\(appleScriptEscape(cmd))\" with administrator privileges"
         var err: NSDictionary?
         guard let script = NSAppleScript(source: source) else { throw Failure(description: "无法请求管理员权限") }
@@ -117,7 +194,7 @@ struct CLIInstaller {
         if let err {
             let code = err[NSAppleScript.errorNumber] as? Int
             if code == -128 { throw Failure(description: "已取消") }
-            if bundled != nil, let c = conflict(in: [systemLink], bundled: bundled!) { throw c }
+            if let bundled, let conflict = conflict(in: [systemLink], bundled: bundled) { throw conflict }
             throw Failure(description: "管理员操作失败：\(err[NSAppleScript.errorMessage] as? String ?? "未知错误")")
         }
     }
