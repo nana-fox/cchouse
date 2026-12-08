@@ -105,7 +105,8 @@ func runAttach(_ account: AccountID) -> Never {
             if let notice = response.notice, !notice.isEmpty, session.tty, isatty(STDERR_FILENO) == 1 {
                 CLIOutput.diagnostic(notice)
             }
-            let driver = AttachSession(socket: connection.fd, tty: session.tty, stdin: session.stdin)
+            let pasteHandler = response.pasteToken.map { connection.clipboardPasteHandler(account: account, token: $0) }
+            let driver = AttachSession(socket: connection.fd, tty: session.tty, stdin: session.stdin, pasteHandler: pasteHandler)
             let result = withExtendedLifetime(connection) { driver.run() }
             exit(result)
         } catch ClientError.folderUnshared(let path, let identity, _) where !answered {

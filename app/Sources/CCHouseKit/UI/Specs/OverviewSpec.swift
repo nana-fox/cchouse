@@ -3,6 +3,7 @@ import CCHCore
 /// 概览 account controls use the same lifecycle refusal as the operation entry points.
 struct OverviewSpec: Equatable {
     enum Control: String, CaseIterable {
+        case samePath = "同路径"
         case addFolder = "添加"
         case removeFolder = "移除"
         /// 绑定节点 (offline, 本机网络, fixed node still unbound) or 更换 (bound fixed node) opens the node sheet.

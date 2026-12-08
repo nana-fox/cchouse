@@ -136,6 +136,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public var lastProbe: Probe?
     public var sharedFolders: [SharedFolder]
     public var clipboardSync: Bool
+    public var samePath: Bool
     public var createdAt: Date
     public var machineIdB64: String
     /// What the account's *cloned disk* supports (copied from the base manifest at create / reset).
@@ -155,11 +156,12 @@ public struct AccountConfig: Codable, Equatable, Sendable {
 
     public init(id: AccountID, displayName: String, macAddress: String, cpus: Int, memoryMiB: Int,
                 network: NetworkMode = .fixedNode, proxy: Proxy?, lastProbe: Probe? = nil, sharedFolders: [SharedFolder] = [],
-                clipboardSync: Bool = true, createdAt: Date = Date(), machineIdB64: String,
+                clipboardSync: Bool = true, samePath: Bool = false, createdAt: Date = Date(), machineIdB64: String,
                 baseVersion: String? = nil, baseDiskSHA256: String? = nil) {
         self.id = id; self.displayName = displayName; self.macAddress = macAddress; self.cpus = cpus
         self.memoryMiB = memoryMiB; self.network = network; self.proxy = proxy; self.lastProbe = lastProbe
         self.sharedFolders = sharedFolders; self.clipboardSync = clipboardSync
+        self.samePath = samePath
         self.createdAt = createdAt; self.machineIdB64 = machineIdB64
         self.baseVersion = baseVersion
         self.baseDiskSHA256 = baseDiskSHA256
@@ -169,6 +171,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, displayName = "display_name", macAddress = "mac_address", cpus, memoryMiB = "memory_mib"
         case network, proxy, lastProbe = "last_probe", sharedFolders = "shared_folders", clipboardSync = "clipboard_sync"
+        case samePath = "same_path"
         case createdAt = "created_at", machineIdB64 = "machine_id_b64"
         case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", generation
     }
@@ -189,6 +192,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         lastProbe = try c.decodeIfPresent(Probe.self, forKey: .lastProbe)
         sharedFolders = try c.decodeIfPresent([SharedFolder].self, forKey: .sharedFolders) ?? []
         clipboardSync = try c.decodeIfPresent(Bool.self, forKey: .clipboardSync) ?? true
+        samePath = try c.decodeIfPresent(Bool.self, forKey: .samePath) ?? false
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date(timeIntervalSince1970: 0)
         // Generated on first boot when absent (the storage-layout.md §2 example omits it).
         machineIdB64 = try c.decodeIfPresent(String.self, forKey: .machineIdB64) ?? ""
@@ -214,6 +218,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encodeIfPresent(lastProbe, forKey: .lastProbe)
         try c.encode(sharedFolders, forKey: .sharedFolders)
         try c.encode(clipboardSync, forKey: .clipboardSync)
+        try c.encode(samePath, forKey: .samePath)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(machineIdB64, forKey: .machineIdB64)
         try c.encodeIfPresent(baseVersion, forKey: .baseVersion)

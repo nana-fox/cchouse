@@ -179,7 +179,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return action
     }
 
-    @Published private(set) var config: AccountConfig { didSet { publishHostRevocation() } }
+    @Published private(set) var config: AccountConfig {
+        didSet {
+            publishHostRevocation()
+            if !clipboardSyncEnabled { onImagePasteRevoked?() }
+        }
+    }
     @Published private(set) var vmState: VMState = .stopped { didSet { publishHostRevocation() } }
     @Published private(set) var netConnected = false
     @Published private(set) var retryCount = 0
@@ -204,11 +209,21 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var lastGuestdBootID: String?
     private var pingEpoch = UUID()
     var onExternalSessionsRevoked: (() -> Void)?
+    var onImagePasteRevoked: (() -> Void)?
     lazy var shareFence = ShareFenceCoordinator(send: { [weak self] request, timeout in
         guard let self else { throw RuntimeError("账号环境已停止") }
         return try await self.guest.sendAsync(request, timeout: timeout)
     }, onSettled: { [weak self] in
         self?.unconfirmedBirths.removeAll()
+        self?.objectWillChange.send()
+    }, binds: { [weak self] in
+        guard let self, self.config.samePath else { return (false, []) }
+        let specs = self.config.sharedFolders.compactMap { folder -> GuestProtocol.BindSpec? in
+            guard folder.shareName != AttachCwd.reservedShare, let pin = self.folderPins[folder.shareName],
+                  pin.path.utf8.elementsEqual(folder.hostPath.utf8) else { return nil }
+            return .init(shareName: folder.shareName, hostPath: pin.path, readOnly: folder.readOnly)
+        }
+        return (true, specs)
     }, mount: { [weak self] replace in
         self?.shareSnapshot(replace: replace)
     })
@@ -274,7 +289,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var claudeRetry = 0
     private var healthTimer: Timer?
     private var statusTimer: Timer?
-    private var readyVM: UUID?
+    private(set) var readyVM: UUID?
     private var startWaiters: [UUID: [(Result<Void, Error>) -> Void]] = [:]
     var pendingStartCount: Int { readyVM.flatMap { startWaiters[$0]?.count } ?? 0 }
     private var transferShare: (url: URL, readOnly: Bool)?
@@ -1375,9 +1390,36 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: folders
 
+    var hasActiveTerminalSessions: Bool {
+        vmState == .running && (terminal.isLive || externalSessions > 0)
+    }
+
+    func setSamePath(_ enabled: Bool) throws {
+        if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        guard config.samePath != enabled else { return }
+        if enabled, let issue = SamePathPolicy.validate(folders: config.sharedFolders) { throw issue }
+        var updated = config
+        updated.samePath = enabled
+        config = try store.save(updated)
+        if vmState == .running { shareFence.remount(detachSamePath: !enabled) }
+    }
+
+    func isSamePathMounted(_ name: String) -> Bool {
+        config.samePath && shareFence.committed?.samePathShares.contains(name) == true
+    }
+
+    func samePathError(for name: String) -> String? {
+        guard config.samePath, vmState == .running else { return nil }
+        if let peer = shareFence.peer, !peer.supportsSamePath { return "账号环境不支持 Mac 同路径映射" }
+        return shareFence.committed?.samePathErrors[name]
+    }
+
     /// Adds the directory the user approved (`snap`, captured when the prompt was shown). It is
     /// re-resolved now: if the path was swapped or re-pointed in between, the add is refused.
     func addFolder(_ snap: FolderSnapshot, sensitiveAck: Bool = false, alias: String? = nil) throws -> AccountConfig.SharedFolder {
+        if config.samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: config.sharedFolders) {
+            throw issue
+        }
         let fresh = try FolderPolicy.revalidate(snap, allowWarning: sensitiveAck, dataRoot: paths.root.path)
         let folder = FolderPolicy.makeFolder(fresh, existing: config.sharedFolders, sensitiveAck: sensitiveAck, alias: alias,
                                               root: config.shareRoot)
@@ -1387,6 +1429,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        if config.samePath, let issue = SamePathPolicy.validate(folders: folders) { throw issue }
         // Save-time check for every folder this call introduces (adds and undo-restores).
         let known = Set(config.sharedFolders.map(\.id))
         for f in folders where !known.contains(f.id) { _ = try FolderPolicy.verify(f, dataRoot: paths.root.path) }
@@ -1505,7 +1548,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setClipboardSync(_ on: Bool) {
         // An opt-out takes effect in the live session even if account writes are blocked.
-        if !on { clipboardDisabledInSession = true }
+        if !on {
+            clipboardDisabledInSession = true
+            onImagePasteRevoked?()
+        }
         guard !legacyClipboardDisabled, lifecycleRefusal == nil else { return }
         var updated = config
         updated.clipboardSync = on

@@ -53,6 +53,47 @@ public enum GuestProtocol {
         }
     }
 
+    public struct BindSpec: Codable, Equatable, Sendable {
+        public let shareName: String
+        public let hostPath: String
+        public let readOnly: Bool
+
+        public init(shareName: String, hostPath: String, readOnly: Bool) {
+            self.shareName = shareName
+            self.hostPath = hostPath
+            self.readOnly = readOnly
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case shareName = "share_name", hostPath = "host_path", readOnly = "read_only"
+        }
+    }
+
+    public struct BindResult: Codable, Equatable, Sendable {
+        public let shareName: String
+        public let hostPath: String
+        public let ok: Bool
+        public let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case shareName = "share_name", hostPath = "host_path", ok, error
+        }
+
+        public init?(wire: SendableJSON) {
+            guard case .object(let fields) = wire,
+                  let name = fields["share_name"]?.string, let path = fields["host_path"]?.string,
+                  let ok = fields["ok"]?.bool else { return nil }
+            self.shareName = name
+            self.hostPath = path
+            self.ok = ok
+            self.error = fields["error"]?.string
+        }
+    }
+
+    public static let clipboardImageMax = 3 * 1024 * 1024
+    public static let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    private static let clipboardImageChunkMax = 1024 * 1024
+
     public static let maxLine = 2 * 1024 * 1024
     public static let clipboardMax = 1024 * 1024
     public static let pasteMax = 64 * 1024
@@ -77,6 +118,11 @@ public enum GuestProtocol {
         case dropCaches
         case shareFenceBegin(guestdBootID: String, txID: String, generation: UInt64)
         case shareFenceCommit(guestdBootID: String, txID: String, generation: UInt64, expectedShares: [ExpectedShare])
+        case syncBinds(guestdBootID: String, txID: String, generation: UInt64, binds: [BindSpec])
+        case clipboardImageBegin(transferID: String, totalBytes: Int, sha256: String, ttlMs: Int = 30_000)
+        case clipboardImageChunk(transferID: String, dataBase64: String)
+        case clipboardImageCommit(transferID: String)
+        case clipboardImageClear
         case claudeStatus
         /// Smooth scroll via guestd uinput (M2a). Units are `REL_WHEEL_HI_RES`/`REL_HWHEEL_HI_RES`:
         /// 120 = one wheel detent; `dy > 0` scrolls up (content moves down), `dx > 0` scrolls right.
@@ -108,6 +154,11 @@ public enum GuestProtocol {
             case .dropCaches: return "drop_caches"
             case .shareFenceBegin: return "share_fence_begin"
             case .shareFenceCommit: return "share_fence_commit"
+            case .syncBinds: return "sync_binds"
+            case .clipboardImageBegin: return "clipboard_image_begin"
+            case .clipboardImageChunk: return "clipboard_image_chunk"
+            case .clipboardImageCommit: return "clipboard_image_commit"
+            case .clipboardImageClear: return "clipboard_image_clear"
             case .claudeStatus: return "claude_status"
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
@@ -145,7 +196,21 @@ public enum GuestProtocol {
             case .imeReset(let g) where g == 0: return "输入焦点无效"
             case .chromiumPause(let ttl) where ttl < 10 || ttl > 900: return "浏览器暂停租约时间必须在 10 到 900 秒之间"
             case .chromiumResume(let token) where token.isEmpty || token.utf8.count > 128: return "浏览器恢复令牌无效"
-            case .shareFenceBegin(let boot, let tx, _), .shareFenceCommit(let boot, let tx, _, _):
+            case .clipboardImageBegin(let id, let bytes, let digest, let ttl):
+                guard Self.validImageID(id), (1...clipboardImageMax).contains(bytes), (1_000...60_000).contains(ttl),
+                      digest.utf8.count == 64, digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                    return "剪贴板图片参数无效"
+                }
+                return nil
+            case .clipboardImageChunk(let id, let encoded):
+                guard Self.validImageID(id), encoded.utf8.count <= ((clipboardImageChunkMax + 2) / 3) * 4,
+                      let raw = Data(base64Encoded: encoded), (1...clipboardImageChunkMax).contains(raw.count),
+                      raw.base64EncodedString() == encoded,
+                      let wire = try? line(id: maxRequestID), wire.count <= maxLine else { return "剪贴板图片分片无效" }
+                return nil
+            case .clipboardImageCommit(let id) where !Self.validImageID(id): return "剪贴板图片传输标识无效"
+            case .shareFenceBegin(let boot, let tx, _), .shareFenceCommit(let boot, let tx, _, _),
+                 .syncBinds(let boot, let tx, _, _):
                 guard !boot.isEmpty, (1...128).contains(tx.utf8.count),
                       !tx.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
                     return "共享栅栏事务无效"
@@ -158,8 +223,19 @@ public enum GuestProtocol {
                                   ($0.expectedBirthNanoseconds ?? 0) < 1_000_000_000
                           }) else { return "共享栅栏目录清单无效" }
                 }
+                if case .syncBinds(_, _, _, let binds) = self {
+                    let names = Set(binds.map(\.shareName))
+                    guard names.count == binds.count, names.count <= 256, names.allSatisfy(AttachCwd.validComponent),
+                          SamePathPolicy.validate(paths: binds.map(\.hostPath)) == nil else { return "同路径挂载清单无效" }
+                }
                 return nil
             default: return nil
+            }
+        }
+
+        private static func validImageID(_ id: String) -> Bool {
+            (1...64).contains(id.utf8.count) && id.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
             }
         }
 
@@ -182,12 +258,26 @@ public enum GuestProtocol {
             case .imeReset(let g): obj["generation"] = g
             case .chromiumPause(let ttl): obj["ttl_secs"] = ttl
             case .chromiumResume(let token): obj["lease_token"] = token
-            case .shareFenceBegin(let boot, let tx, let generation), .shareFenceCommit(let boot, let tx, let generation, _):
+            case .clipboardImageBegin(let transferID, let bytes, let sha256, let ttl):
+                obj["transfer_id"] = transferID
+                obj["total_bytes"] = bytes
+                obj["sha256"] = sha256
+                obj["ttl_ms"] = ttl
+            case .clipboardImageChunk(let transferID, let base64):
+                obj["transfer_id"] = transferID
+                obj["data_base64"] = base64
+            case .clipboardImageCommit(let transferID):
+                obj["transfer_id"] = transferID
+            case .shareFenceBegin(let boot, let tx, let generation), .shareFenceCommit(let boot, let tx, let generation, _),
+                 .syncBinds(let boot, let tx, let generation, _):
                 obj["guestd_boot_id"] = boot
                 obj["tx_id"] = tx
                 obj["generation"] = generation
                 if case .shareFenceCommit(_, _, _, let shares) = self {
                     obj["expected_shares"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(shares))
+                }
+                if case .syncBinds(_, _, _, let binds) = self {
+                    obj["binds"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(binds))
                 }
             default: break
             }
@@ -258,7 +348,7 @@ public enum GuestProtocol {
 
 /// Minimal Sendable JSON value for response bodies.
 public enum SendableJSON: Equatable, Sendable {
-    case string(String), number(Double), unsigned(UInt64), bool(Bool), array([SendableJSON]), null, other
+    case string(String), number(Double), unsigned(UInt64), bool(Bool), array([SendableJSON]), object([String: SendableJSON]), null, other
 
     public init(_ any: Any) {
         switch any {
@@ -268,6 +358,7 @@ public enum SendableJSON: Equatable, Sendable {
             else { self = .number(n.doubleValue) }
         case let s as String: self = .string(s)
         case let a as [Any]: self = .array(a.map(Self.init))
+        case let object as [String: Any]: self = .object(object.mapValues(Self.init))
         case is NSNull: self = .null
         default: self = .other
         }

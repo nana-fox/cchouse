@@ -227,7 +227,7 @@ final class AccountBackupTests: XCTestCase {
         let srcID = AccountID("src")!
         let srcCfg = try store.create(
             id: srcID, displayName: "Source", tier: .light, network: .hostDirect,
-            node: nil, secret: nil, probe: nil
+            node: nil, secret: nil, probe: nil, samePath: true
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .stopped)
         host.execHandler = { _, share in
@@ -260,6 +260,7 @@ final class AccountBackupTests: XCTestCase {
             store: store
         )
         XCTAssertEqual(inspected.manifest.account.network, .hostDirect)
+        XCTAssertTrue(inspected.manifest.account.samePath)
         XCTAssertTrue(inspected.manifest.contents.hasClaudeState)
         XCTAssertTrue(inspected.manifest.contents.hasBrowserState)
 
@@ -287,6 +288,8 @@ final class AccountBackupTests: XCTestCase {
             }
         )
         XCTAssertEqual(restoredConfig.network, .offline, "host_direct defaults to offline unless opted in")
+        XCTAssertTrue(restoredConfig.samePath)
+        XCTAssertTrue(try store.load(restoredID).samePath)
         XCTAssertFalse(store.isRestorePending(restoredID))
         XCTAssertEqual(restoreHost?.bootOverrides, [.offline])
         XCTAssertEqual(restoreHost?.stopCount, 1)

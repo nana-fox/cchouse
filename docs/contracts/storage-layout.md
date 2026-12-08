@@ -102,10 +102,12 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
     }
   ],
   "clipboard_sync": true,
+  "same_path": false,
   "created_at": "2026-12-01T18:00:00Z"
 }
 ```
 - **目录身份防替换（TOCTOU）**：每个共享目录在授权与保存时必须记录规范化后的 `host_dev` 与 `host_ino`（选敏感目录且用户显式确认时写入 `sensitive_ack: true`）；开机与热挂载前必须重新校验目录身份与敏感路径，不匹配即拒绝挂载并要求重新授权。
+- **Mac 同路径**：`same_path` 缺省为 `false`。启用时只接受互不重叠的个人目录子文件夹及外置卷路径。宿主每次提交共享代次后重新确认同路径绑定，严格工作目录只使用已确认的绑定。见 [guest-vsock §2.3](guest-vsock.md#23-同路径挂载与图片剪贴板)。
 - **凭据底线（M1b 最佳实践定案）**：
   - 代理完整 URI、用户名、密码、UUID、私钥等敏感字段**严禁写入 `config.json` 或任何日志**；
   - 统一通过 `SecretStore` 抽象存取：运行时默认使用 **`FileSecretStore`**（目录 `0700`、文件 `0600`、原子写入，绝不挂载进 VM、绝不进 Git），大多数单测使用 **`MemorySecretStore`**，崩溃测试使用隔离目录下的实际文件凭据；不引入会因 ad-hoc 签名反复弹窗的传统登录钥匙串（待 M3 具备 Developer ID 证书与 provisioning profile 后再按需扩展 Data Protection Keychain 实现）。
@@ -121,10 +123,11 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 
 ## 4. `cch` CLI ↔ 宿主 App 本地控制协议（`run/control.sock`）
 - 权限：`0600`（仅当前 macOS 用户可访问）。
-- 协议：单连接首行 JSON 请求 + 响应（若命令是 `attach` 或 `ssh-proxy`，响应 `{ok:true}` 后同一条 socket 直接升级为与 vsock `1025` / `1026` 相同的二进制透传流）：
+- 协议：单连接首行 JSON 请求 + 响应（若命令是 `attach`、`attach_v2` 或 `ssh_proxy`，响应 `{ok:true}` 后同一条 socket 直接升级为与 vsock `1025` / `1026` 相同的二进制透传流）：
   - `{"cmd":"list"}` → 返回所有账号 `id`、`display_name`、三态（`online` / `stopped` / `paused_disconnected`）。
   - `{"cmd":"start","account":"work"}` / `{"cmd":"stop","account":"work"}`
   - `{"cmd":"attach","account":"work","cols":120,"rows":36,"cwd":null,"exec":[]}` → 若账号已关机则自动拉起（等待就绪），成功后同 socket 走 PTY 帧协议（同 `guest-vsock.md` §3）。
+  - `attach_v2` 的交互会话成功后返回仅供本次会话使用的 `paste_token`。终端检测到实际的 Ctrl-V 按键后，在另一连接发送 `paste_clipboard_image`，携带 `account` 和该令牌。响应 `disposition` 为 `passthrough`、`ready` 或 `cancelled`，可附 `notice`。图片经用户确认后由 App 直接发送给客机，控制 socket 只传递令牌和结果。
   - `{"cmd":"ssh_proxy","account":"work"}` → 成功后同 socket 裸字节透传至客机 `127.0.0.1:22`。
 
 

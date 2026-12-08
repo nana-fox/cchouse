@@ -297,7 +297,7 @@ final class AppModel: ObservableObject {
             if let work = runtimes.first(where: { $0.id.rawValue == "work" }) {
                 let status = ClaudeStatus(
                     loggedIn: true,
-                    email: "alex@example.com",
+                    email: "alice@example.com",
                     plan: "Max",
                     rate5hPct: 28,
                     rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
@@ -307,6 +307,9 @@ final class AppModel: ObservableObject {
                     fetchedAt: Date()
                 )
                 work.applyUIPreviewState(mode: .fixedNode, claude: status, externalSessions: 1, showcase: true)
+                if let folder = work.config.sharedFolders.first {
+                    work.terminal.cwd = projectGuestPath(folder, in: work)
+                }
             }
             if let sandbox = runtimes.first(where: { $0.id.rawValue == "sandbox" }) {
                 sandbox.applyUIPreviewState(mode: .hostDirect, claude: nil)
@@ -315,7 +318,7 @@ final class AppModel: ObservableObject {
             if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
                 let status = ClaudeStatus(
                     loggedIn: true,
-                    email: "cc01@example.com",
+                    email: "alice@example.com",
                     plan: "Max",
                     rate5hPct: 28,
                     rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
@@ -550,7 +553,7 @@ final class AppModel: ObservableObject {
         if byUser { noteUserGesture(rt) }
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
         if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) { rt.start() }
-        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
+        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
     }
 
@@ -610,10 +613,31 @@ final class AppModel: ObservableObject {
         if rt.operation?.kind == .restart, rt.vmState == .stopping { rt.bootText = label }
     }
 
-    /// `~/share` when the account shares folders (all of them are visible there), else the guest home.
-    static func defaultTerminalCwd(_ c: AccountConfig) -> String? {
-        c.sharedFolders.isEmpty ? nil : c.shareRoot
+    static func defaultTerminalCwd(_ config: AccountConfig, isSamePathMounted: (String) -> Bool = { _ in true }) -> String? {
+        guard let folder = config.sharedFolders.first else { return nil }
+        if config.samePath, config.sharedFolders.count == 1, isSamePathMounted(folder.shareName) {
+            return folder.hostPath
+        }
+        return config.shareRoot
     }
+
+    func projectGuestPath(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> String {
+        guard rt.config.samePath else { return folder.guestMount }
+        #if DEBUG
+        if let path = previewGuestSamePath(folder) { return path }
+        #endif
+        return folder.hostPath
+    }
+
+    #if DEBUG
+    func previewGuestSamePath(_ folder: AccountConfig.SharedFolder) -> String? {
+        guard isUIPreviewMode else { return nil }
+        let prefix = store.paths.root.resolvingSymlinksInPath().path + "/demo-projects/"
+        let resolved = URL(fileURLWithPath: folder.hostPath).resolvingSymlinksInPath().path
+        guard resolved.hasPrefix(prefix) else { return nil }
+        return "/Users/example/projects/" + resolved.dropFirst(prefix.count)
+    }
+    #endif
 
     // MARK: accounts
 
@@ -799,7 +823,8 @@ final class AppModel: ObservableObject {
     @discardableResult
     func confirmFolder(_ snap: FolderSnapshot, alias: String, to rt: AccountRuntime) -> Bool {
         guard lifecycleAllowed(rt) else { return false }
-        if rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
+        if !rt.config.samePath,
+           rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
             showToast("已在列表中"); return false
         }
         if let w = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path) {
@@ -809,11 +834,34 @@ final class AppModel: ObservableObject {
         return addFolder(snap, to: rt, alias: alias)
     }
 
+    func setSamePath(_ enabled: Bool, for rt: AccountRuntime) {
+        guard rt.config.samePath != enabled else { return }
+        do {
+            try rt.setSamePath(enabled)
+            if rt.hasActiveTerminalSessions {
+                showToast("同路径设置已更新；已打开的终端会话请重新 cd 或重开会话")
+            }
+        } catch { dialog = .error(String(describing: error)) }
+    }
+
+    private func samePathFolderChangeNotice(_ rt: AccountRuntime) -> String? {
+        rt.config.samePath && rt.hasActiveTerminalSessions
+            ? "共享文件夹已更新；已打开的终端会话请重新 cd 或重开会话" : nil
+    }
+
+    func notifySamePathFolderChange(_ rt: AccountRuntime) {
+        if let message = samePathFolderChangeNotice(rt) { showToast(message) }
+    }
+
     @discardableResult
     func addFolder(_ snap: FolderSnapshot, to rt: AccountRuntime, sensitiveAck: Bool = false, alias: String? = nil) -> Bool {
+        if rt.config.samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: rt.config.sharedFolders) {
+            dialog = .error(issue.description)
+            return false
+        }
         do {
             let f = try rt.addFolder(snap, sensitiveAck: sensitiveAck, alias: alias)
-            showToast("已添加 \(FolderPolicy.guestDisplay(f.guestMount))")
+            showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
             return true
         } catch {
             dialog = .error("添加失败：\(error)")
@@ -827,12 +875,16 @@ final class AppModel: ObservableObject {
         var after = before
         after.remove(at: idx)
         do { try rt.setFolders(after) } catch { dialog = .error("移除失败"); return }
-        showToast("已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
+        showToast(samePathFolderChangeNotice(rt) ?? "已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
             guard let rt else { return }
             var restored = rt.config.sharedFolders
             restored.insert(folder, at: min(idx, restored.count))
-            try? rt.setFolders(restored)
-            self?.showToast("已撤销")
+            do {
+                try rt.setFolders(restored)
+                self?.showToast(self?.samePathFolderChangeNotice(rt) ?? "已撤销")
+            } catch {
+                self?.dialog = .error("撤销失败：\(error)")
+            }
         })
     }
 

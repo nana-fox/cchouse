@@ -65,6 +65,8 @@ cch -T claude -p "Summarize this project" --output-format json
 
 Use pipe mode with `--output-format json` or `stream-json` to keep stdout and stderr separate and avoid PTY line endings (`\r\n`) and escape sequences. Use `cch -t` or `cch -T` to force terminal or pipe mode, or set `CCH_TTY=0` (pipe) or `CCH_TTY=1` (terminal) for either command. Non-interactive sessions require a shared working directory and exit with code `3` if it is unshared.
 
+In Ghostty, iTerm2, WezTerm, or kitty, press `Ctrl-V` in an interactive `cch claude` or `cch-claude` session to paste a screenshot or image from the Mac clipboard. cchouse names the target account and asks for confirmation, with an option to approve future pastes for that session. Images are sent as PNG up to 3 MiB, subject to the account’s clipboard sync setting.
+
 ### Connect a host AI client
 
 Set the custom Claude executable in Orca, Paseo, or T3 Code to `~/.local/bin/cch-claude` or `/usr/local/bin/cch-claude`. Set `CCH_ACCOUNT=<account-id>` per workspace or agent to run multiple isolated accounts concurrently. The host CLI consumes the override for that invocation and leaves the global default and guest environment unchanged.
@@ -73,7 +75,9 @@ Set the custom Claude executable in Orca, Paseo, or T3 Code to `~/.local/bin/cch
 CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
 ```
 
-When the app or target guest is stopped, `cch-claude --version` reads the verified local Claude Code cache without starting either. A missing or invalid cache returns exit code `125`. For Git worktrees, share both the worktree and the main repository with the selected account.
+When the app or target guest is stopped, `cch-claude --version` reads the verified local Claude Code cache without starting either. A missing or invalid cache returns exit code `125`.
+
+Enable **Mac Same-Path** in the account’s Project Folders card to use matching `/Users/<user>/…` or `/Volumes/…` absolute paths inside the guest. For external Git worktrees in Orca, Paseo, or T3 Code, share both the worktree and the main repository with the selected account. Shares must be disjoint, and a single parent share can cover both locations.
 
 ---
 
