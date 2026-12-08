@@ -139,6 +139,46 @@ final class AttachV2Tests: XCTestCase {
                                         shareRoot: FolderPolicy.guestRoot), .unavailable)
     }
 
+    func testStrictHostCwdRejectsSymlinksBelowAVerifiedShare() throws {
+        let files = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("cch-strict-\(UUID())")
+        defer { try? files.removeItem(at: root) }
+        let project = root.appendingPathComponent("main-repo")
+        let sub = project.appendingPathComponent("sub")
+        let outside = root.appendingPathComponent("unshared-project")
+        let home = root.appendingPathComponent("home")
+        let data = root.appendingPathComponent("data")
+        for directory in [sub, outside, home, data] {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let approved = try FolderPolicy.inspect(project.path)
+        let folder = FolderPolicy.makeFolder(approved, existing: [])
+        let outsideSnapshot = try FolderPolicy.inspect(outside.path)
+        for (link, target) in [("escape", "/etc"), ("outside", outside.path), ("alias", sub.path),
+                               ("dangling", project.path + "/missing")] {
+            try files.createSymbolicLink(atPath: project.path + "/" + link, withDestinationPath: target)
+        }
+        XCTAssertTrue(files.createFile(atPath: project.path + "/file", contents: Data()))
+
+        func resolve(_ path: String, tty: Bool, share: AttachShare = .ask) -> AttachCwd.StrictOutcome {
+            AttachCwd.strict(.host(path), share: share, tty: tty, folders: [folder],
+                             home: home.path, dataRoot: data.path)
+        }
+        for tty in [false, true] {
+            for tail in ["escape", "outside", "alias", "dangling", "missing", "file", "sub/.."] {
+                XCTAssertEqual(resolve(project.path + "/" + tail, tty: tty), .unavailable, tail)
+            }
+            XCTAssertEqual(resolve(project.path + "/outside", tty: tty, share: .allow(outsideSnapshot.identity)),
+                           .unavailable)
+            XCTAssertNotEqual(project.path, approved.realPath)
+            XCTAssertEqual(resolve(sub.path, tty: tty),
+                           .mounted(name: "main-repo", components: ["sub"], displayPath: folder.guestMount + "/sub",
+                                    root: approved))
+            XCTAssertEqual(resolve(outside.path, tty: tty), .ask(outsideSnapshot))
+        }
+    }
+
     func testResetTracksOnlyModesDeliveredAndStillActive() {
         let esc = "\u{1b}"
         var filter = TerminalEscapeFilter()
