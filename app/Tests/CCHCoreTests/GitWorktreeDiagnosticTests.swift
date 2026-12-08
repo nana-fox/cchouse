@@ -10,11 +10,11 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
         }
     }
 
-    func testRelativeWorktreeWithSharedMainRepositoryHasNoNotice() throws {
+    func testRelativeGitDirAndCommondirWithinSingleSharedRootHaveNoNotice() throws {
         try withFixture { fixture in
             try fixture.writePointer("../../main/.git/worktrees/wt")
-            try Data("../..\n".utf8).write(to: fixture.admin.appendingPathComponent("commondir"))
-            XCTAssertNil(fixture.notice(roots: [fixture.worktree, fixture.main]))
+            try fixture.writeCommondir("../..")
+            XCTAssertNil(fixture.notice(roots: [fixture.root]))
         }
     }
 
@@ -27,14 +27,38 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
         }
     }
 
-    func testAbsolutePointerRequiresSamePathMappingEvenWhenMainRepositoryIsShared() throws {
+    func testAbsoluteGitDirWithinSingleSharedRootSuggestsRelativePaths() throws {
         try withFixture { fixture in
             try fixture.writePointer(fixture.admin.path)
-            let shared = [fixture.worktree, fixture.main]
-            let notice = try XCTUnwrap(fixture.notice(roots: shared))
+            let notice = try XCTUnwrap(fixture.notice(roots: [fixture.root]))
             XCTAssertTrue(notice.contains("绝对路径（~/main）"))
             XCTAssertTrue(notice.contains("git worktree repair --relative-paths"))
-            XCTAssertNil(fixture.notice(roots: shared, samePathActive: true))
+            XCTAssertNil(fixture.notice(roots: [fixture.root], samePathActive: true))
+        }
+    }
+
+    func testAbsoluteCommondirWithinSingleSharedRootSuggestsRelativePaths() throws {
+        try withFixture { fixture in
+            try fixture.writePointer("../../main/.git/worktrees/wt")
+            try fixture.writeCommondir(fixture.main.appendingPathComponent(".git").path)
+            let notice = try XCTUnwrap(fixture.notice(roots: [fixture.root]))
+            XCTAssertTrue(notice.contains("绝对路径（~/main）"))
+            XCTAssertTrue(notice.contains("git worktree repair --relative-paths"))
+            XCTAssertNil(fixture.notice(roots: [fixture.root], samePathActive: true))
+        }
+    }
+
+    func testSeparateSharesRequireSamePathMappingForRelativeAndAbsoluteGitDir() throws {
+        try withFixture { fixture in
+            try fixture.writeCommondir("../..")
+            let shared = [fixture.worktree, fixture.main]
+            for pointer in ["../../main/.git/worktrees/wt", fixture.admin.path] {
+                try fixture.writePointer(pointer)
+                let notice = try XCTUnwrap(fixture.notice(roots: shared), pointer)
+                XCTAssertTrue(notice.contains("与主仓库（~/main）位于不同共享目录"), notice)
+                XCTAssertTrue(notice.contains("共享二者的共同父目录"), notice)
+                XCTAssertNil(fixture.notice(roots: shared, samePathActive: true))
+            }
         }
     }
 
@@ -46,6 +70,9 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
             try Data("../../../main/.git\n".utf8).write(to: admin.appendingPathComponent("commondir"))
             let notice = try XCTUnwrap(fixture.notice(roots: [fixture.worktree]))
             XCTAssertTrue(notice.contains("主仓库（~/main）"))
+            XCTAssertTrue(notice.contains("不在当前账号的共享目录内"))
+            let separate = try XCTUnwrap(fixture.notice(roots: [fixture.worktree, fixture.main]))
+            XCTAssertTrue(separate.contains("位于不同共享目录"), separate)
         }
     }
 
@@ -69,7 +96,7 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
             let display = FolderPolicy.display(fixture.main.path, home: fixture.root.path)
             let notice = try XCTUnwrap(fixture.notice(roots: [fixture.worktree]))
             XCTAssertTrue(notice.contains("主仓库（\(display)）"), notice)
-            XCTAssertNil(fixture.notice(roots: [fixture.worktree, fixture.main]))
+            XCTAssertNil(fixture.notice(roots: [fixture.worktree, fixture.main], samePathActive: true))
         }
     }
 
@@ -83,6 +110,10 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
 
         func writePointer(_ target: String) throws {
             try Data("gitdir: \(target)\n".utf8).write(to: dotGit)
+        }
+
+        func writeCommondir(_ target: String) throws {
+            try Data("\(target)\n".utf8).write(to: admin.appendingPathComponent("commondir"))
         }
 
         func notice(roots: [URL], samePathActive: Bool = false) -> String? {

@@ -10,29 +10,42 @@ public enum GitWorktreeDiagnostic {
         let target = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
         guard !target.isEmpty, !target.utf8.contains(0) else { return nil }
         let absolute = target.hasPrefix("/")
+        let resolvedWorktree = resolve(worktree, in: "/")
         let gitDir = resolve(target, in: worktree)
         let parent = ((gitDir as NSString).deletingLastPathComponent as NSString)
         let commonDir: String
+        var commonIsAbsolute = false
         if let common = firstLine(of: (gitDir as NSString).appendingPathComponent("commondir"))?
             .trimmingCharacters(in: .whitespaces), !common.isEmpty, !common.utf8.contains(0) {
+            commonIsAbsolute = common.hasPrefix("/")
             commonDir = resolve(common, in: gitDir)
         } else if parent.lastPathComponent == "worktrees" {
             commonDir = parent.deletingLastPathComponent
         } else {
             commonDir = gitDir
         }
+        let usesAbsoluteHostPath = absolute || commonIsAbsolute
 
         let mainRepo = commonDir as NSString
         let displayMain = FolderPolicy.display(mainRepo.lastPathComponent == ".git"
                                                ? mainRepo.deletingLastPathComponent : commonDir, home: home)
         let roots = sharedRoots.map { resolve($0, in: "/") }
+        func covers(_ root: String, _ path: String) -> Bool {
+            path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+        }
         func isShared(_ path: String) -> Bool {
-            roots.contains { path == $0 || path.hasPrefix($0 == "/" ? "/" : $0 + "/") }
+            roots.contains { covers($0, path) }
         }
         if !isShared(gitDir) || !isShared(commonDir) {
             return "提示：当前目录是 Git worktree，主仓库（\(displayMain)）不在当前账号的共享目录内，客机中 Git 操作可能受限；请将主仓库目录一并加入共享（若 .git 使用宿主机绝对路径，还需启用同路径映射或改用相对 worktree 路径）。"
         }
-        if absolute && !samePathActive {
+        guard !samePathActive else { return nil }
+        // Independent mounts need not preserve the paths between their host directories.
+        let inSingleSharedRoot = roots.contains { covers($0, resolvedWorktree) && covers($0, gitDir) && covers($0, commonDir) }
+        if !inSingleSharedRoot {
+            return "提示：当前目录是 Git worktree，与主仓库（\(displayMain)）位于不同共享目录；未启用同路径映射时客机中 Git 可能无法定位主仓库（请为该账号启用同路径映射，或改为共享二者的共同父目录并使用相对 worktree 路径）。"
+        }
+        if usesAbsoluteHostPath {
             return "提示：当前目录是 Git worktree，.git 指向宿主机绝对路径（\(displayMain)）；未启用同路径映射时客机中 Git 可能无法定位主仓库（可在宿主机运行 git worktree repair --relative-paths，或为该账号启用同路径映射）。"
         }
         return nil
