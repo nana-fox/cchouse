@@ -178,7 +178,7 @@ final class FrameTests: XCTestCase {
 
     func testRejectsBad() {
         var d = PTYFrameDecoder()
-        XCTAssertThrowsError(try d.feed(Data([0x09, 0, 0, 0, 0])))
+        XCTAssertThrowsError(try d.feed(Data([0x0C, 0, 0, 0, 0])))
         var e = PTYFrameDecoder()
         XCTAssertThrowsError(try e.feed(Data([0x02, 0xFF, 0xFF, 0xFF, 0xFF])))
     }

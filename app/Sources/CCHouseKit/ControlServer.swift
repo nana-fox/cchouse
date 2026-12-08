@@ -9,11 +9,53 @@ final class ControlServer {
     private let path: String
     private var listenFD: Int32 = -1
     private weak var model: AppModel?
-    private var live: [ObjectIdentifier: FDBridge] = [:]
+    private struct LiveSession {
+        let account: AccountID
+        let bridge: FDBridge
+    }
+
+    @MainActor
+    final class GuestSocket {
+        let fileDescriptor: Int32
+        private let release: () -> Void
+
+        init(_ fileDescriptor: Int32, release: @escaping () -> Void) {
+            self.fileDescriptor = fileDescriptor
+            self.release = release
+        }
+
+        func close() { release() }
+    }
+
+    @MainActor
+    final class PendingHandshake {
+        let fd: Int32
+        let runtime: AccountRuntime
+        var connection: GuestSocket?
+        var task: Task<Void, Never>?
+        var clientWatch: DispatchSourceRead?
+
+        init(fd: Int32, runtime: AccountRuntime) {
+            self.fd = fd
+            self.runtime = runtime
+        }
+
+        func cancel() {
+            clientWatch?.cancel()
+            task?.cancel()
+            if let connection {
+                shutdown(connection.fileDescriptor, SHUT_RDWR)
+                connection.close()
+                self.connection = nil
+            }
+        }
+    }
+
+    private var live: [UUID: LiveSession] = [:]
     private var requests: Set<Int32> = []
-    private var connecting: [Int32: AccountRuntime] = [:]
     private var drained: (() -> Void)?
-    private var pendingHandshakes = 0
+    private var pendingHandshakes: [Int32: PendingHandshake] = [:]
+    private var closingReplies = 0
 
     nonisolated private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
 
@@ -66,6 +108,8 @@ final class ControlServer {
     func stop() {
         stopListening()
         unlink(path)
+        for fd in Array(requests) { finish(fd, Self.shutdownResponse) }
+        live.values.forEach { $0.bridge.cancel() }
     }
 
     private func stopListening() {
@@ -142,13 +186,16 @@ final class ControlServer {
 
     private func finish(_ fd: Int32, _ data: Data) {
         guard requests.remove(fd) != nil else { return }
-        connecting.removeValue(forKey: fd)?.externalSessionClosed()
-        pendingHandshakes += 1
+        if let pending = pendingHandshakes.removeValue(forKey: fd) {
+            pending.cancel()
+            pending.runtime.externalSessionClosed()
+        }
+        closingReplies += 1
         DispatchQueue.global().async { [self] in
             reply(fd, data)
             close(fd)
             DispatchQueue.main.async {
-                self.pendingHandshakes -= 1
+                self.closingReplies -= 1
                 self.finishDrain()
             }
         }
@@ -160,12 +207,12 @@ final class ControlServer {
         stopListening()
         for fd in Array(requests) { finish(fd, Self.shutdownResponse) }
         drained = completion
-        live.values.forEach { $0.cancel() }
+        live.values.forEach { $0.bridge.cancel() }
         finishDrain()
     }
 
     private func finishDrain() {
-        guard live.isEmpty, pendingHandshakes == 0, let drained else { return }
+        guard live.isEmpty, pendingHandshakes.isEmpty, closingReplies == 0, let drained else { return }
         self.drained = nil
         drained()
     }
@@ -210,48 +257,29 @@ final class ControlServer {
             case .success(let r): (guestCwd, notice) = r
             case .failure(let e): finish(fd, e.data); return
             }
-            reserveSession(fd, rt)
-            withRunningVM(rt) { vm in
-                guard self.requests.contains(fd) else { return }
-                guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
-                Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 60) { r in
-                    guard self.canConnect(fd, vm, rt, r) else { return }
-                    switch r {
-                    case .failure(let e): self.finish(fd, ControlResponse.error("终端服务不可用：\(e.localizedDescription)", code: "guest_unavailable"))
-                    case .success(let conn):
-                        let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
-                        self.pendingHandshakes += 1
-                        Self.sendPTYOpen(open, to: conn.fileDescriptor) { error in
-                            // Hold conn through the write and recheck admission before handing it to the bridge.
-                            defer {
-                                self.pendingHandshakes -= 1
-                                self.finishDrain()
-                            }
-                            guard self.canConnect(fd, vm, rt, r) else { return }
-                            if let error {
-                                conn.close()
-                                self.finish(fd, ControlResponse.error("无法打开终端：\(String(cString: strerror(error)))",
-                                                                      code: "guest_unavailable"))
-                                return
-                            }
-                            self.bridge(client: fd, conn: conn, rt: rt,
-                                        response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]))
-                        }
+            let pending = reserveSession(fd, rt)
+            connectGuest(pending, port: VsockPort.pty) { vm, conn in
+                let dupFD = fcntl(conn.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+                guard dupFD >= 0 else { self.finish(fd, Self.sessionRefusal); return }
+                let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
+                Self.sendPTYOpen(open, to: dupFD) { error in
+                    close(dupFD)
+                    guard self.checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+                    if let error {
+                        self.finish(fd, ControlResponse.error("无法打开终端：\(String(cString: strerror(error)))",
+                                                              code: "guest_unavailable"))
+                        return
                     }
+                    self.bridge(pending, response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]),
+                                filterPTY: true)
                 }
             }
+        case .attachV2(_, let session):
+            attachV2(session, account: rt, model: model, fd: fd)
         case .sshProxy:
-            reserveSession(fd, rt)
-            withRunningVM(rt) { vm in
-                guard self.requests.contains(fd) else { return }
-                guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
-                Vsock.connectRetrying(vm, port: VsockPort.ssh, attempts: 60) { r in
-                    guard self.canConnect(fd, vm, rt, r) else { return }
-                    switch r {
-                    case .failure(let e): self.finish(fd, ControlResponse.error("SSH 转发不可用：\(e.localizedDescription)", code: "guest_unavailable"))
-                    case .success(let conn): self.bridge(client: fd, conn: conn, rt: rt, response: ControlResponse.ok())
-                    }
-                }
+            let pending = reserveSession(fd, rt)
+            connectGuest(pending, port: VsockPort.ssh) { _, _ in
+                self.bridge(pending, response: ControlResponse.ok())
             }
         case .guestClipboardSet(_, let text):
             guard rt.vmState == .running else { finish(fd, ControlResponse.error("未开机", code: "not_running")); return }
@@ -286,6 +314,139 @@ final class ControlServer {
 
     struct Refusal: Error { let data: Data }
 
+    private static let cwdUnavailable = ControlResponse.error("工作目录不可用或未获授权", code: "cwd_unavailable")
+
+    private func strictCwd(_ session: AttachV2, rt: AccountRuntime, model: AppModel) -> AttachCwd.StrictOutcome {
+        AttachCwd.strict(session.cwd, share: session.share, tty: session.tty,
+                         folders: rt.config.sharedFolders.filter { rt.folderIssues[$0.id] == nil },
+                         dataRoot: model.store.paths.root.path)
+    }
+
+    private func attachV2(_ session: AttachV2, account rt: AccountRuntime, model: AppModel, fd: Int32) {
+        if session.isVersionProbe && rt.vmState != .running {
+            finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
+            return
+        }
+        let intent = strictCwd(session, rt: rt, model: model)
+        switch intent {
+        case .unavailable: finish(fd, Self.cwdUnavailable); return
+        case .changed:
+            finish(fd, ControlResponse.error("确认后目录已变化，请重新授权", code: "folder_changed")); return
+        case .ask(let snapshot):
+            finish(fd, ControlResponse.error("当前目录尚未共享给该账号", code: "folder_unshared",
+                   extra: ["folder_path": FolderPolicy.display(snapshot.realPath),
+                           "share_token": AttachShare.token(snapshot.identity)]))
+            return
+        case .home, .guestPath, .mounted, .share: break
+        }
+        let pending = reserveSession(fd, rt, strict: true)
+        let open: (VZVirtualMachine?) -> Void = { vm in
+            guard self.checkSession(pending) else { return }
+            guard let vm else {
+                self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed"))
+                return
+            }
+            pending.task = Task {
+                await self.openStrictSession(pending, vm: vm, session: session, intent: intent, model: model)
+            }
+        }
+        if session.isVersionProbe { open(rt.vm) }
+        else { withRunningVM(rt, open) }
+    }
+
+    private func openStrictSession(_ pending: PendingHandshake, vm: VZVirtualMachine, session: AttachV2,
+                                   intent: AttachCwd.StrictOutcome, model: AppModel) async {
+        var caps = Set(AttachV2.baseCaps + session.requiredCaps)
+        let rt = pending.runtime, fd = pending.fd
+        let cwd: PTYFrame.Open2.Cwd
+        let shown: String?, notice: String?
+        var admitted: ShareFenceCoordinator.Committed?
+        switch intent {
+        case .home(let explanation):
+            cwd = .guestHome; shown = nil; notice = explanation
+        case .guestPath(let path):
+            cwd = .guestPath(path); shown = path; notice = nil
+        case .mounted, .share:
+            caps.insert("share_fence")
+            let fence = rt.shareFence
+            let identified = await fence.wait { fence.peer != nil }
+            guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+            guard identified, let peer = fence.peer else { finish(fd, Self.sessionRefusal); return }
+            guard caps.isSubset(of: Set(peer.capabilities)),
+                  !caps.contains(AttachV2.requireCgroupReap) || peer.cgroupReap else {
+                finish(fd, Self.handshakeError(.unsupported)); return
+            }
+            if case .share(let approved) = intent {
+                // Recheck the exact approval after boot and capability discovery. The original host
+                // spelling may have changed while the CLI was waiting.
+                let fresh = strictCwd(session, rt: rt, model: model)
+                if fresh == .share(approved) {
+                    do { _ = try rt.addFolder(approved) }
+                    catch {
+                        finish(fd, ControlResponse.error("目录已变化或无法共享", code: "folder_changed")); return
+                    }
+                } else if case .mounted = fresh {
+                    guard case .host(let path) = session.cwd, (try? FolderPolicy.inspect(path)) == approved else {
+                        finish(fd, Self.cwdUnavailable); return
+                    }
+                } else {
+                    finish(fd, Self.cwdUnavailable); return
+                }
+            }
+            let settled = await fence.wait { fence.committed != nil || fence.peer?.supportsFence == false }
+            guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+            if fence.peer?.supportsFence == false { finish(fd, Self.handshakeError(.unsupported)); return }
+            guard settled, let snapshot = fence.committed else { finish(fd, Self.sessionRefusal); return }
+            guard case .mounted(let name, let parts, let display, let root) = strictCwd(session, rt: rt, model: model),
+                  snapshot.names.contains(name), rt.isMountedShare(name, matching: root) else {
+                finish(fd, Self.cwdUnavailable); return
+            }
+            admitted = snapshot
+            cwd = .hostPath(shareName: name, relativeComponents: parts, guestdBootID: snapshot.bootID,
+                            generation: snapshot.generation)
+            shown = display; notice = nil
+        case .ask, .changed, .unavailable:
+            finish(fd, Self.cwdUnavailable); return
+        }
+
+        guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+        let open = PTYFrame.Open2(cols: session.cols, rows: session.rows, cmd: session.exec, tty: session.tty,
+                                  stdin: session.stdin, cwd: cwd, requiredCaps: caps.sorted(), env: session.env)
+        dialGuest(pending, vm: vm, port: VsockPort.pty, attempts: 10) { vm, _ in
+            if let admitted, admitted != rt.shareFence.committed {
+                self.finish(fd, Self.sessionRefusal); return
+            }
+            self.negotiate(pending, open: open, shown: shown, notice: notice, instance: ObjectIdentifier(vm))
+        }
+    }
+
+    func negotiate(_ pending: PendingHandshake, open: PTYFrame.Open2, shown: String?, notice: String?,
+                   instance: ObjectIdentifier?) {
+        guard checkSession(pending, instance: instance), let connection = pending.connection else { return }
+        let dupFD = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+        guard dupFD >= 0 else { finish(pending.fd, Self.sessionRefusal); return }
+        _ = fcntl(dupFD, F_SETNOSIGPIPE, 1)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = PTYHandshake.run(fd: dupFD, open: open)
+            close(dupFD)
+            DispatchQueue.main.async {
+                guard self.checkSession(pending, instance: instance) else { return }
+                switch outcome {
+                case .failure(let failure): self.finish(pending.fd, Self.handshakeError(failure))
+                case .success(let accepted):
+                    let response = ControlResponse.ok(["mode": open.tty ? "pty" : "pipe",
+                                                       "caps": accepted.opened.caps, "cgroup_reap": accepted.opened.cgroupReap,
+                                                       "cwd": shown ?? NSNull(), "notice": notice ?? NSNull()])
+                    self.bridge(pending, response: response, prefix: accepted.prefix, filterPTY: open.tty)
+                }
+            }
+        }
+    }
+
+    private static func handshakeError(_ failure: PTYHandshake.Failure) -> Data {
+        ControlResponse.error(failure.message, code: failure.code)
+    }
+
     /// Maps the CLI's host cwd onto a shared folder. An unshared directory is never shared silently and
     /// never through an app window: `cch` asks 「共享当前目录？[Y/n]」 in the user's terminal (AttachCwd).
     func resolveCwd(_ cwd: String?, share: AttachShare, rt: AccountRuntime,
@@ -300,6 +461,8 @@ final class ControlServer {
             return .failure(Refusal(data: ControlResponse.error(
                 "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「项目文件夹」里添加。",
                 code: "folder_unshared", extra: ["folder_path": shown, "share_token": AttachShare.token(snap.identity)])))
+        case .unavailable:
+            return .failure(Refusal(data: Self.cwdUnavailable))
         case .refuse(let m):
             return .failure(Refusal(data: ControlResponse.error(m, code: "folder_changed")))
         case .share(let snap):
@@ -319,19 +482,96 @@ final class ControlServer {
         rt.start { _ in body(rt.vmState == .running ? rt.vm : nil) }
     }
 
-    private func reserveSession(_ fd: Int32, _ rt: AccountRuntime) {
-        connecting[fd] = rt
+    private static let sessionRefusal = ControlResponse.error("账号环境终端已取消或暂时不可用", code: "busy")
+
+    func reserveSession(_ fd: Int32, _ rt: AccountRuntime, strict: Bool = false) -> PendingHandshake {
+        let pending = PendingHandshake(fd: fd, runtime: rt)
+        requests.insert(fd)
+        pendingHandshakes[fd] = pending
+        let account = rt.id
+        rt.onExternalSessionsRevoked = { [weak self] in self?.cancelSessions(account) }
         rt.externalSessionOpened()
+        let watchFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        if watchFD >= 0 {
+            let watch = DispatchSource.makeReadSource(fileDescriptor: watchFD, queue: .main)
+            watch.setCancelHandler { close(watchFD) }
+            watch.setEventHandler { [weak self, weak pending] in
+                guard let self, let pending, self.pendingHandshakes[fd] === pending else { return }
+                // Legacy callers may have already queued stream bytes behind the request.
+                if !strict {
+                    var byte: UInt8 = 0
+                    let count = recv(watchFD, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                    if count > 0 { pending.clientWatch?.cancel(); return }
+                    if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
+                }
+                self.finish(fd, Self.sessionRefusal)
+            }
+            pending.clientWatch = watch
+            watch.resume()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 70) { [weak self, weak pending] in
+            guard let self, let pending, self.pendingHandshakes[fd] === pending else { return }
+            self.finish(fd, Self.sessionRefusal)
+        }
+        return pending
     }
 
-    private func canConnect(_ fd: Int32, _ vm: VZVirtualMachine, _ rt: AccountRuntime,
-                            _ result: Result<VZVirtioSocketConnection, Error>) -> Bool {
-        guard requests.contains(fd), rt.lifecycleRefusal == nil, rt.vm === vm, rt.vmState == .running else {
-            if case .success(let connection) = result { connection.close() }
-            finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? "账号环境已停止", code: "busy"))
+    private func cancelSessions(_ account: AccountID) {
+        for (fd, pending) in Array(pendingHandshakes) where pending.runtime.id == account {
+            finish(fd, Self.sessionRefusal)
+        }
+        for item in live.values where item.account == account { item.bridge.cancel() }
+    }
+
+    private func checkSession(_ pending: PendingHandshake, instance: ObjectIdentifier? = nil) -> Bool {
+        guard pendingHandshakes[pending.fd] === pending else { return false }
+        let rt = pending.runtime
+        guard rt.lifecycleRefusal == nil, instance == nil || (rt.vm.map(ObjectIdentifier.init) == instance && rt.vmState == .running) else {
+            finish(pending.fd, Self.sessionRefusal)
             return false
         }
         return true
+    }
+
+    private func connectGuest(_ pending: PendingHandshake, port: UInt32,
+                              ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
+        let rt = pending.runtime
+        withRunningVM(rt) { vm in
+            guard self.checkSession(pending) else { return }
+            guard let vm else {
+                self.finish(pending.fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed"))
+                return
+            }
+            self.dialGuest(pending, vm: vm, port: port, attempts: 60, ready: ready)
+        }
+    }
+
+    private func dialGuest(_ pending: PendingHandshake, vm: VZVirtualMachine, port: UInt32, attempts: Int,
+                           ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
+        guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+        Vsock.connect(vm, port: port) { result in
+            guard self.checkSession(pending, instance: ObjectIdentifier(vm)) else {
+                if case .success(let connection) = result { connection.close() }
+                return
+            }
+            switch result {
+            case .success(let connection):
+                pending.connection = GuestSocket(connection.fileDescriptor, release: { connection.close() })
+                ready(vm, connection)
+            case .failure where attempts > 1:
+                self.retryDial(pending, vm: vm, port: port, attempts: attempts - 1, ready: ready)
+            case .failure:
+                self.finish(pending.fd, ControlResponse.error("账号环境终端服务不可用", code: "guest_unavailable"))
+            }
+        }
+    }
+
+    private func retryDial(_ pending: PendingHandshake, vm: VZVirtualMachine, port: UInt32, attempts: Int,
+                           ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak pending, weak vm] in
+            guard let self, let pending, let vm else { return }
+            self.dialGuest(pending, vm: vm, port: port, attempts: attempts, ready: ready)
+        }
     }
 
     typealias FDWrite = @Sendable (Int32, UnsafeRawPointer, Int) -> Int
@@ -373,12 +613,16 @@ final class ControlServer {
         }
     }
 
-    private func bridge(client fd: Int32, conn: VZVirtioSocketConnection, rt: AccountRuntime, response: Data) {
+    private func bridge(_ pending: PendingHandshake, response: Data, prefix: Data = Data(), filterPTY: Bool = false) {
+        let fd = pending.fd, rt = pending.runtime
+        guard pendingHandshakes[fd] === pending, let conn = pending.connection else { return }
         requests.remove(fd)
-        connecting.removeValue(forKey: fd) // the running bridge now owns the reservation
-        reply(fd, response)
-        var key: ObjectIdentifier!
-        let b = FDBridge(fd, conn.fileDescriptor, keepAlive: [conn]) { [weak self] in
+        pendingHandshakes.removeValue(forKey: fd)
+        pending.connection = nil
+        pending.clientWatch?.cancel()
+        let key = UUID()
+        let bridge = FDBridge(fd, conn.fileDescriptor, keepAlive: [conn], response: response,
+                              guestPrefix: prefix, filterPTY: filterPTY) { [weak self] in
             DispatchQueue.main.async {
                 conn.close()
                 close(fd)
@@ -387,8 +631,7 @@ final class ControlServer {
                 self?.finishDrain()
             }
         }
-        key = ObjectIdentifier(b)
-        live[key] = b
-        b.start()
+        live[key] = LiveSession(account: rt.id, bridge: bridge)
+        bridge.start()
     }
 }

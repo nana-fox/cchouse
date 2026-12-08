@@ -22,14 +22,14 @@ protocol BackupAccountHost: AnyObject {
     func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws
     func stopForBackup(owner: AccountTxn.Permit) async
     func ensureGuestBuild() async throws -> String?
-    func attachTransferShare(_ dir: URL?, readOnly: Bool)
+    func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease
     func chromiumResume(leaseToken: String) async throws
     func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32
 }
 
 enum AccountBackupCoordinator {
-    static let transferShareName = ".cchouse-transfer"
+    static let transferShareName = AttachCwd.reservedShare
     static var guestTransferDir: String { FolderPolicy.guestRoot + "/" + transferShareName }
     private static let guestCommandTimeoutSecs = 600
     // Leave time for transfer setup and lease release on either side of execGuest.
@@ -250,7 +250,8 @@ enum AccountBackupCoordinator {
 
             @MainActor func cleanupResources() async {
                 if shareAttached {
-                    host.attachTransferShare(nil, readOnly: false)
+                    do { try await host.attachTransferShare(nil, readOnly: false) }
+                    catch { bootStarted = true } // Stop a live VM if detach cannot be confirmed.
                     shareAttached = false
                 }
                 if let token = activeLeaseToken {
@@ -322,14 +323,14 @@ enum AccountBackupCoordinator {
                 try Task.checkCancellation()
 
                 onProgress(.init(stage: .extractingState))
-                host.attachTransferShare(createdStaging, readOnly: false)
                 shareAttached = true
+                try await host.attachTransferShare(createdStaging, readOnly: false)
 
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
-                host.attachTransferShare(nil, readOnly: false)
+                try await host.attachTransferShare(nil, readOnly: false)
                 shareAttached = false
 
                 switch exitCode {
@@ -668,7 +669,8 @@ enum AccountBackupCoordinator {
 
             @MainActor func cleanupGuestPhase() async {
                 if shareAttached {
-                    host.attachTransferShare(nil, readOnly: true)
+                    do { try await host.attachTransferShare(nil, readOnly: true) }
+                    catch { bootStarted = true }
                     shareAttached = false
                 }
                 if let token = activeLeaseToken {
@@ -723,14 +725,14 @@ enum AccountBackupCoordinator {
                 try Task.checkCancellation()
 
                 onProgress(.init(stage: .installingState))
-                host.attachTransferShare(inspected.stagingDir, readOnly: true)
                 shareAttached = true
+                try await host.attachTransferShare(inspected.stagingDir, readOnly: true)
 
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.restore(dir: guestTransferDir, restoreBrowser: restoreBrowser),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
-                host.attachTransferShare(nil, readOnly: true)
+                try await host.attachTransferShare(nil, readOnly: true)
                 shareAttached = false
 
                 switch exitCode {

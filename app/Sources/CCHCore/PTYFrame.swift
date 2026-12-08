@@ -4,6 +4,7 @@ import Foundation
 public struct PTYFrame: Equatable, Sendable {
     public enum Kind: UInt8, Sendable {
         case open = 0x01, data = 0x02, resize = 0x03, exit = 0x04, error = 0x05
+        case stderr = 0x06, stdinEOF = 0x07, signal = 0x08, window = 0x09, open2 = 0x0A, opened = 0x0B
     }
 
     public static let maxPayload = 4 * 1024 * 1024
@@ -37,7 +38,9 @@ public struct PTYFrame: Equatable, Sendable {
     /// `{"code":N}` of an EXIT frame.
     public var exitCode: Int? {
         guard kind == .exit, let o = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
-        return o["code"] as? Int
+        guard let n = o["code"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              !["d", "f"].contains(String(cString: n.objCType)) else { return nil }
+        return n as? Int
     }
 
     /// `{"message":"..."}` of an ERROR frame.
@@ -49,7 +52,7 @@ public struct PTYFrame: Equatable, Sendable {
 }
 
 public enum FrameError: Error, Equatable {
-    case unknownType(UInt8), oversized(Int)
+    case unknownType(UInt8), oversized(Int), invalidPayload
 }
 
 /// Incremental decoder for a byte stream of frames.
@@ -58,18 +61,29 @@ public struct PTYFrameDecoder: Sendable {
     public init() {}
 
     public mutating func feed(_ bytes: Data) throws -> [PTYFrame] {
-        buffer.append(bytes)
+        append(bytes)
         var frames: [PTYFrame] = []
-        while buffer.count >= 5 {
-            let base = buffer.startIndex
-            let type = buffer[base]
-            guard let kind = PTYFrame.Kind(rawValue: type) else { throw FrameError.unknownType(type) }
-            let len = Int(buffer[base + 1]) << 24 | Int(buffer[base + 2]) << 16 | Int(buffer[base + 3]) << 8 | Int(buffer[base + 4])
-            guard len <= PTYFrame.maxPayload else { throw FrameError.oversized(len) }
-            guard buffer.count >= 5 + len else { break }
-            frames.append(PTYFrame(kind, Data(buffer[(base + 5)..<(base + 5 + len)])))
-            buffer = Data(buffer[(base + 5 + len)...])
-        }
+        while let frame = try nextFrame() { frames.append(frame) }
         return frames
+    }
+
+    public mutating func append(_ bytes: Data) { buffer.append(bytes) }
+
+    public mutating func nextFrame(maxPayload: Int = PTYFrame.maxPayload) throws -> PTYFrame? {
+        guard buffer.count >= 5 else { return nil }
+        let base = buffer.startIndex
+        let type = buffer[base]
+        guard let kind = PTYFrame.Kind(rawValue: type) else { throw FrameError.unknownType(type) }
+        let len = Int(buffer[base + 1]) << 24 | Int(buffer[base + 2]) << 16 | Int(buffer[base + 3]) << 8 | Int(buffer[base + 4])
+        guard len <= maxPayload else { throw FrameError.oversized(len) }
+        guard buffer.count >= 5 + len else { return nil }
+        let frame = PTYFrame(kind, Data(buffer[(base + 5)..<(base + 5 + len)]))
+        buffer = Data(buffer[(base + 5 + len)...])
+        return frame
+    }
+
+    public mutating func takeBufferedBytes() -> Data {
+        defer { buffer = Data() }
+        return buffer
     }
 }
