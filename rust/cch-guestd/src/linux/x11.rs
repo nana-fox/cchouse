@@ -66,11 +66,11 @@ enum Request {
     Owner(oneshot::Sender<io::Result<Owner>>),
     Geometry(oneshot::Sender<io::Result<Geometry>>),
     Set {
-        text: Option<String>,
+        selection: Option<Selection>,
         expected: Option<Owner>,
-        consumed: Option<oneshot::Sender<()>>,
         reply: oneshot::Sender<io::Result<Owner>>,
     },
+    ClearImage(oneshot::Sender<io::Result<()>>),
 }
 
 pub(crate) struct Clipboard {
@@ -158,11 +158,42 @@ impl Clipboard {
         expected: Option<Owner>,
         consumed: Option<oneshot::Sender<()>>,
     ) -> io::Result<Owner> {
+        let selection = text.map(|text| Selection {
+            bytes: Arc::from(text.into_bytes()),
+            kind: SelectionKind::Text { consumed },
+        });
+        self.set_selection(selection, expected).await
+    }
+
+    pub(super) async fn set_image_png(&self, bytes: Vec<u8>, ttl: Duration) -> io::Result<()> {
+        self.set_selection(
+            Some(Selection {
+                bytes: Arc::from(bytes),
+                kind: SelectionKind::Image {
+                    expires_at: Instant::now() + ttl,
+                },
+            }),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(super) async fn clear_image(&self) -> io::Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.send(Request::ClearImage(reply))?;
+        await_reply(result).await
+    }
+
+    async fn set_selection(
+        &self,
+        selection: Option<Selection>,
+        expected: Option<Owner>,
+    ) -> io::Result<Owner> {
         let (reply, result) = oneshot::channel();
         self.send(Request::Set {
-            text,
+            selection,
             expected,
-            consumed,
             reply,
         })?;
         await_reply(result).await
@@ -380,18 +411,28 @@ fn handle(x11: &mut Option<X11>, request: Request, writes: &AtomicU64) {
             );
         }
         Request::Set {
-            text,
+            selection,
             expected,
-            consumed,
             reply,
         } => {
             if !reply.is_closed() {
+                let image = selection.as_ref().and_then(Selection::expiry).is_some();
                 let result = x11.as_mut().map_or_else(
                     || Err(unavailable()),
-                    |x| x.set(text, expected, consumed, writes),
+                    |x| x.set(selection, expected, writes),
                 );
-                let _ = reply.send(result);
+                let installed = result.is_ok();
+                if reply.send(result).is_err()
+                    && image
+                    && installed
+                    && let Some(x) = x11
+                {
+                    let _ = x.clear_image();
+                }
             }
+        }
+        Request::ClearImage(reply) => {
+            let _ = reply.send(x11.as_mut().map_or(Ok(()), X11::clear_image));
         }
     }
 }
@@ -408,6 +449,7 @@ struct X11 {
     targets: Atom,
     utf8: Atom,
     text: Atom,
+    image_png: Atom,
     incr: Atom,
     owned: Option<Selection>,
     serial: u64,
@@ -416,7 +458,25 @@ struct X11 {
 
 struct Selection {
     bytes: Arc<[u8]>,
-    consumed: Option<oneshot::Sender<()>>,
+    kind: SelectionKind,
+}
+
+enum SelectionKind {
+    Text {
+        consumed: Option<oneshot::Sender<()>>,
+    },
+    Image {
+        expires_at: Instant,
+    },
+}
+
+impl Selection {
+    fn expiry(&self) -> Option<Instant> {
+        match self.kind {
+            SelectionKind::Text { .. } => None,
+            SelectionKind::Image { expires_at } => Some(expires_at),
+        }
+    }
 }
 
 struct Transfer {
@@ -489,6 +549,7 @@ impl X11 {
             targets: intern(b"TARGETS")?,
             utf8: intern(b"UTF8_STRING")?,
             text: intern(b"TEXT")?,
+            image_png: intern(b"image/png")?,
             incr: intern(b"INCR")?,
             conn,
             owned: None,
@@ -580,11 +641,21 @@ impl X11 {
 
     fn set(
         &mut self,
-        text: Option<String>,
+        selection: Option<Selection>,
         expected: Option<Owner>,
-        consumed: Option<oneshot::Sender<()>>,
         writes: &AtomicU64,
     ) -> io::Result<Owner> {
+        self.expire()?;
+        let expiry = selection.as_ref().and_then(Selection::expiry);
+        if expiry.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::Error::other("clipboard image expired"));
+        }
+        if self.image_expiry().is_some() {
+            if expiry.is_none() && self.owner()?.window == self.window {
+                return Err(io::Error::other("clipboard image is active"));
+            }
+            self.discard_image()?;
+        }
         if let Some(expected) = expected
             && self.owner()? != expected
         {
@@ -593,7 +664,7 @@ impl X11 {
             ));
         }
         self.serial = self.serial.wrapping_add(1);
-        let window = if text.is_some() {
+        let window = if selection.is_some() {
             self.window
         } else {
             x11rb::NONE
@@ -605,10 +676,7 @@ impl X11 {
         // Count the write once it is on the wire, whether or not anyone awaits the reply.
         writes.fetch_add(1, Ordering::SeqCst);
         issued.check().map_err(io::Error::other)?;
-        self.owned = text.map(|text| Selection {
-            bytes: Arc::from(text.into_bytes()),
-            consumed,
-        });
+        self.owned = selection;
         let owner = self.owner()?;
         if owner.window != window {
             self.owned = None;
@@ -623,6 +691,12 @@ impl X11 {
     }
 
     fn expire(&mut self) -> io::Result<()> {
+        if self
+            .image_expiry()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.clear_image()?;
+        }
         if !self.transfers.is_empty() {
             let expired: Vec<_> = self
                 .transfers
@@ -641,10 +715,14 @@ impl X11 {
             Event::SelectionRequest(request) => self.respond(request)?,
             Event::SelectionClear(event) if event.selection == self.clipboard => {
                 if self.owner()?.window != self.window {
+                    self.discard_image()?;
                     self.owned = None;
                 }
             }
-            Event::PropertyNotify(event) if event.state == Property::DELETE => self.chunk(event)?,
+            Event::PropertyNotify(event) if event.state == Property::DELETE => {
+                self.expire()?;
+                self.chunk(event)?;
+            }
             // Our own ownership changes are reported too; the reader filters them via `Owner::ours`.
             Event::XfixesSelectionNotify(event) if event.selection == self.clipboard => {
                 bump(changes);
@@ -658,10 +736,12 @@ impl X11 {
         self.transfers
             .values()
             .map(|transfer| transfer.deadline)
+            .chain(self.image_expiry())
             .min()
     }
 
     fn respond(&mut self, request: SelectionRequestEvent) -> io::Result<()> {
+        self.expire()?;
         let property = if request.property == x11rb::NONE {
             request.target
         } else {
@@ -676,38 +756,75 @@ impl X11 {
             target: request.target,
             property: x11rb::NONE,
         };
-        if request.selection == self.clipboard && self.owned.is_some() {
-            if request.target == self.targets {
+        let mut consume_image = false;
+        if request.selection == self.clipboard
+            && let Some(owned) = &self.owned
+        {
+            let image = owned.expiry().is_some();
+            let target = if image { self.image_png } else { self.utf8 };
+            if request.target == self.targets
+                && !self.transfers.contains_key(&(request.requestor, property))
+            {
+                let text_targets = [self.targets, self.utf8, self.text];
+                let image_targets = [self.targets, self.image_png];
                 self.conn
                     .change_property32(
                         PropMode::REPLACE,
                         request.requestor,
                         property,
                         AtomEnum::ATOM,
-                        &[self.targets, self.utf8, self.text],
+                        if image {
+                            &image_targets[..]
+                        } else {
+                            &text_targets[..]
+                        },
                     )
                     .map_err(io::Error::other)?;
                 reply.property = property;
-            } else if (request.target == self.utf8 || request.target == self.text)
-                && self.send_selection(request.requestor, property)?
+            } else if (request.target == target || (!image && request.target == self.text))
+                && !(image
+                    && self
+                        .transfers
+                        .values()
+                        .any(|transfer| transfer.target == target))
             {
-                reply.property = property;
+                let direct = owned.bytes.len() <= CHUNK;
+                if self.send_selection(request.requestor, property, target)? {
+                    reply.property = property;
+                    consume_image = direct && image;
+                }
             }
         }
         self.conn
             .send_event(false, request.requestor, EventMask::NO_EVENT, reply)
             .map_err(io::Error::other)?;
+        if consume_image {
+            self.clear_image()?;
+        }
         self.conn.flush().map_err(io::Error::other)
     }
 
-    fn send_selection(&mut self, window: Window, property: Atom) -> io::Result<bool> {
+    fn send_selection(&mut self, window: Window, property: Atom, target: Atom) -> io::Result<bool> {
+        if self.transfers.contains_key(&(window, property)) {
+            return Ok(false);
+        }
         let owned = self.owned.as_mut().expect("selection owner checked");
         if owned.bytes.len() <= CHUNK {
-            self.conn
-                .change_property8(PropMode::REPLACE, window, property, self.utf8, &owned.bytes)
+            let written = self
+                .conn
+                .change_property8(PropMode::REPLACE, window, property, target, &owned.bytes)
                 .map_err(io::Error::other)?;
-            if let Some(consume) = owned.consumed.take() {
-                let _ = consume.send(());
+            match &mut owned.kind {
+                SelectionKind::Text { consumed } => {
+                    if let Some(consume) = consumed.take() {
+                        let _ = consume.send(());
+                    }
+                }
+                SelectionKind::Image { .. } => {
+                    if !property_written(written)? {
+                        return Ok(false);
+                    }
+                }
             }
             return Ok(true);
         }
@@ -734,7 +851,7 @@ impl X11 {
             Transfer {
                 bytes: Arc::clone(&owned.bytes),
                 offset: 0,
-                target: self.utf8,
+                target,
                 deadline: Instant::now() + X11_WAIT,
             },
         );
@@ -747,7 +864,9 @@ impl X11 {
             return Ok(());
         };
         let end = (transfer.offset + CHUNK).min(transfer.bytes.len());
-        self.conn
+        let image = transfer.target == self.image_png;
+        let written = self
+            .conn
             .change_property8(
                 PropMode::REPLACE,
                 key.0,
@@ -756,8 +875,20 @@ impl X11 {
                 &transfer.bytes[transfer.offset..end],
             )
             .map_err(io::Error::other)?;
+        let success = if image {
+            property_written(written)?
+        } else {
+            drop(written);
+            true
+        };
+        if !success {
+            return self.finish(key);
+        }
         if end == transfer.offset {
             self.finish(key)?;
+            if image {
+                self.clear_image()?;
+            }
         } else {
             transfer.offset = end;
             transfer.deadline = Instant::now() + X11_WAIT;
@@ -777,6 +908,65 @@ impl X11 {
             self.conn.flush().map_err(io::Error::other)?;
         }
         Ok(())
+    }
+
+    fn image_expiry(&self) -> Option<Instant> {
+        self.owned.as_ref().and_then(Selection::expiry)
+    }
+
+    fn discard_image(&mut self) -> io::Result<()> {
+        if self.image_expiry().is_some() {
+            self.owned = None;
+            let keys: Vec<_> = self
+                .transfers
+                .iter()
+                .filter_map(|(&key, transfer)| (transfer.target == self.image_png).then_some(key))
+                .collect();
+            for key in keys {
+                self.finish(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_image(&mut self) -> io::Result<()> {
+        if self.image_expiry().is_none() {
+            return Ok(());
+        }
+        self.discard_image()?;
+        // Compare and release on the server while no other X client can claim ownership.
+        self.conn
+            .grab_server()
+            .map_err(io::Error::other)?
+            .check()
+            .map_err(io::Error::other)?;
+        let cleared = (|| {
+            if self.owner()?.window == self.window {
+                self.conn
+                    .set_selection_owner(x11rb::NONE, self.clipboard, x11rb::CURRENT_TIME)
+                    .map_err(io::Error::other)?
+                    .check()
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        })();
+        let ungrabbed = self
+            .conn
+            .ungrab_server()
+            .map_err(io::Error::other)?
+            .check()
+            .map_err(io::Error::other);
+        cleared.and(ungrabbed)
+    }
+}
+
+fn property_written(cookie: x11rb::cookie::VoidCookie<'_, RustConnection>) -> io::Result<bool> {
+    use x11rb::errors::ReplyError;
+    match cookie.check() {
+        Ok(()) => Ok(true),
+        // The requesting window may vanish mid-transfer. Keep the token until TTL or success.
+        Err(ReplyError::X11Error(_)) => Ok(false),
+        Err(error) => Err(io::Error::other(error)),
     }
 }
 
@@ -881,6 +1071,7 @@ mod tests {
         requests: Arc<Mutex<Vec<Vec<u8>>>>,
         event_before_owner_reply: Arc<AtomicBool>,
         clipboard: Arc<AtomicU32>,
+        owner: Arc<AtomicU32>,
         /// Last request sequence; events must carry it or x11rb mistakes them for a wraparound.
         sequence: Arc<AtomicU16>,
         /// Delay sync replies, holding the X thread inside a void request's `check()`.
@@ -895,6 +1086,7 @@ mod tests {
                 requests: Arc::default(),
                 event_before_owner_reply: Arc::default(),
                 clipboard: Arc::default(),
+                owner: Arc::default(),
                 sequence: Arc::default(),
                 stall_sync: Arc::default(),
             };
@@ -902,6 +1094,7 @@ mod tests {
             let requests = Arc::clone(&fake.requests);
             let early = Arc::clone(&fake.event_before_owner_reply);
             let clipboard = Arc::clone(&fake.clipboard);
+            let owner = Arc::clone(&fake.owner);
             let sequence = Arc::clone(&fake.sequence);
             let stall = Arc::clone(&fake.stall_sync);
             thread::spawn(move || {
@@ -910,6 +1103,7 @@ mod tests {
                     requests: &requests,
                     early: &early,
                     clipboard: &clipboard,
+                    owner: &owner,
                     last: &sequence,
                     stall: &stall,
                 };
@@ -1030,6 +1224,7 @@ mod tests {
         requests: &'a Mutex<Vec<Vec<u8>>>,
         early: &'a AtomicBool,
         clipboard: &'a AtomicU32,
+        owner: &'a AtomicU32,
         last: &'a AtomicU16,
         stall: &'a AtomicBool,
     }
@@ -1040,6 +1235,7 @@ mod tests {
             requests,
             early,
             clipboard,
+            owner,
             last,
             stall,
         } = shared;
@@ -1080,8 +1276,13 @@ mod tests {
                     reply[8..12].copy_from_slice(&(100 + u32::from(sequence)).to_le_bytes());
                     true
                 }
-                // GetSelectionOwner: no owner.
+                // SetSelectionOwner and GetSelectionOwner.
+                (22, _) => {
+                    owner.store(word(&request, 4), Ordering::SeqCst);
+                    false
+                }
                 (23, _) => {
+                    reply[8..12].copy_from_slice(&owner.load(Ordering::SeqCst).to_le_bytes());
                     if early.load(Ordering::SeqCst) {
                         let event = owner_event(clipboard.load(Ordering::SeqCst), sequence);
                         writer.lock().unwrap().write_all(&event).unwrap();
@@ -1118,6 +1319,143 @@ mod tests {
                 return;
             }
         }
+    }
+
+    fn word(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    fn request(x11: &mut X11, target: Atom, property: Atom) {
+        x11.respond(SelectionRequestEvent {
+            response_type: 30,
+            sequence: 0,
+            time: 0,
+            owner: x11.window,
+            requestor: 42,
+            selection: x11.clipboard,
+            target,
+            property,
+        })
+        .unwrap();
+    }
+
+    fn own_image(x11: &mut X11, bytes: &[u8], duration: Duration) {
+        let selection = Selection {
+            bytes: Arc::from(bytes),
+            kind: SelectionKind::Image {
+                expires_at: Instant::now() + duration,
+            },
+        };
+        let owner = x11
+            .set(Some(selection), None, &AtomicU64::default())
+            .unwrap();
+        assert_eq!(owner.window, x11.window);
+        assert!(owner.ours.is_some());
+    }
+
+    fn properties(x11: &X11, server: &FakeServer, property: Atom) -> Vec<(Atom, Vec<u8>)> {
+        // A round trip ensures the server processed all preceding writes.
+        x11.owner().unwrap();
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r[0] == 18 && word(r, 8) == property)
+            .map(|r| {
+                let size = word(r, 20) as usize * usize::from(r[16] / 8);
+                (word(r, 12), r[24..24 + size].to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_targets_and_direct_png_are_distinct_requests_and_png_is_single_use() {
+        let (mut x11, server) = FakeServer::session();
+        let (targets, png) = (x11.targets, x11.image_png);
+        let bytes = b"\x89PNG\r\n\x1a\nsmall";
+        own_image(&mut x11, bytes, Duration::from_secs(30));
+        request(&mut x11, targets, 55);
+        let atoms = [targets.to_le_bytes(), png.to_le_bytes()].concat();
+        assert_eq!(
+            properties(&x11, &server, 55),
+            [(AtomEnum::ATOM.into(), atoms)]
+        );
+        assert!(x11.owned.is_some());
+        let utf8 = x11.utf8;
+        request(&mut x11, utf8, 56);
+        assert!(properties(&x11, &server, 56).is_empty());
+        let text = Selection {
+            bytes: Arc::from(&b"host text"[..]),
+            kind: SelectionKind::Text { consumed: None },
+        };
+        assert!(x11.set(Some(text), None, &AtomicU64::default()).is_err());
+        request(&mut x11, png, 57);
+        assert_eq!(properties(&x11, &server, 57), [(png, bytes.to_vec())]);
+        assert!(x11.owned.is_none());
+        assert_eq!(x11.owner().unwrap().window, 0);
+        request(&mut x11, png, 58);
+        assert!(properties(&x11, &server, 58).is_empty());
+    }
+
+    #[test]
+    fn png_incr_uses_the_same_type_until_the_zero_length_terminator() {
+        let (mut x11, server) = FakeServer::session();
+        let png = x11.image_png;
+        let original: Vec<u8> = (0..787_252).map(|i| (i % 251) as u8).collect();
+        own_image(&mut x11, &original, Duration::from_secs(30));
+        request(&mut x11, png, 55);
+        request(&mut x11, png, 56);
+        assert!(properties(&x11, &server, 56).is_empty());
+        let deleted = Event::PropertyNotify(PropertyNotifyEvent {
+            response_type: 28,
+            sequence: 0,
+            window: 42,
+            atom: 55,
+            time: 0,
+            state: Property::DELETE,
+        });
+        let (changes, _) = watch::channel(0);
+        for _ in original.chunks(CHUNK) {
+            x11.event(deleted.clone(), &changes).unwrap();
+            assert!(x11.owned.is_some());
+        }
+        x11.event(deleted, &changes).unwrap();
+        assert!(x11.owned.is_none() && x11.transfers.is_empty());
+        assert_eq!(x11.owner().unwrap().window, 0);
+        let fields = properties(&x11, &server, 55);
+        assert_eq!(
+            fields[0],
+            (x11.incr, (original.len() as u32).to_le_bytes().to_vec())
+        );
+        assert_eq!(fields.last().unwrap(), &(png, vec![]));
+        let mut readback = Vec::new();
+        for (target, bytes) in &fields[1..] {
+            assert_eq!(*target, png);
+            assert!(bytes.len() <= CHUNK);
+            readback.extend_from_slice(bytes);
+        }
+        assert_eq!(readback, original);
+    }
+
+    #[test]
+    fn expiry_and_clear_release_images_without_releasing_an_external_owner() {
+        let (mut x11, server) = FakeServer::session();
+        own_image(&mut x11, b"image", Duration::from_secs(30));
+        let mut deadline = x11.deadline().unwrap();
+        assert!(deadline > Instant::now());
+        deadline = Instant::now();
+        x11.owned.as_mut().unwrap().kind = SelectionKind::Image {
+            expires_at: deadline,
+        };
+        x11.expire().unwrap();
+        assert!(x11.owned.is_none() && x11.deadline().is_none());
+        assert_eq!(x11.owner().unwrap().window, 0);
+        own_image(&mut x11, b"image", Duration::from_secs(30));
+        server.owner.store(42, Ordering::SeqCst);
+        x11.clear_image().unwrap();
+        assert!(x11.owned.is_none());
+        assert_eq!(x11.owner().unwrap().window, 42);
     }
 
     fn readable(fd: RawFd) -> bool {

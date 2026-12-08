@@ -1,6 +1,8 @@
+mod binds;
 mod browser_session;
 mod cgroup;
 mod chromium_pause;
+mod clipboard_image;
 mod control;
 mod desktop;
 mod ime;

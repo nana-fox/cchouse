@@ -25,7 +25,7 @@ use crate::linux::{
     pty,
     state::tests::{BOOT, Scratch, open_fence},
 };
-use crate::protocol::{BASE_CAPS, OPEN, OPEN2, REQUIRE_CGROUP_REAP, read_frame};
+use crate::protocol::{OPEN, OPEN2, REQUIRE_CGROUP_REAP, read_frame};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 const MARKER: &str = "executed";
@@ -120,6 +120,62 @@ fn host_path(share: &str, parts: &[&str], generation: u64) -> Value {
         "kind": "host_path", "share_name": share, "rel_components": parts,
         "expected_guestd_boot_id": BOOT, "expected_share_generation": generation,
     }})
+}
+
+#[tokio::test]
+async fn same_path_refuses_unregistered_and_replaced_mounts_before_fork() {
+    let env = Env::new();
+    let path = env.share.0.join("repo");
+    fs::create_dir(&path).unwrap();
+    open_fence(&env.state, 1, &["repo"]).await;
+    let mut cwd = host_path("repo", &[], 1);
+    cwd["cwd"]["same_path"] = json!(true);
+    for replaced in [false, true] {
+        if replaced {
+            env.state.register_bind_fixture("repo", &path).await;
+            fs::rename(&path, env.share.0.join("old")).unwrap();
+            std::os::unix::fs::symlink("old", &path).unwrap();
+        }
+        let host = env.open(request(env.touch_marker(), cwd.clone())).await;
+        assert_eq!(code_of(&host.refusal().await), "cwd_unavailable");
+        assert_eq!(env.spawns(), 0);
+        assert!(!env.marker().exists());
+    }
+}
+
+#[tokio::test]
+async fn same_path_enters_the_registered_root_and_sets_pwd() {
+    // /dev/shm is nosuid,nodev on Linux, so this fixture exercises the real
+    // admission, no-follow walk, fchdir and child environment without CAP_SYS_ADMIN.
+    let env = Env::new();
+    let root = Path::new("/dev/shm").join(env.share.0.file_name().unwrap());
+    let _cleanup = Scratch(root.clone());
+    let mapped = root.join("Users/example/repo");
+    let subdir = mapped.join("worktree");
+    fs::create_dir_all(&subdir).unwrap();
+    // Keep the committed inode and the mapped root identical in the fixture.
+    let state = Arc::new(GuestState::with(
+        BOOT.into(),
+        None,
+        mapped.parent().unwrap().into(),
+        false,
+    ));
+    let env = Env { state, ..env };
+    open_fence(&env.state, 1, &["repo"]).await;
+    env.state.register_bind_fixture("repo", &mapped).await;
+    let mut cwd = host_path("repo", &["worktree"], 1);
+    cwd["cwd"]["same_path"] = json!(true);
+    let mut host = env
+        .open(request(sh("pwd -P; /usr/bin/printenv PWD"), cwd))
+        .await;
+    host.opened().await;
+    let (result, code) = host.exit().await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        result.stdout,
+        format!("{0}\n{0}\n", subdir.display()).as_bytes()
+    );
+    assert_eq!(env.spawns(), 1);
 }
 
 pub(crate) struct Host {
@@ -277,7 +333,7 @@ async fn pipe_session_separates_stdout_and_stderr_after_opened() {
     let opened = host.opened().await;
     assert_eq!(
         opened,
-        json!({"caps": BASE_CAPS, "cgroup_reap": false, "guestd_boot_id": BOOT})
+        json!({"caps": env.state.caps(), "cgroup_reap": false, "guestd_boot_id": BOOT})
     );
     let (transcript, code) = host.exit().await;
     assert_eq!(code, 7);

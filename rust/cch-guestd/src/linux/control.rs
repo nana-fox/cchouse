@@ -18,6 +18,7 @@ use tokio::{
 use super::{
     browser_session,
     chromium_pause::DEFAULT_PAUSE_TTL_SECS,
+    clipboard_image::Images,
     desktop::{Desktop, Geometry},
     ime::{ImeBridge, ImeState},
     scroll::ScrollDevice,
@@ -39,6 +40,7 @@ pub(crate) struct Control {
     scroll: Mutex<Option<ScrollDevice>>,
     claude_status_run: Arc<Semaphore>,
     claude_status_slots: Arc<Semaphore>,
+    images: Arc<tokio::sync::Mutex<Images>>,
 }
 
 impl Control {
@@ -55,6 +57,7 @@ impl Control {
             scroll: Mutex::new(ScrollDevice::open().ok()),
             claude_status_run: Arc::new(Semaphore::new(1)),
             claude_status_slots: Arc::new(Semaphore::new(2)),
+            images: Arc::default(),
         })
     }
 
@@ -230,6 +233,23 @@ impl Control {
                     .state
                     .fence_commit(&guestd_boot_id, tx_id, generation, expected_shares)
                     .await;
+            }
+            Operation::SyncBinds(request) => return self.state.sync_binds(request).await,
+            Operation::ClipboardImageBegin(request) => {
+                self.images.lock().await.begin(request, &self.images);
+            }
+            Operation::ClipboardImageChunk(request) => self.images.lock().await.chunk(request)?,
+            Operation::ClipboardImageCommit(request) => {
+                let mut images = self.images.lock().await;
+                let (bytes, ttl) = images
+                    .commit(&request.transfer_id, &self.desktop.user)
+                    .await?;
+                self.desktop.set_image_png(bytes, ttl).await?;
+            }
+            Operation::ClipboardImageClear(_) => {
+                let mut images = self.images.lock().await;
+                images.clear();
+                self.desktop.clear_image().await?;
             }
         }
         Ok(json!({}))
@@ -542,6 +562,82 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a disposable Xvfb on :77 and xclip"]
+    async fn png_control_upload_reaches_real_xclip_once() {
+        let scratch = state::tests::Scratch::new("xvfb");
+        let mut user = GuestUser::current(scratch.0.clone());
+        user.display = ":77".into();
+        let control = Arc::new(
+            Control::new(Arc::new(user), Arc::new(state::tests::state(&scratch.0))).unwrap(),
+        );
+        let mut conn = Connection::start(
+            Arc::clone(&control.claude_status_run),
+            Arc::clone(&control.claude_status_slots),
+            move |request| {
+                let control = Arc::clone(&control);
+                async move { control.respond(request).await }
+            },
+        );
+        let xclip = |target: &'static str| async move {
+            timeout(
+                Duration::from_secs(3),
+                tokio::process::Command::new("/usr/bin/xclip")
+                    .args(["-selection", "clipboard", "-o", "-t", target])
+                    .env("DISPLAY", ":77")
+                    .env_remove("XAUTHORITY")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (total, sha) in [
+            (
+                8,
+                "4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6",
+            ),
+            (
+                787_252,
+                "2bd77008c3aa3e79e4c4e1dbde00839d1bb6e2affc9d677c7e6317b41e737f7b",
+            ),
+        ] {
+            data.resize(total, 0);
+            conn.send(json!({"id":"b","op":"clipboard_image_begin","transfer_id":"png","total_bytes":total,"sha256":sha})).await;
+            conn.expect_ok("b").await;
+            conn.send(json!({"id":"c","op":"clipboard_image_chunk","transfer_id":"png","data_base64":"iVBORw0KGgo="})).await;
+            conn.expect_ok("c").await;
+            if total > 8 {
+                conn.send(
+                    json!({"id":"d","op":"clipboard_image_chunk","transfer_id":"png",
+                    "data_base64":"AAAA".repeat((total - 8) / 3) + "AAA="}),
+                )
+                .await;
+                conn.expect_ok("d").await;
+            }
+            conn.send(json!({"id":"e","op":"clipboard_image_commit","transfer_id":"png"}))
+                .await;
+            conn.expect_ok("e").await;
+            let targets = xclip("TARGETS").await;
+            assert!(targets.status.success());
+            assert_eq!(targets.stdout, b"TARGETS\nimage/png\n");
+            let png = xclip("image/png").await;
+            assert!(
+                png.status.success(),
+                "{}",
+                String::from_utf8_lossy(&png.stderr)
+            );
+            assert_eq!(png.stdout, data);
+            assert!(!xclip("image/png").await.status.success());
+        }
+        conn.send(json!({"id":"f","op":"clipboard_image_clear"}))
+            .await;
+        conn.expect_ok("f").await;
+        conn.finish().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn slow_claude_status_does_not_block_ping_or_interaction() {
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -752,7 +848,8 @@ mod tests {
     #[test]
     fn ping_reports_the_compile_time_build_or_dev() {
         let scratch = state::tests::Scratch::new("ping");
-        let response = ping(true, true, 42, &state::tests::state(&scratch.0));
+        let state = state::tests::state(&scratch.0);
+        let response = ping(true, true, 42, &state);
         assert_eq!(
             response["build"],
             option_env!("CCH_GUESTD_BUILD").unwrap_or("dev")
@@ -763,16 +860,7 @@ mod tests {
         assert_eq!(response["uptime_ms"], 42);
         assert_eq!(response["guestd_boot_id"], state::tests::BOOT);
         assert_eq!(response["cgroup_reap"], false);
-        assert_eq!(
-            response["capabilities"],
-            json!([
-                "open2",
-                "pty_pipe",
-                "strict_cwd",
-                "window_flow",
-                "share_fence"
-            ])
-        );
+        assert_eq!(response["capabilities"], json!(state.caps()));
     }
 
     #[tokio::test]

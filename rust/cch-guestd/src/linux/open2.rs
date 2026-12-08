@@ -188,6 +188,7 @@ async fn start(
             rel_components,
             expected_guestd_boot_id,
             expected_share_generation,
+            same_path,
         } => {
             if expected_guestd_boot_id != state.boot_id() {
                 return Err(OpenError::new(
@@ -195,14 +196,39 @@ async fn start(
                     "guestd instance changed",
                 ));
             }
-            let (fence, root) =
-                admit(&state, share_name, *expected_share_generation, deadline).await?;
+            let (fence, root, mapped_path) = admit(
+                &state,
+                share_name,
+                *expected_share_generation,
+                *same_path,
+                deadline,
+            )
+            .await?;
+            let same_path = mapped_path
+                .map(|mut path| {
+                    for part in rel_components {
+                        path.push('/');
+                        path.push_str(part);
+                    }
+                    if path.len() >= libc::PATH_MAX as usize {
+                        return Err(CWD_UNAVAILABLE);
+                    }
+                    CString::new(path).map_err(|_| CWD_UNAVAILABLE)
+                })
+                .transpose()?;
             let components = rel_components
                 .iter()
                 .map(|part| CString::new(part.as_str()))
                 .collect::<Result<_, _>>()
                 .map_err(|_| CWD_UNAVAILABLE)?;
-            (StrictCwd::Share { root, components }, Some(fence))
+            (
+                StrictCwd::Share {
+                    root,
+                    components,
+                    same_path,
+                },
+                Some(fence),
+            )
         }
     };
     // fork/exec waits for the child's cwd check. Keep VirtioFS and cgroup I/O off the
@@ -298,8 +324,9 @@ async fn admit(
     state: &GuestState,
     share: &str,
     generation: u64,
+    same_path: bool,
     deadline: Instant,
-) -> Result<(OwnedRwLockReadGuard<Fence>, OwnedFd), OpenError> {
+) -> Result<(OwnedRwLockReadGuard<Fence>, OwnedFd, Option<String>), OpenError> {
     let mut attempt_deadline = deadline;
     let mut retry_until = None;
     let mut backoff = Duration::from_millis(25);
@@ -313,12 +340,28 @@ async fn admit(
                 "the share is not committed at this generation",
             ));
         };
+        let bind = if same_path {
+            Some(
+                fence
+                    .verified_bind(share, generation)
+                    .ok_or(CWD_UNAVAILABLE)?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let mapped_path = bind.as_ref().map(|bind| bind.host_path.clone());
         let root = state.share_root().to_owned();
         let name = share.to_owned();
         let (fence, opened) = timeout_at(
             attempt_deadline,
             tokio::task::spawn_blocking(move || {
-                let opened = open_share(&root, &name, expected_inode);
+                let opened = match bind {
+                    Some(bind) => expected_inode
+                        .ok_or_else(|| io::Error::other("no committed inode"))
+                        .and_then(|ino| bind.open(ino)),
+                    None => open_share(&root, &name, expected_inode),
+                };
                 (fence, opened)
             }),
         )
@@ -326,9 +369,9 @@ async fn admit(
         .map_err(|_| CWD_UNAVAILABLE)?
         .map_err(|_| CWD_UNAVAILABLE)?;
         match opened {
-            Ok(root) => return Ok((fence, root)),
+            Ok(root) => return Ok((fence, root, mapped_path)),
             // A committed share can briefly vanish while VirtioFS settles.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if !same_path && error.kind() == io::ErrorKind::NotFound => {
                 drop(fence);
                 let now = Instant::now();
                 attempt_deadline = *retry_until.get_or_insert((now + SHARE_RETRY).min(deadline));
