@@ -500,9 +500,14 @@ final class AppModel: ObservableObject {
 
     func refreshCLI() { cliStatus = CLIInstaller.current.status }
 
-    /// Links `cch` (/usr/local/bin if writable, else ~/.local/bin); errors become a toast.
+    /// Installs both CLI links and repairs administrator installs in place.
     func installCLI() {
         let inst = CLIInstaller.current
+        if case .stale(let at) = inst.status, at == CLIInstaller.systemLink,
+           access("/usr/local/bin", W_OK) != 0 {
+            installCLIAsAdmin()
+            return
+        }
         do {
             let at = try inst.install()
             refreshCLI()
@@ -525,7 +530,7 @@ final class AppModel: ObservableObject {
 
     func uninstallCLI() {
         let left = CLIInstaller.current.uninstall()
-        if left.contains(CLIInstaller.systemLink) {
+        if !Set(left).isDisjoint(with: [CLIInstaller.systemLink, CLIInstaller.systemClaudeLink]) {
             do { try CLIInstaller.runPrivileged(link: nil) } catch { refreshCLI(); showToast("\(error)"); return }
         }
         refreshCLI()

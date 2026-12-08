@@ -164,7 +164,6 @@ rm -rf -- "$staging"
 staging=
 
 bin="$HOME/.local/bin"
-link="$bin/cch"
 cli_path=cchouse.app/Contents/Resources/bin/cch
 bundled="$applications/$cli_path"
 cli_installed=no
@@ -173,7 +172,7 @@ if /usr/bin/perl - "$HOME" "$bundled" "$system_applications/$cli_path" "$HOME/Ap
 use strict;
 use warnings;
 use Errno qw(EEXIST ENOENT);
-use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW O_CREAT O_EXCL O_WRONLY LOCK_EX LOCK_NB);
+use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW LOCK_EX LOCK_NB);
 use File::Temp qw(tempdir);
 
 my ($home, $target, @managed) = @ARGV;
@@ -197,47 +196,69 @@ enter(".local", 1);
 my $bin = enter("bin", 1);
 flock($bin, LOCK_EX | LOCK_NB) or exit 4;
 
-# symlink(2) publishes a new name only if it is still unoccupied.
-exit 0 if symlink($target, "cch");
-exit 4 unless $! == EEXIST;
-my $old = readlink("cch");
-exit 2 unless defined $old;
-exit 0 if $old eq $target;
-exit 2 unless grep { $old eq $_ } @managed;
+my @changes;
+for my $name ("cch", "cch-claude") {
+    if (lstat($name)) {
+        my $old = readlink($name);
+        exit 2 unless defined $old;
+        next if $old eq $target;
+        exit 2 unless grep { $old eq $_ } @managed;
+        push @changes, [$name, $old];
+    } else {
+        exit 4 unless $! == ENOENT;
+        push @changes, [$name, undef];
+    }
+}
+exit 0 unless @changes;
 
-# Move the old entry to private storage, check what actually moved, then
-# publish exclusively again. Neither publishing nor restoring replaces a name.
+# Check what actually moved into private storage. Publishing and restoring
+# are exclusive, so a concurrent writer's entry is never overwritten.
 my $stage = tempdir(".cch-link.XXXXXX", DIR => ".");
-my $previous = "$stage/previous";
-sysopen(my $placeholder, $previous, O_WRONLY | O_CREAT | O_EXCL, 0600) or exit 4;
-close($placeholder) or exit 4;
-unless (rename("cch", $previous)) {
-    unlink($previous);
-    rmdir($stage);
-    exit 4;
+my (@moved, @published);
+my $status = 0;
+for my $change (@changes) {
+    my ($name, $old) = @$change;
+    my $previous = "$stage/$name";
+    if (defined $old) {
+        unless (rename($name, $previous)) { $status = 4; last; }
+        push @moved, $name;
+        my $actual = readlink($previous);
+        unless (defined $actual && $actual eq $old) { $status = 2; last; }
+    }
+    unless (symlink($target, $name)) { $status = $! == EEXIST ? 2 : 4; last; }
+    my @identity = lstat($name);
+    push @published, [$name, @identity[0, 1]] if @identity;
 }
-my $moved = readlink($previous);
-if (defined $moved && $moved eq $old && symlink($target, "cch")) {
-    unlink($previous);
-    rmdir($stage);
-    exit 0;
-}
-my $restored = defined $moved ? symlink($moved, "cch") : link($previous, "cch");
-if ($restored) {
-    unlink($previous);
-    rmdir($stage);
+if ($status) {
+    for my $entry (@published) {
+        my ($name, $device, $inode) = @$entry;
+        my @current = lstat($name);
+        my $dest = readlink($name);
+        unlink($name) if @current && $current[0] == $device && $current[1] == $inode
+            && defined $dest && $dest eq $target;
+    }
+    for my $name (@moved) {
+        my $previous = "$stage/$name";
+        my $old = readlink($previous);
+        if (defined $old ? symlink($old, $name) : link($previous, $name)) {
+            unlink($previous);
+        } else {
+            print STDERR "cchouse: 原入口已保留在 $home/.local/bin/$previous\n";
+        }
+    }
 } else {
-    print STDERR "cchouse: 原入口已保留在 $home/.local/bin/$previous\n";
+    unlink(map { "$stage/$_" } @moved);
 }
-exit 2;
+rmdir($stage);
+exit $status;
 PERL
 then
   cli_installed=yes
 else
   case "$?" in
-    2) note "已保留现有 ${link}。若要使用这一版的 cch，请先检查现有入口再重试。" ;;
-    3) note "已跳过 ${link}，请检查父目录链是否包含符号链接或非目录文件。" ;;
-    *) note "未能安装 ${link}，可从 App 偏好设置安装命令行工具。" ;;
+    2) note "已保留现有入口。请检查 ${bin}/cch 和 ${bin}/cch-claude 后再重试。" ;;
+    3) note "已跳过命令行工具安装，请检查 ${bin} 的父目录链是否包含符号链接或非目录文件。" ;;
+    *) note "未能安装 cch 和 cch-claude，可从 App 偏好设置安装命令行工具。" ;;
   esac
 fi
 path_export='export PATH="$HOME/.local/bin:$PATH"'

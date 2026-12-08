@@ -67,6 +67,9 @@ final class ControlSocketTests: XCTestCase {
             process.environment = ["CCHOUSE_HOME": root.path, "CCH_EXPECT_APP_PID": String(getpid())]
             let pipe = Pipe()
             process.standardInput = pipe
+            let stdout = Pipe(), stderr = Pipe()
+            process.standardOutput = stdout
+            process.standardError = stderr
             let input = Data("last line without newline".utf8)
             try pipe.fileHandleForWriting.write(contentsOf: input)
             try pipe.fileHandleForWriting.close()
@@ -97,7 +100,8 @@ final class ControlSocketTests: XCTestCase {
             XCTAssertFalse(session.tty)
             XCTAssertEqual(session.stdin, .pipe)
             let caps = AttachV2.baseCaps + ["share_fence"]
-            XCTAssertTrue(IO.writeAll(peer, ControlResponse.ok(["mode": "pipe", "caps": caps, "cgroup_reap": false])
+            XCTAssertTrue(IO.writeAll(peer, ControlResponse.ok(["mode": "pipe", "caps": caps, "cgroup_reap": false,
+                                                                "notice": "interactive-only notice"])
                                       + PTYFrame(.window, Data(#"{"bytes":2}"#.utf8)).encoded()))
 
             var decoder = PTYFrameDecoder()
@@ -124,9 +128,17 @@ final class ControlSocketTests: XCTestCase {
             }
             XCTAssertTrue(ended)
             XCTAssertEqual(received, input)
-            XCTAssertTrue(IO.writeAll(peer, PTYFrame(.exit, Data("{\"code\":7}".utf8)).encoded()))
+            let output = Data(#"{"result":"ok"}"#.utf8) + Data([10])
+            let diagnostic = Data("guest stderr\n".utf8)
+            XCTAssertTrue(IO.writeAll(peer, PTYFrame(.data, output).encoded()
+                                      + PTYFrame(.stderr, diagnostic).encoded()
+                                      + PTYFrame(.exit, Data("{\"code\":7}".utf8)).encoded()))
             wait(for: [exited], timeout: 5)
-            if !process.isRunning { XCTAssertEqual(process.terminationStatus, 7) }
+            if !process.isRunning {
+                XCTAssertEqual(process.terminationStatus, 7)
+                XCTAssertEqual(stdout.fileHandleForReading.readDataToEndOfFile(), output)
+                XCTAssertEqual(stderr.fileHandleForReading.readDataToEndOfFile(), diagnostic)
+            }
         }
     }
 
@@ -184,7 +196,8 @@ final class ControlSocketTests: XCTestCase {
                     try payload.write(to: binary)
                     try FileManager.default.removeItem(at: receipt)
                 }
-                let p = process(root, step == 1 ? ["claude", "--version"] : ["-v"])
+                let args = [["--version"], ["claude", "--version"], ["-v"]][step]
+                let p = process(root, args)
                 if step != 1 { p.executableURL = alias }
                 let out = Pipe()
                 p.standardOutput = out
@@ -392,6 +405,36 @@ final class ControlSocketTests: XCTestCase {
                 wait(for: [ended], timeout: 3)
                 if !p.isRunning { XCTAssertEqual(p.terminationStatus, 0) }
             }
+        }
+    }
+
+    func testPipeModeSuppressesNoticeEvenWithTerminalStderr() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 1), 0)
+            var master: Int32 = -1, slave: Int32 = -1
+            guard openpty(&master, &slave, nil, nil, nil) == 0 else { throw POSIXError(.ENOTTY) }
+            defer { close(master); close(slave) }
+            let p = process(root, ["-T", "--guest-cwd", "/work", "claude", "-p", "hi"],
+                            environment: ["CCH_ACCOUNT": "chosen"])
+            p.standardError = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+            let ended = observe(p)
+            try p.run()
+            defer { killIfRunning(p) }
+            let peer = try acceptPeer(listener)
+            defer { close(peer) }
+            guard case .attachV2(_, let session) = try receiveRequest(peer) else { return XCTFail("Missing pipe request") }
+            XCTAssertFalse(session.tty)
+            let accepted = ControlResponse.ok(["mode": "pipe", "caps": AttachV2.baseCaps, "cgroup_reap": false,
+                                               "notice": "interactive-only notice"])
+            XCTAssertTrue(IO.writeAll(peer, accepted + PTYFrame(.exit, Data(#"{"code":0}"#.utf8)).encoded()))
+            wait(for: [ended], timeout: 3)
+            if !p.isRunning { XCTAssertEqual(p.terminationStatus, 0) }
+            var pending = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(poll(&pending, 1, 0), 0, "Pipe session wrote a notice to terminal stderr")
         }
     }
 

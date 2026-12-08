@@ -26,7 +26,7 @@
 > 已通过 Apple Developer ID 签名与官方公证，不会触发“无法验证开发者”拦截（首次打开时按 macOS 常规提示点一下「打开」即可）。
 
 ### 方式二：终端一行命令自动装好
-打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App，并可按提示开启 `cch` 命令行工具）：
+打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App，并在 `~/.local/bin` 安装 `cch` 和 `cch-claude`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
@@ -53,12 +53,29 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
   <img src="docs/screenshots/terminal.png" alt="cchouse 内置终端运行 Claude Code" width="900">
 </p>
 
-> **习惯用自己的 Mac 终端（iTerm2 / Ghostty / 系统终端）？**
-> 在菜单栏打开 **偏好设置（`⌘,`）**，点一下安装 `cch` 命令，以后在任何项目目录里直接敲：
-> ```bash
-> cch use work     # 切到 work 账号
-> cch claude       # 直接在这个目录启动 Claude Code
-> ```
+### 在 Mac 终端运行 Claude Code
+
+在 **偏好设置（`⌘,`）** 安装命令行工具，会将 `cch` 和 `cch-claude` 链接到 `/usr/local/bin` 或 `~/.local/bin`。打开已共享的项目目录后运行：
+
+```bash
+cch use work                             # 设置默认账号
+cch claude                               # 交互式会话
+cch claude -p "概括这个项目"               # 单次提示
+git diff | cch-claude -p "审查这些改动"     # 从管道读取
+cch -T claude -p "概括这个项目" --output-format json
+```
+
+使用 `--output-format json` 或 `stream-json` 时，管道模式分别传递 stdout 和 stderr 的原始字节，避免 PTY 引入 `\r\n` 或转义序列。用 `cch -t` / `cch -T` 强制选择终端或管道模式，也可为任一入口设置 `CCH_TTY=0`（管道）或 `CCH_TTY=1`（终端）。在非交互会话中，当前目录未共享时返回退出码 `3`，不会退回客机的 `~`。
+
+### 接入宿主机 AI 客户端
+
+在 Orca、Paseo 或 T3 Code 的自定义 Claude 可执行文件设置里填写 `~/.local/bin/cch-claude` 或 `/usr/local/bin/cch-claude`。可为每个工作区或 agent 设置 `CCH_ACCOUNT=<account-id>`，并行使用不同的隔离账号。该变量仅由宿主 CLI 读取，默认账号不变，也不会传入客机。
+
+```bash
+CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
+```
+
+`cch-claude --version` 在 App 未运行或目标账号已停止时读取已校验的本地 Claude Code 缓存，无需启动 App 或客机。缓存缺失或校验失败时返回退出码 `125`。使用 Git worktree 时，请把 worktree 和主仓库目录都共享给所选账号。
 
 ---
 
@@ -83,7 +100,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 **Q：不想用了怎么彻底卸载？**
 1. 退出 **cchouse**（`⌘Q`）。
 2. 把「应用程序」里的 **cchouse** 拖进废纸篓。
-3. 如需把所有账号环境和运行环境一起清掉，删除 `~/Library/Application Support/cchouse` 与 `~/.cchouse`（如果装过命令行工具，再删掉 `~/.local/bin/cch` 或 `/usr/local/bin/cch`）。
+3. 如需把所有账号环境和运行环境一起清掉，删除 `~/Library/Application Support/cchouse` 与 `~/.cchouse`。如果装过命令行工具，请从 `~/.local/bin` 或 `/usr/local/bin` 移除 cchouse 安装的 `cch` 和 `cch-claude` 链接。
 - 卸载**绝不会删除**你自己 Mac 上的项目代码。
 
 ---
@@ -99,7 +116,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 | **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、受控撤流 |
 | **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
 | **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公共运行环境不含任何专有软件或凭据 |
-| **宿主机 CLI** | Swift `cch` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`） |
+| **宿主机 CLI** | Swift `cch` / `cch-claude` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`），两个入口链接到同一份可执行文件 |
 
 ### 安全与隔离边界
 
@@ -108,6 +125,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
   - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS）。显式断网、代理进程退出或换节点在 1 秒内撤流。上游静默卡死等健康探测触发断网，最长约 23 秒，期间绝不回退直连。
   - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
 - **读写共享目录**允许客机改动宿主文件。客机写入的 `.git/hooks`、`.envrc` 或 `.vscode/tasks.json` 等文件，可能在宿主运行 Git、加载目录环境或运行 IDE 任务时被执行。
+- **外部终端转义序列**在 TTY 模式下过滤客机输出中的 `OSC 52`、kitty 剪贴板序列（`OSC 5522` / `?5522`）、`OSC 1337` 和 `DCS` 透传序列。非 TTY 管道模式原样传递 stdout 和 stderr 字节。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
 - **SSH 登录**：公共运行环境不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
 - **老数据目录守卫**：`~/Library/Application Support/cchouse/` 使用 `layout-version=3`。布局 1、2、无标记非空目录及老 `cchouse-cli` 数据保持原件并拒启。
