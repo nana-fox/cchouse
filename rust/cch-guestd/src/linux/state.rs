@@ -21,11 +21,11 @@ use tokio::{
 };
 
 use super::{cgroup::Cgroups, share::open_dir};
-use crate::protocol::{BASE_CAPS, ExpectedShare, REQUIRE_CGROUP_REAP, invalid};
+use crate::protocol::{BASE_CAPS, ExpectedShare, REQUIRE_CGROUP_REAP, invalid, is_share_name};
 
 pub(crate) const SHARE_ROOT: &str = "/mnt/share";
 /// Bound on waiting for a committed share to appear (or to match its expected identity).
-pub(crate) const SHARE_RETRY: Duration = Duration::from_millis(1500);
+pub(crate) const SHARE_RETRY: Duration = Duration::from_secs(2);
 
 pub(crate) struct GuestState {
     boot_id: String,
@@ -45,6 +45,8 @@ pub(crate) struct Fence {
     /// `None` keeps every host_path session closed: at start, and from `begin` until `commit`.
     active: Option<u64>,
     shares: BTreeMap<String, Option<u64>>,
+    /// Guest-visible nodes observed before the host was allowed to replace the share table.
+    previous_inodes: BTreeMap<String, u64>,
 }
 
 impl Fence {
@@ -134,8 +136,19 @@ impl GuestState {
     ) -> io::Result<Value> {
         self.check_boot(guestd_boot_id)?;
         let mut fence = self.fence.write().await;
+        let root = self.share_root.clone();
+        let observed = tokio::task::spawn_blocking(move || snapshot_inodes(&root)).await;
+        let committed = std::mem::take(&mut fence.shares);
         fence.active = None;
-        fence.shares.clear();
+        fence.pending = None;
+        fence.previous_inodes.extend(
+            committed
+                .into_iter()
+                .filter_map(|(name, ino)| ino.map(|ino| (name, ino))),
+        );
+        fence
+            .previous_inodes
+            .extend(observed.map_err(io::Error::other)??);
         fence.pending = Some((tx_id.clone(), generation));
         Ok(json!({
             "guestd_boot_id": self.boot_id,
@@ -158,14 +171,15 @@ impl GuestState {
         if fence.pending.as_ref() != Some(&(tx_id.clone(), generation)) {
             return Err(invalid("share fence transaction mismatch"));
         }
-        let expected = Arc::<[ExpectedShare]>::from(expected);
-        self.verify_shares(&expected).await?;
-        fence.active = Some(generation);
-        fence.shares = expected
-            .iter()
-            .map(|share| (share.share_name.clone(), share.host_ino))
+        fence.shares = self
+            .verify_shares(expected, &fence.previous_inodes)
+            .await?
+            .into_iter()
+            .map(|(name, ino)| (name, Some(ino)))
             .collect();
+        fence.active = Some(generation);
         fence.pending = None;
+        fence.previous_inodes.clear();
         Ok(json!({
             "guestd_boot_id": self.boot_id,
             "tx_id": tx_id,
@@ -173,28 +187,31 @@ impl GuestState {
         }))
     }
 
-    async fn verify_shares(&self, expected: &Arc<[ExpectedShare]>) -> io::Result<()> {
+    async fn verify_shares(
+        &self,
+        expected: Vec<ExpectedShare>,
+        previous_inodes: &BTreeMap<String, u64>,
+    ) -> io::Result<BTreeMap<String, u64>> {
         let deadline = Instant::now() + SHARE_RETRY;
+        let expected = Arc::<[ExpectedShare]>::from(expected);
+        let previous_inodes = Arc::new(previous_inodes.clone());
         timeout_at(deadline, async {
-            let mut backoff = Duration::from_millis(25);
+            if self.drop_caches {
+                drop_caches().await?;
+            }
             loop {
-                if self.drop_caches {
-                    drop_caches().await?;
-                }
-                let expected = Arc::clone(expected);
+                let expected = Arc::clone(&expected);
+                let previous_inodes = Arc::clone(&previous_inodes);
                 let root = self.share_root.clone();
-                let matches = tokio::task::spawn_blocking(move || {
-                    expected
-                        .iter()
-                        .all(|share| open_share(&root, &share.share_name, share.host_ino).is_ok())
+                let verified = tokio::task::spawn_blocking(move || {
+                    verify_snapshot(&root, &expected, &previous_inodes)
                 })
                 .await
                 .map_err(io::Error::other)?;
-                if matches {
-                    return Ok(());
+                if let Ok(verified) = verified {
+                    return Ok(verified);
                 }
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_millis(200));
+                sleep(Duration::from_millis(25)).await;
             }
         })
         .await
@@ -212,23 +229,129 @@ pub(crate) fn open_share(
     name: &str,
     expected_inode: Option<u64>,
 ) -> io::Result<OwnedFd> {
-    let root = CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| invalid("share root contains NUL"))?;
-    let root = open_dir(libc::AT_FDCWD, &root)?;
-    let name = CString::new(name).map_err(|_| invalid("share name contains NUL"))?;
-    let dir = open_dir(root.as_raw_fd(), &name)?;
-    if let Some(expected) = expected_inode {
-        // SAFETY: zero is a valid initial value for this output struct.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: dir is an open descriptor and stat is writable.
-        if unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if stat.st_ino != expected {
-            return Err(invalid("share inode changed"));
-        }
+    let root = open_share_root(root)?;
+    let dir = open_share_dir(&root, name)?;
+    let stat = directory_stat(&dir)?;
+    if stat.st_dev != directory_stat(&root)?.st_dev
+        || expected_inode.is_some_and(|expected| stat.st_ino != expected)
+    {
+        return Err(invalid("share device or inode changed"));
     }
     Ok(dir)
+}
+
+fn open_share_root(root: &Path) -> io::Result<OwnedFd> {
+    let root = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| invalid("share root contains NUL"))?;
+    open_dir(libc::AT_FDCWD, &root)
+}
+
+fn open_share_dir(root: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let name = CString::new(name).map_err(|_| invalid("share name contains NUL"))?;
+    open_dir(root.as_raw_fd(), &name)
+}
+
+fn directory_stat(dir: &OwnedFd) -> io::Result<libc::stat> {
+    // SAFETY: zero is a valid initial value for this output struct.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: dir is an open descriptor and stat is writable.
+    if unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+fn birth_time(dir: &OwnedFd) -> io::Result<(i64, u32)> {
+    // SAFETY: zero is a valid initial value for this output struct.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: AT_EMPTY_PATH asks statx to inspect the open directory descriptor.
+    let result = unsafe {
+        libc::statx(
+            dir.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_BTIME,
+            &mut stat,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.stx_mask & libc::STATX_BTIME == 0 {
+        return Err(invalid("share creation time is unavailable"));
+    }
+    Ok((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec))
+}
+
+fn snapshot_inodes(root: &Path) -> io::Result<BTreeMap<String, u64>> {
+    let root = match open_share_root(root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
+    };
+    let mut inodes = BTreeMap::new();
+    // Enumerate the same pinned root used for the no-follow opens below.
+    for entry in fs::read_dir(format!("/proc/self/fd/{}", root.as_raw_fd()))? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str().filter(|name| is_share_name(name)) else {
+            continue;
+        };
+        match open_share_dir(&root, name).and_then(|dir| directory_stat(&dir)) {
+            Ok(stat) => {
+                inodes.insert(name.into(), stat.st_ino);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) || error.raw_os_error() == Some(libc::ELOOP) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(inodes)
+}
+
+fn verify_snapshot(
+    root: &Path,
+    expected: &[ExpectedShare],
+    previous_inodes: &BTreeMap<String, u64>,
+) -> io::Result<BTreeMap<String, u64>> {
+    if expected.is_empty() && previous_inodes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let root = open_share_root(root)?;
+    let root_dev = directory_stat(&root)?.st_dev;
+    let mut verified = BTreeMap::new();
+    for share in expected {
+        let dir = open_share_dir(&root, &share.share_name)?;
+        let stat = directory_stat(&dir)?;
+        let previous = previous_inodes.get(&share.share_name).copied();
+        if stat.st_dev != root_dev
+            || share
+                .host_ino
+                .is_some_and(|expected| stat.st_ino != expected)
+            || (share.require_new_inode && previous == Some(stat.st_ino))
+        {
+            return Err(invalid("share device or inode is unverified"));
+        }
+        if let Some(expected) = share.expected_btime_sec.zip(share.expected_btime_nsec)
+            && birth_time(&dir)? != expected
+        {
+            return Err(invalid("share creation time changed"));
+        }
+        verified.insert(share.share_name.clone(), stat.st_ino);
+    }
+    for name in previous_inodes
+        .keys()
+        .filter(|name| !verified.contains_key(*name))
+    {
+        match open_share_dir(&root, name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(invalid("removed share is still present")),
+        }
+    }
+    Ok(verified)
 }
 
 pub(crate) async fn drop_caches() -> io::Result<()> {
@@ -303,7 +426,7 @@ pub(crate) mod tests {
     fn share(name: &str) -> ExpectedShare {
         ExpectedShare {
             share_name: name.into(),
-            host_ino: None,
+            ..ExpectedShare::default()
         }
     }
 
@@ -429,8 +552,8 @@ pub(crate) mod tests {
             state.fence_begin(BOOT, "t".into(), 1).await.unwrap();
             let started = Instant::now();
             let shares = vec![ExpectedShare {
-                share_name: name.into(),
                 host_ino,
+                ..share(name)
             }];
             assert!(
                 state
@@ -446,8 +569,8 @@ pub(crate) mod tests {
             assert!(!state.fence().await.admits(name, 1), "{name}");
         }
         let shares = vec![ExpectedShare {
-            share_name: "repo".into(),
             host_ino: Some(ino),
+            ..share("repo")
         }];
         state
             .fence_commit(BOOT, "t".into(), 1, shares)
@@ -472,6 +595,134 @@ pub(crate) mod tests {
             .unwrap();
         maker.await.unwrap();
         assert!(state.fence().await.admits("late", 3));
+    }
+
+    #[tokio::test]
+    async fn fence_commit_pins_the_guest_inode_without_a_host_inode() {
+        let scratch = Scratch::new("fence-pin");
+        let repo = scratch.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let state = state(&scratch.0);
+        open_fence(&state, 1, &["repo"]).await;
+        assert_eq!(
+            state.fence().await.expected_inode("repo", 1),
+            Some(Some(fs::metadata(repo).unwrap().ino()))
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_commit_requires_a_new_guest_inode_for_a_same_name_replacement() {
+        let scratch = Scratch::new("fence-replacement");
+        let retired = Scratch::new("fence-retired");
+        let repo = scratch.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let old_inode = fs::metadata(&repo).unwrap().ino();
+        let state = state(&scratch.0);
+        // Even the first transaction has a baseline when the share is already visible.
+        state.fence_begin(BOOT, "t".into(), 1).await.unwrap();
+        let expected = vec![ExpectedShare {
+            require_new_inode: true,
+            ..share("repo")
+        }];
+        assert!(
+            state
+                .fence_commit(BOOT, "t".into(), 1, expected.clone())
+                .await
+                .is_err()
+        );
+        assert!(!state.fence().await.admits("repo", 1));
+
+        fs::rename(&repo, retired.0.join("old")).unwrap();
+        fs::create_dir(&repo).unwrap();
+        let new_inode = fs::metadata(&repo).unwrap().ino();
+        assert_ne!(old_inode, new_inode);
+        state
+            .fence_commit(BOOT, "t".into(), 1, expected)
+            .await
+            .unwrap();
+        let fence = state.fence().await;
+        assert_eq!(fence.expected_inode("repo", 1), Some(Some(new_inode)));
+        assert!(fence.previous_inodes.is_empty());
+        drop(fence);
+
+        // A short disappearance before the next begin cannot erase the committed baseline.
+        fs::rename(&repo, retired.0.join("new")).unwrap();
+        state.fence_begin(BOOT, "next".into(), 2).await.unwrap();
+        assert_eq!(
+            state.fence().await.previous_inodes.get("repo"),
+            Some(&new_inode)
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_commit_verifies_full_birth_time() {
+        let scratch = Scratch::new("fence-birth-time");
+        let repo = scratch.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let dir = open_share_root(&repo).unwrap();
+        let (sec, nsec) = birth_time(&dir).unwrap();
+        let state = state(&scratch.0);
+        state.fence_begin(BOOT, "t".into(), 1).await.unwrap();
+
+        let mut expected = share("repo");
+        expected.expected_btime_sec = Some(sec);
+        expected.expected_btime_nsec = Some((nsec + 1) % 1_000_000_000);
+        assert!(
+            state
+                .fence_commit(BOOT, "t".into(), 1, vec![expected.clone()])
+                .await
+                .is_err()
+        );
+        assert!(!state.fence().await.admits("repo", 1));
+
+        expected.expected_btime_nsec = Some(nsec);
+        state
+            .fence_commit(BOOT, "t".into(), 1, vec![expected])
+            .await
+            .unwrap();
+        assert!(state.fence().await.admits("repo", 1));
+    }
+
+    #[test]
+    fn snapshot_rejects_a_directory_on_another_device() {
+        let root = Path::new("/");
+        assert_ne!(
+            fs::metadata(root).unwrap().dev(),
+            fs::metadata("/proc").unwrap().dev()
+        );
+        assert!(verify_snapshot(root, &[share("proc")], &BTreeMap::new()).is_err());
+    }
+
+    #[tokio::test]
+    async fn fence_commit_waits_until_a_removed_share_is_absent() {
+        let scratch = Scratch::new("fence-removed");
+        let repo = scratch.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let state = state(&scratch.0);
+        state.fence_begin(BOOT, "t".into(), 1).await.unwrap();
+
+        assert!(
+            state
+                .fence_commit(BOOT, "t".into(), 1, vec![])
+                .await
+                .is_err()
+        );
+        assert_eq!(state.fence().await.active, None);
+
+        fs::remove_dir(&repo).unwrap();
+        fs::write(&repo, b"still present").unwrap();
+        assert!(
+            state
+                .fence_commit(BOOT, "t".into(), 1, vec![])
+                .await
+                .is_err()
+        );
+        fs::remove_file(repo).unwrap();
+        state
+            .fence_commit(BOOT, "t".into(), 1, vec![])
+            .await
+            .unwrap();
+        assert_eq!(state.fence().await.active, Some(1));
     }
 
     #[tokio::test]

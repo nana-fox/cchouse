@@ -399,8 +399,8 @@ async fn refusals_happen_before_fork_with_structured_codes() {
 async fn host_path_admission_follows_the_committed_generation() {
     let env = Env::new();
     fs::create_dir_all(env.share.0.join("repo/sub")).unwrap();
-    fs::create_dir(env.share.0.join("other")).unwrap();
     open_fence(&env.state, 4, &["repo"]).await;
+    fs::create_dir(env.share.0.join("other")).unwrap();
     let touch = env.touch_marker();
     let mut wrong_boot = host_path("repo", &[], 4);
     wrong_boot["cwd"]["expected_guestd_boot_id"] = json!("ffffffffffffffffffffffffffffffff");
@@ -488,10 +488,12 @@ async fn committed_share_root_may_reappear_within_the_retry_bound() {
     let root = env.share.0.join("late");
     fs::create_dir(&root).unwrap();
     open_fence(&env.state, 2, &["late"]).await;
-    fs::remove_dir(&root).unwrap();
+    let staging = Scratch::new("share-reappears");
+    let parked = staging.0.join("late");
+    fs::rename(&root, &parked).unwrap();
     let maker = tokio::spawn(async move {
         sleep(Duration::from_millis(300)).await;
-        fs::create_dir(root).unwrap();
+        fs::rename(parked, root).unwrap();
     });
     let mut host = env
         .open(request(json!(["/bin/true"]), host_path("late", &[], 2)))
@@ -512,25 +514,11 @@ async fn committed_share_root_may_reappear_within_the_retry_bound() {
 }
 
 #[tokio::test]
-async fn committed_share_with_an_inode_rejects_replacement_before_fork() {
-    use std::os::unix::fs::MetadataExt;
+async fn committed_share_rejects_replacement_before_fork_without_a_host_inode() {
     let env = Env::new();
     let root = env.share.0.join("repo");
     fs::create_dir(&root).unwrap();
-    let inode = fs::metadata(&root).unwrap().ino();
-    env.state.fence_begin(BOOT, "t".into(), 1).await.unwrap();
-    env.state
-        .fence_commit(
-            BOOT,
-            "t".into(),
-            1,
-            vec![crate::protocol::ExpectedShare {
-                share_name: "repo".into(),
-                host_ino: Some(inode),
-            }],
-        )
-        .await
-        .unwrap();
+    open_fence(&env.state, 1, &["repo"]).await;
     fs::rename(&root, env.share.0.join("old")).unwrap();
     fs::create_dir(&root).unwrap();
     let error = env

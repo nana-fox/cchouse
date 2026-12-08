@@ -91,13 +91,19 @@ pub enum Operation {
 }
 
 /// One user share the host expects at `/mnt/share/<share_name>` after a fence commit.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedShare {
     pub share_name: String,
-    /// The directory's inode as VirtioFS exposes it, when the host can vouch for one.
+    /// An exact guest-visible inode, when known in advance.
     #[serde(default)]
     pub host_ino: Option<u64>,
+    #[serde(default)]
+    pub require_new_inode: bool,
+    #[serde(default)]
+    pub expected_btime_sec: Option<i64>,
+    #[serde(default)]
+    pub expected_btime_nsec: Option<u32>,
 }
 
 fn tx_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -164,6 +170,10 @@ fn validate_expected_shares(shares: &[ExpectedShare]) -> io::Result<()> {
         }
         if !names.insert(share.share_name.as_str()) {
             return Err(invalid("duplicate share name"));
+        }
+        match (share.expected_btime_sec, share.expected_btime_nsec) {
+            (None, None) | (Some(_), Some(0..=999_999_999)) => {}
+            _ => return Err(invalid("invalid share creation time")),
         }
     }
     Ok(())
@@ -1160,12 +1170,19 @@ mod tests {
         let ok =
             commit(json!([{"share_name": "repo", "host_ino": 9}, {"share_name": "w"}])).unwrap();
         assert!(ok.operation.validate().is_ok());
+        let ok = commit(json!([{"share_name": "repo", "require_new_inode": true,
+            "expected_btime_sec": -1, "expected_btime_nsec": 999_999_999}]))
+        .unwrap();
+        assert!(ok.operation.validate().is_ok());
         for shares in [
             json!([{"share_name": RESERVED_SHARE}]),
             json!([{"share_name": ""}]),
             json!([{"share_name": ".."}]),
             json!([{"share_name": "a/b"}]),
             json!([{"share_name": "a"}, {"share_name": "a"}]),
+            json!([{"share_name": "repo", "expected_btime_sec": 12}]),
+            json!([{"share_name": "repo", "expected_btime_nsec": 34}]),
+            json!([{"share_name": "repo", "expected_btime_sec": 12, "expected_btime_nsec": 1_000_000_000}]),
         ] {
             assert!(
                 commit(shares.clone())

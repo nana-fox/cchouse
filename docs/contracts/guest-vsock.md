@@ -23,7 +23,7 @@
 |---|---|---|
 | `ping` | 无 | 返回 `{id, ok:true, version, build, gui_ready:bool, ime_bridge:bool, uptime_ms, guestd_boot_id, cgroup_reap:bool, capabilities:[string]}`。`ime_bridge` 表示私有 IBus 桥已连接且就绪。`guestd_boot_id` 每次启动随机生成，为 32 位小写十六进制字符串 |
 | `share_fence_begin` | `guestd_boot_id, tx_id: string`，`generation: uint64` | 关闭 `host_path` 准入，开始共享替换事务。成功回显三元组 |
-| `share_fence_commit` | 同 `begin`，另带 `expected_shares: [{share_name: string, host_ino?: uint64}]` | 核验待决事务与实际目录，成功后开启该代次的准入并回显三元组 |
+| `share_fence_commit` | 同 `begin`，另带 `expected_shares: [{share_name: string, host_ino?: uint64, require_new_inode?: bool, expected_btime_sec?: int64, expected_btime_nsec?: uint32}]` | 核验待决事务与实际目录，成功后开启该代次的准入并回显三元组 |
 | `clipboard_set` | `text: string`（≤1 MiB） | 写入客机 X11 `CLIPBOARD`（UTF8_STRING），不回推给宿主 |
 | `paste_text` | `text: string`（≤64 KiB） | `⌘⇧I` 中文输入：暂存原客机剪贴板 → 写入 `text` → `xdotool key --clearmodifiers ctrl+v` → 恢复原剪贴板 |
 | `ime_preedit` | `text: string`（≤64 KiB），`cursor_begin, cursor_end: uint32`，`generation: uint64` | 更新原生 IBus 预编辑及选区。空串清空预编辑 |
@@ -42,9 +42,12 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 ### 2.2 两阶段共享代次栅栏
 
 - 守护进程启动时栅栏关闭。`ping` 提供当前实例标识和诊断能力。固定能力为 `open2`、`pty_pipe`、`strict_cwd`、`window_flow`、`share_fence`。只有 systemd 实际委派 cgroup v2 且启动自检通过，才报告 `cgroup_reap: true` 和 `require_cgroup_reap` 能力。
-- 宿主分配递增的 `generation` 和 `tx_id`（1 至 128 UTF-8 字节，无控制字符），先发 `share_fence_begin`。客机核对实例标识，等待已经准入的 `host_path` 会话完成目录打开及启动，再关栅并记录待决事务。宿主确认响应三个字段精确匹配后，才可替换共享挂载。
+- 宿主分配递增的 `generation` 和 `tx_id`（1 至 128 UTF-8 字节，无控制字符），先发 `share_fence_begin`。客机核对实例标识，等待已经准入的 `host_path` 会话完成目录打开及启动，再独占栅栏并记录旧代次的客机 inode。旧快照结合此前提交的 inode 和当前对共享根的无跟链扫描，覆盖客机首次收到事务之前已经可见的共享。关栅后记录待决事务。宿主确认响应三个字段精确匹配后，才可替换共享挂载。
 - 宿主替换并复核共享后，以同一三元组提交 `share_fence_commit`。目录表最多 256 项，名称唯一。空串、`.`、`..`、含 `/` 或 NUL、超过 255 UTF-8 字节及内部备份共享 `__cchouse_transfer__` 均拒绝。空表可以提交，只允许该代次的空集合。
-- 客机执行 `sync` 与 `drop_caches`，无跟链打开每项 `/mnt/share/<share_name>`。传入 `host_ino` 时要求该值等于客机看到的目录 inode。同名替换时，宿主必须提供能正向证明新目录身份的 `host_ino`。仅目录可达的检查适用于无需证明对象更替的共享。验证失败时保持关栅，控制面返回 `ok: false`。全部通过后发布该代次及共享集合。
+- 客机在总计 2 秒的窗口内执行一次 `sync` 与 `drop_caches`，随后无跟链打开共享并核验完整快照。每个期望目录的设备须与共享根一致。旧快照中已移除的名称须返回 `ENOENT`。验证失败时保持关栅，控制面返回 `ok: false`。
+- `require_new_inode` 缺省为 `false`。若为 `true` 且旧快照中存在同名共享，当前客机 inode 必须与记录的旧 inode 不同。可选的 `host_ino` 仅用于已知客机可见 inode 的情况。Apple VirtioFS 分配自己的客机 inode，宿主 APFS inode 仅用于宿主授权检查。
+- `expected_btime_sec` 和 `expected_btime_nsec` 须成对提供或同时省略，纳秒须小于 1,000,000,000。传入时，客机对同一目录 fd 读取 `statx`，要求 `STATX_BTIME` 有效且秒和纳秒均精确匹配。将同名共享换至另一宿主目录时，宿主须要求新 inode 并提供可区分目标目录的创建时间。无法证明目标身份时保持关栅。
+- 全部检查通过后，客机发布该代次以及每个共享实际核验通过的客机 inode。此后每次 `host_path` 准入都核对已提交 inode，直到下一次 `begin`。
 - 三元组不匹配、确认丢失、控制连接中断或实例变化时，宿主作废旧事务，重新读取实例标识和共享快照，再执行完整的 `begin`、挂载复核和 `commit`。栅栏只约束新 `host_path` 启动，已有会话及旧 `OPEN` 继续按原契约执行。
 
 ### 2.3 客机 → 宿主主动事件（Event）
@@ -92,7 +95,7 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `guest_path` | `path: string` | 无 NUL 的绝对路径。降权后打开目录并对同一 fd 执行 `fchdir` |
 | `host_path` | `share_name: string`、`rel_components: [string]`、`expected_guestd_boot_id: string`、`expected_share_generation: uint64` | 实例和代次须精确匹配，且共享名在已提交表内。每个组件须是合法的单一文件名。降权后从已打开的共享根逐级使用 `openat(O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)`，对最终 fd 执行 `fchdir` |
 
-两种路径模式都拒绝内部备份共享 `__cchouse_transfer__`。客机在 `fork` 前校验请求、能力及共享代次。已提交共享根遇到瞬态 `ENOENT` 时可在总准入截止内短退避重试，重试窗口至多 1.5 秒。准入检查、目录打开与启动和栅栏切换互斥。降权、严格切换目录等启动步骤通过关闭时自动释放的 CLOEXEC 状态管道确认，目录切换失败时目标程序尚未执行，且不会回退到家目录。
+两种路径模式都拒绝内部备份共享 `__cchouse_transfer__`。客机在 `fork` 前校验请求、能力及共享代次。已提交共享根遇到瞬态 `ENOENT` 时可在总准入截止内短退避重试，重试窗口至多 2 秒。准入检查、目录打开与启动和栅栏切换互斥。降权、严格切换目录等启动步骤通过关闭时自动释放的 CLOEXEC 状态管道确认，目录切换失败时目标程序尚未执行，且不会回退到家目录。
 
 环境变量只接受 `CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、`MAX_THINKING_TOKENS`、`COLORTERM`、`FORCE_COLOR`、`NO_COLOR`、`LANG`、`LC_ALL`、`LC_CTYPE`，最多 16 项，键和值合计最多 4096 UTF-8 字节。拒绝重复键、NUL 和含 `=` 的键。客机清空继承环境，设 `LANG=C.UTF-8`，再应用白名单值，最后强制设置 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`DISPLAY`、`XAUTHORITY`、`BROWSER`。PTY 的 `TERM` 为 `xterm-256color`，管道为 `dumb`。拒绝消息和日志不含环境变量值。
 
