@@ -67,6 +67,8 @@ cch -T claude -p "概括这个项目" --output-format json
 
 使用 `--output-format json` 或 `stream-json` 时，管道模式分别传递 stdout 和 stderr 的原始字节，避免 PTY 引入 `\r\n` 或转义序列。用 `cch -t` / `cch -T` 强制选择终端或管道模式，也可为任一入口设置 `CCH_TTY=0`（管道）或 `CCH_TTY=1`（终端）。在非交互会话中，当前目录未共享时返回退出码 `3`，不会退回客机的 `~`。
 
+在 Ghostty、iTerm2、WezTerm 或 kitty 中通过 `cch claude` 或 `cch-claude` 打开交互会话后，按 `Ctrl-V` 可粘贴 Mac 剪贴板里的截图或图片。cchouse 会显示目标账号并请求确认，可选择本次会话不再询问。图片以 PNG 发送，最大 3 MiB，受该账号的「剪贴板同步」开关控制。
+
 ### 接入宿主机 AI 客户端
 
 在 Orca、Paseo 或 T3 Code 的自定义 Claude 可执行文件设置里填写 `~/.local/bin/cch-claude` 或 `/usr/local/bin/cch-claude`。可为每个工作区或 agent 设置 `CCH_ACCOUNT=<account-id>`，并行使用不同的隔离账号。该变量仅由宿主 CLI 读取，默认账号不变，也不会传入客机。
@@ -75,7 +77,9 @@ cch -T claude -p "概括这个项目" --output-format json
 CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
 ```
 
-`cch-claude --version` 在 App 未运行或目标账号已停止时读取已校验的本地 Claude Code 缓存，无需启动 App 或客机。缓存缺失或校验失败时返回退出码 `125`。使用 Git worktree 时，请把 worktree 和主仓库目录都共享给所选账号。
+`cch-claude --version` 在 App 未运行或目标账号已停止时读取已校验的本地 Claude Code 缓存，无需启动 App 或客机。缓存缺失或校验失败时返回退出码 `125`。
+
+在所选账号的「项目文件夹」卡片勾选 **Mac 同路径**，即可在账号环境中使用相同的 `/Users/<user>/…` 或 `/Volumes/…` 绝对路径。使用 Orca、Paseo 或 T3 Code 的外部 Git worktree 时，请同时共享 worktree 和主仓库所在的目录。共享目录必须互不重叠，可由同一个父目录覆盖两个位置。
 
 ---
 

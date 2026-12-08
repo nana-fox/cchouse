@@ -90,6 +90,12 @@ public final class AttachSession {
     private var blockedSince: UInt64?
     private var credit = 0
     private var inputBytes = Data()
+    private var unscannedInput = Data()
+    private var ctrlVScanner = CtrlVScanner()
+    private var escapeDeadline: UInt64?
+    private var heldPasteKey: Data?
+    private let pasteHandler: (@Sendable () -> ClipboardPasteResult)?
+    private var pasteWake: PasteWakePipe?
     private var inputEnded = false
     private var eofQueued = false
     private var outgoing: Outgoing?
@@ -102,7 +108,8 @@ public final class AttachSession {
     private let filterOutput: Bool
 
     public init(socket: Int32, tty: Bool, stdin: AttachStdin?, input: Int32 = STDIN_FILENO,
-                output: Int32 = STDOUT_FILENO, errorOutput: Int32 = STDERR_FILENO, limits: Limits = Limits()) {
+                output: Int32 = STDOUT_FILENO, errorOutput: Int32 = STDERR_FILENO, limits: Limits = Limits(),
+                pasteHandler: (@Sendable () -> ClipboardPasteResult)? = nil) {
         self.socket = socket
         self.tty = tty
         self.stdin = stdin
@@ -110,6 +117,7 @@ public final class AttachSession {
         self.output = output
         self.errorOutput = errorOutput
         self.limits = limits
+        self.pasteHandler = tty ? pasteHandler : nil
         self.rawTTY = RawTTY(input: input, output: output)
         self.windowSize = RawTTY.size()
         self.filterOutput = tty && isatty(output) == 1
@@ -128,6 +136,10 @@ public final class AttachSession {
         }
         if tty { rawTTY.enable() }
         do {
+            if pasteHandler != nil {
+                guard let pipe = PasteWakePipe() else { throw Failure("无法准备图片粘贴") }
+                pasteWake = pipe
+            }
             local = try NonBlockingFDs([output, errorOutput] + (tty || stdin == .pipe ? [input] : []))
             return try transfer(diagnostic: &diagnostic)
         } catch let failure as Failure {
@@ -144,6 +156,10 @@ public final class AttachSession {
             let now = DispatchTime.now().uptimeNanoseconds
             try consumeSignals(now: now)
             try consumeFrames(now: now)
+            if let escapeDeadline, now >= escapeDeadline {
+                ctrlVScanner.flushEscape(forwarding: &inputBytes)
+                self.escapeDeadline = nil
+            }
             let queued = stdoutQueue.count + stderrQueue.count
             let blocked = queued >= limits.outputBytes || received != nil
             blockedSince = blocked ? blockedSince ?? now : nil
@@ -166,19 +182,24 @@ public final class AttachSession {
             }
 
             let socketEvents = (terminal == nil && !blocked ? POLLIN : 0) | (terminal == nil && outgoing != nil ? POLLOUT : 0)
-            let readInput = terminal == nil && (tty || stdin == .pipe) && !inputEnded && inputBytes.isEmpty
+            let readInput = terminal == nil && (tty || stdin == .pipe) && !inputEnded && inputBytes.isEmpty && heldPasteKey == nil
             var fds = [
                 pollfd(fd: socketEvents == 0 ? -1 : socket, events: Int16(socketEvents), revents: 0),
                 pollfd(fd: readInput ? input : -1, events: Int16(POLLIN), revents: 0),
                 pollfd(fd: stdoutQueue.count == 0 ? -1 : output, events: Int16(POLLOUT), revents: 0),
                 pollfd(fd: stderrQueue.count == 0 ? -1 : errorOutput, events: Int16(POLLOUT), revents: 0),
+                pollfd(fd: terminal == nil && heldPasteKey != nil ? pasteWake?.readFD ?? -1 : -1,
+                       events: Int16(POLLIN), revents: 0),
             ]
-            let rc = poll(&fds, 4, 20)
+            let timeout = escapeDeadline.map { min(20, Int32(($0 - now + 999_999) / 1_000_000)) } ?? 20
+            let count = nfds_t(fds.count)
+            let rc = poll(&fds, count, timeout)
             if rc < 0 && errno == EINTR { continue }
             guard rc >= 0 else { throw Failure("无法等待会话 I/O") }
             if fds[2].revents != 0 { try stdoutQueue.write(to: output, progress: rawTTY.track) }
             if fds[3].revents != 0 { try stderrQueue.write(to: errorOutput) { _ in } }
             if fds[1].revents != 0 { try readStdin() }
+            if fds[4].revents != 0 { finishPaste(now: DispatchTime.now().uptimeNanoseconds) }
             if fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL) != 0, socketEvents & POLLIN != 0 {
                 try readSocket()
                 // An EXIT coalesced with the peer's close takes precedence over a simultaneous
@@ -305,8 +326,36 @@ public final class AttachSession {
         let n = read(input, &buffer, buffer.count)
         if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
         if n < 0 && !(tty && errno == EIO) { throw Failure("读取本地输入失败") }
-        if n <= 0 { inputEnded = true }
-        else { inputBytes = Data(buffer.prefix(n)) }
+        if n <= 0 {
+            inputEnded = true
+            ctrlVScanner.flushEscape(forwarding: &inputBytes)
+            escapeDeadline = nil
+        } else if pasteHandler != nil {
+            unscannedInput.append(contentsOf: buffer.prefix(n))
+            scanInput(now: DispatchTime.now().uptimeNanoseconds)
+        } else {
+            inputBytes = Data(buffer.prefix(n))
+        }
+    }
+
+    private func scanInput(now: UInt64) {
+        guard let pasteHandler, let pasteWake else { return }
+        heldPasteKey = ctrlVScanner.scan(&unscannedInput, forwarding: &inputBytes)
+        if heldPasteKey != nil { pasteWake.perform(pasteHandler) }
+        escapeDeadline = ctrlVScanner.hasPartialEscape ? now + 25_000_000 : nil
+    }
+
+    private func finishPaste(now: UInt64) {
+        guard let key = heldPasteKey, let result = pasteWake?.take() else { return }
+        switch result {
+        case .ready, .passthrough:
+            inputBytes.append(key)
+        case .cancelled(let notice):
+            if let notice, isatty(errorOutput) == 1 {
+                stderrQueue.append(CLIOutput.diagnosticData(notice), now: now)
+            }
+        }
+        scanInput(now: now)
     }
 
     private func nanos(_ seconds: TimeInterval) -> UInt64 { UInt64(seconds * 1_000_000_000) }

@@ -19,6 +19,7 @@ public enum ClientError: Error, CustomStringConvertible {
 /// One control.sock connection: request line → response line → (optional) upgraded stream.
 public final class ControlConnection {
     public let fd: Int32
+    let connectedPath: String
 
     public init(path: String, expectedPeerPID: pid_t? = nil) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -49,6 +50,7 @@ public final class ControlConnection {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         self.fd = fd
+        self.connectedPath = path
     }
 
     /// Tries each candidate path, preserving connection errors when the other paths are unavailable.

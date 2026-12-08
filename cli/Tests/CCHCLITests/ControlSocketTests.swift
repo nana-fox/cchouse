@@ -52,6 +52,38 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
+    func testClipboardPasteUsesTheSameSocketAndSessionToken() throws {
+        try withSocketRoot { root in
+            let path = root.appendingPathComponent("control.sock").path
+            let listener = try bindSocket(path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 2), 0)
+            let attach = try ControlConnection(path: path)
+            let account = try XCTUnwrap(AccountID("example"))
+            let token = UUID().uuidString
+            let served = XCTestExpectation(description: "paste side request received")
+            DispatchQueue.global().async {
+                defer { served.fulfill() }
+                let attachPeer = accept(listener, nil, nil)
+                guard attachPeer >= 0 else { return XCTFail("Could not accept attach") }
+                defer { close(attachPeer) }
+                var ready = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                guard poll(&ready, 1, 2_000) == 1 else { return XCTFail("No paste side connection") }
+                let pastePeer = accept(listener, nil, nil)
+                guard pastePeer >= 0 else { return XCTFail("Could not accept paste") }
+                defer { close(pastePeer) }
+                var line = Data()
+                while let byte = IO.read(pastePeer, max: 1), byte != Data([10]) { line.append(byte) }
+                XCTAssertEqual(try? ControlRequest.parse(line).get(), .pasteClipboardImage(account, pasteToken: token))
+                XCTAssertTrue(IO.writeAll(pastePeer, ControlResponse.ok(["disposition": "ready"])))
+            }
+            XCTAssertEqual(attach.clipboardPasteHandler(account: account, token: token)(), .ready)
+            wait(for: [served], timeout: 3)
+            XCTAssertEqual(ControlResponse.parse(ControlResponse.ok(["paste_token": token]))?.pasteToken, token)
+            XCTAssertThrowsError(try ControlRequest.parse(ControlRequest.pasteClipboardImage(account, pasteToken: "invalid").line()).get())
+        }
+    }
+
     func testAttachForwardsCreditLimitedInputAndOneExplicitEOF() throws {
         try withSocketRoot { root in
             let paths = CCHPaths(root: root)

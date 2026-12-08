@@ -94,7 +94,9 @@ from pathlib import Path
 
 home = Path(sys.argv[1])
 root = Path(sys.argv[2])
-st = os.stat(root)
+project = home / "demo-projects" / "cchouse"
+project.mkdir(parents=True)
+st = project.stat()
 now_iso = "2026-12-07T04:10:00Z"
 
 # 1. Explicit opt-in preview fixture marker + synthetic self-contained layout (never reads real home).
@@ -173,13 +175,14 @@ accounts = [
         "shared_folders": [
             {
                 "id": "f1",
-                "host_path": str(root),
+                "host_path": str(project),
                 "guest_mount": "/home/claude/share/cchouse",
                 "read_only": False,
                 "host_dev": st.st_dev,
                 "host_ino": st.st_ino,
             }
         ],
+        "same_path": True,
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEQ==",

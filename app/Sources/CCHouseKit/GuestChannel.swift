@@ -65,6 +65,8 @@ final class FDBridge {
         Thread.detachNewThread { [self] in pump(from: b, to: a) }
     }
 
+    var isLive: Bool { lock.withLock { finished == 0 } }
+
     func cancel() {
         lock.withLock {
             if finished < 2 { shutdown(a, SHUT_RDWR); shutdown(b, SHUT_RDWR) }
@@ -147,7 +149,7 @@ final class GuestChannel {
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
     private var closed = false
-    private var interactionsAllowed = true
+    private(set) var interactionsAllowed = true
 
     var onEvent: ((GuestProtocol.Event) -> Void)?
     var onConnected: (() -> Void)?
@@ -272,9 +274,10 @@ final class GuestChannel {
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
         let interaction: Bool
         switch req {
-        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset:
+        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset,
+             .clipboardImageBegin, .clipboardImageChunk, .clipboardImageCommit:
             interaction = true
-        case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit,
+        case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit, .syncBinds, .clipboardImageClear,
              .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume:
             interaction = false
         }

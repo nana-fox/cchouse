@@ -164,6 +164,7 @@ accounts = [
                 "host_ino": st_api.st_ino,
             },
         ],
+        "same_path": True,
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEA==",

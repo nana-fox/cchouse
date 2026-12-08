@@ -26,8 +26,12 @@ struct NonBlockingFDs {
 
 public enum CLIOutput {
     public static func diagnostic(_ message: String, to fd: Int32 = STDERR_FILENO) {
+        _ = write(diagnosticData(message), to: fd)
+    }
+
+    static func diagnosticData(_ message: String) -> Data {
         let printable = message.unicodeScalars.filter { $0.value == 0x0A || $0.properties.generalCategory != .control }
-        _ = write(Data("cch: \(String(String.UnicodeScalarView(printable)))\n".utf8), to: fd)
+        return Data("cch: \(String(String.UnicodeScalarView(printable)))\n".utf8)
     }
 
     @discardableResult

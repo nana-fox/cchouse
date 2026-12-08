@@ -51,7 +51,7 @@ enum PTYHandshake {
                 }
                 guard first.kind == .opened, let opened = try? first.decode(PTYFrame.Opened.self),
                       opened.supports(open.requiredCaps) else { return .failure(.unsupported) }
-                if case .hostPath(_, _, let boot, _) = open.cwd, opened.guestdBootID != boot {
+                if case .hostPath(_, _, let boot, _, _) = open.cwd, opened.guestdBootID != boot {
                     return .failure(.unavailable)
                 }
                 return .success(Accepted(opened: opened, prefix: decoder.takeBufferedBytes()))

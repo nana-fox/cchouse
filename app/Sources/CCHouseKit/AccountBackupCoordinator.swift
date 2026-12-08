@@ -383,6 +383,7 @@ enum AccountBackupCoordinator {
                         network: configSnapshot.network,
                         fixedNodeLocked: store.isFixedNodeLocked(host.id) || configSnapshot.network == .fixedNode,
                         clipboardSync: configSnapshot.clipboardSync,
+                        samePath: configSnapshot.samePath,
                         sharedFolderNames: configSnapshot.sharedFolders.map(\.shareName)
                     ),
                     contents: .init(
@@ -600,6 +601,7 @@ enum AccountBackupCoordinator {
                 cpus: inspected.manifest.account.cpus,
                 memoryMiB: inspected.manifest.account.memoryMiB,
                 clipboardSync: inspected.manifest.account.clipboardSync,
+                samePath: inspected.manifest.account.samePath,
                 allowPendingFixedNode: targetNetwork == .fixedNode && restoredSecret == nil,
                 markRestorePending: needsGuestRestore,
                 restoredFolderNames: inspected.manifest.account.sharedFolderNames

@@ -462,9 +462,16 @@ struct FoldersCard: View {
 
     var body: some View {
         Card(label: "项目文件夹") {
-            Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
-            .buttonStyle(.ccLink)
-            .gated(.addFolder, by: rt.overview)
+            HStack(spacing: 14) {
+                Toggle(isOn: Binding(get: { rt.config.samePath }, set: { model.setSamePath($0, for: rt) })) {
+                    Text("Mac 同路径").font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                }
+                .toggleStyle(.checkbox).controlSize(.small)
+                .gated(.samePath, by: rt.overview, help: "在账号环境内使用与 Mac 相同的绝对路径（支持 Git worktree）")
+                Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
+                    .buttonStyle(.ccLink)
+                    .gated(.addFolder, by: rt.overview)
+            }
         } content: {
             if rt.config.sharedFolders.isEmpty {
                 let text = rt.restoredFolderNames.isEmpty
@@ -499,16 +506,12 @@ struct FolderRow: View {
     @State private var copyHover = false
     @State private var delHover = false
 
-    private var guestPath: String { FolderPolicy.guestDisplay(folder.guestMount) }
+    private var guestPath: String { FolderPolicy.guestDisplay(model.projectGuestPath(folder, in: rt)) }
 
     private var hostDisplayPath: String {
         #if DEBUG
-        if model.isUIPreviewMode {
-            let prefix = model.store.paths.root.resolvingSymlinksInPath().path + "/demo-projects/"
-            let resolved = URL(fileURLWithPath: folder.hostPath).resolvingSymlinksInPath().path
-            if resolved.hasPrefix(prefix) {
-                return "~/projects/" + resolved.dropFirst(prefix.count)
-            }
+        if let path = model.previewGuestSamePath(folder) {
+            return "~" + path.dropFirst("/Users/example".count)
         }
         #endif
         return FolderPolicy.display(folder.hostPath)
@@ -522,23 +525,25 @@ struct FolderRow: View {
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.middle)
-                    .help(folder.hostPath)
+                    .help(hostDisplayPath)
                 Image(systemName: "arrow.right")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Palette.ink3)
                 Text(guestPath)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Palette.ink2)
-                    .lineLimit(1)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(guestPath)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.pillSurface))
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Palette.hairline, lineWidth: 0.5))
-                    .fixedSize()
                 if !FileManager.default.fileExists(atPath: folder.hostPath) {
                     Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
                 } else if let issue = rt.folderIssues[folder.id] {
                     Text("需重新授权").font(.system(size: 11)).foregroundStyle(Palette.red).help(issue).fixedSize()
+                } else if let issue = rt.samePathError(for: folder.shareName) {
+                    Text("同路径未就绪").font(.system(size: 11)).foregroundStyle(Palette.amber).help(issue).fixedSize()
                 }
             }
             Spacer(minLength: 0)
@@ -683,7 +688,7 @@ struct BrowserView: View {
                     .disabled(rt.legacyClipboardDisabled)
                     .toggleStyle(.checkbox).controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("仅同步纯文本")
+                    .help("自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认")
                     Button { model.toggleIME() } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "keyboard").font(.system(size: 11))
@@ -824,7 +829,7 @@ struct TerminalTabView: View {
     private var terminal: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                TerminalDirectoryMenu(rt: rt)
+                TerminalDirectoryMenu(rt: rt, terminal: rt.terminal)
                 Spacer()
                 if rt.externalSessions > 0 {
                     Text("+\(rt.externalSessions) 外部会话")
@@ -842,10 +847,10 @@ struct TerminalTabView: View {
                 .background(Color(hex: 0x13161D))
         }
         .onAppear {
-            if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+            if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         }
         .onChange(of: rt.vmState) { _, s in
-            if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+            if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         }
     }
 }
@@ -853,11 +858,13 @@ struct TerminalTabView: View {
 /// Dark ghost capsule dropdown replacing the stock blue macOS NSPopUpButton.
 /// Uses a plain Button + Popover so SwiftUI never flattens the capsule fill, stroke, or chevron.
 private struct TerminalDirectoryMenu: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    @ObservedObject var terminal: TerminalSession
     @State private var open = false
     @State private var hovered = false
 
-    private var currentPath: String { rt.terminal.cwd ?? "~" }
+    private var currentPath: String { terminal.cwd ?? "~" }
     private var displayLabel: String {
         if currentPath == "~" { return "~" }
         return FolderPolicy.guestDisplay(currentPath)
@@ -873,7 +880,8 @@ private struct TerminalDirectoryMenu: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Color(hex: 0xE5E7EB))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .truncationMode(.middle)
+                    .help(displayLabel)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.55))
@@ -899,19 +907,23 @@ private struct TerminalDirectoryMenu: View {
                 if !rt.config.sharedFolders.isEmpty {
                     TerminalDirRow(label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
                         open = false
-                        rt.terminal.changeDirectory(rt.config.shareRoot)
+                        terminal.changeDirectory(rt.config.shareRoot)
                     }
-                    ForEach(rt.config.sharedFolders) { f in
-                        TerminalDirRow(label: FolderPolicy.guestDisplay(f.guestMount), selected: currentPath == f.guestMount) {
+                    ForEach(rt.config.sharedFolders) { folder in
+                        let path = model.projectGuestPath(folder, in: rt)
+                        let ready = !rt.config.samePath || rt.isSamePathMounted(folder.shareName)
+                        TerminalDirRow(label: FolderPolicy.guestDisplay(path), selected: currentPath == path) {
                             open = false
-                            rt.terminal.changeDirectory(f.guestMount)
+                            terminal.changeDirectory(path)
                         }
+                        .disabled(!ready)
+                        .help(ready ? path : rt.samePathError(for: folder.shareName) ?? "同路径未就绪")
                     }
                     Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
                 }
                 TerminalDirRow(label: "~", selected: currentPath == "~") {
                     open = false
-                    rt.terminal.changeDirectory("~")
+                    terminal.changeDirectory("~")
                 }
             }
             .padding(5)

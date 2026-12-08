@@ -74,6 +74,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         }
         #endif
         guard !isLive, !connecting, let runtime, runtime.lifecycleRefusal == nil, let vm = runtime.vm, runtime.vmState == .running else { return }
+        let cwd = availableCwd(cwd, in: runtime)
         connecting = true
         self.cwd = cwd
         attempt += 1
@@ -89,9 +90,17 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
                 self.view.feed(text: "\r\n\u{1b}[31m无法连接终端服务：\(e.localizedDescription)\u{1b}[0m\r\n")
             case .success(let conn):
                 guard runtime.lifecycleRefusal == nil, runtime.vm === vm else { conn.close(); return }
+                let cwd = self.availableCwd(cwd, in: runtime)
+                self.cwd = cwd
                 self.adopt(fd: conn.fileDescriptor, owner: conn, release: { conn.close() }, cwd: cwd)
             }
         }
+    }
+
+    private func availableCwd(_ cwd: String?, in runtime: AccountRuntime) -> String? {
+        guard let cwd, let folder = runtime.config.sharedFolders.first(where: { $0.hostPath == cwd }),
+              !runtime.isSamePathMounted(folder.shareName) else { return cwd }
+        return runtime.config.shareRoot
     }
 
     /// Takes over a connected PTY stream (`fd` belongs to `owner`; `release` closes it). Internal for tests.
@@ -250,15 +259,15 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         guard !previewSeeded else { return }
         previewSeeded = true
         let shortDir = FolderPolicy.guestDisplay(dir)
-        let innerWidth = 57
+        let cwdPlain = "cwd: \(shortDir) · isolated gateway active"
+        let innerWidth = max(57, cwdPlain.count + 3)
         func boxLine(_ plain: String, _ styled: String) -> String {
             let pad = max(1, innerWidth - 1 - plain.count)
             return "\u{1b}[38;5;244m│\u{1b}[0m \(styled)\(String(repeating: " ", count: pad))\u{1b}[38;5;244m│\u{1b}[0m\r\n"
         }
         let headerPlain = "Claude Code v2.1.334 · work (203.0.113.19 · Tokyo)"
         let headerStyled = "\u{1b}[1mClaude Code\u{1b}[0m \u{1b}[38;5;245mv2.1.334 · work (203.0.113.19 · Tokyo)\u{1b}[0m"
-        let cwdPlain = "cwd: \(shortDir) · isolated gateway active"
-        let cwdStyled = "\u{1b}[38;5;245mcwd: \(shortDir) · isolated gateway active\u{1b}[0m"
+        let cwdStyled = "\u{1b}[38;5;245m\(cwdPlain)\u{1b}[0m"
         let border = String(repeating: "─", count: innerWidth)
         let lines = [
             "\u{1b}[38;5;75m\(shortDir)\u{1b}[0m \u{1b}[2m$\u{1b}[0m claude\r\n",

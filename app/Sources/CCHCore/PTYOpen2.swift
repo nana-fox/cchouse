@@ -12,12 +12,13 @@ extension PTYFrame {
         public enum Cwd: Codable, Equatable, Sendable {
             case guestHome
             case guestPath(String)
-            case hostPath(shareName: String, relativeComponents: [String], guestdBootID: String, generation: UInt64)
+            case hostPath(shareName: String, relativeComponents: [String], guestdBootID: String, generation: UInt64, samePath: Bool = false)
 
             private enum Keys: String, CodingKey, CaseIterable {
                 case kind, path
                 case shareName = "share_name", relativeComponents = "rel_components"
                 case guestdBootID = "expected_guestd_boot_id", generation = "expected_share_generation"
+                case samePath = "same_path"
             }
 
             public init(from decoder: Decoder) throws {
@@ -26,11 +27,15 @@ extension PTYFrame {
                 switch (try c.decode(String.self, forKey: .kind), c.allKeys.count) {
                 case ("guest_home", 1): self = .guestHome
                 case ("guest_path", 2): self = .guestPath(try c.decode(String.self, forKey: .path))
-                case ("host_path", 5):
+                case ("host_path", 5), ("host_path", 6):
+                    guard !c.contains(.path) else {
+                        throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "invalid cwd")
+                    }
                     self = .hostPath(shareName: try c.decode(String.self, forKey: .shareName),
                                      relativeComponents: try c.decode([String].self, forKey: .relativeComponents),
                                      guestdBootID: try c.decode(String.self, forKey: .guestdBootID),
-                                     generation: try c.decode(UInt64.self, forKey: .generation))
+                                     generation: try c.decode(UInt64.self, forKey: .generation),
+                                     samePath: c.contains(.samePath) ? try c.decode(Bool.self, forKey: .samePath) : false)
                 default: throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "invalid cwd")
                 }
                 guard isValid else {
@@ -47,12 +52,13 @@ extension PTYFrame {
                 case .guestPath(let path):
                     try c.encode("guest_path", forKey: .kind)
                     try c.encode(path, forKey: .path)
-                case .hostPath(let name, let parts, let boot, let generation):
+                case .hostPath(let name, let parts, let boot, let generation, let samePath):
                     try c.encode("host_path", forKey: .kind)
                     try c.encode(name, forKey: .shareName)
                     try c.encode(parts, forKey: .relativeComponents)
                     try c.encode(boot, forKey: .guestdBootID)
                     try c.encode(generation, forKey: .generation)
+                    if samePath { try c.encode(true, forKey: .samePath) }
                 }
             }
 
@@ -60,7 +66,7 @@ extension PTYFrame {
                 switch self {
                 case .guestHome: return true
                 case .guestPath(let path): return AttachCwd.validAbsolutePath(path)
-                case .hostPath(let name, let parts, let boot, _):
+                case .hostPath(let name, let parts, let boot, _, _):
                     return AttachCwd.validComponent(name) && parts.allSatisfy(AttachCwd.validComponent) && !boot.isEmpty
                 }
             }

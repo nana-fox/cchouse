@@ -101,7 +101,7 @@ struct DiagnosticsExporter {
                 "label": labels[i], "network_mode": c.network.rawValue, "cpus": c.cpus, "memory_mib": c.memoryMiB,
                 "base_version": c.baseVersion ?? NSNull(),
                 "shared_folders": c.sharedFolders.count, "shared_folders_read_only": c.sharedFolders.filter(\.readOnly).count,
-                "clipboard_sync": c.clipboardSync, "created_at": ISO8601DateFormatter().string(from: c.createdAt),
+                "clipboard_sync": c.clipboardSync, "same_path": c.samePath, "created_at": ISO8601DateFormatter().string(from: c.createdAt),
                 "vm_state": a.vmState, "net_connected": a.netConnected,
                 "fixed_node_locked": FileManager.default.fileExists(atPath: paths.fixedNodeLock(c.id).path),
                 "last_error_code": DiagnosticFields.errorCode(a.lastError) ?? NSNull(),

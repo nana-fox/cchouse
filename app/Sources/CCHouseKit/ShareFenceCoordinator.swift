@@ -10,6 +10,8 @@ final class ShareFenceCoordinator {
         let capabilities: [String]
         let cgroupReap: Bool
         var supportsFence: Bool { capabilities.contains("share_fence") }
+        var supportsSamePath: Bool { capabilities.contains("same_path") }
+        var supportsClipboardImage: Bool { capabilities.contains("clipboard_image") }
 
         init(_ body: GuestChannel.Body) {
             bootID = body["guestd_boot_id"]?.string.flatMap { $0.isEmpty ? nil : $0 }
@@ -22,6 +24,17 @@ final class ShareFenceCoordinator {
         let bootID: String
         let generation: UInt64
         let names: Set<String>
+        let samePathShares: Set<String>
+        let samePathErrors: [String: String]
+
+        init(bootID: String, generation: UInt64, names: Set<String>, samePathShares: Set<String> = [],
+             samePathErrors: [String: String] = [:]) {
+            self.bootID = bootID
+            self.generation = generation
+            self.names = names
+            self.samePathShares = samePathShares
+            self.samePathErrors = samePathErrors
+        }
     }
 
     private struct Transaction {
@@ -41,6 +54,10 @@ final class ShareFenceCoordinator {
 
     private let send: Send
     private let mount: Mount
+    private let binds: () -> (enabled: Bool, specs: [GuestProtocol.BindSpec])
+    private var hadActiveBinds = false
+    // An opt-out still owes a detach if the 1024 connection drops before we can send it.
+    private var needsBindCleanup = false
     private let onSettled: () -> Void
     private let retryDelay: UInt64
     private var connection = UUID()
@@ -56,10 +73,12 @@ final class ShareFenceCoordinator {
     private(set) var committed: Committed?
 
     init(retryDelay: UInt64 = 250_000_000, send: @escaping Send, onSettled: @escaping () -> Void = {},
+         binds: @escaping () -> (enabled: Bool, specs: [GuestProtocol.BindSpec]) = { (false, []) },
          mount: @escaping Mount) {
         self.retryDelay = retryDelay
         self.send = send
         self.mount = mount
+        self.binds = binds
         self.onSettled = onSettled
     }
 
@@ -83,6 +102,7 @@ final class ShareFenceCoordinator {
         work?.cancel()
         work = nil
         peer = nil
+        hadActiveBinds = false
         committed = nil
         settledRevision = nil
         changed()
@@ -91,13 +111,15 @@ final class ShareFenceCoordinator {
     func stopped() {
         disconnected()
         needsReplacement = false
+        needsBindCleanup = false
         legacyNeedsRefresh = false
         canMountBeforePing = true
     }
 
     @discardableResult
-    func remount() -> UInt64 {
+    func remount(detachSamePath: Bool = false) -> UInt64 {
         revision += 1
+        if detachSamePath { needsBindCleanup = true }
         needsReplacement = true
         committed = nil
         settledRevision = nil
@@ -137,7 +159,27 @@ final class ShareFenceCoordinator {
                     guard connection == epoch else { return }
                     guard revision == target else { continue }
                     guard tx.acknowledged(by: commit) else { throw RuntimeError("未能确认共享代次") }
-                    committed = Committed(bootID: boot, generation: tx.generation, names: Set(expected.map(\.shareName)))
+                    let names = Set(expected.map(\.shareName))
+                    let desired = binds()
+                    let specs = desired.specs.filter { names.contains($0.shareName) }
+                    var active: Set<String> = []
+                    var errors: [String: String] = [:]
+                    if peer.supportsSamePath && (desired.enabled || hadActiveBinds || needsBindCleanup) {
+                        let outcome = await syncBinds(desired.enabled ? specs : [], transaction: tx)
+                        guard connection == epoch else { return }
+                        active = outcome.active
+                        errors = outcome.errors
+                        hadActiveBinds = desired.enabled && !active.isEmpty
+                        guard revision == target else { continue }
+                        if !desired.enabled {
+                            guard outcome.acknowledged else { throw RuntimeError("未能确认已解除同路径挂载") }
+                            needsBindCleanup = false
+                        }
+                    } else if desired.enabled {
+                        for spec in specs { errors[spec.shareName] = "账号环境不支持 Mac 同路径映射" }
+                    }
+                    committed = Committed(bootID: boot, generation: tx.generation, names: names,
+                                          samePathShares: active, samePathErrors: errors)
                 } else if needsReplacement || legacyNeedsRefresh {
                     if needsReplacement {
                         guard mount(true) != nil else { throw RuntimeError("未能更新共享目录") }
@@ -159,6 +201,30 @@ final class ShareFenceCoordinator {
                 try? await Task.sleep(nanoseconds: retryDelay)
             }
         }
+    }
+
+    private func syncBinds(_ specs: [GuestProtocol.BindSpec], transaction tx: Transaction) async
+        -> (active: Set<String>, errors: [String: String], acknowledged: Bool) {
+        let request = GuestProtocol.Request.syncBinds(guestdBootID: tx.bootID, txID: tx.id, generation: tx.generation, binds: specs)
+        var active: Set<String> = []
+        var errors: [String: String] = [:]
+        let reply = try? await send(request, 5)
+        guard let reply, tx.acknowledged(by: reply), case .array(let entries) = reply["results"] else {
+            for spec in specs { errors[spec.shareName] = "账号环境未确认同路径挂载" }
+            return (active, errors, false)
+        }
+        let results = entries.compactMap(GuestProtocol.BindResult.init(wire:))
+        let byName = Dictionary(grouping: results, by: \.shareName)
+        for spec in specs {
+            guard let matches = byName[spec.shareName], matches.count == 1, let result = matches.first,
+                  result.hostPath.utf8.elementsEqual(spec.hostPath.utf8) else {
+                errors[spec.shareName] = "账号环境未确认同路径挂载"
+                continue
+            }
+            if result.ok { active.insert(spec.shareName) }
+            else { errors[spec.shareName] = result.error ?? "账号环境未能挂载同路径" }
+        }
+        return (active, errors, !specs.isEmpty || entries.isEmpty)
     }
 
     func wait(timeout: TimeInterval = 5, until ready: @escaping () -> Bool) async -> Bool {
