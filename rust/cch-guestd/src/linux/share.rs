@@ -26,7 +26,7 @@ pub(super) async fn mount_on_start(user: &GuestUser) {
     }
 }
 
-fn open_dir(at: libc::c_int, path: &CStr) -> io::Result<OwnedFd> {
+pub(super) fn open_dir(at: libc::c_int, path: &CStr) -> io::Result<OwnedFd> {
     // SAFETY: path is a NUL-terminated string; flags do not require a mode argument.
     let fd = unsafe { libc::openat(at, path.as_ptr(), DIR_FLAGS) };
     if fd < 0 {
