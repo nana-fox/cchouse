@@ -19,6 +19,8 @@ use std::{
 
 const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+const SERVICE_CGROUP: &str = "/sys/fs/cgroup/system.slice/cch-guestd.service";
+const DELEGATION_WAIT: Duration = Duration::from_secs(2);
 const LEAF_PREFIX: &str = "cch-session-";
 /// How long a killed leaf may take to empty before cleanup gives up on removing it.
 const EMPTY_WAIT: Duration = Duration::from_secs(2);
@@ -35,7 +37,10 @@ impl Cgroups {
     pub(crate) fn detect() -> Option<Self> {
         let base = own_cgroup().ok()?;
         if !delegated(&base) {
-            return None;
+            try_enable_service_delegation(&base);
+            if !delegated(&base) {
+                return None;
+            }
         }
         let cgroups = Self { base };
         cgroups.sweep().ok()?;
@@ -122,6 +127,46 @@ impl Cgroups {
         }
         reaped
     }
+}
+
+fn try_enable_service_delegation(base: &Path) {
+    // Older cloned images lack Delegate=yes. Only upgrade our own system unit.
+    if base != Path::new(SERVICE_CGROUP) || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let start = |bin: &str| {
+        Command::new(bin)
+            .args(["set-property", "cch-guestd.service", "Delegate=yes"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let deadline = Instant::now() + DELEGATION_WAIT;
+    let child = start("/bin/systemctl").or_else(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            start("/usr/bin/systemctl")
+        } else {
+            Err(error)
+        }
+    });
+    let Ok(mut child) = child else { return };
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => (),
+            Err(_) => break,
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(POLL.min(remaining));
+    }
+    // Kill and reap a child that timed out or could not be polled.
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Moves the calling (forked, pre-exec) process into the leaf. Async-signal-safe.
@@ -258,10 +303,15 @@ fn unified_path(text: &str) -> Option<&str> {
 /// systemd marks a cgroup it delegated with the `trusted.delegate` (system manager) or
 /// `user.delegate` (user manager) extended attribute.
 fn delegated(path: &Path) -> bool {
+    let attributes: &[&std::ffi::CStr] = if path == Path::new(SERVICE_CGROUP) {
+        &[c"trusted.delegate"]
+    } else {
+        &[c"trusted.delegate", c"user.delegate"]
+    };
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    [c"trusted.delegate", c"user.delegate"].iter().any(|name| {
+    attributes.iter().any(|name| {
         let mut value = [0u8; 8];
         // SAFETY: both strings are NUL-terminated and value is writable for its length.
         let len = unsafe {
@@ -331,6 +381,16 @@ pub(crate) mod tests {
             assert_eq!(unified_path(text), None, "{text}");
         }
         assert!(!delegated(Path::new("/nonexistent/cgroup")));
+    }
+
+    #[test]
+    fn delegation_upgrade_leaves_other_scopes_undelegated() {
+        let scope = super::super::state::tests::Scratch::new("undelegated");
+        let path = scope.0.join("cch-guestd.service");
+        fs::create_dir(&path).unwrap();
+        assert!(!delegated(&path));
+        try_enable_service_delegation(&path);
+        assert!(!delegated(&path));
     }
 
     #[test]

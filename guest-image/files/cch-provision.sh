@@ -70,6 +70,8 @@ if [ -f "$F/cch-guestd-launch" ]; then
   install -m 0755 "$F/cch-guestd-launch" /usr/local/bin/cch-guestd-launch
 fi
 install -m 0644 "$F/cch-guestd.service" /etc/systemd/system/cch-guestd.service
+printf '\n\n[include]\n\tpath = /run/cch-guestd/gitconfig\n' >> /etc/gitconfig
+chmod 0644 /etc/gitconfig
 install -m 0644 "$F/cch-ssh-hostkeys.service" /etc/systemd/system/cch-ssh-hostkeys.service
 install -m 0755 "$F/cch-netmode" /usr/local/bin/cch-netmode
 install -m 0644 "$F/cch-netmode.service" /etc/systemd/system/cch-netmode.service

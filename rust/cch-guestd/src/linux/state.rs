@@ -2,7 +2,7 @@
 //! identity, the session cgroup manager, and the two-phase share generation fence.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs, io,
     os::{
@@ -23,6 +23,7 @@ use tokio::{
 use super::{
     binds::{self, VerifiedBind},
     cgroup::Cgroups,
+    gitconfig,
     share::open_dir,
 };
 use crate::protocol::{
@@ -38,6 +39,7 @@ pub(crate) struct GuestState {
     pub(crate) cgroups: Option<Cgroups>,
     fence: Arc<RwLock<Fence>>,
     share_root: PathBuf,
+    git_guest_home: Option<PathBuf>,
     drop_caches: bool,
     /// Every session child this instance forked; tests use it to prove a refusal never forked.
     #[cfg(test)]
@@ -77,13 +79,16 @@ impl Fence {
 }
 
 impl GuestState {
-    pub(crate) fn new() -> io::Result<Self> {
-        Ok(Self::with(
+    pub(crate) fn new(guest_home: PathBuf) -> io::Result<Self> {
+        let mut state = Self::with(
             boot_id()?,
             Cgroups::detect(),
             PathBuf::from(SHARE_ROOT),
             true,
-        ))
+        );
+        sync_gitconfig(Some(&guest_home), &Fence::default());
+        state.git_guest_home = Some(guest_home);
+        Ok(state)
     }
 
     pub(crate) fn with(
@@ -97,6 +102,7 @@ impl GuestState {
             cgroups,
             fence: Arc::new(RwLock::new(Fence::default())),
             share_root,
+            git_guest_home: None,
             drop_caches,
             #[cfg(test)]
             spawns: 0.into(),
@@ -151,7 +157,7 @@ impl GuestState {
         generation: u64,
     ) -> io::Result<Value> {
         self.check_boot(guestd_boot_id)?;
-        let mut fence = self.fence.write().await;
+        let mut fence = Arc::clone(&self.fence).write_owned().await;
         let committed = std::mem::take(&mut fence.shares);
         fence.active = None;
         fence.pending = None;
@@ -162,11 +168,16 @@ impl GuestState {
                 .filter_map(|(name, ino)| ino.map(|ino| (name, ino))),
         );
         let root = self.share_root.clone();
-        let observed = tokio::task::spawn_blocking(move || snapshot_inodes(&root)).await;
-        fence
-            .previous_inodes
-            .extend(observed.map_err(io::Error::other)??);
-        fence.pending = Some((tx_id.clone(), generation));
+        let guest_home = self.git_guest_home.clone();
+        let pending = (tx_id.clone(), generation);
+        tokio::task::spawn_blocking(move || {
+            sync_gitconfig(guest_home.as_deref(), &fence);
+            fence.previous_inodes.extend(snapshot_inodes(&root)?);
+            fence.pending = Some(pending);
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(json!({
             "guestd_boot_id": self.boot_id,
             "tx_id": tx_id,
@@ -193,11 +204,15 @@ impl GuestState {
         // Keep the exclusive guard inside the worker even if the request disconnects.
         // A new fence_begin or an OPEN2 cannot overtake the actual mount operations.
         let root = self.share_root.clone();
+        let guest_home = self.git_guest_home.clone();
         let results = tokio::task::spawn_blocking(move || {
             fence.active_binds.clear();
-            let (results, active) = binds::reconcile(&root, &fence.shares, binds)?;
-            fence.active_binds = active;
-            Ok::<_, io::Error>(results)
+            let result = binds::reconcile(&root, &fence.shares, binds).map(|(results, active)| {
+                fence.active_binds = active;
+                results
+            });
+            sync_gitconfig(guest_home.as_deref(), &fence);
+            result
         })
         .await
         .map_err(io::Error::other)??;
@@ -225,7 +240,7 @@ impl GuestState {
         expected: Vec<ExpectedShare>,
     ) -> io::Result<Value> {
         self.check_boot(guestd_boot_id)?;
-        let mut fence = self.fence.write().await;
+        let mut fence = Arc::clone(&self.fence).write_owned().await;
         if fence.pending.as_ref() != Some(&(tx_id.clone(), generation)) {
             return Err(invalid("share fence transaction mismatch"));
         }
@@ -238,6 +253,10 @@ impl GuestState {
         fence.active = Some(generation);
         fence.pending = None;
         fence.previous_inodes.clear();
+        let guest_home = self.git_guest_home.clone();
+        tokio::task::spawn_blocking(move || sync_gitconfig(guest_home.as_deref(), &fence))
+            .await
+            .map_err(io::Error::other)?;
         Ok(json!({
             "guestd_boot_id": self.boot_id,
             "tx_id": tx_id,
@@ -278,6 +297,19 @@ impl GuestState {
 
     pub(crate) fn share_root(&self) -> &Path {
         &self.share_root
+    }
+}
+
+fn sync_gitconfig(guest_home: Option<&Path>, fence: &Fence) {
+    let Some(guest_home) = guest_home else { return };
+    let shares: BTreeSet<_> = fence.shares.keys().cloned().collect();
+    let same_path_hosts = fence
+        .active_binds
+        .values()
+        .map(|bind| bind.host_path.clone())
+        .collect();
+    if let Err(error) = gitconfig::sync(guest_home, &shares, &same_path_hosts) {
+        eprintln!("cch-guestd: could not sync managed Git directories: {error}");
     }
 }
 

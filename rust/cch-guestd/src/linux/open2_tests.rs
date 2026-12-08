@@ -617,7 +617,26 @@ async fn guest_paths_are_strict_and_never_fall_back_home() {
     assert_eq!(code_of(&error), "cwd_unavailable");
     assert!(!env.marker().exists());
 
+    let ordinary = dir.0.join("ordinary");
+    let nested = ordinary.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let escape = dir.0.join("escape");
+    std::os::unix::fs::symlink(&ordinary, &escape).unwrap();
+    for path in [escape.clone(), escape.join("nested")] {
+        let error = env
+            .open(request(
+                env.touch_marker(),
+                json!({"cwd": {"kind": "guest_path", "path": path}}),
+            ))
+            .await
+            .refusal()
+            .await;
+        assert_eq!(code_of(&error), "cwd_unavailable");
+        assert!(!env.marker().exists());
+    }
+
     for (cwd, expected) in [
+        (json!({"kind": "guest_path", "path": nested}), nested),
         (json!({"kind": "guest_path", "path": dir.0}), dir.0.clone()),
         (json!({"kind": "guest_home"}), env.home().to_path_buf()),
     ] {

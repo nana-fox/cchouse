@@ -5,6 +5,7 @@ mod chromium_pause;
 mod clipboard_image;
 mod control;
 mod desktop;
+mod gitconfig;
 mod ime;
 mod open2;
 mod pty;
@@ -36,7 +37,7 @@ const BUSY_DEADLINE: Duration = Duration::from_secs(1);
 pub fn run() -> io::Result<()> {
     let user = Arc::new(GuestUser::load()?);
     // Probe cgroup delegation before the runtime starts; the probe briefly blocks.
-    let state = Arc::new(GuestState::new()?);
+    let state = Arc::new(GuestState::new(user.home.clone())?);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
