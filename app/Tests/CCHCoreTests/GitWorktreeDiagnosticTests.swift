@@ -66,7 +66,9 @@ final class GitWorktreeDiagnosticTests: XCTestCase {
         try withFixture { fixture in
             try FileManager.default.removeItem(at: fixture.main)
             try fixture.writePointer("../../missing/../main/.git/worktrees/wt")
-            XCTAssertTrue(try XCTUnwrap(fixture.notice(roots: [fixture.worktree])).contains("主仓库（~/main）"))
+            let display = FolderPolicy.display(fixture.main.path, home: fixture.root.path)
+            let notice = try XCTUnwrap(fixture.notice(roots: [fixture.worktree]))
+            XCTAssertTrue(notice.contains("主仓库（\(display)）"), notice)
             XCTAssertNil(fixture.notice(roots: [fixture.worktree, fixture.main]))
         }
     }
