@@ -128,6 +128,13 @@ impl GuestUser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(StrictCwd::Share {
+            same_path: Some(path),
+            ..
+        }) = &strict_cwd
+        {
+            command.env("PWD", OsStr::from_bytes(path.to_bytes()));
+        }
         let effective = unsafe { libc::geteuid() };
         if effective != 0 && effective != self.uid {
             return Err(io::Error::new(
@@ -205,7 +212,7 @@ impl GuestUser {
 }
 
 /// Enters a strict working directory in the forked child, after dropping privileges.
-/// Async-signal-safe: no allocation, only open/openat/fchdir/chdir/close.
+/// Async-signal-safe: no allocation, and getcwd uses a caller-owned buffer.
 fn enter(target: &StrictCwd, home: &CStr) -> io::Result<()> {
     let checked = |rc: libc::c_int| {
         if rc < 0 {
@@ -226,7 +233,11 @@ fn enter(target: &StrictCwd, home: &CStr) -> io::Result<()> {
             unsafe { libc::close(fd) };
             entered.and_then(|_| check_guest_path())
         }
-        StrictCwd::Share { root, components } => {
+        StrictCwd::Share {
+            root,
+            components,
+            same_path,
+        } => {
             // Reopen the pinned share as the guest user, including when there are no
             // relative components. This checks access without resolving the share name twice.
             let mut current = open_dir(root.as_raw_fd(), c".")?;
@@ -235,7 +246,16 @@ fn enter(target: &StrictCwd, home: &CStr) -> io::Result<()> {
             }
             // Enter the very descriptor that was verified, not a path that could be swapped.
             // SAFETY: current is an open directory descriptor.
-            checked(unsafe { libc::fchdir(current.as_raw_fd()) }).map(drop)
+            checked(unsafe { libc::fchdir(current.as_raw_fd()) })?;
+            if let Some(path) = same_path {
+                let mut actual = [0u8; libc::PATH_MAX as usize];
+                // SAFETY: libc writes at most actual.len() bytes and terminates on success.
+                let got = unsafe { libc::getcwd(actual.as_mut_ptr().cast(), actual.len()) };
+                if got.is_null() || !actual.starts_with(path.to_bytes_with_nul()) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -298,5 +318,6 @@ pub(crate) enum StrictCwd {
     Share {
         root: OwnedFd,
         components: Vec<CString>,
+        same_path: Option<CString>,
     },
 }

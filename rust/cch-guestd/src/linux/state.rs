@@ -20,8 +20,14 @@ use tokio::{
     time::{Instant, sleep, timeout_at},
 };
 
-use super::{cgroup::Cgroups, share::open_dir};
-use crate::protocol::{BASE_CAPS, ExpectedShare, REQUIRE_CGROUP_REAP, invalid, is_share_name};
+use super::{
+    binds::{self, VerifiedBind},
+    cgroup::Cgroups,
+    share::open_dir,
+};
+use crate::protocol::{
+    BASE_CAPS, ExpectedShare, REQUIRE_CGROUP_REAP, SyncBinds, invalid, is_share_name,
+};
 
 pub(crate) const SHARE_ROOT: &str = "/mnt/share";
 /// Bound on waiting for a committed share to appear (or to match its expected identity).
@@ -45,6 +51,7 @@ pub(crate) struct Fence {
     /// `None` keeps every host_path session closed: at start, and from `begin` until `commit`.
     active: Option<u64>,
     shares: BTreeMap<String, Option<u64>>,
+    active_binds: BTreeMap<String, VerifiedBind>,
     /// Guest-visible nodes observed before the host was allowed to replace the share table.
     previous_inodes: BTreeMap<String, u64>,
 }
@@ -56,6 +63,11 @@ impl Fence {
             return None;
         }
         self.shares.get(share).copied()
+    }
+
+    pub(super) fn verified_bind(&self, share: &str, generation: u64) -> Option<&VerifiedBind> {
+        self.expected_inode(share, generation)?
+            .and(self.active_binds.get(share))
     }
 
     #[cfg(test)]
@@ -105,6 +117,10 @@ impl GuestState {
         if self.cgroup_reap() {
             caps.push(REQUIRE_CGROUP_REAP);
         }
+        if binds::available() {
+            caps.push("same_path");
+        }
+        caps.push("clipboard_image");
         caps
     }
 
@@ -136,16 +152,17 @@ impl GuestState {
     ) -> io::Result<Value> {
         self.check_boot(guestd_boot_id)?;
         let mut fence = self.fence.write().await;
-        let root = self.share_root.clone();
-        let observed = tokio::task::spawn_blocking(move || snapshot_inodes(&root)).await;
         let committed = std::mem::take(&mut fence.shares);
         fence.active = None;
         fence.pending = None;
+        fence.active_binds.clear();
         fence.previous_inodes.extend(
             committed
                 .into_iter()
                 .filter_map(|(name, ino)| ino.map(|ino| (name, ino))),
         );
+        let root = self.share_root.clone();
+        let observed = tokio::task::spawn_blocking(move || snapshot_inodes(&root)).await;
         fence
             .previous_inodes
             .extend(observed.map_err(io::Error::other)??);
@@ -155,6 +172,47 @@ impl GuestState {
             "tx_id": tx_id,
             "generation": generation,
         }))
+    }
+
+    pub(super) async fn sync_binds(&self, request: SyncBinds) -> io::Result<Value> {
+        let SyncBinds {
+            guestd_boot_id,
+            tx_id,
+            generation,
+            binds,
+        } = request;
+        self.check_boot(&guestd_boot_id)?;
+        binds::validate(&binds)?;
+        let mut fence = Arc::clone(&self.fence).write_owned().await;
+        if fence.active != Some(generation) {
+            return Err(invalid("same-path bind generation is not committed"));
+        }
+        if !binds::available() {
+            return Err(invalid("same-path binds require mount administration"));
+        }
+        // Keep the exclusive guard inside the worker even if the request disconnects.
+        // A new fence_begin or an OPEN2 cannot overtake the actual mount operations.
+        let root = self.share_root.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            fence.active_binds.clear();
+            let (results, active) = binds::reconcile(&root, &fence.shares, binds)?;
+            fence.active_binds = active;
+            Ok::<_, io::Error>(results)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(
+            json!({ "guestd_boot_id": guestd_boot_id, "tx_id": tx_id, "generation": generation, "results": results }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) async fn register_bind_fixture(&self, name: &str, path: &Path) {
+        self.fence
+            .write()
+            .await
+            .active_binds
+            .insert(name.into(), VerifiedBind::fixture(path));
     }
 
     /// Verifies the begun transaction's shares and only then opens admission for exactly
@@ -251,7 +309,7 @@ fn open_share_dir(root: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     open_dir(root.as_raw_fd(), &name)
 }
 
-fn directory_stat(dir: &OwnedFd) -> io::Result<libc::stat> {
+pub(super) fn directory_stat(dir: &OwnedFd) -> io::Result<libc::stat> {
     // SAFETY: zero is a valid initial value for this output struct.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: dir is an open descriptor and stat is writable.
@@ -461,7 +519,11 @@ pub(crate) mod tests {
     fn caps_offer_cgroup_reap_only_when_available() {
         let scratch = Scratch::new("caps");
         let state = state(&scratch.0);
-        assert_eq!(state.caps(), BASE_CAPS.to_vec());
+        let caps = state.caps();
+        assert!(caps.starts_with(&BASE_CAPS));
+        assert!(caps.contains(&"clipboard_image"));
+        assert_eq!(caps.contains(&"same_path"), binds::available());
+        assert!(!caps.contains(&REQUIRE_CGROUP_REAP));
         assert!(!state.cgroup_reap());
     }
 
@@ -493,6 +555,39 @@ pub(crate) mod tests {
         state.fence_begin(BOOT, "t2".into(), 6).await.unwrap();
         assert!(!state.fence().await.admits("repo", 5));
         assert!(!state.fence().await.admits("repo", 6));
+    }
+
+    #[tokio::test]
+    async fn sync_binds_checks_instance_and_generation_before_touching_mounts() {
+        let scratch = Scratch::new("bind-generation");
+        let repo = scratch.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let state = state(&scratch.0);
+        let sync = |boot: &str, generation| SyncBinds {
+            guestd_boot_id: boot.into(),
+            tx_id: "bind-tx".into(),
+            generation,
+            binds: vec![],
+        };
+        assert!(state.sync_binds(sync(BOOT, 1)).await.is_err());
+        open_fence(&state, 1, &["repo"]).await;
+        state.register_bind_fixture("repo", &repo).await;
+        assert!(state.sync_binds(sync("other-boot", 1)).await.is_err());
+        assert!(state.sync_binds(sync(BOOT, 2)).await.is_err());
+        let mut invalid_sync = sync(BOOT, 1);
+        invalid_sync.binds.push(crate::protocol::BindSpec {
+            share_name: "repo".into(),
+            host_path: "/Users/example".into(),
+            read_only: false,
+        });
+        assert!(state.sync_binds(invalid_sync).await.is_err());
+        assert!(state.fence().await.verified_bind("repo", 1).is_some());
+        state.fence_begin(BOOT, "replace".into(), 2).await.unwrap();
+        assert!(state.sync_binds(sync(BOOT, 1)).await.is_err());
+        assert!(state.sync_binds(sync(BOOT, 2)).await.is_err());
+        let fence = state.fence().await;
+        assert!(fence.active_binds.is_empty());
+        assert!(fence.verified_bind("repo", 1).is_none());
     }
 
     #[tokio::test]

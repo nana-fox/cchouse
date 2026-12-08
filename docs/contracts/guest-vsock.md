@@ -22,9 +22,14 @@
 | `op` | 参数 | 语义与返回 |
 |---|---|---|
 | `ping` | 无 | 返回 `{id, ok:true, version, build, gui_ready:bool, ime_bridge:bool, uptime_ms, guestd_boot_id, cgroup_reap:bool, capabilities:[string]}`。`ime_bridge` 表示私有 IBus 桥已连接且就绪。`guestd_boot_id` 每次启动随机生成，为 32 位小写十六进制字符串 |
-| `share_fence_begin` | `guestd_boot_id, tx_id: string`，`generation: uint64` | 关闭 `host_path` 准入，开始共享替换事务。成功回显三元组 |
+| `share_fence_begin` | `guestd_boot_id, tx_id: string`，`generation: uint64` | 关闭 `host_path` 准入并清空已登记的同路径映射，开始共享替换事务。成功回显三元组 |
 | `share_fence_commit` | 同 `begin`，另带 `expected_shares: [{share_name: string, host_ino?: uint64, require_new_inode?: bool, expected_btime_sec?: int64, expected_btime_nsec?: uint32}]` | 核验待决事务与实际目录，成功后开启该代次的准入并回显三元组 |
+| `sync_binds` | `guestd_boot_id, tx_id: string`、`generation: uint64`、`binds: [{share_name: string, host_path: string, read_only: bool}]` | 全量对账当前已提交代次的同路径挂载，回显三元组及 `results: [{share_name, host_path, ok: bool, error?: string}]`。空数组卸载所有受管绑定 |
 | `clipboard_set` | `text: string`（≤1 MiB） | 写入客机 X11 `CLIPBOARD`（UTF8_STRING），不回推给宿主 |
+| `clipboard_image_begin` | `transfer_id: string`、`total_bytes: uint`、`sha256: string`、`ttl_ms?: uint64` | 验证元数据并替换唯一一笔待决图片上传 |
+| `clipboard_image_chunk` | `transfer_id: string`、`data_base64: string` | 按请求顺序追加标准 Base64 解码字节 |
+| `clipboard_image_commit` | `transfer_id: string` | 核验长度及 SHA-256。确认 X11 图片选区所有权后返回 `ok: true` |
+| `clipboard_image_clear` | 无 | 清理待决上传和本进程仍持有的图片选区 |
 | `paste_text` | `text: string`（≤64 KiB） | `⌘⇧I` 中文输入：暂存原客机剪贴板 → 写入 `text` → `xdotool key --clearmodifiers ctrl+v` → 恢复原剪贴板 |
 | `ime_preedit` | `text: string`（≤64 KiB），`cursor_begin, cursor_end: uint32`，`generation: uint64` | 更新原生 IBus 预编辑及选区。空串清空预编辑 |
 | `ime_commit` | `text: string`（非空，≤64 KiB），`generation: uint64` | 清空预编辑并通过 IBus 提交到指定世代的输入上下文 |
@@ -50,7 +55,17 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 - 全部检查通过后，客机发布该代次以及每个共享实际核验通过的客机 inode。此后每次 `host_path` 准入都核对已提交 inode，直到下一次 `begin`。
 - 三元组不匹配、确认丢失、控制连接中断或实例变化时，宿主作废旧事务，重新读取实例标识和共享快照，再执行完整的 `begin`、挂载复核和 `commit`。栅栏只约束新 `host_path` 启动，已有会话及旧 `OPEN` 继续按原契约执行。
 
-### 2.3 客机 → 宿主主动事件（Event）
+### 2.3 同路径挂载与图片剪贴板
+
+- Linux 客机以 root 运行时通过 `ping.capabilities` 和 `OPENED.caps` 声明 `same_path`，每次对账还须通过挂载权限与属性核验。客机也声明 `clipboard_image`，提交时须连上 X11 并确认选区所有权。
+- `sync_binds` 只接受当前实例、已提交且仍开放的共享代次。`tx_id` 为 1 至 128 UTF-8 字节，无控制字符。请求及绑定项的未知字段均拒绝。整批最多 256 项，共享名和目标各自唯一，目标也不可互为祖先。
+- `host_path` 为规范绝对路径，仅接受 `/Users/<user>/<project>[/…]`、`/Volumes/<volume>[/…]`。禁止空组件、`.`、`..`、NUL、尾斜杠和内部备份共享名。单组件最多 255 UTF-8 字节，总长小于客机 `PATH_MAX`。例如 `/Users/example/repo` 与 `/Users/example/wt-a` 可同时映射。
+- 客机在私有、root 所有的顶层挂载内无跟链创建空目标。同名已提交共享的 inode、设备、出生时间，以及绑定的只读状态、`nosuid,nodev` 和私有传播均通过核验时才复用。失效绑定先卸载，替代挂载在离屏树或 root 私有暂存点完成加固，原子发布并回读核验。回读失败时卸载新挂载。外来挂载遮蔽时拒绝操作该目标。挂载已失效的旧工作目录需要重新进入。
+- `sync_binds.ok: true` 表示逐项结果已返回。宿主须核对回显及对应项的 `ok: true`，失败项不会登记供严格启动使用。实例、代次或整批请求校验失败，以及无法安全清掉已取消的挂载时返回顶层 `ok: false`。每次 `share_fence_begin` 都使旧同路径准入失效，新代次须提交后重新对账。
+- `clipboard_image_*` 拒绝未知字段。上传标识为 1 至 128 UTF-8 字节，无控制字符。图片总长为 1 至 3 MiB 上限内的字节数（最多 3,145,728 字节），单块解码后为 1 至 1,048,576 字节，且首块从 PNG 的 8 字节签名开始。`sha256` 为 64 个小写十六进制字符。`ttl_ms` 可取 1,000 至 60,000，默认为 30,000；分别从上传开始、图片提交到 X11 时计时。块或提交验证失败即丢弃待决上传。
+- 宿主应在收到图片提交确认后再透传粘贴按键。图片是整个客机 X11 会话内的一次性选区。读取 `TARGETS` 只返回 `TARGETS` 与 `image/png`。图片直传成功，或超过 64 KiB 的 `INCR` 成功写出零字节 `image/png` 结束块后，客机释放选区。清理命令、过期和外部选区替换也会清除图片；常规文本同步在图片仍有效时不能覆盖图片。上传数据只经内存和用于摘要的本地 stdin 管道传递。
+
+### 2.4 客机 → 宿主主动事件（Event）
 | `event` | 字段 | 触发时机 |
 |---|---|---|
 | `gui_ready` | `width, height` | X11/Openbox + Chromium 首窗映射完成 |
@@ -93,7 +108,7 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 |---|---|---|
 | `guest_home` | 无 | 降权后进入客机用户家目录，失败即拒绝 |
 | `guest_path` | `path: string` | 无 NUL 的绝对路径。降权后打开目录并对同一 fd 执行 `fchdir` |
-| `host_path` | `share_name: string`、`rel_components: [string]`、`expected_guestd_boot_id: string`、`expected_share_generation: uint64` | 实例和代次须精确匹配，且共享名在已提交表内。每个组件须是合法的单一文件名。降权后从已打开的共享根逐级使用 `openat(O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)`，对最终 fd 执行 `fchdir` |
+| `host_path` | `share_name: string`、`rel_components: [string]`、`expected_guestd_boot_id: string`、`expected_share_generation: uint64`、`same_path?: bool` | 实例和代次须精确匹配，共享名须在已提交表内，每个组件须是合法的单一文件名。`same_path` 缺省为 `false`，使用 `/mnt/share/<share_name>`。为 `true` 时要求该实例及代次已成功登记对应同路径绑定，并在 `fork` 前复核挂载根身份，否则返回 `cwd_unavailable`。两种情况下都在降权后从已打开的根逐级使用 `openat(O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)`，对最终 fd 执行 `fchdir`。同路径启动时子进程的 `getcwd()` 和 `PWD` 使用同一绝对路径 |
 
 两种路径模式都拒绝内部备份共享 `__cchouse_transfer__`。客机在 `fork` 前校验请求、能力及共享代次。已提交共享根遇到瞬态 `ENOENT` 时可在总准入截止内短退避重试，重试窗口至多 2 秒。准入检查、目录打开与启动和栅栏切换互斥。降权、严格切换目录等启动步骤通过关闭时自动释放的 CLOEXEC 状态管道确认，目录切换失败时目标程序尚未执行，且不会回退到家目录。
 

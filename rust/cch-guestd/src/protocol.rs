@@ -13,6 +13,9 @@ pub const SSH_PORT: u32 = 1026;
 pub const OPEN_URL_SOCKET: &str = "/run/cch-guestd/open-url.sock";
 pub const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE: usize = 3 * 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_CHUNK: usize = 1024 * 1024;
+pub const CLIPBOARD_IMAGE_TTL_MS: u64 = 30_000;
 pub const MAX_PASTE: usize = 64 * 1024;
 pub const MAX_URL: usize = 16 * 1024;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -88,7 +91,56 @@ pub enum Operation {
         generation: u64,
         expected_shares: Vec<ExpectedShare>,
     },
+    SyncBinds(SyncBinds),
+    ClipboardImageBegin(ClipboardImageBegin),
+    ClipboardImageChunk(ClipboardImageChunk),
+    ClipboardImageCommit(ClipboardImageCommit),
+    ClipboardImageClear(ClipboardImageClear),
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncBinds {
+    pub guestd_boot_id: String,
+    #[serde(deserialize_with = "tx_id")]
+    pub tx_id: String,
+    pub generation: u64,
+    pub binds: Vec<BindSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindSpec {
+    pub share_name: String,
+    pub host_path: String,
+    pub read_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardImageBegin {
+    pub transfer_id: String,
+    pub total_bytes: usize,
+    pub sha256: String,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardImageChunk {
+    pub transfer_id: String,
+    pub data_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardImageCommit {
+    pub transfer_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardImageClear {}
 
 /// One user share the host expects at `/mnt/share/<share_name>` after a fence commit.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -108,12 +160,37 @@ pub struct ExpectedShare {
 
 fn tx_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let tx = String::deserialize(deserializer)?;
-    if tx.is_empty() || tx.len() > 128 || tx.chars().any(char::is_control) {
+    if !valid_transfer_id(&tx) {
         return Err(serde::de::Error::custom(
             "tx_id must be 1..=128 printable bytes",
         ));
     }
     Ok(tx)
+}
+
+fn valid_transfer_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !id.chars().any(char::is_control)
+}
+
+impl ClipboardImageBegin {
+    pub fn ttl(&self) -> u64 {
+        self.ttl_ms.unwrap_or(CLIPBOARD_IMAGE_TTL_MS)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if !valid_transfer_id(&self.transfer_id)
+            || !(1..=MAX_CLIPBOARD_IMAGE).contains(&self.total_bytes)
+            || !(1_000..=60_000).contains(&self.ttl())
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid("invalid clipboard image metadata"));
+        }
+        Ok(())
+    }
 }
 
 fn pause_ttl<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
@@ -154,6 +231,7 @@ impl Operation {
             Operation::ShareFenceCommit {
                 expected_shares, ..
             } => validate_expected_shares(expected_shares),
+            Operation::ClipboardImageBegin(request) => request.validate(),
             _ => Ok(()),
         }
     }
@@ -395,6 +473,8 @@ pub enum CwdSpec {
         rel_components: Vec<String>,
         expected_guestd_boot_id: String,
         expected_share_generation: u64,
+        #[serde(default)]
+        same_path: bool,
     },
 }
 
@@ -904,6 +984,73 @@ mod tests {
 
     const CAPS: [&str; 5] = BASE_CAPS;
 
+    #[test]
+    fn stage_two_control_operations_accept_only_their_documented_fields() {
+        let cases = [
+            json!({"op":"sync_binds","guestd_boot_id":"boot","tx_id":"tx","generation":1,
+                "binds":[{"share_name":"repo","host_path":"/Users/example/repo","read_only":true}]}),
+            json!({"op":"clipboard_image_begin","transfer_id":"png","total_bytes":8,"sha256":"0".repeat(64)}),
+            json!({"op":"clipboard_image_chunk","transfer_id":"png","data_base64":"iVBORw0KGgo="}),
+            json!({"op":"clipboard_image_commit","transfer_id":"png"}),
+            json!({"op":"clipboard_image_clear"}),
+        ];
+        for mut message in cases {
+            message["id"] = json!("control");
+            let request: Request = serde_json::from_value(message.clone()).unwrap();
+            request.operation.validate().unwrap();
+            message["unexpected"] = json!(true);
+            assert!(serde_json::from_value::<Request>(message).is_err());
+        }
+    }
+
+    #[test]
+    fn open2_accepts_an_explicit_same_path_request() {
+        assert!(
+            check(&open2(json!({"cwd": {
+                "kind": "host_path", "share_name": "repo", "rel_components": [],
+                "expected_guestd_boot_id": "boot", "expected_share_generation": 1,
+                "same_path": true
+            }})))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn clipboard_image_begin_validates_size_digest_id_and_ttl() {
+        let good = json!({
+            "id": "request", "op": "clipboard_image_begin", "transfer_id": "png",
+            "total_bytes": MAX_CLIPBOARD_IMAGE, "sha256": "a".repeat(64), "ttl_ms": 60_000,
+        });
+        for (key, value) in [
+            ("total_bytes", json!(0)),
+            ("total_bytes", json!(MAX_CLIPBOARD_IMAGE + 1)),
+            ("sha256", json!("A".repeat(64))),
+            ("sha256", json!("a".repeat(63))),
+            ("transfer_id", json!("")),
+            ("transfer_id", json!("x".repeat(129))),
+            ("transfer_id", json!("png\n")),
+            ("ttl_ms", json!(999)),
+            ("ttl_ms", json!(60_001)),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(
+                serde_json::from_value::<Request>(bad)
+                    .unwrap()
+                    .operation
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(
+            serde_json::from_value::<Request>(good)
+                .unwrap()
+                .operation
+                .validate()
+                .is_ok()
+        );
+    }
+
     fn open2(extra: Value) -> Value {
         let mut base = json!({
             "cols": 80, "rows": 24, "cmd": ["claude", "-p", "hi"], "tty": false,
@@ -951,6 +1098,7 @@ mod tests {
             open.cwd,
             CwdSpec::HostPath {
                 expected_share_generation: 7,
+                same_path: false,
                 ..
             }
         ));
