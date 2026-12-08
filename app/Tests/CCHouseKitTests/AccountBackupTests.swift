@@ -202,7 +202,7 @@ final class AccountBackupTests: XCTestCase {
             buildString
         }
 
-        func attachTransferShare(_ dir: URL?, readOnly: Bool) {
+        func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws {
             currentShareDir = dir
             attachedShares.append((dir, readOnly))
         }

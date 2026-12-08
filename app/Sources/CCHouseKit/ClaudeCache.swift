@@ -121,14 +121,7 @@ private enum ClaudeCacheError: LocalizedError {
     }
 }
 
-private struct ClaudeArtifact: Codable, Equatable, Sendable {
-    let checksum: String
-    let size: Int64
-
-    var isValid: Bool {
-        size > 0 && checksum.range(of: #"\A[0-9A-Fa-f]{64}\z"#, options: .regularExpression) != nil
-    }
-}
+private typealias ClaudeArtifact = ClaudeCacheReceipt
 
 private struct ClaudeManifest: Decodable {
     static let maxCompressedBytes: Int64 = 512 << 20
@@ -199,9 +192,7 @@ enum ClaudeCacheStorage {
     }
 
     fileprivate static func receipt(for version: String, in paths: CCHPaths) -> ClaudeArtifact? {
-        guard let data = readSmallFile(directory(for: version, in: paths).appendingPathComponent("manifest.json"), max: 1024),
-              let receipt = try? JSONDecoder().decode(ClaudeArtifact.self, from: data), receipt.isValid else { return nil }
-        return receipt
+        ClaudeCacheVerification.receipt(for: version, in: paths)
     }
 
     static func current(in paths: CCHPaths) -> String? {
@@ -223,23 +214,6 @@ enum ClaudeCacheStorage {
               let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0,
               fm.isExecutableFile(atPath: binary.path) else { return nil }
         return size
-    }
-
-    fileprivate static func matches(_ artifact: ClaudeArtifact, version: String, in paths: CCHPaths) throws -> Bool {
-        guard binarySize(for: version, in: paths) == artifact.size else { return false }
-        let url = directory(for: version, in: paths).appendingPathComponent("claude")
-        let input = try FileHandle(forReadingFrom: url)
-        defer { try? input.close() }
-        var digest = ClaudeDigest(expected: artifact)
-        do {
-            try ClaudeCacheInstaller.readChunks(input) { try digest.consume($0) }
-            try digest.verify()
-            return true
-        } catch ClaudeCacheError.invalidChecksum {
-            return false
-        } catch ClaudeCacheError.invalidSize {
-            return false
-        }
     }
 
     fileprivate static func publish(_ staged: URL, artifact: ClaudeArtifact, version: String, in paths: CCHPaths) throws {
@@ -266,7 +240,7 @@ enum ClaudeCacheStorage {
         if preservingNewerVersion, let previous {
             if numericVersion(version).lexicographicallyPrecedes(numericVersion(previous)) { return }
             if previous == version, receipt(for: version, in: paths) == artifact,
-               try matches(artifact, version: version, in: paths) { return }
+               ClaudeCacheVerification.matches(artifact, version: version, in: paths) { return }
         }
         let destination = directory(for: version, in: paths)
         let existing = attributes(destination)
@@ -395,7 +369,7 @@ private enum ClaudeCacheInstaller {
         let installed = ClaudeCacheStorage.current(in: paths)
         let receipt = installed.flatMap { ClaudeCacheStorage.receipt(for: $0, in: paths) }
         if !forceCheck, let installed, let receipt,
-           try ClaudeCacheStorage.matches(receipt, version: installed, in: paths) { return }
+           ClaudeCacheVerification.matches(receipt, version: installed, in: paths) { return }
 
         let session = URLSession(configuration: configuration, delegate: ClaudeHTTPSDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -404,7 +378,7 @@ private enum ClaudeCacheInstaller {
         guard let version = String(data: latest, encoding: .utf8)?.trimmingCharacters(in: .newlines),
               ClaudeCacheStorage.validVersion(version) else { throw ClaudeCacheError.invalidVersion }
         if forceCheck, installed == version, let receipt,
-           try ClaudeCacheStorage.matches(receipt, version: version, in: paths) { return }
+           ClaudeCacheVerification.matches(receipt, version: version, in: paths) { return }
 
         let release = releases.appendingPathComponent(version, isDirectory: true)
         let rawManifest = try await metadata(at: release.appendingPathComponent("manifest.json"), session: session)
@@ -412,7 +386,7 @@ private enum ClaudeCacheInstaller {
             throw ClaudeCacheError.invalidManifest
         }
         if installed == version, receipt != raw,
-           try ClaudeCacheStorage.matches(raw, version: version, in: paths) { return }
+           ClaudeCacheVerification.matches(raw, version: version, in: paths) { return }
 
         let fm = FileManager.default
         let workspace = paths.claudeCacheDir.appendingPathComponent(".install-\(UUID().uuidString)", isDirectory: true)

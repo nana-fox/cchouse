@@ -35,14 +35,15 @@ enum VMFactory {
     struct Built {
         var config: VZVirtualMachineConfiguration
         var rejected: Rejected
-        var pins: [PinnedFolder]
+        var namedPins: [String: PinnedFolder]
     }
 
     /// One share for VZ plus its pins (see `share(for:dataRoot:)`).
     struct Share {
         var share: VZMultipleDirectoryShare
         var rejected: Rejected
-        var pins: [PinnedFolder]
+        var namedPins: [String: PinnedFolder]
+        var pins: [PinnedFolder] { Array(namedPins.values) }
     }
 
     static func make(_ i: Inputs) throws -> Built {
@@ -143,7 +144,7 @@ enum VMFactory {
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
-        return Built(config: c, rejected: folders.rejected, pins: folders.pins)
+        return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins)
     }
 
     /// Defense in depth: exactly one NIC, no console devices. `fixed_node` / `offline` must have the
@@ -179,18 +180,21 @@ enum VMFactory {
                       extra: [String: VZSharedDirectory] = [:]) -> Share {
         var dirs = extra
         var rejected: Rejected = []
-        var pins: [PinnedFolder] = []
+        var pins: [String: PinnedFolder] = [:]
         for f in folders {
             do {
+                guard AttachCwd.validComponent(f.shareName), !AttachCwd.containsReservedShare(f.hostPath) else {
+                    throw RuntimeError("共享目录使用了保留名称")
+                }
                 let pin = try FolderPolicy.pin(f, dataRoot: dataRoot)
                 dirs[f.shareName] = VZSharedDirectory(url: URL(fileURLWithPath: pin.path, isDirectory: true), readOnly: f.readOnly)
-                pins.append(pin)
+                pins[f.shareName] = pin
             } catch FolderCheckError.missing {
                 continue // folder temporarily gone (unmounted volume): just not shared
             } catch {
                 rejected.append((f, "\(error)"))
             }
         }
-        return Share(share: VZMultipleDirectoryShare(directories: dirs), rejected: rejected, pins: pins)
+        return Share(share: VZMultipleDirectoryShare(directories: dirs), rejected: rejected, namedPins: pins)
     }
 }

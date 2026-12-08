@@ -4,6 +4,65 @@ import Foundation
 /// The question itself is asked in the user's terminal by `cch` (「共享当前目录？[Y/n]」): the app never
 /// pops a window for it. Credential, home and data directories are never offered from the CLI.
 public enum AttachCwd {
+    public static let reservedShare = "__cchouse_transfer__"
+
+    public static func containsReservedShare(_ path: String) -> Bool {
+        path.utf8.split(separator: 0x2F).contains { $0.elementsEqual(reservedShare.utf8) }
+    }
+
+    public static func validAbsolutePath(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.utf8.contains(0) && !containsReservedShare(path)
+    }
+
+    public static func validComponent(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && name != reservedShare &&
+            name.utf8.count <= 255 && !name.utf8.contains(0) && !name.utf8.contains(0x2F)
+    }
+
+    public enum StrictOutcome: Equatable, Sendable {
+        case home(notice: String?)
+        case guestPath(String)
+        case mounted(name: String, components: [String], displayPath: String, root: FolderSnapshot)
+        case ask(FolderSnapshot)
+        case share(FolderSnapshot)
+        case unavailable
+        case changed
+    }
+
+    public static func strict(_ cwd: AttachV2.Cwd, share: AttachShare, tty: Bool,
+                              folders: [AccountConfig.SharedFolder], home: String = NSHomeDirectory(),
+                              dataRoot: String) -> StrictOutcome {
+        switch cwd {
+        case .guestHome: return .home(notice: nil)
+        case .guestPath(let path): return validAbsolutePath(path) ? .guestPath(path) : .unavailable
+        case .host(let path):
+            guard validAbsolutePath(path) else { return .unavailable }
+            if share == .skip && tty { return .home(notice: skippedNotice) }
+            guard let snap = try? FolderPolicy.inspect(path), validAbsolutePath(snap.realPath),
+                  FolderPolicy.isReadableDirectory(snap),
+                  FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot) == nil else { return .unavailable }
+            let candidates = folders.compactMap { folder -> (AccountConfig.SharedFolder, [String])? in
+                guard let parts = FolderPolicy.relativeComponents(of: snap.realPath, in: folder.hostPath),
+                      let verified = try? FolderPolicy.verify(folder, home: home, dataRoot: dataRoot),
+                      verified.utf8.elementsEqual(folder.hostPath.utf8) else { return nil }
+                return (folder, parts)
+            }
+            if let (folder, parts) = candidates.min(by: {
+                $0.1.count == $1.1.count ? $0.0.guestMount < $1.0.guestMount : $0.1.count < $1.1.count
+            }) {
+                guard validComponent(folder.shareName), parts.allSatisfy(validComponent),
+                      let identity = folder.identity else { return .unavailable }
+                let display = ([folder.guestMount] + parts).joined(separator: "/")
+                return .mounted(name: folder.shareName, components: parts, displayPath: display,
+                                root: FolderSnapshot(realPath: folder.hostPath, identity: identity))
+            }
+            if case .allow(let identity) = share, tty {
+                return identity == snap.identity ? .share(snap) : .changed
+            }
+            return .ask(snap)
+        }
+    }
+
     public enum Outcome: Equatable, Sendable {
         /// Start in this guest directory (already shared, or a guest path).
         case guest(String)
@@ -15,6 +74,7 @@ public enum AttachCwd {
         case share(FolderSnapshot)
         /// The directory changed between the question and the answer: nothing is shared.
         case refuse(String)
+        case unavailable
     }
 
     public static let skippedNotice = "当前目录未共享，已在账号环境的家目录（~）运行。之后可在 cchouse 的「项目文件夹」里添加。"
@@ -25,6 +85,7 @@ public enum AttachCwd {
     public static func resolve(_ cwd: String?, share: AttachShare, folders: [AccountConfig.SharedFolder], shareRoot: String,
                                home: String = NSHomeDirectory(), dataRoot: String = FolderPolicy.defaultDataRoot,
                                inspect: (String) throws -> FolderSnapshot = FolderPolicy.inspect) -> Outcome {
+        if let cwd, containsReservedShare(cwd) { return .unavailable }
         if share == .skip { return .home(notice: skippedNotice) }
         guard let cwd, !cwd.isEmpty else { return .home(notice: nil) }
         if cwd == FolderPolicy.guestRoot || cwd.hasPrefix(FolderPolicy.guestRoot + "/") || cwd.hasPrefix("/home/") {
@@ -34,6 +95,7 @@ public enum AttachCwd {
         do { snap = try inspect(cwd) } catch {
             return .home(notice: "当前目录无法共享（\(error)），已在账号环境的家目录（~）运行。")
         }
+        if containsReservedShare(snap.realPath) { return .unavailable }
         var warning = FolderPolicy.warning(for: snap, home: home, dataRoot: dataRoot)
         if warning?.isBlocking != true {
             let verified: [(hostPath: String, guestMount: String)] = folders.compactMap { f in
@@ -43,7 +105,9 @@ public enum AttachCwd {
                 }
                 return (canonical, f.guestMount)
             }
-            if let g = FolderPolicy.guestPath(forResolvedHost: snap.realPath, folders: verified) { return .guest(g) }
+            if let g = FolderPolicy.guestPath(forResolvedHost: snap.realPath, folders: verified) {
+                return containsReservedShare(g) ? .unavailable : .guest(g)
+            }
         }
         if warning == .dataDirectory, FolderPolicy.isHomeOrAncestor(snap, home: home) {
             // `~` (or above it) also contains the data directory; the home wording is the useful one

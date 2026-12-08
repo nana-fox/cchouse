@@ -19,6 +19,10 @@ public enum Command: Equatable {
     用法：
       cch <账号> [-- 命令 参数…]   打开该账号的终端（未开机会自动开机），在当前目录运行
       cch claude [参数…]           在默认账号里运行 claude（参数与退出码原样透传）
+      cch-claude [参数…]           直接运行 claude，可用 CCH_ACCOUNT 按次选号
+
+    会话选项放在子命令前：-t 强制终端，-T 强制管道，--stdin=pipe 或 --stdin=null，
+    --guest-cwd <客机目录>，--require-cgroup-reap。CCH_TTY=0 或 1 可设置默认模式。
 
     当前目录还没共享给该账号时，cch 会先问「共享当前目录？[Y/n]」：选 Y 记住并进入，
     选 n 则在账号环境的家目录（~）运行。家目录本身与存放密钥的目录不会从终端共享。
@@ -34,12 +38,13 @@ public enum Command: Equatable {
     """
 
     public enum ParseError: Error, Equatable, CustomStringConvertible {
-        case missingAccount(String), badAccount(String), unexpected(String)
+        case missingAccount(String), badAccount(String), unexpected(String), invalidOption(String)
         public var description: String {
             switch self {
             case .missingAccount(let c): return "cch \(c) 需要账号名"
             case .badAccount(let a): return "无效的账号名：\(a)（小写字母、数字或 -，最多 32 位）"
             case .unexpected(let a): return "多余的参数：\(a)"
+            case .invalidOption(let m): return m
             }
         }
     }
@@ -68,8 +73,7 @@ public enum Command: Equatable {
             guard let id = AccountID(raw) else { return .failure(.badAccount(raw)) }
             return rest.count > 1 ? .failure(.unexpected(rest[1])) : .success(.use(id))
         case "claude":
-            // Everything after `claude` is claude's (an optional leading `--` is dropped).
-            return .success(.claude(rest.first == "--" ? Array(rest.dropFirst()) : rest))
+            return .success(.claude(rest))
         default: return attach(args, cmd: "attach")
         }
     }

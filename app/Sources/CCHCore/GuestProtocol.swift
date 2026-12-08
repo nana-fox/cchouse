@@ -31,6 +31,28 @@ public struct GuestIMEState: Equatable, Sendable {
 
 /// vsock 1024 NDJSON control channel (guest-vsock.md §2).
 public enum GuestProtocol {
+    public struct ExpectedShare: Codable, Equatable, Sendable {
+        public let shareName: String
+        public let hostInode: UInt64?
+        public let requireNewInode: Bool
+        public let expectedBirthSeconds: Int64?
+        public let expectedBirthNanoseconds: UInt32?
+
+        public init(shareName: String, hostInode: UInt64? = nil, requireNewInode: Bool,
+                    expectedBirthSeconds: Int64? = nil, expectedBirthNanoseconds: UInt32? = nil) {
+            self.shareName = shareName
+            self.hostInode = hostInode
+            self.requireNewInode = requireNewInode
+            self.expectedBirthSeconds = expectedBirthSeconds
+            self.expectedBirthNanoseconds = expectedBirthNanoseconds
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case shareName = "share_name", hostInode = "host_ino", requireNewInode = "require_new_inode"
+            case expectedBirthSeconds = "expected_btime_sec", expectedBirthNanoseconds = "expected_btime_nsec"
+        }
+    }
+
     public static let maxLine = 2 * 1024 * 1024
     public static let clipboardMax = 1024 * 1024
     public static let pasteMax = 64 * 1024
@@ -53,6 +75,8 @@ public enum GuestProtocol {
         case pasteText(String)
         case openURL(String)
         case dropCaches
+        case shareFenceBegin(guestdBootID: String, txID: String, generation: UInt64)
+        case shareFenceCommit(guestdBootID: String, txID: String, generation: UInt64, expectedShares: [ExpectedShare])
         case claudeStatus
         /// Smooth scroll via guestd uinput (M2a). Units are `REL_WHEEL_HI_RES`/`REL_HWHEEL_HI_RES`:
         /// 120 = one wheel detent; `dy > 0` scrolls up (content moves down), `dx > 0` scrolls right.
@@ -82,6 +106,8 @@ public enum GuestProtocol {
             case .pasteText: return "paste_text"
             case .openURL: return "open_url"
             case .dropCaches: return "drop_caches"
+            case .shareFenceBegin: return "share_fence_begin"
+            case .shareFenceCommit: return "share_fence_commit"
             case .claudeStatus: return "claude_status"
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
@@ -119,6 +145,20 @@ public enum GuestProtocol {
             case .imeReset(let g) where g == 0: return "输入焦点无效"
             case .chromiumPause(let ttl) where ttl < 10 || ttl > 900: return "浏览器暂停租约时间必须在 10 到 900 秒之间"
             case .chromiumResume(let token) where token.isEmpty || token.utf8.count > 128: return "浏览器恢复令牌无效"
+            case .shareFenceBegin(let boot, let tx, _), .shareFenceCommit(let boot, let tx, _, _):
+                guard !boot.isEmpty, (1...128).contains(tx.utf8.count),
+                      !tx.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+                    return "共享栅栏事务无效"
+                }
+                if case .shareFenceCommit(_, _, _, let shares) = self {
+                    let names = Set(shares.map(\.shareName))
+                    guard names.count == shares.count, names.count <= 256, names.allSatisfy(AttachCwd.validComponent),
+                          shares.allSatisfy({
+                              ($0.expectedBirthSeconds == nil) == ($0.expectedBirthNanoseconds == nil) &&
+                                  ($0.expectedBirthNanoseconds ?? 0) < 1_000_000_000
+                          }) else { return "共享栅栏目录清单无效" }
+                }
+                return nil
             default: return nil
             }
         }
@@ -142,6 +182,13 @@ public enum GuestProtocol {
             case .imeReset(let g): obj["generation"] = g
             case .chromiumPause(let ttl): obj["ttl_secs"] = ttl
             case .chromiumResume(let token): obj["lease_token"] = token
+            case .shareFenceBegin(let boot, let tx, let generation), .shareFenceCommit(let boot, let tx, let generation, _):
+                obj["guestd_boot_id"] = boot
+                obj["tx_id"] = tx
+                obj["generation"] = generation
+                if case .shareFenceCommit(_, _, _, let shares) = self {
+                    obj["expected_shares"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(shares))
+                }
             default: break
             }
             var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
@@ -166,7 +213,8 @@ public enum GuestProtocol {
     public static func decode(line: Data) -> Message? {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
         if let id = obj["id"] as? String {
-            return .response(id: id, ok: obj["ok"] as? Bool ?? false, body: obj.mapValues(SendableJSON.init))
+            let body = obj.mapValues(SendableJSON.init)
+            return .response(id: id, ok: body["ok"]?.bool == true, body: body)
         }
         guard let name = obj["event"] as? String else { return nil }
         switch name {
@@ -210,20 +258,38 @@ public enum GuestProtocol {
 
 /// Minimal Sendable JSON value for response bodies.
 public enum SendableJSON: Equatable, Sendable {
-    case string(String), number(Double), bool(Bool), null, other
+    case string(String), number(Double), unsigned(UInt64), bool(Bool), array([SendableJSON]), null, other
 
     public init(_ any: Any) {
         switch any {
         case let n as NSNumber:
-            self = CFGetTypeID(n) == CFBooleanGetTypeID() ? .bool(n.boolValue) : .number(n.doubleValue)
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { self = .bool(n.boolValue) }
+            else if !["d", "f"].contains(String(cString: n.objCType)), let u = UInt64(n.stringValue) { self = .unsigned(u) }
+            else { self = .number(n.doubleValue) }
         case let s as String: self = .string(s)
+        case let a as [Any]: self = .array(a.map(Self.init))
         case is NSNull: self = .null
         default: self = .other
         }
     }
 
     public var string: String? { if case .string(let s) = self { return s }; return nil }
-    public var double: Double? { if case .number(let d) = self { return d }; return nil }
+    public var double: Double? {
+        switch self {
+        case .number(let d): return d
+        case .unsigned(let u): return Double(u)
+        default: return nil
+        }
+    }
+    public var uint64: UInt64? {
+        if case .unsigned(let u) = self { return u }
+        return nil
+    }
+    public var strings: [String]? {
+        guard case .array(let array) = self else { return nil }
+        let strings = array.compactMap(\.string)
+        return strings.count == array.count ? strings : nil
+    }
     public var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
 }
 

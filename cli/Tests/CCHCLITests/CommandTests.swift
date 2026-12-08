@@ -4,6 +4,51 @@ import Darwin
 import XCTest
 
 final class CommandTests: XCTestCase {
+    func testInvocationPreservesAliasAndClaudeArguments() throws {
+        let env = ["CCH_ACCOUNT": "chosen", "CCH_TTY": "0", "CLAUDE_CODE_ENTRYPOINT": "sdk", "DISALLOWED": "marker",
+                   "MAX_THIN\u{212A}ING_TOKENS": "non-ASCII key"]
+        let alias = try Command.Invocation(argv: ["/bin/cch-claude", "-t", "--", "-T"], environment: env,
+                                           stdinIsTTY: true, stdoutIsTTY: true)
+        let session = try XCTUnwrap(alias.session(cols: 80, rows: 24, hostCwd: "/repo"))
+        XCTAssertEqual(alias.command, .claude(["-t", "--", "-T"]))
+        XCTAssertEqual(alias.accountOverride, AccountID("chosen"))
+        XCTAssertEqual(session.exec, ["claude", "-t", "--", "-T"])
+        XCTAssertFalse(session.tty)
+        XCTAssertEqual(session.stdin, .null)
+        XCTAssertEqual(Set(session.env.keys), ["CLAUDE_CODE_ENTRYPOINT"])
+        XCTAssertTrue(session.env["CLAUDE_CODE_ENTRYPOINT"] == "sdk")
+        let forced = try Command.Invocation(argv: ["cch", "-t", "claude", "-T"], environment: env,
+                                             stdinIsTTY: true, stdoutIsTTY: false)
+        XCTAssertTrue(forced.session(cols: 80, rows: 24, hostCwd: "/repo")?.tty == true)
+        XCTAssertEqual(forced.command, .claude(["-T"]))
+    }
+
+    func testPipeDefaultsAndTopLevelOptions() throws {
+        func session(_ args: [String], stdin: Bool, stdout: Bool) throws -> AttachV2 {
+            let invocation = try Command.Invocation(argv: ["cch"] + args, environment: [:], stdinIsTTY: stdin, stdoutIsTTY: stdout)
+            return try XCTUnwrap(invocation.session(cols: 80, rows: 24, hostCwd: "/repo"))
+        }
+        XCTAssertEqual(try session(["claude", "-p", "hi"], stdin: true, stdout: false).stdin, .null)
+        XCTAssertEqual(try session(["-T", "claude", "-p", "hi"], stdin: true, stdout: true).stdin, .null)
+        XCTAssertEqual(try session(["claude", "-p", "hi"], stdin: false, stdout: true).stdin, .pipe)
+        XCTAssertTrue(try session(["fixture"], stdin: false, stdout: false).tty)
+        XCTAssertThrowsError(try session(["-T", "fixture"], stdin: true, stdout: true))
+        let options = try session(["-T", "--stdin=pipe", "--guest-cwd", "/work", "--require-cgroup-reap", "attach",
+                                   "fixture", "--", "cat", "-t"], stdin: true, stdout: true)
+        XCTAssertEqual(options.stdin, .pipe)
+        XCTAssertEqual(options.cwd, .guestPath("/work"))
+        XCTAssertEqual(options.exec, ["cat", "-t"])
+        XCTAssertEqual(options.requiredCaps, [AttachV2.requireCgroupReap])
+    }
+
+    func testInvalidHostEnvironmentFailsWithoutEcho() {
+        for env in [["CCH_TTY": "sensitive-marker"], ["CCH_ACCOUNT": "sensitive-marker/invalid"]] {
+            XCTAssertThrowsError(try Command.Invocation(argv: ["cch", "claude"], environment: env,
+                                                        stdinIsTTY: true, stdoutIsTTY: true)) {
+                XCTAssertFalse(String(describing: $0).contains("sensitive-marker"))
+            }
+        }
+    }
     func id(_ s: String) -> AccountID { AccountID(s)! }
 
     func testParse() {
@@ -43,7 +88,7 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Command.parse(["use", "a", "b"]), .failure(.unexpected("b")))
         XCTAssertEqual(try Command.parse(["claude"]).get(), .claude([]))
         XCTAssertEqual(try Command.parse(["claude", "-c", "--model", "x"]).get(), .claude(["-c", "--model", "x"]))
-        XCTAssertEqual(try Command.parse(["claude", "--", "--help"]).get(), .claude(["--help"]))
+        XCTAssertEqual(try Command.parse(["claude", "--", "--help"]).get(), .claude(["--", "--help"]))
         // Accounts literally named `use` / `claude` stay reachable through `attach`.
         XCTAssertEqual(try Command.parse(["attach", "claude"]).get(), .attach(id("claude"), exec: []))
 

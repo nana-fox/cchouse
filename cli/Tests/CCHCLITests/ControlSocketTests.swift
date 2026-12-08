@@ -1,5 +1,6 @@
 import CCHCLI
 import CCHCore
+import CryptoKit
 import Darwin
 import XCTest
 
@@ -51,7 +52,7 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
-    func testAttachForwardsPipedEOFToGuestPTY() throws {
+    func testAttachForwardsCreditLimitedInputAndOneExplicitEOF() throws {
         try withSocketRoot { root in
             let paths = CCHPaths(root: root)
             try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: true)
@@ -88,26 +89,405 @@ final class ControlSocketTests: XCTestCase {
 
             var request = Data()
             while let byte = IO.read(peer, max: 1), byte != Data([0x0A]) { request.append(byte) }
-            guard case .attach(let account, _, _, _, let exec, _) = try ControlRequest.parse(request).get() else {
-                return XCTFail("Expected attach request")
+            guard case .attachV2(let account, let session) = try ControlRequest.parse(request).get() else {
+                return XCTFail("Expected attach_v2 request")
             }
             XCTAssertEqual(account.rawValue, "fixture")
-            XCTAssertEqual(exec, ["cat"])
-            XCTAssertTrue(IO.writeAll(peer, ControlResponse.ok([:])))
+            XCTAssertEqual(session.exec, ["cat"])
+            XCTAssertFalse(session.tty)
+            XCTAssertEqual(session.stdin, .pipe)
+            let caps = AttachV2.baseCaps + ["share_fence"]
+            XCTAssertTrue(IO.writeAll(peer, ControlResponse.ok(["mode": "pipe", "caps": caps, "cgroup_reap": false])
+                                      + PTYFrame(.window, Data(#"{"bytes":2}"#.utf8)).encoded()))
 
             var decoder = PTYFrameDecoder()
             var received = Data()
-            while received.count < input.count + 2, let chunk = IO.read(peer) {
+            var ended = false
+            while !ended, let chunk = IO.read(peer) {
                 for frame in try decoder.feed(chunk) {
-                    XCTAssertEqual(frame.kind, .data)
-                    received.append(frame.payload)
+                    if received.isEmpty {
+                        XCTAssertEqual(frame.kind, .data)
+                        XCTAssertEqual(frame.payload.count, 2)
+                        var noCredit = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+                        XCTAssertEqual(poll(&noCredit, 1, 50), 0)
+                        XCTAssertTrue(IO.writeAll(peer, PTYFrame(.window, Data(#"{"bytes":262142}"#.utf8)).encoded()))
+                    }
+                    if frame.kind == .stdinEOF {
+                        XCTAssertTrue(frame.payload.isEmpty)
+                        XCTAssertFalse(ended)
+                        ended = true
+                    } else {
+                        XCTAssertEqual(frame.kind, .data)
+                        received.append(frame.payload)
+                    }
                 }
             }
-            XCTAssertEqual(received, input + Data([0x04, 0x04]), "PTY DATA bytes: \(Array(received))")
+            XCTAssertTrue(ended)
+            XCTAssertEqual(received, input)
             XCTAssertTrue(IO.writeAll(peer, PTYFrame(.exit, Data("{\"code\":7}".utf8)).encoded()))
             wait(for: [exited], timeout: 5)
             if !process.isRunning { XCTAssertEqual(process.terminationStatus, 7) }
         }
+    }
+
+    func testOldAppAndUnsharedNonInteractiveFailWithoutRetryOrStateWrite() throws {
+        for (error, expected) in [(ControlResponse.error("unknown cmd attach_v2", code: "bad_request"), 125),
+                                  (ControlResponse.error("unshared", code: "folder_unshared",
+                                    extra: ["folder_path": "/repo", "share_token": "1:2"]), 3)] {
+            try withSocketRoot { root in
+                let paths = CCHPaths(root: root)
+                try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+                let state = Data(#"{"default_account":"another"}"#.utf8)
+                try state.write(to: paths.stateFile)
+                let listener = try bindSocket(paths.controlSocket.path)
+                defer { close(listener) }
+                XCTAssertEqual(listen(listener, 2), 0)
+                let p = process(root, ["claude", "-p", "hi"], environment: ["CCH_ACCOUNT": "chosen", "LANG": "C"])
+                let ended = observe(p)
+                try p.run()
+                defer { killIfRunning(p) }
+                let peer = try acceptPeer(listener)
+                defer { close(peer) }
+                guard case .attachV2(let account, let session) = try receiveRequest(peer) else {
+                    return XCTFail("Expected direct attach to the chosen account")
+                }
+                XCTAssertEqual(account.rawValue, "chosen")
+                XCTAssertEqual(session.env, ["LANG": "C"])
+                XCTAssertTrue(IO.writeAll(peer, error))
+                wait(for: [ended], timeout: 3)
+                if !p.isRunning { XCTAssertEqual(p.terminationStatus, Int32(expected)) }
+                var ready = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                XCTAssertEqual(poll(&ready, 1, 25), 0)
+                XCTAssertEqual(try Data(contentsOf: paths.stateFile), state)
+            }
+        }
+    }
+
+    func testVersionWithoutAppVerifiesCacheAndInvokesAlias() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            let version = "2.1.334"
+            let dir = paths.claudeVersionsDir.appendingPathComponent(version)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data((version + "\n").utf8).write(to: paths.claudeCurrentFile)
+            let binary = dir.appendingPathComponent("claude")
+            let receipt = dir.appendingPathComponent("manifest.json")
+            let payload = Data([0, 1, 2])
+            let checksum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            try payload.write(to: binary)
+            try JSONEncoder().encode(ClaudeCacheReceipt(checksum: checksum, size: 3)).write(to: receipt)
+            let alias = root.appendingPathComponent("cch-claude")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: executable)
+            for step in 0...2 {
+                if step == 1 { try Data([0, 1, 3]).write(to: binary) }
+                if step == 2 {
+                    try payload.write(to: binary)
+                    try FileManager.default.removeItem(at: receipt)
+                }
+                let p = process(root, step == 1 ? ["claude", "--version"] : ["-v"])
+                if step != 1 { p.executableURL = alias }
+                let out = Pipe()
+                p.standardOutput = out
+                let ended = observe(p)
+                try p.run()
+                defer { killIfRunning(p) }
+                wait(for: [ended], timeout: 3)
+                if !p.isRunning {
+                    XCTAssertEqual(p.terminationStatus, step == 0 ? 0 : 125)
+                    XCTAssertEqual(out.fileHandleForReading.readDataToEndOfFile(),
+                                   step == 0 ? Data("\(version) (Claude Code)\n".utf8) : Data())
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.stateFile.path))
+        }
+    }
+
+    func testVersionProbeExecutesOnlyForRunningChosenAccount() throws {
+        for accountExists in [true, false] {
+            try withSocketRoot { root in
+                let paths = CCHPaths(root: root)
+                try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+                let listener = try bindSocket(paths.controlSocket.path)
+                defer { close(listener) }
+                XCTAssertEqual(listen(listener, 2), 0)
+                let p = process(root, ["claude", "--version"], environment: ["CCH_ACCOUNT": "chosen"])
+                let output = Pipe()
+                p.standardOutput = output
+                let ended = observe(p)
+                try p.run()
+                defer { killIfRunning(p) }
+                let query = try acceptPeer(listener)
+                XCTAssertEqual(try receiveRequest(query), .list)
+                let accounts = accountExists ? [AccountSummary(id: "chosen", displayName: "fixture", state: .pausedDisconnected)] : []
+                XCTAssertTrue(IO.writeAll(query, ControlResponse.list(accounts)))
+                close(query)
+                let guestVersion = Data("99.1.2 (Claude Code)\n".utf8)
+                if accountExists {
+                    let peer = try acceptPeer(listener)
+                    defer { close(peer) }
+                    guard case .attachV2(let id, let session) = try receiveRequest(peer) else { return XCTFail("Missing version attach") }
+                    XCTAssertEqual(id.rawValue, "chosen")
+                    XCTAssertEqual(session.cwd, .guestHome)
+                    XCTAssertEqual(session.stdin, .null)
+                    XCTAssertTrue(session.isVersionProbe)
+                    XCTAssertNil(session.env["CCH_ACCOUNT"])
+                    XCTAssertTrue(IO.writeAll(peer, response(tty: false) + PTYFrame.data(guestVersion).encoded()
+                                              + PTYFrame(.exit, Data(#"{"code":0}"#.utf8)).encoded()))
+                }
+                wait(for: [ended], timeout: 3)
+                if !p.isRunning {
+                    XCTAssertEqual(p.terminationStatus, accountExists ? 0 : 125)
+                    XCTAssertEqual(output.fileHandleForReading.readDataToEndOfFile(), accountExists ? guestVersion : Data())
+                }
+            }
+        }
+    }
+
+    func testPtyCtrlCIsDataAndSignalsInterruptAnEmptyWindow() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 2), 0)
+            var master: Int32 = -1, slave: Int32 = -1
+            guard openpty(&master, &slave, nil, nil, nil) == 0 else { throw POSIXError(.ENOTTY) }
+            defer { close(master); close(slave) }
+            var before = termios(), after = termios()
+            XCTAssertEqual(tcgetattr(slave, &before), 0)
+            let flags = fcntl(slave, F_GETFL) & O_NONBLOCK
+            let p = process(root, ["-t", "--guest-cwd", "/work", "attach", "chosen", "--", "cat"])
+            let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+            p.standardInput = terminal
+            p.standardOutput = terminal
+            let ended = observe(p)
+            try p.run()
+            defer { killIfRunning(p) }
+            let peer = try acceptPeer(listener)
+            defer { close(peer) }
+            guard case .attachV2(_, let session) = try receiveRequest(peer) else { return XCTFail("Missing PTY request") }
+            XCTAssertTrue(session.tty)
+            let modes = Data("\u{1b}[?1049h\u{1b}[>5u\u{1b}[>4;2m".utf8)
+            XCTAssertTrue(IO.writeAll(peer, response(tty: true) + PTYFrame(.window, Data(#"{"bytes":1}"#.utf8)).encoded()
+                                      + PTYFrame.data(modes).encoded()))
+            let ptyOutput = try readExactly(master, modes.count)
+            XCTAssertEqual(ptyOutput, modes)
+            XCTAssertTrue(IO.writeAll(master, Data([3, 120])))
+            let key = try readFrame(peer)
+            XCTAssertEqual(key, .data(Data([3])))
+            XCTAssertEqual(kill(p.processIdentifier, SIGINT), 0)
+            let signalFrame = try readFrame(peer)
+            XCTAssertEqual(signalFrame, PTYFrame.Signal.interrupt.frame())
+            XCTAssertTrue(p.isRunning)
+            XCTAssertEqual(kill(p.processIdentifier, SIGINT), 0)
+            wait(for: [ended], timeout: 3)
+            if !p.isRunning { XCTAssertEqual(p.terminationStatus, 125) }
+            XCTAssertEqual(fcntl(slave, F_GETFL) & O_NONBLOCK, flags)
+            XCTAssertEqual(tcgetattr(slave, &after), 0)
+            XCTAssertEqual(before.c_lflag & ~tcflag_t(PENDIN), after.c_lflag & ~tcflag_t(PENDIN))
+            let reset = Data("\u{1b}[?1049l\u{1b}[<1u\u{1b}[>4;0m\u{1b}[0m\u{1b}[?25h".utf8)
+            XCTAssertEqual(try readExactly(master, reset.count), reset)
+        }
+    }
+
+    func testTerminationGraceEndsUnresponsiveSession() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 2), 0)
+            let p = process(root, ["--guest-cwd", "/work", "attach", "chosen", "--", "cat"])
+            let ended = observe(p)
+            try p.run()
+            defer { killIfRunning(p) }
+            let peer = try acceptPeer(listener)
+            defer { close(peer) }
+            _ = try receiveRequest(peer)
+            XCTAssertTrue(IO.writeAll(peer, response(tty: false)))
+            XCTAssertEqual(try readFrame(peer).kind, .stdinEOF)
+            XCTAssertEqual(kill(p.processIdentifier, SIGTERM), 0)
+            XCTAssertEqual(try readFrame(peer), PTYFrame.Signal.terminate.frame())
+            XCTAssertTrue(p.isRunning)
+            wait(for: [ended], timeout: 12)
+            if !p.isRunning { XCTAssertEqual(p.terminationStatus, 125) }
+        }
+    }
+
+    func testHundredMiBStdinStaysWithinCreditAndFrameBounds() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 2), 0)
+            let bytes = 100 * 1024 * 1024
+            let inputPath = root.appendingPathComponent("input").path
+            let fd = open(inputPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            XCTAssertEqual(ftruncate(fd, off_t(bytes)), 0)
+            let p = process(root, ["--guest-cwd", "/work", "attach", "chosen", "--", "cat"])
+            p.standardInput = input
+            let ended = observe(p)
+            try p.run()
+            defer { killIfRunning(p) }
+            let peer = try acceptPeer(listener)
+            defer { close(peer) }
+            _ = try receiveRequest(peer)
+            let totalCredit = PTYFrame.maxInputCredit
+            func window(_ credit: Int) -> Data { PTYFrame(.window, Data("{\"bytes\":\(credit)}".utf8)).encoded() }
+            XCTAssertTrue(IO.writeAll(peer, response(tty: false) + window(totalCredit)))
+            var received = 0, credit = totalCredit
+            while true {
+                let frame = try readFrame(peer)
+                if frame.kind == .stdinEOF { break }
+                guard frame.kind == .data, !frame.payload.isEmpty, frame.payload.count <= min(credit, PTYFrame.maxInputFrame) else {
+                    return XCTFail("Guest received DATA outside the granted window")
+                }
+                received += frame.payload.count
+                credit -= frame.payload.count
+                if credit <= totalCredit / 2 && received < bytes {
+                    XCTAssertTrue(IO.writeAll(peer, window(totalCredit - credit)))
+                    credit = totalCredit
+                }
+            }
+            XCTAssertEqual(received, bytes)
+            XCTAssertTrue(IO.writeAll(peer, PTYFrame(.exit, Data(#"{"code":0}"#.utf8)).encoded()))
+            wait(for: [ended], timeout: 3)
+            if !p.isRunning { XCTAssertEqual(p.terminationStatus, 0) }
+        }
+    }
+
+    func testPipeModeDoesNotReadTerminalStdinWithAutomaticOrForcedMode() throws {
+        for forcePipe in [false, true] {
+            try withSocketRoot { root in
+                let paths = CCHPaths(root: root)
+                try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+                let listener = try bindSocket(paths.controlSocket.path)
+                defer { close(listener) }
+                XCTAssertEqual(listen(listener, 2), 0)
+                var master: Int32 = -1, slave: Int32 = -1
+                guard openpty(&master, &slave, nil, nil, nil) == 0 else { throw POSIXError(.ENOTTY) }
+                defer { close(master); close(slave) }
+                let p = process(root, (forcePipe ? ["-T"] : []) + ["--guest-cwd", "/work", "claude", "-p", "hi"],
+                                environment: ["CCH_ACCOUNT": "chosen"])
+                let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+                p.standardInput = terminal
+                if forcePipe { p.standardOutput = terminal }
+                let ended = observe(p)
+                try p.run()
+                defer { killIfRunning(p) }
+                let peer = try acceptPeer(listener)
+                defer { close(peer) }
+                guard case .attachV2(_, let session) = try receiveRequest(peer) else { return XCTFail("Missing pipe request") }
+                XCTAssertFalse(session.tty)
+                XCTAssertEqual(session.stdin, .null)
+                XCTAssertTrue(IO.writeAll(peer, response(tty: false)
+                                          + PTYFrame(.window, Data(#"{"bytes":262144}"#.utf8)).encoded()))
+                XCTAssertTrue(IO.writeAll(master, Data("not sent\n".utf8)))
+                var socketRead = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+                XCTAssertEqual(poll(&socketRead, 1, 50), 0)
+                XCTAssertTrue(IO.writeAll(peer, PTYFrame(.exit, Data(#"{"code":0}"#.utf8)).encoded()))
+                wait(for: [ended], timeout: 3)
+                if !p.isRunning { XCTAssertEqual(p.terminationStatus, 0) }
+            }
+        }
+    }
+
+    func testClosedDownstreamFailsEvenAfterExitZero() throws {
+        try withSocketRoot { root in
+            let paths = CCHPaths(root: root)
+            try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: false)
+            let listener = try bindSocket(paths.controlSocket.path)
+            defer { close(listener) }
+            XCTAssertEqual(listen(listener, 2), 0)
+            let p = process(root, ["--guest-cwd", "/work", "attach", "chosen", "--", "cat"])
+            let out = Pipe()
+            p.standardOutput = out
+            let ended = observe(p)
+            try p.run()
+            defer { killIfRunning(p) }
+            try out.fileHandleForReading.close()
+            let peer = try acceptPeer(listener)
+            defer { close(peer) }
+            _ = try receiveRequest(peer)
+            XCTAssertTrue(IO.writeAll(peer, response(tty: false) + PTYFrame.data(Data("tail".utf8)).encoded()
+                                      + PTYFrame(.exit, Data(#"{"code":0}"#.utf8)).encoded()))
+            wait(for: [ended], timeout: 3)
+            if !p.isRunning { XCTAssertEqual(p.terminationStatus, 125) }
+        }
+    }
+
+    private var executable: URL {
+        Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("cch")
+    }
+
+    private func process(_ root: URL, _ args: [String], environment: [String: String] = [:]) -> Process {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = args
+        process.currentDirectoryURL = root
+        process.environment = ["CCHOUSE_HOME": root.path, "CCH_EXPECT_APP_PID": String(getpid())]
+            .merging(environment) { _, rhs in rhs }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return process
+    }
+
+    private func observe(_ process: Process) -> XCTestExpectation {
+        let ended = expectation(description: "CLI process exited")
+        process.terminationHandler = { _ in ended.fulfill() }
+        return ended
+    }
+
+    private func killIfRunning(_ process: Process) {
+        if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+    }
+
+    private func acceptPeer(_ listener: Int32) throws -> Int32 {
+        var ready = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+        guard poll(&ready, 1, 3000) > 0 else { throw POSIXError(.ETIMEDOUT) }
+        let peer = accept(listener, nil, nil)
+        guard peer >= 0 else { throw POSIXError(.EIO) }
+        _ = fcntl(peer, F_SETNOSIGPIPE, 1)
+        return peer
+    }
+
+    private func receiveRequest(_ peer: Int32) throws -> ControlRequest {
+        var line = Data()
+        while line.count < 64 * 1024 {
+            let byte = try readExactly(peer, 1)
+            if byte == Data([10]) { return try ControlRequest.parse(line).get() }
+            line.append(byte)
+        }
+        throw POSIXError(.EMSGSIZE)
+    }
+
+    private func readFrame(_ fd: Int32) throws -> PTYFrame {
+        let header = try readExactly(fd, 5)
+        let length = header.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
+        guard let raw = header.first, let kind = PTYFrame.Kind(rawValue: raw), length <= 64 * 1024 else {
+            throw FrameError.invalidPayload
+        }
+        return PTYFrame(kind, try readExactly(fd, length))
+    }
+
+    private func readExactly(_ fd: Int32, _ size: Int) throws -> Data {
+        var data = Data()
+        while data.count < size {
+            var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&ready, 1, 2000) > 0, let chunk = IO.read(fd, max: size - data.count) else {
+                throw POSIXError(.ETIMEDOUT)
+            }
+            data.append(chunk)
+        }
+        return data
+    }
+
+    private func response(tty: Bool) -> Data {
+        ControlResponse.ok(["mode": tty ? "pty" : "pipe", "caps": AttachV2.baseCaps, "cgroup_reap": false])
     }
 
     private func withSocketRoot(_ test: (URL) throws -> Void) throws {
