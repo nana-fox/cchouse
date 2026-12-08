@@ -37,6 +37,7 @@ final class AttachV2Tests: XCTestCase {
         let invalid: [[String: Any]] = [
             ["env": ["ANTHROPIC_API_KEY": marker]], ["env": ["LANG=": marker]],
             ["env": ["LANG\0": marker]], ["env": ["LANG": marker + "\0"]],
+            ["env": ["MAX_THIN\u{212A}ING_TOKENS": marker]],
             ["env": ["LANG": marker + String(repeating: "世", count: 1500)]],
             ["env": Dictionary(uniqueKeysWithValues: (1...17).map { ("EXTRA_\($0)", marker) })],
             ["env": ["LANG": 15]], ["env": NSNull()], ["cols": true], ["rows": 0], ["tty": 1],

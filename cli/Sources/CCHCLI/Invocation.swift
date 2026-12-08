@@ -76,7 +76,7 @@ extension Command {
             if tty && stdinOption != nil {
                 throw ParseError.invalidOption("--stdin 只适用于管道模式")
             }
-            let env = environment.filter { AttachEnvironment.names.contains($0.key) }
+            let env = environment.filter { AttachEnvironment.allows($0.key) }
             switch command {
             case .claude, .attach:
                 guard AttachEnvironment.isValid(env) else { throw ParseError.invalidOption("会话环境变量超过限制或格式无效") }

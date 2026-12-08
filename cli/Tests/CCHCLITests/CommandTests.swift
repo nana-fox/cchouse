@@ -5,7 +5,8 @@ import XCTest
 
 final class CommandTests: XCTestCase {
     func testInvocationPreservesAliasAndClaudeArguments() throws {
-        let env = ["CCH_ACCOUNT": "chosen", "CCH_TTY": "0", "CLAUDE_CODE_ENTRYPOINT": "sdk", "DISALLOWED": "marker"]
+        let env = ["CCH_ACCOUNT": "chosen", "CCH_TTY": "0", "CLAUDE_CODE_ENTRYPOINT": "sdk", "DISALLOWED": "marker",
+                   "MAX_THIN\u{212A}ING_TOKENS": "non-ASCII key"]
         let alias = try Command.Invocation(argv: ["/bin/cch-claude", "-t", "--", "-T"], environment: env,
                                            stdinIsTTY: true, stdoutIsTTY: true)
         let session = try XCTUnwrap(alias.session(cols: 80, rows: 24, hostCwd: "/repo"))
@@ -14,7 +15,8 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(session.exec, ["claude", "-t", "--", "-T"])
         XCTAssertFalse(session.tty)
         XCTAssertEqual(session.stdin, .null)
-        XCTAssertEqual(session.env, ["CLAUDE_CODE_ENTRYPOINT": "sdk"])
+        XCTAssertEqual(Set(session.env.keys), ["CLAUDE_CODE_ENTRYPOINT"])
+        XCTAssertTrue(session.env["CLAUDE_CODE_ENTRYPOINT"] == "sdk")
         let forced = try Command.Invocation(argv: ["cch", "-t", "claude", "-T"], environment: env,
                                              stdinIsTTY: true, stdoutIsTTY: false)
         XCTAssertTrue(forced.session(cols: 80, rows: 24, hostCwd: "/repo")?.tty == true)

@@ -6,8 +6,13 @@ public enum AttachEnvironment {
         "COLORTERM", "FORCE_COLOR", "NO_COLOR", "LANG", "LC_ALL", "LC_CTYPE",
     ]
 
+    public static func allows(_ name: String) -> Bool {
+        // Swift strings compare canonically equivalent scalars. Guestd compares these ASCII keys byte for byte.
+        name.utf8.allSatisfy { $0 < 0x80 } && names.contains(name)
+    }
+
     public static func isValid(_ env: [String: String]) -> Bool {
-        env.count <= 16 && env.allSatisfy { names.contains($0.key) && !$0.value.utf8.contains(0) }
+        env.count <= 16 && env.allSatisfy { allows($0.key) && !$0.value.utf8.contains(0) }
             && env.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count } <= 4096
     }
 }
