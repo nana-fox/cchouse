@@ -79,6 +79,11 @@ When the app or target guest is stopped, `cch-claude --version` reads the verifi
 
 Enable **Mac Same-Path** in the account’s Project Folders card to use matching `/Users/<user>/…` or `/Volumes/…` absolute paths inside the guest. For external Git worktrees in Orca, Paseo, or T3 Code, share both the worktree and the main repository with the selected account. Shares must be disjoint, and a single parent share can cover both locations.
 
+### Extensions
+
+Open **Extensions…** to install an extension, then turn on **Start** in a Dedicated Proxy account’s Overview. Once it’s ready, copy its local address and token into your client.
+See the [user guide](docs/plugins-user-guide.md) and [developer guide](docs/plugins-dev-guide.md) (both in Chinese).
+
 ---
 
 ## How cchouse Compares
