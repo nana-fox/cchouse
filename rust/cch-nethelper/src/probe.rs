@@ -423,14 +423,17 @@ mod tests {
         let mut request = [0; 10];
         client.read_exact(&mut request).unwrap();
         assert_eq!(request, [5, 1, 0, 1, 8, 8, 8, 8, 0, 53]);
-        dns_response(client, fake);
+        dns_response(client, fake, Duration::ZERO);
     }
 
-    fn dns_response(mut client: TcpStream, fake: Option<IpAddr>) {
+    fn dns_response(mut client: TcpStream, fake: Option<IpAddr>, first_reply_delay: Duration) {
         // BND.ADDR is the proxy's local address, not the DNS answer.
         client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
         for kind in [RecordType::A, RecordType::AAAA] {
             let mut query = read_dns(&mut client);
+            if kind == RecordType::A {
+                thread::sleep(first_reply_delay);
+            }
             assert_eq!(query.queries[0].name().to_ascii(), "www.gstatic.com.");
             assert_eq!(query.queries[0].query_type(), kind);
             let address = match (kind, fake) {
@@ -474,15 +477,26 @@ mod tests {
         Silent,
         EmptyReply(ResponseCode),
         Answer(Option<IpAddr>),
+        SlowAnswer,
     }
 
     fn dns_fault_matrix(script: &[([u8; 6], DnsFault)], check: impl FnOnce(&ProbeRequest)) {
+        dns_fault_matrix_with_timeout(script, Some(1200), check);
+    }
+
+    fn dns_fault_matrix_with_timeout(
+        script: &[([u8; 6], DnsFault)],
+        timeout_ms: Option<u64>,
+        check: impl FnOnce(&ProbeRequest),
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+        let fixture_budget =
+            Duration::from_millis(timeout_ms.unwrap_or(10_000)) + Duration::from_secs(2);
         thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(3);
+                let deadline = Instant::now() + fixture_budget;
                 for (target, fault) in script {
                     let mut stream = loop {
                         match listener.accept() {
@@ -497,9 +511,7 @@ mod tests {
                         }
                     };
                     stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
+                    stream.set_read_timeout(Some(fixture_budget)).unwrap();
                     let mut hello = [0; 3];
                     stream.read_exact(&mut hello).unwrap();
                     assert_eq!(hello, [5, 1, 0]);
@@ -522,14 +534,18 @@ mod tests {
                                 .unwrap();
                             stream.write_all(&wire).unwrap();
                         }
-                        DnsFault::Answer(fake) => dns_response(stream, fake),
+                        DnsFault::Answer(fake) => dns_response(stream, fake, Duration::ZERO),
+                        DnsFault::SlowAnswer => {
+                            thread::sleep(Duration::from_millis(500));
+                            dns_response(stream, None, Duration::from_millis(2200));
+                        }
                     }
                 }
             });
             check(&ProbeRequest {
                 proxy,
                 auth: None,
-                timeout_ms: Some(1200),
+                timeout_ms,
             });
             server.join().unwrap();
             assert!(
@@ -542,6 +558,32 @@ mod tests {
     const SECOND_DNS_53: [u8; 6] = [1, 1, 1, 1, 0, 53];
     const FIRST_DNS_443: [u8; 6] = [208, 67, 222, 222, 1, 187];
     const SECOND_DNS_443: [u8; 6] = [208, 67, 220, 220, 1, 187];
+
+    #[test]
+    fn probe_dns_keeps_the_default_budget_for_a_slow_port_443_after_port_53_blackholes() {
+        dns_fault_matrix_with_timeout(
+            &[
+                (FIRST_DNS_53, DnsFault::Silent),
+                (SECOND_DNS_53, DnsFault::Silent),
+                (FIRST_DNS_443, DnsFault::SlowAnswer),
+            ],
+            None,
+            |request| probe_dns(request).unwrap(),
+        );
+    }
+
+    #[test]
+    fn probe_dns_reports_upstream_connect_when_the_proxy_is_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        drop(listener);
+        let result = probe_dns(&ProbeRequest {
+            proxy,
+            auth: None,
+            timeout_ms: Some(1200),
+        });
+        assert!(matches!(result, Err(Error::UpstreamConnect)), "{result:?}");
+    }
 
     #[test]
     fn probe_dns_retries_disconnect_and_refusal_over_tcp_443() {

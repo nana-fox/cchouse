@@ -18,11 +18,10 @@ use tokio::{
 
 use crate::{
     activity::{Activity, Pending},
-    config::{ProxyConfig, TCP_DNS_RESOLVERS},
+    config::{PORT_53_CANDIDATES, ProxyConfig, TCP_DNS_RESOLVERS},
     dns, socks5,
 };
 
-const PORT_53_CANDIDATES: usize = 3;
 const ADMISSION_HEAD_START: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
@@ -304,6 +303,13 @@ impl Health {
             last_verified: Instant::now(),
             timing,
         })
+    }
+
+    pub(crate) fn primary_resolver_index(&self) -> Option<usize> {
+        let target = self.paths[0].as_ref()?.target;
+        TCP_DNS_RESOLVERS
+            .iter()
+            .position(|&resolver| resolver == target)
     }
 
     pub(crate) fn mark_verified(&mut self, at: Instant) {

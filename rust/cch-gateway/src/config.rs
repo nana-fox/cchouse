@@ -12,6 +12,7 @@ pub const TCP_DNS_RESOLVERS: [SocketAddrV4; 5] = [
     SocketAddrV4::new(Ipv4Addr::new(208, 67, 222, 222), 443),
     SocketAddrV4::new(Ipv4Addr::new(208, 67, 220, 220), 443),
 ];
+pub(crate) const PORT_53_CANDIDATES: usize = 3;
 
 #[derive(Clone)]
 pub(crate) struct ProxyConfig {

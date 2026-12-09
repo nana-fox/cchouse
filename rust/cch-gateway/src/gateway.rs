@@ -203,6 +203,9 @@ impl Gateway {
                     let upstream = self.upstream.as_ref().expect("probe has an upstream");
                     match result {
                         ProbeResult::Admission(Some(health)) => {
+                            if let Some(index) = health.primary_resolver_index() {
+                                upstream.dns.set_preferred(index);
+                            }
                             self.health = Some(health);
                             self.state = State::Connected;
                             state_changed(self.state);

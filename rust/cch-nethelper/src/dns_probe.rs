@@ -22,21 +22,34 @@ const RESOLVERS: [SocketAddrV4; 4] = [
     TCP_DNS_RESOLVERS[4],
 ];
 const CHECK_NAME: &str = "www.gstatic.com.";
+const PORT_443_BUDGET: Duration = Duration::from_secs(4);
 
 pub(crate) fn check(request: &ProbeRequest, deadline: Instant) -> Result<()> {
     let name = Name::from_ascii(CHECK_NAME).expect("fixed DNS probe name");
+    let mut reached_proxy = false;
     for (index, resolver) in RESOLVERS.into_iter().enumerate() {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let budget = (deadline - now) / (RESOLVERS.len() - index) as u32;
+        let remaining = deadline - now;
+        let share = remaining / (RESOLVERS.len() - index) as u32;
+        let budget = if resolver.port() == 443 {
+            remaining.min(share.max(PORT_443_BUDGET))
+        } else {
+            share
+        };
         match check_resolver(request, resolver, now + budget, &name) {
-            Err(Error::DnsProbe | Error::UpstreamConnect) => {}
+            Err(Error::DnsProbe) => reached_proxy = true,
+            Err(Error::UpstreamConnect) => {}
             result => return result,
         }
     }
-    Err(Error::DnsProbe)
+    Err(if reached_proxy {
+        Error::DnsProbe
+    } else {
+        Error::UpstreamConnect
+    })
 }
 
 fn check_resolver(

@@ -820,23 +820,36 @@ fn loopback_ipv6(port: u16) -> crate::link::Frame {
 }
 
 async fn udp_dns_round_trip(h: &Harness, port: u16, query: &[u8]) -> Message {
+    udp_dns_round_trip_with_timeout(h, port, query, SECOND).await
+}
+
+async fn udp_dns_round_trip_with_timeout(
+    h: &Harness,
+    port: u16,
+    query: &[u8],
+    budget: Duration,
+) -> Message {
     h.send(&udp(guest(port), GUEST_DNS, query)).await;
-    h.until(|frame| {
-        let ip = ipv4(frame, IpProtocol::Udp)?;
-        let packet = UdpPacket::new_checked(ip.payload()).ok()?;
-        if packet.dst_port() != port {
-            return None;
-        }
-        let answer = Message::from_vec(packet.payload()).unwrap();
-        assert_eq!(answer.metadata.message_type, MessageType::Response);
-        assert_eq!(answer.metadata.id.to_be_bytes(), query[..2]);
-        assert_eq!(
-            answer.metadata.response_code,
-            hickory_proto::op::ResponseCode::NoError
-        );
-        Some(answer)
-    })
+    timeout(
+        budget,
+        h.frames_until(|frame| {
+            let ip = ipv4(frame, IpProtocol::Udp)?;
+            let packet = UdpPacket::new_checked(ip.payload()).ok()?;
+            if packet.dst_port() != port {
+                return None;
+            }
+            let answer = Message::from_vec(packet.payload()).unwrap();
+            assert_eq!(answer.metadata.message_type, MessageType::Response);
+            assert_eq!(answer.metadata.id.to_be_bytes(), query[..2]);
+            assert_eq!(
+                answer.metadata.response_code,
+                hickory_proto::op::ResponseCode::NoError
+            );
+            Some(answer)
+        }),
+    )
     .await
+    .expect("guest received a DNS reply before the deadline")
 }
 
 #[tokio::test]
@@ -1224,7 +1237,7 @@ async fn production_gateway_revokes_within_one_second_of_confirmation() {
                             last_probe_closed = Some(at);
                         }
                         ProxyEvent::Closed(BUSINESS) => tcp_closed = true,
-                        ProxyEvent::Closed(DNS) => dns_closed += 1,
+                        ProxyEvent::Closed(DNS | BACKUP_DNS) => dns_closed += 1,
                         _ => {}
                     }
                     if let Some(at) = last_probe_closed
@@ -1442,6 +1455,99 @@ async fn admission_and_heartbeats_use_the_same_verified_target() {
         .await;
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn admission_seeds_the_first_guest_dns_query_on_a_slow_port_443_route() {
+    let mut query = Message::from_vec(QUERY).unwrap();
+    query.queries[0].set_name(hickory_proto::rr::Name::from_ascii("cache.invalid.").unwrap());
+    let query = query.to_vec().unwrap();
+    for silent in [false, true] {
+        let mut proxy = Proxy::start().await;
+        proxy.health.allowed.store(0b11000, Ordering::SeqCst);
+        proxy
+            .health
+            .handshake_delay_ms
+            .store(2200, Ordering::SeqCst);
+        if silent {
+            proxy.health.silent_connect.store(0b00111, Ordering::SeqCst);
+        } else {
+            proxy.health.reset_connect.store(1, Ordering::SeqCst);
+        }
+        let mut h = Harness::with_timing(None).await;
+        h.configure(proxy.endpoint).await;
+        assert_eq!(
+            timeout(Duration::from_secs(16), h.states.recv())
+                .await
+                .unwrap(),
+            Some(State::Connected)
+        );
+        while proxy.events.try_recv().is_ok() {}
+
+        assert_eq!(
+            udp_dns_round_trip_with_timeout(&h, 43117, &query, Duration::from_secs(8))
+                .await
+                .answers
+                .len(),
+            1
+        );
+        let mut targets = Vec::new();
+        while let Ok(event) = proxy.events.try_recv() {
+            if let ProxyEvent::Connected(target) = event {
+                targets.push(target);
+            }
+        }
+        assert!(
+            matches!(targets.as_slice(), [DNS_443 | BACKUP_DNS_443]),
+            "{targets:?}"
+        );
+        h.command(Change::Stop).await;
+        h.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unseeded_dns_pool_keeps_time_for_slow_port_443_after_port_53_failures() {
+    use crate::{activity::Activity, dns::Pool};
+
+    for silent in [false, true] {
+        let mut proxy = Proxy::start().await;
+        proxy.health.allowed.store(0b11000, Ordering::SeqCst);
+        proxy
+            .health
+            .handshake_delay_ms
+            .store(2200, Ordering::SeqCst);
+        if silent {
+            proxy.health.silent_connect.store(0b00111, Ordering::SeqCst);
+        } else {
+            proxy.health.reset_connect.store(1, Ordering::SeqCst);
+        }
+        let config = ProxyConfig {
+            endpoint: proxy.endpoint,
+            auth: None,
+        };
+        let activity = Activity::new(Arc::new(tokio::sync::Notify::new()));
+        let pool = Pool::default();
+        let response = timeout(
+            Duration::from_secs(8),
+            pool.udp(&config, QUERY, 1500, &activity),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let answer = Message::from_vec(&response).unwrap();
+        assert_eq!(
+            answer.metadata.response_code,
+            hickory_proto::op::ResponseCode::NoError
+        );
+        let mut targets = Vec::new();
+        while let Ok(event) = proxy.events.try_recv() {
+            if let ProxyEvent::Connected(target) = event {
+                targets.push(target);
+            }
+        }
+        assert_eq!(targets, [DNS, BACKUP_DNS, THIRD_DNS, DNS_443]);
+    }
 }
 
 #[tokio::test]
