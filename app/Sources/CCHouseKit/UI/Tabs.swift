@@ -11,6 +11,9 @@ struct OverviewView: View {
     @State private var canvasWidth: CGFloat = 900
     var claudePreview: ClaudeCard.Preview?
 
+    /// From this canvas width the node and Claude cards sit side by side at equal height (2+1).
+    static let twoColumnMinWidth: CGFloat = 580
+
     var body: some View {
         let twoColumn = WorkspaceScreenSpec.usesTwoColumns(width: Double(canvasWidth))
         ScrollView {
@@ -180,6 +183,9 @@ struct ClaudeCard: View {
             if spec.body == .account, let s {
                 Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
                     .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+            } else if let header = spec.header {
+                // Same place as the timestamp, so it reads as where this account comes from.
+                Text(header).font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
         } content: {
             switch spec.body {
@@ -192,9 +198,7 @@ struct ClaudeCard: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if let plan = s.plan {
-                            Text(plan).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.ink2)
-                                .padding(.horizontal, 8).frame(height: 20)
-                                .background(Capsule().fill(Palette.planBadge))
+                            PlanBadge(plan: plan)
                         }
                         Spacer(minLength: 0)
                     }
@@ -215,11 +219,20 @@ struct ClaudeCard: View {
                 }
             case .browserSession:
                 // Display only: Claude Code stays logged out, so nothing here prompts an authorization.
-                Text(model.words(ClaudeCardSpec.browserSession, "Signed in on the web"))
-                    .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
-                    .foregroundStyle(Palette.ink)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(spec.text)
+                        .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let plan = spec.badge {
+                        // The capsule keeps its width; a long email is the one that truncates.
+                        PlanBadge(plan: plan).layoutPriority(1)
+                    }
+                    Spacer(minLength: 0)
+                }
             case .note(let text):
-                // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
+                // 未联网 / 待绑定代理 is said once, on the 网络 card below; this card only says what unlocks a login.
                 HStack {
                     Text(statusText(text)).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
                     Spacer()
@@ -246,6 +259,17 @@ struct ClaudeCard: View {
         return model.words(text, english)
     }
 
+}
+
+/// The plan capsule shared by Claude Code and browser accounts.
+struct PlanBadge: View {
+    var plan: String
+
+    var body: some View {
+        Text(plan).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.ink2)
+            .padding(.horizontal, 8).frame(height: 20)
+            .background(Capsule().fill(Palette.planBadge))
+    }
 }
 
 struct QuotaBar: View {
@@ -304,7 +328,7 @@ struct NodeCard: View {
     private var pending: Bool { NodeWizard.needsBinding(rt) }
     private var modeTitle: String {
         switch rt.mode {
-        case .fixedNode: return model.words("固定节点", "Fixed proxy")
+        case .fixedNode: return model.words("独立代理", "Dedicated proxy")
         case .hostDirect: return model.words("本机网络", "Mac network")
         case .offline: return model.words("离线", "Offline")
         }
@@ -316,7 +340,7 @@ struct NodeCard: View {
         } content: {
             VStack(alignment: .leading, spacing: 8) {
                 Text(rt.isBindingFixedNode || previewBinding ? AccountRuntime.fixedNodeBindingStatus :
-                     pending ? model.words("待绑定节点", "Proxy required") : modeTitle)
+                     pending ? model.words("待绑定代理", "Proxy required") : modeTitle)
                     .font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.ink)
                 if !rt.isBindingFixedNode, !previewBinding {
                     HStack(spacing: 6) {
@@ -379,9 +403,16 @@ struct FoldersCard: View {
 
     var body: some View {
         Card(label: model.words("项目文件夹", "Project folders")) {
-            Button { model.pickFolder(for: rt) } label: { Label(model.words("添加", "Add"), systemImage: "plus") }
-            .buttonStyle(.ccLink)
-            .gated(.addFolder, by: rt.overview)
+            HStack(spacing: 14) {
+                Toggle(isOn: Binding(get: { rt.config.samePath }, set: { model.setSamePath($0, for: rt) })) {
+                    Text(model.words("Mac 同路径", "Same path as Mac")).font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                }
+                .toggleStyle(.checkbox).controlSize(.small)
+                .gated(.samePath, by: rt.overview, help: "在账号环境内使用与 Mac 相同的绝对路径（支持 Git worktree）")
+                Button { model.pickFolder(for: rt) } label: { Label(model.words("添加", "Add"), systemImage: "plus") }
+                    .buttonStyle(.ccLink)
+                    .gated(.addFolder, by: rt.overview)
+            }
         } content: {
             if rt.config.sharedFolders.isEmpty {
                 let text = rt.restoredFolderNames.isEmpty
@@ -416,33 +447,44 @@ struct FolderRow: View {
     @State private var copyHover = false
     @State private var delHover = false
 
-    private var guestPath: String { FolderPolicy.guestDisplay(folder.guestMount) }
+    private var guestPath: String { FolderPolicy.guestDisplay(model.projectGuestPath(folder, in: rt)) }
+
+    private var hostDisplayPath: String {
+        #if DEBUG
+        if let path = model.previewGuestSamePath(folder) {
+            return "~" + path.dropFirst("/Users/example".count)
+        }
+        #endif
+        return FolderPolicy.display(folder.hostPath)
+    }
 
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 9) {
                 FolderIcon()
-                Text(FolderPolicy.display(folder.hostPath))
+                Text(hostDisplayPath)
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.middle)
-                    .help(folder.hostPath)
+                    .help(hostDisplayPath)
                 Image(systemName: "arrow.right")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Palette.ink3)
                 Text(guestPath)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Palette.ink2)
-                    .lineLimit(1)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(guestPath)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.pillSurface))
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Palette.hairline, lineWidth: 0.5))
-                    .fixedSize()
                 if !FileManager.default.fileExists(atPath: folder.hostPath) {
                     Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
                 } else if let issue = rt.folderIssues[folder.id] {
                     Text("需重新授权").font(.system(size: 11)).foregroundStyle(Palette.red).help(issue).fixedSize()
+                } else if let issue = rt.samePathError(for: folder.shareName) {
+                    Text("同路径未就绪").font(.system(size: 11)).foregroundStyle(Palette.amber).help(issue).fixedSize()
                 }
             }
             Spacer(minLength: 0)
@@ -491,16 +533,16 @@ struct FolderRow: View {
 /// 浏览器 and 终端 on a stopped account: the same words above the same 启动.
 enum StoppedPage {
     static let title = "环境已关机"
-    /// A fixed-node account with no node cannot start: the page asks for the node instead.
-    static let pendingTitle = "待绑定节点"
-    static let bindTitle = "绑定节点"
+    /// A proxy account with no proxy bound cannot start: the page asks for the proxy instead.
+    static let pendingTitle = "待绑定代理"
+    static let bindTitle = "绑定代理"
 
     static func title(needsBinding: Bool) -> String { needsBinding ? pendingTitle : title }
     static func button(needsBinding: Bool) -> String { needsBinding ? bindTitle : "启动" }
 }
 
 extension View {
-    /// 启动, or 绑定节点 for a pending fixed node (启动 would only be refused).
+    /// 启动, or 绑定代理 for a pending fixed node (启动 would only be refused).
     func stoppedPageAction(_ rt: AccountRuntime, model: AppModel, titleColor: SwiftUI.Color) -> some View {
         modifier(StoppedPageAction(rt: rt, model: model, titleColor: titleColor))
     }
@@ -587,7 +629,7 @@ struct BrowserView: View {
                     .disabled(rt.legacyClipboardDisabled)
                     .toggleStyle(.checkbox).controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("仅同步纯文本")
+                    .help("自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认")
                     Button { model.toggleIME() } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "keyboard").font(.system(size: 11))
@@ -728,7 +770,7 @@ struct TerminalTabView: View {
     private var terminal: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                TerminalDirectoryMenu(rt: rt)
+                TerminalDirectoryMenu(rt: rt, terminal: rt.terminal)
                 Spacer()
                 if rt.externalSessions > 0 {
                     Text("+\(rt.externalSessions) 外部会话")
@@ -746,10 +788,10 @@ struct TerminalTabView: View {
                 .background(Color(hex: 0x13161D))
         }
         .onAppear {
-            if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+            if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         }
         .onChange(of: rt.vmState) { _, s in
-            if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config)) }
+            if s == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         }
     }
 }
@@ -757,11 +799,13 @@ struct TerminalTabView: View {
 /// Dark ghost capsule dropdown replacing the stock blue macOS NSPopUpButton.
 /// Uses a plain Button + Popover so SwiftUI never flattens the capsule fill, stroke, or chevron.
 private struct TerminalDirectoryMenu: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    @ObservedObject var terminal: TerminalSession
     @State private var open = false
     @State private var hovered = false
 
-    private var currentPath: String { rt.terminal.cwd ?? "~" }
+    private var currentPath: String { terminal.cwd ?? "~" }
     private var displayLabel: String {
         if currentPath == "~" { return "~" }
         return FolderPolicy.guestDisplay(currentPath)
@@ -777,7 +821,8 @@ private struct TerminalDirectoryMenu: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Color(hex: 0xE5E7EB))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .truncationMode(.middle)
+                    .help(displayLabel)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.55))
@@ -803,19 +848,23 @@ private struct TerminalDirectoryMenu: View {
                 if !rt.config.sharedFolders.isEmpty {
                     TerminalDirRow(label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
                         open = false
-                        rt.terminal.changeDirectory(rt.config.shareRoot)
+                        terminal.changeDirectory(rt.config.shareRoot)
                     }
-                    ForEach(rt.config.sharedFolders) { f in
-                        TerminalDirRow(label: FolderPolicy.guestDisplay(f.guestMount), selected: currentPath == f.guestMount) {
+                    ForEach(rt.config.sharedFolders) { folder in
+                        let path = model.projectGuestPath(folder, in: rt)
+                        let ready = !rt.config.samePath || rt.isSamePathMounted(folder.shareName)
+                        TerminalDirRow(label: FolderPolicy.guestDisplay(path), selected: currentPath == path) {
                             open = false
-                            rt.terminal.changeDirectory(f.guestMount)
+                            terminal.changeDirectory(path)
                         }
+                        .disabled(!ready)
+                        .help(ready ? path : rt.samePathError(for: folder.shareName) ?? "同路径未就绪")
                     }
                     Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
                 }
                 TerminalDirRow(label: "~", selected: currentPath == "~") {
                     open = false
-                    rt.terminal.changeDirectory("~")
+                    terminal.changeDirectory("~")
                 }
             }
             .padding(5)

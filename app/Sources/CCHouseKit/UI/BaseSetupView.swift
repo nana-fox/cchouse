@@ -48,7 +48,7 @@ struct BaseSetupView: View {
         if inSheet {
             // Closing (× / Esc) only hides the sheet: a running download / install continues in the background
             // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate 取消 button.
-            CCSheet(title, onClose: { model.sheet = nil }) { content }
+            CCSheet(model.interfaceText(title), onClose: { model.sheet = nil }) { content }
         } else {
             ViewThatFits(in: .vertical) {
                 page
@@ -87,7 +87,7 @@ struct BaseSetupView: View {
                           systemImage: "pause.circle.fill")
                         .font(.headline).foregroundStyle(Palette.amber)
                     Text(facts.hasPartial
-                         ? model.words("继续下载会沿用已保存的文件片段。丢弃断点只会清除未完成的部分。",
+                         ? model.words("继续下载会沿用已保存的文件片段。清除未完成的下载只会清除未完成的部分。",
                                        "Resume to reuse the saved files. Discarding a partial download clears only unfinished files.")
                          : model.words("重新下载会先检查本机缓存，已校验的组件可以直接使用。",
                                        "Downloading again checks the local cache first and reuses verified components."))
@@ -109,6 +109,8 @@ struct BaseSetupView: View {
                               use: model.words("在终端中工作", "Works in the terminal"), tint: Palette.amber)
                 }
             }
+            Button(model.words("查看使用说明", "Read the quick guide")) { model.sheet = .guide }
+                .buttonStyle(.ccLink)
         }
         .frame(idealWidth: 600, maxWidth: 680, alignment: .leading)
         .padding(28)
@@ -172,23 +174,27 @@ struct BaseSetupView: View {
                     .buttonStyle(.cc).disabled(facts.cancelling)
             case .idle, .failed:
                 if case .failed(let message, let detail) = facts.state { FailureNote(message: message, detail: detail) }
-                // Secondary left, primary right (docs/ux/README.md §5).
-                HStack(spacing: 8) {
-                    if let backToReview, spec.allowsReturnToReview {
-                        Button(model.words("返回上一步", "Back to review"), action: backToReview)
-                            .buttonStyle(.cc)
-                            .accessibilityIdentifier("first-use.back-to-review")
-                        Spacer()
-                    }
-                    if facts.hasPartial {
-                        Button(model.interfaceText("丢弃断点")) { setup.discardResume() }.buttonStyle(.cc)
-                    }
-                    Button(model.interfaceText(spec.primaryTitle)) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
-                        .keyboardShortcut(.defaultAction)
-                }
+                actionButtons
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var actionButtons: some View {
+        // Secondary left, primary right (docs/ux/README.md §5).
+        HStack(spacing: 8) {
+            if let backToReview, spec.allowsReturnToReview {
+                Button(model.words("返回上一步", "Back to review"), action: backToReview)
+                    .buttonStyle(.cc)
+                    .accessibilityIdentifier("first-use.back-to-review")
+                Spacer()
+            }
+            if facts.hasPartial {
+                Button(model.interfaceText("清除未完成的下载")) { setup.discardResume() }.buttonStyle(.cc)
+            }
+            Button(model.interfaceText(spec.primaryTitle)) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
+                .keyboardShortcut(.defaultAction)
+        }
     }
 }
 

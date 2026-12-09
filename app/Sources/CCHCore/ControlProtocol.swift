@@ -29,6 +29,8 @@ public enum ControlRequest: Equatable, Sendable {
     case stop(AccountID)
     /// `cwd` is the caller's host directory (CLI) or a guest path; the app maps host paths onto shared folders.
     case attach(AccountID, cols: Int, rows: Int, cwd: String?, exec: [String], share: AttachShare = .ask)
+    case attachV2(AccountID, AttachV2)
+    case pasteClipboardImage(AccountID, pasteToken: String)
     case sshProxy(AccountID)
     /// Integration checks (scripts/m1-gate.sh L2): host → guest `clipboard_set` over vsock 1024.
     case guestClipboardSet(AccountID, text: String)
@@ -47,6 +49,8 @@ public enum ControlRequest: Equatable, Sendable {
         case .start: return "start"
         case .stop: return "stop"
         case .attach: return "attach"
+        case .attachV2: return "attach_v2"
+        case .pasteClipboardImage: return "paste_clipboard_image"
         case .sshProxy: return "ssh_proxy"
         case .guestClipboardSet: return "guest_clipboard_set"
         case .guestClipboardWait: return "guest_clipboard_wait"
@@ -60,6 +64,7 @@ public enum ControlRequest: Equatable, Sendable {
         case .list, .getDefault: return nil
         case .start(let a), .stop(let a), .sshProxy(let a), .setDefault(let a): return a
         case .attach(let a, _, _, _, _, _): return a
+        case .attachV2(let a, _), .pasteClipboardImage(let a, _): return a
         case .guestClipboardSet(let a, _), .guestClipboardWait(let a, _): return a
         }
     }
@@ -75,6 +80,22 @@ public enum ControlRequest: Equatable, Sendable {
             case .skip: obj["share"] = "skip"
             }
         }
+        if case .attachV2(_, let session) = self {
+            obj["cols"] = session.cols
+            obj["rows"] = session.rows
+            obj["tty"] = session.tty
+            obj["stdin"] = session.stdin?.rawValue
+            obj["cwd"] = session.cwd.fields
+            obj["exec"] = session.exec
+            obj["required_caps"] = session.requiredCaps
+            obj["env"] = session.env
+            switch session.share {
+            case .ask: obj["share"] = "ask"
+            case .allow(let id): obj["share"] = "allow"; obj["share_token"] = AttachShare.token(id)
+            case .skip: obj["share"] = "skip"
+            }
+        }
+        if case .pasteClipboardImage(_, let token) = self { obj["paste_token"] = token }
         if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
         if case .guestClipboardWait(_, let ms) = self { obj["timeout_ms"] = ms }
         var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
@@ -106,6 +127,12 @@ public enum ControlRequest: Equatable, Sendable {
         case "stop": return .success(.stop(id))
         case "ssh_proxy": return .success(.sshProxy(id))
         case "set_default": return .success(.setDefault(id))
+        case "attach_v2": return parseAttachV2(obj, account: id)
+        case "paste_clipboard_image":
+            guard obj.count == 3, let token = obj["paste_token"] as? String, UUID(uuidString: token) != nil else {
+                return .failure(.badArgs("invalid paste token"))
+            }
+            return .success(.pasteClipboardImage(id, pasteToken: token))
         case "attach":
             let cols = obj["cols"] as? Int ?? 80, rows = obj["rows"] as? Int ?? 24
             guard (1...1000).contains(cols), (1...1000).contains(rows) else { return .failure(.badArgs("bad size")) }
@@ -134,6 +161,45 @@ public enum ControlRequest: Equatable, Sendable {
         default:
             return .failure(.unknownCommand(cmd))
         }
+    }
+
+    private static func parseAttachV2(_ obj: [String: Any], account: AccountID) -> Result<Self, ParseError> {
+        let keys: Set<String> = ["cmd", "account", "cols", "rows", "tty", "stdin", "cwd", "exec",
+                                 "share", "share_token", "required_caps", "env"]
+        guard Set(obj.keys).isSubset(of: keys),
+              let tty = obj["tty"] as? NSNumber, CFGetTypeID(tty) == CFBooleanGetTypeID(),
+              let cols = strictDimension(obj["cols"], tty: tty.boolValue),
+              let rows = strictDimension(obj["rows"], tty: tty.boolValue),
+              let fields = obj["cwd"] as? [String: String], let cwd = AttachV2.Cwd(fields: fields),
+              let exec = obj["exec"] as? [String], AttachV2.validExec(exec, tty: tty.boolValue),
+              let caps = (obj["required_caps"] ?? [String]()) as? [String] else {
+            return .failure(.badArgs("invalid attach_v2 fields"))
+        }
+        let stdin = (obj["stdin"] as? String).flatMap(AttachStdin.init(rawValue:))
+        guard tty.boolValue ? obj["stdin"] == nil : stdin != nil else {
+            return .failure(.badArgs("invalid stdin mode"))
+        }
+        guard let env = (obj["env"] ?? [String: String]()) as? [String: String], AttachEnvironment.isValid(env) else {
+            return .failure(.badArgs("invalid attach_v2 environment"))
+        }
+        let share: AttachShare
+        switch ((obj["share"] ?? "ask") as? String, obj["share_token"]) {
+        case ("ask", nil): share = .ask
+        case ("skip", nil) where tty.boolValue: share = .skip
+        case ("allow", let token as String) where tty.boolValue:
+            guard let identity = AttachShare.identity(token: token) else { return .failure(.badArgs("invalid share token")) }
+            share = .allow(identity)
+        default: return .failure(.badArgs("invalid share choice"))
+        }
+        return .success(.attachV2(account, AttachV2(cols: cols, rows: rows, tty: tty.boolValue, stdin: stdin,
+                                                   cwd: cwd, exec: exec, share: share, requiredCaps: caps, env: env)))
+    }
+
+    private static func strictDimension(_ value: Any?, tty: Bool) -> UInt16? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              !["d", "f"].contains(String(cString: n.objCType)),
+              let i = n as? Int, ((tty ? 1 : 0)...1000).contains(i) else { return nil }
+        return UInt16(i)
     }
 }
 
@@ -221,6 +287,11 @@ public enum ControlResponse {
         /// `folder_unshared`: the directory (`~/…` form) and its identity token for `share: allow`.
         public var folderPath: String?
         public var shareToken: String?
+        public var mode: String?
+        public var caps: [String]?
+        public var cgroupReap: Bool?
+        public var pasteToken: String?
+        public var disposition: String?
     }
 
     public static func parse(_ line: Data) -> Parsed? {
@@ -236,6 +307,10 @@ public enum ControlResponse {
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
                       accountCount: obj["account_count"] as? Int,
                       cwd: obj["cwd"] as? String, notice: obj["notice"] as? String,
-                      folderPath: obj["folder_path"] as? String, shareToken: obj["share_token"] as? String)
+                      folderPath: obj["folder_path"] as? String, shareToken: obj["share_token"] as? String,
+                      mode: obj["mode"] as? String, caps: obj["caps"] as? [String],
+                      cgroupReap: (obj["cgroup_reap"] as? NSNumber).flatMap {
+                          CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+                      }, pasteToken: obj["paste_token"] as? String, disposition: obj["disposition"] as? String)
     }
 }

@@ -1,13 +1,20 @@
 use std::{
-    ffi::{CString, OsStr, OsString},
+    collections::BTreeMap,
+    ffi::{CStr, CString, OsStr, OsString},
     io,
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    os::{
+        fd::{AsRawFd, OwnedFd, RawFd},
+        unix::{ffi::OsStrExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::Stdio,
 };
 
 use nix::unistd::{User, getgrouplist};
 use tokio::process::Command;
+
+use super::{cgroup, share::open_dir};
+use crate::protocol::RESERVED_SHARE;
 
 pub(crate) use crate::bounded::bounded_output;
 
@@ -92,16 +99,28 @@ impl GuestUser {
         program: impl AsRef<OsStr>,
         options: Spawn,
     ) -> io::Result<Command> {
+        let Spawn {
+            pty,
+            new_session,
+            offline,
+            cwd,
+            strict_cwd,
+            env,
+            term,
+            cgroup_procs,
+            cwd_status,
+        } = options;
         let mut command = Command::new(program);
+        // LANG is a default that allowlisted host variables may override; the identity and
+        // display variables after them are always the daemon's own.
+        command.env_clear().env("LANG", "C.UTF-8").envs(&env);
         command
-            .env_clear()
             .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("USER", &self.name)
             .env("LOGNAME", &self.name)
             .env("SHELL", &self.shell)
-            .env("LANG", "C.UTF-8")
-            .env("TERM", "xterm-256color")
+            .env("TERM", term.unwrap_or("xterm-256color"))
             .env("DISPLAY", &self.display)
             .env("XAUTHORITY", &self.xauthority)
             .env("BROWSER", "/usr/local/bin/cch-open-url")
@@ -109,6 +128,13 @@ impl GuestUser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(StrictCwd::Share {
+            same_path: Some(path),
+            ..
+        }) = &strict_cwd
+        {
+            command.env("PWD", OsStr::from_bytes(path.to_bytes()));
+        }
         let effective = unsafe { libc::geteuid() };
         if effective != 0 && effective != self.uid {
             return Err(io::Error::new(
@@ -117,21 +143,25 @@ impl GuestUser {
             ));
         }
         let home = c_path(&self.home)?;
-        let cwd = options.cwd.as_deref().and_then(|path| c_path(path).ok());
+        let cwd = cwd.as_deref().and_then(|path| c_path(path).ok());
         let groups = self.groups.clone();
         let (uid, gid) = (self.uid, self.gid);
         // SAFETY: the child performs only async-signal-safe syscalls until exec.
         // Child stdio has already been attached when this callback runs.
         unsafe {
             command.as_std_mut().pre_exec(move || {
-                if options.pty
-                    && (libc::setsid() < 0
-                        || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0)
-                {
+                if new_session && libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                if pty && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Join the session's cgroup while still privileged to write cgroup.procs.
+                if let Some(procs) = cgroup_procs {
+                    cgroup::join(procs)?;
+                }
                 // Refuse to launch the auth-status command if it cannot be network-isolated.
-                if options.offline
+                if offline
                     && (libc::unshare(libc::CLONE_NEWNET) < 0
                         || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
                 {
@@ -144,6 +174,14 @@ impl GuestUser {
                 {
                     return Err(io::Error::last_os_error());
                 }
+                if let Some(target) = &strict_cwd {
+                    // Never fall back to $HOME: fail before exec and tell the parent why.
+                    return enter(target, &home).inspect_err(|_| {
+                        if let Some(status) = cwd_status {
+                            libc::write(status, b"c".as_ptr().cast(), 1);
+                        }
+                    });
+                }
                 if cwd.as_ref().is_none_or(|dir| libc::chdir(dir.as_ptr()) < 0)
                     && libc::chdir(home.as_ptr()) < 0
                 {
@@ -154,6 +192,98 @@ impl GuestUser {
         }
         Ok(command)
     }
+
+    #[cfg(test)]
+    pub(crate) fn current(home: PathBuf) -> Self {
+        // SAFETY: getuid() and getgid() have no preconditions.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        Self {
+            uid,
+            gid,
+            groups: vec![gid],
+            name: "cch-test".into(),
+            home,
+            shell: PathBuf::from("/bin/sh"),
+            display: ":0".into(),
+            xauthority: PathBuf::from("/nonexistent/.Xauthority"),
+            path: OsString::from("/usr/local/bin:/usr/bin:/bin"),
+        }
+    }
+}
+
+/// Enters a strict working directory in the forked child, after dropping privileges.
+/// Async-signal-safe: no allocation, and getcwd uses a caller-owned buffer.
+fn enter(target: &StrictCwd, home: &CStr) -> io::Result<()> {
+    let checked = |rc: libc::c_int| {
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    };
+    match target {
+        // SAFETY: home is NUL-terminated.
+        StrictCwd::Home => checked(unsafe { libc::chdir(home.as_ptr()) }).map(drop),
+        StrictCwd::Path(components) => {
+            let mut current = open_dir(libc::AT_FDCWD, c"/")?;
+            for component in components {
+                current = open_dir(current.as_raw_fd(), component)?;
+            }
+            // SAFETY: current is an open directory descriptor.
+            checked(unsafe { libc::fchdir(current.as_raw_fd()) })?;
+            check_guest_path()
+        }
+        StrictCwd::Share {
+            root,
+            components,
+            same_path,
+        } => {
+            // Reopen the pinned share as the guest user, including when there are no
+            // relative components. This checks access without resolving the share name twice.
+            let mut current = open_dir(root.as_raw_fd(), c".")?;
+            for component in components {
+                current = open_dir(current.as_raw_fd(), component)?;
+            }
+            // Enter the very descriptor that was verified, not a path that could be swapped.
+            // SAFETY: current is an open directory descriptor.
+            checked(unsafe { libc::fchdir(current.as_raw_fd()) })?;
+            if let Some(path) = same_path {
+                let mut actual = [0u8; libc::PATH_MAX as usize];
+                // SAFETY: libc writes at most actual.len() bytes and terminates on success.
+                let got = unsafe { libc::getcwd(actual.as_mut_ptr().cast(), actual.len()) };
+                if got.is_null() || !actual.starts_with(path.to_bytes_with_nul()) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Also rejects a directory moved into the internal transfer tree during the walk.
+fn check_guest_path() -> io::Result<()> {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the path is NUL-terminated and the output buffer is writable.
+    let len = unsafe {
+        libc::readlink(
+            c"/proc/self/cwd".as_ptr(),
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = &path[..len as usize];
+    let path = path.strip_suffix(b" (deleted)").unwrap_or(path);
+    if len as usize == libc::PATH_MAX as usize
+        || path
+            .split(|byte| *byte == b'/')
+            .any(|part| part == RESERVED_SHARE.as_bytes())
+    {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    Ok(())
 }
 
 fn c_path(path: &Path) -> io::Result<CString> {
@@ -162,7 +292,32 @@ fn c_path(path: &Path) -> io::Result<CString> {
 
 #[derive(Default)]
 pub(crate) struct Spawn {
+    /// Make the child's stdin its controlling terminal (requires `new_session`).
     pub(crate) pty: bool,
+    /// Start a new session and process group led by the child.
+    pub(crate) new_session: bool,
     pub(crate) offline: bool,
+    /// Legacy best-effort directory: a missing or relative one falls back to `$HOME`.
     pub(crate) cwd: Option<PathBuf>,
+    /// A directory the child must enter, or fail before exec.
+    pub(crate) strict_cwd: Option<StrictCwd>,
+    /// Host-supplied, already allowlisted variables.
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) term: Option<&'static str>,
+    /// An open `cgroup.procs` the child joins before dropping privileges.
+    pub(crate) cgroup_procs: Option<RawFd>,
+    /// Receives one byte when the strict directory, rather than exec, failed.
+    pub(crate) cwd_status: Option<RawFd>,
+}
+
+pub(crate) enum StrictCwd {
+    Home,
+    /// An absolute guest path pre-split for an allocation-free O_NOFOLLOW walk.
+    Path(Vec<CString>),
+    /// A walk from an already-open share root, one O_NOFOLLOW component at a time.
+    Share {
+        root: OwnedFd,
+        components: Vec<CString>,
+        same_path: Option<CString>,
+    },
 }

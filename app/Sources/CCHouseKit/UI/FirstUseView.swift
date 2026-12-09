@@ -1,53 +1,6 @@
 import CCHCore
 import SwiftUI
 
-extension AppModel {
-    var interfaceLocale: Locale {
-        switch global.interfaceLanguage {
-        case "zh": return Locale(identifier: "zh-Hans")
-        case "en": return Locale(identifier: "en")
-        default: return Locale(identifier: Locale.preferredLanguages.first ?? "zh-Hans")
-        }
-    }
-
-    func words(_ chinese: String, _ english: String) -> String {
-        interfaceLocale.language.languageCode?.identifier == "en" ? english : chinese
-    }
-
-    func interfaceText(_ chinese: String) -> String {
-        guard interfaceLocale.language.languageCode?.identifier == "en",
-              let path = Bundle.main.path(forResource: "en", ofType: "lproj"),
-              let bundle = Bundle(path: path) else { return chinese }
-        return bundle.localizedString(forKey: chinese, value: chinese, table: nil)
-    }
-
-    func setInterfaceLanguage(_ value: String) {
-        global.interfaceLanguage = ["en", "zh"].contains(value) ? value : nil
-        store.saveState(global)
-    }
-}
-
-struct InterfaceLanguagePicker: View {
-    @EnvironmentObject private var model: AppModel
-
-    var body: some View {
-        Menu {
-            Picker("Language", selection: Binding(get: { model.global.interfaceLanguage ?? "system" },
-                                                   set: model.setInterfaceLanguage)) {
-                Text(model.words("跟随系统", "System default")).tag("system")
-                Text(verbatim: "简体中文").tag("zh")
-                Text(verbatim: "English").tag("en")
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-        } label: {
-            Label(model.words("语言", "Language"), systemImage: "globe")
-        }
-        .help("语言 / Language")
-        .accessibilityIdentifier("interface.language")
-    }
-}
-
 struct FirstUseSidebar: View {
     @EnvironmentObject private var model: AppModel
 
@@ -116,7 +69,7 @@ struct FirstUseView: View {
     private var networkModeTitle: String {
         let title = NodeSheetSpec.modeOptions.first { $0.mode == wizard.netMode }?.title ?? ""
         switch wizard.netMode {
-        case .fixedNode: return t(title, "Fixed proxy")
+        case .fixedNode: return t(title, "Dedicated proxy")
         case .hostDirect: return t(title, "Mac network")
         case .offline: return t(title, "Offline")
         }
@@ -164,7 +117,7 @@ struct FirstUseView: View {
             Label(t("欢迎使用 cchouse", "Welcome to cchouse"), systemImage: "laptopcomputer")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(Palette.ink2)
             heading(t("给每个 Claude 账号一个独立空间", "A separate space for each Claude account"),
-                    t("一个「环境」就是运行在你 Mac 上的一台独立虚拟机，有自己的浏览器和终端。工作号和个人号可以分别登录，切换时各自保留登录状态。",
+                    t("一个「环境」就是你 Mac 上的独立工作空间，有自己的浏览器和终端。工作号和个人号可以分别登录，切换时各自保留登录状态。",
                       "An environment is a virtual machine on your Mac with its own browser and terminal. Sign in to work and personal accounts separately and keep both sessions when you switch."))
             FirstUseArtwork(personal: t("个人", "Personal"), work: t("工作", "Work"))
             VStack(alignment: .leading, spacing: 8) {

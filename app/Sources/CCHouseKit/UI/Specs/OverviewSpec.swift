@@ -3,6 +3,7 @@ import CCHCore
 /// 概览 account controls use the same lifecycle refusal as the operation entry points.
 struct OverviewSpec: Equatable {
     enum Control: String, CaseIterable {
+        case samePath = "同路径"
         case addFolder = "添加"
         case removeFolder = "移除"
         /// 绑定节点 (offline, 本机网络, fixed node still unbound) or 更换 (bound fixed node) opens the node sheet.
@@ -26,13 +27,13 @@ struct OverviewSpec: Equatable {
     func disabledReason(_ control: Control) -> String? {
         guard control.writes else { return nil }
         if let refusal { return refusal }
-        return control == .probe && checking ? "正在检测节点" : nil
+        return control == .probe && checking ? "正在检测代理" : nil
     }
 }
 
 extension OverviewSpec {
-    /// The 网络 card's button: 绑定节点 wherever a fixed node is still missing (docs/ux/README.md §9),
-    /// 更换 once one is bound. Only the unbound fixed node, which cannot start without it, makes it primary.
+    /// The 网络 card's button: 绑定代理 wherever a proxy is still missing (docs/ux/README.md §9),
+    /// 更换 once one is bound. Only the unbound proxy account, which cannot start without it, makes it primary.
     struct NetworkAction: Encodable, Equatable {
         let title: String
         let primary: Bool
@@ -40,8 +41,8 @@ extension OverviewSpec {
 
     static func networkAction(mode: NetworkMode, needsBinding: Bool) -> NetworkAction {
         switch mode {
-        case .offline, .hostDirect: return .init(title: "绑定节点", primary: false)
-        case .fixedNode: return needsBinding ? .init(title: "绑定节点", primary: true) : .init(title: "更换", primary: false)
+        case .offline, .hostDirect: return .init(title: "绑定代理", primary: false)
+        case .fixedNode: return needsBinding ? .init(title: "绑定代理", primary: true) : .init(title: "更换", primary: false)
         }
     }
 }

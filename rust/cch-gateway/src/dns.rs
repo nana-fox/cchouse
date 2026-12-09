@@ -3,7 +3,12 @@
 //! Each gateway generation owns its guest DNS sockets. There are no background
 //! pool tasks. Health probes independently exercise a fresh SOCKS5 connection.
 
-use std::{collections::HashMap, io, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
@@ -12,16 +17,18 @@ use hickory_proto::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::socks5;
 use crate::{
     activity::Activity,
-    config::{DNS, ProxyConfig},
+    config::{PORT_53_CANDIDATES, ProxyConfig, TCP_DNS_RESOLVERS},
 };
 
 const HEADER_LEN: usize = 12;
 const DNS_TIMEOUT: Duration = Duration::from_secs(8);
+const PREFERRED_BUDGET: Duration = Duration::from_secs(5);
+const PORT_443_BUDGET: Duration = Duration::from_secs(4);
 const DNS_IDLE: Duration = Duration::from_secs(10);
 const PROBE: &[u8; 17] = &[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 const CACHE_ENTRIES: usize = 512;
@@ -144,11 +151,17 @@ fn simple_edns(message: &Message) -> bool {
 #[derive(Default)]
 pub(crate) struct Pool {
     lanes: [Mutex<Option<TcpStream>>; 2],
-    // The Pool is owned by a single upstream generation, like its TCP lanes.
+    // Zero starts at resolver index 0 without a verified route. Otherwise this
+    // is the index plus one, including when admission verified resolver 0.
+    preferred: AtomicUsize,
     cache: parking_lot::Mutex<Cache>,
 }
 
 impl Pool {
+    pub(crate) fn set_preferred(&self, index: usize) {
+        self.preferred.store(index + 1, Ordering::Relaxed);
+    }
+
     async fn acquire(&self) -> MutexGuard<'_, Option<TcpStream>> {
         let [first, second] = &self.lanes;
         if let Ok(lane) = first.try_lock() {
@@ -169,6 +182,7 @@ impl Pool {
         wire: &[u8],
         query: &Message,
         activity: &Activity,
+        deadline: Instant,
     ) -> io::Result<(Vec<u8>, Message)> {
         let mut lane = self.acquire().await;
         let mut tracked = activity.track();
@@ -176,8 +190,8 @@ impl Pool {
         // The socket lives in this future until we receive and validate the
         // entire reply. Cancellation or timeout therefore cannot leave partial
         // DNS frames in an idle socket.
-        let mut stream = match lane.take() {
-            Some(mut stream) => match query_resolver(&mut stream, wire).await {
+        if let Some(mut stream) = lane.take() {
+            match query_resolver(&mut stream, wire).await {
                 Ok(answer) => {
                     let reply = validate_reply(&answer, query)?;
                     *lane = Some(stream);
@@ -193,17 +207,57 @@ impl Pool {
                             | io::ErrorKind::ConnectionAborted
                     ) =>
                 {
-                    connect(proxy).await?
+                    // Idle resolvers may close a lane. Reopen through the
+                    // current preferred resolver, then try the rest if needed.
                 }
                 Err(error) => return Err(error),
-            },
-            None => connect(proxy).await?,
-        };
-        let answer = query_resolver(&mut stream, wire).await?;
-        let reply = validate_reply(&answer, query)?;
-        *lane = Some(stream);
-        tracked.received();
-        Ok((answer, reply))
+            }
+        }
+        let preferred = self.preferred.load(Ordering::Relaxed).checked_sub(1);
+        let start = preferred.unwrap_or(0);
+        for offset in 0..TCP_DNS_RESOLVERS.len() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            let index = (start + offset) % TCP_DNS_RESOLVERS.len();
+            let target = TCP_DNS_RESOLVERS[index];
+            let share = remaining / (TCP_DNS_RESOLVERS.len() - offset) as u32;
+            let budget = if offset == 0 && preferred.is_some() {
+                remaining.min(PREFERRED_BUDGET)
+            } else if target.port() == 443 {
+                remaining.min(share.max(PORT_443_BUDGET))
+            } else if start <= index && index < PORT_53_CANDIDATES {
+                // Reserve four seconds for the first :443 path while dialing
+                // unverified :53 candidates that precede it in the rotation.
+                let before_443 = (PORT_53_CANDIDATES - index) as u32;
+                share.min(remaining.saturating_sub(PORT_443_BUDGET) / before_443)
+            } else {
+                share
+            };
+            if budget.is_zero() {
+                continue;
+            }
+            let attempt_deadline = now + budget;
+            let attempt = async {
+                let mut stream = socks5::connect_until(proxy, target, attempt_deadline)
+                    .await
+                    .map_err(io::Error::other)?;
+                let answer = query_resolver(&mut stream, wire).await?;
+                let reply = validate_reply(&answer, query)?;
+                Ok::<_, io::Error>((stream, answer, reply))
+            };
+            if let Ok(Ok((stream, answer, reply))) = timeout_at(attempt_deadline, attempt).await {
+                self.set_preferred(index);
+                *lane = Some(stream);
+                tracked.received();
+                return Ok((answer, reply));
+            }
+        }
+        Err(io::Error::other(
+            "no TCP DNS resolver replied through the proxy",
+        ))
     }
 
     pub(crate) async fn udp(
@@ -265,7 +319,13 @@ impl Pool {
         {
             return Some(answer);
         }
-        match timeout(DNS_TIMEOUT, self.exchange(proxy, wire, query, activity)).await {
+        let deadline = Instant::now() + DNS_TIMEOUT;
+        match timeout_at(
+            deadline,
+            self.exchange(proxy, wire, query, activity, deadline),
+        )
+        .await
+        {
             Ok(Ok((answer, reply))) => {
                 if let Some(key) = key {
                     self.cache
@@ -328,10 +388,6 @@ fn validate_reply(wire: &[u8], query: &Message) -> io::Result<Message> {
         ));
     }
     Ok(reply)
-}
-
-async fn connect(proxy: &ProxyConfig) -> io::Result<TcpStream> {
-    socks5::connect(proxy, DNS).await.map_err(io::Error::other)
 }
 
 fn local_reply(query: &Message, truncated: bool) -> Option<Vec<u8>> {

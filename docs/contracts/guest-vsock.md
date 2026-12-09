@@ -1,4 +1,4 @@
-# 宿主 ↔ 客机 vsock 协议契约（M1 冻结版）
+# 宿主 ↔ 客机 vsock 协议契约
 
 本契约定义宿主 App（`app/`）与客机守护进程 `cch-guestd`（`rust/cch-guestd/`）通过 `VZVirtioSocketDevice` 通信的端口分配与报文格式。
 
@@ -6,8 +6,8 @@
 
 | vsock 端口 | 方向（连接发起方） | 用途 |
 |---|---|---|
-| `1024` | 宿主 → 客机 | **控制与遥测长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新、Claude 状态查询） |
-| `1025` | 宿主 → 客机 | **交互式 PTY 会话**（每个终端标签或 `cch <账号>` 建立一条独立 vsock 连接） |
+| `1024` | 宿主 → 客机 | **控制长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新与共享代次栅栏、Claude 状态查询） |
+| `1025` | 宿主 → 客机 | **终端会话**（`OPEN` 交互式 PTY，`OPEN2` 严格 PTY 或独立 stdin/stdout/stderr 管道） |
 | `1026` | 宿主 → 客机 | **SSH TCP 透明转发**（`cch ssh-proxy <账号>` 透传至客机 `127.0.0.1:22`） |
 | `1028` | 预留 | 预留给后续「宿主机无缝切换客机 Claude Code」桥接通道，M1 暂不实现 |
 
@@ -21,15 +21,22 @@
 ### 2.1 宿主 → 客机请求（Request）
 | `op` | 参数 | 语义与返回 |
 |---|---|---|
-| `ping` | 无 | 返回 `{id, ok:true, version, gui_ready:bool, ime_bridge:bool, uptime_ms}`。`ime_bridge` 表示私有 IBus 桥已连接且就绪 |
+| `ping` | 无 | 返回 `{id, ok:true, version, build, gui_ready:bool, ime_bridge:bool, uptime_ms, guestd_boot_id, cgroup_reap:bool, capabilities:[string]}`。`ime_bridge` 表示私有 IBus 桥已连接且就绪。`guestd_boot_id` 每次启动随机生成，为 32 位小写十六进制字符串 |
+| `share_fence_begin` | `guestd_boot_id, tx_id: string`，`generation: uint64` | 关闭 `host_path` 准入并清空已登记的同路径映射，开始共享替换事务。成功回显三元组 |
+| `share_fence_commit` | 同 `begin`，另带 `expected_shares: [{share_name: string, host_ino?: uint64, require_new_inode?: bool, expected_btime_sec?: int64, expected_btime_nsec?: uint32}]` | 核验待决事务与实际目录，成功后开启该代次的准入并回显三元组 |
+| `sync_binds` | `guestd_boot_id, tx_id: string`、`generation: uint64`、`binds: [{share_name: string, host_path: string, read_only: bool}]` | 全量对账当前已提交代次的同路径挂载，回显三元组及 `results: [{share_name, host_path, ok: bool, error?: string}]`。空数组卸载所有受管绑定 |
 | `clipboard_set` | `text: string`（≤1 MiB） | 写入客机 X11 `CLIPBOARD`（UTF8_STRING），不回推给宿主 |
+| `clipboard_image_begin` | `transfer_id: string`、`total_bytes: uint`、`sha256: string`、`ttl_ms?: uint64` | 验证元数据并替换唯一一笔待决图片上传 |
+| `clipboard_image_chunk` | `transfer_id: string`、`data_base64: string` | 按请求顺序追加标准 Base64 解码字节 |
+| `clipboard_image_commit` | `transfer_id: string` | 核验长度及 SHA-256。确认 X11 图片选区所有权后返回 `ok: true` |
+| `clipboard_image_clear` | 无 | 清理待决上传和本进程仍持有的图片选区 |
 | `paste_text` | `text: string`（≤64 KiB） | `⌘⇧I` 中文输入：暂存原客机剪贴板 → 写入 `text` → `xdotool key --clearmodifiers ctrl+v` → 恢复原剪贴板 |
 | `ime_preedit` | `text: string`（≤64 KiB），`cursor_begin, cursor_end: uint32`，`generation: uint64` | 更新原生 IBus 预编辑及选区。空串清空预编辑 |
 | `ime_commit` | `text: string`（非空，≤64 KiB），`generation: uint64` | 清空预编辑并通过 IBus 提交到指定世代的输入上下文 |
 | `ime_reset` | `generation: uint64` | 清空指定世代的预编辑 |
 | `open_url` | `url: string`（仅允许 `http://` 或 `https://`） | 在客机 Chromium 中打开新标签页 |
 | `drop_caches` | 无 | 执行 `sync` + `echo 2 > /proc/sys/vm/drop_caches`，消除 VirtioFS 1.1 s 缓存延迟 |
-| `claude_status` | 无 | 只读采集：`claude auth status --json`（降级读 `~/.claude.json` `oauthAccount`）+ 被动读本地 statusline / 插件缓存里的 5h/7d 额度，返回 `{id, ok:true, logged_in:bool, email?, plan?, rate_5h_pct?, rate_5h_reset?, rate_7d_pct?, rate_7d_reset?, source, browser_logged_in?:bool}`；**禁止**主动发消耗额度的 API 请求。`browser_logged_in` 仅表示客机内置 Chromium `Default` Profile 的 Cookie 库存在未过期（`expires_utc` 非 0 且晚于当前，Chromium 1601 纪元微秒）的 `host_key` ∈ {`.claude.ai`,`claude.ai`}、`name='sessionKey'` Cookie，不保证服务端会话仍有效。Cookie 库先取 `~/.config/chromium/Default/Network/Cookies`（启用 `TriggerNetworkDataMigration` 后的位置）；仅当 `Network` 或 `Network/Cookies` 不存在时回退 `~/.config/chromium/Default/Cookies`（Debian 默认 Chromium 的位置）；`.config`/`chromium`/`Default`/`Network` 须为属主真实目录、库须为属主普通文件，任一组件为符号链接或非属主即判探测失败、不回退；`logged_in:true` 时不下发，探测失败（路径非属主真实目录/普通文件、符号链接、缺 `python3`、缺表、库损坏、结构不符、非 `0`/`1` 输出、非零退出、超 64 字节、超 2 s）时缺省，旧版 guestd 亦缺省，宿主一律按 `false`。探测为单进程、单连接：以降权客机用户、`offline:true`（独立网络命名空间）运行绝对路径 `/usr/bin/python3 -I -c <常量脚本> <uri>`（不经用户可写 `PATH`；`-I` 忽略 `PYTHON*` 环境变量、用户 site-packages 与当前目录），用标准库 `sqlite3` 以 URI `?mode=ro&immutable=1` 打开**一个**连接（不取锁、不碰 `-wal`/`-journal`、不复制 Cookie 库），在同一连接上依次：`PRAGMA trusted_schema = OFF`；语句级 `PRAGMA main.table_list('cookies')` 须恰为一行 `main`/`cookies`/`table`（非视图、非虚拟表）；语句级 `PRAGMA main.table_xinfo('cookies')` 中 `host_key`/`name`/`expires_utc` 各恰出现一次且 `hidden=0`（非隐藏、非生成列）——语句级 PRAGMA 不经 `FROM` 名字查找，不能被同名表/视图/虚拟表冒充；再以 `set_authorizer` 只允许读取 `main.cookies` 的这三列、只允许调用 `strftime`，其余一律拒绝；最后执行常量 `SELECT EXISTS(… FROM main.cookies …)`，只打印 `0`/`1`。检查与查询之间不重开文件。脚本与 SQL 只涉及上述三列，**严禁**出现 `value`/`encrypted_value`；输出上限 64 字节、2 s 超时，与另两项读取并行，不拉长最坏耗时 |
+| `claude_status` | 无 | 只读采集：`claude auth status --json`（降级读 `~/.claude.json` `oauthAccount`）+ 被动读本地 statusline / 插件缓存里的 5h/7d 额度，返回 `{id, ok:true, logged_in:bool, email?, plan?, rate_5h_pct?, rate_5h_reset?, rate_7d_pct?, rate_7d_reset?, source, browser_logged_in?:bool, browser_email?:string, browser_plan?:string}`；**禁止**主动发消耗额度的 API 请求。`browser_logged_in` 仅表示客机内置 Chromium `Default` Profile 的 Cookie 库存在未过期（`expires_utc` 非 0 且晚于当前，Chromium 1601 纪元微秒）的 `host_key` ∈ {`.claude.ai`,`claude.ai`}、`name='sessionKey'` Cookie，不保证服务端会话仍有效。Cookie 库先取 `~/.config/chromium/Default/Network/Cookies`（启用 `TriggerNetworkDataMigration` 后的位置）；仅当 `Network` 或 `Network/Cookies` 不存在时回退 `~/.config/chromium/Default/Cookies`（Debian 默认 Chromium 的位置）；`.config`/`chromium`/`Default`/`Network` 须为属主真实目录、库须为属主普通文件，任一组件为符号链接或非属主即判探测失败、不回退；`logged_in:true` 时不下发，探测失败（路径非属主真实目录/普通文件、符号链接、缺 `python3`、缺表、库损坏、结构不符、非约定 JSON 输出，或在写出第 1 行之前非零退出、超 1024 字节、超 2 s）时缺省，旧版 guestd 亦缺省，宿主一律按 `false`。探测为单进程、单连接：以降权客机用户、`offline:true`（独立网络命名空间）运行绝对路径 `/usr/bin/python3 -I -c <常量脚本> <uri> <home> <uid>`（`home` 须为绝对 UTF-8 路径，由 guestd 校验后传入）（不经用户可写 `PATH`；`-I` 忽略 `PYTHON*` 环境变量、用户 site-packages 与当前目录），门控前先从 `home` 起以 `dir_fd` + `O_NOFOLLOW` + `fstat` 逐级打开 `.config/chromium/Default`（属主真实目录）并持有该 profile fd，Cookie 门控与元数据阶段**都只认这一个目录**：相对它打开 `Network/Cookies`（仅当 `Network` 或 `Network/Cookies` 不存在即 `FileNotFoundError` 时回退 `Cookies`；符号链接、非属主、非普通文件或 `st_nlink != 1` 一律失败、不回退），`argv[1]` 须恰为脚本自行解析出的同一文件的 URI（仅作核对，SQLite 不按该路径打开）。随后用标准库 `sqlite3` 以 `file:/proc/self/fd/<cookie_fd>?mode=ro&immutable=1`（macOS 测试环境为 `/dev/fd/<cookie_fd>`）直接打开已校验的 fd，`cookie_fd` 在连接与查询期间保持打开、结束后于 `finally` 关闭；因 SQLite 会解析符号链接（`/proc/self/fd/N` 即是），连接后另核对 SQLite 新开的描述符 `(st_dev, st_ino)` 均等于该 fd 且至少有一个，否则以非零退出。这样打开的是**一个**连接（不取锁、不碰 `-wal`/`-journal`、不复制 Cookie 库），在同一连接上依次：`PRAGMA trusted_schema = OFF`；语句级 `PRAGMA main.table_list('cookies')` 须恰为一行 `main`/`cookies`/`table`（非视图、非虚拟表）；语句级 `PRAGMA main.table_xinfo('cookies')` 中 `host_key`/`name`/`expires_utc` 各恰出现一次且 `hidden=0`（非隐藏、非生成列）——语句级 PRAGMA 不经 `FROM` 名字查找，不能被同名表/视图/虚拟表冒充；再以 `set_authorizer` 只允许读取 `main.cookies` 的这三列、只允许调用 `strftime`，其余一律拒绝；最后执行常量 `SELECT EXISTS(… FROM main.cookies …)` 并关闭连接。检查与查询之间不重开文件。脚本中 Cookie 段（`# cookie probe: begin`…`end` 标记之间）只涉及上述三列，**严禁**出现 `value`/`encrypted_value`，其后代码不再引用该库或连接。输出为至多两行 UTF-8 JSON，逐行写出并立即 flush，两行合计 ≤ `OUTPUT_LIMIT = 1024` 字节：第 1 行是 Cookie 门控结论，恰为 `{"logged_in":false}` 或 `{"logged_in":true}`；仅当会话有效且元数据核验通过时才写第 2 行 `{"logged_in":true,"email":"…","plan":"…"}`（可选字段缺失或不合法即省略，超出总上限则不写）。guestd 在 2 s 硬超时、超上限或非零退出时仍保留已收到的输出并杀掉子进程：只要第 1 行已完整写出，就按其结论返回（`true` 时不带邮箱/档位，残缺的第 2 行一律丢弃），因此元数据阶段卡死或崩溃也不会丢失已确认的 `browser_logged_in:true`；第 1 行之前失败则缺省。正常退出时须恰为第 1 行（`false` 时只有这一行）或第 1 行 + 合法的第 2 行。与另两项读取并行，不拉长最坏耗时。<br><br>**`browser_email` / `browser_plan`（#169）**：仅在 `logged_in:false && browser_logged_in:true` 时、且同一 Python 进程内 Cookie 门控已确认未过期 `sessionKey` 后才离线解析；Cookie 失效或缺失时立即输出 `{"logged_in":false}`，绝不读取 IndexedDB / Local Storage、绝不返回缓存的邮箱/档位。旧版 guestd、解析失败或任一校验不过时缺省，`browser_logged_in:true` 不受影响。适用范围：Debian ARM64 客机默认 Chromium `Default` Profile 的 LevelDB 后端（`Default/Local Storage/leveldb`、`Default/IndexedDB/https_claude.ai_0.indexeddb.leveldb` 与 `…indexeddb.blob`）；SQLite 版 IndexedDB / DOM Storage 后端等不支持的布局一律降级为仅 `browser_logged_in:true`。<br>· **文件访问**：只从门控所用的同一 profile fd 起逐级 `os.open(…, O_RDONLY|O_DIRECTORY|O_NOFOLLOW, dir_fd=父目录)` + `fstat`（`S_ISDIR` 且属主为 `uid`）；文件以 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` 相对目录 fd 打开后 `fstat` 须为属主普通文件且 `st_nlink == 1`，只读该 fd；文件名限 `CURRENT`、`MANIFEST-<数字>`、`<数字>.ldb/.sst/.log` 与十六进制 blob 路径 `<db_hex>/<shard_hex>/<blob_hex>`；**从不打开 `LOCK`**，不写任何文件。<br>· **资源上限**（分配前检查）：单目录 ≤ 512 项、≤ 64 个文件、累计读取 ≤ 32 MiB、累计 Snappy 解压 ≤ 16 MiB、V8 递归深度 ≤ 32、结构节点 ≤ 200 000（V8 值、SST 块的 restart 点与条目、blob 信息条目共用此计数，restart 点数须 ≤ 条目区字节数 + 1，逐条流式核对而不整体展开）；另有自脚本启动起算的单调时钟软预算 0.9 s，超时、I/O 错误、损坏、未知结构或输出超限均降级为只有第 1 行 `{"logged_in":true}`。<br>· **只读 LevelDB**：`CURRENT` → 活跃 `MANIFEST-*` 回放 `VersionEdit`（比较器须为 Local Storage `leveldb.BytewiseComparator` / IndexedDB `idb_cmp1`；得到存活表集、`log_number`、`prev_log_number`），只读存活 `.ldb`/`.sst` 与编号 ≥ `log_number` 或 = `prev_log_number` 的 `.log`；校验表尾魔数、索引/数据块、restart 点与边界、未压缩与 Snappy 块，SST 块与 WAL 32 KiB 分片一律校验 **masked CRC32C**，`WriteBatch` 校验条数与 56 位序号；同一逻辑键取最大序号，尊重删除墓碑（`tag == 0`）。读前记录 `CURRENT`、`MANIFEST` 与所读文件的 `(st_ino, st_size, st_mtime_ns)`，读后复核并重新列目录、重读 `CURRENT`，期间有压实、改名或写入即放弃元数据。IndexedDB 存在未提交的 LevelDB Scopes 作用域（scope 元数据带锁）时放弃。<br>· **Chromium 解码**：Local Storage 只取精确键 `_https://claude.ai\0` + 前缀字节（`0x00` UTF-16LE / `0x01` Latin-1）+ `rq-cache-confirmed-account` / `shell:whose` / `shell:org`，不做全盘字符串搜索；IndexedDB 按 KeyPrefix 与 IDB 键编码动态定位唯一含 `react-query-cache` 的数据库/对象库（不写死 `db=1, store=1`，须有对象库元数据），记录 = varint 版本 + 包装：`0xff 0x11 0x02` 内联 Snappy、`0xff 0x11 0x01` 外置 blob（须为同键 `BlobEntryKey` 列表的**最后一项**，与 Chromium `idb_value_wrapping.cc` 一致；每项先校验类型串长度不越界，再核对序号与声明大小 = 实际文件大小）或原始 `0xff 0x15` Blink SSV；顶层值须为 V8 对象（不接受 JSON 字符串、不做第二次 JSON 解析）；V8 格式版本须为 13–16（Debian Chromium 156 实测写 16），只支持已核验的标签（基本类型、三种字符串、对象、稠密/稀疏数组（恰含下标 `0..length-1` 的稀疏数组按列表解读，Chromium 156 的 `queryKey` 即如此编码）、Date、包装原始值、对已完成对象的引用），环引用、重复键、长度/计数不符、截断或未知标签一律降级。<br>· **身份与档位**：Local Storage 至少有一个合法账号指针（`rq-cache-confirmed-account` 或 `shell:whose`，两者并存须一致；任一存在但不是 UUID 即放弃元数据），IndexedDB 读前读后各读一次 Local Storage 且须一致；`clientState.queries` 中只认 `queryKey[0] == "current_account"` 且 `state.data.account.uuid` 等于该账号 uuid 的查询。真实 claude.ai 的键是 `["current_account", <shell:org>]`（按活跃组织），也接受 `["current_account", <账号 uuid>]`：`shell:org` 为合法 UUID 时只认这两种键，同一账号有多条时只取组织键那条；无 `shell:org`（或其值非 UUID）时该账号的查询须唯一，不论键为何；最终不唯一即放弃。组织：有 `shell:org` 时只认 `organization.uuid` 精确匹配者（不匹配或该值不是 UUID 时只保留邮箱、省略档位，绝不改用唯一成员资格或 `chat` 组织推断）；无 `shell:org` 时仅在唯一成员资格或唯一含 `"chat"` 能力的组织时推断，绝不猜首项。档位依次取 `plan_display_name`/`plan_display_label` → `analytics_subscription_plan` → `raven_type` → `rate_limit_tier` → `capabilities` 中的 `claude_max`/`claude_pro`，只输出白名单 `Free`/`Pro`/`Max`/`Max 5x`/`Max 20x`/`Team`/`Enterprise`；未知或缺失即省略（绝不默认 `Free`；仅显式 `claude_free`，或 `default_claude_ai` 且 `billing_type == null`、`raven_type` 为空、`capabilities` 不含 `claude_pro`/`claude_max`/`raven` 时记为 `Free`）。邮箱按 Unicode 标量计须恰含一个 `@`（紧跟的组合字符不能把它并入同一字素而藏住第二个 `@`）、本地部分与域名非空、无空白/控制字符/Unicode 双向格式字符（`U+200E..U+200F`、`U+202A..U+202E`、`U+2066..U+2069`、`U+061C`）、≤ 320 UTF-8 字节；guestd（`claude.rs`）与宿主（`ClaudeStatus`）均按同一规则复核，宿主只接受 JSON 字符串 |
 
 IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 Unicode 标量计数，从零开始，满足 `cursor_begin <= cursor_end <= text.chars().count()`。宿主仅为活跃的普通输入焦点发送 IME 请求，并携带该焦点的 `ime_state.generation`（≥1）。客机桥在应用每条命令前检查焦点世代和输入用途。世代不匹配、焦点不活跃或处于密码用途时返回 `"IME focus changed"`，保持当前输入上下文。`ping.ime_bridge` 和 `ime_state.available` 表示运行时可用性，IBus 不可用或中途崩溃时宿主回落到原始 HID 输入。
 
@@ -37,7 +44,28 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 `cch-guestd` 连接 `~claude/.cache/cchouse-ime/ime.sock` 前校验私有目录和 socket 的类型、属主及权限，并核对对端 UID。目录以 `0700` 创建，socket 以 `0600` 创建。连接拒绝符号链接、属主非 `claude` 的端点以及对同组或他人开放权限的端点。
 
-### 2.2 客机 → 宿主主动事件（Event）
+### 2.2 两阶段共享代次栅栏
+
+- 守护进程启动时栅栏关闭。`ping` 提供当前实例标识和诊断能力。固定能力为 `open2`、`pty_pipe`、`strict_cwd`、`window_flow`、`share_fence`。只有 systemd 实际委派 cgroup v2 且启动自检通过，才报告 `cgroup_reap: true` 和 `require_cgroup_reap` 能力。
+- 宿主分配递增的 `generation` 和 `tx_id`（1 至 128 UTF-8 字节，无控制字符），先发 `share_fence_begin`。客机核对实例标识，等待已经准入的 `host_path` 会话完成目录打开及启动，再独占栅栏并记录旧代次的客机 inode。旧快照结合此前提交的 inode 和当前对共享根的无跟链扫描，覆盖客机首次收到事务之前已经可见的共享。关栅后记录待决事务。宿主确认响应三个字段精确匹配后，才可替换共享挂载。
+- 宿主替换并复核共享后，以同一三元组提交 `share_fence_commit`。目录表最多 256 项，名称唯一。空串、`.`、`..`、含 `/` 或 NUL、超过 255 UTF-8 字节及内部备份共享 `__cchouse_transfer__` 均拒绝。空表可以提交，只允许该代次的空集合。
+- 客机在总计 2 秒的窗口内执行一次 `sync` 与 `drop_caches`，随后无跟链打开共享并核验完整快照。每个期望目录的设备须与共享根一致。旧快照中已移除的名称须返回 `ENOENT`。验证失败时保持关栅，控制面返回 `ok: false`。
+- `require_new_inode` 缺省为 `false`。若为 `true` 且旧快照中存在同名共享，当前客机 inode 必须与记录的旧 inode 不同。可选的 `host_ino` 仅用于已知客机可见 inode 的情况。Apple VirtioFS 分配自己的客机 inode，宿主 APFS inode 仅用于宿主授权检查。
+- `expected_btime_sec` 和 `expected_btime_nsec` 须成对提供或同时省略，纳秒须小于 1,000,000,000。传入时，客机对同一目录 fd 读取 `statx`，要求 `STATX_BTIME` 有效且秒和纳秒均精确匹配。将同名共享换至另一宿主目录时，宿主须要求新 inode 并提供可区分目标目录的创建时间。无法证明目标身份时保持关栅。
+- 全部检查通过后，客机发布该代次以及每个共享实际核验通过的客机 inode。此后每次 `host_path` 准入都核对已提交 inode，直到下一次 `begin`。
+- 三元组不匹配、确认丢失、控制连接中断或实例变化时，宿主作废旧事务，重新读取实例标识和共享快照，再执行完整的 `begin`、挂载复核和 `commit`。栅栏只约束新 `host_path` 启动，已有会话及旧 `OPEN` 继续按原契约执行。
+
+### 2.3 同路径挂载与图片剪贴板
+
+- Linux 客机以 root 运行时通过 `ping.capabilities` 和 `OPENED.caps` 声明 `same_path`，每次对账还须通过挂载权限与属性核验。客机也声明 `clipboard_image`，提交时须连上 X11 并确认选区所有权。
+- `sync_binds` 只接受当前实例、已提交且仍开放的共享代次。`tx_id` 为 1 至 128 UTF-8 字节，无控制字符。请求及绑定项的未知字段均拒绝。整批最多 256 项，共享名和目标各自唯一，目标也不可互为祖先。
+- `host_path` 为规范绝对路径，仅接受 `/Users/<user>/<project>[/…]`、`/Volumes/<volume>[/…]`。禁止空组件、`.`、`..`、NUL、尾斜杠和内部备份共享名。单组件最多 255 UTF-8 字节，总长小于客机 `PATH_MAX`。例如 `/Users/example/repo` 与 `/Users/example/wt-a` 可同时映射。
+- 客机在私有、root 所有的顶层挂载内无跟链创建空目标。同名已提交共享的 inode、设备、出生时间，以及绑定的只读状态、`nosuid,nodev` 和私有传播均通过核验时才复用。失效绑定先卸载，替代挂载在离屏树或 root 私有暂存点完成加固，原子发布并回读核验。回读失败时卸载新挂载。外来挂载遮蔽时拒绝操作该目标。挂载已失效的旧工作目录需要重新进入。
+- `sync_binds.ok: true` 表示逐项结果已返回。宿主须核对回显及对应项的 `ok: true`，失败项不会登记供严格启动使用。实例、代次或整批请求校验失败，以及无法安全清掉已取消的挂载时返回顶层 `ok: false`。每次 `share_fence_begin` 都使旧同路径准入失效，新代次须提交后重新对账。
+- `clipboard_image_*` 拒绝未知字段。上传标识为 1 至 128 UTF-8 字节，无控制字符。图片总长为 1 至 3 MiB 上限内的字节数（最多 3,145,728 字节），单块解码后为 1 至 1,048,576 字节，且首块从 PNG 的 8 字节签名开始。`sha256` 为 64 个小写十六进制字符。`ttl_ms` 可取 1,000 至 60,000，默认为 30,000；分别从上传开始、图片提交到 X11 时计时。块或提交验证失败即丢弃待决上传。
+- 宿主应在收到图片提交确认后再透传粘贴按键。图片是整个客机 X11 会话内的一次性选区。读取 `TARGETS` 只返回 `TARGETS` 与 `image/png`。图片直传成功，或超过 64 KiB 的 `INCR` 成功写出零字节 `image/png` 结束块后，客机释放选区。清理命令、过期和外部选区替换也会清除图片；常规文本同步在图片仍有效时不能覆盖图片。上传数据只经内存和用于摘要的本地 stdin 管道传递。
+
+### 2.4 客机 → 宿主主动事件（Event）
 | `event` | 字段 | 触发时机 |
 |---|---|---|
 | `gui_ready` | `width, height` | X11/Openbox + Chromium 首窗映射完成 |
@@ -49,8 +77,11 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 在 IBus 报告普通可编辑上下文聚焦时 `active: true`。桥每次收到普通可编辑焦点进入回调或从密码用途切回普通输入时分配一个递增的 `generation`。当 `!available || !active || password` 时，`generation` 为 0。IBus 输入用途为 `8` 或 `9` 的聚焦上下文报告 `password: true`、`active: false`。客机依赖输入客户端上报的 IBus 用途。Chromium 的 X11/GTK 路径通过简单输入上下文处理密码框，忽略私有 IBus 的提交，且不发送密码用途。光标矩形以 X11 左上角为原点，单位为物理像素。客户端尚未送出坐标时报告四个零。桥断开后 `available`、`active`、`password` 全部重置为 `false`，世代和矩形字段全部为零。
 
-## 3. 端口 `1025`：交互式 PTY 协议（定长帧）
-每条连接对应一个独立 PTY 会话，帧格式：`[1 字节 type][4 字节 big-endian uint32 length][payload]`：
+## 3. 端口 `1025`：终端会话协议
+
+每条连接对应一个会话。帧格式为 `[1 字节 type][4 字节 big-endian uint32 length][payload]`，首帧上限 4 MiB。32 个会话槽已满时，客机从独立的 8 槽拒绝池返回 `ERROR {"code":"busy","message":"..."}` 并关闭连接。拒绝回复的绝对截止为 1 秒，拒绝池饱和时直接关闭新连接。
+
+### 3.1 `OPEN` 交互式 PTY 会话
 
 | `type` | 方向 | `payload` | 说明 |
 |---|---|---|---|
@@ -59,6 +90,64 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 | `0x03` `RESIZE` | 宿主 → 客机 | UTF-8 JSON：`{"cols":140,"rows":40}` | 触发 `TIOCSWINSZ` |
 | `0x04` `EXIT` | 客机 → 宿主 | UTF-8 JSON：`{"code":0}` | 进程退出后发送并关闭连接 |
 | `0x05` `ERROR` | 客机 → 宿主 | UTF-8 JSON：`{"message":"..."}` | 启动失败时发送并关闭连接 |
+
+| 状态 | 宿主可发送 | 客机响应与转移 |
+|---|---|---|
+| 建连 | `OPEN` | 成功后进入会话，失败时发送 `ERROR` 并关闭 |
+| 会话 | `DATA`、`RESIZE` | PTY 的 stdout/stderr 合流为 `DATA`。退出时发送 `EXIT` 并关闭 |
+
+旧 App 和 CLI 可继续直接发送 `OPEN`，该模式没有启动确认帧或输入信用窗口。
+
+### 3.2 `OPEN2` 严格会话
+
+首帧为 `0x0A OPEN2`，UTF-8 JSON 对象，未知字段拒绝。公共字段包括 `cols`、`rows`（`uint16`）、`cmd: [string]`、`tty: bool`、`cwd`、`required_caps: [string]`，以及可省略的 `env: {string: string}`。`tty: true` 时行列须非零，空 `cmd` 启动默认登录 shell。`tty: false` 时行列可为零，`cmd` 必须非空，`stdin` 仅接受字符串 `pipe` 或 `null`，省略时为 `pipe`。`tty: true` 时省略 `stdin` 字段。
+
+`cwd` 必须显式选择以下一种：
+
+| `kind` | 额外字段 | 客机检查 |
+|---|---|---|
+| `guest_home` | 无 | 降权后进入客机用户家目录，失败即拒绝 |
+| `guest_path` | `path: string` | 无 NUL 的绝对路径。降权后打开目录并对同一 fd 执行 `fchdir` |
+| `host_path` | `share_name: string`、`rel_components: [string]`、`expected_guestd_boot_id: string`、`expected_share_generation: uint64`、`same_path?: bool` | 实例和代次须精确匹配，共享名须在已提交表内，每个组件须是合法的单一文件名。`same_path` 缺省为 `false`，使用 `/mnt/share/<share_name>`。为 `true` 时要求该实例及代次已成功登记对应同路径绑定，并在 `fork` 前复核挂载根身份，否则返回 `cwd_unavailable`。两种情况下都在降权后从已打开的根逐级使用 `openat(O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)`，对最终 fd 执行 `fchdir`。同路径启动时子进程的 `getcwd()` 和 `PWD` 使用同一绝对路径 |
+
+两种路径模式都拒绝内部备份共享 `__cchouse_transfer__`。客机在 `fork` 前校验请求、能力及共享代次。已提交共享根遇到瞬态 `ENOENT` 时可在总准入截止内短退避重试，重试窗口至多 2 秒。准入检查、目录打开与启动和栅栏切换互斥。降权、严格切换目录等启动步骤通过关闭时自动释放的 CLOEXEC 状态管道确认，目录切换失败时目标程序尚未执行，且不会回退到家目录。
+
+环境变量只接受 `CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、`MAX_THINKING_TOKENS`、`COLORTERM`、`FORCE_COLOR`、`NO_COLOR`、`LANG`、`LC_ALL`、`LC_CTYPE`，最多 16 项，键和值合计最多 4096 UTF-8 字节。拒绝重复键、NUL 和含 `=` 的键。客机清空继承环境，设 `LANG=C.UTF-8`，再应用白名单值，最后强制设置 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`DISPLAY`、`XAUTHORITY`、`BROWSER`。PTY 的 `TERM` 为 `xterm-256color`，管道为 `dumb`。拒绝消息和日志不含环境变量值。
+
+| 帧 | 方向 | 负载与语义 |
+|---|---|---|
+| `0x02 DATA` | 双向 | 宿主发输入原始字节，客机发 PTY 字节或管道 stdout |
+| `0x03 RESIZE` | 宿主 → 客机 | `{"cols":140,"rows":40}`，仅 PTY，行列须非零 |
+| `0x04 EXIT` | 客机 → 宿主 | `{"code":N}`，输出完整时发送，信号退出按 `128 + signal` |
+| `0x05 ERROR` | 客机 → 宿主 | `{"code":"...","message":"...","exit_code"?:N}`，发送后关闭 |
+| `0x06 STDERR` | 客机 → 宿主 | 管道 stderr 原始字节 |
+| `0x07 STDIN_EOF` | 宿主 → 客机 | 空负载，仅非 PTY。排在已接收 `DATA` 之后，关闭子进程 stdin。随后禁止再发 `DATA` 或 `STDIN_EOF` |
+| `0x08 SIGNAL` | 宿主 → 客机 | `{"sig":"INT"\|"TERM"\|"HUP"\|"QUIT"}`。立即向管道会话组或 PTY 前台组发温和信号，取不到可用 PTY 前台组时发往会话组 |
+| `0x09 WINDOW` | 客机 → 宿主 | `{"bytes":N}`，为两种模式增加输入信用，首个窗口为 `262144` 字节 |
+| `0x0A OPEN2` | 宿主 → 客机 | 上文定义的严格启动请求，只允许作为首帧 |
+| `0x0B OPENED` | 客机 → 宿主 | `{"caps":[...],"cgroup_reap":true,"guestd_boot_id":"..."}`，启动成功的第一帧。`cgroup_reap` 如实报告本会话是否使用委派的回收子组 |
+
+| 状态 | 宿主可发送 | 客机响应与转移 |
+|---|---|---|
+| 建连 | `OPEN2` | 拒绝时仅发 `ERROR`。成功时先发 `OPENED`，紧接初始 `WINDOW`，之后才发会话输出 |
+| PTY 会话 | `DATA`、`RESIZE`、`SIGNAL` | 客机发 `DATA` 及回补 `WINDOW` |
+| 管道会话 | `DATA`（仅 `stdin: pipe`）、`STDIN_EOF`、`SIGNAL` | 客机发 stdout `DATA`、`STDERR` 及回补 `WINDOW`。`stdin: null` 绑定 `/dev/null` |
+| 结束 | 无 | 清理会话后发送 `EXIT` 或 `ERROR` 并关闭。连接已断或写入超时时直接清理并结束 |
+
+`DATA` 必须非空且不超过剩余信用。启用信用后单帧与在途输入总量上限均为 256 KiB。消费或管道 `EPIPE` 后丢弃的字节在累计 64 KiB 或输入队列排空时回补，每字节最多回补一次。输入写入和控制帧分发独立进行。所有输出经单一写者按整帧发送，单帧写入超过 15 秒时直接断连。
+
+会话子进程在两种模式都创建新进程组，仅 PTY 设置控制终端。有可用委派时，子进程在降权前进入专属 cgroup v2 叶级子组。`SIGNAL` 始终使用温和的进程组信号。正常退出、启动失败、协议错误、断连及写超时均触发清理。委派模式杀死并移除整个会话子组，可回收已脱离进程组的后代。无委派时回收原进程组；要求完整进程树回收的客户端应在 `required_caps` 中声明 `require_cgroup_reap`。
+
+子进程退出后最多等待 2 秒排空输出。各输出都正常到达 EOF 时，客机发完已排队输出，随后发 `EXIT`。输出未到 EOF 时，停止读取并清理子树，随后发送 `output_incomplete`，即使子进程原本退出码是 `0`。
+
+| `ERROR.code` | 含义 |
+|---|---|
+| `protocol_error` | 请求格式、字段、环境、帧顺序或输入信用非法 |
+| `unsupported` | `required_caps` 包含当前实例不支持的能力 |
+| `busy` | 会话槽满或共享栅栏准入等待超时 |
+| `cwd_unavailable` | 实例、共享代次或目录核验失败，或降权后无法进入严格工作目录 |
+| `spawn_failed` | 会话创建或目标程序启动失败 |
+| `output_incomplete` | 进程退出后输出未完整交付。`exit_code` 仅是诊断数据 |
 
 ## 4. 端口 `1026`：SSH 转发协议
 - 纯裸字节流：宿主连接客机 vsock `1026`，`cch-guestd` 立即连接 `127.0.0.1:22` 并双向拷贝，任一端 EOF 则半关闭/释放。

@@ -18,9 +18,9 @@
       "englishStatus" : "Proxy required",
       "isRunning" : false,
       "needsAttention" : true,
-      "powerDisabledReason" : "绑定节点后即可启动",
+      "powerDisabledReason" : "绑定代理后即可启动",
       "powerTitle" : "启动",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "stopped"
   },
@@ -46,7 +46,7 @@
       "needsAttention" : true,
       "powerDisabledReason" : "正在重置…",
       "powerTitle" : "启动",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "stopped"
   },
@@ -70,7 +70,7 @@
       "isRunning" : false,
       "needsAttention" : true,
       "powerTitle" : "关机",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "starting"
   },
@@ -96,7 +96,7 @@
       "needsAttention" : true,
       "powerDisabledReason" : "正在重置…",
       "powerTitle" : "关机",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "starting"
   },
@@ -120,7 +120,7 @@
       "isRunning" : false,
       "needsAttention" : true,
       "powerTitle" : "关机",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "running"
   },
@@ -146,7 +146,7 @@
       "needsAttention" : true,
       "powerDisabledReason" : "正在重置…",
       "powerTitle" : "关机",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "running"
   },
@@ -172,7 +172,7 @@
       "needsAttention" : true,
       "powerDisabledReason" : "正在关机…",
       "powerTitle" : "关机",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "stopping"
   },
@@ -198,7 +198,7 @@
       "needsAttention" : true,
       "powerDisabledReason" : "正在重置…",
       "powerTitle" : "关机",
-      "status" : "待绑定节点"
+      "status" : "待绑定代理"
     },
     "state" : "stopping"
   }

@@ -52,9 +52,15 @@ final class NodeWizard: ObservableObject {
     unowned let model: AppModel
     @Published var name: String
     @Published var exit: String
-    @Published var twoHop = false
-    @Published var front = ""
-    /// 新建 only: which kind of environment to create (本机网络 first: no node needed to get going).
+    @Published var relayExpanded = false
+    @Published var front = "" {
+        didSet {
+            if !front.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !relayExpanded {
+                relayExpanded = true
+            }
+        }
+    }
+    /// 新建 only: which kind of environment to create.
     @Published var netMode: NetworkMode = .fixedNode
     @Published var phase: Phase = .edit
     @Published var steps: [StepState] = [.waiting, .waiting, .waiting]
@@ -66,9 +72,10 @@ final class NodeWizard: ObservableObject {
     private var checkTask: Task<Void, Never>?
     private var checkGeneration = 0
 
-    init(model: AppModel, kind: Kind, prefill: String?) {
+    init(model: AppModel, kind: Kind, prefill: String?, result: ProxyProbe.Result? = nil) {
         self.model = model
         self.kind = kind
+        self.result = result
         switch kind {
         case .new: flavor = .new
         case .replace(let rt): flavor = Self.flavor(for: rt.mode, needsBinding: Self.needsBinding(rt))
@@ -80,7 +87,7 @@ final class NodeWizard: ObservableObject {
                 .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         }
         if prefill != nil { netMode = .fixedNode }
-        Publishers.CombineLatest3($exit, $front, $twoHop)
+        Publishers.CombineLatest($exit, $front)
             .debounce(for: .milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshDial() }
             .store(in: &bag)
@@ -114,7 +121,8 @@ final class NodeWizard: ObservableObject {
 
     var spec: NodeSheetSpec {
         NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase,
-                                               willRestart: willRestart, duplicateName: duplicateOf?.config.displayName))
+                                               willRestart: willRestart, duplicateName: duplicateOf?.config.displayName,
+                                               hasExitText: !trimmedExit.isEmpty, latencyMs: result?.latencyMs))
     }
     var title: String { spec.title }
 
@@ -167,19 +175,24 @@ final class NodeWizard: ObservableObject {
                               english: model.interfaceLocale.language.languageCode?.identifier == "en")
     }
 
+    var usesRelay: Bool { !trimmedFront.isEmpty }
+    var exitClassification: NodeInput.Classification { NodeInput.classify(exit) }
+    var frontClassification: NodeInput.Classification { NodeInput.classify(front) }
+
+    var frontNeedsAttention: Bool {
+        guard usesRelay else { return false }
+        if frontClassification.blockingMessage != nil { return true }
+        if case .failed(let host, _) = dial, host == firstHopDomain { return true }
+        return false
+    }
+
+    var isRelayVisible: Bool { relayExpanded || frontNeedsAttention }
+
     var validationError: String? {
         if let e = nameError { return e }
-        switch NodeURI.parse(exit) {
-        case .failure(let e): return e.description
-        case .success(let n): if let r = n.unsupportedReason { return r }
-        }
-        if twoHop {
-            switch NodeURI.parse(front) {
-            case .failure(let e): return "前置节点：\(e.description)"
-            case .success(let n): if let r = n.unsupportedReason { return "前置节点：\(r)" }
-            }
-        }
-        if case .failed(let host, _) = dial, host == firstHopDomain { return "无法解析 \(host)" }
+        if let e = exitClassification.blockingMessage { return e }
+        if usesRelay, let e = frontClassification.blockingMessage { return "中转代理：\(e)" }
+        if case .failed(let host, _) = dial, host == firstHopDomain { return "找不到服务器 \(host)" }
         return nil
     }
 
@@ -202,14 +215,18 @@ final class NodeWizard: ObservableObject {
     /// The secret as it will be stored: the first hop carries the resolved `dial_ip`.
     var secret: ProxySecret {
         var exitLink = trimmedExit
-        var frontLink: String? = twoHop ? trimmedFront : nil
+        var frontLink: String? = usesRelay ? trimmedFront : nil
         if let ip = dial.resolvedIP(for: firstHopDomain) {
             if let f = frontLink { frontLink = NodeURI.withDialIP(f, ip: ip) } else { exitLink = NodeURI.withDialIP(exitLink, ip: ip) }
         }
         return ProxySecret(exit: exitLink, front: frontLink)
     }
 
-    private var firstHop: NodeSpec? { try? NodeURI.parse(twoHop ? trimmedFront : trimmedExit).get() }
+    private var firstHop: NodeSpec? {
+        let raw = usesRelay ? trimmedFront : trimmedExit
+        if case .valid(let spec) = NodeInput.classify(raw) { return spec }
+        return nil
+    }
 
     /// Host of the first hop when it is a domain without a pinned `dial_ip`.
     private var firstHopDomain: String? {
@@ -302,7 +319,7 @@ final class NodeWizard: ObservableObject {
                 }
                 model.sheet = nil
                 // A restart reports its outcome after the binding and guest startup settle.
-                if !restarts { model.showToast(flavor == .replace ? "已切换节点" : "已绑定固定节点") }
+                if !restarts { model.showToast(flavor == .replace ? "已更换代理" : "已绑定代理") }
             } catch {
                 phase = .failed("保存失败：\(error)")
             }
@@ -345,12 +362,12 @@ final class NodeWizard: ObservableObject {
 
     static func reportNodeRestart(_ result: Result<Void, Error>, model: AppModel?) {
         switch result {
-        case .success: model?.showToast("已切换节点")
+        case .success: model?.showToast("已更换代理")
         case .failure(let timeout as AccountRuntime.GuestStartupTimeout):
             model?.showToast(timeout.title)
         case .failure(let error as AccountRuntime.BoundNodeStartupError):
             model?.dialog = .error(error.description)
-        case .failure(let error): model?.dialog = .error("绑定固定节点失败：\(error)")
+        case .failure(let error): model?.dialog = .error("绑定代理失败：\(error)")
         }
     }
 }
@@ -392,7 +409,15 @@ struct NodeSheetPage {
         switch wizard.phase {
         case .edit:
             if wizard.flavor == .new {
-                ModeTabs(selection: $wizard.netMode)
+                VStack(alignment: .leading, spacing: 8) {
+                    ModeTabs(selection: $wizard.netMode)
+                    if let desc = wizard.spec.modeDescription {
+                        Text(desc)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 nameField
             }
             if !wizard.createsWithoutNode {
@@ -417,45 +442,134 @@ struct NodeSheetPage {
     }
 
     @ViewBuilder private var nodeFields: some View {
-            // The only two warnings the form keeps: binding locks the account to the node (and restarts it),
+            // The only two warnings the form keeps: binding locks the account to the proxy (and restarts it),
             // and a different region can trip risk control on a logged-in account.
             if let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
             }
-            CCFormField(wizard.twoHop ? "出口节点" : "节点") {
-                CCTextField(text: $wizard.exit, placeholder: "socks5://、vless://、trojan://、ss://", style: .mono, dot: linkDotColor)
+            CCFormField("代理链接") {
+                CCTextField(text: $wizard.exit, placeholder: "粘贴代理链接，或 IP:端口:用户名:密码", style: .mono,
+                            dot: dotColor(for: wizard.exitClassification))
+            } trailing: {
+                Group {
+                    if let title = wizard.spec.getNodeLinkTitle {
+                        Button {
+                            NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(title)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(.ccLink)
+                        .help("在浏览器中打开 cchouse.app/cloud")
+                        .accessibilityLabel(title)
+                    } else {
+                        // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
+                        Color.clear.frame(width: 0, height: 22)
+                    }
+                }.frame(height: 22)
+            }
+            if case .convert(let conversion) = wizard.exitClassification {
+                ProxyConversionBox(conversion: conversion) { wizard.exit = $0 }
             }
             DialIPBox(dial: wizard.dial, retry: { wizard.retryDial() })
             HStack {
-                Text("两跳").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        wizard.relayExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: wizard.isRelayVisible ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(wizard.usesRelay && !wizard.isRelayVisible ? "高级：经中转连接（已启用）" : "高级：经中转连接")
+                    }
+                }
+                .buttonStyle(.ccLink)
                 Spacer()
-                Toggle("两跳", isOn: $wizard.twoHop.animation(.easeOut(duration: 0.16)))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .tint(Palette.accent)
-                    .labelsHidden()
             }
-            if wizard.twoHop {
-                CCFormField("前置节点") {
-                    CCTextField(text: $wizard.front, placeholder: "vless://…@front.example.com:443?security=reality", style: .mono)
+            if wizard.isRelayVisible {
+                CCFormField("中转代理") {
+                    CCTextField(text: $wizard.front,
+                                placeholder: "粘贴中转代理链接（如 vless://、trojan://）",
+                                style: .mono,
+                                dot: wizard.usesRelay ? dotColor(for: wizard.frontClassification) : nil)
+                } trailing: {
+                    if !wizard.front.isEmpty {
+                        Button("清空") {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                wizard.front = ""
+                                wizard.relayExpanded = false
+                            }
+                        }
+                        .buttonStyle(.ccLink)
+                    } else {
+                        Color.clear.frame(width: 0, height: 22)
+                    }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
+                if case .convert(let conversion) = wizard.frontClassification {
+                    ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
+                }
+                Text("连接顺序：本机 → 中转代理 → 代理链接（最终 IP）")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: note) }
-            if let err = wizard.validationError, !wizard.exit.isEmpty, !isDialFailure, err != wizard.nameError {
-                Text(err).font(.system(size: 12)).foregroundStyle(Palette.red)
+            if let inline = inlineValidationNotice {
+                Text(inline.text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(inline.tone == .warning ? Palette.amber : Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+    }
+
+    private var inlineValidationNotice: (text: String, tone: NodeInput.Tone)? {
+        guard !isDialFailure, wizard.nameError == nil else { return nil }
+        switch wizard.exitClassification {
+        case .empty:
+            guard wizard.usesRelay else { return nil }
+            switch wizard.frontClassification {
+            case .empty, .convert: return nil
+            case .valid: return (NodeParseError.empty.description, .error)
+            case .unsupported(let msg): return ("中转代理：\(msg)", .warning)
+            case .invalid(let msg): return ("中转代理：\(msg)", .error)
+            }
+        case .convert:
+            return nil
+        case .unsupported(let msg):
+            return (msg, .warning)
+        case .invalid(let msg):
+            return (msg, .error)
+        case .valid:
+            guard wizard.usesRelay else { return nil }
+            switch wizard.frontClassification {
+            case .empty, .valid, .convert: return nil
+            case .unsupported(let msg): return ("中转代理：\(msg)", .warning)
+            case .invalid(let msg): return ("中转代理：\(msg)", .error)
+            }
+        }
     }
 
     private var isDialFailure: Bool { if case .failed = wizard.dial { return true }; return false }
 
     @ViewBuilder private var checkRows: some View {
-            ForEach(NodeCheckStep.allCases, id: \.rawValue) { step in
-                StepRow(title: step.title, state: wizard.steps[step.rawValue])
+            // Pass each step's current state by value into ForEach's data; iterating constant
+            // NodeCheckStep.allCases while reading wizard.steps inside the closure lets SwiftUI skip
+            // re-invoking the closure because NodeSheetPage holds only the same wizard reference.
+            let rows = NodeCheckStep.allCases.map { (step: $0, state: wizard.steps[$0.rawValue]) }
+            ForEach(rows, id: \.step.rawValue) { row in
+                StepRow(title: row.step.title, state: row.state)
             }
             if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
             if case .passed = wizard.phase, let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
+            }
+            if case .passed = wizard.phase, let latencyNote = wizard.spec.latencyNote {
+                NoteBox(tone: .amber, text: latencyNote)
             }
             if let note = wizard.spec.duplicateNote {
                 NoteBox(tone: .amber, text: note)
@@ -517,14 +631,38 @@ struct NodeSheetPage {
         }
     }
 
-    /// The link's state as a dot at the field's right end: gray empty, green usable, amber unsupported, red invalid.
-    private var linkDotColor: Color {
-        let trimmed = wizard.exit.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return Palette.grayDot }
-        switch NodeURI.parse(trimmed) {
-        case .success(let n): return n.unsupportedReason == nil ? Palette.green : Palette.amber
-        case .failure: return Palette.red
+    /// The link's state as a dot at the field's right end: gray empty, green usable, amber unsupported/convertible, red invalid.
+    private func dotColor(for classification: NodeInput.Classification) -> Color {
+        switch classification.tone {
+        case .neutral: return Palette.grayDot
+        case .valid: return Palette.green
+        case .warning: return Palette.amber
+        case .error: return Palette.red
         }
+    }
+}
+
+private struct ProxyConversionBox: View {
+    let conversion: NodeInput.Conversion
+    let apply: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(conversion.hint)
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.natText)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                Button("按 SOCKS5 填入") { apply(conversion.socks5) }
+                    .buttonStyle(.ccLink)
+                Button("按 HTTP 填入") { apply(conversion.http) }
+                    .buttonStyle(.ccLink)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 11).padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.natBg))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.natBorder, lineWidth: 0.5))
     }
 }
 
@@ -552,7 +690,7 @@ private struct DialIPBox: View {
             EmptyView()
         case .failed(let host, let message):
             HStack(alignment: .top, spacing: 8) {
-                Text("无法解析 \(host)")
+                Text("找不到服务器 \(host)")
                     .help(message)
                     .font(.system(size: 12)).foregroundStyle(Palette.dangerText)
                     .textSelection(.enabled)

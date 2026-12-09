@@ -1,4 +1,6 @@
+import AppKit
 import CCHCore
+import CryptoKit
 import Darwin
 import Foundation
 import Virtualization
@@ -9,11 +11,81 @@ final class ControlServer {
     private let path: String
     private var listenFD: Int32 = -1
     private weak var model: AppModel?
-    private var live: [ObjectIdentifier: FDBridge] = [:]
+    private final class LiveSession {
+        let account: AccountID
+        let bridge: FDBridge
+        let bootID: String?
+        var pasteToken: String?
+        var imagePasteApproved = false
+
+        init(account: AccountID, bridge: FDBridge, bootID: String?, pasteToken: String?) {
+            self.account = account
+            self.bridge = bridge
+            self.bootID = bootID
+            self.pasteToken = pasteToken
+        }
+    }
+
+    private struct ImagePasteWork {
+        let id: UUID
+        let session: LiveSession
+        let task: Task<Void, Never>
+        let watch: DispatchSourceRead
+    }
+
+    enum ImagePasteDecision { case once, allowSession, cancel }
+    var confirmImagePaste: (AccountRuntime) async -> ImagePasteDecision = { await presentImagePasteAlert(for: $0) }
+    var hasPasteboardImage: () -> Bool = { ClipboardImageReader.hasImageOnPasteboard() }
+    var readPasteboardPNG: () -> Data? = { ClipboardImageReader.readPNG() }
+    var pasteboardChangeCount: () -> Int = { NSPasteboard.general.changeCount }
+    var sendImageRequest: (AccountRuntime, GuestProtocol.Request) async throws -> GuestChannel.Body = {
+        try await $0.guest.sendAsync($1, timeout: 5)
+    }
+    private var imagePasteWork: [Int32: ImagePasteWork] = [:]
+    private var lastImagePaste: (id: UUID, task: Task<Void, Never>)?
+
+    @MainActor
+    final class GuestSocket {
+        let fileDescriptor: Int32
+        private let release: () -> Void
+
+        init(_ fileDescriptor: Int32, release: @escaping () -> Void) {
+            self.fileDescriptor = fileDescriptor
+            self.release = release
+        }
+
+        func close() { release() }
+    }
+
+    @MainActor
+    final class PendingHandshake {
+        let fd: Int32
+        let runtime: AccountRuntime
+        var connection: GuestSocket?
+        var task: Task<Void, Never>?
+        var clientWatch: DispatchSourceRead?
+
+        init(fd: Int32, runtime: AccountRuntime) {
+            self.fd = fd
+            self.runtime = runtime
+        }
+
+        func cancel() {
+            clientWatch?.cancel()
+            task?.cancel()
+            if let connection {
+                shutdown(connection.fileDescriptor, SHUT_RDWR)
+                connection.close()
+                self.connection = nil
+            }
+        }
+    }
+
+    private var live: [UUID: LiveSession] = [:]
     private var requests: Set<Int32> = []
-    private var connecting: [Int32: AccountRuntime] = [:]
     private var drained: (() -> Void)?
-    private var pendingHandshakes = 0
+    private var pendingHandshakes: [Int32: PendingHandshake] = [:]
+    private var closingReplies = 0
 
     nonisolated private static let shutdownResponse = ControlResponse.error("cchouse 正在退出", code: "busy")
 
@@ -66,6 +138,8 @@ final class ControlServer {
     func stop() {
         stopListening()
         unlink(path)
+        for fd in Array(requests) { finish(fd, Self.shutdownResponse) }
+        live.values.forEach { $0.bridge.cancel() }
     }
 
     private func stopListening() {
@@ -142,13 +216,20 @@ final class ControlServer {
 
     private func finish(_ fd: Int32, _ data: Data) {
         guard requests.remove(fd) != nil else { return }
-        connecting.removeValue(forKey: fd)?.externalSessionClosed()
-        pendingHandshakes += 1
+        if let work = imagePasteWork.removeValue(forKey: fd) {
+            work.watch.cancel()
+            work.task.cancel()
+        }
+        if let pending = pendingHandshakes.removeValue(forKey: fd) {
+            pending.cancel()
+            pending.runtime.externalSessionClosed()
+        }
+        closingReplies += 1
         DispatchQueue.global().async { [self] in
             reply(fd, data)
             close(fd)
             DispatchQueue.main.async {
-                self.pendingHandshakes -= 1
+                self.closingReplies -= 1
                 self.finishDrain()
             }
         }
@@ -160,12 +241,12 @@ final class ControlServer {
         stopListening()
         for fd in Array(requests) { finish(fd, Self.shutdownResponse) }
         drained = completion
-        live.values.forEach { $0.cancel() }
+        live.values.forEach { $0.bridge.cancel() }
         finishDrain()
     }
 
     private func finishDrain() {
-        guard live.isEmpty, pendingHandshakes == 0, let drained else { return }
+        guard live.isEmpty, pendingHandshakes.isEmpty, closingReplies == 0, let drained else { return }
         self.drained = nil
         drained()
     }
@@ -184,6 +265,16 @@ final class ControlServer {
         if case .getDefault = req {
             finish(fd, ControlResponse.defaultAccount(model.defaultID.flatMap(model.runtime).map(Self.summary),
                                                       accountCount: model.runtimes.count))
+            return
+        }
+        if case .pasteClipboardImage(let account, let token) = req {
+            guard let rt = model.runtime(account),
+                  let session = live.values.first(where: { $0.account == account && $0.pasteToken == token }),
+                  session.bridge.isLive else {
+                finish(fd, ControlResponse.error("图片粘贴会话无效", code: "bad_request"))
+                return
+            }
+            pasteClipboardImage(for: rt, session: session, fd: fd)
             return
         }
         guard let id = req.account, let rt = model.runtime(id) else {
@@ -210,48 +301,29 @@ final class ControlServer {
             case .success(let r): (guestCwd, notice) = r
             case .failure(let e): finish(fd, e.data); return
             }
-            reserveSession(fd, rt)
-            withRunningVM(rt) { vm in
-                guard self.requests.contains(fd) else { return }
-                guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
-                Vsock.connectRetrying(vm, port: VsockPort.pty, attempts: 60) { r in
-                    guard self.canConnect(fd, vm, rt, r) else { return }
-                    switch r {
-                    case .failure(let e): self.finish(fd, ControlResponse.error("终端服务不可用：\(e.localizedDescription)", code: "guest_unavailable"))
-                    case .success(let conn):
-                        let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
-                        self.pendingHandshakes += 1
-                        Self.sendPTYOpen(open, to: conn.fileDescriptor) { error in
-                            // Hold conn through the write and recheck admission before handing it to the bridge.
-                            defer {
-                                self.pendingHandshakes -= 1
-                                self.finishDrain()
-                            }
-                            guard self.canConnect(fd, vm, rt, r) else { return }
-                            if let error {
-                                conn.close()
-                                self.finish(fd, ControlResponse.error("无法打开终端：\(String(cString: strerror(error)))",
-                                                                      code: "guest_unavailable"))
-                                return
-                            }
-                            self.bridge(client: fd, conn: conn, rt: rt,
-                                        response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]))
-                        }
+            let pending = reserveSession(fd, rt)
+            connectGuest(pending, port: VsockPort.pty) { vm, conn in
+                let dupFD = fcntl(conn.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+                guard dupFD >= 0 else { self.finish(fd, Self.sessionRefusal); return }
+                let open = PTYFrame.open(cols: cols, rows: rows, cwd: guestCwd, cmd: exec).encoded()
+                Self.sendPTYOpen(open, to: dupFD) { error in
+                    close(dupFD)
+                    guard self.checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+                    if let error {
+                        self.finish(fd, ControlResponse.error("无法打开终端：\(String(cString: strerror(error)))",
+                                                              code: "guest_unavailable"))
+                        return
                     }
+                    self.bridge(pending, response: ControlResponse.ok(["cwd": guestCwd ?? NSNull(), "notice": notice ?? NSNull()]),
+                                filterPTY: true)
                 }
             }
+        case .attachV2(_, let session):
+            attachV2(session, account: rt, model: model, fd: fd)
         case .sshProxy:
-            reserveSession(fd, rt)
-            withRunningVM(rt) { vm in
-                guard self.requests.contains(fd) else { return }
-                guard let vm else { self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed")); return }
-                Vsock.connectRetrying(vm, port: VsockPort.ssh, attempts: 60) { r in
-                    guard self.canConnect(fd, vm, rt, r) else { return }
-                    switch r {
-                    case .failure(let e): self.finish(fd, ControlResponse.error("SSH 转发不可用：\(e.localizedDescription)", code: "guest_unavailable"))
-                    case .success(let conn): self.bridge(client: fd, conn: conn, rt: rt, response: ControlResponse.ok())
-                    }
-                }
+            let pending = reserveSession(fd, rt)
+            connectGuest(pending, port: VsockPort.ssh) { _, _ in
+                self.bridge(pending, response: ControlResponse.ok())
             }
         case .guestClipboardSet(_, let text):
             guard rt.vmState == .running else { finish(fd, ControlResponse.error("未开机", code: "not_running")); return }
@@ -275,8 +347,138 @@ final class ControlServer {
             } catch {
                 finish(fd, ControlResponse.error("设为默认账号失败：\(error)", code: "state_write_failed"))
             }
-        case .list, .getDefault:
+        case .list, .getDefault, .pasteClipboardImage:
             break
+        }
+    }
+
+    private static func imageDisposition(_ disposition: String, notice: String? = nil) -> Data {
+        var fields = ["disposition": disposition]
+        fields["notice"] = notice
+        return ControlResponse.ok(fields)
+    }
+
+    private func imagePasteRefusal(for rt: AccountRuntime, session: LiveSession) -> String? {
+        guard session.pasteToken != nil, session.bridge.isLive, rt.vmState == .running,
+              rt.lifecycleRefusal == nil, rt.guest.interactionsAllowed,
+              let peer = rt.shareFence.peer, peer.supportsClipboardImage, peer.bootID == session.bootID else {
+            return "当前账号状态暂不支持粘贴图片"
+        }
+        guard rt.clipboardSyncEnabled else {
+            session.imagePasteApproved = false
+            return "该账号已关闭剪贴板同步，未粘贴图片"
+        }
+        return nil
+    }
+
+    private func pasteClipboardImage(for rt: AccountRuntime, session: LiveSession, fd: Int32) {
+        guard hasPasteboardImage() else { finish(fd, Self.imageDisposition("passthrough")); return }
+        if let refusal = imagePasteRefusal(for: rt, session: session) {
+            finish(fd, Self.imageDisposition("cancelled", notice: refusal))
+            return
+        }
+
+        let watchFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        guard watchFD >= 0 else { finish(fd, Self.imageDisposition("cancelled")); return }
+        let changeCount = pasteboardChangeCount()
+        let id = UUID()
+        let previous = lastImagePaste?.task
+        let task = Task {
+            defer { if lastImagePaste?.id == id { lastImagePaste = nil } }
+            // Serialize confirmation and publication: guestd has one pending image slot per VM.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            let response = await transferClipboardImage(to: rt, session: session, changeCount: changeCount)
+            guard let work = imagePasteWork[fd], work.id == id else { return }
+            imagePasteWork.removeValue(forKey: fd)
+            work.watch.cancel()
+            finish(fd, response)
+        }
+        let watch = DispatchSource.makeReadSource(fileDescriptor: watchFD, queue: .main)
+        watch.setCancelHandler { close(watchFD) }
+        watch.setEventHandler { [weak self] in
+            guard let self, self.imagePasteWork[fd]?.id == id else { return }
+            self.finish(fd, Self.imageDisposition("cancelled"))
+        }
+        imagePasteWork[fd] = ImagePasteWork(id: id, session: session, task: task, watch: watch)
+        lastImagePaste = (id, task)
+        watch.resume()
+    }
+
+    private func transferClipboardImage(to rt: AccountRuntime, session: LiveSession, changeCount: Int) async -> Data {
+        let vm = rt.readyVM
+        let boot = session.bootID
+        let interrupted = "图片粘贴已取消，账号环境或会话已变化"
+        func refusal() -> String? {
+            guard !Task.isCancelled, rt.readyVM == vm else { return interrupted }
+            return imagePasteRefusal(for: rt, session: session)
+        }
+        func changedClipboard() -> Data? {
+            guard pasteboardChangeCount() != changeCount else { return nil }
+            return hasPasteboardImage() ? Self.imageDisposition("cancelled", notice: "剪贴板已变化，请重新按 Ctrl-V")
+                                        : Self.imageDisposition("passthrough")
+        }
+
+        if let reason = refusal() { return Self.imageDisposition("cancelled", notice: reason) }
+        if let changed = changedClipboard() { return changed }
+        if !session.imagePasteApproved {
+            let decision = await confirmImagePaste(rt)
+            guard decision != .cancel else { return Self.imageDisposition("cancelled") }
+            if let reason = refusal() { return Self.imageDisposition("cancelled", notice: reason) }
+            if let changed = changedClipboard() { return changed }
+            if decision == .allowSession { session.imagePasteApproved = true }
+        }
+        guard let png = readPasteboardPNG() else { return Self.imageDisposition("passthrough") }
+        guard !png.isEmpty, png.count <= GuestProtocol.clipboardImageMax else {
+            return Self.imageDisposition("cancelled", notice: "剪贴板图片转换为 PNG 后超过 3 MiB 上限或无法转换")
+        }
+        guard png.starts(with: GuestProtocol.pngSignature) else {
+            return Self.imageDisposition("cancelled", notice: "剪贴板图片无法转换为 PNG")
+        }
+
+        let transferID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let digest = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+        func send(_ request: GuestProtocol.Request) async throws {
+            if let reason = refusal() { throw RuntimeError(reason) }
+            let reply = try await sendImageRequest(rt, request)
+            guard reply["ok"]?.bool == true else { throw RuntimeError("账号环境未确认图片传输") }
+        }
+
+        do {
+            try await send(.clipboardImageBegin(transferID: transferID, totalBytes: png.count, sha256: digest))
+            let chunkSize = 768 * 1024
+            for offset in stride(from: png.startIndex, to: png.endIndex, by: chunkSize) {
+                let chunk = png[offset..<min(offset + chunkSize, png.endIndex)]
+                try await send(.clipboardImageChunk(transferID: transferID, dataBase64: chunk.base64EncodedString()))
+            }
+            try await send(.clipboardImageCommit(transferID: transferID))
+            if let reason = refusal() { throw RuntimeError(reason) }
+            return Self.imageDisposition("ready")
+        } catch {
+            if rt.readyVM == vm, rt.shareFence.peer?.bootID == boot {
+                _ = try? await sendImageRequest(rt, .clipboardImageClear)
+            }
+            return Self.imageDisposition("cancelled", notice: "图片传输失败：账号环境未确认图片已就绪")
+        }
+    }
+
+    private static func presentImagePasteAlert(for rt: AccountRuntime) async -> ImagePasteDecision {
+        guard let window = AppDelegate.shared?.window, window.attachedSheet == nil, !Task.isCancelled else { return .cancel }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "将剪贴板图片粘贴到「\(rt.config.displayName)」？"
+        alert.informativeText = "仅将当前剪贴板中的图片发送到该隔离账号环境，不会同步到其他账号。"
+        alert.addButton(withTitle: "粘贴")
+        alert.addButton(withTitle: "本次会话不再询问")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        switch await PanelPresenter.present(alert, over: window) {
+        case .alertFirstButtonReturn: return .once
+        case .alertSecondButtonReturn: return .allowSession
+        default: return .cancel
         }
     }
 
@@ -285,6 +487,181 @@ final class ControlServer {
     }
 
     struct Refusal: Error { let data: Data }
+
+    private static let cwdUnavailable = ControlResponse.error("工作目录不可用或未获授权", code: "cwd_unavailable")
+
+    private func strictCwd(_ session: AttachV2, rt: AccountRuntime, model: AppModel) -> AttachCwd.StrictOutcome {
+        AttachCwd.strict(session.cwd, share: session.share, tty: session.tty,
+                         folders: rt.config.sharedFolders.filter { rt.folderIssues[$0.id] == nil },
+                         dataRoot: model.store.paths.root.path)
+    }
+
+    private func attachV2(_ session: AttachV2, account rt: AccountRuntime, model: AppModel, fd: Int32) {
+        if session.isVersionProbe && rt.vmState != .running {
+            finish(fd, ControlResponse.error("账号环境未运行", code: "not_running"))
+            return
+        }
+        let intent = strictCwd(session, rt: rt, model: model)
+        switch intent {
+        case .unavailable: finish(fd, Self.cwdUnavailable); return
+        case .changed:
+            finish(fd, ControlResponse.error("确认后目录已变化，请重新授权", code: "folder_changed")); return
+        case .ask(let snapshot):
+            finish(fd, ControlResponse.error("当前目录尚未共享给该账号", code: "folder_unshared",
+                   extra: ["folder_path": FolderPolicy.display(snapshot.realPath),
+                           "share_token": AttachShare.token(snapshot.identity)]))
+            return
+        case .home, .guestPath, .mounted, .share: break
+        }
+        let pending = reserveSession(fd, rt, strict: true)
+        let open: (VZVirtualMachine?) -> Void = { vm in
+            guard self.checkSession(pending) else { return }
+            guard let vm else {
+                self.finish(fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed"))
+                return
+            }
+            pending.task = Task {
+                await self.openStrictSession(pending, vm: vm, session: session, intent: intent, model: model)
+            }
+        }
+        if session.isVersionProbe { open(rt.vm) }
+        else { withRunningVM(rt, open) }
+    }
+
+    private func openStrictSession(_ pending: PendingHandshake, vm: VZVirtualMachine, session: AttachV2,
+                                   intent: AttachCwd.StrictOutcome, model: AppModel) async {
+        var caps = Set(AttachV2.baseCaps + session.requiredCaps)
+        let rt = pending.runtime, fd = pending.fd
+        let cwd: PTYFrame.Open2.Cwd
+        let shown: String?, notice: String?
+        var admitted: ShareFenceCoordinator.Committed?
+        switch intent {
+        case .home(let explanation):
+            cwd = .guestHome; shown = nil; notice = explanation
+        case .guestPath(let path):
+            cwd = .guestPath(path); shown = path; notice = nil
+        case .mounted, .share:
+            caps.insert("share_fence")
+            let fence = rt.shareFence
+            let identified = await fence.wait { fence.peer != nil }
+            guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+            guard identified, let peer = fence.peer else { finish(fd, Self.sessionRefusal); return }
+            if rt.config.samePath { caps.insert("same_path") }
+            guard caps.isSubset(of: Set(peer.capabilities)),
+                  !caps.contains(AttachV2.requireCgroupReap) || peer.cgroupReap else {
+                finish(fd, Self.handshakeError(.unsupported)); return
+            }
+            if case .share(let approved) = intent {
+                // Recheck the exact approval after boot and capability discovery. The original host
+                // spelling may have changed while the CLI was waiting.
+                let fresh = strictCwd(session, rt: rt, model: model)
+                if fresh == .share(approved) {
+                    do {
+                        _ = try rt.addFolder(approved)
+                        model.notifySamePathFolderChange(rt)
+                    } catch let issue as SamePathPolicy.Issue {
+                        finish(fd, ControlResponse.error(issue.description, code: "cwd_unavailable")); return
+                    } catch {
+                        finish(fd, ControlResponse.error("目录已变化或无法共享", code: "folder_changed")); return
+                    }
+                } else if case .mounted = fresh {
+                    guard case .host(let path) = session.cwd, (try? FolderPolicy.inspect(path)) == approved else {
+                        finish(fd, Self.cwdUnavailable); return
+                    }
+                } else {
+                    finish(fd, Self.cwdUnavailable); return
+                }
+            }
+            let settled = await fence.wait(timeout: 11) { fence.committed != nil || fence.peer?.supportsFence == false }
+            guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+            if fence.peer?.supportsFence == false { finish(fd, Self.handshakeError(.unsupported)); return }
+            guard settled, let snapshot = fence.committed else { finish(fd, Self.sessionRefusal); return }
+            guard case .mounted(let name, let parts, let display, let root) = strictCwd(session, rt: rt, model: model),
+                  snapshot.names.contains(name), rt.isMountedShare(name, matching: root) else {
+                finish(fd, Self.cwdUnavailable); return
+            }
+            let samePath = rt.config.samePath
+            if samePath {
+                caps.insert("same_path")
+                guard fence.peer?.supportsSamePath == true else { finish(fd, Self.handshakeError(.unsupported)); return }
+            } else if !session.requiredCaps.contains("same_path") {
+                caps.remove("same_path")
+            }
+            let mapped: MappedDirectory
+            switch Self.sharedWorkingDirectory(snapshot: snapshot, name: name, parts: parts, root: root,
+                                               display: display, samePath: samePath) {
+            case .success(let directory): mapped = directory
+            case .failure(let refusal): finish(fd, refusal.data); return
+            }
+            admitted = snapshot
+            cwd = mapped.cwd
+            shown = mapped.shown
+            if session.tty && !session.isVersionProbe {
+                let mountedRoots = rt.config.sharedFolders.filter { snapshot.names.contains($0.shareName) }.map(\.hostPath)
+                notice = GitWorktreeDiagnostic.notice(hostCwd: mapped.hostPath, sharedRoots: mountedRoots,
+                                                     samePathActive: samePath)
+            } else {
+                notice = nil
+            }
+        case .ask, .changed, .unavailable:
+            finish(fd, Self.cwdUnavailable); return
+        }
+
+        guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+        let open = PTYFrame.Open2(cols: session.cols, rows: session.rows, cmd: session.exec, tty: session.tty,
+                                  stdin: session.stdin, cwd: cwd, requiredCaps: caps.sorted(), env: session.env)
+        dialGuest(pending, vm: vm, port: VsockPort.pty, attempts: 10) { vm, _ in
+            if let admitted, admitted != rt.shareFence.committed {
+                self.finish(fd, Self.sessionRefusal); return
+            }
+            self.negotiate(pending, open: open, shown: shown, notice: notice, instance: ObjectIdentifier(vm))
+        }
+    }
+
+    struct MappedDirectory {
+        let cwd: PTYFrame.Open2.Cwd
+        let shown: String
+        let hostPath: String
+    }
+
+    static func sharedWorkingDirectory(snapshot: ShareFenceCoordinator.Committed, name: String, parts: [String],
+                                       root: FolderSnapshot, display: String, samePath: Bool) -> Result<MappedDirectory, Refusal> {
+        guard !samePath || snapshot.samePathShares.contains(name) else { return .failure(Refusal(data: cwdUnavailable)) }
+        let hostPath = ([root.realPath] + parts).joined(separator: "/")
+        let cwd = PTYFrame.Open2.Cwd.hostPath(shareName: name, relativeComponents: parts, guestdBootID: snapshot.bootID,
+                                             generation: snapshot.generation, samePath: samePath)
+        return .success(MappedDirectory(cwd: cwd, shown: samePath ? hostPath : display, hostPath: hostPath))
+    }
+
+    func negotiate(_ pending: PendingHandshake, open: PTYFrame.Open2, shown: String?, notice: String?,
+                   instance: ObjectIdentifier?) {
+        guard checkSession(pending, instance: instance), let connection = pending.connection else { return }
+        let dupFD = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+        guard dupFD >= 0 else { finish(pending.fd, Self.sessionRefusal); return }
+        _ = fcntl(dupFD, F_SETNOSIGPIPE, 1)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = PTYHandshake.run(fd: dupFD, open: open)
+            close(dupFD)
+            DispatchQueue.main.async {
+                guard self.checkSession(pending, instance: instance) else { return }
+                switch outcome {
+                case .failure(let failure): self.finish(pending.fd, Self.handshakeError(failure))
+                case .success(let accepted):
+                    let pasteToken = open.tty ? UUID().uuidString : nil
+                    var fields: [String: Any] = ["mode": open.tty ? "pty" : "pipe",
+                                                 "caps": accepted.opened.caps, "cgroup_reap": accepted.opened.cgroupReap,
+                                                 "cwd": shown ?? NSNull(), "notice": notice ?? NSNull()]
+                    fields["paste_token"] = pasteToken
+                    self.bridge(pending, response: ControlResponse.ok(fields), prefix: accepted.prefix, filterPTY: open.tty,
+                                pasteToken: pasteToken, bootID: accepted.opened.guestdBootID)
+                }
+            }
+        }
+    }
+
+    private static func handshakeError(_ failure: PTYHandshake.Failure) -> Data {
+        ControlResponse.error(failure.message, code: failure.code)
+    }
 
     /// Maps the CLI's host cwd onto a shared folder. An unshared directory is never shared silently and
     /// never through an app window: `cch` asks 「共享当前目录？[Y/n]」 in the user's terminal (AttachCwd).
@@ -300,6 +677,8 @@ final class ControlServer {
             return .failure(Refusal(data: ControlResponse.error(
                 "当前目录「\(shown)」尚未共享给 \(rt.config.displayName)。请在终端中确认共享（需要新版 cch），或在 cchouse 的「项目文件夹」里添加。",
                 code: "folder_unshared", extra: ["folder_path": shown, "share_token": AttachShare.token(snap.identity)])))
+        case .unavailable:
+            return .failure(Refusal(data: Self.cwdUnavailable))
         case .refuse(let m):
             return .failure(Refusal(data: ControlResponse.error(m, code: "folder_changed")))
         case .share(let snap):
@@ -319,19 +698,111 @@ final class ControlServer {
         rt.start { _ in body(rt.vmState == .running ? rt.vm : nil) }
     }
 
-    private func reserveSession(_ fd: Int32, _ rt: AccountRuntime) {
-        connecting[fd] = rt
+    private static let sessionRefusal = ControlResponse.error("账号环境终端已取消或暂时不可用", code: "busy")
+
+    func reserveSession(_ fd: Int32, _ rt: AccountRuntime, strict: Bool = false) -> PendingHandshake {
+        let pending = PendingHandshake(fd: fd, runtime: rt)
+        requests.insert(fd)
+        pendingHandshakes[fd] = pending
+        let account = rt.id
+        rt.onExternalSessionsRevoked = { [weak self] in self?.cancelSessions(account) }
+        rt.onImagePasteRevoked = { [weak self] in self?.revokeImagePaste(for: account) }
         rt.externalSessionOpened()
+        let watchFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        if watchFD >= 0 {
+            let watch = DispatchSource.makeReadSource(fileDescriptor: watchFD, queue: .main)
+            watch.setCancelHandler { close(watchFD) }
+            watch.setEventHandler { [weak self, weak pending] in
+                guard let self, let pending, self.pendingHandshakes[fd] === pending else { return }
+                // Legacy callers may have already queued stream bytes behind the request.
+                if !strict {
+                    var byte: UInt8 = 0
+                    let count = recv(watchFD, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                    if count > 0 { pending.clientWatch?.cancel(); return }
+                    if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
+                }
+                self.finish(fd, Self.sessionRefusal)
+            }
+            pending.clientWatch = watch
+            watch.resume()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 70) { [weak self, weak pending] in
+            guard let self, let pending, self.pendingHandshakes[fd] === pending else { return }
+            self.finish(fd, Self.sessionRefusal)
+        }
+        return pending
     }
 
-    private func canConnect(_ fd: Int32, _ vm: VZVirtualMachine, _ rt: AccountRuntime,
-                            _ result: Result<VZVirtioSocketConnection, Error>) -> Bool {
-        guard requests.contains(fd), rt.lifecycleRefusal == nil, rt.vm === vm, rt.vmState == .running else {
-            if case .success(let connection) = result { connection.close() }
-            finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? "账号环境已停止", code: "busy"))
+    private func revokeImagePaste(for account: AccountID) {
+        for session in live.values where session.account == account { session.imagePasteApproved = false }
+        for (fd, work) in Array(imagePasteWork) where work.session.account == account {
+            finish(fd, Self.imageDisposition("cancelled", notice: "该账号已关闭剪贴板同步，未粘贴图片"))
+        }
+    }
+
+    private func cancelSessions(_ account: AccountID) {
+        for (fd, pending) in Array(pendingHandshakes) where pending.runtime.id == account {
+            finish(fd, Self.sessionRefusal)
+        }
+        for item in live.values where item.account == account {
+            item.pasteToken = nil
+            item.imagePasteApproved = false
+            item.bridge.cancel()
+        }
+        for (fd, work) in Array(imagePasteWork) where work.session.account == account {
+            finish(fd, Self.imageDisposition("cancelled", notice: "当前账号状态暂不支持粘贴图片"))
+        }
+    }
+
+    private func checkSession(_ pending: PendingHandshake, instance: ObjectIdentifier? = nil) -> Bool {
+        guard pendingHandshakes[pending.fd] === pending else { return false }
+        let rt = pending.runtime
+        guard rt.lifecycleRefusal == nil, instance == nil || (rt.vm.map(ObjectIdentifier.init) == instance && rt.vmState == .running) else {
+            finish(pending.fd, Self.sessionRefusal)
             return false
         }
         return true
+    }
+
+    private func connectGuest(_ pending: PendingHandshake, port: UInt32,
+                              ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
+        let rt = pending.runtime
+        withRunningVM(rt) { vm in
+            guard self.checkSession(pending) else { return }
+            guard let vm else {
+                self.finish(pending.fd, ControlResponse.error(rt.lastError ?? "启动失败", code: "start_failed"))
+                return
+            }
+            self.dialGuest(pending, vm: vm, port: port, attempts: 60, ready: ready)
+        }
+    }
+
+    private func dialGuest(_ pending: PendingHandshake, vm: VZVirtualMachine, port: UInt32, attempts: Int,
+                           ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
+        guard checkSession(pending, instance: ObjectIdentifier(vm)) else { return }
+        Vsock.connect(vm, port: port) { result in
+            guard self.checkSession(pending, instance: ObjectIdentifier(vm)) else {
+                if case .success(let connection) = result { connection.close() }
+                return
+            }
+            switch result {
+            case .success(let connection):
+                pending.connection = GuestSocket(connection.fileDescriptor, release: { connection.close() })
+                ready(vm, connection)
+            case .failure where attempts > 1:
+                self.retryDial(pending, vm: vm, port: port, attempts: attempts - 1, ready: ready)
+            case .failure:
+                self.finish(pending.fd, ControlResponse.error("账号环境终端服务不可用", code: "guest_unavailable"))
+            }
+        }
+    }
+
+    private func retryDial(_ pending: PendingHandshake, vm: VZVirtualMachine, port: UInt32, attempts: Int,
+                           ready: @escaping (VZVirtualMachine, VZVirtioSocketConnection) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak pending, weak vm] in
+            guard let self, let pending, let vm else { return }
+            self.dialGuest(pending, vm: vm, port: port, attempts: attempts, ready: ready)
+        }
     }
 
     typealias FDWrite = @Sendable (Int32, UnsafeRawPointer, Int) -> Int
@@ -373,22 +844,30 @@ final class ControlServer {
         }
     }
 
-    private func bridge(client fd: Int32, conn: VZVirtioSocketConnection, rt: AccountRuntime, response: Data) {
+    private func bridge(_ pending: PendingHandshake, response: Data, prefix: Data = Data(), filterPTY: Bool = false,
+                        pasteToken: String? = nil, bootID: String? = nil) {
+        let fd = pending.fd, rt = pending.runtime
+        guard pendingHandshakes[fd] === pending, let conn = pending.connection else { return }
         requests.remove(fd)
-        connecting.removeValue(forKey: fd) // the running bridge now owns the reservation
-        reply(fd, response)
-        var key: ObjectIdentifier!
-        let b = FDBridge(fd, conn.fileDescriptor, keepAlive: [conn]) { [weak self] in
+        pendingHandshakes.removeValue(forKey: fd)
+        pending.connection = nil
+        pending.clientWatch?.cancel()
+        let key = UUID()
+        let bridge = FDBridge(fd, conn.fileDescriptor, keepAlive: [conn], response: response,
+                              guestPrefix: prefix, filterPTY: filterPTY) { [weak self] in
             DispatchQueue.main.async {
                 conn.close()
                 close(fd)
                 rt.externalSessionClosed()
-                self?.live.removeValue(forKey: key)
+                if let self, let session = self.live.removeValue(forKey: key) {
+                    for (fd, work) in Array(self.imagePasteWork) where work.session === session {
+                        self.finish(fd, Self.imageDisposition("cancelled"))
+                    }
+                }
                 self?.finishDrain()
             }
         }
-        key = ObjectIdentifier(b)
-        live[key] = b
-        b.start()
+        live[key] = LiveSession(account: rt.id, bridge: bridge, bootID: bootID, pasteToken: pasteToken)
+        bridge.start()
     }
 }

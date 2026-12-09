@@ -68,6 +68,7 @@ final class ProbeTests: XCTestCase {
         XCTAssertThrowsError(try ProxyProbe(proxy: .init(ipv4: "127.0.0.1", port: 1), timeout: 2).exitIP(helper: helper)) {
             guard case .nethelper(let f)? = $0 as? ProxyProbe.ProbeError else { return XCTFail("\($0)") }
             XCTAssertEqual(f.kind, .dnsProbe)
+            XCTAssertEqual(f.hint, "经代理的 TCP 域名解析（53 / 443 端口）未通过，请确认代理支持 TCP 转发并能返回有效解析结果。")
             // From probe-exit (step 2) it stays on step 2: step 3 has not run.
             XCTAssertEqual(NodeCheckReport.step(for: $0, during: .stableIP), .stableIP)
             XCTAssertEqual(NodeCheckReport.step(for: $0, during: .dns), .dns)
@@ -235,9 +236,9 @@ final class NodeCheckReportTests: XCTestCase {
     func testMessageIsCompleteAndMultiline() {
         let e = ProxyProbe.ProbeError.nethelper(NetHelperFailure(stderr: Data(#"{"error_code":"tls_handshake_failed","message":"TLS/REALITY 握手失败，请检查节点的 SNI、证书或 REALITY 参数。"}"#.utf8)))
         let m = NodeCheckReport.message(for: e, at: .connectivity, xrayDiagnostics: ["REALITY 校验失败（收到真实证书：pbk/sni/sid 不匹配或被重定向）"])
-        XCTAssertTrue(m.hasPrefix("「连通」未通过："))
+        XCTAssertTrue(m.hasPrefix("「连接代理」未通过："))
         XCTAssertTrue(m.contains("tls_handshake_failed"))
-        XCTAssertTrue(m.contains("\nXray 诊断：REALITY"))
+        XCTAssertTrue(m.contains("\n详细原因：REALITY"))
     }
 
     /// Xray answers CONNECT before dialing: a closed stream plus a REALITY category is a handshake failure.

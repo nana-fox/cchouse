@@ -32,7 +32,7 @@ struct SampleWorkspaceView: View {
                         Text(t("独立账号环境", "Isolated environment")).font(.caption).foregroundStyle(.white.opacity(0.78))
                     }
                     Spacer()
-                    Label(t("固定节点", "Fixed proxy"), systemImage: "network").font(.callout)
+                    Label(t("独立代理", "Dedicated proxy"), systemImage: "network").font(.callout)
                 }
                 .padding(16).foregroundStyle(.white)
                 .background(LinearGradient(colors: [Color(hex: 0x1D3656), Color(hex: 0x304E6A)],

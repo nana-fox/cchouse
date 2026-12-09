@@ -3,7 +3,7 @@
   "modeOptions" : [
     {
       "mode" : "fixed_node",
-      "title" : "固定节点"
+      "title" : "独立代理"
     },
     {
       "mode" : "host_direct",
@@ -18,23 +18,13 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "showModePicker" : true,
-        "title" : "新建账号"
-      },
-      "willRestart" : false
-    },
-    {
-      "duplicateIP" : true,
-      "flavor" : "new",
-      "netMode" : "fixed_node",
-      "phase" : "edit",
-      "spec" : {
-        "checkTitle" : "仍然检测",
-        "duplicateNote" : "与「已有账号」IP 相同",
+        "getNodeLinkTitle" : "获取独享代理",
+        "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -43,6 +33,36 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : true,
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "检测",
+        "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
+        "showModePicker" : true,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : true,
+      "flavor" : "new",
+      "hasExitText" : true,
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "仍然检测",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
+        "showModePicker" : true,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
@@ -55,6 +75,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "failed",
       "spec" : {
@@ -66,6 +87,8 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
+      "latencyMs" : 2499,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
@@ -77,8 +100,25 @@
       "willRestart" : false
     },
     {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "hasExitText" : false,
+      "latencyMs" : 2500,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "创建",
+        "latencyNote" : "延迟较高（2500ms），运行中易触发断线保护；经中转连接时建议换用更近的中转代理。",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
       "duplicateIP" : true,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
@@ -93,6 +133,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "building",
       "spec" : {
@@ -104,6 +145,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "ready",
       "spec" : {
@@ -117,9 +159,11 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "host_direct",
       "phase" : "edit",
       "spec" : {
+        "modeDescription" : "直接用这台 Mac 的网络，多个账号共用同一 IP。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -128,6 +172,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "host_direct",
       "phase" : "failed",
       "spec" : {
@@ -139,6 +184,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "host_direct",
       "phase" : "building",
       "spec" : {
@@ -150,6 +196,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "host_direct",
       "phase" : "ready",
       "spec" : {
@@ -163,9 +210,11 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "offline",
       "phase" : "edit",
       "spec" : {
+        "modeDescription" : "不联网，之后可随时绑定代理。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -174,6 +223,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "offline",
       "phase" : "failed",
       "spec" : {
@@ -185,6 +235,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "offline",
       "phase" : "building",
       "spec" : {
@@ -196,6 +247,7 @@
     {
       "duplicateIP" : false,
       "flavor" : "new",
+      "hasExitText" : false,
       "netMode" : "offline",
       "phase" : "ready",
       "spec" : {
@@ -210,27 +262,14 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : false,
       "flavor" : "replace",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
+        "getNodeLinkTitle" : "获取独享代理",
         "showModePicker" : false,
-        "title" : "更换节点",
-        "warning" : "更换地区可能触发风控"
-      },
-      "willRestart" : false
-    },
-    {
-      "accountMode" : "fixed_node",
-      "duplicateIP" : true,
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "edit",
-      "spec" : {
-        "checkTitle" : "仍然检测",
-        "duplicateNote" : "与「已有账号」IP 相同",
-        "showModePicker" : false,
-        "title" : "更换节点",
+        "title" : "更换代理",
         "warning" : "更换地区可能触发风控"
       },
       "willRestart" : false
@@ -239,107 +278,88 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : false,
       "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "checking",
-      "spec" : {
-        "secondaryTitle" : "取消",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "accountMode" : "fixed_node",
-      "duplicateIP" : false,
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "failed",
-      "spec" : {
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "accountMode" : "fixed_node",
-      "duplicateIP" : false,
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "应用",
-        "secondaryTitle" : "返回",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "accountMode" : "fixed_node",
-      "duplicateIP" : true,
-      "flavor" : "replace",
-      "netMode" : "fixed_node",
-      "phase" : "passed",
-      "spec" : {
-        "applyTitle" : "应用",
-        "duplicateNote" : "与「已有账号」IP 相同",
-        "secondaryTitle" : "返回",
-        "showModePicker" : false,
-        "title" : "更换节点"
-      },
-      "willRestart" : false
-    },
-    {
-      "accountMode" : "host_direct",
-      "duplicateIP" : false,
-      "flavor" : "upgrade",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "更换代理",
+        "warning" : "更换地区可能触发风控"
       },
       "willRestart" : false
     },
     {
-      "accountMode" : "host_direct",
+      "accountMode" : "fixed_node",
       "duplicateIP" : true,
-      "flavor" : "upgrade",
+      "flavor" : "replace",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "更换代理",
+        "warning" : "更换地区可能触发风控"
       },
       "willRestart" : false
     },
     {
-      "accountMode" : "host_direct",
+      "accountMode" : "fixed_node",
       "duplicateIP" : false,
-      "flavor" : "upgrade",
+      "flavor" : "replace",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "更换代理"
       },
       "willRestart" : false
     },
     {
-      "accountMode" : "host_direct",
+      "accountMode" : "fixed_node",
       "duplicateIP" : false,
-      "flavor" : "upgrade",
+      "flavor" : "replace",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "更换代理"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "replace",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "应用",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "更换代理"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : true,
+      "flavor" : "replace",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "应用",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "更换代理"
       },
       "willRestart" : false
     },
@@ -347,14 +367,30 @@
       "accountMode" : "host_direct",
       "duplicateIP" : false,
       "flavor" : "upgrade",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
-      "phase" : "passed",
+      "phase" : "edit",
       "spec" : {
-        "applyTitle" : "绑定",
-        "secondaryTitle" : "返回",
+        "checkTitle" : "检测",
+        "getNodeLinkTitle" : "获取独享代理",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
+      "flavor" : "upgrade",
+      "hasExitText" : true,
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "检测",
+        "showModePicker" : false,
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -362,15 +398,15 @@
       "accountMode" : "host_direct",
       "duplicateIP" : true,
       "flavor" : "upgrade",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
-      "phase" : "passed",
+      "phase" : "edit",
       "spec" : {
-        "applyTitle" : "绑定",
+        "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
-        "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -378,14 +414,75 @@
       "accountMode" : "host_direct",
       "duplicateIP" : false,
       "flavor" : "upgrade",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "checking",
+      "spec" : {
+        "secondaryTitle" : "取消",
+        "showModePicker" : false,
+        "title" : "绑定代理"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
+      "flavor" : "upgrade",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "failed",
+      "spec" : {
+        "showModePicker" : false,
+        "title" : "绑定代理"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
+      "flavor" : "upgrade",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "绑定",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : true,
+      "flavor" : "upgrade",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "绑定",
+        "duplicateNote" : "与「已有账号」IP 相同",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "host_direct",
+      "duplicateIP" : false,
+      "flavor" : "upgrade",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "重启并绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : true
     },
@@ -393,6 +490,7 @@
       "accountMode" : "host_direct",
       "duplicateIP" : true,
       "flavor" : "upgrade",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
@@ -400,8 +498,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : true
     },
@@ -409,13 +507,30 @@
       "accountMode" : "offline",
       "duplicateIP" : false,
       "flavor" : "configure",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "检测",
+        "getNodeLinkTitle" : "获取独享代理",
+        "showModePicker" : false,
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "offline",
+      "duplicateIP" : false,
+      "flavor" : "configure",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -423,14 +538,15 @@
       "accountMode" : "offline",
       "duplicateIP" : true,
       "flavor" : "configure",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -438,12 +554,13 @@
       "accountMode" : "offline",
       "duplicateIP" : false,
       "flavor" : "configure",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -451,11 +568,12 @@
       "accountMode" : "offline",
       "duplicateIP" : false,
       "flavor" : "configure",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -463,14 +581,15 @@
       "accountMode" : "offline",
       "duplicateIP" : false,
       "flavor" : "configure",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -478,6 +597,7 @@
       "accountMode" : "offline",
       "duplicateIP" : true,
       "flavor" : "configure",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
@@ -485,8 +605,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -494,13 +614,30 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : false,
       "flavor" : "pending-fixed-node",
+      "hasExitText" : false,
+      "netMode" : "fixed_node",
+      "phase" : "edit",
+      "spec" : {
+        "checkTitle" : "检测",
+        "getNodeLinkTitle" : "获取独享代理",
+        "showModePicker" : false,
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
+      },
+      "willRestart" : false
+    },
+    {
+      "accountMode" : "fixed_node",
+      "duplicateIP" : false,
+      "flavor" : "pending-fixed-node",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -508,14 +645,15 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : true,
       "flavor" : "pending-fixed-node",
+      "hasExitText" : true,
       "netMode" : "fixed_node",
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -523,12 +661,13 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : false,
       "flavor" : "pending-fixed-node",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "checking",
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -536,11 +675,12 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : false,
       "flavor" : "pending-fixed-node",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -548,14 +688,15 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : false,
       "flavor" : "pending-fixed-node",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -563,6 +704,7 @@
       "accountMode" : "fixed_node",
       "duplicateIP" : true,
       "flavor" : "pending-fixed-node",
+      "hasExitText" : false,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
@@ -570,8 +712,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     }

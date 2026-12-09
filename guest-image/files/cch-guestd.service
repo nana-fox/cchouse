@@ -10,6 +10,7 @@ StartLimitIntervalSec=0
 # Root only for drop_caches; GUI commands and PTYs drop to CCH_GUEST_USER.
 Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority
 ExecStart=/usr/local/bin/cch-guestd-launch
+Delegate=yes
 Restart=always
 RestartSec=1
 

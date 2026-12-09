@@ -7,7 +7,7 @@
 专为 M 系列芯片 Mac（M1 / M2 / M3 / M4，macOS 14+）打造。纯本地运行，免费开源，不用注册，不上传任何数据。
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="cchouse 主界面：多账号状态、Claude 额度、独立 IP 与共享项目文件夹" width="900">
+  <img src="docs/screenshots/overview.png" alt="cchouse 主界面：macOS Liquid Glass 侧边栏、Claude 账号与额度、独立代理出口 IP 与共享项目文件夹" width="900">
 </p>
 
 ---
@@ -26,7 +26,7 @@
 > 已通过 Apple Developer ID 签名与官方公证，不会触发“无法验证开发者”拦截（首次打开时按 macOS 常规提示点一下「打开」即可）。
 
 ### 方式二：终端一行命令自动装好
-打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App，并可按提示开启 `cch` 命令行工具）：
+打开 Mac 自带的「终端」，粘贴下面这行回车（自动下载、校验安装包、装好 App，并在 `~/.local/bin` 安装 `cch` 和 `cch-claude`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
@@ -37,36 +37,58 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 ## 装完怎么用？（3 步上手）
 
 ### 第 1 步：准备运行环境（仅第一次）
-第一次打开 **cchouse** 时，可以选择语言并预览示例工作区。先为第一个环境命名、选择联网方式，或选择从备份恢复。最后核对下载大小，点击「开始下载」后才会获取 Linux 系统、内置浏览器和 Claude Code。「稍后下载」会保留名称和网络方式。下载可以暂停与继续，准备好的组件可供后续账号复用。
+第一次打开 **cchouse** 时，可以选择语言并预览示例工作区。先为第一个环境命名、选择联网方式，或选择从备份恢复。最后核对下载大小，点击「开始下载」后才会获取 Linux 系统、内置浏览器和 Claude Code。「稍后下载」会保留名称和网络方式。下载可以暂停与继续，准备好的组件可供后续账号复用。 可随时从菜单栏「帮助 → cchouse 使用说明」查看内置的三页使用说明。
 
-### 第 2 步：新建账号
-给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
-- **没有代理节点？** 直接选 **先用本机网络**，立刻就能用上全部功能；以后有了节点随时可以一键绑定。
-- **有独立代理节点？** 选 **绑定固定节点（更安全）**，把你的节点链接（`vless://`、`trojan://`、`ss://`、`socks5://`）粘进去即可。软件会自动检测网络是否通畅、会不会漏本机 IP。
+### 第 2 步：新建或恢复账号
+点侧栏环境列表下方的 **+ 新建环境**（或点欢迎页上的 **从备份恢复…** / 按 `⌘⇧R` 切换到加密备份恢复），给账号起个名字（支持中文，比如「工作号」或「个人号」），选择联网方式：
+- **有代理链接？** 选 **独立代理**（默认），粘贴**单条**代理链接（`vless://`、`trojan://`、`ss://`、`socks5://`、`http://`，或住宅代理常见的 `IP:端口:用户名:密码` 裸格式一键转换；注意不能直接填机场的 `https://` 订阅链接，需在代理软件里复制单条代理链接；低频中转链路可在「高级：经中转连接」展开填写），软件会自动验证连通性与 IP 是否固定；导出账号备份时代理连接信息也会一并加密打包。
+- **没有代理？** 先选 **本机网络**，免设置直接用这台 Mac 的网络（多个账号共用同一 IP）；以后有了代理随时可以点击 **绑定代理** 切换。
+- **暂不联网？** 选 **离线**，完全不联网，之后也可随时绑定代理。
 
-### 第 3 步：在终端登录 Claude Code，开始写代码
-1. 打开 **终端** 标签页，输入 `claude` 回车。Claude Code 从宿主只读缓存启动，并在内置隔离浏览器中打开授权页面。如果客机提示宿主尚未准备好 Claude Code，请打开 **偏好设置（`⌘,`）**，在 **Claude Code** 一行点 **下载**。如果下载失败，点 **重试**。下载完成后回到终端再运行 `claude`。
-2. 在 **概览** 页点 **项目文件夹 → 添加**，选你要写代码的本机项目文件夹，即可在终端里直接读写。
+### 第 3 步：登录 Claude，开始写代码
+1. 打开 **浏览器** 页可直接登录 `claude.ai` 对话；或切到 **终端** 页输入 `claude` 回车（自动拉起当前账号的内置浏览器完成登录授权）；如果暂时只登录了内置浏览器、还没登录 Claude Code，概览页也会自动显示「已在浏览器登录」。若缺少 Claude Code，可按 `⌘,` 打开 **偏好设置**，在 **Claude Code** 一行点 **下载**。
+2. 在 **概览** 页点 **项目文件夹 → + 添加**，选要授权的项目文件夹，即可在终端里读写；浏览器获焦时仍可用 `⌘1` / `⌘2` / `⌘3` 切页、用 `⌘V` 粘贴及直接输入中文。
 
 <p align="center">
   <img src="docs/screenshots/terminal.png" alt="cchouse 内置终端运行 Claude Code" width="900">
 </p>
 
-> **习惯用自己的 Mac 终端（iTerm2 / Ghostty / 系统终端）？**
-> 在菜单栏打开 **偏好设置（`⌘,`）**，点一下安装 `cch` 命令，以后在任何项目目录里直接敲：
-> ```bash
-> cch use work     # 切到 work 账号
-> cch claude       # 直接在这个目录启动 Claude Code
-> ```
+### 在 Mac 终端运行 Claude Code
+
+在 **偏好设置（`⌘,`）** 安装命令行工具，会将 `cch` 和 `cch-claude` 链接到 `/usr/local/bin` 或 `~/.local/bin`。打开已共享的项目目录后运行：
+
+```bash
+cch use work                             # 设置默认账号
+cch claude                               # 交互式会话
+cch claude -p "概括这个项目"               # 单次提示
+git diff | cch-claude -p "审查这些改动"     # 从管道读取
+cch -T claude -p "概括这个项目" --output-format json
+```
+
+使用 `--output-format json` 或 `stream-json` 时，管道模式分别传递 stdout 和 stderr 的原始字节，避免 PTY 引入 `\r\n` 或转义序列。用 `cch -t` / `cch -T` 强制选择终端或管道模式，也可为任一入口设置 `CCH_TTY=0`（管道）或 `CCH_TTY=1`（终端）。在非交互会话中，当前目录未共享时返回退出码 `3`，不会退回客机的 `~`。
+
+在 Ghostty、iTerm2、WezTerm 或 kitty 中通过 `cch claude` 或 `cch-claude` 打开交互会话后，按 `Ctrl-V` 可粘贴 Mac 剪贴板里的截图或图片。cchouse 会显示目标账号并请求确认，可选择本次会话不再询问。图片以 PNG 发送，最大 3 MiB，受该账号的「剪贴板同步」开关控制。
+
+### 接入宿主机 AI 客户端
+
+在 Orca、Paseo 或 T3 Code 的自定义 Claude 可执行文件设置里填写 `~/.local/bin/cch-claude` 或 `/usr/local/bin/cch-claude`。可为每个工作区或 agent 设置 `CCH_ACCOUNT=<account-id>`，并行使用不同的隔离账号。该变量仅由宿主 CLI 读取，默认账号不变，也不会传入客机。
+
+```bash
+CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
+```
+
+`cch-claude --version` 在 App 未运行或目标账号已停止时读取已校验的本地 Claude Code 缓存，无需启动 App 或客机。缓存缺失或校验失败时返回退出码 `125`。
+
+在所选账号的「项目文件夹」卡片勾选 **Mac 同路径**，即可在账号环境中使用相同的 `/Users/<user>/…` 或 `/Volumes/…` 绝对路径。使用 Orca、Paseo 或 T3 Code 的外部 Git worktree 时，请同时共享 worktree 和主仓库所在的目录。共享目录必须互不重叠，可由同一个父目录覆盖两个位置。
 
 ---
 
 ## 它能帮你解决什么问题？
 
 1. **彻底不串号**：工作号、个人号、备用号同时开，每个账号都在独立小环境里，浏览器登录态和终端完全隔离。
-2. **断线不漏真实 IP**：绑定固定节点后，显式断网、代理进程退出或换节点会在 1 秒内撤流。上游静默卡死由健康探测触发断网，最长约 23 秒。整个过程绝不回退到本机直连。
+2. **断线不漏真实 IP**：使用独立代理时，显式断网、代理进程退出或更换代理会在 1 秒内暂停联网。上游静默卡死由健康探测触发暂停，最长约 23 秒。整个过程绝不回退到本机直连。
 3. **不碰你电脑里的其他文件**：你只授权哪几个项目文件夹，Claude 就只能看到哪几个，电脑上的个人文档、相册完全看不到。
-4. **纯本地运行**：没有云端服务器，没有订阅费，你的账号和节点信息只存在自己电脑上。
+4. **纯本地运行与加密迁移**：没有云端服务器，没有统计追踪；设口令即可将账号与代理连接信息一并加密导出备份，在新 Mac 点 **+** 或按 `⌘⇧R` 即可一键恢复（备份中的代理不可用时自动保留安全态并在恢复后重新绑定）。
 
 ---
 
@@ -77,12 +99,12 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 - 每多建一个账号采用 Mac 原生克隆技术，不会重复占满几 GB，只占该账号新增文件的空间。随时可在 **偏好设置（`⌘,`）** 里查看空间占用。
 
 **Q：以后升级新版本，旧账号会丢吗？**
-- 不会。升级新版 App 后，如果有新版运行环境，「偏好设置 → 运行环境」会提示更新；更新后点账号的 **升级环境**，会自动保留你的 Claude Code 登录态、共享文件夹和固定节点配置（内置浏览器重新登录一下即可）。
+- 不会。升级新版 App 后，如果有新版运行环境，「偏好设置 → 运行环境」会提示更新；更新后现有账号继续独立运行，新建账号自动使用最新运行环境。
 
 **Q：不想用了怎么彻底卸载？**
 1. 退出 **cchouse**（`⌘Q`）。
 2. 把「应用程序」里的 **cchouse** 拖进废纸篓。
-3. 如需把所有账号环境和运行环境一起清掉，删除 `~/Library/Application Support/cchouse` 与 `~/.cchouse`（如果装过命令行工具，再删掉 `~/.local/bin/cch` 或 `/usr/local/bin/cch`）。
+3. 如需把所有账号环境和运行环境一起清掉，删除 `~/Library/Application Support/cchouse` 与 `~/.cchouse`。如果装过命令行工具，请从 `~/.local/bin` 或 `/usr/local/bin` 移除 cchouse 安装的 `cch` 和 `cch-claude` 链接。
 - 卸载**绝不会删除**你自己 Mac 上的项目代码。
 
 ---
@@ -94,19 +116,20 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 
 | 模块 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | 单窗口一体化界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
+| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | macOS 原生 Liquid Glass 单窗口界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
 | **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、受控撤流 |
 | **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
 | **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公共运行环境不含任何专有软件或凭据 |
-| **宿主机 CLI** | Swift `cch` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`） |
+| **宿主机 CLI** | Swift `cch` / `cch-claude` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`），两个入口链接到同一份可执行文件 |
 
 ### 安全与隔离边界
 
 - **本地 `0600` 密钥存储**：代理链接与凭据仅以 `0600` 权限原子写入 `$CCHOUSE_HOME/secrets/<账号ID>.json`，绝不写入 `config.json`、日志、`argv`、诊断包或客机磁盘。
 - **固定节点 vs. 本机网络（`VZNAT`）**：
-  - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS）。显式断网、代理进程退出或换节点在 1 秒内撤流。上游静默卡死等健康探测触发断网，最长约 23 秒，期间绝不回退直连。
+  - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS）。客机 DNS 和链路健康检查都经绑定节点，优先使用 TCP 53，受限时也可使用 TCP 443 上的标准 DNS。显式断网、代理进程退出或换节点在 1 秒内撤流。业务等待回包时，静默失联在 20 秒内判定，判定后在 1 秒内撤流。
   - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
 - **读写共享目录**允许客机改动宿主文件。客机写入的 `.git/hooks`、`.envrc` 或 `.vscode/tasks.json` 等文件，可能在宿主运行 Git、加载目录环境或运行 IDE 任务时被执行。
+- **外部终端转义序列**在 TTY 模式下过滤客机输出中的 `OSC 52`、kitty 剪贴板序列（`OSC 5522` / `?5522`）、`OSC 1337` 和 `DCS` 透传序列。非 TTY 管道模式原样传递 stdout 和 stderr 字节。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。
 - **SSH 登录**：公共运行环境不包含构建机的任何 SSH 公钥；如需使用 `cch ssh-proxy`，请先将个人公钥写入客机 `~/.ssh/authorized_keys`。
 - **老数据目录守卫**：`~/Library/Application Support/cchouse/` 使用 `layout-version=3`。布局 1、2、无标记非空目录及老 `cchouse-cli` 数据保持原件并拒启。

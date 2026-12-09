@@ -1,3 +1,5 @@
+import CCHCore
+
 enum AccountEntryMode {
     case new, restore
 }
@@ -18,7 +20,7 @@ struct AccountEntrySpec: Encodable {
 }
 
 struct RestoreSheetSpec: Encodable {
-    static let failedNodeNote = "备份节点不可用，恢复后需重新绑定节点。"
+    static let failedNodeNote = "备份中的代理不可用，恢复后需重新绑定。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
@@ -34,24 +36,34 @@ struct RestoreSheetSpec: Encodable {
         case .failed: return .init(primaryTitle: "返回", canGoToNew: true)
         case .createdIncomplete: return .init(primaryTitle: "前往账号")
         case .ready(_, let restoredBrowser):
-            return .init(primaryTitle: pendingNode ? "绑定节点" : "打开", secondaryTitle: pendingNode ? nil : "完成",
+            return .init(primaryTitle: pendingNode ? "绑定代理" : "打开", secondaryTitle: pendingNode ? nil : "完成",
                          browserNote: restoredBrowser ? "Google 等站点可能需要重新确认一次登录。" : nil)
         }
     }
 }
 
 struct ExportSheetSpec: Encodable {
+    /// Issue #176: what a bound proxy backup carries, said before the passphrase is chosen.
+    static let nodeSecretNote = "备份包含代理连接信息，并使用此口令加密。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
     var isWorking = false
     var refusal: String? = nil
+    var nodeNote: String? = nil
 
-    static func derive(phase: ExportBackupSheet.Phase, lifecycleRefusal: String?, stopping: Bool) -> Self {
+    /// Only a bound fixed node has connection details to export; pending binding, host-direct and offline do not.
+    static func includesNodeSecret(mode: NetworkMode, needsBinding: Bool) -> Bool {
+        mode == .fixedNode && !needsBinding
+    }
+
+    static func derive(phase: ExportBackupSheet.Phase, mode: NetworkMode, needsBinding: Bool,
+                       lifecycleRefusal: String?, stopping: Bool) -> Self {
         switch phase {
         case .form:
             return .init(primaryTitle: "导出…", hasCancel: true,
-                         refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil))
+                         refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil),
+                         nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil)
         case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
         case .failed: return .init(primaryTitle: "返回")
         case .done: return .init(primaryTitle: "完成", secondaryTitle: "在访达中显示")

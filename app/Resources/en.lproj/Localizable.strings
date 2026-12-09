@@ -145,3 +145,10 @@
 "口令至少需要 8 个字符" = "Use at least 8 characters";
 "显示口令" = "Show passphrase";
 "隐藏口令" = "Hide passphrase";
+
+"独立代理" = "Fixed proxy";
+"绑定代理" = "Bind proxy";
+"待绑定代理" = "Proxy required";
+"更换代理" = "Change proxy";
+"绑定独立代理" = "Bind a fixed proxy";
+"清除未完成的下载" = "Discard partial download";

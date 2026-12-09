@@ -53,6 +53,7 @@ final class AppModel: ObservableObject {
         case firstAccount
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
+        case guide
         var id: String {
             switch self {
             case .accountEntry: return "account-entry"
@@ -61,6 +62,7 @@ final class AppModel: ObservableObject {
             case .firstAccount: return "first-account"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
+            case .guide: return "guide"
             }
         }
     }
@@ -75,6 +77,8 @@ final class AppModel: ObservableObject {
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
     @Published private(set) var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
+    /// Preserved across the first-run preparation page and the 0-account welcome page.
+    @Published var onboardingSlide: OnboardingSpec.Slide = .isolation
     /// Bumped when 从备份恢复账号… is asked for while the account-entry sheet is already open.
     @Published private(set) var accountEntryRestoreRequest = 0
     @Published var toast: Toast?
@@ -212,11 +216,11 @@ final class AppModel: ObservableObject {
         }
         var recovered: [String] = []
         if !recovery.bindingRecovered.isEmpty {
-            recovered.append("已处理上次中断的节点绑定："
+            recovered.append("已处理上次中断的代理绑定："
                              + recovery.bindingRecovered.map(\.rawValue).joined(separator: "、"))
         }
         if !recovery.bindingFailed.isEmpty {
-            recovered.append("以下账号的节点绑定恢复失败，暂不加载：\n"
+            recovered.append("以下账号的代理绑定恢复失败，暂不加载：\n"
                              + recovery.bindingFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
         }
         if !recovery.resetRecovered.isEmpty {
@@ -330,22 +334,45 @@ final class AppModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
         isUIPreviewMode = true
-        if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
-            let status = ClaudeStatus(
-                loggedIn: true,
-                email: "cc01@example.com",
-                plan: "Max",
-                rate5hPct: 28,
-                rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
-                rate7dPct: 44,
-                rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
-                source: "preview",
-                fetchedAt: Date()
-            )
-            cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
-        }
-        if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
-            local.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        if env["CCH_PREVIEW_SHOWCASE"] == "1" {
+            if let work = runtimes.first(where: { $0.id.rawValue == "work" }) {
+                let status = ClaudeStatus(
+                    loggedIn: true,
+                    email: "alice@example.com",
+                    plan: "Max",
+                    rate5hPct: 28,
+                    rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
+                    rate7dPct: 44,
+                    rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
+                    source: "preview",
+                    fetchedAt: Date()
+                )
+                work.applyUIPreviewState(mode: .fixedNode, claude: status, externalSessions: 1, showcase: true)
+                if let folder = work.config.sharedFolders.first {
+                    work.terminal.cwd = projectGuestPath(folder, in: work)
+                }
+            }
+            if let sandbox = runtimes.first(where: { $0.id.rawValue == "sandbox" }) {
+                sandbox.applyUIPreviewState(mode: .hostDirect, claude: nil)
+            }
+        } else {
+            if let cc01 = runtimes.first(where: { $0.id.rawValue == "cc01" }) {
+                let status = ClaudeStatus(
+                    loggedIn: true,
+                    email: "alice@example.com",
+                    plan: "Max",
+                    rate5hPct: 28,
+                    rate5hReset: String(Int(Date().addingTimeInterval(3 * 3600 + 40 * 60).timeIntervalSince1970)),
+                    rate7dPct: 44,
+                    rate7dReset: String(Int(Date().addingTimeInterval(4 * 86400).timeIntervalSince1970)),
+                    source: "preview",
+                    fetchedAt: Date()
+                )
+                cc01.applyUIPreviewState(mode: .fixedNode, claude: status)
+            }
+            if let local = runtimes.first(where: { $0.id.rawValue == "local" }) {
+                local.applyUIPreviewState(mode: .hostDirect, claude: nil)
+            }
         }
         if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
             selectedID = rt.id
@@ -359,6 +386,8 @@ final class AppModel: ObservableObject {
                 sheet = .accountEntry(.new, prefill: nil)
             case "preferences":
                 sheet = .preferences
+            case "guide":
+                sheet = .guide
             default:
                 break
             }
@@ -551,9 +580,14 @@ final class AppModel: ObservableObject {
 
     func refreshCLI() { cliStatus = CLIInstaller.current.status }
 
-    /// Links `cch` (/usr/local/bin if writable, else ~/.local/bin); errors become a toast.
+    /// Installs both CLI links and repairs administrator installs in place.
     func installCLI() {
         let inst = CLIInstaller.current
+        if case .stale(let at) = inst.status, at == CLIInstaller.systemLink,
+           access("/usr/local/bin", W_OK) != 0 {
+            installCLIAsAdmin()
+            return
+        }
         do {
             let at = try inst.install()
             refreshCLI()
@@ -576,7 +610,7 @@ final class AppModel: ObservableObject {
 
     func uninstallCLI() {
         let left = CLIInstaller.current.uninstall()
-        if left.contains(CLIInstaller.systemLink) {
+        if !Set(left).isDisjoint(with: [CLIInstaller.systemLink, CLIInstaller.systemClaudeLink]) {
             do { try CLIInstaller.runPrivileged(link: nil) } catch { refreshCLI(); showToast("\(error)"); return }
         }
         refreshCLI()
@@ -596,7 +630,7 @@ final class AppModel: ObservableObject {
         if byUser { noteUserGesture(rt) }
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
         if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) { rt.start() }
-        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config)) }
+        if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
         if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
     }
 
@@ -656,10 +690,31 @@ final class AppModel: ObservableObject {
         if rt.operation?.kind == .restart, rt.vmState == .stopping { rt.bootText = label }
     }
 
-    /// `~/share` when the account shares folders (all of them are visible there), else the guest home.
-    static func defaultTerminalCwd(_ c: AccountConfig) -> String? {
-        c.sharedFolders.isEmpty ? nil : c.shareRoot
+    static func defaultTerminalCwd(_ config: AccountConfig, isSamePathMounted: (String) -> Bool = { _ in true }) -> String? {
+        guard let folder = config.sharedFolders.first else { return nil }
+        if config.samePath, config.sharedFolders.count == 1, isSamePathMounted(folder.shareName) {
+            return folder.hostPath
+        }
+        return config.shareRoot
     }
+
+    func projectGuestPath(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> String {
+        guard rt.config.samePath else { return folder.guestMount }
+        #if DEBUG
+        if let path = previewGuestSamePath(folder) { return path }
+        #endif
+        return folder.hostPath
+    }
+
+    #if DEBUG
+    func previewGuestSamePath(_ folder: AccountConfig.SharedFolder) -> String? {
+        guard isUIPreviewMode else { return nil }
+        let prefix = store.paths.root.resolvingSymlinksInPath().path + "/demo-projects/"
+        let resolved = URL(fileURLWithPath: folder.hostPath).resolvingSymlinksInPath().path
+        guard resolved.hasPrefix(prefix) else { return nil }
+        return "/Users/example/projects/" + resolved.dropFirst(prefix.count)
+    }
+    #endif
 
     // MARK: accounts
 
@@ -858,7 +913,8 @@ final class AppModel: ObservableObject {
     @discardableResult
     func confirmFolder(_ snap: FolderSnapshot, alias: String, to rt: AccountRuntime) -> Bool {
         guard lifecycleAllowed(rt) else { return false }
-        if rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
+        if !rt.config.samePath,
+           rt.config.sharedFolders.contains(where: { $0.hostPath == snap.realPath && $0.identity == snap.identity }) {
             showToast("已在列表中"); return false
         }
         if let w = FolderPolicy.warning(for: snap, dataRoot: store.paths.root.path) {
@@ -868,11 +924,34 @@ final class AppModel: ObservableObject {
         return addFolder(snap, to: rt, alias: alias)
     }
 
+    func setSamePath(_ enabled: Bool, for rt: AccountRuntime) {
+        guard rt.config.samePath != enabled else { return }
+        do {
+            try rt.setSamePath(enabled)
+            if rt.hasActiveTerminalSessions {
+                showToast("同路径设置已更新；已打开的终端会话请重新 cd 或重开会话")
+            }
+        } catch { dialog = .error(String(describing: error)) }
+    }
+
+    private func samePathFolderChangeNotice(_ rt: AccountRuntime) -> String? {
+        rt.config.samePath && rt.hasActiveTerminalSessions
+            ? "共享文件夹已更新；已打开的终端会话请重新 cd 或重开会话" : nil
+    }
+
+    func notifySamePathFolderChange(_ rt: AccountRuntime) {
+        if let message = samePathFolderChangeNotice(rt) { showToast(message) }
+    }
+
     @discardableResult
     func addFolder(_ snap: FolderSnapshot, to rt: AccountRuntime, sensitiveAck: Bool = false, alias: String? = nil) -> Bool {
+        if rt.config.samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: rt.config.sharedFolders) {
+            dialog = .error(issue.description)
+            return false
+        }
         do {
             let f = try rt.addFolder(snap, sensitiveAck: sensitiveAck, alias: alias)
-            showToast("已添加 \(FolderPolicy.guestDisplay(f.guestMount))")
+            showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
             return true
         } catch {
             dialog = .error("添加失败：\(error)")
@@ -886,12 +965,16 @@ final class AppModel: ObservableObject {
         var after = before
         after.remove(at: idx)
         do { try rt.setFolders(after) } catch { dialog = .error("移除失败"); return }
-        showToast("已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
+        showToast(samePathFolderChangeNotice(rt) ?? "已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
             guard let rt else { return }
             var restored = rt.config.sharedFolders
             restored.insert(folder, at: min(idx, restored.count))
-            try? rt.setFolders(restored)
-            self?.showToast("已撤销")
+            do {
+                try rt.setFolders(restored)
+                self?.showToast(self?.samePathFolderChangeNotice(rt) ?? "已撤销")
+            } catch {
+                self?.dialog = .error("撤销失败：\(error)")
+            }
         })
     }
 

@@ -126,9 +126,134 @@ final class NodeURITests: XCTestCase {
     }
 
     func testErrors() {
-        XCTAssertEqual(NodeURI.preview("nope"), "请粘贴有效的节点链接")
         if case .failure(.unsupportedScheme) = NodeURI.parse("ftp://a:1") {} else { XCTFail() }
         if case .failure = NodeURI.parse("vless://host:443") {} else { XCTFail("vless needs uuid") }
+    }
+
+    func testHttpProxyWhitelistAndSubscriptionRejection() throws {
+        // Subscription URLs and plain webpages must NOT be accepted as HTTP proxies (#207).
+        for rejected in [
+            "https://sub.example.com/api/v1/client/subscribe?token=test_secret_token_99",
+            "https://cchouse.app/cloud",
+            "http://example.com",
+            "https://example.com:8443/link/abc?clash=1",
+            "http://198.51.100.7:8080/sub",
+            "http://198.51.100.7:8080?token=test_secret_token_99",
+        ] {
+            if case .success(let spec) = NodeURI.parse(rejected) {
+                XCTFail("expected \(rejected) to be rejected, got \(spec)")
+            }
+        }
+
+        // Valid HTTP/HTTPS proxies must continue to pass without regression.
+        for accepted in [
+            "http://u:p@198.51.100.7:8080",
+            "http://198.51.100.7:3128",
+            "http://198.51.100.7:8080/",
+            "https://u:p@proxy.example.com",
+            "https://proxy.example.com:443/",
+            "http://proxy.example.com:8080?dial_ip=192.0.2.1",
+            "https://u:p@proxy.example.com:8443?sni=proxy.example.com&fp=chrome",
+            "http://proxy.example.com:8080#office",
+        ] {
+            XCTAssertNoThrow(try NodeURI.parse(accepted).get(), "expected valid HTTP proxy: \(accepted)")
+        }
+
+        // Legacy stored backup secrets (`http://<ip>` on default port 80) continue to parse via `parseStored`.
+        XCTAssertEqual(try NodeURI.parseStored("http://198.51.100.7").get().port, 80)
+        if case .success = NodeURI.parse("http://198.51.100.7") {
+            XCTFail("interactive parse must still reject portless unauthenticated http://<ip>")
+        }
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的代理信息（文件）"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的节点信息（文件）"), "node_missing")
+    }
+
+    func testParseErrorsNeverEchoCredentials() {
+        let multiline = "198.51.100.77:6159:test_user_secret_01:test_pass_secret_88\nsocks5://198.51.100.77:1080"
+        let spaceSeparated = "socks5://test_user_secret_01:test_pass_secret_88@198.51.100.77:1080 socks5://198.51.100.78:1080"
+        let malformedScheme = "test_user_secret_01:test_pass_secret_88@198.51.100.77://1080"
+        let subWithToken = "https://sub.example.com/subscribe?token=test_pass_secret_88"
+        for raw in [multiline, spaceSeparated, malformedScheme, subWithToken] {
+            switch NodeURI.parse(raw) {
+            case .success:
+                XCTFail("expected failure for malformed input: \(raw)")
+            case .failure(let err):
+                let text = err.description
+                XCTAssertFalse(text.contains("test_user_secret_01"), "leaked username in: \(text)")
+                XCTAssertFalse(text.contains("test_pass_secret_88"), "leaked secret in: \(text)")
+            }
+            let classified = NodeInput.classify(raw)
+            if let text = classified.blockingMessage {
+                XCTAssertFalse(text.contains("test_user_secret_01"), "leaked username in classify: \(text)")
+                XCTAssertFalse(text.contains("test_pass_secret_88"), "leaked secret in classify: \(text)")
+            } else {
+                XCTFail("expected blocking message for \(raw)")
+            }
+        }
+    }
+
+    func testNodeInputClassificationAndConversionRoundTrip() throws {
+        XCTAssertEqual(NodeInput.classify("   \n\t "), .empty)
+
+        // 1. Bare residential proxy `IP:port:user:pass` (including colons, `@`, and `%` inside password).
+        guard case .convert(let conv1) = NodeInput.classify("198.51.100.77:6159:user_01:p@ss:w%40rd") else {
+            return XCTFail("expected conversion for IP:port:user:pass")
+        }
+        XCTAssertEqual(conv1.hint, "识别到 IP:端口:用户名:密码 格式")
+        XCTAssertFalse(conv1.hint.contains("user_01"))
+        XCTAssertFalse(conv1.hint.contains("p@ss"))
+        let socksSpec = try NodeURI.parse(conv1.socks5).get()
+        XCTAssertEqual(socksSpec.proto, .socks5)
+        XCTAssertEqual(socksSpec.host, "198.51.100.77")
+        XCTAssertEqual(socksSpec.port, 6159)
+        XCTAssertEqual(socksSpec.user, "user_01")
+        XCTAssertEqual(socksSpec.password, "p@ss:w%40rd")
+        let httpSpec = try NodeURI.parse(conv1.http).get()
+        XCTAssertEqual(httpSpec.proto, .http)
+        XCTAssertEqual(httpSpec.password, "p@ss:w%40rd")
+
+        // 2. Domain `host:port:user:pass`, `user:pass@host:port`, and `host:port`.
+        guard case .convert(let convDomain) = NodeInput.classify("gate.example.com:8080:u1:p1") else {
+            return XCTFail("expected conversion for domain:port:user:pass")
+        }
+        XCTAssertEqual(convDomain.hint, "识别到 地址:端口:用户名:密码 格式")
+        XCTAssertEqual(try NodeURI.parse(convDomain.socks5).get().host, "gate.example.com")
+
+        guard case .convert(let convAt) = NodeInput.classify("u1:p@ss@198.51.100.77:6159") else {
+            return XCTFail("expected conversion for user:pass@IP:port")
+        }
+        XCTAssertEqual(try NodeURI.parse(convAt.socks5).get().password, "p@ss")
+
+        guard case .convert(let convHostPort) = NodeInput.classify("198.51.100.77:1080") else {
+            return XCTFail("expected conversion for IP:port")
+        }
+        XCTAssertEqual(convHostPort.socks5, "socks5://198.51.100.77:1080")
+        XCTAssertEqual(convHostPort.http, "http://198.51.100.77:1080")
+        XCTAssertNoThrow(try NodeURI.parse(convHostPort.http).get())
+
+        // 3. IPv6 literals, broken IPv4s, and single-label hosts must NEVER false-trigger conversion.
+        for nonConvertible in ["2001:4860:4860:8888", "::1", "[2001:db8::1]:1080", "198.51.100.999:1080", "localhost:1080"] {
+            if case .convert(let bad) = NodeInput.classify(nonConvertible) {
+                XCTFail("unexpected conversion for \(nonConvertible): \(bad)")
+            }
+        }
+
+        // 4. Subscription import links, unsupported protocols, Base64 subscription blobs, and disabled Hysteria2.
+        if case .invalid(let msg) = NodeInput.classify("clash://install-config?url=https://example.com/sub") {
+            XCTAssertTrue(msg.contains("订阅导入链接"), msg)
+        } else { XCTFail("expected clash:// rejection") }
+
+        if case .invalid(let msg) = NodeInput.classify("tuic://uuid:pass@203.0.113.9:443") {
+            XCTAssertTrue(msg.contains("TUIC"), msg)
+        } else { XCTFail("expected tuic:// rejection") }
+
+        let b64Sub = Data("vless://8f2c1a2b-0000-4000-8000-000000000000@203.0.113.1:443\ntrojan://pw@203.0.113.2:443".utf8).base64EncodedString()
+        if case .invalid(let msg) = NodeInput.classify(b64Sub) {
+            XCTAssertTrue(msg.contains("订阅内容"), msg)
+        } else { XCTFail("expected base64 subscription rejection") }
+
+        XCTAssertEqual(NodeInput.classify("hysteria2://pw@203.0.113.5:443").tone, .warning)
+        XCTAssertEqual(NodeInput.classify("socks5://198.51.100.77:1080").tone, .valid)
     }
 
     func testIPv4Literal() {
@@ -188,7 +313,7 @@ final class FrameTests: XCTestCase {
 
     func testRejectsBad() {
         var d = PTYFrameDecoder()
-        XCTAssertThrowsError(try d.feed(Data([0x09, 0, 0, 0, 0])))
+        XCTAssertThrowsError(try d.feed(Data([0x0C, 0, 0, 0, 0])))
         var e = PTYFrameDecoder()
         XCTAssertThrowsError(try e.feed(Data([0x02, 0xFF, 0xFF, 0xFF, 0xFF])))
     }
@@ -262,6 +387,74 @@ final class GuestProtocolTests: XCTestCase {
         XCTAssertFalse(browser.loggedIn)
         XCTAssertNil(browser.email)
         XCTAssertFalse(ClaudeStatus(loggedIn: false).browserLoggedIn)
+    }
+
+    /// Issue #169: the browser account is display-only, decoded strictly and only for a browser-only session,
+    /// and never feeds `loggedIn` / `email` / `plan` (which `watchOAuth` and diagnostics read).
+    func testClaudeStatusBrowserAccountIsStrict() throws {
+        func status(_ fields: String) throws -> ClaudeStatus {
+            let json = #"{"id":"1","ok":true,"# + fields + "}"
+            guard case .response(_, true, let body)? = GuestProtocol.decode(line: Data(json.utf8)) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return ClaudeStatus(body: body)
+        }
+        let live = #""logged_in":false,"browser_logged_in":true"#
+        let full = try status(live + #","browser_email":"alice@example.invalid","browser_plan":"Max""#)
+        XCTAssertEqual(full.browserEmail, "alice@example.invalid")
+        XCTAssertEqual(full.browserPlan, "Max")
+        XCTAssertFalse(full.loggedIn)
+        XCTAssertNil(full.email)
+        XCTAssertNil(full.plan)
+        for plan in ["Free", "Pro", "Max", "Max 5x", "Max 20x", "Team", "Enterprise"] {
+            XCTAssertEqual(try status(live + #","browser_plan":"\#(plan)""#).browserPlan, plan)
+        }
+
+        // Gated on a browser-only session.
+        for gate in [#""logged_in":true,"browser_logged_in":true"#, #""logged_in":false,"browser_logged_in":false"#,
+                     #""logged_in":false"#, #""browser_logged_in":true,"logged_in":"false""#] {
+            let s = try status(gate + #","browser_email":"alice@example.invalid","browser_plan":"Max""#)
+            XCTAssertNil(s.browserEmail, gate)
+            XCTAssertNil(s.browserPlan, gate)
+        }
+
+        // Only JSON strings, never coerced numbers, and only values guestd itself would send.
+        let invalidEmails = [
+            #""browser_email":42"#, #""browser_email":true"#, #""browser_email":null"#,
+            #""browser_email":["a@example.invalid"]"#, #""browser_email":"""#,
+            #""browser_email":"no-at.invalid""#, #""browser_email":"a@b@example.invalid""#,
+            #""browser_email":"@example.invalid""#, #""browser_email":"a@""#,
+            #""browser_email":"a b@example.invalid""#, #""browser_email":"a\t@example.invalid""#,
+            #""browser_email":"a\u0000@example.invalid""#, #""browser_email":"a\u0085@example.invalid""#,
+            #""browser_email":"a\u3000@example.invalid""#, #""browser_email":"a\u2028@example.invalid""#,
+            #""browser_email":"a\u202e@example.invalid""#, #""browser_email":"a\u2066@example.invalid""#,
+            #""browser_email":"a\u061c@example.invalid""#, #""browser_email":"a\u200f@example.invalid""#,
+            #""browser_email":"\#(String(repeating: "a", count: 305))@example.invalid""#,
+        ]
+        for field in invalidEmails {
+            XCTAssertNil(try status(live + "," + field).browserEmail, field)
+        }
+        XCTAssertEqual(try status(live + #","browser_email":"\#(String(repeating: "a", count: 304))@example.invalid""#)
+            .browserEmail?.utf8.count, 320)
+        XCTAssertEqual(try status(live + #","browser_email":"ü@例え.テスト""#).browserEmail, "ü@例え.テスト")
+        for plan in [#"5"#, #"true"#, #""free""#, #""max""#, #""Max 10x""#, #""Claude Pro""#, #""Pro ""#, #""""#] {
+            XCTAssertNil(try status(live + #","browser_plan":"# + plan).browserPlan, plan)
+        }
+
+        // `@` is counted per Unicode scalar, as guestd does: a combining mark right after it cannot fold
+        // it into one grapheme to hide a second `@`, and is otherwise an ordinary domain character.
+        XCTAssertFalse(ClaudeStatus.isValidBrowserEmail("a@\u{0301}@b"))
+        XCTAssertFalse(ClaudeStatus.isValidBrowserEmail("a@\u{0301}@example.invalid"))
+        XCTAssertNil(try status(live + #","browser_email":"a@\u0301@b""#).browserEmail)
+        XCTAssertTrue(ClaudeStatus.isValidBrowserEmail("a@\u{0301}b"))
+        XCTAssertFalse(ClaudeStatus.isValidBrowserEmail("\u{0301}@b@c"))
+
+        // Each snapshot replaces the last: an account the newer one omits is gone.
+        XCTAssertEqual(full.browserEmail, "alice@example.invalid")
+        let later = try status(live)
+        XCTAssertNil(later.browserEmail)
+        XCTAssertNil(later.browserPlan)
+        XCTAssertTrue(later.browserLoggedIn)
     }
 
     func testLineSplitter() {

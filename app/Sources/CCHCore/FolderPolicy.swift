@@ -98,7 +98,7 @@ public enum FolderPolicy {
         if alias.isEmpty { return .empty }
         let ok = alias.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || "._-".unicodeScalars.contains($0) }
         if !ok || alias.utf8.count > aliasByteLimit { return .invalidChars }
-        if alias == "." || alias == ".." { return .reserved }
+        if !AttachCwd.validComponent(alias) { return .reserved }
         if existing.contains(alias) { return .taken(alias) }
         return nil
     }
@@ -108,7 +108,7 @@ public enum FolderPolicy {
 
         public var message: String {
             switch self {
-            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有节点密钥），任何情况下都不能共享给账号环境。"
+            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有代理密钥），任何情况下都不能共享给账号环境。"
             case .homeDirectory: return "将可读写整个家目录，含密钥与浏览器数据。"
             case .sensitive(let name): return "「\(name)」存放密钥或凭据，共享后账号环境可直接读取。确定要共享吗？"
             case .systemRoot: return "不能共享系统根目录。"
@@ -251,6 +251,15 @@ public enum FolderPolicy {
         return FolderSnapshot(realPath: real, identity: identity(st))
     }
 
+    static func isReadableDirectory(_ snapshot: FolderSnapshot) -> Bool {
+        let fd = Darwin.open(snapshot.realPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var metadata = stat()
+        return fstat(fd, &metadata) == 0 && identity(metadata) == snapshot.identity
+            && access(snapshot.realPath, R_OK | X_OK) == 0
+    }
+
     /// The approval moment (confirm dialog): `path` must still resolve to exactly what the user was
     /// shown, and must not have become sensitive. Returns the fresh snapshot.
     public static func revalidate(_ shown: FolderSnapshot, allowWarning: Bool = false, home: String = NSHomeDirectory(),
@@ -307,7 +316,7 @@ public enum FolderPolicy {
     public static func shareName(for hostPath: String, existing: [String]) -> String {
         var base = (normalize(hostPath) as NSString).lastPathComponent
         base = String(base.map { c in (c.isASCII && (c.isLetter || c.isNumber || "-_.".contains(c))) ? c : "-" })
-        if base.isEmpty || base == "." || base == ".." { base = "folder" }
+        if !AttachCwd.validComponent(base) { base = "folder" }
         // Every character is ASCII after sanitizing, so character and UTF-8 byte counts agree.
         base = String(base.prefix(aliasByteLimit))
         var name = base
@@ -335,6 +344,12 @@ public enum FolderPolicy {
 
     private static func pathComponents(_ normalized: String) -> [ArraySlice<UInt8>] {
         Array(normalized.utf8).split(separator: 0x2F, omittingEmptySubsequences: true)
+    }
+
+    static func relativeComponents(of path: String, in directory: String) -> [String]? {
+        let parts = pathComponents(path), ancestor = pathComponents(directory)
+        guard parts.starts(with: ancestor) else { return nil }
+        return parts.dropFirst(ancestor.count).map { String(decoding: $0, as: UTF8.self) }
     }
 
     /// Pure component-based selection on already-resolved canonical paths.

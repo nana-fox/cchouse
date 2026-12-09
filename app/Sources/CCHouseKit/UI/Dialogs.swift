@@ -44,7 +44,7 @@ struct DialogsModifier: ViewModifier {
     static let shutdownMessage = "会结束正在运行的任务。"
     static let shutdownAction = "关机"
     static func shutdownTitle(_ name: String) -> String { "关机「\(name)」？" }
-    static let resetMessage = "将清空客机内所有文件，节点与共享文件夹保留。"
+    static let resetMessage = "将清空账号内文件与登录，代理与共享文件夹保留。"
     static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
     /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).

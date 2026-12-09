@@ -34,6 +34,7 @@ public struct BackupManifest: Codable, Equatable, Sendable {
         public var network: NetworkMode
         public var fixedNodeLocked: Bool
         public var clipboardSync: Bool
+        public var samePath: Bool
         public var sharedFolderNames: [String]
 
         public init(
@@ -44,6 +45,7 @@ public struct BackupManifest: Codable, Equatable, Sendable {
             network: NetworkMode,
             fixedNodeLocked: Bool,
             clipboardSync: Bool,
+            samePath: Bool = false,
             sharedFolderNames: [String] = []
         ) {
             self.suggestedID = suggestedID
@@ -53,6 +55,7 @@ public struct BackupManifest: Codable, Equatable, Sendable {
             self.network = network
             self.fixedNodeLocked = fixedNodeLocked
             self.clipboardSync = clipboardSync
+            self.samePath = samePath
             self.sharedFolderNames = sharedFolderNames
         }
 
@@ -64,7 +67,21 @@ public struct BackupManifest: Codable, Equatable, Sendable {
             case network
             case fixedNodeLocked = "fixed_node_locked"
             case clipboardSync = "clipboard_sync"
+            case samePath = "same_path"
             case sharedFolderNames = "shared_folder_names"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            suggestedID = try c.decode(AccountID.self, forKey: .suggestedID)
+            displayName = try c.decode(String.self, forKey: .displayName)
+            cpus = try c.decode(Int.self, forKey: .cpus)
+            memoryMiB = try c.decode(Int.self, forKey: .memoryMiB)
+            network = try c.decode(NetworkMode.self, forKey: .network)
+            fixedNodeLocked = try c.decode(Bool.self, forKey: .fixedNodeLocked)
+            clipboardSync = try c.decode(Bool.self, forKey: .clipboardSync)
+            samePath = try c.decodeIfPresent(Bool.self, forKey: .samePath) ?? false
+            sharedFolderNames = try c.decode([String].self, forKey: .sharedFolderNames)
         }
     }
 

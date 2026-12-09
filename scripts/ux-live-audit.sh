@@ -94,7 +94,9 @@ from pathlib import Path
 
 home = Path(sys.argv[1])
 root = Path(sys.argv[2])
-st = os.stat(root)
+project = home / "demo-projects" / "cchouse"
+project.mkdir(parents=True)
+st = project.stat()
 now_iso = "2026-12-07T04:10:00Z"
 
 # 1. Explicit opt-in preview fixture marker + synthetic self-contained layout (never reads real home).
@@ -173,13 +175,14 @@ accounts = [
         "shared_folders": [
             {
                 "id": "f1",
-                "host_path": str(root),
+                "host_path": str(project),
                 "guest_mount": "/home/claude/share/cchouse",
                 "read_only": False,
                 "host_dev": st.st_dev,
                 "host_ino": st.st_ino,
             }
         ],
+        "same_path": True,
         "clipboard_sync": True,
         "created_at": now_iso,
         "machine_id_b64": "AQIDBAUGBwgJCgsMDQ4PEQ==",
@@ -241,7 +244,7 @@ wait_and_capture() {
   kill_tracked_app
 
   local launch_env=(
-    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE
+    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE
     "CCHOUSE_HOME=$HOME_DIR"
     "CCH_UI_PREVIEW=1"
   )
@@ -447,7 +450,7 @@ done
 
 if [ "$KEEP_OPEN" -eq 1 ]; then
   kill_tracked_app
-  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE \
+  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE \
     CCHOUSE_HOME="$HOME_DIR" CCH_UI_PREVIEW=1 \
     "$BIN" >/dev/null 2>&1 &
   LAUNCHED_PID="$!"

@@ -20,4 +20,19 @@ enum PanelPresenter {
             completion(panel.runModal())
         }
     }
+
+    @MainActor
+    static func present(_ alert: NSAlert, over window: NSWindow) async -> NSApplication.ModalResponse {
+        let host = host(for: window) ?? window
+        guard !Task.isCancelled else { return .cancel }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: host) { continuation.resume(returning: $0) }
+            }
+        } onCancel: {
+            DispatchQueue.main.async {
+                if alert.window.sheetParent === host { host.endSheet(alert.window, returnCode: .cancel) }
+            }
+        }
+    }
 }

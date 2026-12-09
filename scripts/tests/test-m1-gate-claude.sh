@@ -62,11 +62,13 @@ STUB
 chmod +x "$APP/Contents/MacOS/cchouse"
 seed_base() { mkdir -p "$2/base" && cp "$1" "$2/base/manifest.json"; }
 stop_gate_app() { wait "$APP_PID" 2>/dev/null || true; APP_PID=""; }
+# Stub the UI consent boundary for this non-GUI fixture; production still presses the real controls.
+confirm_runtime_preparation() { [ "$1" = "$APP_PID" ]; }
 [ "$(CCH_LAUNCHED_BY_CLI=1 prepare_host_claude "$work/official.json")" = "$version" ]
 
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; }
-unshared_cwd_is_guest_home() { [ "${TEST_CWD_OK:-1}" = 1 ]; }
+unshared_cwd_refused() { [ "${TEST_CWD_OK:-1}" = 1 ]; }
 # The guest PTY merges stderr into stdout; cch's own cwd hint has a separate stderr.
 cch_claude() {
   : > "$WORK/claude.err"
@@ -121,6 +123,13 @@ for scenario in normal wrong_code writable wrong_version wrong_cwd; do
       ;;
   esac
 done
+
+# Refusing UI consent must fail even when the stub has already prepared a cache.
+confirm_runtime_preparation() { return 1; }
+if prepare_host_claude "$work/official.json" > /dev/null 2>&1; then
+  echo 'RED: gate accepted refused preparation consent' >&2; exit 1
+fi
+confirm_runtime_preparation() { [ "$1" = "$APP_PID" ]; }
 
 # A failed runtime preparation leaves the app running; the gate must stop it at once, not wait 1800s.
 WORK="$work/failing"

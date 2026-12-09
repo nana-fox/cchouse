@@ -13,29 +13,53 @@ require_check(daily.fetch('on') == {'push' => {'branches' => ['main']}, 'pull_re
               'required checks must run for all PRs and main pushes')
 require_check(daily.fetch('permissions') == {'contents' => 'read', 'actions' => 'read'},
               'workflow must keep least-privilege read permissions for contents and actions')
-require_check(daily.fetch('jobs').values.map { |job| job['name'] } == ['Privacy and shell checks', 'Rust, App and CLI'],
-              'required check names changed')
-require_check(daily.fetch('jobs').values.none? { |job| job.key?('if') }, 'required check gated at job level')
+daily_jobs = daily.fetch('jobs')
+require_check(daily_jobs.transform_values { |job| job.values_at('name', 'runs-on') } == {
+                'scripts' => ['Privacy and shell checks', 'macos-15'],
+                'native' => ['Rust, App and CLI', 'macos-15'],
+                'guestd-linux' => ['Linux guest daemon', 'ubuntu-latest'],
+              }, 'required check names or runners changed')
+require_check(daily_jobs.values.none? { |job| job.key?('if') }, 'required check gated at job level')
 concurrency = daily.fetch('concurrency')
 require_check(concurrency.fetch('group').include?('|| github.run_id') &&
               concurrency.fetch('cancel-in-progress').include?("github.event_name == 'pull_request'"),
               'a later push could cancel a main CI run')
-require_check(daily.fetch('jobs').values.all? { |job| job['runs-on'] == 'macos-15' }, 'daily runner is not macos-15')
-daily_steps = daily.fetch('jobs').values.flat_map { |job| job.fetch('steps') }
+daily_steps = daily_jobs.values.flat_map { |job| job.fetch('steps') }
 daily_commands = daily_steps.map { |step| step['run'] }.compact.join("\n")
 require_check(daily_commands.include?('scripts/privacy-audit.sh') && daily_commands.include?('scripts/run-shell-tests.py') && daily_commands.include?('scripts/tests/test-*.sh'), 'missing fast scripts/privacy layer')
 audit = daily_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
 require_check(audit && !audit.key?('if'), 'docs or version bumps bypass worktree privacy audit')
 scope = daily_steps.select { |step| step['id'] == 'scope' }
-require_check(scope.length == 2 && scope.all? { |step| !step.key?('if') && step.fetch('run').include?('scripts/ci-scope.py') },
+require_check(scope.length == daily_jobs.length && scope.all? { |step| !step.key?('if') && step.fetch('run').include?('scripts/ci-scope.py') },
               'scope must run scripts/ci-scope.py on both PRs and main pushes')
 validate_plist = daily_steps.find { |step| step['name'] == 'Validate Info.plist' }
 require_check(validate_plist && validate_plist['if'] == "steps.scope.outputs.kind == 'version-bump'" &&
               validate_plist['run'] == '/usr/bin/plutil -lint app/Resources/Info.plist',
               'version-bump Info.plist lint check is missing')
 full = daily_steps.find { |step| step['run'] == 'bash scripts/ci-native.sh test' }
-require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'swift'",
+require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts' && steps.scope.outputs.kind != 'swift'",
               'main pushes do not always reach full native tests')
+native_setup_if = "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'"
+[
+  'Select toolchains and fingerprint their build identities',
+  'Cache Rust dependencies and workspace artifacts',
+  'Cache App SwiftPM',
+  'Cache CLI SwiftPM',
+].each do |step_name|
+  step = daily_steps.find { |item| item['name'] == step_name }
+  require_check(step && step['if'] == native_setup_if, "#{step_name} must skip docs, version-bump, and scripts")
+end
+linux_steps = daily_jobs.fetch('guestd-linux').fetch('steps')
+linux_test = linux_steps.find { |step| step['name'] == 'Test Linux guestd with systemd cgroup delegation' }
+require_check(linux_test && linux_test['if'] == native_setup_if &&
+              linux_test.fetch('run').include?('--property=Delegate=yes') &&
+              linux_test.fetch('run').include?('CCH_TEST_DELEGATED_CGROUP=1') &&
+              linux_test.fetch('run').include?('test --manifest-path rust/Cargo.toml -p cch-guestd --locked'),
+              'Linux guestd must run locked tests in a delegated cgroup outside fast scopes')
+linux_lint = linux_steps.find { |step| step['name'] == 'Lint Linux guestd and its tests' }
+require_check(linux_lint && linux_lint['if'] == native_setup_if &&
+              linux_lint.fetch('run').include?('clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings'),
+              'Linux guestd must run locked Clippy on all targets outside fast scopes')
 swift = daily_steps.find { |step| step['if'] == "steps.scope.outputs.kind == 'swift'" }.fetch('run')
 require_check(swift.include?('cargo build') && swift.include?('--exclude cch-guestd') &&
               swift.include?('--features tokio/process') &&
@@ -67,11 +91,31 @@ Dir.mktmpdir do |repo|
       require_check(status.success?, "fixture git #{args.first} failed")
       output.strip
     end
-    def add(path)
+    def add(path, executable: false, content: "fixture\n")
       FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, "fixture\n")
+      File.write(path, content)
+      File.chmod(executable ? 0o755 : 0o644, path)
       git('add', '--', path)
       git('commit', '-qm', 'change path')
+      git('rev-parse', 'HEAD')
+    end
+    def add_files(entries)
+      entries.each do |path, opts|
+        executable = opts.is_a?(Hash) ? !!opts[:executable] : false
+        content = opts.is_a?(Hash) && opts.key?(:content) ? opts[:content] : "fixture\n"
+        FileUtils.mkdir_p(File.dirname(path))
+        File.write(path, content)
+        File.chmod(executable ? 0o755 : 0o644, path)
+        git('add', '--', path)
+      end
+      git('commit', '-qm', 'change paths')
+      git('rev-parse', 'HEAD')
+    end
+    def add_symlink(path, target)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.symlink(target, path)
+      git('add', '--', path)
+      git('commit', '-qm', 'add symlink')
       git('rev-parse', 'HEAD')
     end
     def write_plist(short_ver, build_ver, bundle_id: 'com.cchouse.app', extra: '', executable: false)
@@ -135,7 +179,7 @@ Dir.mktmpdir do |repo|
     api_port = api_io.gets&.strip
     require_check(api_port && api_port.match?(/\A[0-9]+\z/), 'failed to start mock GitHub API server')
 
-    def make_ci_state(anchor_sha, status: 'completed', conclusion: 'success', shell_conc: 'success', native_conc: 'success', branch: 'main', event: 'push')
+    def make_ci_state(anchor_sha, status: 'completed', conclusion: 'success', shell_conc: 'success', native_conc: 'success', linux_test_conc: 'success', linux_lint_conc: 'success', branch: 'main', event: 'push')
       {
         'runs' => {
           anchor_sha => {
@@ -151,7 +195,12 @@ Dir.mktmpdir do |repo|
               {'name' => 'Privacy and shell checks', 'status' => 'completed', 'conclusion' => 'success',
                'steps' => [{'name' => 'Run shell tests', 'status' => 'completed', 'conclusion' => shell_conc}]},
               {'name' => 'Rust, App and CLI', 'status' => 'completed', 'conclusion' => 'success',
-               'steps' => [{'name' => 'Build and test from the checked-in lockfiles', 'status' => 'completed', 'conclusion' => native_conc}]}
+               'steps' => [{'name' => 'Build and test from the checked-in lockfiles', 'status' => 'completed', 'conclusion' => native_conc}]},
+              {'name' => 'Linux guest daemon', 'status' => 'completed', 'conclusion' => 'success',
+               'steps' => [
+                 {'name' => 'Test Linux guestd with systemd cgroup delegation', 'status' => 'completed', 'conclusion' => linux_test_conc},
+                 {'name' => 'Lint Linux guestd and its tests', 'status' => 'completed', 'conclusion' => linux_lint_conc},
+               ]}
             ]
           }
         }
@@ -184,7 +233,15 @@ Dir.mktmpdir do |repo|
       scope_script = scope.first.fetch('run')
       {
         "docs/中文\n名称.md" => 'docs', 'docs/screenshots/product.png' => 'docs',
-        'docs/releases/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'README.en.md' => 'full',
+        'docs/releases/README.md' => 'scripts', 'README.en.md' => 'scripts',
+        'docs/ux/README.md' => 'full', 'docs/ux/matrix.md' => 'full', 'docs/ux/shots/overview.png' => 'full',
+        'guest-image/README.md' => 'full', 'guest-image/build.sh' => 'full', 'guest-image/scripts/write-manifest.py' => 'full',
+        'scripts/privacy-audit.py' => 'scripts', 'scripts/release-tier-allowlist.txt' => 'scripts',
+        'guest-image/tests/test-ime-bridge.py' => 'scripts',
+        'scripts/ci-scope.py' => 'full', 'scripts/ci-native.sh' => 'full',
+        'scripts/with-case-sensitive-apfs.sh' => 'full', 'scripts/m1-gate-manifest.swift' => 'full',
+        '.github/workflows/ci.yml' => 'full', '.github/workflows/scheduled-verify.yml' => 'full',
+        'install.sh' => 'full', 'app/Resources/runtime-manifest.json' => 'full',
         'app/Sources/CCHCore/Core.swift' => 'swift', 'cli/Tests/CLITests.swift' => 'swift',
         'app/Package.swift' => 'full', 'rust/other.rs' => 'full', 'unknown.txt' => 'full',
       }.each do |path, expected|
@@ -193,11 +250,90 @@ Dir.mktmpdir do |repo|
         check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => head), expected, "PR #{path.inspect}")
       end
 
-      # PR mode/duplicate/content edge cases
+      git('checkout', '--quiet', '--detach', origin)
+      readme_head = add('README.md', content: "updated readme\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => readme_head), 'scripts', 'PR "README.md"')
+
+      # PR executable scripts (100755 -> 100755) and showcase docs+images
+      {
+        'scripts/release.sh' => 'scripts',
+        'scripts/tests/test-release.sh' => 'scripts',
+        'scripts/githooks/pre-commit' => 'scripts',
+        'guest-image/tests/test-write-manifest.sh' => 'scripts',
+      }.each do |path, expected|
+        git('checkout', '--quiet', '--detach', origin)
+        head = add(path, executable: true)
+        check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => head), expected, "PR 100755 #{path.inspect}")
+      end
+
+      git('checkout', '--quiet', '--detach', origin)
+      showcase_head = add_files(
+        'README.md' => {content: "zh\n"},
+        'README.en.md' => {content: "en\n"},
+        'docs/screenshots/overview.png' => {content: "png1\n"},
+        'docs/screenshots/terminal.png' => {content: "png2\n"},
+      )
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => showcase_head), 'scripts', 'PR pure showcase README+screenshots')
+
+      # Mixed script / README + native / workflow / plist combinations must stay full
+      [
+        ['script + swift', {'scripts/tests/test-release.sh' => {executable: true}, 'app/Sources/CCHCore/Core.swift' => {}}],
+        ['script + rust', {'scripts/privacy-audit.py' => {}, 'rust/other.rs' => {}}],
+        ['script + workflow', {'scripts/privacy-audit.py' => {}, '.github/workflows/ci.yml' => {}}],
+        ['README + swift', {'README.md' => {content: "updated\n"}, 'app/Sources/CCHCore/Core.swift' => {}}],
+      ].each do |label, files|
+        git('checkout', '--quiet', '--detach', origin)
+        head = add_files(files)
+        check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => base, 'PR_HEAD' => head), 'full', "PR mixed #{label}")
+      end
+
       git('checkout', '--quiet', '--detach', origin)
       ver_head = write_plist('0.1.13', '14')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => ver_head), 'version-bump', 'PR version-bump')
 
+      git('checkout', '--quiet', '--detach', origin)
+      write_plist('0.1.13', '14')
+      plist_script = add('scripts/privacy-audit.py')
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => plist_script), 'full', 'PR plist mixed with script')
+
+      git('checkout', '--quiet', '--detach', origin)
+      write_plist('0.1.13', '14')
+      plist_readme = add('README.md', content: "updated\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => plist_readme), 'full', 'PR plist mixed with README')
+
+      # Existing script edits vs mode flips and symlinks
+      git('checkout', '--quiet', '--detach', origin)
+      script_base = add_files(
+        'scripts/helper.py' => {executable: false, content: "v1\n"},
+        'scripts/run.sh' => {executable: true, content: "v1\n"},
+      )
+      git('checkout', '--quiet', '--detach', script_base)
+      edit_exec = add('scripts/run.sh', executable: true, content: "v2\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => script_base, 'PR_HEAD' => edit_exec), 'scripts', 'PR existing 100755 script edit')
+
+      git('checkout', '--quiet', '--detach', script_base)
+      flip_exec = add('scripts/helper.py', executable: true, content: "v1\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => script_base, 'PR_HEAD' => flip_exec), 'full', 'PR 100644 -> 100755 mode flip')
+
+      git('checkout', '--quiet', '--detach', script_base)
+      flip_nonexec = add('scripts/run.sh', executable: false, content: "v1\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => script_base, 'PR_HEAD' => flip_nonexec), 'full', 'PR 100755 -> 100644 mode flip')
+
+      git('checkout', '--quiet', '--detach', origin)
+      exec_readme = add('README.md', executable: true, content: "exec\n")
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => exec_readme), 'full', 'PR 100755 README mode')
+
+      [
+        ['scripts symlink', 'scripts/link.sh', 'other.sh'],
+        ['guest-image test symlink', 'guest-image/tests/link.sh', 'other.sh'],
+        ['docs symlink', 'docs/link.md', 'other.md'],
+      ].each do |label, link_path, target|
+        git('checkout', '--quiet', '--detach', origin)
+        sym_head = add_symlink(link_path, target)
+        check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => sym_head), 'full', "PR #{label}")
+      end
+
+      # PR mode/duplicate/content edge cases
       git('checkout', '--quiet', '--detach', origin)
       dup_plist = write_plist('0.1.13', '14', extra: '<key>CFBundleVersion</key><string>15</string>')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => dup_plist), 'full', 'PR duplicate plist key')
@@ -207,14 +343,7 @@ Dir.mktmpdir do |repo|
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => exec_plist), 'full', 'PR 100755 plist mode')
 
       git('checkout', '--quiet', '--detach', origin)
-      exec_doc = begin
-        FileUtils.mkdir_p('docs')
-        File.write('docs/exec.md', "hi\n")
-        File.chmod(0o755, 'docs/exec.md')
-        git('add', '--', 'docs/exec.md')
-        git('commit', '-qm', 'exec doc')
-        git('rev-parse', 'HEAD')
-      end
+      exec_doc = add('docs/exec.md', executable: true, content: "hi\n")
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => exec_doc), 'full', 'PR 100755 doc mode')
 
       git('checkout', '--quiet', '--detach', origin)
@@ -238,8 +367,56 @@ Dir.mktmpdir do |repo|
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => '0' * 40, 'PUSH_AFTER' => v1), 'full', 'push zero before')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => ver_head, 'PUSH_AFTER' => v1), 'full', 'push non-ancestor')
 
+      # Push scripts & showcase provenance checks
+      git('checkout', '--quiet', '--detach', base)
+      s1 = add('scripts/tests/test-release.sh', executable: true, content: "s1\n")
+      s2 = add_files(
+        'README.md' => {content: "showcase zh\n"},
+        'README.en.md' => {content: "showcase en\n"},
+        'docs/screenshots/overview.png' => {content: "img\n"},
+      )
+      s3_doc = add('docs/note.md')
+      File.write(api_state_file, JSON.generate(make_ci_state(base)))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s1), 'scripts', 'push scripts with full anchor CI')
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => s1, 'PUSH_AFTER' => s2), 'scripts', 'push stacked scripts+showcase with full anchor CI')
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => s2, 'PUSH_AFTER' => s3_doc), 'scripts', 'push docs stacked on scripts still runs scripts scope')
+
+      git('checkout', '--quiet', '--detach', s1)
+      s_ver = write_plist('0.1.14', '15')
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => s1, 'PUSH_AFTER' => s_ver), 'full', 'push version-bump stacked on scripts stays full')
+
+      git('checkout', '--quiet', '--detach', base)
+      s_wf = add('.github/workflows/ci.yml')
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s_wf), 'full', 'push workflow yaml stays full')
+
+      # Scripts-scoped CI on anchor cannot authorize further fast-path pushes
+      File.write(api_state_file, JSON.generate(make_ci_state(base, native_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s1), 'full', 'push anchor with skipped native CI fails closed')
+
+      # Cross-commit delete + re-add mode flip across anchor..head fails closed
+      git('checkout', '--quiet', '--detach', base)
+      mode_anchor = add('scripts/mode-check.sh', executable: false, content: "v1\n")
+      git('rm', '-q', 'scripts/mode-check.sh')
+      git('commit', '-qm', 'delete script')
+      del_commit = git('rev-parse', 'HEAD')
+      readd_exec = add('scripts/mode-check.sh', executable: true, content: "v1\n")
+      File.write(api_state_file, JSON.generate(make_ci_state(mode_anchor)))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => del_commit, 'PUSH_AFTER' => readd_exec), 'full', 'push delete+readd mode flip fails closed')
+
+      # Exceeding MAX_ANCESTOR_HOPS (10) fails closed back to full
+      git('checkout', '--quiet', '--detach', base)
+      cur_hop = base
+      prev_hop = base
+      11.times do |idx|
+        prev_hop = cur_hop
+        cur_hop = add("scripts/hop-#{idx}.sh", executable: true, content: "hop #{idx}\n")
+      end
+      File.write(api_state_file, JSON.generate(make_ci_state(base)))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => prev_hop, 'PUSH_AFTER' => cur_hop), 'full', 'push exceeding MAX_ANCESTOR_HOPS fails closed')
+
       File.write(api_state_file, JSON.generate(make_ci_state(base, conclusion: 'failure')))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor CI failed')
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => base, 'PUSH_AFTER' => s1), 'full', 'push scripts anchor CI failed')
 
       File.write(api_state_file, JSON.generate(make_ci_state(base, status: 'in_progress', conclusion: nil)))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor CI incomplete')
@@ -249,6 +426,12 @@ Dir.mktmpdir do |repo|
 
       File.write(api_state_file, JSON.generate(make_ci_state(base, native_conc: 'skipped')))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor native step skipped')
+
+      File.write(api_state_file, JSON.generate(make_ci_state(base, linux_test_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor Linux test step skipped')
+
+      File.write(api_state_file, JSON.generate(make_ci_state(base, linux_lint_conc: 'skipped')))
+      check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor Linux Clippy step skipped')
 
       File.write(api_state_file, JSON.generate({'runs' => {base => 500}, 'jobs' => {}}))
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'push', 'PUSH_BEFORE' => d1, 'PUSH_AFTER' => v1), 'full', 'push anchor API 500')

@@ -19,6 +19,7 @@ public enum ClientError: Error, CustomStringConvertible {
 /// One control.sock connection: request line → response line → (optional) upgraded stream.
 public final class ControlConnection {
     public let fd: Int32
+    let connectedPath: String
 
     public init(path: String, expectedPeerPID: pid_t? = nil) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -36,7 +37,7 @@ public final class ControlConnection {
             let e = errno
             close(fd)
             if e == ENOENT || e == ECONNREFUSED { throw ClientError.notRunning }
-            throw ClientError.io("连接 \(path) 失败：\(String(cString: strerror(e)))")
+            throw ClientError.io("连接 control.sock 失败：\(String(cString: strerror(e)))")
         }
         if let expectedPeerPID {
             var peer = pid_t()
@@ -49,6 +50,7 @@ public final class ControlConnection {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         self.fd = fd
+        self.connectedPath = path
     }
 
     /// Tries each candidate path, preserving connection errors when the other paths are unavailable.
@@ -73,16 +75,37 @@ public final class ControlConnection {
     }
 
     /// Reads exactly one response line without consuming the upgraded stream behind it.
-    public func readResponse() throws -> ControlResponse.Parsed {
+    public func readResponse(timeout: TimeInterval? = nil, onWait: (() -> Void)? = nil) throws -> ControlResponse.Parsed {
         var line = Data()
         var b: UInt8 = 0
+        let started = DispatchTime.now().uptimeNanoseconds
+        let deadline = timeout.map { started + UInt64($0 * 1_000_000_000) }
+        let hintDeadline = started + UInt64(AttachHint.delay * 1_000_000_000)
+        var hint = onWait
         while line.count < 1 << 20 {
-            let n = read(fd, &b, 1)
+            let now = DispatchTime.now().uptimeNanoseconds
+            if let deadline, now >= deadline { throw ClientError.io("等待 cchouse 响应超时") }
+            if let pending = hint, now >= hintDeadline { hint = nil; pending() }
+            let wake = hint == nil ? deadline : min(deadline ?? .max, hintDeadline)
+            if let wake {
+                if now >= wake { continue }
+                var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let result = poll(&pollFD, 1, Int32((wake - now + 999_999) / 1_000_000))
+                if result < 0 && errno == EINTR { continue }
+                if result == 0 { continue }
+                guard result > 0 else { throw ClientError.io("无法等待 cchouse 响应") }
+            }
+            let n = recv(fd, &b, 1, wake == nil ? 0 : MSG_DONTWAIT)
             if n < 0 && errno == EINTR { continue }
+            if n < 0 && errno == EAGAIN && wake != nil { continue }
             if n <= 0 { throw ClientError.io("cchouse 关闭了连接") }
-            if b == 0x0A { break }
+            if b == 0x0A { return try Self.parseResponse(line) }
             line.append(b)
         }
+        throw ClientError.io("cchouse 响应超过长度限制")
+    }
+
+    private static func parseResponse(_ line: Data) throws -> ControlResponse.Parsed {
         guard let r = ControlResponse.parse(line) else { throw ClientError.io("无法解析 cchouse 的响应") }
         if !r.ok {
             if r.code == "folder_unshared", let path = r.folderPath, let identity = r.shareToken.flatMap(AttachShare.identity(token:)) {
@@ -93,9 +116,10 @@ public final class ControlConnection {
         return r
     }
 
-    public func request(_ req: ControlRequest) throws -> ControlResponse.Parsed {
+    public func request(_ req: ControlRequest, timeout: TimeInterval? = nil,
+                        onWait: (() -> Void)? = nil) throws -> ControlResponse.Parsed {
         try send(req.line())
-        return try readResponse()
+        return try readResponse(timeout: timeout, onWait: onWait)
     }
 }
 
@@ -126,29 +150,44 @@ public enum IO {
     }
 }
 
-/// Raw-mode guard for the controlling terminal; restores on `restore()` (idempotent) and on fatal signals.
+/// Owns the termios and the mode state actually delivered to the local renderer.
 public final class RawTTY {
-    private static var saved: termios?
-    private static let fd = STDIN_FILENO
+    private let input: Int32
+    private let output: Int32
+    private var saved: termios?
+    private var modes = TerminalEscapeFilter()
 
-    public static func enable() {
-        guard isatty(fd) == 1, saved == nil else { return }
-        var t = termios()
-        guard tcgetattr(fd, &t) == 0 else { return }
-        saved = t
-        var raw = t
-        cfmakeraw(&raw)
-        tcsetattr(fd, TCSAFLUSH, &raw)
-        atexit { RawTTY.restore() }
-        for s in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
-            signal(s) { sig in RawTTY.restore(); signal(sig, SIG_DFL); raise(sig) }
-        }
+    init(input: Int32, output: Int32) {
+        self.input = input
+        self.output = output
     }
 
-    public static func restore() {
-        guard var t = saved else { return }
-        tcsetattr(fd, TCSAFLUSH, &t)
+    func enable() {
+        guard isatty(input) == 1, saved == nil else { return }
+        var original = termios()
+        guard tcgetattr(input, &original) == 0 else { return }
+        var raw = original
+        cfmakeraw(&raw)
+        if tcsetattr(input, TCSAFLUSH, &raw) == 0 { saved = original }
+    }
+
+    func track(_ delivered: Data) {
+        guard saved != nil, isatty(output) == 1 else { return }
+        _ = modes.feed(delivered)
+    }
+
+    func restore() {
+        guard var original = saved else { return }
         saved = nil
+        _ = tcsetattr(input, TCSANOW, &original)
+        if isatty(output) == 1 {
+            _ = CLIOutput.write(modes.resetSequence(), to: output)
+        } else {
+            let tty = open("/dev/tty", O_WRONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)
+            guard tty >= 0 else { return }
+            defer { close(tty) }
+            _ = CLIOutput.write(modes.resetSequence(), to: tty)
+        }
     }
 
     public static func size() -> (cols: Int, rows: Int) {

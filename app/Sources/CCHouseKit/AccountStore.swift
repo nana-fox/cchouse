@@ -717,7 +717,7 @@ final class AccountStore {
     /// restore when the user chose not to carry proxy credentials), and must be nil otherwise.
     func create(id: AccountID, displayName: String, tier: SizeTier, network: NetworkMode = .fixedNode,
                 node: NodeSpec?, secret: ProxySecret?, probe: AccountConfig.Probe?,
-                cpus: Int? = nil, memoryMiB: Int? = nil, clipboardSync: Bool = true,
+                cpus: Int? = nil, memoryMiB: Int? = nil, clipboardSync: Bool = true, samePath: Bool = false,
                 allowPendingFixedNode: Bool = false,
                 markRestorePending: Bool = false,
                 restoredFolderNames: [String] = []) throws -> AccountConfig {
@@ -753,7 +753,8 @@ final class AccountStore {
                 macAddress: VZMACAddress.randomLocallyAdministered().string,
                 cpus: cpus ?? tier.cpus, memoryMiB: memoryMiB ?? tier.memoryMiB,
                 network: network, proxy: proxy,
-                lastProbe: (network == .fixedNode && secret != nil) ? probe : nil, sharedFolders: [], clipboardSync: clipboardSync, createdAt: Date(),
+                lastProbe: (network == .fixedNode && secret != nil) ? probe : nil, sharedFolders: [],
+                clipboardSync: clipboardSync, samePath: samePath, createdAt: Date(),
                 machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
                 baseVersion: base.version, baseDiskSHA256: base.disk.sha256)
             var record = try beginJournal(.create, id: id, owner: nil, before: nil, target: config)

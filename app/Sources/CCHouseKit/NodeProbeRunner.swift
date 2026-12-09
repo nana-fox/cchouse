@@ -27,7 +27,7 @@ struct NodeProbeRunner: Sendable {
         let cleanupQueue = DispatchQueue(label: "cchouse.node-probe.cleanup", qos: .userInitiated)
         let cleanup: @Sendable () -> Void = {
             xray.stop()
-            try? FileManager.default.removeItem(at: logURL)
+            _ = unlink(logURL.path)
         }
         defer { cleanupQueue.sync(execute: cleanup) }
 
@@ -66,7 +66,9 @@ struct NodeProbeRunner: Sendable {
                 try probe.dnsCheck(helper: helper)
                 try Task.checkCancellation()
                 await onStep(step, .ok("正常"))
-                return last
+                var summary = last
+                summary.latencyMs = max(first.latencyMs, second.latencyMs, last.latencyMs)
+                return summary
             } onCancel: {
                 cleanupQueue.async(execute: cleanup)
             }
@@ -90,8 +92,8 @@ struct NodeProbeRunner: Sendable {
         case XraySupervisor.Failure.missingBinary: return "缺少检测组件"
         case XraySupervisor.Failure.startTimeout: return "检测组件启动超时"
         case is XraySupervisor.Failure: return "检测组件启动失败"
-        case NodeCheckError.unstableIP: return "出口 IP 不稳定"
-        case NodeCheckError.reservedExit: return "出口 IP 不可用"
+        case NodeCheckError.unstableIP: return "IP 不固定"
+        case NodeCheckError.reservedExit: return "IP 不可用"
         default: return NodeCheckReport.label(for: error)
         }
     }

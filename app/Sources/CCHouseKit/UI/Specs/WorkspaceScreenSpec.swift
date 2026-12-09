@@ -12,8 +12,8 @@ struct WorkspaceScreenSpec: Equatable, Encodable {
     static func derive(vmState: AccountRuntime.VMState, needsBinding: Bool, lifecycleRefusal: String?,
                        startupStatus: String? = nil, disconnected: Bool = false) -> Self {
         let status: (String, String)
-        if let startupStatus { status = (startupStatus, vmState == .starting ? "Starting…" : "Startup unconfirmed") }
-        else if needsBinding { status = ("待绑定节点", "Proxy required") }
+        if let startupStatus { status = (startupStatus, vmState == .starting ? "Starting…" : "Not responding") }
+        else if needsBinding { status = ("待绑定代理", "Proxy required") }
         else if disconnected { status = (AccountPhase.pausedDisconnected.label, "Network paused") }
         else {
             switch vmState {
@@ -28,7 +28,7 @@ struct WorkspaceScreenSpec: Equatable, Encodable {
                     needsAttention: needsBinding || disconnected || startupStatus != nil,
                     powerTitle: PowerControlSpec.title(vmState),
                     powerDisabledReason: PowerControlSpec.disabledReason(vmState: vmState, lifecycleRefusal: lifecycleRefusal)
-                        ?? (needsBinding && vmState == .stopped ? "绑定节点后即可启动" : nil))
+                        ?? (needsBinding && vmState == .stopped ? "绑定代理后即可启动" : nil))
     }
 
     static func usesTwoColumns(width: Double) -> Bool { width >= 580 }

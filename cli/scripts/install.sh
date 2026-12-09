@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs `cch` as /usr/local/bin/cch → the copy bundled in cchouse.app (or this package's release build).
+# Links both command names to the bundled CLI (or this package's release build).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${1:-}"
@@ -14,6 +14,34 @@ if [ -z "$SRC" ]; then
   codesign --force --sign - "$SRC"
 fi
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
-DEST=/usr/local/bin/cch
-if [ -w "$(dirname "$DEST")" ]; then ln -sf "$SRC" "$DEST"; else sudo ln -sf "$SRC" "$DEST"; fi
-echo "cch → $SRC"
+if [ -w /usr/local/bin ]; then
+  runner=(/bin/sh)
+else
+  runner=(sudo /bin/sh)
+fi
+"${runner[@]}" -s -- "$SRC" /usr/local/bin/cch /usr/local/bin/cch-claude <<'SH'
+set -eu
+src=$1
+shift
+for dest do
+  if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then continue; fi
+  if [ -L "$dest" ]; then
+    target=$(/usr/bin/readlink -n "$dest" && printf '.')
+    target=${target%.}
+    case "$target" in
+      /*) ;;
+      *) target="${dest%/*}/$target" ;;
+    esac
+    if [ "$target" = "$src" ]; then continue; fi
+    case "$target" in
+      */[Cc][Cc][Hh][Oo][Uu][Ss][Ee]*.[Aa][Pp][Pp]/Contents/Resources/bin/cch|*/cli/.build/*/cch) continue ;;
+    esac
+  fi
+  printf 'Existing entry preserved: %s\n' "$dest" >&2
+  exit 1
+done
+for dest do
+  /bin/ln -sfh "$src" "$dest"
+done
+SH
+echo "cch, cch-claude → $SRC"

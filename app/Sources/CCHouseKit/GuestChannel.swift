@@ -40,12 +40,19 @@ enum Vsock {
 final class FDBridge {
     private let a: Int32, b: Int32
     private let keepAlive: [AnyObject]
+    private let response: Data
+    private let guestPrefix: Data
+    private let filterPTY: Bool
     private let lock = NSLock()
     private var finished = 0
     private let done: () -> Void
 
-    init(_ a: Int32, _ b: Int32, keepAlive: [AnyObject] = [], done: @escaping () -> Void) {
+    init(_ a: Int32, _ b: Int32, keepAlive: [AnyObject] = [], response: Data = Data(),
+         guestPrefix: Data = Data(), filterPTY: Bool = false, done: @escaping () -> Void) {
         self.a = a; self.b = b; self.keepAlive = keepAlive; self.done = done
+        self.response = response
+        self.guestPrefix = guestPrefix
+        self.filterPTY = filterPTY
         var one: Int32 = 1
         for fd in [a, b] {
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -58,6 +65,8 @@ final class FDBridge {
         Thread.detachNewThread { [self] in pump(from: b, to: a) }
     }
 
+    var isLive: Bool { lock.withLock { finished == 0 } }
+
     func cancel() {
         lock.withLock {
             if finished < 2 { shutdown(a, SHUT_RDWR); shutdown(b, SHUT_RDWR) }
@@ -65,19 +74,48 @@ final class FDBridge {
     }
 
     private func pump(from src: Int32, to dst: Int32) {
+        defer { finishedPump(to: dst) }
+        let output = src == b
+        var frames = PTYFrameDecoder()
+        var filter = TerminalEscapeFilter()
+        func forward(_ data: Data) -> Bool {
+            guard output && filterPTY else { return Self.writeAll(data, to: dst) }
+            guard let decoded = try? frames.feed(data) else { cancel(); return false }
+            for var frame in decoded {
+                if frame.kind == .data {
+                    frame.payload = filter.feed(frame.payload)
+                    if frame.payload.isEmpty { continue }
+                }
+                if !Self.writeAll(frame.encoded(), to: dst) { return false }
+            }
+            return true
+        }
+        if output {
+            guard Self.writeAll(response, to: dst), forward(guestPrefix) else { return }
+        }
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
-        outer: while true {
+        while true {
             let n = read(src, &buf, buf.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
+            guard forward(Data(buf.prefix(n))) else { break }
+        }
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) -> Bool {
+        data.withUnsafeBytes { bytes in
             var off = 0
-            while off < n {
-                let w = buf.withUnsafeBytes { write(dst, $0.baseAddress! + off, n - off) }
+            while off < bytes.count {
+                let w = write(fd, bytes.baseAddress! + off, bytes.count - off)
                 if w < 0 && errno == EINTR { continue }
-                if w <= 0 { break outer }
+                if w <= 0 { return false }
                 off += w
             }
+            return true
         }
+    }
+
+    private func finishedPump(to dst: Int32) {
         shutdown(dst, SHUT_WR)
         lock.lock(); finished += 1; let all = finished == 2; lock.unlock()
         if all { done() }
@@ -111,7 +149,7 @@ final class GuestChannel {
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
     private var closed = false
-    private var interactionsAllowed = true
+    private(set) var interactionsAllowed = true
 
     var onEvent: ((GuestProtocol.Event) -> Void)?
     var onConnected: (() -> Void)?
@@ -236,9 +274,11 @@ final class GuestChannel {
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
         let interaction: Bool
         switch req {
-        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset:
+        case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset,
+             .clipboardImageBegin, .clipboardImageChunk, .clipboardImageCommit:
             interaction = true
-        case .ping, .dropCaches, .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume:
+        case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit, .syncBinds, .clipboardImageClear,
+             .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume:
             interaction = false
         }
         guard !interaction || interactionsAllowed else {

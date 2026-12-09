@@ -17,6 +17,7 @@ mod policy;
 mod socks5;
 mod stream;
 
+pub use config::TCP_DNS_RESOLVERS;
 pub use policy::is_blocked_ip as is_reserved_ipv4;
 
 #[cfg(test)]

@@ -130,7 +130,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         var title: String {
             switch self {
             case .ordinary: return "账号环境服务未响应"
-            case .boundFixedNode: return "已绑定固定节点，账号环境未响应"
+            case .boundFixedNode: return "已绑定代理，账号环境未响应"
             }
         }
 
@@ -140,7 +140,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     struct BoundNodeStartupError: Error, CustomStringConvertible {
         let cause: Error
-        var description: String { "已绑定固定节点，启动失败：\(cause)" }
+        var description: String { "已绑定代理，启动失败：\(cause)" }
     }
 
     enum StartDisposition: Equatable {
@@ -179,7 +179,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return action
     }
 
-    @Published private(set) var config: AccountConfig { didSet { publishHostRevocation() } }
+    @Published private(set) var config: AccountConfig {
+        didSet {
+            publishHostRevocation()
+            if !clipboardSyncEnabled { onImagePasteRevoked?() }
+        }
+    }
     @Published private(set) var vmState: VMState = .stopped { didSet { publishHostRevocation() } }
     @Published private(set) var netConnected = false
     @Published private(set) var retryCount = 0
@@ -199,7 +204,29 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Shared folders refused at the last boot / hot-mount (folder id → reason); need re-authorization.
     @Published private(set) var folderIssues: [String: String] = [:]
     /// Open fds of the folders currently shared with the VM (see VMFactory.share).
-    private var folderPins: [PinnedFolder] = []
+    private var folderPins: [String: PinnedFolder] = [:]
+    private var unconfirmedBirths: [String: [ShareBirth: FolderIdentity]] = [:]
+    private var lastGuestdBootID: String?
+    private var pingEpoch = UUID()
+    var onExternalSessionsRevoked: (() -> Void)?
+    var onImagePasteRevoked: (() -> Void)?
+    lazy var shareFence = ShareFenceCoordinator(send: { [weak self] request, timeout in
+        guard let self else { throw RuntimeError("账号环境已停止") }
+        return try await self.guest.sendAsync(request, timeout: timeout)
+    }, onSettled: { [weak self] in
+        self?.unconfirmedBirths.removeAll()
+        self?.objectWillChange.send()
+    }, binds: { [weak self] in
+        guard let self, self.config.samePath else { return (false, []) }
+        let specs = self.config.sharedFolders.compactMap { folder -> GuestProtocol.BindSpec? in
+            guard folder.shareName != AttachCwd.reservedShare, let pin = self.folderPins[folder.shareName],
+                  pin.path.utf8.elementsEqual(folder.hostPath.utf8) else { return nil }
+            return .init(shareName: folder.shareName, hostPath: pin.path, readOnly: folder.readOnly)
+        }
+        return (true, specs)
+    }, mount: { [weak self] replace in
+        self?.shareSnapshot(replace: replace)
+    })
     /// `claude_status` could not be read after retries (guestd slow / claude missing).
     @Published private(set) var claudeStatusError: String?
     /// The network mode the live VM was built with (nil while stopped). Differs from `config.network`
@@ -262,7 +289,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var claudeRetry = 0
     private var healthTimer: Timer?
     private var statusTimer: Timer?
-    private var readyVM: UUID?
+    private(set) var readyVM: UUID?
     private var startWaiters: [UUID: [(Result<Void, Error>) -> Void]] = [:]
     var pendingStartCount: Int { readyVM.flatMap { startWaiters[$0]?.count } ?? 0 }
     private var transferShare: (url: URL, readOnly: Bool)?
@@ -313,6 +340,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guest.onDisconnected = { [weak self] in
             // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
             guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.pingEpoch = UUID()
+            self.shareFence.disconnected()
             self.applyIMEState(.inactive)
         }
         guest.onConnected = { [weak self] in
@@ -321,12 +350,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             // A reconnected guestd may be another build: wait for its own ping/ime_state.
             self.applyIMEState(.inactive)
             self.claudeRetry = 0
+            self.shareFence.awaitingPing()
             self.syncGuestClock()
             self.sendDisplayScale()
             self.refreshClaudeStatus()
-            self.guest.send(.ping) { [weak self] r in
-                guard case .success(let body) = r else { return }
-                self?.confirmGuestPing(for: readyVM, body: body)
+            self.pingGuest(for: readyVM, epoch: self.pingEpoch)
+        }
+    }
+
+    private func pingGuest(for instance: UUID, epoch: UUID) {
+        guard acceptsReadyVM(instance), pingEpoch == epoch, guest.isConnected else { return }
+        guest.send(.ping, timeout: 3) { [weak self] result in
+            guard let self, self.pingEpoch == epoch, self.guest.isConnected else { return }
+            if case .success(let body) = result {
+                self.confirmGuestPing(for: instance, body: body)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.pingGuest(for: instance, epoch: epoch)
+                }
             }
         }
     }
@@ -334,6 +375,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func confirmGuestPing(for instance: UUID, body: GuestChannel.Body) {
         guard acceptsReadyVM(instance) else { return }
         guestBuild = body["build"]?.string
+        let peer = ShareFenceCoordinator.Peer(body)
+        if let prior = lastGuestdBootID, peer.bootID != prior {
+            onExternalSessionsRevoked?()
+        }
+        lastGuestdBootID = peer.bootID
+        shareFence.connected(peer)
         confirmGuestStartup(for: instance, desktopReady: body["gui_ready"]?.bool == true)
         if body["ime_bridge"]?.bool == true, !imeState.available {
             var state = imeState
@@ -455,9 +502,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             var secret: ProxySecret?
             if mode == .fixedNode {
                 if config.proxy?.isPendingBinding == true {
-                    throw RuntimeError("该固定节点账号尚未绑定节点，请先点击「绑定节点」配置节点")
+                    throw RuntimeError("该账号尚未绑定代理，请先点击「绑定代理」")
                 }
-                guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的节点信息（\(store.secrets.kind.label)），请重新「更换」节点") }
+                guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的代理信息（\(store.secrets.kind.label)），请重新「更换」代理") }
                 secret = s
             }
             try FileManager.default.createDirectory(at: paths.logsDir(id), withIntermediateDirectories: true)
@@ -477,7 +524,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: guestBinDir))
             noteFolderRejections(built.rejected)
-            folderPins = built.pins
+            folderPins = built.namedPins
             let machine = VZVirtualMachine(configuration: built.config)
             machine.delegate = self
             gateway = gw
@@ -531,11 +578,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         } else if owner != operation {
             return false
         }
+        onExternalSessionsRevoked?()
         if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
         var next = vmState
         guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
         if let completion { stopWaiters.append(completion) }
         vmState = next
+        shareFence.stopped()
         // Close admission, then wait for the ordered pause to revoke any command already admitted.
         // Nothing re-arms during the grace period.
         netGate.close()
@@ -598,6 +647,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func closeAdmission() {
         admissionClosed = true
+        onExternalSessionsRevoked?()
         cancelActiveOperation()
         if let operation { finishOperation(operation) }
         netGate.close()
@@ -624,6 +674,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard lifecycleRefusal == nil else { return nil }
         guard let permit = store.reserve(kind, for: id) else { return nil }
         operation = permit
+        // A live gateway binding changes network admission only. NAT must stop below.
+        if kind != .bind || vmState != .running || bootedMode == .hostDirect {
+            onExternalSessionsRevoked?()
+        }
         return permit
     }
 
@@ -674,7 +728,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         case .idle: return owner == nil ? nil : "账号操作已取消"
         case .operating(let permit): return owner == permit ? nil : permit.kind.status
         case .recovering: return "正在恢复账号环境"
-        case .blocked(.bind): return "节点绑定尚未恢复，请重启 cchouse"
+        case .blocked(.bind): return "代理绑定尚未恢复，请重启 cchouse"
         case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
         case .blocked: return "账号有未完成的事务，暂不可用"
         }
@@ -705,6 +759,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Releases VM, gateway (after the VM — it owns the guest fd) and Xray.
     func teardown(error: String?) {
+        onExternalSessionsRevoked?()
+        shareFence.stopped()
+        lastGuestdBootID = nil
+        pingEpoch = UUID()
         let stoppedVM = readyVM
         readyVM = nil
         healthTimer?.invalidate(); statusTimer?.invalidate()
@@ -713,7 +771,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         netGate.close()
         bindingRetry = nil
         vm = nil
-        folderPins = []
+        folderPins = [:]
+        unconfirmedBirths.removeAll()
         applyIMEState(.inactive)
         vmView?.setGuestMachine(nil)
         let gw = gateway, x = xray
@@ -857,7 +916,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
-    static let gatewayProbeFailure = "网关经节点的连通性检查未通过（探针超时或失败，可能是节点延迟过高或不可达），已暂停联网并自动重试。"
+    static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
 
     private func startReconnectStabilityCheck() {
         guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
@@ -1042,7 +1101,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
-                lastError = "没有找到该账号的节点信息（\(store.secrets.kind.label)）"
+                lastError = "没有找到该账号的代理信息（\(store.secrets.kind.label)）"
                 return nil
             }
             secret = active
@@ -1081,7 +1140,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         waiters.forEach { $0(text) }
     }
 
-    static let fixedNodeBindingStatus = "正在切换到固定节点…"
+    static let fixedNodeBindingStatus = "正在切换到代理…"
 
     nonisolated static func canResumeBindingVM(expected: UUID, current: UUID?, running: Bool, fixedNodeLocked: Bool) -> Bool {
         expected == current && running && fixedNodeLocked
@@ -1110,9 +1169,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                       restarted: ((Result<Void, Error>) -> Void)? = nil) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
         guard activeBootNetworkOverride == nil else {
-            throw RuntimeError("当前处于临时离线维护状态，请等待完成后再绑定节点")
+            throw RuntimeError("当前处于临时离线维护状态，请等待完成后再绑定代理")
         }
-        guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定固定节点") }
+        guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定代理") }
         guard NetworkMode.canTransition(from: mode, to: .fixedNode) else {
             throw AccountStore.StoreError.illegalTransition(from: mode, to: .fixedNode)
         }
@@ -1172,7 +1231,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         holdForUser = false
         if pendingHostPath?.satisfied == false {
             acceptIPChange = true  // This binding was confirmed by the user. Apply it when the path returns.
-            lastError = "节点已保存，等待本机网络恢复。"
+            lastError = "代理已保存，等待本机网络恢复。"
             return
         }
         pendingHostPath = nil
@@ -1284,15 +1343,18 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     #if DEBUG
     private(set) var isUIPreviewAccount = false
+    private(set) var isShowcasePreviewAccount = false
 
-    func applyUIPreviewState(mode: NetworkMode, claude: ClaudeStatus?) {
+    func applyUIPreviewState(mode: NetworkMode, claude: ClaudeStatus?, externalSessions: Int = 0, showcase: Bool = false) {
         isUIPreviewAccount = true
+        isShowcasePreviewAccount = showcase
         vmState = .running
         bootedMode = mode
         netConnected = mode == .fixedNode
         guiReady = true
         bootText = nil
         guestStartup = .ready
+        self.externalSessions = externalSessions
         if let claude {
             self.claude = claude
         }
@@ -1328,9 +1390,36 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: folders
 
+    var hasActiveTerminalSessions: Bool {
+        vmState == .running && (terminal.isLive || externalSessions > 0)
+    }
+
+    func setSamePath(_ enabled: Bool) throws {
+        if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        guard config.samePath != enabled else { return }
+        if enabled, let issue = SamePathPolicy.validate(folders: config.sharedFolders) { throw issue }
+        var updated = config
+        updated.samePath = enabled
+        config = try store.save(updated)
+        if vmState == .running { shareFence.remount(detachSamePath: !enabled) }
+    }
+
+    func isSamePathMounted(_ name: String) -> Bool {
+        config.samePath && shareFence.committed?.samePathShares.contains(name) == true
+    }
+
+    func samePathError(for name: String) -> String? {
+        guard config.samePath, vmState == .running else { return nil }
+        if let peer = shareFence.peer, !peer.supportsSamePath { return "账号环境不支持 Mac 同路径映射" }
+        return shareFence.committed?.samePathErrors[name]
+    }
+
     /// Adds the directory the user approved (`snap`, captured when the prompt was shown). It is
     /// re-resolved now: if the path was swapped or re-pointed in between, the add is refused.
     func addFolder(_ snap: FolderSnapshot, sensitiveAck: Bool = false, alias: String? = nil) throws -> AccountConfig.SharedFolder {
+        if config.samePath, let issue = SamePathPolicy.validateCandidate(snap.realPath, existing: config.sharedFolders) {
+            throw issue
+        }
         let fresh = try FolderPolicy.revalidate(snap, allowWarning: sensitiveAck, dataRoot: paths.root.path)
         let folder = FolderPolicy.makeFolder(fresh, existing: config.sharedFolders, sensitiveAck: sensitiveAck, alias: alias,
                                               root: config.shareRoot)
@@ -1340,6 +1429,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setFolders(_ folders: [AccountConfig.SharedFolder]) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+        if config.samePath, let issue = SamePathPolicy.validate(folders: folders) { throw issue }
         // Save-time check for every folder this call introduces (adds and undo-restores).
         let known = Set(config.sharedFolders.map(\.id))
         for f in folders where !known.contains(f.id) { _ = try FolderPolicy.verify(f, dataRoot: paths.root.path) }
@@ -1351,43 +1441,104 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             store.clearRestoredFolderNames(id)
             restoredFolderNames = []
         }
-        remount(folders)
+        if vmState == .running { shareFence.remount() }
     }
 
-    func attachTransferShare(_ dir: URL?, readOnly: Bool) {
+    func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws {
         transferShare = dir.map { ($0, readOnly) }
-        remount(config.sharedFolders)
+        guard vmState == .running else {
+            if dir == nil { return }
+            throw RuntimeError("账号环境未运行，无法挂载备份目录")
+        }
+        let wanted = shareFence.remount()
+        let settled = await shareFence.wait { self.shareFence.settledRevision == wanted }
+        guard settled else { throw RuntimeError("备份共享目录未就绪") }
     }
 
-    /// Live update of the virtiofs share (re-pinned and re-verified inside); the guest re-reads after
-    /// drop_caches. The new pins replace the old ones only after VZ has the new share.
-    ///
-    /// Same post-attach check as boot: once VZ holds the new share, every pin must still be in place
-    /// (no rename / replace between `pin` and VZ opening the path). A moved folder triggers a rebuild,
-    /// which re-pins and rejects it; if folders keep moving under us, sharing is cleared entirely
-    /// rather than leaving VZ on an unverified path.
-    private func remount(_ folders: [AccountConfig.SharedFolder], attempt: Int = 0) {
-        guard let vm, let dev = vm.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
-            .first(where: { $0.tag == VMFactory.shareTag }) else { return }
-        let extra = transferShare.map {
-            [AccountBackupCoordinator.transferShareName: VZSharedDirectory(url: $0.url, readOnly: $0.readOnly)]
-        } ?? [:]
-        let s = VMFactory.share(for: folders, dataRoot: paths.root.path, extra: extra)
-        dev.share = s.share
-        folderPins = s.pins
-        noteFolderRejections(s.rejected)
-        if folderPins.contains(where: { !$0.isStillShareable(dataRoot: paths.root.path) }) {
-            if attempt < 2 { return remount(config.sharedFolders, attempt: attempt + 1) }
-            dev.share = VZMultipleDirectoryShare(directories: [:])
-            folderPins = []
-            lastError = "共享文件夹在挂载过程中反复被替换或移动，已暂停全部文件夹共享，请检查后重新授权。"
+    /// Runs on the same actor as the fence, between begin acknowledgement and commit.
+    private func shareSnapshot(replace: Bool) -> [GuestProtocol.ExpectedShare]? {
+        guard vmState == .running, let dev = vm?.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
+            .first(where: { $0.tag == VMFactory.shareTag }) else { return nil }
+        if replace {
+            let extra = transferShare.map {
+                [AccountBackupCoordinator.transferShareName: VZSharedDirectory(url: $0.url, readOnly: $0.readOnly)]
+            } ?? [:]
+            for _ in 0..<3 {
+                let share = VMFactory.share(for: config.sharedFolders, dataRoot: paths.root.path, extra: extra)
+                if shareFence.peer?.supportsFence == true && !recordDistinctBirths(for: share.namedPins) { return nil }
+                dev.share = share.share
+                folderPins = share.namedPins
+                noteFolderRejections(share.rejected)
+                if pinsStillShareable { break }
+            }
+            if !pinsStillShareable {
+                dev.share = VZMultipleDirectoryShare(directories: [:])
+                folderPins = [:]
+                lastError = "共享文件夹在挂载过程中反复被替换或移动，已暂停全部文件夹共享，请检查后重新授权。"
+                if transferShare != nil { return nil }
+            }
         }
-        guest.send(.dropCaches)
+        guard pinsStillShareable else {
+            shareFence.remount()
+            return nil
+        }
+        if shareFence.peer?.supportsFence != true { return [] }
+        return Self.expectedShares(for: folderPins, replaced: replace)
+    }
+
+    private struct ShareBirth: Hashable {
+        let seconds: Int64
+        let nanoseconds: UInt32
+
+        init?(pin: PinnedFolder) {
+            var st = stat()
+            guard fstat(pin.fd, &st) == 0, let nanos = UInt32(exactly: st.st_birthtimespec.tv_nsec),
+                  st.st_birthtimespec.tv_sec != 0 || nanos != 0 else { return nil }
+            seconds = Int64(st.st_birthtimespec.tv_sec)
+            nanoseconds = nanos
+        }
+    }
+
+    /// A new FUSE inode plus an equal birth time cannot distinguish two different host
+    /// directories. Retain all candidates until a commit proves which replacement took effect.
+    private func recordDistinctBirths(for replacement: [String: PinnedFolder]) -> Bool {
+        var known = unconfirmedBirths
+        for pins in [folderPins, replacement] {
+            for (name, pin) in pins where replacement[name] != nil {
+                guard let birth = ShareBirth(pin: pin),
+                      known[name]?[birth] == nil || known[name]?[birth] == pin.identity else {
+                    lastError = "无法确认同名共享目录的身份，请为新目录使用其他共享名称。"
+                    return false
+                }
+                known[name, default: [:]][birth] = pin.identity
+            }
+        }
+        unconfirmedBirths = known
+        return true
+    }
+
+    static func expectedShares(for pins: [String: PinnedFolder], replaced: Bool) -> [GuestProtocol.ExpectedShare]? {
+        var result: [GuestProtocol.ExpectedShare] = []
+        for (name, pin) in pins.sorted(by: { $0.key < $1.key }) where name != AttachCwd.reservedShare {
+            guard let birth = ShareBirth(pin: pin) else { return nil }
+            result.append(.init(shareName: name, requireNewInode: replaced,
+                                expectedBirthSeconds: birth.seconds, expectedBirthNanoseconds: birth.nanoseconds))
+        }
+        return result
+    }
+
+    private var pinsStillShareable: Bool {
+        folderPins.values.allSatisfy { $0.isStillShareable(dataRoot: paths.root.path) }
+    }
+
+    func isMountedShare(_ name: String, matching root: FolderSnapshot) -> Bool {
+        guard let pin = folderPins[name] else { return false }
+        return pin.identity == root.identity && pin.path.utf8.elementsEqual(root.realPath.utf8)
+            && pin.isStillShareable(dataRoot: paths.root.path)
     }
 
     private func recheckMountedFolders() {
-        guard folderPins.contains(where: { !$0.isStillShareable(dataRoot: paths.root.path) }) else { return }
-        remount(config.sharedFolders)
+        if !pinsStillShareable { shareFence.remount() }
     }
 
     private func noteFolderRejections(_ rejected: VMFactory.Rejected) {
@@ -1397,7 +1548,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func setClipboardSync(_ on: Bool) {
         // An opt-out takes effect in the live session even if account writes are blocked.
-        if !on { clipboardDisabledInSession = true }
+        if !on {
+            clipboardDisabledInSession = true
+            onImagePasteRevoked?()
+        }
         guard !legacyClipboardDisabled, lifecycleRefusal == nil else { return }
         var updated = config
         updated.clipboardSync = on

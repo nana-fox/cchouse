@@ -62,6 +62,16 @@ impl Desktop {
         Ok(())
     }
 
+    pub(super) async fn set_image_png(&self, bytes: Vec<u8>, ttl: Duration) -> io::Result<()> {
+        let _operation = self.operation.lock().await;
+        self.clipboard.set_image_png(bytes, ttl).await
+    }
+
+    pub(super) async fn clear_image(&self) -> io::Result<()> {
+        let _operation = self.operation.lock().await;
+        self.clipboard.clear_image().await
+    }
+
     pub(crate) async fn paste(self: Arc<Self>, text: String) -> io::Result<()> {
         if text.len() > MAX_PASTE {
             return Err(io::Error::other("paste text exceeds 64 KiB"));

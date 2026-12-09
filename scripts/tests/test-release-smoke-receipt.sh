@@ -28,31 +28,59 @@ set -eu
 case "$1" in
   attach)
     [[ "$*" == *" -readonly "* ]]
+    # The candidate itself is mounted; no private copy is made.
+    printf '%s\n' "$2" >>attached
     while [ "$1" != -mountpoint ]; do shift; done
     cp -R fixture.app "$2/cchouse.app" ;;
   detach) [ -d "$2/cchouse.app" ] ;;
 esac
 STUB
+# Mock only the external UI-consent boundary; hashes, cold-start layout and process draining remain real.
+cat >tools/swift <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == */scripts/confirm-runtime.swift ]]
+[[ "$2" =~ ^[0-9]+$ ]]
+[ "${REFUSE_RUNTIME_CONSENT:-0}" = 0 ]
+STUB
 cat >fixture.app/Contents/MacOS/cchouse <<'STUB'
 #!/usr/bin/env python3
-import hashlib, json, os, signal, sys, time
+import hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 home = Path(os.environ["CCHOUSE_HOME"])
 fixture = Path(os.environ["FIXTURE"])
 with (fixture / "events").open("a") as stream:
     print(home.name, file=stream)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+def on_term(*_):
+    if os.getenv("SLOW_DRAIN") and home.name == "fresh":
+        (fixture / "draining").write_text("1")
+        time.sleep(1.5)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+if os.getenv("SLOW_DRAIN") and home.name == "fresh":
+    (fixture / "slow-app.pid").write_text(str(os.getpid()))
 if home.name == "old":
     assert (home / "layout-version").read_text() == "2\n"
     if os.getenv("CHANGE_OLD"):
         (home / "sentinel").write_text("changed")
     print("refusing data root", flush=True)
 else:
+    # A full smoke is a true cold start: nothing is seeded into the fresh root.
     assert not list(home.iterdir())
     if os.getenv("FAIL_SETUP"):
         print("cchouse: runtime preparation failed: fixture source unreachable", flush=True)
         while True:
             time.sleep(0.1)
+    if os.getenv("HANG_APP"):
+        (fixture / "app.pid").write_text(str(os.getpid()))
+        while True:
+            time.sleep(0.1)
+    if os.getenv("GROUP_CHILD"):
+        child = subprocess.Popen(
+            ["python3", "-c", "import pathlib, signal, sys, time; p = pathlib.Path(sys.argv[1]); signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), p.write_text('done'), sys.exit(0)));\nwhile True: time.sleep(0.1)", str(fixture / "child.done")]
+        )
+        (fixture / "child.pid").write_text(str(child.pid))
     (home / "layout-version").write_text("3\n")
     base = home / "base"
     base.mkdir()
@@ -66,18 +94,25 @@ else:
     directory = home / "claude-bin/versions/2.1.1"
     directory.mkdir(parents=True)
     (directory / "claude").write_bytes(b"bad" if os.getenv("WRONG_CLAUDE") else b"Claude")
-    if os.getenv("CHANGE_IMAGE"):
-        (fixture / "candidate.dmg").write_text("changed")
     (home / "claude-bin/current").write_text("2.1.1\n")
 while True:
     time.sleep(0.1)
 STUB
 chmod +x tools/* fixture.app/Contents/MacOS/cchouse
 smoke() {
-  bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt "$1"
+  bash "$ROOT/scripts/release-smoke.sh" "$@"
 }
-smoke evidence/release-smoke.json
+expect_fail() {
+  if "$@"; then
+    echo "expected failure: $*" >&2
+    exit 1
+  fi
+}
+# Omitting --mode runs the full smoke so standalone calls stay safe.
+smoke --dmg candidate.dmg --receipt evidence/release-smoke.json >full.out
 [ "$(paste -sd ' ' events)" = 'old fresh' ]
+[ "$(sort -u attached)" = candidate.dmg ]
+grep -Fxq 'PASS empty-root setup produced verified layout 3 media and pinned Claude Code' full.out
 [ "$(stat -f %Lp evidence/release-smoke.json)" = 600 ]
 python3 - <<'PY'
 from pathlib import Path
@@ -86,14 +121,89 @@ data = json.loads(Path("evidence/release-smoke.json").read_text())
 assert data["dmg_sha256"] == hashlib.sha256(Path("candidate.dmg").read_bytes()).hexdigest()
 assert data["app_commit"] == "a" * 40
 assert data["runtime"] == dict(disk_id="b" * 64, version="13.1.2", guestd_commit="a" * 40)
-assert data["kind"] == "packaged-runtime-smoke"
+assert data["kind"] == "packaged-runtime-smoke" and data["mode"] == "full"
 assert data["scenarios"] == {"fresh_install": "pass", "layout_2_refusal": "pass"}
 PY
-! CHANGE_OLD=1 smoke evidence/changed-old.json
-! FAIL_SETUP=1 smoke evidence/setup-failed.json
-! WRONG_CLAUDE=1 smoke evidence/wrong-claude.json
-! CHANGE_IMAGE=1 smoke evidence/changed-image.json
+rm events
+smoke --mode layout-only --dmg candidate.dmg --receipt evidence/layout-only.json >layout.out
+[ "$(paste -sd ' ' events)" = old ]
+grep -Fxq 'PASS layout-version=2 refused with original files intact' layout.out
+if grep -Fq 'empty-root' layout.out; then exit 1; fi
+python3 - <<'PY'
+from pathlib import Path
+import json
+data = json.loads(Path("evidence/layout-only.json").read_text())
+assert data["mode"] == "layout-only" and data["scenarios"] == {"layout_2_refusal": "pass"}
+PY
+smoke --mode full --dmg candidate.dmg --receipt evidence/explicit-full.json >/dev/null
+expect_fail smoke --mode quick --dmg candidate.dmg --receipt evidence/bad-mode.json
+expect_fail smoke --mode --dmg candidate.dmg --receipt evidence/missing-mode.json
+expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/changed-old-layout.json
+expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-old.json
+expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json
+expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
+expect_fail env REFUSE_RUNTIME_CONSENT=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/refused-consent.json
+[ ! -e evidence/refused-consent.json ]
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
-! smoke evidence/wrong-guest.json
-[ "$(find evidence -type f | wc -l | tr -d ' ')" = 1 ]
-echo 'PASS packaged runtime smoke binds digest, guestd, disk identity and both launch scenarios'
+expect_fail bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/wrong-guest.json
+[ "$(find evidence -type f | sort | paste -sd ' ' -)" = 'evidence/explicit-full.json evidence/layout-only.json evidence/release-smoke.json' ]
+printf '%s' "$(printf 'a%.0s' $(seq 1 40))" >fixture.app/Contents/Resources/guest/cch-guestd
+echo 'PASS packaged runtime smoke binds digest, guestd, disk identity, mode and its launch scenarios'
+
+# A real read-only UDZO image mounts directly with the system hdiutil.
+real_src="$work/real-src"
+mkdir -p "$real_src"
+cp -R "$work/fixture.app" "$real_src/cchouse.app"
+real_dmg="$work/real-candidate.dmg"
+/usr/bin/hdiutil create -volname "cchouse-test" -srcfolder "$real_src" -ov -format UDZO "$real_dmg" >/dev/null
+PATH="/usr/bin:/bin:/usr/sbin:/sbin" bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg "$real_dmg" --receipt evidence/real.json
+[ "$(stat -f %Lp evidence/real.json)" = 600 ]
+
+# SIGTERM cancels smoke promptly and reaps the child App process group.
+rm -f "$work/app.pid" "$work/draining" "$work/slow-app.pid" "$work/child.pid" "$work/child.done"
+HANG_APP=1 bash -c '
+  set -euo pipefail
+  work="$1"; root="$2"
+  export FIXTURE="$work" PATH="$work/tools:$PATH" RECORD_PID=1
+  bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/term.json" >"$work/hang.log" 2>&1 &
+  spid=$!
+  for _ in $(seq 1 150); do [ -s "$work/app.pid" ] && break; sleep 0.1; done
+  if [ ! -s "$work/app.pid" ]; then cat "$work/hang.log" >&2; exit 1; fi
+  apid="$(cat "$work/app.pid")"
+  kill -TERM "$spid"
+  set +e; wait "$spid"; rc=$?; set -e
+  [ "$rc" -ne 0 ]
+  for _ in $(seq 1 30); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$apid" 2>/dev/null; then exit 1; fi
+' _ "$work" "$ROOT"
+# SIGTERM during App drain waits/kills App cleanly instead of leaving it alive.
+SLOW_DRAIN=1 bash -c '
+  set -euo pipefail
+  work="$1"; root="$2"
+  export FIXTURE="$work" PATH="$work/tools:$PATH"
+  bash "$root/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/slow-drain.json" >"$work/slow-drain.log" 2>&1 &
+  spid=$!
+  for _ in $(seq 1 150); do [ -s "$work/draining" ] && [ -s "$work/slow-app.pid" ] && break; sleep 0.1; done
+  if [ ! -s "$work/draining" ] || [ ! -s "$work/slow-app.pid" ]; then cat "$work/slow-drain.log" >&2; exit 1; fi
+  apid="$(cat "$work/slow-app.pid")"
+  kill -TERM "$spid"
+  set +e; wait "$spid"; rc=$?; set -e
+  [ "$rc" -ne 0 ]
+  if kill -0 "$apid" 2>/dev/null; then exit 1; fi
+' _ "$work" "$ROOT"
+# Smoke must wait/drain the full App process group even if the leader exits immediately.
+GROUP_CHILD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child.json"
+[ -f "$work/child.done" ] || { echo "missing child.done" >&2; exit 1; }
+[ -s "$work/child.pid" ] || { echo "missing child.pid" >&2; exit 1; }
+expect_fail kill -0 "$(cat "$work/child.pid")"
+# Failing process-table query must fail closed and still wait/drain same-group children.
+bad_ps="$work/bad-ps"
+mkdir -p "$bad_ps"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$bad_ps/ps"
+chmod +x "$bad_ps/ps"
+rm -f "$work/child.done" "$work/child.pid"
+GROUP_CHILD=1 PATH="$bad_ps:$PATH" bash "$ROOT/scripts/release-smoke.sh" --dmg "$work/candidate.dmg" --receipt "$work/evidence/group-child-bad-ps.json"
+[ -f "$work/child.done" ] || { echo "missing child.done under failing ps" >&2; exit 1; }
+[ -s "$work/child.pid" ] || { echo "missing child.pid under failing ps" >&2; exit 1; }
+expect_fail kill -0 "$(cat "$work/child.pid")"
+echo 'PASS release-smoke mounts the candidate read-only and drains the App on cancellation'

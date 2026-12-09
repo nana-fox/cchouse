@@ -266,16 +266,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     #if DEBUG
     private static func openPreviewMoreMenu(in window: NSWindow) {
-        guard let items = window.toolbar?.items else { return }
-        for item in items.reversed() {
-            if let menu = item.menuFormRepresentation?.submenu, let view = item.view {
-                NSApp.activate(ignoringOtherApps: true)
-                let pt = NSPoint(x: 0, y: view.isFlipped ? view.bounds.maxY + 4 : -4)
-                menu.popUp(positioning: nil, at: pt, in: view)
-                return
-            }
+        guard let content = window.contentView else { return }
+        _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                          with: true as NSNumber, with: "AXEnhancedUserInterface")
+        var pending: [AnyObject] = [content]
+        var seen = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+            guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+            if node.accessibilityIdentifier?() == "workspace.more",
+               node.accessibilityPerformPress?() == true { return }
+            pending += (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
         }
     }
+
     #endif
 
     public func windowWillClose(_ notification: Notification) {
@@ -371,7 +374,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
     @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
-    @objc private func openGuide() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("blob/main/README.md")) }
+    @objc func openGuide() { showMainWindow(); model.sheet = .guide }
     @objc private func reportIssue() {
         guard let model else { return }
         let runtimeVersion = model.baseAvailable ? (model.baseVersion ?? "") : nil

@@ -1,25 +1,64 @@
 use std::{
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpStream},
     time::{Duration, Instant},
 };
 
+use cch_gateway::TCP_DNS_RESOLVERS;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
-    rr::{Name, RData, RecordType},
+    rr::{DNSClass, Name, RData, RecordType},
 };
 use zeroize::Zeroizing;
 
 use crate::{Auth, Error, ProbeRequest, Result};
 
-// Match the guest gateway's resolver and transport. A host or relay intercepting
-// port 53 may answer with fake IPs even if the proxy's domain CONNECT succeeds.
-const RESOLVER: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
+// Match the gateway's transport. Use two candidates on each port to leave
+// enough time for a DNS reply even when the previous connects silently stall.
+const RESOLVERS: [SocketAddrV4; 4] = [
+    TCP_DNS_RESOLVERS[0],
+    TCP_DNS_RESOLVERS[1],
+    TCP_DNS_RESOLVERS[3],
+    TCP_DNS_RESOLVERS[4],
+];
 const CHECK_NAME: &str = "www.gstatic.com.";
+const PORT_443_BUDGET: Duration = Duration::from_secs(4);
 
 pub(crate) fn check(request: &ProbeRequest, deadline: Instant) -> Result<()> {
-    let mut tunnel = tunnel(request, deadline)?;
     let name = Name::from_ascii(CHECK_NAME).expect("fixed DNS probe name");
+    let mut reached_proxy = false;
+    for (index, resolver) in RESOLVERS.into_iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline - now;
+        let share = remaining / (RESOLVERS.len() - index) as u32;
+        let budget = if resolver.port() == 443 {
+            remaining.min(share.max(PORT_443_BUDGET))
+        } else {
+            share
+        };
+        match check_resolver(request, resolver, now + budget, &name) {
+            Err(Error::DnsProbe) => reached_proxy = true,
+            Err(Error::UpstreamConnect) => {}
+            result => return result,
+        }
+    }
+    Err(if reached_proxy {
+        Error::DnsProbe
+    } else {
+        Error::UpstreamConnect
+    })
+}
+
+fn check_resolver(
+    request: &ProbeRequest,
+    resolver: SocketAddrV4,
+    deadline: Instant,
+    name: &Name,
+) -> Result<()> {
+    let mut tunnel = tunnel(request, resolver, deadline)?;
     for kind in [RecordType::A, RecordType::AAAA] {
         let mut id = [0; 2];
         getrandom::fill(&mut id).map_err(|_| Error::Entropy)?;
@@ -27,26 +66,51 @@ pub(crate) fn check(request: &ProbeRequest, deadline: Instant) -> Result<()> {
         query.metadata.recursion_desired = true;
         query.add_query(Query::query(name.clone(), kind));
         let reply = exchange(&mut tunnel, &query).map_err(|_| Error::DnsProbe)?;
-        let mut seen = false;
-        for record in reply.answers {
-            let addr = match record.data {
+        for record in &reply.answers {
+            let addr = match &record.data {
                 RData::A(addr) => IpAddr::V4(addr.0),
                 RData::AAAA(addr) => IpAddr::V6(addr.0),
                 _ => continue,
             };
             check_address(addr)?;
-            seen |= matches!(
-                (kind, addr),
-                (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-            );
         }
         // Some networks don't serve AAAA. A known public IPv4 name must still
         // produce an A answer, otherwise this route isn't ready for guest DNS.
-        if kind == RecordType::A && !seen {
+        if kind == RecordType::A && ipv4_answer(&reply, name)?.is_none() {
             return Err(Error::DnsProbe);
         }
     }
     Ok(())
+}
+
+pub(crate) fn ipv4_answer<'a>(reply: &'a Message, mut owner: &'a Name) -> Result<Option<Ipv4Addr>> {
+    // Follow only the requested name and its CNAME targets, with a bound on cycles.
+    for _ in 0..=reply.answers.len() {
+        let mut address = None;
+        let mut alias = None;
+        for record in reply
+            .answers
+            .iter()
+            .filter(|r| &r.name == owner && r.dns_class == DNSClass::IN)
+        {
+            match &record.data {
+                RData::A(ip) => {
+                    check_address(ip.0.into())?;
+                    address.get_or_insert(ip.0);
+                }
+                RData::CNAME(name) => {
+                    alias = Some(&name.0);
+                }
+                _ => {}
+            }
+        }
+        match (address, alias) {
+            (Some(ip), None) => return Ok(Some(ip)),
+            (None, Some(name)) => owner = name,
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn check_address(address: IpAddr) -> Result<()> {
@@ -82,7 +146,11 @@ pub(crate) fn is_reserved_address(address: IpAddr) -> bool {
     }
 }
 
-fn tunnel(request: &ProbeRequest, deadline: Instant) -> Result<DeadlineStream> {
+fn tunnel(
+    request: &ProbeRequest,
+    resolver: SocketAddrV4,
+    deadline: Instant,
+) -> Result<DeadlineStream> {
     let socket = remaining(deadline)
         .and_then(|timeout| TcpStream::connect_timeout(&request.proxy, timeout))
         .map_err(|_| Error::UpstreamConnect)?;
@@ -103,13 +171,14 @@ fn tunnel(request: &ProbeRequest, deadline: Instant) -> Result<DeadlineStream> {
     if let Some(auth) = &request.auth {
         authenticate(&mut stream, auth)?;
     }
-    connect_resolver(&mut stream).map_err(|_| Error::DnsProbe)?;
+    connect_resolver(&mut stream, resolver).map_err(|_| Error::DnsProbe)?;
     Ok(stream)
 }
 
-fn connect_resolver(stream: &mut DeadlineStream) -> io::Result<()> {
-    let [a, b, c, d] = RESOLVER.octets();
-    stream.write_all(&[5, 1, 0, 1, a, b, c, d, 0, 53])?;
+fn connect_resolver(stream: &mut DeadlineStream, resolver: SocketAddrV4) -> io::Result<()> {
+    let [a, b, c, d] = resolver.ip().octets();
+    let [high, low] = resolver.port().to_be_bytes();
+    stream.write_all(&[5, 1, 0, 1, a, b, c, d, high, low])?;
     let mut response = [0; 4];
     stream.read_exact(&mut response)?;
     if response[..3] != [5, 0, 0] {

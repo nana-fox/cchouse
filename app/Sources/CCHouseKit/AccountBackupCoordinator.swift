@@ -22,14 +22,14 @@ protocol BackupAccountHost: AnyObject {
     func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws
     func stopForBackup(owner: AccountTxn.Permit) async
     func ensureGuestBuild() async throws -> String?
-    func attachTransferShare(_ dir: URL?, readOnly: Bool)
+    func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease
     func chromiumResume(leaseToken: String) async throws
     func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32
 }
 
 enum AccountBackupCoordinator {
-    static let transferShareName = ".cchouse-transfer"
+    static let transferShareName = AttachCwd.reservedShare
     static var guestTransferDir: String { FolderPolicy.guestRoot + "/" + transferShareName }
     private static let guestCommandTimeoutSecs = 600
     // Leave time for transfer setup and lease release on either side of execGuest.
@@ -126,7 +126,7 @@ enum AccountBackupCoordinator {
         var hasProxySecret: Bool { fixedNodeSecret != nil }
 
         var endpointPreview: String? {
-            guard let fixedNodeSecret, let node = try? NodeURI.parse(fixedNodeSecret.exit).get() else { return nil }
+            guard let fixedNodeSecret, let node = try? NodeURI.parseStored(fixedNodeSecret.exit).get() else { return nil }
             // Decoded hosts (such as VMess's JSON address) may contain arbitrary text.
             var ipv6 = in6_addr()
             guard node.host.range(of: #"\A[\p{L}\p{M}\p{N}._-]+\z"#, options: .regularExpression) != nil ||
@@ -174,7 +174,7 @@ enum AccountBackupCoordinator {
             case .staleGuestService:
                 return "账号环境内的服务版本已过期，请先重启该账号后再导出备份。"
             case .leaseInvalidated:
-                return "内置浏览器暂停租约已失效或客机服务曾重启，导出已中止，未生成备份文件。"
+                return "内置浏览器暂停已超时或账号环境中途重启，导出已中止，未生成备份文件。"
             case .chromiumDowngrade(let sourceMajor, let targetMajor):
                 return "当前运行环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），无法直接恢复浏览器登录态；可改选仅恢复 Claude 登录态与配置，或先更新运行环境。"
             case .invalidAccountID:
@@ -250,7 +250,8 @@ enum AccountBackupCoordinator {
 
             @MainActor func cleanupResources() async {
                 if shareAttached {
-                    host.attachTransferShare(nil, readOnly: false)
+                    do { try await host.attachTransferShare(nil, readOnly: false) }
+                    catch { bootStarted = true } // Stop a live VM if detach cannot be confirmed.
                     shareAttached = false
                 }
                 if let token = activeLeaseToken {
@@ -277,7 +278,7 @@ enum AccountBackupCoordinator {
                    configSnapshot.network == .fixedNode,
                    configSnapshot.proxy?.isPendingBinding != true {
                     guard let loaded = try store.secrets.load(host.id) else {
-                        throw BackupError.corruptSecret("未找到当前账号的代理凭据，无法连同节点导出")
+                        throw BackupError.corruptSecret("未找到当前账号的代理凭据，无法连同代理导出")
                     }
                     exportedSecret = loaded
                 } else {
@@ -322,14 +323,14 @@ enum AccountBackupCoordinator {
                 try Task.checkCancellation()
 
                 onProgress(.init(stage: .extractingState))
-                host.attachTransferShare(createdStaging, readOnly: false)
                 shareAttached = true
+                try await host.attachTransferShare(createdStaging, readOnly: false)
 
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
-                host.attachTransferShare(nil, readOnly: false)
+                try await host.attachTransferShare(nil, readOnly: false)
                 shareAttached = false
 
                 switch exitCode {
@@ -342,7 +343,7 @@ enum AccountBackupCoordinator {
                 case LogicalStateScripts.unportableKeyring:
                     throw BackupError.guestFailed("浏览器凭证使用了不可迁移的系统密钥环加密，无法跨机恢复。")
                 default:
-                    throw BackupError.guestFailed("客机导出登录态失败（退出码 \(exitCode)）。")
+                    throw BackupError.guestFailed("导出登录状态失败（退出码 \(exitCode)）。")
                 }
 
                 try Task.checkCancellation()
@@ -382,6 +383,7 @@ enum AccountBackupCoordinator {
                         network: configSnapshot.network,
                         fixedNodeLocked: store.isFixedNodeLocked(host.id) || configSnapshot.network == .fixedNode,
                         clipboardSync: configSnapshot.clipboardSync,
+                        samePath: configSnapshot.samePath,
                         sharedFolderNames: configSnapshot.sharedFolders.map(\.shareName)
                     ),
                     contents: .init(
@@ -490,8 +492,8 @@ enum AccountBackupCoordinator {
     }
 
     private static func parseBackupNode(_ uri: String) throws -> NodeSpec {
-        guard let node = try? NodeURI.parse(uri).get() else {
-            throw BackupError.corruptSecret("节点链接格式无效")
+        guard let node = try? NodeURI.parseStored(uri).get() else {
+            throw BackupError.corruptSecret("代理链接格式无效")
         }
         if let unsupported = node.unsupportedReason {
             throw BackupError.corruptSecret(unsupported)
@@ -599,6 +601,7 @@ enum AccountBackupCoordinator {
                 cpus: inspected.manifest.account.cpus,
                 memoryMiB: inspected.manifest.account.memoryMiB,
                 clipboardSync: inspected.manifest.account.clipboardSync,
+                samePath: inspected.manifest.account.samePath,
                 allowPendingFixedNode: targetNetwork == .fixedNode && restoredSecret == nil,
                 markRestorePending: needsGuestRestore,
                 restoredFolderNames: inspected.manifest.account.sharedFolderNames
@@ -641,7 +644,7 @@ enum AccountBackupCoordinator {
         case .staleGuestService?:
             return "账号环境内的服务版本已过期，未导入登录态。"
         case .leaseInvalidated?:
-            return "内置浏览器暂停租约已失效或客机服务曾重启，无法确认登录态已完整写入。"
+            return "内置浏览器暂停已超时或账号环境中途重启，无法确认登录状态已完整写入。"
         default:
             return "\(error)"
         }
@@ -668,7 +671,8 @@ enum AccountBackupCoordinator {
 
             @MainActor func cleanupGuestPhase() async {
                 if shareAttached {
-                    host.attachTransferShare(nil, readOnly: true)
+                    do { try await host.attachTransferShare(nil, readOnly: true) }
+                    catch { bootStarted = true }
                     shareAttached = false
                 }
                 if let token = activeLeaseToken {
@@ -723,14 +727,14 @@ enum AccountBackupCoordinator {
                 try Task.checkCancellation()
 
                 onProgress(.init(stage: .installingState))
-                host.attachTransferShare(inspected.stagingDir, readOnly: true)
                 shareAttached = true
+                try await host.attachTransferShare(inspected.stagingDir, readOnly: true)
 
                 let exitCode = try await host.execGuest(
                     LogicalStateScripts.restore(dir: guestTransferDir, restoreBrowser: restoreBrowser),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
-                host.attachTransferShare(nil, readOnly: true)
+                try await host.attachTransferShare(nil, readOnly: true)
                 shareAttached = false
 
                 switch exitCode {
@@ -743,7 +747,7 @@ enum AccountBackupCoordinator {
                 case LogicalStateScripts.verifyFailed:
                     throw BackupError.guestFailed("恢复后登录态完整性校验失败。")
                 default:
-                    throw BackupError.guestFailed("客机恢复登录态失败（退出码 \(exitCode)）。")
+                    throw BackupError.guestFailed("恢复登录状态失败（退出码 \(exitCode)）。")
                 }
 
                 try Task.checkCancellation()

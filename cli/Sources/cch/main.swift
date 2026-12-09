@@ -4,193 +4,202 @@ import Darwin
 import Foundation
 
 setvbuf(stdout, nil, _IONBF, 0)
+signal(SIGPIPE, SIG_IGN)
 
-func fail(_ msg: String, code: Int32 = 1) -> Never {
-    RawTTY.restore()
-    FileHandle.standardError.write(Data("cch: \(msg)\n".utf8))
+func fail(_ message: String, code: Int32 = 1) -> Never {
+    CLIOutput.diagnostic(message)
     exit(code)
 }
 
-let usage = """
-\(Command.usage)
-
-交互式终端使用 raw TTY 模式，按键直接传给客机。管道输入结束时发送 Ctrl-D，客机在规范模式下将其解释为 EOF。
-"""
-let command: Command
-switch Command.parse(Array(CommandLine.arguments.dropFirst())) {
-case .success(let c): command = c
-case .failure(let e): fail("\(e)\n\n\(usage)", code: 2)
+let environment = ProcessInfo.processInfo.environment
+let stdinTTY = isatty(STDIN_FILENO) == 1
+let stdoutTTY = isatty(STDOUT_FILENO) == 1
+let invocation: Command.Invocation
+do {
+    invocation = try Command.Invocation(argv: CommandLine.arguments, environment: environment,
+                                        stdinIsTTY: stdinTTY, stdoutIsTTY: stdoutTTY)
+} catch {
+    fail("\(error)\n\n\(Command.usage)", code: 2)
 }
-if command == .help { print(usage); exit(0) }
+let command = invocation.command
+if command == .help { print(Command.usage); exit(0) }
 
-/// Connects, launching cchouse.app once (up to ~15 s) when it is not running. `list` never launches it.
-func connect() -> ControlConnection {
-    let environment = ProcessInfo.processInfo.environment
-    // A dev cch whose default root is a link (perhaps to the release root) touches nothing under it.
-    if let refusal = CCHPaths.devRootRefusal(environment: environment) { fail(refusal) }
-    let paths = SocketLocator.candidates(environment: environment)
-    let candidatePID = environment["CCH_EXPECT_APP_PID"]
-    let expectedPeer = candidatePID.flatMap(pid_t.init)
-    if candidatePID != nil && (expectedPeer ?? 0) <= 0 { fail("invalid candidate App PID") }
+let socketPaths = SocketLocator.candidates(environment: environment)
+if let refusal = CCHPaths.devRootRefusal(environment: environment) { fail(refusal, code: 125) }
+
+let candidatePID = environment["CCH_EXPECT_APP_PID"]
+let expectedPeer = candidatePID.flatMap(pid_t.init)
+if candidatePID != nil && (expectedPeer ?? 0) <= 0 { fail("CCH_EXPECT_APP_PID 无效", code: 2) }
+
+func connectIfRunning() throws -> ControlConnection {
+    try ControlConnection.open(candidates: socketPaths, expectedPeerPID: expectedPeer)
+}
+
+/// Connect to the running app or launch it once. Version probes use only connectIfRunning.
+func connect(code: Int32 = 1) -> ControlConnection {
     do {
-        return try ControlConnection.open(candidates: paths, expectedPeerPID: expectedPeer)
+        return try connectIfRunning()
     } catch ClientError.notRunning {
-        if command == .list || expectedPeer != nil { fail("cchouse 未运行。") }
-        FileHandle.standardError.write(Data("cch: 正在启动 cchouse…\n".utf8))
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        // Through the symlink 偏好设置 installs, to the bundle that holds this executable.
+        if command == .list || expectedPeer != nil { fail("cchouse 未运行。", code: code) }
+        if isatty(STDERR_FILENO) == 1 { CLIOutput.diagnostic("正在启动 cchouse…") }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         let me = Bundle.main.executableURL?.resolvingSymlinksInPath().path
-        p.arguments = AppLauncher.openArguments(environment: ProcessInfo.processInfo.environment, executablePath: me)
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        try? p.run(); p.waitUntilExit()
+        process.arguments = AppLauncher.openArguments(environment: environment, executablePath: me)
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch { fail("无法打开 cchouse", code: code) }
         for _ in 0..<60 {
             usleep(250_000)
-            if let c = try? ControlConnection.open(candidates: paths) { return c }
+            if let connection = try? connectIfRunning() { return connection }
         }
-        fail("无法启动 cchouse（找不到 \(paths[0])）")
+        fail("无法启动 cchouse（找不到 control.sock）", code: code)
     } catch {
-        fail("\(error)")
+        fail("\(error)", code: code)
     }
 }
 
-let size = RawTTY.size()
-let cwd = FileManager.default.currentDirectoryPath
-let req = command.request(cols: size.cols, rows: size.rows, cwd: cwd)!
-let conn = connect()
-do { try conn.send(req.line()) } catch { fail("\(error)") }
+func cachedVersion() -> Never {
+    let paths = CCHPaths.resolve(environment: environment)
+    guard let version = ClaudeCacheVerification.verifiedCurrent(in: paths) else {
+        fail("没有已校验的 Claude Code 版本缓存。请在 cchouse 中准备运行环境或启动目标账号。", code: 125)
+    }
+    guard CLIOutput.write(Data("\(version) (Claude Code)\n".utf8), to: STDOUT_FILENO) else {
+        fail("无法写出 Claude Code 版本", code: 125)
+    }
+    exit(0)
+}
 
-/// PTY session over an attach connection whose request line was already sent. `retry` builds the
-/// same request with the answer to 「共享当前目录？」. Never returns: exits with the guest command's code.
-func runAttach(_ first: ControlConnection, account: AccountID, retry: (AttachShare) -> ControlRequest) -> Never {
-    var conn = first
+func runAttach(_ account: AccountID) -> Never {
+    let size = RawTTY.size()
+    let cwd = FileManager.default.currentDirectoryPath
+    guard var session = invocation.session(cols: size.cols, rows: size.rows, hostCwd: cwd) else {
+        fail("缺少会话参数", code: 2)
+    }
     var answered = false
     while true {
-        let hint = DispatchWorkItem {
-            FileHandle.standardError.write(Data("cch: \(AttachHint.waitingForBoot)\n".utf8))
+        let connection: ControlConnection
+        if session.isVersionProbe {
+            do { connection = try connectIfRunning() }
+            catch ClientError.notRunning { cachedVersion() }
+            catch { fail("\(error)", code: 125) }
+        } else {
+            connection = connect(code: 125)
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + AttachHint.delay, execute: hint)
+
+        let hint: (() -> Void)? = session.tty && isatty(STDERR_FILENO) == 1 ? {
+            CLIOutput.diagnostic(AttachHint.waitingForBoot)
+        } : nil
         do {
-            let r = try conn.readResponse()
-            hint.cancel()
-            if let notice = AttachHint.cwdNotice(sentCwd: cwd, guestCwd: r.cwd, serverNotice: r.notice) {
-                FileHandle.standardError.write(Data("cch: \(notice)\n".utf8))
+            let response = try connection.request(.attachV2(account, session), timeout: session.isVersionProbe ? 5 : 75, onWait: hint)
+            var required = Set(AttachV2.baseCaps + session.requiredCaps)
+            if case .host = session.cwd, session.share != .skip { required.insert("share_fence") }
+            guard response.mode == (session.tty ? "pty" : "pipe"), let caps = response.caps,
+                  required.isSubset(of: Set(caps)), let reap = response.cgroupReap,
+                  !required.contains(AttachV2.requireCgroupReap) || reap else {
+                fail("cchouse 返回了不兼容的会话确认，请升级 cchouse 并重启账号。", code: 125)
             }
-            break
+            if let notice = response.notice, !notice.isEmpty, session.tty, isatty(STDERR_FILENO) == 1 {
+                CLIOutput.diagnostic(notice)
+            }
+            let pasteHandler = response.pasteToken.map { connection.clipboardPasteHandler(account: account, token: $0) }
+            let driver = AttachSession(socket: connection.fd, tty: session.tty, stdin: session.stdin, pasteHandler: pasteHandler)
+            let result = withExtendedLifetime(connection) { driver.run() }
+            exit(result)
         } catch ClientError.folderUnshared(let path, let identity, _) where !answered {
-            hint.cancel()
-            answered = true
-            guard isatty(STDIN_FILENO) == 1, isatty(STDERR_FILENO) == 1 else {
+            guard session.tty, stdinTTY, isatty(STDERR_FILENO) == 1 else {
                 fail(SharePrompt.nonInteractive(path: path, account: account.rawValue), code: 3)
             }
-            FileHandle.standardError.write(Data("cch: \(SharePrompt.question(path: path, account: account.rawValue))".utf8))
-            let share = SharePrompt.reply(readLine(strippingNewline: true), identity: identity)
-            conn = connect()
-            do { try conn.send(retry(share).line()) } catch { fail("\(error)") }
-        } catch {
-            hint.cancel()
-            fail("\(error)")
-        }
-    }
-
-    let fd = conn.fd
-    let writeLock = NSLock()
-    func sendFrame(_ f: PTYFrame) { writeLock.lock(); IO.writeAll(fd, f.encoded()); writeLock.unlock() }
-
-    RawTTY.enable()
-
-    // SIGWINCH → RESIZE.
-    signal(SIGWINCH, SIG_IGN)
-    let winch = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .global())
-    var last = size
-    winch.setEventHandler {
-        let s = RawTTY.size()
-        guard s != last else { return }
-        last = s
-        sendFrame(.resize(cols: s.cols, rows: s.rows))
-    }
-    winch.resume()
-
-    // stdin → DATA.
-    let sendEOF = isatty(STDIN_FILENO) == 0
-    Thread.detachNewThread {
-        while let d = IO.read(STDIN_FILENO, max: 16 * 1024) { sendFrame(.data(d)) }
-        if sendEOF {
-            // In canonical mode the first Ctrl-D can release an unterminated line; the second signals EOF.
-            sendFrame(.data(Data([0x04, 0x04])))
-        }
-    }
-
-    // socket → stdout until EXIT / ERROR / EOF.
-    var decoder = PTYFrameDecoder()
-    while let chunk = IO.read(fd) {
-        let frames: [PTYFrame]
-        do { frames = try decoder.feed(chunk) } catch { fail("终端数据损坏：\(error)") }
-        for f in frames {
-            switch f.kind {
-            case .data: IO.writeAll(STDOUT_FILENO, f.payload)
-            case .exit: RawTTY.restore(); exit(Int32(truncatingIfNeeded: f.exitCode ?? 0))
-            case .error: fail(f.errorMessage ?? "账号环境终端出错")
-            case .open, .resize: break
+            answered = true
+            guard CLIOutput.write(Data(SharePrompt.question(path: path, account: account.rawValue).utf8), to: STDERR_FILENO) else {
+                fail("无法显示共享确认", code: 125)
             }
+            session.share = SharePrompt.reply(readLine(strippingNewline: true), identity: identity)
+        } catch ClientError.server(_, code: "not_running") where session.isVersionProbe {
+            cachedVersion()
+        } catch ClientError.server(let message, let code) {
+            if code == "unsupported" || (code == "bad_request" && message == "unknown cmd attach_v2") {
+                fail("当前 cchouse 或账号环境不支持所需会话协议，请升级 cchouse 并重启账号。", code: 125)
+            }
+            fail(message, code: code == "folder_unshared" ? 3 : 125)
+        } catch {
+            fail("\(error)", code: 125)
         }
     }
-    _ = winch
-    fail("与 \(account.rawValue) 的连接已断开", code: 255)
 }
 
 switch command {
-case .help:
-    exit(0)
+case .claude:
+    if invocation.isVersionProbe {
+        do {
+            let discovery = try connectIfRunning()
+            let defaultAccount = invocation.accountOverride == nil ? try discovery.request(.getDefault, timeout: 1.5) : nil
+            let id = invocation.accountOverride ?? defaultAccount?.account.flatMap(AccountID.init)
+            guard let id else { cachedVersion() }
+            let accounts: [AccountSummary]
+            if invocation.accountOverride != nil {
+                accounts = try discovery.request(.list, timeout: 1.5).accounts
+            } else {
+                accounts = try connectIfRunning().request(.list, timeout: 1.5).accounts
+            }
+            guard let account = accounts.first(where: { $0.id == id.rawValue }) else {
+                if invocation.accountOverride != nil { fail("CCH_ACCOUNT 指定的账号不存在。", code: 125) }
+                cachedVersion()
+            }
+            if account.state == .stopped { cachedVersion() }
+            runAttach(id)
+        } catch ClientError.notRunning {
+            cachedVersion()
+        } catch { fail("\(error)", code: 125) }
+    }
+    if let account = invocation.accountOverride { runAttach(account) }
+    do {
+        let response = try connect(code: 125).request(.getDefault, timeout: 5)
+        guard let raw = response.account, let account = AccountID(raw) else {
+            fail(DefaultAccountHint.forClaude(accountCount: response.accountCount), code: 125)
+        }
+        runAttach(account)
+    } catch { fail("\(error)", code: 125) }
+case .attach(let account, _):
+    runAttach(account)
+default:
+    break
+}
 
+guard let request = command.request(cols: 80, rows: 24, cwd: nil) else { exit(0) }
+let connection = connect()
+do { try connection.send(request.line()) } catch { fail("\(error)") }
+
+switch command {
 case .list:
-    do { print(ListFormat.render(try conn.readResponse().accounts)) } catch { fail("\(error)") }
-
+    do { print(ListFormat.render(try connection.readResponse().accounts)) } catch { fail("\(error)") }
 case .start(let id):
-    if isatty(STDERR_FILENO) == 1 { FileHandle.standardError.write(Data("正在开机 \(id.rawValue)…\n".utf8)) }
-    do { let r = try conn.readResponse(); print(StartFormat.render(id: id, state: r.state)) } catch { fail("\(error)") }
-
+    if isatty(STDERR_FILENO) == 1 { CLIOutput.diagnostic("正在开机 \(id.rawValue)…") }
+    do { let r = try connection.readResponse(); print(StartFormat.render(id: id, state: r.state)) } catch { fail("\(error)") }
 case .stop(let id):
-    do { _ = try conn.readResponse(); print("\(id.rawValue) 已关机") } catch { fail("\(error)") }
-
+    do { _ = try connection.readResponse(); print("\(id.rawValue) 已关机") } catch { fail("\(error)") }
 case .sshProxy:
-    // Raw bytes both ways; ssh owns stdin/stdout. Half-close the socket when ssh closes its side.
-    do { _ = try conn.readResponse() } catch { fail("\(error)") }
-    let fd = conn.fd
+    do { _ = try connection.readResponse() } catch { fail("\(error)") }
+    let fd = connection.fd
     Thread.detachNewThread {
-        while let d = IO.read(STDIN_FILENO) { if !IO.writeAll(fd, d) { break } }
+        while let data = IO.read(STDIN_FILENO) { if !IO.writeAll(fd, data) { break } }
         shutdown(fd, SHUT_WR)
     }
-    while let d = IO.read(fd) { if !IO.writeAll(STDOUT_FILENO, d) { break } }
-    exit(0)
-
+    while let data = IO.read(fd) { if !IO.writeAll(STDOUT_FILENO, data) { break } }
+    withExtendedLifetime(connection) {}
 case .use(let id):
     do {
-        let r = try conn.readResponse()
-        guard let def = r.account else {
-            if id == nil { print(DefaultAccountHint.forUse(accountCount: r.accountCount)); exit(0) }
+        let response = try connection.readResponse()
+        guard let account = response.account else {
+            if id == nil { print(DefaultAccountHint.forUse(accountCount: response.accountCount)); exit(0) }
             fail("设置失败")
         }
-        let name = (r.displayName ?? def) == def ? "" : "（\(r.displayName ?? "")）"
-        print(id == nil ? "默认账号：\(def)\(name)" : "已将 \(def)\(name) 设为默认账号（cch claude）")
+        let name = (response.displayName ?? account) == account ? "" : "（\(response.displayName ?? "")）"
+        print(id == nil ? "默认账号：\(account)\(name)" : "已将 \(account)\(name) 设为默认账号（cch claude）")
     } catch { fail("\(error)") }
-
-case .claude(let args):
-    let account: AccountID
-    do {
-        let r = try conn.readResponse()
-        guard let raw = r.account, let id = AccountID(raw) else {
-            fail(DefaultAccountHint.forClaude(accountCount: r.accountCount))
-        }
-        account = id
-    } catch { fail("\(error)") }
-    let attach = connect()
-    let build = { (share: AttachShare) in
-        Command.claudeAttach(account, args: args, cols: size.cols, rows: size.rows, cwd: cwd, share: share)
-    }
-    do { try attach.send(build(.ask).line()) } catch { fail("\(error)") }
-    runAttach(attach, account: account, retry: build)
-
-case .attach(let id, _):
-    runAttach(conn, account: id) { share in command.request(cols: size.cols, rows: size.rows, cwd: cwd, share: share)! }
+case .help, .attach, .claude:
+    break
 }

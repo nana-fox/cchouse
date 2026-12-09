@@ -24,10 +24,23 @@ BUILD_RE = re.compile(r"^[1-9][0-9]*$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ANCESTOR_HOPS = 10
 
-REQUIRED_FULL_STEPS = {
-    "Privacy and shell checks": "Run shell tests",
-    "Rust, App and CLI": "Build and test from the checked-in lockfiles",
-}
+NATIVE_SCRIPTS = frozenset({
+    "scripts/ci-native.sh",
+    "scripts/ci-scope.py",
+    "scripts/with-case-sensitive-apfs.sh",
+})
+SCRIPT_EXACT_PATHS = frozenset({
+    "scripts/githooks/pre-commit",
+    "scripts/release-tier-allowlist.txt",
+})
+FAST_PUSH_SCOPES = frozenset({"docs", "version-bump", "scripts"})
+
+REQUIRED_FULL_STEPS = (
+    ("Privacy and shell checks", "Run shell tests"),
+    ("Rust, App and CLI", "Build and test from the checked-in lockfiles"),
+    ("Linux guest daemon", "Test Linux guestd with systemd cgroup delegation"),
+    ("Linux guest daemon", "Lint Linux guestd and its tests"),
+)
 
 
 class UniquePlistDict(dict):
@@ -82,6 +95,24 @@ def is_doc(path: str) -> bool:
     )
 
 
+def is_readme_doc(path: str) -> bool:
+    name = PurePosixPath(path).name
+    return (
+        name.startswith("README")
+        and path.endswith(".md")
+        and not path.startswith("docs/ux/")
+        and ("/" not in path or path.startswith("docs/"))
+    )
+
+
+def is_script(path: str) -> bool:
+    if path in NATIVE_SCRIPTS:
+        return False
+    if path in SCRIPT_EXACT_PATHS:
+        return True
+    return path.startswith(("scripts/", "guest-image/tests/")) and path.endswith((".sh", ".py"))
+
+
 def classify_range(base: str, head: str, *, allow_swift: bool) -> str:
     raw = subprocess.check_output(
         [
@@ -99,21 +130,39 @@ def classify_range(base: str, head: str, *, allow_swift: bool) -> str:
         timeout=30,
     )
     fields = raw.split(b"\0")[:-1]
-    if not fields or any(
-        set(metadata.split()[:2]) - {b":000000", b":100644", b"000000", b"100644"}
-        for metadata in fields[::2]
-    ):
+    if not fields or len(fields) % 2 != 0:
         return "full"
-    paths = [path.decode() for path in fields[1::2]]
-    if all(map(is_doc, paths)):
+    entries: list[tuple[set[bytes], str]] = []
+    for metadata, raw_path in zip(fields[::2], fields[1::2]):
+        parts = metadata.split()
+        if len(parts) != 5 or not parts[0].startswith(b":") or parts[4] not in {b"A", b"M", b"D"}:
+            return "full"
+        modes = {parts[0][1:], parts[1]} - {b"000000"}
+        if not modes:
+            return "full"
+        path = raw_path.decode()
+        if not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
+            return "full"
+        entries.append((modes, path))
+
+    all_plain_files = all(modes == {b"100644"} for modes, _ in entries)
+    paths = [path for _, path in entries]
+    if all_plain_files and all(is_doc(path) for path in paths):
         return "docs"
     if (
-        INFO_PLIST in paths
+        all_plain_files
+        and INFO_PLIST in paths
         and all(path == INFO_PLIST or is_doc(path) for path in paths)
         and version_only(base, head)
     ):
         return "version-bump"
-    if allow_swift and all(
+    if all(
+        (is_script(path) and modes in ({b"100644"}, {b"100755"}))
+        or ((is_doc(path) or is_readme_doc(path)) and modes == {b"100644"})
+        for modes, path in entries
+    ):
+        return "scripts"
+    if allow_swift and all_plain_files and all(
         path.endswith(".swift")
         and path.startswith(("app/Sources/", "app/Tests/", "cli/Sources/", "cli/Tests/"))
         for path in paths
@@ -142,7 +191,7 @@ def find_code_anchor(push_before: str) -> str | None:
         if not parent:
             return None
         kind = classify_range(parent, cur, allow_swift=False)
-        if kind not in ("docs", "version-bump"):
+        if kind not in FAST_PUSH_SCOPES:
             return cur
         cur = parent
     return None
@@ -226,7 +275,7 @@ def has_verified_full_main_ci(anchor_sha: str) -> bool:
                     and step.get("conclusion") == "success"
                     for step in (job.get("steps") or [])
                 )
-                for job_name, step_name in REQUIRED_FULL_STEPS.items()
+                for job_name, step_name in REQUIRED_FULL_STEPS
             ):
                 return True
         return False
@@ -261,13 +310,13 @@ def scope() -> str:
                 timeout=30,
             )
             push_kind = classify_range(base, head, allow_swift=False)
-            if push_kind not in ("docs", "version-bump"):
+            if push_kind not in FAST_PUSH_SCOPES:
                 return "full"
             anchor = find_code_anchor(base)
             if not anchor:
                 return "full"
             anchor_kind = classify_range(anchor, head, allow_swift=False)
-            if anchor_kind not in ("docs", "version-bump"):
+            if anchor_kind not in FAST_PUSH_SCOPES:
                 return "full"
             if not has_verified_full_main_ci(anchor):
                 return "full"

@@ -7,7 +7,7 @@ use std::{
 
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
-    rr::{DNSClass, Name, RData, RecordType},
+    rr::{Name, RecordType},
 };
 use reqwest::{blocking::Client, header, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -17,13 +17,17 @@ use crate::{Error, Result, config::valid_dns_name, dns_probe, probe::NoLocalDns}
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_REPLY: u64 = u16::MAX as u64;
 // Pinned bootstrap addresses. TLS still verifies the provider hostname.
-const RESOLVERS: [(&str, Ipv4Addr, &str); 2] = [
+type Resolver = (&'static str, Ipv4Addr, &'static str);
+const PRIMARY_BUDGET: Duration = Duration::from_millis(1500);
+const RESOLVERS: [Resolver; 4] = [
     ("dns.google", Ipv4Addr::new(8, 8, 8, 8), "google_doh"),
     (
         "cloudflare-dns.com",
         Ipv4Addr::new(1, 1, 1, 1),
         "cloudflare_doh",
     ),
+    ("dns.alidns.com", Ipv4Addr::new(223, 5, 5, 5), "alidns_doh"),
+    ("doh.pub", Ipv4Addr::new(1, 12, 12, 12), "dnspod_doh"),
 ];
 
 #[derive(Deserialize)]
@@ -41,6 +45,14 @@ pub struct DialIpResult {
 }
 
 pub fn resolve_dial_ip(request: DialIpRequest) -> Result<DialIpResult> {
+    resolve_with_resolvers(request, &RESOLVERS, fetch)
+}
+
+fn resolve_with_resolvers(
+    request: DialIpRequest,
+    resolvers: &[Resolver],
+    mut fetch: impl FnMut(&str, Ipv4Addr, &[u8], Duration) -> Result<Vec<u8>>,
+) -> Result<DialIpResult> {
     let timeout = request.timeout_ms.unwrap_or(5000);
     if !(1..=15_000).contains(&timeout) {
         return Err(Error::Config("invalid dial_ip resolution timeout"));
@@ -57,9 +69,14 @@ pub fn resolve_dial_ip(request: DialIpRequest) -> Result<DialIpResult> {
     query.add_query(Query::query(name, RecordType::A));
     let wire = query.to_vec().map_err(|_| Error::DialIpResolution)?;
     let deadline = Instant::now() + Duration::from_millis(timeout);
-    for (index, (server, address, source)) in RESOLVERS.into_iter().enumerate() {
+    for (index, &(server, address, source)) in resolvers.iter().enumerate() {
         let remaining = dns_probe::remaining(deadline).map_err(|_| Error::DialIpResolution)?;
-        let budget = remaining / (RESOLVERS.len() - index) as u32;
+        let share = remaining / (resolvers.len() - index) as u32;
+        let budget = if index < 2 {
+            share.min(PRIMARY_BUDGET)
+        } else {
+            share
+        };
         if let Ok(reply) = fetch(server, address, &wire, budget) {
             match parse_reply(&reply, &query) {
                 Ok(ip) => {
@@ -125,45 +142,69 @@ fn parse_reply(wire: &[u8], query: &Message) -> Result<Ipv4Addr> {
     {
         return Err(Error::DialIpResolution);
     }
-    let mut owner = query.queries[0].name();
-    // Follow only the requested name and its CNAME targets, with a bound on cycles.
-    for _ in 0..=reply.answers.len() {
-        let mut address = None;
-        let mut alias = None;
-        for record in reply
-            .answers
-            .iter()
-            .filter(|r| &r.name == owner && r.dns_class == DNSClass::IN)
-        {
-            match &record.data {
-                RData::A(ip) if cch_gateway::is_reserved_ipv4(ip.0) => {
-                    return Err(Error::DnsHijackFakeIp(ip.0.into()));
-                }
-                RData::A(ip) => {
-                    address.get_or_insert(ip.0);
-                }
-                RData::CNAME(name) => {
-                    alias = Some(&name.0);
-                }
-                _ => {}
-            }
-        }
-        match (address, alias) {
-            (Some(ip), None) => return Ok(ip),
-            (None, Some(name)) => owner = name,
-            _ => break,
-        }
-    }
-    Err(Error::DialIpResolution)
+    dns_probe::ipv4_answer(&reply, query.queries[0].name())?.ok_or(Error::DialIpResolution)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hickory_proto::rr::{
-        Record,
+        RData, Record,
         rdata::{A, CNAME},
     };
+
+    #[test]
+    fn primary_timeouts_leave_budget_for_pinned_doh_and_fake_ip_remains_fatal() {
+        for (ip, is_fake) in [
+            (Ipv4Addr::new(8, 8, 8, 8), false),
+            (Ipv4Addr::new(198, 18, 0, 1), true),
+        ] {
+            let mut attempted = Vec::new();
+            let result = resolve_with_resolvers(
+                DialIpRequest {
+                    host: "node.example.com".into(),
+                    timeout_ms: Some(5000),
+                },
+                &RESOLVERS,
+                |server, address, wire, budget| {
+                    attempted.push(address);
+                    match server {
+                        "dns.google" | "cloudflare-dns.com" => {
+                            assert!(!budget.is_zero() && budget <= PRIMARY_BUDGET);
+                            std::thread::sleep(budget);
+                            Err(Error::DialIpResolution)
+                        }
+                        "dns.alidns.com" => {
+                            assert!(budget >= Duration::from_secs(1));
+                            let mut reply = Message::from_vec(wire).unwrap().into_response();
+                            reply.add_answer(Record::from_rdata(
+                                reply.queries[0].name().clone(),
+                                60,
+                                RData::A(A(ip)),
+                            ));
+                            Ok(reply.to_vec().unwrap())
+                        }
+                        other => panic!("unexpected resolver {other}"),
+                    }
+                },
+            );
+            assert_eq!(
+                attempted,
+                [
+                    Ipv4Addr::new(8, 8, 8, 8),
+                    Ipv4Addr::new(1, 1, 1, 1),
+                    Ipv4Addr::new(223, 5, 5, 5),
+                ]
+            );
+            if is_fake {
+                assert!(matches!(result, Err(Error::DnsHijackFakeIp(found)) if found == ip));
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.ip, ip);
+                assert_eq!(result.source, "alidns_doh");
+            }
+        }
+    }
 
     #[test]
     fn resolves_only_the_matching_public_a_record_or_cname() {

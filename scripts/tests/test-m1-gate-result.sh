@@ -170,8 +170,10 @@ cp "$TEST_PARSER" "$2"
         acceptance = source / "scripts/release-acceptance.py"
         round_path = proof / "round.json"
         if case == "accepted":
-            subprocess.run(["python3", "-I", acceptance, "new-round", round_path, commit, dmg_sha, runtime, info],
-                           check=True)
+            # An optional round file still tags the gate result; release acceptance binds by DMG digest.
+            round_path.write_text(json.dumps({
+                "round": "f" * 32, "app_commit": commit, "dmg_sha256": dmg_sha,
+                "runtime": {"disk_id": disk_id, "version": version, "guestd_commit": commit}}))
         try:
             result = subprocess.run(["bash", gate, "L2"], env=env, text=True, capture_output=True, timeout=30)
         finally:
@@ -230,20 +232,18 @@ cp "$TEST_PARSER" "$2"
             return
         assert receipt["round"] == json.loads(round_path.read_bytes())["round"]
 
-        for scenario in ("fresh-install", "layout-2-refusal"):
-            scene = ["python3", "-I", acceptance, "scene", proof, scenario, candidate]
-            subprocess.run(scene, env=env, check=True)
-            result = subprocess.run(scene, env=env, capture_output=True)
-            assert result.returncode != 0, "pre-existing screenshot directory reused"
-        copied_report = proof / "upload.md"
-        command = ["python3", "-I", source / "scripts/release-acceptance.py", "--commit", commit,
+        command = ["python3", "-I", acceptance, "--commit", commit,
                    "--plist", info, "--digest", dmg_sha, "--dmg", candidate.name, "--rust", "fixture",
                    "--cargo-lock", "a" * 64, "--team", "LTLULSL8A2", "--ci-run", "1",
-                   "--evidence", proof, "--report-out", copied_report, "--runtime-manifest", runtime, "--round-file", round_path]
+                   "--evidence", proof, "--runtime-manifest", runtime]
         accepted = subprocess.run(command, text=True, capture_output=True, timeout=10)
-        assert accepted.returncode == 0 and copied_report.read_bytes() == report, accepted
-        assert json.loads(accepted.stdout)["m1_gate"]["base_disk_sha256"] == disk_sha
-        copied_report.unlink()
+        assert accepted.returncode == 0, accepted
+        l2 = json.loads(accepted.stdout)["m1_gate"]
+        assert l2["base_disk_sha256"] == disk_sha and l2["report_sha256"] == digest(report), l2
+        for key, value in (("dmg_sha256", "0" * 64), ("app_commit", "0" * 40), ("verdict", "FAIL")):
+            result_path.write_text(json.dumps(dict(receipt, **{key: value})))
+            rejected = subprocess.run(command, text=True, capture_output=True, timeout=10)
+            assert rejected.returncode != 0 and "M1" in rejected.stderr, (key, rejected)
         for key in ("disk_id", "base_version", "guestd_commit"):
             result_path.write_text(json.dumps(dict(receipt, **{key: "mismatched"})))
             rejected = subprocess.run(command, text=True, capture_output=True, timeout=10)

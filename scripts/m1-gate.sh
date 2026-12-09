@@ -367,8 +367,12 @@ print(next(account["state"] for account in response["accounts"] if account["id"]
 }
 # cch_claude DIR args… → `cch claude` (default account) run from DIR; stderr to $WORK/claude.err
 cch_claude() { local d="$1"; shift; (cd "$d" && timeout_run 360 "$BIN/cch" claude "$@" </dev/null 2>"$WORK/claude.err"); }
-unshared_cwd_is_guest_home() {
-  (cd "$CCHOUSE_HOME" && timeout_run 45 "$BIN/cch" "$ACCT" -- sh -c 'test "$PWD" = "$HOME"' </dev/null 2>>"$WORK/cch.err")
+unshared_cwd_refused() {
+  local unshared="$WORK/unshared-gate" rc_data=0 rc_unshared=0
+  mkdir -p "$unshared" || return 1
+  (cd "$CCHOUSE_HOME" && timeout_run 45 "$BIN/cch" "$ACCT" -- true </dev/null >/dev/null 2>>"$WORK/cch.err") || rc_data=$?
+  (cd "$unshared" && timeout_run 45 "$BIN/cch" "$ACCT" -- true </dev/null >/dev/null 2>>"$WORK/cch.err") || rc_unshared=$?
+  [ "$rc_data" -eq 125 ] && [ "$rc_unshared" -eq 3 ]
 }
 # As the desktop user on :0 (same display / Xauthority as cch-guestd.service).
 guest_x() { # guest_x 'shell snippet'
@@ -477,6 +481,10 @@ seed_account() { # seed_account ACCT MODE (clone of the temporary base)
   kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode" <"$WORK/base-metadata.json"
 }
 
+confirm_runtime_preparation() {
+  swift "$ROOT/scripts/confirm-runtime.swift" "$1"
+}
+
 prepare_host_claude() {
   local base="$1" prep_home="$WORK/cache-prep-home" version started="$SECONDS" failure
   mkdir -p "$prep_home" || return 1
@@ -497,7 +505,7 @@ prepare_host_claude() {
     python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
   APP_PID=$!
-  if ! swift "$ROOT/scripts/confirm-runtime.swift" "$APP_PID" >&2; then
+  if ! confirm_runtime_preparation "$APP_PID" >&2; then
     stop_gate_app
     return 1
   fi
@@ -560,8 +568,8 @@ run_l2_claude() {
       fail 'cch claude --version 的缓存版本或退出码不符'
     fi
   done
-  if unshared_cwd_is_guest_home; then pass '未共享目录映射到客机家目录'
-  else fail '未共享目录没有映射到客机家目录'; fi
+  if unshared_cwd_refused; then pass '未共享目录与数据目录在非交互下严格拒绝（不回退家目录）'
+  else fail '未共享目录或数据目录未被严格拒绝'; fi
 }
 
 host_exit_ip() {
@@ -724,10 +732,11 @@ run_l2_vm() {
 
   if guest systemctl is-active --quiet cch-guestd; then pass "客机 cch-guestd active"; else fail "客机 cch-guestd 非 active"; fi
 
-  # VirtioFS both ways at ~/share/<name>.
-  local mount="$share_root/$(basename "$SHARE")" token; token="$(openssl rand -hex 8)"
-  if [ "$(guest pwd 2>/dev/null | tr -d '\r\n')" = "$mount" ]; then pass "宿主共享目录 cwd → 客机 $mount"
-  else fail "宿主共享目录 cwd 未映射到客机 $mount"; fi
+  # VirtioFS both ways at ~/share/<name>; OPEN2 default (same_path=false) enters /mnt/share/<name>.
+  local mount="$share_root/$(basename "$SHARE")" raw_mount="/mnt/share/$(basename "$SHARE")" token
+  token="$(openssl rand -hex 8)"
+  if [ "$(guest pwd 2>/dev/null | tr -d '\r\n')" = "$raw_mount" ]; then pass "宿主共享目录 cwd → 客机 $raw_mount"
+  else fail "宿主共享目录 cwd 未映射到客机 $raw_mount"; fi
   echo "host-$token" >"$SHARE/from-host.txt"
   if guest cat "$mount/from-host.txt" 2>/dev/null | tr -d '\r' | grep -q "host-$token"; then pass "VirtioFS 宿主 → 客机"
   else fail "VirtioFS 宿主 → 客机不可见"; fi

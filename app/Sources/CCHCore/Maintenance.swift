@@ -135,7 +135,7 @@ public enum DiagnosticFields {
     public static func errorCode(_ message: String?) -> String? {
         guard let m = message?.lowercased(), !m.isEmpty else { return nil }
         let table: [(String, [String])] = [
-            ("node_missing", ["没有找到该账号的节点", "节点信息"]),
+            ("node_missing", ["没有找到该账号的节点", "节点信息", "没有找到该账号的代理", "代理信息"]),
             ("exit_ip_changed", ["出口 ip", "出口ip", "exit ip"]),
             ("gateway_probe_failed", ["探测", "probe"]),
             ("xray_failed", ["xray"]),

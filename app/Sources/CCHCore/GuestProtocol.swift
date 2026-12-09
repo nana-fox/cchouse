@@ -31,6 +31,69 @@ public struct GuestIMEState: Equatable, Sendable {
 
 /// vsock 1024 NDJSON control channel (guest-vsock.md §2).
 public enum GuestProtocol {
+    public struct ExpectedShare: Codable, Equatable, Sendable {
+        public let shareName: String
+        public let hostInode: UInt64?
+        public let requireNewInode: Bool
+        public let expectedBirthSeconds: Int64?
+        public let expectedBirthNanoseconds: UInt32?
+
+        public init(shareName: String, hostInode: UInt64? = nil, requireNewInode: Bool,
+                    expectedBirthSeconds: Int64? = nil, expectedBirthNanoseconds: UInt32? = nil) {
+            self.shareName = shareName
+            self.hostInode = hostInode
+            self.requireNewInode = requireNewInode
+            self.expectedBirthSeconds = expectedBirthSeconds
+            self.expectedBirthNanoseconds = expectedBirthNanoseconds
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case shareName = "share_name", hostInode = "host_ino", requireNewInode = "require_new_inode"
+            case expectedBirthSeconds = "expected_btime_sec", expectedBirthNanoseconds = "expected_btime_nsec"
+        }
+    }
+
+    public struct BindSpec: Codable, Equatable, Sendable {
+        public let shareName: String
+        public let hostPath: String
+        public let readOnly: Bool
+
+        public init(shareName: String, hostPath: String, readOnly: Bool) {
+            self.shareName = shareName
+            self.hostPath = hostPath
+            self.readOnly = readOnly
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case shareName = "share_name", hostPath = "host_path", readOnly = "read_only"
+        }
+    }
+
+    public struct BindResult: Codable, Equatable, Sendable {
+        public let shareName: String
+        public let hostPath: String
+        public let ok: Bool
+        public let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case shareName = "share_name", hostPath = "host_path", ok, error
+        }
+
+        public init?(wire: SendableJSON) {
+            guard case .object(let fields) = wire,
+                  let name = fields["share_name"]?.string, let path = fields["host_path"]?.string,
+                  let ok = fields["ok"]?.bool else { return nil }
+            self.shareName = name
+            self.hostPath = path
+            self.ok = ok
+            self.error = fields["error"]?.string
+        }
+    }
+
+    public static let clipboardImageMax = 3 * 1024 * 1024
+    public static let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    private static let clipboardImageChunkMax = 1024 * 1024
+
     public static let maxLine = 2 * 1024 * 1024
     public static let clipboardMax = 1024 * 1024
     public static let pasteMax = 64 * 1024
@@ -53,6 +116,13 @@ public enum GuestProtocol {
         case pasteText(String)
         case openURL(String)
         case dropCaches
+        case shareFenceBegin(guestdBootID: String, txID: String, generation: UInt64)
+        case shareFenceCommit(guestdBootID: String, txID: String, generation: UInt64, expectedShares: [ExpectedShare])
+        case syncBinds(guestdBootID: String, txID: String, generation: UInt64, binds: [BindSpec])
+        case clipboardImageBegin(transferID: String, totalBytes: Int, sha256: String, ttlMs: Int = 30_000)
+        case clipboardImageChunk(transferID: String, dataBase64: String)
+        case clipboardImageCommit(transferID: String)
+        case clipboardImageClear
         case claudeStatus
         /// Smooth scroll via guestd uinput (M2a). Units are `REL_WHEEL_HI_RES`/`REL_HWHEEL_HI_RES`:
         /// 120 = one wheel detent; `dy > 0` scrolls up (content moves down), `dx > 0` scrolls right.
@@ -82,6 +152,13 @@ public enum GuestProtocol {
             case .pasteText: return "paste_text"
             case .openURL: return "open_url"
             case .dropCaches: return "drop_caches"
+            case .shareFenceBegin: return "share_fence_begin"
+            case .shareFenceCommit: return "share_fence_commit"
+            case .syncBinds: return "sync_binds"
+            case .clipboardImageBegin: return "clipboard_image_begin"
+            case .clipboardImageChunk: return "clipboard_image_chunk"
+            case .clipboardImageCommit: return "clipboard_image_commit"
+            case .clipboardImageClear: return "clipboard_image_clear"
             case .claudeStatus: return "claude_status"
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
@@ -119,7 +196,46 @@ public enum GuestProtocol {
             case .imeReset(let g) where g == 0: return "输入焦点无效"
             case .chromiumPause(let ttl) where ttl < 10 || ttl > 900: return "浏览器暂停租约时间必须在 10 到 900 秒之间"
             case .chromiumResume(let token) where token.isEmpty || token.utf8.count > 128: return "浏览器恢复令牌无效"
+            case .clipboardImageBegin(let id, let bytes, let digest, let ttl):
+                guard Self.validImageID(id), (1...clipboardImageMax).contains(bytes), (1_000...60_000).contains(ttl),
+                      digest.utf8.count == 64, digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                    return "剪贴板图片参数无效"
+                }
+                return nil
+            case .clipboardImageChunk(let id, let encoded):
+                guard Self.validImageID(id), encoded.utf8.count <= ((clipboardImageChunkMax + 2) / 3) * 4,
+                      let raw = Data(base64Encoded: encoded), (1...clipboardImageChunkMax).contains(raw.count),
+                      raw.base64EncodedString() == encoded,
+                      let wire = try? line(id: maxRequestID), wire.count <= maxLine else { return "剪贴板图片分片无效" }
+                return nil
+            case .clipboardImageCommit(let id) where !Self.validImageID(id): return "剪贴板图片传输标识无效"
+            case .shareFenceBegin(let boot, let tx, _), .shareFenceCommit(let boot, let tx, _, _),
+                 .syncBinds(let boot, let tx, _, _):
+                guard !boot.isEmpty, (1...128).contains(tx.utf8.count),
+                      !tx.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+                    return "共享栅栏事务无效"
+                }
+                if case .shareFenceCommit(_, _, _, let shares) = self {
+                    let names = Set(shares.map(\.shareName))
+                    guard names.count == shares.count, names.count <= 256, names.allSatisfy(AttachCwd.validComponent),
+                          shares.allSatisfy({
+                              ($0.expectedBirthSeconds == nil) == ($0.expectedBirthNanoseconds == nil) &&
+                                  ($0.expectedBirthNanoseconds ?? 0) < 1_000_000_000
+                          }) else { return "共享栅栏目录清单无效" }
+                }
+                if case .syncBinds(_, _, _, let binds) = self {
+                    let names = Set(binds.map(\.shareName))
+                    guard names.count == binds.count, names.count <= 256, names.allSatisfy(AttachCwd.validComponent),
+                          SamePathPolicy.validate(paths: binds.map(\.hostPath)) == nil else { return "同路径挂载清单无效" }
+                }
+                return nil
             default: return nil
+            }
+        }
+
+        private static func validImageID(_ id: String) -> Bool {
+            (1...64).contains(id.utf8.count) && id.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
             }
         }
 
@@ -142,6 +258,27 @@ public enum GuestProtocol {
             case .imeReset(let g): obj["generation"] = g
             case .chromiumPause(let ttl): obj["ttl_secs"] = ttl
             case .chromiumResume(let token): obj["lease_token"] = token
+            case .clipboardImageBegin(let transferID, let bytes, let sha256, let ttl):
+                obj["transfer_id"] = transferID
+                obj["total_bytes"] = bytes
+                obj["sha256"] = sha256
+                obj["ttl_ms"] = ttl
+            case .clipboardImageChunk(let transferID, let base64):
+                obj["transfer_id"] = transferID
+                obj["data_base64"] = base64
+            case .clipboardImageCommit(let transferID):
+                obj["transfer_id"] = transferID
+            case .shareFenceBegin(let boot, let tx, let generation), .shareFenceCommit(let boot, let tx, let generation, _),
+                 .syncBinds(let boot, let tx, let generation, _):
+                obj["guestd_boot_id"] = boot
+                obj["tx_id"] = tx
+                obj["generation"] = generation
+                if case .shareFenceCommit(_, _, _, let shares) = self {
+                    obj["expected_shares"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(shares))
+                }
+                if case .syncBinds(_, _, _, let binds) = self {
+                    obj["binds"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(binds))
+                }
             default: break
             }
             var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
@@ -166,7 +303,8 @@ public enum GuestProtocol {
     public static func decode(line: Data) -> Message? {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
         if let id = obj["id"] as? String {
-            return .response(id: id, ok: obj["ok"] as? Bool ?? false, body: obj.mapValues(SendableJSON.init))
+            let body = obj.mapValues(SendableJSON.init)
+            return .response(id: id, ok: body["ok"]?.bool == true, body: body)
         }
         guard let name = obj["event"] as? String else { return nil }
         switch name {
@@ -210,20 +348,39 @@ public enum GuestProtocol {
 
 /// Minimal Sendable JSON value for response bodies.
 public enum SendableJSON: Equatable, Sendable {
-    case string(String), number(Double), bool(Bool), null, other
+    case string(String), number(Double), unsigned(UInt64), bool(Bool), array([SendableJSON]), object([String: SendableJSON]), null, other
 
     public init(_ any: Any) {
         switch any {
         case let n as NSNumber:
-            self = CFGetTypeID(n) == CFBooleanGetTypeID() ? .bool(n.boolValue) : .number(n.doubleValue)
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { self = .bool(n.boolValue) }
+            else if !["d", "f"].contains(String(cString: n.objCType)), let u = UInt64(n.stringValue) { self = .unsigned(u) }
+            else { self = .number(n.doubleValue) }
         case let s as String: self = .string(s)
+        case let a as [Any]: self = .array(a.map(Self.init))
+        case let object as [String: Any]: self = .object(object.mapValues(Self.init))
         case is NSNull: self = .null
         default: self = .other
         }
     }
 
     public var string: String? { if case .string(let s) = self { return s }; return nil }
-    public var double: Double? { if case .number(let d) = self { return d }; return nil }
+    public var double: Double? {
+        switch self {
+        case .number(let d): return d
+        case .unsigned(let u): return Double(u)
+        default: return nil
+        }
+    }
+    public var uint64: UInt64? {
+        if case .unsigned(let u) = self { return u }
+        return nil
+    }
+    public var strings: [String]? {
+        guard case .array(let array) = self else { return nil }
+        let strings = array.compactMap(\.string)
+        return strings.count == array.count ? strings : nil
+    }
     public var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
 }
 
@@ -276,14 +433,33 @@ public struct ClaudeStatus: Equatable, Sendable {
     public var source: String?
     /// Built-in Chromium holds an unexpired claude.ai session; display only, never implies `loggedIn`.
     public var browserLoggedIn: Bool
+    /// The browser session's account, read offline by guestd (#169); display only, like `browserLoggedIn`.
+    public var browserEmail: String?
+    public var browserPlan: String?
     public var fetchedAt: Date
 
     public init(loggedIn: Bool, email: String? = nil, plan: String? = nil, rate5hPct: Double? = nil, rate5hReset: String? = nil,
                 rate7dPct: Double? = nil, rate7dReset: String? = nil, source: String? = nil, browserLoggedIn: Bool = false,
-                fetchedAt: Date = Date()) {
+                browserEmail: String? = nil, browserPlan: String? = nil, fetchedAt: Date = Date()) {
         self.loggedIn = loggedIn; self.email = email; self.plan = plan; self.rate5hPct = rate5hPct
         self.rate5hReset = rate5hReset; self.rate7dPct = rate7dPct; self.rate7dReset = rate7dReset
-        self.source = source; self.browserLoggedIn = browserLoggedIn; self.fetchedAt = fetchedAt
+        self.source = source; self.browserLoggedIn = browserLoggedIn
+        self.browserEmail = browserEmail; self.browserPlan = browserPlan; self.fetchedAt = fetchedAt
+    }
+
+    /// Plan labels guestd may report for a browser session; anything else is dropped.
+    public static let browserPlans: Set<String> = ["Free", "Pro", "Max", "Max 5x", "Max 20x", "Team", "Enterprise"]
+
+    /// Same rule as guestd: one `@` between non-empty parts, at most 320 UTF-8 bytes, and no whitespace,
+    /// control or bidi formatting characters.
+    public static func isValidBrowserEmail(_ email: String) -> Bool {
+        // Scalars, not characters: a combining mark after `@` must not hide it inside one grapheme.
+        let parts = email.unicodeScalars.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, email.utf8.count <= 320 else { return false }
+        let bidi: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+        return !email.unicodeScalars.contains {
+            $0.properties.isWhitespace || $0.properties.generalCategory == .control || bidi.contains($0.value)
+        }
     }
 
     public init(body: [String: SendableJSON], fetchedAt: Date = Date()) {
@@ -292,10 +468,17 @@ public struct ClaudeStatus: Equatable, Sendable {
             if let d = body[k]?.double { return String(Int(d)) }
             return nil
         }
-        self.init(loggedIn: body["logged_in"]?.bool ?? false, email: str("email"), plan: str("plan"),
+        let loggedIn = body["logged_in"]?.bool ?? false
+        let browserLoggedIn = body["browser_logged_in"]?.bool ?? false
+        // Only real JSON strings, only for a browser-only session (an explicit `logged_in: false`), and only
+        // when they pass guestd's own checks.
+        let browser = body["logged_in"]?.bool == false && browserLoggedIn
+        let browserEmail = browser ? body["browser_email"]?.string.flatMap { Self.isValidBrowserEmail($0) ? $0 : nil } : nil
+        let browserPlan = browser ? body["browser_plan"]?.string.flatMap { Self.browserPlans.contains($0) ? $0 : nil } : nil
+        self.init(loggedIn: loggedIn, email: str("email"), plan: str("plan"),
                   rate5hPct: body["rate_5h_pct"]?.double, rate5hReset: str("rate_5h_reset"),
                   rate7dPct: body["rate_7d_pct"]?.double, rate7dReset: str("rate_7d_reset"),
-                  source: str("source"), browserLoggedIn: body["browser_logged_in"]?.bool ?? false,
-                  fetchedAt: fetchedAt)
+                  source: str("source"), browserLoggedIn: browserLoggedIn,
+                  browserEmail: browserEmail, browserPlan: browserPlan, fetchedAt: fetchedAt)
     }
 }
