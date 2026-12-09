@@ -1,0 +1,339 @@
+import CCHCore
+import CryptoKit
+import Darwin
+import Foundation
+
+struct PluginArtifactStore: Sendable {
+    let paths: CCHPaths
+    private let keys: [Curve25519.Signing.PublicKey]
+    private let https: PluginHTTPS
+    private let now: @Sendable () -> Date
+    private static let layoutLock = NSLock()
+
+    init(paths: CCHPaths, keys: [Curve25519.Signing.PublicKey] = PluginIndex.officialKeys,
+         https: PluginHTTPS = PluginHTTPS(), now: @escaping @Sendable () -> Date = { Date() }) {
+        self.paths = paths
+        self.keys = keys
+        self.https = https
+        self.now = now
+    }
+
+    struct ShareRoot {
+        let url: URL
+        private let directory: PluginDirectory
+
+        fileprivate init(_ directory: PluginDirectory) throws {
+            self.directory = directory
+            url = try directory.kernelURL()
+        }
+
+        func isStillInPlace(in paths: CCHPaths) -> Bool {
+            guard let found = try? PluginArtifactStore.openShare(in: paths),
+                  let canonical = try? PluginDirectory.openRoot(url, prepare: false) else { return false }
+            return directory.matches(found) && directory.matches(canonical)
+        }
+    }
+
+    static func prepareShare(in paths: CCHPaths) throws -> ShareRoot {
+        let plugins = try preparePlugins(in: paths)
+        let directory = try plugins.ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        try PluginFiles.requirePlainMetadata(directory.fd)
+        let share = try ShareRoot(directory)
+        guard share.isStillInPlace(in: paths) else { throw PluginStoreError.storeUnavailable }
+        return share
+    }
+
+    private static func openShare(in paths: CCHPaths) throws -> PluginDirectory? {
+        guard let root = try PluginDirectory.openRoot(paths.root, prepare: false),
+              let plugins = try root.openDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700),
+              let share = try plugins.openDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        else { return nil }
+        try PluginFiles.requirePlainMetadata(share.fd)
+        return share
+    }
+
+    private static func preparePlugins(in paths: CCHPaths) throws -> PluginDirectory {
+        try layoutLock.withLock {
+            guard let root = try PluginDirectory.openRoot(paths.root, prepare: true)
+            else { throw PluginStoreError.storeUnavailable }
+            let plugins = try root.ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
+            try PluginFiles.requirePlainMetadata(plugins.fd)
+            return plugins
+        }
+    }
+
+    func fetchOfficialIndex() async throws -> PluginIndex {
+        try await acceptSignedIndex(https.index())
+    }
+
+    func acceptSignedIndex(_ data: Data) async throws -> PluginIndex {
+        let index = try PluginIndex.verify(data, keys: keys, now: now())
+        return try await withLibraryLock { directory in
+            let previous = try indexState(in: directory)
+            if let previous, index.serial <= previous.serial, !previous.matches(index) {
+                throw PluginStoreError.indexRollback
+            }
+            let commitTime = now()
+            guard commitTime >= index.issued.addingTimeInterval(-300) else { throw PluginStoreError.pluginInvalid }
+            guard commitTime <= index.expiresAt else { throw PluginStoreError.indexExpired }
+            if previous?.matches(index) != true {
+                try directory.writePrivate(JSONEncoder().encode(PluginIndexState(index)),
+                                           to: paths.pluginIndexStateFile.lastPathComponent)
+            }
+            return index
+        }
+    }
+
+    func installOfficial(id: String, from index: PluginIndex, appVersion: String) async throws -> PluginLibrary.Entry {
+        try await withLibraryLock { directory in
+            guard try indexState(in: directory)?.matches(index) == true else { throw PluginStoreError.indexUpdated }
+            try checkExpiry(index)
+            guard let entry = index.plugins.first(where: { $0.id == id }) else { throw PluginStoreError.pluginNotFound }
+            guard entry.isInstallable(appVersion: appVersion) else { throw PluginStoreError.appUpdateRequired }
+
+            var library = try readLibrary(in: directory)
+            try requireNewID(entry.id, in: library)
+            let part = try directory.ensureDirectory(paths.pluginPartDir.lastPathComponent, mode: 0o700)
+            let partial = "\(entry.sha256).part"
+            let verified = "\(entry.sha256).verify-\(UUID().uuidString)"
+            try await download(entry, directory: part, name: partial)
+            try Task.checkCancellation()
+            guard renameatx_np(part.fd, partial, part.fd, verified, UInt32(RENAME_EXCL)) == 0
+            else { throw PluginStoreError.storeUnavailable }
+            defer { unlinkat(part.fd, verified, 0) }
+
+            do {
+                guard let archive = try part.openRegular(verified, mode: 0o600) else {
+                    throw PluginStoreError.storeUnavailable
+                }
+                let candidate = try stage(archive, in: part, expected: entry)
+                defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
+                let receipt = try publish(candidate, part: part, directory: directory, source: .official,
+                                          library: &library, authorization: { try checkExpiry(index) })
+                return receipt
+            } catch PluginStoreError.indexExpired {
+                // A successfully downloaded archive is still reusable by a fresh index.
+                guard renameatx_np(part.fd, verified, part.fd, partial, UInt32(RENAME_EXCL)) == 0
+                else { throw PluginStoreError.storeUnavailable }
+                throw PluginStoreError.indexExpired
+            }
+        }
+    }
+
+    func addLocal(_ url: URL) async throws -> PluginLibrary.Entry {
+        guard url.isFileURL, url.path.hasPrefix("/") else { throw PluginStoreError.pluginInvalid }
+        return try await withLibraryLock { directory in
+            var library = try readLibrary(in: directory)
+            let part = try directory.ensureDirectory(paths.pluginPartDir.lastPathComponent, mode: 0o700)
+            let verified = "local.verify-\(UUID().uuidString)"
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw PluginStoreError.pluginInvalid }
+            let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let info = try PluginFiles.verifyRegular(source)
+            guard (1...Int64(PluginIndex.maxArchiveBytes)).contains(info.st_size) else {
+                throw PluginStoreError.pluginInvalid
+            }
+
+            let copy = try part.createFile(verified)
+            defer { unlinkat(part.fd, verified, 0) }
+            try Self.copyLocalArchive(source, into: copy, size: Int(info.st_size))
+            try copy.close()
+            guard let archive = try part.openRegular(verified, mode: 0o600) else {
+                throw PluginStoreError.storeUnavailable
+            }
+            let candidate = try stage(archive, in: part, expected: nil)
+            defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
+            try requireNewID(candidate.tree.manifest.id, in: library)
+            return try publish(candidate, part: part, directory: directory, source: .local,
+                               library: &library, authorization: {})
+        }
+    }
+
+    func library() async throws -> PluginLibrary {
+        try await withLibraryLock { try readLibrary(in: $0) }
+    }
+
+    /// Persists the uninstall freeze before the runtime obtains account stop proofs.
+    func markRemoving(_ id: String) async throws -> PluginLibrary.Entry {
+        try await withLibraryLock { directory in
+            var library = try readLibrary(in: directory)
+            guard let offset = library.plugins.firstIndex(where: { $0.id == id })
+            else { throw PluginStoreError.pluginNotFound }
+            if library.plugins[offset].state != .removing {
+                library.plugins[offset].state = .removing
+                try writeLibrary(library, in: directory)
+            }
+            return library.plugins[offset]
+        }
+    }
+
+    private func readLibrary(in directory: PluginDirectory) throws -> PluginLibrary {
+        do {
+            guard let data = try directory.readPrivate(paths.pluginLibraryFile.lastPathComponent,
+                                                       limit: PluginLibrary.maxBytes)
+            else { return PluginLibrary() }
+            return try PluginJSON.decode(PluginLibrary.self, from: data, limit: PluginLibrary.maxBytes)
+        } catch { throw PluginStoreError.settingsUnreadable }
+    }
+
+    private func writeLibrary(_ library: PluginLibrary, in directory: PluginDirectory) throws {
+        let data = try JSONEncoder().encode(library)
+        guard data.count <= PluginLibrary.maxBytes else { throw PluginStoreError.storeUnavailable }
+        try directory.writePrivate(data, to: paths.pluginLibraryFile.lastPathComponent)
+    }
+
+    private func indexState(in directory: PluginDirectory) throws -> PluginIndexState? {
+        do {
+            guard let data = try directory.readPrivate(paths.pluginIndexStateFile.lastPathComponent, limit: 1024)
+            else { return nil }
+            return try PluginJSON.decode(PluginIndexState.self, from: data, limit: 1024)
+        } catch { throw PluginStoreError.indexStateCorrupt }
+    }
+
+    private func checkExpiry(_ index: PluginIndex) throws {
+        guard now() <= index.expiresAt else { throw PluginStoreError.indexExpired }
+    }
+
+    private func requireNewID(_ id: String, in library: PluginLibrary) throws {
+        if let item = library.plugins.first(where: { $0.id == id }) {
+            throw item.state == .removing ? PluginStoreError.pluginBusy : PluginStoreError.alreadyInstalled
+        }
+    }
+
+    private func withLibraryLock<T>(_ body: (PluginDirectory) async throws -> T) async throws -> T {
+        let directory = try Self.preparePlugins(in: paths)
+        let name = paths.pluginLibraryLock.lastPathComponent
+        let fd = openat(directory.fd, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw PluginStoreError.storeUnavailable }
+        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let info = try PluginFiles.verifyRegular(lock, mode: 0o600)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            guard errno == EWOULDBLOCK else { throw PluginStoreError.storeUnavailable }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        defer {
+            flock(fd, LOCK_UN)
+            withExtendedLifetime(lock) {}
+        }
+        var current = stat()
+        guard fstatat(directory.fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              current.st_dev == info.st_dev, current.st_ino == info.st_ino
+        else { throw PluginStoreError.storeUnavailable }
+        try Task.checkCancellation()
+        return try await body(directory)
+    }
+
+    private func download(_ entry: PluginIndex.Entry, directory: PluginDirectory, name: String) async throws {
+        let file = try directory.openRegular(name, flags: O_RDWR, mode: 0o600) ?? directory.createFile(name)
+        let info = try PluginFiles.stat(file.fileDescriptor)
+        if info.st_size > entry.size {
+            try file.truncate(atOffset: 0)
+        }
+        let offset = info.st_size > entry.size ? 0 : Int(info.st_size)
+        if offset < entry.size {
+            try await https.archive(entry, file: file, offset: offset)
+        }
+        try file.synchronize()
+    }
+
+    private static func copyLocalArchive(_ input: FileHandle, into output: FileHandle, size: Int) throws {
+        var remaining = size
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let piece = try PluginFiles.readExactly(input, count: min(remaining, PluginTar.chunkSize))
+            remaining -= piece.count
+            try output.write(contentsOf: piece)
+        }
+        guard try input.read(upToCount: 1)?.isEmpty ?? true else { throw PluginStoreError.pluginInvalid }
+    }
+
+    private struct Staged {
+        let name: String
+        let sha256: String
+        let treeSHA256: String
+        let tree: PluginArtifactTree
+    }
+
+    private func stage(_ archive: FileHandle, in part: PluginDirectory, expected: PluginIndex.Entry?) throws -> Staged {
+        let info = try PluginFiles.verifyRegular(archive, mode: 0o600)
+        guard (1...Int64(PluginIndex.maxArchiveBytes)).contains(info.st_size),
+              expected.map({ $0.size == info.st_size }) ?? true else { throw PluginStoreError.pluginInvalid }
+        let sha256 = try PluginArtifactTree.hashFile(archive, bytes: Int(info.st_size))
+        guard expected.map({ $0.sha256 == sha256 }) ?? true else { throw PluginStoreError.pluginInvalid }
+        try archive.seek(toOffset: 0)
+
+        let temp = ".\(UUID().uuidString).tar"
+        let tar = try part.createFile(temp)
+        guard unlinkat(part.fd, temp, 0) == 0 else { throw PluginStoreError.storeUnavailable }
+        try PluginTar.inflateArchive(archive, size: Int(info.st_size), to: tar)
+        let checked = try PluginFiles.stat(archive.fileDescriptor)
+        guard checked.st_size == info.st_size,
+              checked.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
+              checked.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec,
+              checked.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+              checked.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { throw PluginStoreError.pluginInvalid }
+        let tree = try PluginArtifactTree(tar: tar)
+        if let expected, tree.manifest.id != expected.id || tree.manifest.version != expected.version {
+            throw PluginStoreError.pluginInvalid
+        }
+
+        let name = "\(UUID().uuidString).staging"
+        let directory = try part.createDirectory(name)
+        do {
+            let treeSHA256 = try tree.materialize(from: tar, into: directory)
+            return Staged(name: name, sha256: sha256, treeSHA256: treeSHA256, tree: tree)
+        } catch {
+            try? PluginArtifactTree.discardStaging(name, in: part)
+            throw error
+        }
+    }
+
+    private func publish(_ candidate: Staged, part: PluginDirectory, directory: PluginDirectory,
+                         source: PluginLibrary.Entry.Source, library: inout PluginLibrary,
+                         authorization: () throws -> Void) throws -> PluginLibrary.Entry {
+        let shared = try directory.ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        try PluginFiles.requirePlainMetadata(shared.fd)
+        let artifact = candidate.sha256
+        guard let stagedRoot = try part.openDirectory(candidate.name, mode: 0o700) else {
+            throw PluginStoreError.storeUnavailable
+        }
+        try Task.checkCancellation()
+        // The authorized name becomes visible in one exclusive rename. Its children are already sealed.
+        // macOS 14/15 require a writable source directory for rename, so seal the pinned root afterwards.
+        try authorization()
+        let root: PluginDirectory
+        let needsSeal: Bool
+        if renameatx_np(part.fd, candidate.name, shared.fd, artifact, UInt32(RENAME_EXCL)) == 0 {
+            root = stagedRoot
+            needsSeal = true
+        } else {
+            guard errno == EEXIST, let installed = try shared.openDirectory(artifact) else {
+                throw PluginStoreError.storeUnavailable
+            }
+            let mode = try PluginFiles.stat(installed.fd).st_mode & 0o7777
+            guard mode == 0o700 || mode == 0o555 else { throw PluginStoreError.pluginInvalid }
+            // A crash between rename and seal leaves a private, unregistered root. Its contents
+            // must pass the same verification as a sealed artifact before it can enter the library.
+            try candidate.tree.verifyPublished(installed, expectedDigest: candidate.treeSHA256, rootMode: mode)
+            try authorization()
+            root = installed
+            needsSeal = mode == 0o700
+        }
+
+        if needsSeal {
+            guard let moved = try shared.openDirectory(artifact, mode: 0o700), root.matches(moved),
+                  fchmod(root.fd, 0o555) == 0, fsync(root.fd) == 0
+            else { throw PluginStoreError.storeUnavailable }
+        }
+        guard let sealed = try shared.openDirectory(artifact, mode: 0o555), root.matches(sealed),
+              fsync(shared.fd) == 0, fsync(part.fd) == 0
+        else { throw PluginStoreError.storeUnavailable }
+
+        let item = PluginLibrary.Entry(manifest: candidate.tree.manifest, sha256: artifact,
+                                       treeSHA256: candidate.treeSHA256, source: source, now: now())
+        library.plugins.append(item)
+        try writeLibrary(library, in: directory)
+        return item
+    }
+}
