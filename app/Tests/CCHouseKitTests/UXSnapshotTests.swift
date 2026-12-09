@@ -610,6 +610,105 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(window.frame.maxY, top, accuracy: 0.5)
     }
 
+    private func renderBitmap(_ host: NSView) throws -> NSBitmapImageRep {
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
+            host.cacheDisplay(in: host.bounds, to: rep)
+        }
+        return rep
+    }
+
+    private func renderFreshBitmap<V: View>(_ view: V, model: AppModel, size: CGSize) throws -> NSBitmapImageRep {
+        let h = host(view, model: model)
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.isReleasedWhenClosed = false
+        window.contentView = h
+        defer { window.contentView = nil; window.close() }
+        h.frame = CGRect(origin: .zero, size: size)
+        h.layoutSubtreeIfNeeded()
+        settle(h, seconds: 0.25)
+        return try renderBitmap(h)
+    }
+
+    /// Issue #202: updating wizard.steps / wizard.phase on a live mounted sheet must refresh all three
+    /// StepRows (both on pass and on failure), matching a freshly rendered sheet instead of freezing on
+    /// 「检测中… / 等待 / 等待」.
+    func testNodeCheckRowsRefreshInPlace() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+
+        // 1. AccountEntrySheet (新建账号): .checking -> .passed
+        do {
+            let passedSteps: [NodeWizard.StepState] = [.ok("148ms"), .ok("Boston"), .ok("正常")]
+            let expectedWizard = NodeWizard(model: model, kind: .new, prefill: "socks5://192.0.2.10:1080")
+            expectedWizard.phase = .passed
+            expectedWizard.steps = passedSteps
+            let expectedHost = host(AccountEntrySheet(wizard: expectedWizard, restoreFlow: RestoreFlow(model: model)), model: model)
+            let size = expectedHost.fittingSize
+            let expectedRep = try renderFreshBitmap(
+                AccountEntrySheet(wizard: expectedWizard, restoreFlow: RestoreFlow(model: model)),
+                model: model, size: size
+            )
+
+            let wizard = NodeWizard(model: model, kind: .new, prefill: "socks5://192.0.2.10:1080")
+            wizard.phase = .checking
+            wizard.steps = [.running, .waiting, .waiting]
+            let view = host(AccountEntrySheet(wizard: wizard, restoreFlow: RestoreFlow(model: model)), model: model)
+            let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .aqua)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            defer { window.contentView = nil; window.close() }
+            view.frame = CGRect(origin: .zero, size: size)
+            view.layoutSubtreeIfNeeded()
+            settle(view, seconds: 0.2)
+            _ = try renderBitmap(view)
+
+            wizard.steps = passedSteps
+            wizard.phase = .passed
+            settle(view, seconds: 0.35)
+            let actualPNG = try XCTUnwrap(try renderBitmap(view).representation(using: .png, properties: [:]))
+            try compareShot("issue-202-account-entry-passed", baseline: expectedRep, renderedPNG: actualPNG)
+        }
+
+        // 2. NodeSheet (更换节点): .checking -> .failed
+        do {
+            let rt = try XCTUnwrap(model.runtimes.first)
+            let failedSteps: [NodeWizard.StepState] = [.failed("连接失败"), .notRun, .notRun]
+            let failedMsg = "「连通」未通过：连接失败"
+            let expectedWizard = NodeWizard(model: model, kind: .replace(rt), prefill: "socks5://192.0.2.10:1080")
+            expectedWizard.phase = .failed(failedMsg)
+            expectedWizard.steps = failedSteps
+            let expectedHost = host(NodeSheet(wizard: expectedWizard), model: model)
+            let size = expectedHost.fittingSize
+            let expectedRep = try renderFreshBitmap(NodeSheet(wizard: expectedWizard), model: model, size: size)
+
+            let wizard = NodeWizard(model: model, kind: .replace(rt), prefill: "socks5://192.0.2.10:1080")
+            wizard.phase = .checking
+            wizard.steps = [.running, .waiting, .waiting]
+            let view = host(NodeSheet(wizard: wizard), model: model)
+            let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .aqua)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            defer { window.contentView = nil; window.close() }
+            view.frame = CGRect(origin: .zero, size: size)
+            view.layoutSubtreeIfNeeded()
+            settle(view, seconds: 0.2)
+            _ = try renderBitmap(view)
+
+            wizard.steps = failedSteps
+            wizard.phase = .failed(failedMsg)
+            settle(view, seconds: 0.35)
+            let actualPNG = try XCTUnwrap(try renderBitmap(view).representation(using: .png, properties: [:]))
+            try compareShot("issue-202-node-sheet-failed", baseline: expectedRep, renderedPNG: actualPNG)
+        }
+    }
+
     // MARK: source lint (docs/ux/README.md §5–§6, §9)
 
     private func uiSources() throws -> [(name: String, text: String)] {
