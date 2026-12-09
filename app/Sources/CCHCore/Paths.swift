@@ -54,6 +54,24 @@ public struct CCHPaths: Sendable, Equatable {
     public var downloadsSHA256Dir: URL { downloadsDir.appendingPathComponent("sha256", isDirectory: true) }
     public var downloadsPartDir: URL { downloadsDir.appendingPathComponent("part", isDirectory: true) }
     public var guestBinDir: URL { root.appendingPathComponent("guest-bin", isDirectory: true) }
+    public var pluginsDir: URL { root.appendingPathComponent("plugins", isDirectory: true) }
+    public var pluginSHA256Dir: URL { pluginsDir.appendingPathComponent("sha256", isDirectory: true) }
+    public var pluginPartDir: URL { pluginsDir.appendingPathComponent("part", isDirectory: true) }
+    public var pluginIndexStateFile: URL { pluginsDir.appendingPathComponent("index-state.json") }
+    public var pluginLibraryFile: URL { pluginsDir.appendingPathComponent("library.json") }
+    public var pluginLibraryLock: URL { pluginsDir.appendingPathComponent(".lock") }
+    public var pluginSecretsDir: URL { root.appendingPathComponent("secrets/plugins", isDirectory: true) }
+
+    public func pluginArtifact(_ sha256: String) -> URL? {
+        guard PluginRules.validDigest(sha256) else { return nil }
+        return pluginSHA256Dir.appendingPathComponent(sha256, isDirectory: true)
+    }
+
+    public func pluginSecret(_ account: AccountID, pluginID: String) -> URL? {
+        guard AccountID.isValid(pluginID) else { return nil }
+        return pluginSecretsDir.appendingPathComponent(account.rawValue, isDirectory: true)
+            .appendingPathComponent("\(pluginID).json")
+    }
     public var claudeCacheDir: URL { root.appendingPathComponent("claude-bin", isDirectory: true) }
     public var claudeVersionsDir: URL { claudeCacheDir.appendingPathComponent("versions", isDirectory: true) }
     public var claudeCurrentFile: URL { claudeCacheDir.appendingPathComponent("current") }
@@ -68,6 +86,7 @@ public struct CCHPaths: Sendable, Equatable {
 
     public func accountDir(_ id: AccountID) -> URL { accountsDir.appendingPathComponent(id.rawValue, isDirectory: true) }
     public func configFile(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("config.json") }
+    public func accountPluginsFile(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("plugins.json") }
     public func disk(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("disk.raw") }
     public func efi(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("efi.nvram") }
     /// Irreversible one-way lock (M2a): present once the account has ever been `fixed_node`.

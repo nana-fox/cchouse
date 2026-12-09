@@ -1,0 +1,568 @@
+import CCHCore
+import CryptoKit
+import Darwin
+import Foundation
+import Virtualization
+import XCTest
+import zlib
+@testable import CCHouseKit
+
+final class PluginArtifactStoreTests: XCTestCase {
+    private static let pluginID = "hello-http"
+    private static let archiveURL = "https://cchouse.app/plugins/hello-http.tar.gz"
+    private static let issued = "2026-12-01T00:00:00Z"
+    private static let expires = "2026-12-02T00:00:00Z"
+    private static let fixedNow = Date(timeIntervalSince1970: 1796126400)
+    private let signingKey = Curve25519.Signing.PrivateKey()
+    private var roots: [URL] = []
+
+    override func tearDown() {
+        for root in roots {
+            let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey])
+            while let child = enumerator?.nextObject() as? URL {
+                if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    _ = chmod(child.path, 0o700)
+                }
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+        FixtureProtocol.handle = nil
+    }
+
+    private func paths(in base: URL = FileManager.default.temporaryDirectory) throws -> CCHPaths {
+        let root = base.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try DataLayout.prepare(root)
+        roots.append(root)
+        return CCHPaths(root: root)
+    }
+
+    private func store(_ paths: CCHPaths, now: @escaping @Sendable () -> Date = { fixedNow }) -> PluginArtifactStore {
+        PluginArtifactStore(paths: paths, keys: [signingKey.publicKey],
+                            https: PluginHTTPS(testProtocol: FixtureProtocol.self), now: now)
+    }
+
+    func testIndexSignatureCanonicalEncodingAndTime() throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let raw = try payload(archive, serial: UInt64.max)
+        let envelope = try signed(raw)
+        let keys = [signingKey.publicKey]
+        XCTAssertEqual(try PluginIndex.verify(envelope, keys: keys, now: Self.fixedNow).serial, UInt64.max)
+        assertFailure(.indexExpired) {
+            _ = try PluginIndex.verify(envelope, keys: keys, now: Self.fixedNow.addingTimeInterval(24 * 3600))
+        }
+        assertFailure(.pluginInvalid) {
+            _ = try PluginIndex.verify(envelope, keys: keys, now: Self.fixedNow.addingTimeInterval(-24 * 3600))
+        }
+        assertFailure(.pluginInvalid) {
+            _ = try PluginIndex.verify(envelope, keys: PluginIndex.officialKeys, now: Self.fixedNow)
+        }
+        let tampered = try [
+            signed(raw + Data([32]), using: raw), signed(raw, keyID: "0102030405060708"),
+            signed(raw, signature: { $0 + "=" }), signed(raw, signature: Self.noncanonicalBase64),
+            signed(Data([0xef, 0xbb, 0xbf]) + raw),
+            Data([0xef, 0xbb, 0xbf]) + envelope, envelope + Data([0xff]),
+        ]
+        for data in tampered {
+            assertFailure(.pluginInvalid) { _ = try PluginIndex.verify(data, keys: keys, now: Self.fixedNow) }
+        }
+        let future = try signed(payload(archive, serial: 1, expires: "2027-03-02T00:00:01Z"))
+        assertFailure(.pluginInvalid) { _ = try PluginIndex.verify(future, keys: keys, now: Self.fixedNow) }
+
+        for url in [
+            "http://cchouse.app/hello-http", "https://CCHOUSE.APP/hello-http", "https://cchouse.app:/hello-http",
+            "https://hello-http@example.invalid/hello-http", "https://cchouse.app:443/hello-http",
+            "https://cchouse.app/hello-http#part", "https://cchouse.app/a/%2e%2e/hello-http",
+            "https://cchouse.app/a/../hello-http", "https://cchouse.app/hel\\lo-http",
+        ] {
+            let invalid = try signed(payload(archive, serial: 1, url: url))
+            assertFailure(.pluginInvalid) { _ = try PluginIndex.verify(invalid, keys: keys, now: Self.fixedNow) }
+        }
+    }
+
+    func testHighWaterAndCorruptStatePreserveOriginal() async throws {
+        let paths = try paths()
+        let (archiveURL, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        let first = try signed(payload(archive, serial: 1))
+        let second = try signed(payload(archive, serial: 2))
+        let index = try await store.acceptSignedIndex(first)
+        _ = try await store.acceptSignedIndex(first)
+        _ = try await store.acceptSignedIndex(second)
+        await assertFailure(.indexRollback) { _ = try await store.acceptSignedIndex(first) }
+        let equivocation = try signed(payload(archive, serial: 2, expires: "2026-12-03T00:00:00Z"))
+        await assertFailure(.indexRollback) { _ = try await store.acceptSignedIndex(equivocation) }
+        await assertFailure(.indexUpdated) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+
+        let broken = Data(#"{"version":2}"#.utf8)
+        try FileOps.writeAtomically(broken, to: paths.pluginIndexStateFile, mode: 0o600)
+        await assertFailure(.indexStateCorrupt) { _ = try await store.acceptSignedIndex(second) }
+        await assertFailure(.indexStateCorrupt) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+        let local = try await store.addLocal(archiveURL)
+        XCTAssertEqual(local.source, .local)
+        XCTAssertEqual(try Data(contentsOf: paths.pluginIndexStateFile), broken)
+        let removed = try await store.markRemoving(Self.pluginID)
+        XCTAssertEqual(removed.state, .removing)
+        await assertFailure(.pluginBusy) { _ = try await store.addLocal(archiveURL) }
+
+        try FileOps.writeAtomically(broken, to: paths.pluginLibraryFile, mode: 0o600)
+        await assertFailure(.settingsUnreadable) { _ = try await store.addLocal(archiveURL) }
+        XCTAssertEqual(try Data(contentsOf: paths.pluginLibraryFile), broken)
+    }
+
+    func testSettingsMissingAvailableAndUnreadable() throws {
+        let paths = try paths()
+        let account = try XCTUnwrap(AccountID(Self.pluginID))
+        try FileManager.default.createDirectory(at: paths.accountDir(account), withIntermediateDirectories: true)
+        let file = paths.accountPluginsFile(account)
+        XCTAssertEqual(AccountPluginSettings.read(account, in: paths), .missing)
+        let uuid = UUID()
+        let json = #"{"version":1,"account_instance_uuid":"\#(uuid)","plugins":{"hello-http":{"enabled":true}}}"#
+        try FileOps.writeAtomically(Data(json.utf8), to: file, mode: 0o600)
+        guard case .available(let settings) = AccountPluginSettings.read(account, in: paths) else {
+            return XCTFail("valid settings unavailable")
+        }
+        XCTAssertEqual(settings.accountInstanceUUID, uuid)
+        XCTAssertEqual(settings.plugins[Self.pluginID]?.enabled, true)
+        for invalid in [json.replacingOccurrences(of: #""version":1"#, with: #""version":2"#),
+                        json.replacingOccurrences(of: "true", with: #""true""#),
+                        json.replacingOccurrences(of: "true", with: #"true,"other":true"#), "{"] {
+            try FileOps.writeAtomically(Data(invalid.utf8), to: file, mode: 0o600)
+            XCTAssertEqual(AccountPluginSettings.read(account, in: paths), .unreadable)
+            XCTAssertEqual(try Data(contentsOf: file), Data(invalid.utf8))
+        }
+        try FileOps.writeAtomically(Data(json.utf8), to: file, mode: 0o644)
+        XCTAssertEqual(AccountPluginSettings.read(account, in: paths), .unreadable)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: paths.root.appendingPathComponent("missing"))
+        XCTAssertEqual(AccountPluginSettings.read(account, in: paths), .unreadable)
+    }
+
+    func testOfficialDownloadResumeAndAtomicPublish() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        let envelope = try signed(payload(archive, serial: 1))
+        let breakpoint = archive.count / 2
+        let sha256 = Self.digest(archive)
+        FixtureProtocol.handle = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "cchouse")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            if request.url == PluginIndex.officialURL { return .init(body: envelope) }
+            XCTAssertEqual(request.url?.absoluteString, Self.archiveURL)
+            if request.value(forHTTPHeaderField: "Range") == nil {
+                return .init(body: archive.prefix(breakpoint))
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(breakpoint)-")
+            return .init(status: 206, headers: ["Content-Range": "bytes \(breakpoint)-\(archive.count - 1)/\(archive.count)"],
+                         body: archive.suffix(from: breakpoint))
+        }
+
+        let index = try await store.fetchOfficialIndex()
+        await assertFailure(.invalidDownload) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+        let partial = paths.pluginPartDir.appendingPathComponent("\(sha256).part")
+        XCTAssertEqual(try Data(contentsOf: partial), archive.prefix(breakpoint))
+        let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        XCTAssertEqual(item.source, .official)
+        XCTAssertEqual(item.sha256, sha256)
+        XCTAssertTrue(PluginRules.validDigest(item.treeSHA256))
+        let lib = try await store.library()
+        XCTAssertEqual(lib.plugins, [item])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginPartDir.path).isEmpty)
+        let published = try XCTUnwrap(paths.pluginArtifact(sha256))
+        try assertPublishedTree(published)
+        await assertFailure(.alreadyInstalled) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+    }
+
+    func testPublishExpiryRetainsResumableArchiveAndNeverRegisters() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let clock = Clock()
+        let store = store(paths, now: { clock.time })
+        let firstEnvelope = try signed(payload(archive, serial: 1))
+        let first = try await store.acceptSignedIndex(firstEnvelope)
+        FixtureProtocol.handle = { _ in
+            clock.expireAfterOneRead()
+            return .init(body: archive)
+        }
+        await assertFailure(.indexExpired) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: first, appVersion: "1.0.0")
+        }
+        let sha256 = Self.digest(archive)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(sha256)).path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginSHA256Dir.path).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: paths.pluginPartDir.appendingPathComponent("\(sha256).part")), archive)
+        let secondEnvelope = try signed(payload(archive, serial: 2, issued: "2026-12-02T00:00:00Z",
+                                                expires: "2026-12-03T00:00:00Z"))
+        let second = try await store.acceptSignedIndex(secondEnvelope)
+        FixtureProtocol.handle = { _ in
+            XCTFail("complete archive should resume at verification")
+            return .init(status: 500, body: Data())
+        }
+        _ = try await store.installOfficial(id: Self.pluginID, from: second, appVersion: "1.0.0")
+    }
+
+    func testIndexCommitWaitsForInstallLock() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        let first = try await store.acceptSignedIndex(signed(payload(archive, serial: 1)))
+        let next = try signed(payload(archive, serial: 2))
+        let activeDownload = expectation(description: "download holds the library lock")
+        let finishedCommit = expectation(description: "new index committed")
+        let unblock = DispatchSemaphore(value: 0)
+        FixtureProtocol.handle = { _ in
+            activeDownload.fulfill()
+            XCTAssertEqual(unblock.wait(timeout: .now() + 5), .success)
+            return .init(body: archive)
+        }
+        let install = Task { try await store.installOfficial(id: Self.pluginID, from: first, appVersion: "1.0.0") }
+        await fulfillment(of: [activeDownload], timeout: 3)
+        let commit = Task {
+            defer { finishedCommit.fulfill() }
+            return try await self.store(paths).acceptSignedIndex(next)
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let persisted = try PluginJSON.decode(PluginIndexState.self, from: Data(contentsOf: paths.pluginIndexStateFile), limit: 1024)
+        XCTAssertEqual(persisted.serial, 1)
+        unblock.signal()
+        await fulfillment(of: [finishedCommit], timeout: 3)
+        _ = try await install.value
+        let committed = try await commit.value
+        XCTAssertEqual(committed.serial, 2)
+    }
+
+    func testArchiveChecksumAndLengthMismatch() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        let signedIndex = try signed(payload(archive, serial: 1))
+        let index = try await store.acceptSignedIndex(signedIndex)
+
+        FixtureProtocol.handle = { _ in .init(body: archive + Data([0])) }
+        await assertFailure(.invalidDownload) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+        var invalid = archive
+        invalid[0] ^= 1
+        let wrongBytes = invalid
+        FixtureProtocol.handle = { _ in .init(body: wrongBytes) }
+        await assertFailure(.pluginInvalid) {
+            _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginPartDir.path).isEmpty)
+    }
+
+    func testArchiveRejectsUnsafeEntriesAndAliasesOnAvailableVolumes() async throws {
+        var volumes = [FileManager.default.temporaryDirectory]
+        if let caseSensitive = ProcessInfo.processInfo.environment["CCH_CASE_SENSITIVE_ROOT"] {
+            volumes.append(URL(fileURLWithPath: caseSensitive, isDirectory: true))
+        }
+        for volume in volumes {
+            let paths = try paths(in: volume)
+            let store = store(paths)
+            let invalid: [[TarMember]] = [
+                [.init("bin/link", type: 50)], [.init("bin/hard", type: 49)], [.init("bin/device", type: 51)],
+                [.init("../hello-http")], [.init("/hello-http")], [.init("bin//hello-http")],
+                [.init("bin/setuid", mode: 0o4755)], [.init("bin/sticky", mode: 0o1755)],
+                [.init("bin/empty/", type: 53, mode: 0o755), .init("bin/empty", type: 53, mode: 0o755)],
+                [.init("bin/hello-http")], [.init("bin/HELLO-HTTP")], [.init("BIN/readme")],
+                [.init("share/Straße/readme"), .init("share/STRASSE/hello-http")],
+                [.init("share/Å/readme"), .init("share/å/hello-http")],
+                [.init("share/A\u{030A}/hello-http")],
+                [.init("bin", data: Data([1]))], [.init("bin/hello-http/child")],
+                [.init("a/b/c/d/e/f/g/h/i")], [.init(String(repeating: "a", count: 256), paxPath: true)],
+                [.init("PaxHeader", type: 120, data: Self.pax("SCHILY.xattr.hello-http=unexpected")), .init("asset")],
+                [.init("PaxHeader", type: 120, data: Self.pax("path=../hello-http")), .init("asset")],
+                [.init("PaxHeader", type: 103, data: Self.pax("path=hello-http"))],
+            ]
+            for members in invalid {
+                let (url, _) = try makeArchive(in: paths, extra: members)
+                do {
+                    _ = try await store.addLocal(url)
+                    XCTFail("accepted tar paths \(members.map(\.path))")
+                } catch { XCTAssertEqual(error as? PluginStoreError, .pluginInvalid, "\(members.map(\.path))") }
+            }
+            let (wrongEntry, _) = try makeArchive(in: paths, manifestEntry: "BIN/hello-http")
+            await assertFailure(.pluginInvalid) { _ = try await store.addLocal(wrongEntry) }
+            let (script, _) = try makeArchive(in: paths, executable: Data("#!/bin/sh\n".utf8))
+            await assertFailure(.pluginInvalid) { _ = try await store.addLocal(script) }
+
+            let longPath = "share/" + String(repeating: "a", count: 110) + "/hello-http"
+            let (valid, _) = try makeArchive(in: paths, extra: [.init(longPath, paxPath: true)])
+            let item = try await store.addLocal(valid)
+            let published = try XCTUnwrap(paths.pluginArtifact(item.sha256))
+            try assertPublishedTree(published)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: published.appendingPathComponent(longPath).path))
+        }
+    }
+
+    func testExistingArtifactIsReverifiedAndCorruptionPreserved() async throws {
+        let paths = try paths()
+        let (url, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        _ = try PluginArtifactStore.prepareShare(in: paths)
+        let pending = paths.pluginSHA256Dir.appendingPathComponent(".publish-\(Self.digest(archive))")
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        try Data().write(to: pending.appendingPathComponent("hello-http"))
+        let first = try await store.addLocal(url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
+        try FileManager.default.removeItem(at: paths.pluginLibraryFile) // Simulate a crash before registration.
+        let reused = try await store.addLocal(url)
+        XCTAssertEqual(reused.treeSHA256, first.treeSHA256)
+
+        try FileManager.default.removeItem(at: paths.pluginLibraryFile)
+        let root = try XCTUnwrap(paths.pluginArtifact(first.sha256))
+        let resource = root.appendingPathComponent("share/doc/readme.txt")
+        XCTAssertEqual(chmod(resource.path, 0o644), 0)
+        let tampered = Data("no\n".utf8)
+        try tampered.write(to: resource)
+        XCTAssertEqual(chmod(resource.path, 0o444), 0)
+        await assertFailure(.pluginInvalid) { _ = try await store.addLocal(url) }
+        XCTAssertEqual(try Data(contentsOf: resource), tampered)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+    }
+
+    func testVMPluginShareEligibilityAndIdentity() throws {
+        let paths = try paths()
+        let id = try XCTUnwrap(AccountID(Self.pluginID))
+        try FileManager.default.createDirectory(at: paths.accountDir(id), withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: paths.disk(id))
+        _ = try VZEFIVariableStore(creatingVariableStoreAt: paths.efi(id))
+        var sockets: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets), 0)
+        defer { sockets.forEach { close($0) } }
+
+        func build(configured mode: NetworkMode, boot: NetworkMode, pending: Bool = false) throws -> VMFactory.Built {
+            let proxy = pending ? AccountConfig.Proxy.pendingBinding(for: id)
+                : .init(mode: "single", proto: "socks5", endpointLabel: "hello-http", keychainRef: AccountConfig.keychainRef(for: id))
+            let configuration = AccountConfig(id: id, displayName: "Hello HTTP", macAddress: "02:11:22:33:44:55",
+                                              cpus: 2, memoryMiB: 3072, network: mode, proxy: proxy,
+                                              machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString())
+            return try VMFactory.buildConfiguration(.init(config: configuration, paths: paths, network: boot,
+                                                           gatewayFD: boot == .hostDirect ? nil : sockets[1],
+                                                           displayPixels: CGSize(width: 1280, height: 800),
+                                                           consoleLog: paths.root.appendingPathComponent("console.log")))
+        }
+
+        let built = try build(configured: .fixedNode, boot: .fixedNode)
+        XCTAssertTrue(built.pluginDeviceAttached)
+        let pin = try XCTUnwrap(built.pluginShareRoot)
+        let devices = built.config.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }
+        let plugin = try XCTUnwrap(devices.first { $0.tag == VMFactory.pluginTag })
+        let share = try XCTUnwrap(plugin.share as? VZSingleDirectoryShare)
+        XCTAssertTrue(share.directory.isReadOnly)
+        XCTAssertEqual(share.directory.url, pin.url)
+        XCTAssertTrue(pin.isStillInPlace(in: paths))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginSHA256Dir.path).isEmpty)
+        XCTAssertFalse(try build(configured: .fixedNode, boot: .offline).pluginDeviceAttached)
+        XCTAssertFalse(try build(configured: .hostDirect, boot: .hostDirect).pluginDeviceAttached)
+        XCTAssertFalse(try build(configured: .offline, boot: .fixedNode).pluginDeviceAttached)
+        XCTAssertFalse(try build(configured: .fixedNode, boot: .fixedNode, pending: true).pluginDeviceAttached)
+
+        let moved = paths.root.appendingPathComponent("old-hello-http", isDirectory: true)
+        try FileManager.default.moveItem(at: paths.pluginSHA256Dir, to: moved)
+        try FileManager.default.createSymbolicLink(at: paths.pluginSHA256Dir, withDestinationURL: moved)
+        XCTAssertFalse(pin.isStillInPlace(in: paths))
+        XCTAssertFalse(try build(configured: .fixedNode, boot: .fixedNode).pluginDeviceAttached)
+    }
+
+    private func assertPublishedTree(_ root: URL) throws {
+        for (path, mode) in [("", 0o555), ("bin", 0o555), ("bin/hello-http", 0o555),
+                             ("plugin.json", 0o444), ("share/empty", 0o555), ("share/doc/readme.txt", 0o444)] {
+            let url = path.isEmpty ? root : root.appendingPathComponent(path)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, mode, path)
+        }
+    }
+
+    private func payload(_ archive: Data, serial: UInt64, url: String = archiveURL,
+                         issued: String = issued, expires: String = expires) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "format": "cchouse-plugin-index", "version": 1, "serial": serial,
+            "issued_at": issued, "expires_at": expires, "plugins": [[
+                "id": Self.pluginID, "name": "Hello HTTP", "version": "0.1.0", "sha256": Self.digest(archive),
+                "size": archive.count, "url": url
+            ]]
+        ], options: [.sortedKeys])
+    }
+
+    private func signed(_ data: Data, using original: Data? = nil, keyID: String? = nil,
+                        signature: (String) -> String = { $0 }) throws -> Data {
+        let rawSignature = try signingKey.signature(for: Data("cchouse-plugin-index-v1\0".utf8) + (original ?? data))
+        return try JSONSerialization.data(withJSONObject: [
+            "payload": Self.base64URL(data),
+            "signatures": [["key_id": keyID ?? String(Self.digest(signingKey.publicKey.rawRepresentation).prefix(16)),
+                            "sig": signature(Self.base64URL(rawSignature))]]
+        ])
+    }
+
+    private static func digest(_ data: Data) -> String { PluginTreeDigest.hex(SHA256.hash(data: data)) }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func noncanonicalBase64(_ value: String) -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        let last = alphabet.firstIndex(of: value.last!)!
+        return String(value.dropLast()) + String(alphabet[last + 1])
+    }
+
+    private static let elf: Data = {
+        var data = Data(repeating: 0, count: 64)
+        data.replaceSubrange(0..<7, with: [0x7f, 69, 76, 70, 2, 1, 1])
+        data[16] = 2
+        data[18] = 183
+        data[20] = 1
+        data[52] = 64
+        return data
+    }()
+
+    private func makeArchive(in paths: CCHPaths, extra: [TarMember] = [], manifestEntry: String = "bin/hello-http",
+                             executable: Data = elf) throws -> (URL, Data) {
+        let manifest = #"{"schema":0,"id":"hello-http","name":"Hello HTTP","version":"0.1.0","arch":"linux-arm64","entry":"\#(manifestEntry)","health":{"path":"/healthz"},"http":{"methods":["GET"],"path_prefixes":["/"],"response_types":["text/plain"]},"capabilities":["http"]}"#
+        var tar = Data()
+        let entries: [TarMember] = [
+            .init("plugin.json", data: Data(manifest.utf8)),
+            .init("bin/hello-http", mode: 0o755, data: executable),
+            .init("share/empty/", type: 53, mode: 0o755),
+            .init("share/doc/readme.txt", data: Data("hi\n".utf8))
+        ]
+        for entry in entries + extra {
+            if entry.paxPath {
+                tar.append(TarMember("PaxHeader", type: 120, data: Self.pax("path=\(entry.path)")).record())
+                tar.append(TarMember("asset", type: entry.type, mode: entry.mode, data: entry.data).record())
+            } else {
+                tar.append(entry.record())
+            }
+        }
+        tar.append(Data(repeating: 0, count: 1024))
+        let url = paths.root.appendingPathComponent("hello-http.tar.gz")
+        let gz = try XCTUnwrap(gzopen(url.path, "wb"))
+        let written = tar.withUnsafeBytes { gzwrite(gz, $0.baseAddress, UInt32($0.count)) }
+        XCTAssertEqual(Int(written), tar.count)
+        XCTAssertEqual(gzclose(gz), Z_OK)
+        return (url, try Data(contentsOf: url))
+    }
+
+    private static func pax(_ body: String) -> Data {
+        var length = body.utf8.count + 3
+        while length != body.utf8.count + String(length).count + 2 {
+            length = body.utf8.count + String(length).count + 2
+        }
+        return Data("\(length) \(body)\n".utf8)
+    }
+
+    private struct TarMember {
+        let path: String
+        let type: UInt8
+        let mode: Int
+        let data: Data
+        let paxPath: Bool
+
+        init(_ path: String, type: UInt8 = 48, mode: Int = 0o644, data: Data = Data(), paxPath: Bool = false) {
+            self.path = path
+            self.type = type
+            self.mode = mode
+            self.data = data
+            self.paxPath = paxPath
+        }
+
+        func record() -> Data {
+            var block = Data(repeating: 0, count: 512)
+            func write(_ value: String, at offset: Int) {
+                block.replaceSubrange(offset..<(offset + value.utf8.count), with: value.utf8)
+            }
+            write(path, at: 0)
+            write(String(format: "%07o", mode), at: 100)
+            write(String(format: "%011o", data.count), at: 124)
+            write("        ", at: 148)
+            block[156] = type
+            write("ustar\0" + "00", at: 257)
+            let sum = block.reduce(0) { $0 + Int($1) }
+            write(String(format: "%06o", sum) + "\0 ", at: 148)
+            return block + data + Data(repeating: 0, count: (512 - data.count % 512) % 512)
+        }
+    }
+
+    private final class Clock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = fixedNow
+        private var expireAfterRead = false
+        var time: Date {
+            lock.withLock {
+                let current = value
+                if expireAfterRead {
+                    expireAfterRead = false
+                    value.addTimeInterval(24 * 3600)
+                }
+                return current
+            }
+        }
+
+        func expireAfterOneRead() { lock.withLock { expireAfterRead = true } }
+    }
+
+    private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
+        struct Reply {
+            var status = 200
+            var headers: [String: String] = [:]
+            let body: Data
+        }
+
+        private static let lock = NSLock()
+        private static var handler: ((URLRequest) -> Reply)?
+        static var handle: ((URLRequest) -> Reply)? {
+            get { lock.withLock { handler } }
+            set { lock.withLock { handler = newValue } }
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+
+        override func startLoading() {
+            guard let reply = Self.handle?(request), let url = request.url,
+                  let response = HTTPURLResponse(url: url, statusCode: reply.status,
+                                                 httpVersion: "HTTP/1.1", headerFields: reply.headers)
+            else {
+                client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: reply.body)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    private func assertFailure(_ expected: PluginStoreError, file: StaticString = #filePath, line: UInt = #line,
+                               _ work: () throws -> Void) {
+        XCTAssertThrowsError(try work(), file: file, line: line) {
+            XCTAssertEqual($0 as? PluginStoreError, expected, file: file, line: line)
+        }
+    }
+
+    private func assertFailure(_ expected: PluginStoreError, file: StaticString = #filePath, line: UInt = #line,
+                               _ work: () async throws -> Void) async {
+        do {
+            try await work()
+            XCTFail("expected \(expected)", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? PluginStoreError, expected, file: file, line: line)
+        }
+    }
+}

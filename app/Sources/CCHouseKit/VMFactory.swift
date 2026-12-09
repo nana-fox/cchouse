@@ -6,6 +6,7 @@ import Virtualization
 enum VMFactory {
     static let shareTag = "cchshare"
     static let claudeCacheTag = "cchclaude"
+    static let pluginTag = "cchplugins"
     /// Read-only, empty virtiofs share present *only* in `host_direct`: the guest image's
     /// `cch-netmode` unit sees this tag and switches the NIC from the static gateway address to DHCP.
     static let natMarkerTag = "cchnat"
@@ -36,6 +37,18 @@ enum VMFactory {
         var config: VZVirtualMachineConfiguration
         var rejected: Rejected
         var namedPins: [String: PinnedFolder]
+        var pluginShareRoot: PluginArtifactStore.ShareRoot?
+        var pluginDeviceAttached: Bool { pluginShareRoot != nil }
+
+        @discardableResult
+        mutating func dropPluginShareIfMoved(in paths: CCHPaths) -> Bool {
+            guard let root = pluginShareRoot, !root.isStillInPlace(in: paths) else { return false }
+            config.directorySharingDevices.removeAll {
+                ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == VMFactory.pluginTag
+            }
+            pluginShareRoot = nil
+            return true
+        }
     }
 
     /// One share for VZ plus its pins (see `share(for:dataRoot:)`).
@@ -47,8 +60,15 @@ enum VMFactory {
     }
 
     static func make(_ i: Inputs) throws -> Built {
-        let built = try buildConfiguration(i)
-        try built.config.validate()
+        var built = try buildConfiguration(i)
+        built.dropPluginShareIfMoved(in: i.paths)
+        do {
+            try built.config.validate()
+        } catch {
+            guard built.dropPluginShareIfMoved(in: i.paths) else { throw error }
+            try built.config.validate()
+        }
+        built.dropPluginShareIfMoved(in: i.paths)
         try assertIsolation(built.config, mode: i.network)
         return built
     }
@@ -126,6 +146,16 @@ enum VMFactory {
             guestBin.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: guestBinDir, readOnly: true))
             c.directorySharingDevices.append(guestBin)
         }
+        var pluginRoot: PluginArtifactStore.ShareRoot?
+        if i.config.network == .fixedNode, i.network == .fixedNode, i.config.proxy?.isPendingBinding == false,
+           let root = try? PluginArtifactStore.prepareShare(in: i.paths) {
+            let plugins = VZVirtioFileSystemDeviceConfiguration(tag: pluginTag)
+            plugins.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: root.url, readOnly: true))
+            if root.isStillInPlace(in: i.paths) {
+                c.directorySharingDevices.append(plugins)
+                pluginRoot = root
+            }
+        }
         if i.network == .hostDirect {
             let marker = i.paths.accountDir(id).appendingPathComponent(natMarkerDirectoryName, isDirectory: true)
             try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o500])
@@ -144,7 +174,7 @@ enum VMFactory {
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
-        return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins)
+        return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins, pluginShareRoot: pluginRoot)
     }
 
     /// Defense in depth: exactly one NIC, no console devices. `fixed_node` / `offline` must have the
