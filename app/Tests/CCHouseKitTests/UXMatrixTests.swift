@@ -141,13 +141,15 @@ final class UXMatrixTests: XCTestCase {
         """
         for row in rows {
             let spec = row.spec
-            let columns = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—", row.phase, bit(row.willRestart),
-                           bit(row.hasExitText), spec.title, bit(spec.showModePicker),
-                           spec.warning ?? "—", spec.duplicateNote ?? "—", row.latencyMs.map(String.init) ?? "—",
-                           spec.latencyNote ?? "—", spec.getNodeLinkTitle ?? "—",
-                           spec.checkTitle ?? "—", spec.applyTitle ?? "—",
-                           spec.secondaryTitle ?? "—", spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
-            markdown += "| " + columns.joined(separator: " | ") + " |\n"
+            let inputs: [String] = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—",
+                                    row.phase, bit(row.willRestart), bit(row.hasExitText)]
+            let latency = row.latencyMs.map { String($0) } ?? "—"
+            let labels: [String] = [spec.title, bit(spec.showModePicker), spec.warning ?? "—",
+                                    spec.duplicateNote ?? "—", latency, spec.latencyNote ?? "—"]
+            let actions: [String] = [spec.getNodeLinkTitle ?? "—", spec.checkTitle ?? "—",
+                                     spec.applyTitle ?? "—", spec.secondaryTitle ?? "—",
+                                     spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
+            markdown += "| " + (inputs + labels + actions).joined(separator: " | ") + " |\n"
         }
         try assertGolden("node-sheet.md", markdown)
     }
