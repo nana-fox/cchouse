@@ -146,9 +146,486 @@
 "显示口令" = "Show passphrase";
 "隐藏口令" = "Hide passphrase";
 
-"独立代理" = "Fixed proxy";
+"独立代理" = "Dedicated proxy";
 "绑定代理" = "Bind proxy";
 "待绑定代理" = "Proxy required";
 "更换代理" = "Change proxy";
-"绑定独立代理" = "Bind a fixed proxy";
+"绑定独立代理" = "Bind a dedicated proxy";
 "清除未完成的下载" = "Discard partial download";
+
+"只通过你的代理上网，代理断开就暂停联网。" = "Use only your proxy. Networking pauses if it disconnects.";
+
+"直接用这台 Mac 的网络，多个账号共用同一 IP。" = "Use this Mac’s network. Accounts share the same public IP.";
+
+"不联网，之后可随时绑定代理。" = "No network access. You can bind a proxy later.";
+
+"绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。" = "After binding, this account uses only the proxy. If it disconnects, networking pauses. You cannot switch back to the Mac network.";
+
+"绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。" = "After binding, this account uses only the proxy. If it disconnects, networking pauses. You cannot switch back to offline mode or the Mac network.";
+
+"代理链接" = "Proxy link";
+
+"获取独享代理" = "Get a dedicated proxy";
+
+"粘贴代理链接，或 IP:端口:用户名:密码" = "Paste a proxy link or IP:port:username:password";
+
+"在浏览器中打开 cchouse.app/cloud" = "Open cchouse.app/cloud in your browser";
+
+"高级：经中转连接" = "Advanced: Connect via relay";
+
+"高级：经中转连接（已启用）" = "Advanced: Connect via relay (enabled)";
+
+"中转代理" = "Relay proxy";
+
+"粘贴中转代理链接（如 vless://、trojan://）" = "Paste a relay proxy link (vless://, trojan://)";
+
+"连接顺序：本机 → 中转代理 → 代理链接（最终 IP）" = "Connection order: Mac → relay → exit proxy (public IP)";
+
+"清空" = "Clear";
+
+"按 SOCKS5 填入" = "Use SOCKS5";
+
+"按 HTTP 填入" = "Use HTTP";
+
+"显示" = "Show";
+
+"隐藏" = "Hide";
+
+"连接代理" = "Connect to proxy";
+
+"IP 固定" = "Fixed exit IP";
+
+"域名解析" = "DNS resolution";
+
+"等待" = "Waiting";
+
+"未执行" = "Not run";
+
+"请粘贴代理链接" = "Paste a proxy link";
+
+"缺少服务器地址" = "Missing server address";
+
+"端口无效" = "Invalid port";
+
+"请粘贴有效的代理链接" = "Paste a valid proxy link";
+
+"这是订阅或网页地址，不能直接使用。请在代理软件里复制单条代理链接（vless://、trojan://、ss://、socks5://）。" = "This is a subscription or web URL. Copy a single proxy link from your proxy app (vless://, trojan://, ss:// or socks5://).";
+
+"一次只能粘贴一条代理链接" = "Paste one proxy link at a time";
+
+"这是代理软件的订阅导入链接。请在代理软件里复制单条代理链接。" = "This imports a subscription into a proxy app. Copy a single proxy link from that app instead.";
+
+"这是订阅内容，请只复制其中一条代理链接。" = "This is a subscription. Copy just one proxy link from it.";
+
+"缺少检测组件" = "Missing proxy-check component";
+
+"检测组件启动超时" = "Proxy-check component timed out";
+
+"检测组件启动失败" = "Proxy-check component failed to start";
+
+"IP 不固定" = "Exit IP is not fixed";
+
+"IP 不可用" = "Exit IP is unavailable";
+
+"运行环境保存在这台 Mac 上，之后添加账号时可以复用。" = "This Mac keeps the runtime so future accounts can reuse it.";
+"已保留下载断点" = "Saved partial download";
+"没有可续传的断点" = "No partial download to resume";
+"继续下载会沿用已保存的文件片段。清除未完成的下载只会清除未完成的部分。" = "Resume to reuse the saved files. Discarding a partial download clears only unfinished files.";
+"重新下载会先检查本机缓存，已校验的组件可以直接使用。" = "Downloading again checks the local cache first and reuses verified components.";
+"运行环境包含" = "Inside the runtime";
+"Linux 系统" = "Linux system";
+"运行独立账号环境" = "Runs each environment";
+"内置浏览器" = "Browser";
+"使用 Claude 网页" = "Opens Claude web";
+"在终端中工作" = "Works in the terminal";
+"查看使用说明" = "Read the quick guide";
+"返回上一步" = "Back to review";
+"设置步骤" = "Setup steps";
+"了解产品" = "Welcome";
+"环境设置" = "Configure";
+"完成设置" = "Finish setup";
+"准备运行环境" = "Prepare runtime";
+"可以先打开网页对话，也可以进入终端写代码。" = "Open the web app to chat, or use the terminal to code.";
+"打开 Claude 网页" = "Open Claude web";
+"打开终端" = "Open terminal";
+"在隔离浏览器中对话" = "Chat in the isolated browser";
+"在这个环境中使用 Claude Code" = "Use Claude Code in this environment";
+"Claude 登录状态" = "Claude sign-in";
+"网页版和 Claude Code 分别授权。" = "Web and Claude Code have separate sign-ins.";
+"网络出口" = "Network egress";
+"环境" = "Environment";
+"与 Mac 共用出口 IP" = "Shares the Mac’s public IP";
+"当前环境无法联网" = "No internet connection";
+"节点失联时暂停联网" = "Losing the proxy pauses networking";
+"Mac 同路径" = "Same path as Mac";
+"选择要交给这个环境的项目" = "Choose a project for this environment";
+"我的环境" = "My environments";
+"新建环境" = "New environment";
+"本机 · 独立账号环境" = "On this Mac · isolated environments";
+" · 已关机" = " · Stopped";
+"账号环境" = "Environment";
+"跟随系统" = "System default";
+"语言" = "Language";
+"已取消导出" = "Export cancelled";
+"需重绑代理" = "Proxy must be rebound";
+"恢复为本机网络（多个账号共用这台 Mac 的 IP；不勾选则先离线恢复）" = "Restore using the Mac network (accounts share this Mac’s public IP). Leave unchecked to restore offline.";
+"选择" = "Choose";
+"备份代理" = "Backup proxy";
+"无法检测代理" = "Cannot check proxy";
+"失败" = "Failed";
+"代理配置无法检测" = "This proxy configuration cannot be checked";
+"已取消恢复" = "Restore cancelled";
+"约 140 MB" = "About 140 MB";
+"重置" = "Reset";
+"删除" = "Delete";
+"仍然添加" = "Add anyway";
+"会结束正在运行的任务。" = "This will end the tasks running in this environment.";
+"将清空账号内文件与登录，代理与共享文件夹保留。" = "Files and sign-ins inside this environment will be erased. The proxy and shared folders will be kept.";
+"先导出备份…" = "Export a backup first…";
+"不可恢复。Mac 上的文件不受影响。" = "This cannot be undone. Files on your Mac are unaffected.";
+"操作失败" = "Operation failed";
+"共享敏感目录？" = "Share a sensitive folder?";
+"需要恢复账号" = "Account recovery required";
+"欢迎使用 cchouse" = "Welcome to cchouse";
+"给每个 Claude 账号一个独立空间" = "A separate space for every Claude account";
+"一个「环境」就是你 Mac 上的独立工作空间，有自己的浏览器和终端。工作号和个人号可以分别登录，切换时各自保留登录状态。" = "An environment is a separate workspace on your Mac with its own browser and terminal. Sign in to work and personal accounts separately and keep each session when switching.";
+"个人" = "Personal";
+"第一次使用怎么开始？" = "How do I get started?";
+"运行环境已经准备好。给环境起名并选择联网方式，即可创建第一个环境。" = "The runtime is ready. Name your first environment and choose how it connects to the internet.";
+"先给环境起名，再选择联网方式。首次使用需要下载 Linux 系统、内置浏览器和 Claude Code，以后添加账号可以复用这些组件。最后一步会显示下载大小，由你决定何时开始。" = "Name an environment and choose its network. The first setup downloads Linux, the browser and Claude Code; future accounts reuse them. Review the download size in the last step and start when you are ready.";
+"预览示例工作区" = "Preview a sample workspace";
+"从备份恢复" = "Restore from backup";
+"设置第一个环境" = "Set up your first environment";
+"继续设置" = "Continue setup";
+"运行环境已准备好，设置后即可创建，无需重新下载。" = "The runtime is ready. Finish setup to create an environment without downloading it again.";
+"选择网络方式后，还可以在下载前核对设置。" = "Choose a network, then review your settings before downloading.";
+"与这台 Mac 共用出口 IP。" = "Shares this Mac’s public IP.";
+"核对设置" = "Review settings";
+"重新设置" = "Change settings";
+"核对环境设置" = "Review environment settings";
+"核对运行环境" = "Review runtime setup";
+"运行环境已经就绪，确认后即可继续。" = "The runtime is ready. Confirm to continue.";
+"Linux 系统、内置浏览器和 Claude Code 只需在这台 Mac 上准备一次。下载支持暂停和继续。" = "Linux, the browser and Claude Code only need to be prepared once on this Mac. You can pause and resume downloads.";
+"完成后" = "When ready";
+"从备份恢复为新环境" = "Restore a backup as a new environment";
+"环境名称" = "Environment name";
+"联网方式" = "Network";
+"已就绪，无需重新下载" = "Ready; no download needed";
+"预计下载" = "Estimated download";
+"组件清单不可用" = "Component list unavailable";
+"正在读取组件清单…" = "Loading component list…";
+"稍后设置" = "Set up later";
+"稍后下载" = "Download later";
+"选择备份" = "Choose a backup";
+"创建环境" = "Create environment";
+"开始下载" = "Start download";
+"语言 / Language" = "Language";
+"名称最多 40 个字" = "Use 40 characters or fewer.";
+"已更换代理" = "Proxy changed";
+"已绑定代理" = "Proxy bound";
+"已创建" = "Created";
+"使用说明" = "Quick guide";
+"在浏览器中打开 cchouse.app" = "Open cchouse.app in your browser";
+"未安装" = "Not installed";
+"正在计算…" = "Calculating…";
+" · 有新版运行环境" = " · Runtime update available";
+"正在检查…" = "Checking…";
+"检查次数用完" = "Update check limit reached";
+"未下载" = "Not downloaded";
+"检查更新" = "Check for updates";
+"检查" = "Check";
+"发布页" = "Releases";
+"磁盘占用" = "Disk usage";
+"下载缓存" = "Download cache";
+"终端命令 cch" = "cch terminal command";
+"仅在 cchouse.app 中可安装" = "Install from cchouse.app";
+"不可用" = "Unavailable";
+"启用" = "Enable";
+"需修复" = "Repair required";
+"修复" = "Repair";
+"已被其他程序占用" = "Used by another application";
+"已安装" = "Installed";
+"移除" = "Remove";
+"找不到 cch？加入 ~/.zprofile：" = "cch not found? Add this to ~/.zprofile:";
+"复制" = "Copy";
+"管理员安装" = "Install for all users";
+"新账号的配置" = "New account configuration";
+"仅影响新账号" = "Applies to new accounts only";
+"未响应" = "Not responding";
+"正在重置…" = "Resetting…";
+"代理已断开，" = "Proxy disconnected; ";
+"请在下方完成授权" = "Complete authorization below";
+"等待浏览器授权…" = "Waiting for browser authorization…";
+"去授权" = "Authorize";
+"示例工作区" = "Sample workspace";
+"返回设置助理" = "Back to setup";
+"在「工作」环境里试用浏览器、终端和项目文件夹。示例在本地运行，无需下载或登录。" = "Try the browser, terminal and project folders in the Work environment. This sample runs locally without downloads or sign-in.";
+"独立账号环境" = "Isolated account environment";
+"查看项目简报" = "View project brief";
+"浏览项目文件" = "Browse project files";
+"示例对话 · 发布计划" = "Sample conversation · Release plan";
+"帮我整理一份发布清单。" = "Help me prepare a release checklist.";
+"先确认发布范围，再完成测试，最后整理更新说明。可以在 checklist.md 中逐项勾选。" = "Confirm the scope, finish testing, then prepare release notes. Track each step in checklist.md.";
+"查看示例对话" = "View sample conversation";
+"终端 · 工作" = "Terminal · Work";
+"运行示例命令 ls" = "Run sample command ls";
+"正在关机…" = "Shutting down…";
+"运行环境未就绪" = "Runtime not ready";
+"运行环境准备中" = "Preparing runtime";
+"复制命令" = "Copy command";
+"备份中的代理不可用，恢复后需重新绑定。" = "The backup proxy is unavailable. Bind a new proxy after restoring.";
+"备份包含代理连接信息，并使用此口令加密。" = "The backup includes proxy credentials encrypted with this passphrase.";
+"账号正在关机，请稍候。" = "The environment is shutting down. Please wait.";
+"绑定代理后可登录" = "Bind a proxy to sign in";
+"Claude Code 账号" = "Claude Code account";
+"多开不串号" = "Separate accounts";
+"网络怎么选" = "Choose a network";
+"怎么开始用" = "Get started";
+"完整说明" = "Full documentation";
+"从备份恢复…" = "Restore from backup…";
+"多个 Claude 账号，同时在线不串号" = "Use multiple Claude accounts without mixing sessions";
+"每个账号都有自己的浏览器、终端和登录状态，互不影响。" = "Each account has its own browser, terminal and sign-in state.";
+"独立登录" = "Separate sign-ins";
+"各自保存网页与终端登录状态，随时切换不用退出重登。" = "Web and terminal sign-ins are saved separately. Switch accounts without signing out.";
+"独立网络" = "Separate networks";
+"各用各的代理 IP；代理一旦断开就自动暂停联网，不漏本机 IP。" = "Each account uses its own proxy IP. If the proxy disconnects, networking pauses without exposing your Mac’s IP.";
+"文件隔离" = "File isolation";
+"只能访问你添加的项目文件夹，碰不到电脑里的其他私人文件。" = "An environment can access only the project folders you add, not other private files on your Mac.";
+"选一种联网方式" = "Choose how to connect";
+"新建账号时，按你手头的情况选择即可：" = "Choose the network that suits your new account:";
+"推荐" = "Recommended";
+"每个账号走你自己的代理，IP 互相独立。代理断开时自动暂停联网，不会改用本机网络。" = "Each account uses your own proxy with a separate IP. Networking pauses if it disconnects; it never switches to the Mac network.";
+"免设置" = "No setup";
+"不用任何代理设置，直接用这台 Mac 的网络。多个账号会共用同一个 IP。" = "Use this Mac’s network without configuring a proxy. Accounts share the same public IP.";
+"也可以先选「离线」，以后再随时绑定代理。" = "You can also start offline and bind a proxy later.";
+"建好后这样用" = "Use your new environment";
+"账号创建后会自动启动，网页对话和终端写代码都能直接开始：" = "New accounts start automatically. You can chat on the web or code in the terminal:";
+"在顶部「浏览器」页直接登录 claude.ai 对话。" = "Open the Browser tab and sign in to claude.ai to chat.";
+"在「概览」添加项目文件夹，切到「终端」输入 claude。" = "Add a project folder in Overview, then open Terminal and run claude.";
+"外部终端" = "External terminal";
+"可选在偏好设置（⌘,）启用终端命令，在项目目录直接运行 cch claude。" = "Optionally enable the terminal command in Settings (⌘,). Run cch claude from a project folder.";
+"同路径" = "Same path";
+"复制路径" = "Copy path";
+"正在检测代理" = "Checking proxy";
+"绑定代理后即可启动" = "Bind a proxy to start";
+"备份恢复未完成，登录态可能缺失。可删除此账号后重新恢复。" = "The restore did not finish and sign-in data may be missing. Delete this account and restore the backup again.";
+"下载失败" = "Download failed";
+"Claude Code 未下载" = "Claude Code not downloaded";
+"刚刚" = "Just now";
+"刚刚更新" = "Updated just now";
+"5 小时额度" = "5-hour usage";
+"7 天额度" = "7-day usage";
+"检测正常" = "Proxy check passed";
+"在账号环境内使用与 Mac 相同的绝对路径（支持 Git worktree）" = "Use the same absolute paths inside the environment as on your Mac (supports Git worktrees)";
+"已不存在" = "No longer exists";
+"同路径未就绪" = "Same path not ready";
+"点击页面后可粘贴" = "Click the page to enable paste";
+"剪贴板同步" = "Clipboard sync";
+"自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认" = "Plain text syncs automatically. Pasting images with Ctrl-V in an external terminal requires confirmation.";
+"中文输入" = "Chinese input";
+"页面内可直接输入中文；⌘⇧I 可打开独立输入条" = "Type Chinese directly in the page, or press ⌘⇧I to open the input bar";
+"输入后回车" = "Type and press Enter";
+"关闭 (Esc)" = "Close (Esc)";
+"关闭输入条" = "Close input bar";
+"首次运行 Claude Code 时，在终端按回车接受默认主题，再选择已有的 Claude 订阅账号登录，等待内置浏览器自动打开即可。" = "On the first Claude Code run, press Enter to accept the default theme, choose your existing Claude subscription and wait for the built-in browser to open.";
+"已就绪 · 未联网" = "Ready · Offline";
+"默认" = "Default";
+"已复制" = "Copied";
+"复制错误信息" = "Copy error details";
+"同路径设置已更新；已打开的终端会话请重新 cd 或重开会话" = "Same-path setting updated. Run cd again or reopen any terminal sessions that are already open.";
+"共享文件夹已更新；已打开的终端会话请重新 cd 或重开会话" = "Shared folders updated. Run cd again or reopen any terminal sessions that are already open.";
+"已有同名账号「%@」，换一个名称吧" = "An account named “%@” already exists. Choose another name.";
+"中转代理：%@" = "Relay proxy: %@";
+"找不到服务器 %@" = "Cannot find server %@";
+"保存失败：%@" = "Could not save: %@";
+"已创建，但启动失败：%@" = "Account created, but startup failed: %@";
+"绑定代理失败：%@" = "Could not bind proxy: %@";
+"正在创建「%@」" = "Creating “%@”…";
+"%@ 已就绪" = "%@ is ready";
+"暂无文件夹（原备份含：%@，可按需重新添加）" = "No folders added (the backup included %@; add them again as needed)";
+"已复制 %@" = "Copied %@";
+"+%@ 外部会话" = "+%@ external sessions";
+" · 重试中（%@）" = " · Retrying (%@)";
+"关机「%@」？" = "Shut down “%@”?";
+"重置 %@？" = "Reset %@?";
+"删除 %@？" = "Delete %@?";
+"版本 %@ · 下载缓存 %@%@" = "Version %@ · Download cache %@%@";
+"新版本 %@" = "New version %@";
+"%@ · 已是最新" = "%@ · Up to date";
+"%@ 秒" = "%@ seconds";
+"%@ 分钟" = "%@ minutes";
+"检查受限，请约 %@后再试" = "Update checks are limited. Try again in about %@.";
+"当前 %@" = "Current: %@";
+"%@ %@ 核 / %@ GB" = "%@ %@ cores / %@ GB";
+"%@：%@ 核 CPU，%@ GB 内存" = "%@: %@ CPU cores, %@ GB memory";
+"口令至少需要 %@ 个字符" = "Use at least %@ characters";
+"账号：%@（%@）" = "Account: %@ (%@)";
+"至少 %@ 个字符" = "At least %@ characters";
+"%@ 已恢复" = "%@ restored";
+"账号 ID：%@" = "Account ID: %@";
+"当前运行环境的 Chromium（%@）低于备份来源（%@），禁止降级导入浏览器配置。" = "This runtime’s Chromium version (%@) is older than the backup’s (%@). Browser data cannot be imported into an older version.";
+"原共享项目文件夹：%@（恢复后可按需重新添加）" = "Original shared folders: %@ (add them again after restoring as needed)";
+"%@ · 检测中…" = "%@ · Checking…";
+"%@未通过" = "%@ failed";
+"检测失败：%@" = "Proxy check failed: %@";
+"备份于 %@ · cchouse %@" = "Backed up %@ · cchouse %@";
+"%@ · 已关机" = "%@ · Stopped";
+"与「%@」IP 相同" = "Same exit IP as “%@”";
+"延迟较高（%@ms），运行中易触发断线保护；经中转连接时建议换用更近的中转代理。" = "High latency (%@ ms) may trigger disconnect protection. If using a relay, try one closer to you.";
+"账号列表无法读取：%@" = "Cannot read the account list: %@";
+"cchouse 无法使用这个数据目录，本次操作未保存：%@" = "cchouse cannot use this data directory. This operation was not saved: %@";
+"Claude Code 已就绪（%@），所有账号共用" = "Claude Code is ready (%@) and shared by all accounts";
+"Claude Code 已更新到 %@" = "Claude Code updated to %@";
+"Claude Code 已是最新（%@）" = "Claude Code is up to date (%@)";
+"已安装 cch → %@" = "Installed cch → %@";
+"%@ 已关机" = "%@ shut down";
+"正在重启 %@…" = "Restarting %@…";
+"重启失败：%@" = "Could not restart: %@";
+"%@ 已重启" = "%@ restarted";
+"已将 %@ 设为默认账号（cch claude）" = "%@ is now the default account for cch claude";
+"设为默认账号失败：%@" = "Could not set the default account: %@";
+"删除失败：%@" = "Could not delete: %@";
+"已删除 %@" = "Deleted %@";
+"重置失败：%@" = "Could not reset: %@";
+"%@ 已重置" = "%@ reset";
+"已重置，启动失败：%@" = "Reset completed, but startup failed: %@";
+"添加到 %@" = "Add to %@";
+"已添加 %@" = "Added %@";
+"添加失败：%@" = "Could not add folder: %@";
+"已移除 %@" = "Removed %@";
+"撤销失败：%@" = "Could not undo: %@";
+"%@ 的登录等待已超时，可在终端重新运行 claude 登录" = "Sign-in timed out for %@. Run claude again in the terminal to sign in.";
+"%@ 已登录" = "%@ signed in";
+"输入失败：%@" = "Could not send input: %@";
+"%@\n\n数据目录：%@" = "%@\n\nData directory: %@";
+"正在安全关闭 %@ 个账号环境…" = "Safely shutting down %@ environments…";
+"%@ 个账号在线" = "%@ accounts online";
+"导出诊断包失败：%@" = "Could not export diagnostics: %@";
+"检查失败：%@" = "Update check failed: %@";
+"GitHub 返回 HTTP %@" = "GitHub returned HTTP %@";
+"进程已退出（%@）" = "Process exited (%@)";
+"「%@」未通过：%@" = "“%@” failed: %@";
+"详细原因：%@" = "Details: %@";
+"每次测出的 IP 都不同（%@），这是轮换 IP 的代理。请换用固定 IP 的代理。" = "The exit IP changes between checks (%@). This proxy rotates IPs. Use a proxy with a fixed IP.";
+"测出的 IP %@ 不是公网地址，通常是本机代理软件开了 fake-ip。请关闭 fake-ip，或换用远程代理。" = "The reported IP %@ is not public. This is often caused by fake-IP mode in a local proxy app. Disable fake-IP mode or use a remote proxy.";
+"%@ 分钟前" = "%@ minutes ago";
+"%@ 分钟后重置" = "Resets in %@ minutes";
+"%@ 小时 %@ 分后重置" = "Resets in %@ hours %@ minutes";
+"昨天 %@" = "Yesterday %@";
+"%@月%@日 %@:%@ 重置" = "Resets %@/%@ at %@:%@";
+"%@月%@日 %@:%@" = "%@/%@ %@:%@";
+"已重置" = "Reset";
+"轻量" = "Light";
+"标准" = "Standard";
+"性能" = "Performance";
+"暂无账号" = "No accounts yet";
+"打开 cchouse" = "Open cchouse";
+"在线" = "Online";
+"将剪贴板图片粘贴到「%@」？" = "Paste the clipboard image into “%@”?";
+"仅将当前剪贴板中的图片发送到该隔离账号环境，不会同步到其他账号。" = "Only the current clipboard image will be sent to this isolated account environment. It will not be synced to other accounts.";
+"本次会话不再询问" = "Allow for this session";
+"导出诊断包" = "Export diagnostics";
+"零凭据、已脱敏：不含代理链接与密钥、真实公网 IP、邮箱和个人路径。可附到 GitHub Issue。" = "Redacted and credential-free: excludes proxy links and keys, real public IPs, email addresses and personal paths. Safe to attach to a GitHub issue.";
+"诊断包已导出" = "Diagnostics exported";
+"请先停止所有账号，再准备运行环境" = "Stop all accounts before preparing the runtime";
+"请先停止所有账号，再更新运行环境" = "Stop all accounts before updating the runtime";
+"只有从 cchouse.app 运行时才能安装 cch" = "Run cchouse.app to install cch";
+"已移除 cch 命令行工具" = "cch terminal command removed";
+"已在列表中" = "Already in the list";
+"已撤销" = "Undone";
+"移除失败" = "Could not remove folder";
+"剪贴板内容编码后超过 1 MiB，未同步到账号环境" = "The encoded clipboard content exceeds 1 MiB and was not synced to the environment";
+"如有任务在运行，请先结束，再输入 claude 登录" = "Finish any running task, then run claude to sign in";
+"已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试" = "Sign-in cancelled. If the terminal is still waiting for an authorization code, press Ctrl+C and run claude again.";
+"已取消本次登录授权，可在终端重新运行 claude 发起登录" = "Authorization cancelled. Run claude again in the terminal to sign in.";
+"会话已结束，按回车重新连接" = "Session ended. Press Enter to reconnect.";
+"连接失败：%@" = "Connection failed: %@";
+"正在连接…" = "Connecting…";
+"无法连接终端服务：%@" = "Cannot connect to the terminal service: %@";
+"%@，按回车重新连接" = "%@. Press Enter to reconnect.";
+"会话已结束" = "Session ended";
+"无法使用数据目录" = "Cannot use data directory";
+
+"退出" = "Quit";
+
+"账号环境可读写所选文件夹。" = "The account environment can read and write the selected folder.";
+
+"此目录含旧版或未知数据，请移走后重新打开。\n%@" = "This directory contains old or unrecognized data. Move it aside, then reopen cchouse.\n%@";
+
+"数据目录「%@」的布局版本是「%@」，当前 cchouse 只认识版本 %@。请使用匹配版本的 cchouse，或先备份移走该目录。" = "The data directory “%@” uses layout version “%@”. This cchouse supports version %@ only. Use the matching cchouse version, or back up and move this directory aside first.";
+
+"数据目录「%@」不是文件夹，cchouse 无法启动。" = "The data directory “%@” is not a folder. cchouse cannot start.";
+
+"无法检查数据目录「%@」：%@" = "Cannot inspect data directory “%@”: %@";
+
+"这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有代理密钥），任何情况下都不能共享给账号环境。" = "This is the cchouse data directory, a child of it or a parent containing it. It holds proxy credentials and can never be shared with an account environment.";
+
+"将可读写整个家目录，含密钥与浏览器数据。" = "The environment will be able to read and write your entire home folder, including keys and browser data.";
+
+"「%@」存放密钥或凭据，共享后账号环境可直接读取。确定要共享吗？" = "“%@” contains keys or credentials. Sharing it allows the account environment to read them directly. Share this folder?";
+
+"不能共享系统根目录。" = "The system root directory cannot be shared.";
+
+"启动失败：%@" = "Startup failed: %@";
+
+"恢复失败：%@" = "Restore failed: %@";
+
+"导出失败：%@" = "Export failed: %@";
+
+"连接代理失败" = "Could not connect to proxy";
+
+"TLS/REALITY 握手失败" = "TLS/REALITY handshake failed";
+
+"代理用户名或密码错误" = "Incorrect proxy username or password";
+
+"无法经代理解析域名" = "Cannot resolve domain names through the proxy";
+
+"域名解析被改写（fake-ip）" = "DNS response was rewritten (fake-IP)";
+
+"出口 IP 查询失败" = "Could not check exit IP";
+
+"代理参数不受支持" = "Unsupported proxy parameters";
+
+"检测失败" = "Proxy check failed";
+
+"请确认代理地址和端口可连接；经中转连接时，中转代理也要可用。" = "Check that the proxy address and port are reachable. If using a relay, the relay must also be available.";
+
+"请核对 VLESS REALITY 的 pbk / sni / sid / flow 是否与服务端一致，或代理是否被拦截。" = "Check that the VLESS REALITY pbk, sni, sid and flow match the server, and that the proxy is not blocked.";
+
+"请核对代理的用户名、密码或 UUID。" = "Check the proxy username, password or UUID.";
+
+"经代理的 TCP 域名解析（53 / 443 端口）未通过，请确认代理支持 TCP 转发并能返回有效解析结果。" = "TCP DNS checks through the proxy (ports 53 / 443) failed. Check that it supports TCP forwarding and returns valid DNS responses.";
+
+"若连接的是本机 Clash / Surge 等代理软件端口，请关闭其 fake-ip，或换用远程代理。" = "If connecting to a local Clash or Surge proxy, disable fake-IP mode or use a remote proxy.";
+
+"正在准备账号环境…" = "Preparing account environment…";
+
+"正在暂停内置浏览器以保证数据一致性…" = "Pausing the built-in browser to keep data consistent…";
+
+"正在读取 Claude 与浏览器登录态…" = "Reading Claude and browser sign-in data…";
+
+"正在恢复内置浏览器…" = "Resuming the built-in browser…";
+
+"正在关闭临时离线环境…" = "Shutting down the temporary offline environment…";
+
+"正在创建隔离账号磁盘…" = "Creating the isolated account disk…";
+
+"正在离线启动新账号环境…" = "Starting the new account environment offline…";
+
+"正在写入登录态并校验完整性…" = "Writing sign-in data and verifying integrity…";
+
+"已共享 %@ → %@（来自终端）" = "Shared %@ → %@ (from terminal)";
+
+"代理已断开，已暂停联网" = "Proxy disconnected; networking paused";
+
+"新建账号（⌘N）" = "New account (⌘N)";
+
+"cchouse 正在退出" = "cchouse is quitting";
+
+"正在准备运行环境，完成后可新建" = "Preparing the runtime. Create an account when it finishes.";
+
+"正在下载 Claude Code，完成后可新建" = "Downloading Claude Code. Create an account when it finishes.";
+
+"运行环境未就绪，完成准备后可新建" = "Prepare the runtime before creating an account.";
+
+"Claude Code 未下载，完成准备后可新建" = "Download Claude Code before creating an account.";

@@ -436,6 +436,7 @@ extension ButtonStyle where Self == CCLinkButtonStyle {
 
 /// `.note-box` (red / amber / neutral) with the design's leading icon (warn for amber, lock for neutral).
 struct NoteBox: View {
+    @EnvironmentObject private var model: AppModel
     enum Tone { case red, amber, neutral }
     var tone: Tone
     var text: String
@@ -458,7 +459,7 @@ struct NoteBox: View {
             case .neutral: Image(systemName: "lock").font(.system(size: 11.5, weight: .medium)).padding(.top, 2)
             case .red: EmptyView()
             }
-            Group { if let attributed { Text(attributed) } else { Text(text) } }
+            Group { if let attributed { Text(attributed) } else { Text(model.interfaceText(text)) } }
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -483,8 +484,9 @@ struct WarnIcon: View {
 
 /// `.default-pill` 「默认」 in the sidebar row.
 struct DefaultPill: View {
+    @EnvironmentObject private var model: AppModel
     var body: some View {
-        Text("默认")
+        Text(model.interfaceText("默认"))
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(Palette.accent)
             .padding(.horizontal, 5.5)
@@ -496,12 +498,13 @@ struct DefaultPill: View {
 
 /// Red error bar: the full message on as many lines as it needs, selectable, with a copy button.
 struct ErrorNote: View {
+    @EnvironmentObject private var model: AppModel
     var text: String
     @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(text)
+            Text(model.interfaceText(text))
                 .font(.system(size: 12.5))
                 .foregroundStyle(Palette.dangerText)
                 .textSelection(.enabled)
@@ -509,7 +512,7 @@ struct ErrorNote: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack {
                 Spacer()
-                Button(copied ? "已复制" : "复制错误信息") {
+                Button(model.interfaceText(copied ? "已复制" : "复制错误信息")) {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(text, forType: .string)

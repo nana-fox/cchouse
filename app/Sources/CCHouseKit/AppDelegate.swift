@@ -104,6 +104,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .sink { [weak self] _ in
                 guard let self else { return }
                 NSApp.mainMenu = self.buildMainMenu()
+                self.refreshStatusItem()
             }.store(in: &cancellables)
         model.anyChange
             .throttle(for: .milliseconds(200), scheduler: RunLoop.main, latest: true)
@@ -124,14 +125,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "无法使用数据目录"
+        alert.messageText = InterfaceTranslation.current("无法使用数据目录")
         if let refusal = error as? DataLayout.Refusal {
-            alert.informativeText = refusal.description
+            alert.informativeText = InterfaceTranslation.layoutRefusal(refusal, localize: InterfaceTranslation.current)
         } else {
-            alert.informativeText = "\(error)\n\n数据目录：\(paths.root.path)"
+            alert.informativeText = InterfaceTranslation.currentFormat("%@\n\n数据目录：%@", arguments: [String(describing: (error)), String(describing: (paths.root.path))])
         }
-        alert.addButton(withTitle: "退出")
-        alert.addButton(withTitle: "在访达中显示")
+        alert.addButton(withTitle: InterfaceTranslation.current("退出"))
+        alert.addButton(withTitle: InterfaceTranslation.current("在访达中显示"))
         // Nothing is read or written here: revealing the folder only lets the user back it up / move it.
         if alert.runModal() == .alertSecondButtonReturn {
             NSWorkspace.shared.activateFileViewerSelecting([paths.root])
@@ -208,7 +209,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         p.backgroundColor = .clear
         p.isOpaque = false
         p.hasShadow = true
-        p.contentView = NSHostingView(rootView: QuitHUDView(text: "正在安全关闭 \(running) 个账号环境…"))
+        p.contentView = NSHostingView(rootView: QuitHUDView(text: model.interfaceFormat("正在安全关闭 %@ 个账号环境…", arguments: [String(describing: (running))])))
         if let w = window, w.isVisible {
             p.setFrameOrigin(NSPoint(x: w.frame.midX - 150, y: w.frame.midY - 32))
         } else {
@@ -413,10 +414,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let button = statusItem?.button, let model else { return }
         let text: String, color: NSColor
         if let d = model.firstDisconnected {
-            text = "\(d.config.displayName) \(AccountPhase.pausedDisconnected.label)"; color = Palette.redNS
+            text = d.config.displayName + " " + model.interfaceText(AccountPhase.pausedDisconnected.label); color = Palette.redNS
         } else {
             let n = model.onlineCount
-            text = "\(n) 个账号在线"; color = n > 0 ? Palette.greenNS : Palette.grayNS
+            text = model.interfaceFormat("%@ 个账号在线", arguments: [String(n)]); color = n > 0 ? Palette.greenNS : Palette.grayNS
         }
         let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 9)])
         s.append(NSAttributedString(string: Self.statusTitle(text, dev: Self.isDevBuild()),
@@ -428,7 +429,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         if model.runtimes.isEmpty {
-            let none = NSMenuItem(title: "暂无账号", action: nil, keyEquivalent: "")
+            let none = NSMenuItem(title: InterfaceTranslation.current("暂无账号"), action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
         }
@@ -443,16 +444,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let detail = rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (rt.phase == .stopped ? "已关机"
                 : (rt.mode == .hostDirect ? "本机网络" : (rt.mode == .offline ? "未联网" : (rt.config.lastProbe?.location ?? "在线"))))
             let title = NSMutableAttributedString(string: rt.config.displayName + "   ")
-            title.append(NSAttributedString(string: detail, attributes: [.foregroundColor: NSColor.secondaryLabelColor,
+            title.append(NSAttributedString(string: model.interfaceText(detail), attributes: [.foregroundColor: NSColor.secondaryLabelColor,
                                                                           .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)]))
             item.attributedTitle = title
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "打开 cchouse", action: #selector(showMain), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: "").target = self
+        menu.addItem(withTitle: InterfaceTranslation.current("打开 cchouse"), action: #selector(showMain), keyEquivalent: "").target = self
+        menu.addItem(withTitle: InterfaceTranslation.current("偏好设置…"), action: #selector(preferences), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: InterfaceTranslation.current("退出 cchouse"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
 
     @objc private func openAccount(_ sender: NSMenuItem) {

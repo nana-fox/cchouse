@@ -15,10 +15,12 @@ extension AppModel {
     }
 
     func interfaceText(_ chinese: String) -> String {
-        guard interfaceLocale.language.languageCode?.identifier == "en",
-              let path = Bundle.main.path(forResource: "en", ofType: "lproj"),
-              let bundle = Bundle(path: path) else { return chinese }
-        return bundle.localizedString(forKey: chinese, value: chinese, table: nil)
+        guard interfaceLocale.language.languageCode?.identifier == "en" else { return chinese }
+        return InterfaceTranslation.english(chinese, bundle: interfaceBundle)
+    }
+
+    func interfaceFormat(_ key: String, arguments: [String]) -> String {
+        InterfaceTranslation.format(interfaceText(key), arguments: arguments)
     }
 
     func setInterfaceLanguage(_ value: String) {
@@ -43,7 +45,7 @@ struct InterfaceLanguagePicker: View {
         } label: {
             Label(model.words("语言", "Language"), systemImage: "globe")
         }
-        .help("语言 / Language")
+        .help(model.interfaceText("语言 / Language"))
         .accessibilityIdentifier("interface.language")
     }
 }

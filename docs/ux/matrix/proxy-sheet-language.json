@@ -1,0 +1,338 @@
+[
+  {
+    "context" : "new-proxy",
+    "description" : "只通过你的代理上网，代理断开就暂停联网。",
+    "fields" : [
+      "名称",
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接"
+    ],
+    "language" : "zh",
+    "modes" : [
+      "独立代理",
+      "本机网络",
+      "离线"
+    ],
+    "relay" : false,
+    "title" : "新建账号"
+  },
+  {
+    "context" : "new-proxy",
+    "description" : "只通过你的代理上网，代理断开就暂停联网。",
+    "fields" : [
+      "名称",
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接",
+      "中转代理",
+      "粘贴中转代理链接（如 vless:\/\/、trojan:\/\/）",
+      "连接顺序：本机 → 中转代理 → 代理链接（最终 IP）"
+    ],
+    "language" : "zh",
+    "modes" : [
+      "独立代理",
+      "本机网络",
+      "离线"
+    ],
+    "relay" : true,
+    "title" : "新建账号"
+  },
+  {
+    "context" : "new-mac",
+    "description" : "直接用这台 Mac 的网络，多个账号共用同一 IP。",
+    "fields" : [
+      "名称"
+    ],
+    "language" : "zh",
+    "modes" : [
+      "独立代理",
+      "本机网络",
+      "离线"
+    ],
+    "relay" : false,
+    "title" : "新建账号"
+  },
+  {
+    "context" : "new-offline",
+    "description" : "不联网，之后可随时绑定代理。",
+    "fields" : [
+      "名称"
+    ],
+    "language" : "zh",
+    "modes" : [
+      "独立代理",
+      "本机网络",
+      "离线"
+    ],
+    "relay" : false,
+    "title" : "新建账号"
+  },
+  {
+    "context" : "bind-mac",
+    "fields" : [
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接"
+    ],
+    "language" : "zh",
+    "modes" : [
+
+    ],
+    "relay" : false,
+    "title" : "绑定代理",
+    "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
+  },
+  {
+    "context" : "bind-mac",
+    "fields" : [
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接",
+      "中转代理",
+      "粘贴中转代理链接（如 vless:\/\/、trojan:\/\/）",
+      "连接顺序：本机 → 中转代理 → 代理链接（最终 IP）"
+    ],
+    "language" : "zh",
+    "modes" : [
+
+    ],
+    "relay" : true,
+    "title" : "绑定代理",
+    "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
+  },
+  {
+    "context" : "bind-offline",
+    "fields" : [
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接"
+    ],
+    "language" : "zh",
+    "modes" : [
+
+    ],
+    "relay" : false,
+    "title" : "绑定代理",
+    "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
+  },
+  {
+    "context" : "bind-offline",
+    "fields" : [
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接",
+      "中转代理",
+      "粘贴中转代理链接（如 vless:\/\/、trojan:\/\/）",
+      "连接顺序：本机 → 中转代理 → 代理链接（最终 IP）"
+    ],
+    "language" : "zh",
+    "modes" : [
+
+    ],
+    "relay" : true,
+    "title" : "绑定代理",
+    "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
+  },
+  {
+    "context" : "change-proxy",
+    "fields" : [
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接"
+    ],
+    "language" : "zh",
+    "modes" : [
+
+    ],
+    "relay" : false,
+    "title" : "更换代理",
+    "warning" : "更换地区可能触发风控"
+  },
+  {
+    "context" : "change-proxy",
+    "fields" : [
+      "代理链接",
+      "粘贴代理链接，或 IP:端口:用户名:密码",
+      "高级：经中转连接",
+      "中转代理",
+      "粘贴中转代理链接（如 vless:\/\/、trojan:\/\/）",
+      "连接顺序：本机 → 中转代理 → 代理链接（最终 IP）"
+    ],
+    "language" : "zh",
+    "modes" : [
+
+    ],
+    "relay" : true,
+    "title" : "更换代理",
+    "warning" : "更换地区可能触发风控"
+  },
+  {
+    "context" : "new-proxy",
+    "description" : "Use only your proxy. Networking pauses if it disconnects.",
+    "fields" : [
+      "Name",
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay"
+    ],
+    "language" : "en",
+    "modes" : [
+      "Dedicated proxy",
+      "Mac network",
+      "Offline"
+    ],
+    "relay" : false,
+    "title" : "New account"
+  },
+  {
+    "context" : "new-proxy",
+    "description" : "Use only your proxy. Networking pauses if it disconnects.",
+    "fields" : [
+      "Name",
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay",
+      "Relay proxy",
+      "Paste a relay proxy link (vless:\/\/, trojan:\/\/)",
+      "Connection order: Mac → relay → exit proxy (public IP)"
+    ],
+    "language" : "en",
+    "modes" : [
+      "Dedicated proxy",
+      "Mac network",
+      "Offline"
+    ],
+    "relay" : true,
+    "title" : "New account"
+  },
+  {
+    "context" : "new-mac",
+    "description" : "Use this Mac’s network. Accounts share the same public IP.",
+    "fields" : [
+      "Name"
+    ],
+    "language" : "en",
+    "modes" : [
+      "Dedicated proxy",
+      "Mac network",
+      "Offline"
+    ],
+    "relay" : false,
+    "title" : "New account"
+  },
+  {
+    "context" : "new-offline",
+    "description" : "No network access. You can bind a proxy later.",
+    "fields" : [
+      "Name"
+    ],
+    "language" : "en",
+    "modes" : [
+      "Dedicated proxy",
+      "Mac network",
+      "Offline"
+    ],
+    "relay" : false,
+    "title" : "New account"
+  },
+  {
+    "context" : "bind-mac",
+    "fields" : [
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay"
+    ],
+    "language" : "en",
+    "modes" : [
+
+    ],
+    "relay" : false,
+    "title" : "Bind proxy",
+    "warning" : "After binding, this account uses only the proxy. If it disconnects, networking pauses. You cannot switch back to the Mac network."
+  },
+  {
+    "context" : "bind-mac",
+    "fields" : [
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay",
+      "Relay proxy",
+      "Paste a relay proxy link (vless:\/\/, trojan:\/\/)",
+      "Connection order: Mac → relay → exit proxy (public IP)"
+    ],
+    "language" : "en",
+    "modes" : [
+
+    ],
+    "relay" : true,
+    "title" : "Bind proxy",
+    "warning" : "After binding, this account uses only the proxy. If it disconnects, networking pauses. You cannot switch back to the Mac network."
+  },
+  {
+    "context" : "bind-offline",
+    "fields" : [
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay"
+    ],
+    "language" : "en",
+    "modes" : [
+
+    ],
+    "relay" : false,
+    "title" : "Bind proxy",
+    "warning" : "After binding, this account uses only the proxy. If it disconnects, networking pauses. You cannot switch back to offline mode or the Mac network."
+  },
+  {
+    "context" : "bind-offline",
+    "fields" : [
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay",
+      "Relay proxy",
+      "Paste a relay proxy link (vless:\/\/, trojan:\/\/)",
+      "Connection order: Mac → relay → exit proxy (public IP)"
+    ],
+    "language" : "en",
+    "modes" : [
+
+    ],
+    "relay" : true,
+    "title" : "Bind proxy",
+    "warning" : "After binding, this account uses only the proxy. If it disconnects, networking pauses. You cannot switch back to offline mode or the Mac network."
+  },
+  {
+    "context" : "change-proxy",
+    "fields" : [
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay"
+    ],
+    "language" : "en",
+    "modes" : [
+
+    ],
+    "relay" : false,
+    "title" : "Change proxy",
+    "warning" : "Changing regions may prompt a sign-in check."
+  },
+  {
+    "context" : "change-proxy",
+    "fields" : [
+      "Proxy link",
+      "Paste a proxy link or IP:port:username:password",
+      "Advanced: Connect via relay",
+      "Relay proxy",
+      "Paste a relay proxy link (vless:\/\/, trojan:\/\/)",
+      "Connection order: Mac → relay → exit proxy (public IP)"
+    ],
+    "language" : "en",
+    "modes" : [
+
+    ],
+    "relay" : true,
+    "title" : "Change proxy",
+    "warning" : "Changing regions may prompt a sign-in check."
+  }
+]

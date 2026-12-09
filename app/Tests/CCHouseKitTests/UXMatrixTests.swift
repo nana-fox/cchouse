@@ -744,6 +744,54 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    func testProxySheetLanguageMatrix() throws {
+        struct Row: Encodable {
+            let language: String
+            let context: String
+            let relay: Bool
+            let title: String
+            let modes: [String]
+            let description: String?
+            let warning: String?
+            let fields: [String]
+        }
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources/en.lproj")
+        let english = try XCTUnwrap(Bundle(url: resources))
+        let contexts: [(String, NodeWizard.Flavor, NetworkMode)] = [
+            ("new-proxy", .new, .fixedNode), ("new-mac", .new, .hostDirect), ("new-offline", .new, .offline),
+            ("bind-mac", .upgrade, .fixedNode), ("bind-offline", .configure, .fixedNode), ("change-proxy", .replace, .fixedNode)
+        ]
+        var rows: [Row] = []
+        for language in ["zh", "en"] {
+            func text(_ key: String) -> String {
+                language == "en" ? english.localizedString(forKey: key, value: key, table: nil) : key
+            }
+            for (context, flavor, mode) in contexts {
+                let spec = NodeSheetSpec.derive(.init(flavor: flavor, netMode: mode, phase: .edit))
+                for relay in mode == .fixedNode ? [false, true] : [false] {
+                    var fields = flavor == .new ? [text("名称")] : []
+                    if mode == .fixedNode {
+                        fields += [text("代理链接"), text("粘贴代理链接，或 IP:端口:用户名:密码"), text("高级：经中转连接")]
+                        if relay { fields += [text("中转代理"), text("粘贴中转代理链接（如 vless://、trojan://）"), text("连接顺序：本机 → 中转代理 → 代理链接（最终 IP）")] }
+                    }
+                    let row = Row(language: language, context: context, relay: relay, title: text(spec.title),
+                                  modes: spec.showModePicker ? NodeSheetSpec.modeOptions.map { text($0.title) } : [],
+                                  description: spec.modeDescription.map(text), warning: spec.warning.map(text), fields: fields)
+                    if language == "en" {
+                        let copy = [row.title] + row.modes + row.fields + [row.description, row.warning].compactMap { $0 }
+                        XCTAssertTrue(copy.allSatisfy { $0.range(of: "[\\p{Han}]", options: .regularExpression) == nil }, "Untranslated English UI: \(context)")
+                    }
+                    rows.append(row)
+                }
+            }
+        }
+        try assertSheetMatrix("proxy-sheet-language", title: "代理弹窗语言（仅侧栏底部切换）", rows: rows,
+                              headers: ["语言", "入口", "中转展开", "标题", "网络选项", "说明", "安全警示", "字段与提示"]) {
+            [$0.language, $0.context, $0.relay ? "是" : "否", $0.title, $0.modes.joined(separator: " / "),
+             $0.description ?? "—", $0.warning ?? "—", $0.fields.joined(separator: " / ")]
+        }
+    }
+
     func testWorkspaceSchemeAMatrix() throws {
         struct Row: Encodable {
             let state: String

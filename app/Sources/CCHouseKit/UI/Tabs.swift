@@ -84,7 +84,17 @@ extension AccountRuntime {
 private extension View {
     /// A 概览 control: while the account refuses changes it is disabled and its help says why.
     func gated(_ control: OverviewSpec.Control, by spec: OverviewSpec, help: String = "") -> some View {
-        disabled(!spec.isEnabled(control)).help(spec.disabledReason(control) ?? help)
+        modifier(OverviewGateModifier(control: control, spec: spec, help: help))
+    }
+}
+
+private struct OverviewGateModifier: ViewModifier {
+    @EnvironmentObject private var model: AppModel
+    let control: OverviewSpec.Control
+    let spec: OverviewSpec
+    let help: String
+    func body(content: Content) -> some View {
+        content.disabled(!spec.isEnabled(control)).help(model.interfaceText(spec.disabledReason(control) ?? help))
     }
 }
 
@@ -97,16 +107,16 @@ struct ClaudeCodeBanner: View {
         HStack(spacing: 10) {
             Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(failed ? Palette.red : Palette.accent)
             VStack(alignment: .leading, spacing: 6) {
-                Text(text).font(.system(size: 12.5)).foregroundStyle(failed ? Palette.red : Palette.ink2)
+                Text(model.interfaceText(text)).font(.system(size: 12.5)).foregroundStyle(failed ? Palette.red : Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(failedDetail ?? "")
                 if case .working(_, _, let fraction?) = cache.state { WizardProgressBar(value: fraction) }
             }
             Spacer(minLength: 8)
             if cache.isWorking {
-                Button("取消") { model.cancelClaudeCode() }.buttonStyle(.cc)
+                Button(model.interfaceText("取消")) { model.cancelClaudeCode() }.buttonStyle(.cc)
             } else {
-                Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
+                Button(model.interfaceText(failed ? "重试" : "下载")) { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -181,11 +191,11 @@ struct ClaudeCard: View {
                                          needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
         Card(label: model.words("Claude 登录状态", "Claude sign-in"), fillHeight: compact) {
             if spec.body == .account, let s {
-                Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
+                Text(model.interfaceText(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt)))
                     .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
             } else if let header = spec.header {
                 // Same place as the timestamp, so it reads as where this account comes from.
-                Text(header).font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
+                Text(model.interfaceText(header)).font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
         } content: {
             switch spec.body {
@@ -220,7 +230,7 @@ struct ClaudeCard: View {
             case .browserSession:
                 // Display only: Claude Code stays logged out, so nothing here prompts an authorization.
                 HStack(alignment: .center, spacing: 8) {
-                    Text(spec.text)
+                    Text(model.interfaceText(spec.text))
                         .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
                         .foregroundStyle(Palette.ink)
                         .lineLimit(1)
@@ -273,6 +283,7 @@ struct PlanBadge: View {
 }
 
 struct QuotaBar: View {
+    @EnvironmentObject private var model: AppModel
     var name: String
     var pct: Double?
     var reset: String?
@@ -281,7 +292,7 @@ struct QuotaBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(name).foregroundStyle(Palette.ink2).font(.system(size: 12, weight: .medium))
+                Text(model.interfaceText(name)).foregroundStyle(Palette.ink2).font(.system(size: 12, weight: .medium))
                 if compact {
                     Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -289,7 +300,7 @@ struct QuotaBar: View {
                         .foregroundStyle(Palette.ink)
                 }
                 Spacer(minLength: 8)
-                Text(Fmt.resetLabel(reset) ?? "").font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
+                Text(model.interfaceText(Fmt.resetLabel(reset) ?? "")).font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
             if !compact {
                 Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
@@ -348,7 +359,7 @@ struct NodeCard: View {
                         Image(systemName: "arrow.right").font(.system(size: 11))
                         routeToken(rt.mode == .hostDirect ? "Mac" : modeTitle)
                     }.foregroundStyle(Palette.ink2)
-                    Text(hint).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    Text(model.interfaceText(hint)).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                     if rt.mode == .fixedNode, !pending {
                         HStack(spacing: 6) {
                             if let probe = rt.config.lastProbe {
@@ -368,7 +379,7 @@ struct NodeCard: View {
         switch rt.mode {
         case .hostDirect: return model.words("与 Mac 共用出口 IP", "Shares the Mac’s public IP")
         case .offline: return model.words("当前环境无法联网", "No internet connection")
-        case .fixedNode: return rt.showsDisconnect ? model.interfaceText(AccountPhase.pausedDisconnected.label) :
+        case .fixedNode: return rt.showsDisconnect ? model.interfaceText(model.interfaceText(AccountPhase.pausedDisconnected.label)) :
                 model.words("节点失联时暂停联网", "Losing the proxy pauses networking")
         }
     }
@@ -420,7 +431,7 @@ struct FoldersCard: View {
             if rt.config.sharedFolders.isEmpty {
                 let text = rt.restoredFolderNames.isEmpty
                     ? model.words("选择要交给这个环境的项目", "Choose a project for this environment")
-                    : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))，可按需重新添加）"
+                    : model.interfaceFormat("暂无文件夹（原备份含：%@，可按需重新添加）", arguments: [rt.restoredFolderNames.joined(separator: model.words("、", ", "))])
                 Text(text)
                     .font(.system(size: 12.5))
                     .foregroundStyle(Palette.ink3)
@@ -483,11 +494,11 @@ struct FolderRow: View {
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Palette.hairline, lineWidth: 0.5))
                 if !FileManager.default.fileExists(atPath: folder.hostPath) {
-                    Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
+                    Text(model.interfaceText("已不存在")).font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
                 } else if let issue = rt.folderIssues[folder.id] {
-                    Text("需重新授权").font(.system(size: 11)).foregroundStyle(Palette.red).help(issue).fixedSize()
+                    Text(model.interfaceText("需重新授权")).font(.system(size: 11)).foregroundStyle(Palette.red).help(model.interfaceText(issue)).fixedSize()
                 } else if let issue = rt.samePathError(for: folder.shareName) {
-                    Text("同路径未就绪").font(.system(size: 11)).foregroundStyle(Palette.amber).help(issue).fixedSize()
+                    Text(model.interfaceText("同路径未就绪")).font(.system(size: 11)).foregroundStyle(Palette.amber).help(model.interfaceText(issue)).fixedSize()
                 }
             }
             Spacer(minLength: 0)
@@ -495,16 +506,16 @@ struct FolderRow: View {
                 actionButton("doc.on.doc", hovered: $copyHover, hoverColor: Palette.ink, hoverFill: 0.06) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(guestPath, forType: .string)
-                    model.showToast("已复制 \(guestPath)")
+                    model.showToast("已复制 %@", arguments: [String(describing: (guestPath))])
                 }
                 .gated(.copyPath, by: rt.overview, help: "复制路径")
-                .accessibilityLabel("复制路径")
+                .accessibilityLabel(model.interfaceText("复制路径"))
                 // Always visible (quiet ink3), brighter on hover: never hidden until hovered.
                 actionButton("xmark", hovered: $delHover, hoverColor: Palette.ink, hoverFill: 0.06) {
                     model.removeFolder(folder, from: rt)
                 }
                 .gated(.removeFolder, by: rt.overview, help: "移除")
-                .accessibilityLabel("移除")
+                .accessibilityLabel(model.interfaceText("移除"))
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8.5)
@@ -560,18 +571,18 @@ private struct StoppedPageAction: ViewModifier {
         let pending = NodeWizard.needsBinding(rt)
         VStack(spacing: 14) {
             content
-            Text(StoppedPage.title(needsBinding: pending))
+            Text(model.interfaceText(StoppedPage.title(needsBinding: pending)))
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(titleColor)
             if pending {
-                Button(StoppedPage.bindTitle) { model.sheet = .replaceNode(rt) }
+                Button(model.interfaceText(StoppedPage.bindTitle)) { model.sheet = .replaceNode(rt) }
                     .buttonStyle(.ccPrimary)
                     .gated(.network, by: rt.overview)
             } else {
-                Button("启动") { model.powerToggle(rt) }
+                Button(model.interfaceText("启动")) { model.powerToggle(rt) }
                     .buttonStyle(.ccPrimary)
                     .disabled(rt.lifecycleRefusal != nil)
-                    .help(rt.lifecycleRefusal ?? "")
+                    .help(model.interfaceText(rt.lifecycleRefusal ?? ""))
             }
         }
     }
@@ -596,7 +607,7 @@ struct BrowserView: View {
             }
             if model.imeVisible, !rt.showsDisconnect, rt.vmState == .running { IMEBar().padding(.bottom, 70) }
             if rt.showsDisconnect {
-                Text(AccountPhase.pausedDisconnected.label).font(.system(size: 15.5, weight: .semibold))
+                Text(model.interfaceText(AccountPhase.pausedDisconnected.label)).font(.system(size: 15.5, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.ultraThinMaterial.opacity(0.6))
@@ -609,7 +620,7 @@ struct BrowserView: View {
             if model.clipboardPaused.contains(rt.id), rt.clipboardSyncEnabled, !rt.showsDisconnect {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.tap")
-                    Text("点击页面后可粘贴")
+                    Text(model.interfaceText("点击页面后可粘贴"))
                     Spacer()
                 }
                 .font(.system(size: 12))
@@ -625,25 +636,25 @@ struct BrowserView: View {
             if BrowserChrome.showsControls(vmRunning: rt.vmState == .running, disconnected: rt.showsDisconnect) {
                 HStack(spacing: 8) {
                     Toggle(isOn: Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) })) {
-                        Text("剪贴板同步")
+                        Text(model.interfaceText("剪贴板同步"))
                             .font(.system(size: 11.5))
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .disabled(rt.legacyClipboardDisabled)
                     .toggleStyle(.checkbox).controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认")
+                    .help(model.interfaceText("自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认"))
                     Button { model.toggleIME() } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "keyboard").font(.system(size: 11))
-                            Text("中文输入").fixedSize(horizontal: true, vertical: false)
+                            Text(model.interfaceText("中文输入")).fixedSize(horizontal: true, vertical: false)
                         }
                         .font(.system(size: 11.5))
                         .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.ccLink)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("页面内可直接输入中文；⌘⇧I 可打开独立输入条")
+                    .help(model.interfaceText("页面内可直接输入中文；⌘⇧I 可打开独立输入条"))
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 12).padding(.vertical, 5)
@@ -706,7 +717,7 @@ struct IMEBar: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField("", text: $text, prompt: Text("输入后回车").foregroundStyle(Palette.ink3))
+            TextField("", text: $text, prompt: Text(model.interfaceText("输入后回车")).foregroundStyle(Palette.ink3))
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
                 .padding(.horizontal, 10)
@@ -724,8 +735,8 @@ struct IMEBar: View {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(IconButtonStyle())
-            .help("关闭 (Esc)")
-            .accessibilityLabel("关闭输入条")
+            .help(model.interfaceText("关闭 (Esc)"))
+            .accessibilityLabel(model.interfaceText("关闭输入条"))
         }
         .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 10)
         .frame(width: 480)
@@ -776,7 +787,7 @@ struct TerminalTabView: View {
                 TerminalDirectoryMenu(rt: rt, terminal: rt.terminal)
                 Spacer()
                 if rt.externalSessions > 0 {
-                    Text("+\(rt.externalSessions) 外部会话")
+                    Text(model.interfaceFormat("+%@ 外部会话", arguments: [String(describing: (rt.externalSessions))]))
                         .font(.system(size: 11.5))
                         .foregroundStyle(Color(hex: 0x9CA3AF))
                 }

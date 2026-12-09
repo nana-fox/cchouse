@@ -84,7 +84,7 @@ struct ExportBackupSheet: View {
     private var content: some View {
         switch phase {
         case .form:
-            Text("账号：\(rt.config.displayName)（\(rt.id.rawValue)）")
+            Text(model.interfaceFormat("账号：%@（%@）", arguments: [String(describing: (rt.config.displayName)), String(describing: (rt.id.rawValue))]))
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
@@ -102,7 +102,7 @@ struct ExportBackupSheet: View {
                 CCTextField(text: $passphrase, placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符",
                             style: .secure(reveal: $showPassphrase))
             } trailing: {
-                Button("生成随机口令") {
+                Button(model.interfaceText("生成随机口令")) {
                     do {
                         let generated = try BackupContainer.generateRecoveryPassphrase()
                         passphrase = generated
@@ -110,7 +110,7 @@ struct ExportBackupSheet: View {
                         showPassphrase = true
                         copiedPassphrase = false
                     } catch {
-                        model.showToast("\(error)")
+                        model.showToast("%@", arguments: [String(describing: (error))])
                     }
                 }
                 .buttonStyle(.ccLink)
@@ -122,7 +122,7 @@ struct ExportBackupSheet: View {
             } trailing: {
                 if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
                    normalizedPassphrase == normalizedConfirm {
-                    Button(copiedPassphrase ? "已复制口令" : "复制口令") {
+                    Button(model.interfaceText(copiedPassphrase ? "已复制口令" : "复制口令")) {
                         copiedPassphrase = BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
                     }
                     .buttonStyle(.ccLink)
@@ -130,7 +130,7 @@ struct ExportBackupSheet: View {
             }
 
         case .working(let progress):
-            Text(progress.label)
+            Text(model.interfaceText(progress.label))
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Palette.ink)
             WizardProgressBar(value: progress.fraction)
@@ -142,7 +142,7 @@ struct ExportBackupSheet: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("备份导出成功").bold().foregroundStyle(Palette.ink)
+                    Text(model.interfaceText("备份导出成功")).bold().foregroundStyle(Palette.ink)
                     Text(url.lastPathComponent)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Palette.ink3)
@@ -159,7 +159,7 @@ struct ExportBackupSheet: View {
         switch phase {
         case .form:
             Spacer()
-            Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            Button(model.interfaceText("取消")) { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
             Button(model.interfaceText(spec.primaryTitle ?? "导出…")) { chooseDestinationAndExport() }
                 .buttonStyle(.ccPrimary)
                 .disabled(!canStartExport)
@@ -167,7 +167,7 @@ struct ExportBackupSheet: View {
 
         case .working:
             Spacer()
-            Button("取消") { cancelExport() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            Button(model.interfaceText("取消")) { cancelExport() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
 
         case .failed:
             Spacer()
@@ -193,7 +193,7 @@ struct ExportBackupSheet: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd"
         panel.nameFieldStringValue = "\(rt.id.rawValue)-\(formatter.string(from: Date())).cchbackup"
-        panel.prompt = "导出"
+        panel.prompt = InterfaceTranslation.current("导出")
         PanelPresenter.present(panel, over: AppDelegate.shared?.window) { response in
             guard response == .OK, let url = panel.url else { return }
             startExport(to: url)
@@ -254,7 +254,7 @@ struct RestoreBackupSheet {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
+                Button(model.interfaceText("选择文件…")) { chooseBackupFile() }.buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.controlSurface))
@@ -265,7 +265,7 @@ struct RestoreBackupSheet {
             }
 
         case .inspecting(let progress), .restoring(_, let progress):
-            Text(progress.label)
+            Text(model.interfaceText(progress.label))
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Palette.ink)
             WizardProgressBar(value: progress.fraction)
@@ -281,7 +281,7 @@ struct RestoreBackupSheet {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(rt?.config.displayName ?? id.rawValue) 已恢复").bold().foregroundStyle(Palette.ink)
+                    Text(model.interfaceFormat("%@ 已恢复", arguments: [String(describing: (rt?.config.displayName ?? id.rawValue))])).bold().foregroundStyle(Palette.ink)
                     if let note = spec.browserNote {
                         Text(model.interfaceText(note)).font(.system(size: 12)).foregroundStyle(Palette.ink2)
                     }
@@ -294,7 +294,7 @@ struct RestoreBackupSheet {
     @ViewBuilder
     private func previewContent(_ inspected: AccountBackupCoordinator.InspectedBackup) -> some View {
         let m = inspected.manifest
-        Text(inspected.backupDetails)
+        Text(model.interfaceFormat("备份于 %@ · cchouse %@", arguments: [model.interfaceText(Fmt.relative(inspected.createdAt)), inspected.sourceAppVersion]))
             .font(.system(size: 11.5))
             .foregroundStyle(Palette.ink2)
 
@@ -303,7 +303,7 @@ struct RestoreBackupSheet {
         }
 
         if let id = flow.accountID {
-            Text("账号 ID：\(id.rawValue)")
+            Text(model.interfaceFormat("账号 ID：%@", arguments: [String(describing: (id.rawValue))]))
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(Palette.ink2)
         }
@@ -317,7 +317,7 @@ struct RestoreBackupSheet {
         }
 
         if inspected.hasProxySecret {
-            Text(flow.probeState.nodeLine(endpoint: inspected.endpointPreview))
+            Text(model.interfaceText(flow.probeState.nodeLine(endpoint: inspected.endpointPreview)))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Palette.ink)
                 .textSelection(.enabled)
@@ -330,7 +330,7 @@ struct RestoreBackupSheet {
         }
 
         if m.account.network == .hostDirect, !inspected.restoresFixedNode {
-            Toggle("恢复为本机网络（多个账号共用这台 Mac 的 IP；不勾选则先离线恢复）", isOn: $flow.allowHostDirect)
+            Toggle(model.interfaceText("恢复为本机网络（多个账号共用这台 Mac 的 IP；不勾选则先离线恢复）"), isOn: $flow.allowHostDirect)
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
         }
@@ -344,14 +344,14 @@ struct RestoreBackupSheet {
                 text: "当前运行环境的 Chromium（\(dstMajor)）低于备份来源（\(srcMajor)），禁止降级导入浏览器配置。"
             )
             if m.contents.hasClaudeState {
-                Toggle("仅恢复 Claude 登录态与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
+                Toggle(model.interfaceText("仅恢复 Claude 登录态与配置（跳过浏览器）"), isOn: $flow.claudeOnlyOverride)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
             }
         }
 
         if !m.account.sharedFolderNames.isEmpty {
-            Text("原共享项目文件夹：\(m.account.sharedFolderNames.joined(separator: "、"))（恢复后可按需重新添加）")
+            Text(model.interfaceFormat("原共享项目文件夹：%@（恢复后可按需重新添加）", arguments: [String(describing: (m.account.sharedFolderNames.joined(separator: "、")))]))
                 .font(.system(size: 11.5))
                 .foregroundStyle(Palette.ink3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -372,7 +372,7 @@ struct RestoreBackupSheet {
         switch flow.phase {
         case .pickFile:
             Spacer()
-            Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            Button(model.interfaceText("取消")) { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
             Button(model.interfaceText(spec.primaryTitle ?? "继续")) { flow.inspectSelected() }
                 .buttonStyle(.ccPrimary)
                 .disabled(!flow.canInspect)
@@ -380,7 +380,7 @@ struct RestoreBackupSheet {
 
         case .inspecting, .restoring:
             Spacer()
-            Button("取消") { flow.cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            Button(model.interfaceText("取消")) { flow.cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
 
         case .preview(let inspected):
             Button(model.interfaceText(spec.secondaryTitle ?? "返回")) { flow.reselectFile(inspected) }
@@ -433,7 +433,7 @@ struct RestoreBackupSheet {
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "cchbackup") ?? .data]
-        panel.prompt = "选择"
+        panel.prompt = InterfaceTranslation.current("选择")
         PanelPresenter.present(panel, over: AppDelegate.shared?.window) { response in
             guard response == .OK, let url = panel.url else { return }
             flow.selectedURL = url

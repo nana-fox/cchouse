@@ -19,6 +19,7 @@ enum SheetLayout {
 /// Esc: the × holds `.cancelAction` unless the footer has its own 取消 (`closeBindsEscape: false`),
 /// which then holds it, so a sheet always answers Esc exactly once.
 struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View {
+    @EnvironmentObject private var model: AppModel
     static var standardWidth: CGFloat { SheetLayout.standardWidth }
 
     let title: String
@@ -97,14 +98,13 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     private var header: some View {
         HStack(spacing: 8) {
             leadingAccessory
-            Text(LocalizedStringKey(title))
+            Text(model.interfaceText(title))
                 .font(.system(size: 16, weight: .semibold))
                 .tracking(-0.2)
                 .foregroundStyle(Palette.ink)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             trailingAccessory
-            InterfaceLanguagePicker().controlSize(.small)
             closeButton
         }
         .padding(.leading, SheetLayout.horizontalPadding).padding(.trailing, 16)
@@ -117,8 +117,8 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
         }
         .buttonStyle(IconButtonStyle())
         .disabled(closeDisabled)
-        .help("关闭")
-        .accessibilityLabel("关闭")
+        .help(model.interfaceText("关闭"))
+        .accessibilityLabel(model.interfaceText("关闭"))
         if closeBindsEscape {
             button.keyboardShortcut(.cancelAction)
         } else {
@@ -249,6 +249,7 @@ struct SheetWindowSizer: NSViewRepresentable {
 
 /// Labelled form row: 12pt label (with an optional trailing link) above the control.
 struct CCFormField<Control: View, Trailing: View>: View {
+    @EnvironmentObject private var model: AppModel
     let label: String
     private let control: Control
     private let trailing: Trailing
@@ -262,12 +263,12 @@ struct CCFormField<Control: View, Trailing: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text(LocalizedStringKey(label)).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Text(model.interfaceText(label)).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
                 Spacer(minLength: 4)
                 // A link's hover inset hangs outside so its text lines up with the field's edge.
                 trailing.padding(.trailing, -5)
             }
-            control.environment(\.ccFieldLabel, label)
+            control.environment(\.ccFieldLabel, model.interfaceText(label))
         }
     }
 }
@@ -294,6 +295,7 @@ extension CCFormField where Trailing == EmptyView {
 /// passphrases; an inline 显示 / 隐藏 link when given the reveal binding). Blue focus ring, radius 8,
 /// errors in 12pt red underneath.
 struct CCTextField: View {
+    @EnvironmentObject private var model: AppModel
     enum Style {
         case text
         case mono
@@ -330,12 +332,12 @@ struct CCTextField: View {
                     .font(font)
                     .foregroundStyle(Palette.ink)
                     .focused($isFocused)
-                    .accessibilityLabel(accessibilityLabel ?? fieldLabel ?? placeholder)
+                    .accessibilityLabel(model.interfaceText(accessibilityLabel ?? fieldLabel ?? placeholder))
                 if let dot { StatusDot(color: dot, size: 6.5) }
                 if case .secure(let reveal?, true) = style {
-                    Button(reveal.wrappedValue ? "隐藏" : "显示") { reveal.wrappedValue.toggle() }
+                    Button(model.interfaceText(reveal.wrappedValue ? "隐藏" : "显示")) { reveal.wrappedValue.toggle() }
                         .buttonStyle(.ccLink)
-                        .accessibilityLabel(reveal.wrappedValue ? "隐藏口令" : "显示口令")
+                        .accessibilityLabel(model.interfaceText(reveal.wrappedValue ? "隐藏口令" : "显示口令"))
                 }
             }
             .padding(.leading, 11).padding(.trailing, trailingPadding).padding(.vertical, 8)
@@ -351,7 +353,7 @@ struct CCTextField: View {
             )
             .animation(.easeOut(duration: 0.12), value: isFocused)
             if let error {
-                Text(LocalizedStringKey(error)).font(.system(size: 12)).foregroundStyle(Palette.red)
+                Text(model.interfaceText(error)).font(.system(size: 12)).foregroundStyle(Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -367,7 +369,7 @@ struct CCTextField: View {
     }
 
     /// Explicit soft gray: an inherited foreground style would draw the prompt as dark as typed text.
-    private var prompt: Text { Text(LocalizedStringKey(placeholder)).foregroundStyle(Palette.ink3) }
+    private var prompt: Text { Text(model.interfaceText(placeholder)).foregroundStyle(Palette.ink3) }
 
     private var font: Font {
         switch style {
@@ -392,6 +394,7 @@ struct CCSegmented<Value: Hashable>: View {
         var accessibilityLabel: String? = nil
     }
 
+    @EnvironmentObject private var model: AppModel
     @Binding var selection: Value
     var options: [Option]
     var size: Size = .regular30
@@ -417,7 +420,7 @@ struct CCSegmented<Value: Hashable>: View {
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) { selection = option.value }
                 } label: {
-                    Self.segmentLabel(option.title, active: active, size: size)
+                    Self.segmentLabel(model.interfaceText(option.title), active: active, size: size)
                         .foregroundStyle(active || hovered == option.value ? Palette.ink : Palette.ink2)
                         .frame(maxWidth: .infinity)
                         .frame(height: size == .regular30 ? 30 : 24)
@@ -443,7 +446,7 @@ struct CCSegmented<Value: Hashable>: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovered = $0 ? option.value : (hovered == option.value ? nil : hovered) }
-                .accessibilityLabel(option.accessibilityLabel ?? option.title)
+                .accessibilityLabel(model.interfaceText(option.accessibilityLabel ?? option.title))
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }

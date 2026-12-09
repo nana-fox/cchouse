@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct OnboardingGuide: View {
+    @EnvironmentObject private var model: AppModel
     @Binding var selection: OnboardingSpec.Slide
     var surface: OnboardingSpec.Surface
 
@@ -12,7 +13,7 @@ struct OnboardingGuide: View {
                 options: OnboardingSpec.Slide.allCases.map { .init(value: $0, title: $0.tabTitle) },
                 size: .regular30
             )
-            .accessibilityLabel("使用说明")
+            .accessibilityLabel(model.interfaceText("使用说明"))
 
             // Measure all three slides inside one ZStack so switching tabs never changes the card or sheet height.
             ZStack(alignment: .topLeading) {
@@ -32,12 +33,12 @@ struct OnboardingGuide: View {
         let spec = OnboardingSpec.derive(surface: surface, slide: slide)
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(spec.headline)
+                Text(model.interfaceText(spec.headline))
                     .font(.system(size: 15.5, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(spec.lead)
+                Text(model.interfaceText(spec.lead))
                     .font(.system(size: 12.5))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -57,10 +58,10 @@ struct OnboardingGuide: View {
                             .frame(width: 28, height: 28)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(bullet.title)
+                                Text(model.interfaceText(bullet.title))
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Palette.ink)
-                                Text(bullet.detail)
+                                Text(model.interfaceText(bullet.detail))
                                     .font(.system(size: 12))
                                     .foregroundStyle(Palette.ink2)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -76,10 +77,10 @@ struct OnboardingGuide: View {
                     ForEach(Array(spec.networkCards.enumerated()), id: \.offset) { _, card in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text(card.title)
+                                Text(model.interfaceText(card.title))
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Palette.ink)
-                                Text(card.badge)
+                                Text(model.interfaceText(card.badge))
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(card.recommended ? Palette.accent : Palette.ink2)
                                     .padding(.horizontal, 6.5)
@@ -89,7 +90,7 @@ struct OnboardingGuide: View {
                                             .fill(card.recommended ? Palette.accentSoft : Palette.planBadge)
                                     )
                             }
-                            Text(card.detail)
+                            Text(model.interfaceText(card.detail))
                                 .font(.system(size: 12))
                                 .foregroundStyle(Palette.ink2)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -107,7 +108,7 @@ struct OnboardingGuide: View {
                         )
                     }
                     if let footnote = spec.footnote {
-                        Text(footnote)
+                        Text(model.interfaceText(footnote))
                             .font(.system(size: 12))
                             .foregroundStyle(Palette.ink3)
                             .fixedSize(horizontal: false, vertical: true)
@@ -170,13 +171,13 @@ struct GuideSheet: View {
                 NSWorkspace.shared.open(OnboardingSpec.websiteURL)
             } label: {
                 HStack(spacing: 3) {
-                    Text(OnboardingSpec.fullDocsTitle)
+                    Text(model.interfaceText(OnboardingSpec.fullDocsTitle))
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 10, weight: .semibold))
                 }
             }
             .buttonStyle(.ccLink)
-            .help("在浏览器中打开 cchouse.app")
+            .help(model.interfaceText("在浏览器中打开 cchouse.app"))
 
             Spacer()
 

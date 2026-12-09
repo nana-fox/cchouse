@@ -21,6 +21,8 @@ final class AppModel: ObservableObject {
         let id = UUID()
         var message: String
         var undo: (() -> Void)?
+        var localizationKey: String? = nil
+        var arguments: [String] = []
         static func == (a: Toast, b: Toast) -> Bool { a.id == b.id }
     }
 
@@ -104,6 +106,7 @@ final class AppModel: ObservableObject {
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
         }
     }
+    let interfaceBundle: Bundle
     @Published var global: GlobalState
     @Published private(set) var baseInfo: BaseManifest?
     var baseAvailable: Bool { baseInfo != nil }
@@ -163,8 +166,9 @@ final class AppModel: ObservableObject {
         try self.init(paths: paths, secrets: nil)
     }
 
-    init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main,
+    init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main, interfaceBundle: Bundle = .main,
          makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil) throws {
+        self.interfaceBundle = interfaceBundle
         store = AccountStore(paths: paths, secrets: secrets)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
@@ -574,11 +578,11 @@ final class AppModel: ObservableObject {
     private func claudeCodeFinished(_ ok: Bool, before: String?) {
         guard ok, let version = claudeCache.installedVersion else { return } // failed / cancelled: the UI shows the state
         if before == nil {
-            showToast("Claude Code 已就绪（\(version)），所有账号共用")
+            showToast("Claude Code 已就绪（%@），所有账号共用", arguments: [String(describing: (version))])
         } else if before != version {
-            showToast("Claude Code 已更新到 \(version)")
+            showToast("Claude Code 已更新到 %@", arguments: [String(describing: (version))])
         } else {
-            showToast("Claude Code 已是最新（\(version)）")
+            showToast("Claude Code 已是最新（%@）", arguments: [String(describing: (version))])
         }
     }
 
@@ -597,10 +601,10 @@ final class AppModel: ObservableObject {
         do {
             let at = try inst.install()
             refreshCLI()
-            showToast("已安装 cch → \(at)")
+            showToast("已安装 cch → %@", arguments: [String(describing: (at))])
         } catch {
             refreshCLI()
-            showToast("\(error)")
+            showToast("%@", arguments: [String(describing: (error))])
         }
     }
 
@@ -610,14 +614,14 @@ final class AppModel: ObservableObject {
         do {
             try CLIInstaller.runPrivileged(link: bundled)
             refreshCLI()
-            showToast("已安装 cch → \(CLIInstaller.systemLink)")
-        } catch { refreshCLI(); showToast("\(error)") }
+            showToast("已安装 cch → %@", arguments: [String(describing: (CLIInstaller.systemLink))])
+        } catch { refreshCLI(); showToast("%@", arguments: [String(describing: (error))]) }
     }
 
     func uninstallCLI() {
         let left = CLIInstaller.current.uninstall()
         if !Set(left).isDisjoint(with: [CLIInstaller.systemLink, CLIInstaller.systemClaudeLink]) {
-            do { try CLIInstaller.runPrivileged(link: nil) } catch { refreshCLI(); showToast("\(error)"); return }
+            do { try CLIInstaller.runPrivileged(link: nil) } catch { refreshCLI(); showToast("%@", arguments: [String(describing: (error))]); return }
         }
         refreshCLI()
         showToast("已移除 cch 命令行工具")
@@ -665,7 +669,7 @@ final class AppModel: ObservableObject {
             if rt.hasActiveTerminal { dialog = .shutdown(rt) } else { shutdown(rt) }
         case .stopped:
             rt.start { [weak self] r in
-                if case .success = r { self?.showToast("\(rt.config.displayName) 已就绪") }
+                if case .success = r { self?.showToast("%@ 已就绪", arguments: [String(describing: (rt.config.displayName))]) }
             }
         case .stopping:
             break
@@ -674,7 +678,7 @@ final class AppModel: ObservableObject {
 
     func shutdown(_ rt: AccountRuntime) {
         guard lifecycleAllowed(rt) else { return }
-        rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+        rt.stop { [weak self] in self?.showToast("%@ 已关机", arguments: [String(describing: (rt.config.displayName))]) }
     }
 
     func restart(_ rt: AccountRuntime) {
@@ -687,7 +691,7 @@ final class AppModel: ObservableObject {
             rt.start(bootText: label) { [weak self, weak rt] result in
                 guard let self, let rt, !self.isQuitting else { return }
                 switch result {
-                case .success: self.showToast("\(rt.config.displayName) 已重启")
+                case .success: self.showToast("%@ 已重启", arguments: [String(describing: (rt.config.displayName))])
                 case .failure(is AccountRuntime.GuestStartupTimeout): break
                 case .failure(let error): self.dialog = .error("重启失败：\(error)")
                 }
@@ -754,7 +758,7 @@ final class AppModel: ObservableObject {
     func setDefault(_ rt: AccountRuntime, toast: Bool = true) {
         do {
             try setDefaultAccount(rt)
-            if toast { showToast("已将 \(rt.config.displayName) 设为默认账号（cch claude）") }
+            if toast { showToast("已将 %@ 设为默认账号（cch claude）", arguments: [String(describing: (rt.config.displayName))]) }
         } catch {
             dialog = .error("设为默认账号失败：\(error)")
         }
@@ -814,7 +818,7 @@ final class AppModel: ObservableObject {
                 self.firstUseStage = .welcome
             }
             if let cleanupError { self.dialog = .error(String(describing: cleanupError)) }
-            else { self.showToast("已删除 \(name)") }
+            else { self.showToast("已删除 %@", arguments: [String(describing: (name))]) }
         }
     }
 
@@ -840,7 +844,7 @@ final class AppModel: ObservableObject {
                     rt.finishOperation(owner)
                     switch result {
                     case .success, .failure(is AccountRuntime.GuestStartupTimeout):
-                        self?.showToast("\(rt.config.displayName) 已重置")
+                        self?.showToast("%@ 已重置", arguments: [String(describing: (rt.config.displayName))])
                     case .failure(let error): self?.dialog = .error("已重置，启动失败：\(error)")
                     }
                 }
@@ -897,8 +901,8 @@ final class AppModel: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "添加"
-        panel.message = "添加到 \(rt.config.displayName)\n\(Self.folderChooserAccessMessage)"
+        panel.prompt = InterfaceTranslation.current("添加")
+        panel.message = InterfaceTranslation.currentFormat("添加到 %@", arguments: [rt.config.displayName]) + "\n" + InterfaceTranslation.current(Self.folderChooserAccessMessage)
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard let self, resp == .OK, let url = panel.url else { completion(nil); return }
             do {
@@ -908,7 +912,7 @@ final class AppModel: ObservableObject {
                 }
                 completion(snap)
             } catch {
-                self.showToast("\(error)"); completion(nil)
+                self.showToast("%@", arguments: [String(describing: (error))]); completion(nil)
             }
         }
         PanelPresenter.present(panel, over: window, completion: handle)
@@ -957,7 +961,8 @@ final class AppModel: ObservableObject {
         }
         do {
             let f = try rt.addFolder(snap, sensitiveAck: sensitiveAck, alias: alias)
-            showToast(samePathFolderChangeNotice(rt) ?? "已添加 \(FolderPolicy.guestDisplay(projectGuestPath(f, in: rt)))")
+            if let notice = samePathFolderChangeNotice(rt) { showToast(notice) }
+            else { showToast("已添加 %@", arguments: [FolderPolicy.guestDisplay(projectGuestPath(f, in: rt))]) }
             return true
         } catch {
             dialog = .error("添加失败：\(error)")
@@ -971,7 +976,8 @@ final class AppModel: ObservableObject {
         var after = before
         after.remove(at: idx)
         do { try rt.setFolders(after) } catch { dialog = .error("移除失败"); return }
-        showToast(samePathFolderChangeNotice(rt) ?? "已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
+        let notice = samePathFolderChangeNotice(rt)
+        showToast(notice ?? "已移除 %@", arguments: notice == nil ? [folder.shareName] : [], undo: { [weak self, weak rt] in
             guard let rt else { return }
             var restored = rt.config.sharedFolders
             restored.insert(folder, at: min(idx, restored.count))
@@ -986,8 +992,8 @@ final class AppModel: ObservableObject {
 
     // MARK: toast
 
-    func showToast(_ message: String, undo: (() -> Void)? = nil, duration: TimeInterval? = nil) {
-        toast = Toast(message: message, undo: undo)
+    func showToast(_ message: String, arguments: [String] = [], undo: (() -> Void)? = nil, duration: TimeInterval? = nil) {
+        toast = Toast(message: InterfaceTranslation.format(message, arguments: arguments), undo: undo, localizationKey: message, arguments: arguments)
         toastTimer?.invalidate()
         toastTimer = mainTimer(withTimeInterval: duration ?? (undo == nil ? 2.2 : 4.5), repeats: false) { [weak self] _ in
             self?.toast = nil
@@ -1105,7 +1111,7 @@ final class AppModel: ObservableObject {
             guard Date().timeIntervalSince(started) < 600 else {
                 t.invalidate()
                 self.oauthPending = nil
-                self.showToast("\(rt.config.displayName) 的登录等待已超时，可在终端重新运行 claude 登录")
+                self.showToast("%@ 的登录等待已超时，可在终端重新运行 claude 登录", arguments: [String(describing: (rt.config.displayName))])
                 return
             }
             rt.guest.send(.claudeStatus) { r in
@@ -1114,7 +1120,7 @@ final class AppModel: ObservableObject {
                 rt.refreshClaudeStatus()
                 self.oauthPending = nil
                 self.setTab(.terminal, byUser: false)
-                self.showToast("\(rt.config.displayName) 已登录")
+                self.showToast("%@ 已登录", arguments: [String(describing: (rt.config.displayName))])
             }
         }
     }
@@ -1184,7 +1190,7 @@ final class AppModel: ObservableObject {
         imeVisible = false
         rt.guest.send(.pasteText(text)) { [weak self] r in
             guard let self, self.selected === rt, self.tab == .browser, rt.lifecycleRefusal == nil else { return }
-            if case .failure(let e) = r { self.showToast("输入失败：\(e)") }
+            if case .failure(let e) = r { self.showToast("输入失败：%@", arguments: [String(describing: (e))]) }
             if let v = rt.vmView { v.window?.makeFirstResponder(v) }
         }
     }

@@ -36,7 +36,7 @@ struct AccountEntrySheet: View {
             case .new:
                 if let restoreLink = spec.restoreLink {
                     Button { switchMode(to: .restore) } label: {
-                        Label(restoreLink, systemImage: "arrow.counterclockwise")
+                        Label(model.interfaceText(restoreLink), systemImage: "arrow.counterclockwise")
                     }
                     .buttonStyle(.cc)
                     .disabled(!model.canCreateAccount)
@@ -52,8 +52,8 @@ struct AccountEntrySheet: View {
                     Image(systemName: "arrow.left").font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(IconButtonStyle())
-                .help(backLabel)
-                .accessibilityLabel(backLabel)
+                .help(model.interfaceText(backLabel))
+                .accessibilityLabel(model.interfaceText(backLabel))
                 .transition(.opacity)
             }
         } trailingAccessory: {

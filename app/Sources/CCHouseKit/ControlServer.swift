@@ -470,11 +470,11 @@ final class ControlServer {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "将剪贴板图片粘贴到「\(rt.config.displayName)」？"
-        alert.informativeText = "仅将当前剪贴板中的图片发送到该隔离账号环境，不会同步到其他账号。"
-        alert.addButton(withTitle: "粘贴")
-        alert.addButton(withTitle: "本次会话不再询问")
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        alert.messageText = InterfaceTranslation.currentFormat("将剪贴板图片粘贴到「%@」？", arguments: [String(describing: (rt.config.displayName))])
+        alert.informativeText = InterfaceTranslation.current("仅将当前剪贴板中的图片发送到该隔离账号环境，不会同步到其他账号。")
+        alert.addButton(withTitle: InterfaceTranslation.current("粘贴"))
+        alert.addButton(withTitle: InterfaceTranslation.current("本次会话不再询问"))
+        alert.addButton(withTitle: InterfaceTranslation.current("取消")).keyEquivalent = "\u{1b}"
         switch await PanelPresenter.present(alert, over: window) {
         case .alertFirstButtonReturn: return .once
         case .alertSecondButtonReturn: return .allowSession
@@ -685,7 +685,7 @@ final class ControlServer {
             do {
                 // Same checks as the app's 添加 path (revalidate + pin inside AccountRuntime.addFolder).
                 let f = try rt.addFolder(snap)
-                model.showToast("已共享 \(FolderPolicy.display(snap.realPath)) → \(FolderPolicy.guestDisplay(f.guestMount))（来自终端）")
+                model.showToast("已共享 %@ → %@（来自终端）", arguments: [String(describing: (FolderPolicy.display(snap.realPath))), String(describing: (FolderPolicy.guestDisplay(f.guestMount)))])
                 return .success((f.guestMount, nil))
             } catch {
                 return .failure(Refusal(data: ControlResponse.error("共享失败：\(error)", code: "share_failed")))

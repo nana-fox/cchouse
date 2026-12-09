@@ -18,11 +18,15 @@ final class Issue7PreferencesLayoutTests: XCTestCase {
         return host.fittingSize.width
     }
 
-    func testTierRowFitsTheDefaultSheetWidth() {
+    func testTierRowFitsTheDefaultSheetWidth() throws {
         _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/cchtier-" + String(UUID().uuidString.prefix(8)))
+        let model = try AppModel(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+        defer { model.shutdownControl(); try? FileManager.default.removeItem(at: root) }
+        model.setInterfaceLanguage("zh")
         XCTAssertEqual(PreferencesSheet.width, 456, "fixture: the standard sheet width (docs/ux/README.md §6)")
         for tier in SizeTier.allCases {
-            let row = naturalWidth(TierPreferenceRow(selection: .constant(tier)))
+            let row = naturalWidth(TierPreferenceRow(selection: .constant(tier)).environmentObject(model))
             XCTAssertLessThanOrEqual(row, contentWidth,
                                      "\(tier): 「新账号的配置」 needs \(row)pt untruncated but the sheet gives it \(contentWidth)pt")
         }

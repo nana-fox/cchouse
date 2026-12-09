@@ -87,7 +87,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
             self.connecting = false
             switch r {
             case .failure(let e):
-                self.view.feed(text: "\r\n\u{1b}[31m无法连接终端服务：\(e.localizedDescription)\u{1b}[0m\r\n")
+                self.view.feed(text: "\r\n\u{1b}[31m\(InterfaceTranslation.currentFormat("无法连接终端服务：%@", arguments: [String(describing: (e.localizedDescription))]))\u{1b}[0m\r\n")
             case .success(let conn):
                 guard runtime.lifecycleRefusal == nil, runtime.vm === vm else { conn.close(); return }
                 let cwd = self.availableCwd(cwd, in: runtime)
@@ -159,8 +159,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         link = nil
         l.tearDown()
         isLive = false
-        let tail = code.map { "进程已退出（\($0)）" } ?? "会话已结束"
-        view.feed(text: "\r\n\u{1b}[2m[\(tail)，按回车重新连接]\u{1b}[0m\r\n")
+        let tail = code.map { InterfaceTranslation.currentFormat("进程已退出（%@）", arguments: [String($0)]) } ?? InterfaceTranslation.current("会话已结束")
+        view.feed(text: "\r\n\u{1b}[2m[\(InterfaceTranslation.currentFormat("%@，按回车重新连接", arguments: [String(describing: (tail))]))]\u{1b}[0m\r\n")
     }
 
     func close() {

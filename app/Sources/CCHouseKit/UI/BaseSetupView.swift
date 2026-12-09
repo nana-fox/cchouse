@@ -48,7 +48,7 @@ struct BaseSetupView: View {
         if inSheet {
             // Closing (× / Esc) only hides the sheet: a running download / install continues in the background
             // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate 取消 button.
-            CCSheet(model.interfaceText(title), onClose: { model.sheet = nil }) { content }
+            CCSheet(model.interfaceText(model.interfaceText(title)), onClose: { model.sheet = nil }) { content }
         } else {
             ViewThatFits(in: .vertical) {
                 page
@@ -67,7 +67,7 @@ struct BaseSetupView: View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 18) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(model.interfaceText(title)).font(.system(size: 26, weight: .bold))
+                    Text(model.interfaceText(model.interfaceText(title))).font(.system(size: 26, weight: .bold))
                         .foregroundStyle(Color(hex: 0x182B47))
                     Text(model.words("运行环境保存在这台 Mac 上，之后添加账号时可以复用。",
                                      "This Mac keeps the runtime so future accounts can reuse it."))
@@ -160,7 +160,7 @@ struct BaseSetupView: View {
             switch facts.state {
             case .working(let title, let detail, let fraction):
                 HStack(alignment: .firstTextBaseline) {
-                    Text(model.interfaceText(title)).font(.headline).foregroundStyle(Palette.ink)
+                    Text(model.interfaceText(model.interfaceText(title))).font(.headline).foregroundStyle(Palette.ink)
                     if !inSheet, let fraction {
                         Spacer()
                         Text(fraction, format: .percent.precision(.fractionLength(0)))
@@ -169,7 +169,7 @@ struct BaseSetupView: View {
                 }
                 if let fraction { WizardProgressBar(value: fraction) }
                 else { ProgressView().progressViewStyle(.linear) }
-                if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Palette.ink2).monospacedDigit() }
+                if let detail { Text(model.interfaceText(detail)).font(.system(size: 12)).foregroundStyle(Palette.ink2).monospacedDigit() }
                 Button(model.interfaceText(SetupScreenSpec.cancelTitle)) { setup.cancel() }
                     .buttonStyle(.cc).disabled(facts.cancelling)
             case .idle, .failed:
@@ -200,6 +200,7 @@ struct BaseSetupView: View {
 
 /// A failure in plain words, with the technical reason folded underneath (for bug reports).
 struct FailureNote: View {
+    @EnvironmentObject private var model: AppModel
     let message: String
     let detail: String?
     @State private var open = false
@@ -209,11 +210,11 @@ struct FailureNote: View {
             ErrorNote(text: message)
             if let detail, !detail.isEmpty {
                 DisclosureGroup(isExpanded: $open) {
-                    Text(detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
+                    Text(model.interfaceText(detail)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } label: {
-                    Text("详细原因").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    Text(model.interfaceText("详细原因")).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                 }
                 .tint(Palette.ink3)
             }

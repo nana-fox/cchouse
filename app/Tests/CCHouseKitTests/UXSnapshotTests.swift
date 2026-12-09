@@ -38,6 +38,11 @@ final class UXSnapshotTests: XCTestCase {
         }
         if let account { try store.save(account) }
         if let state { store.saveState(state) }
+        else {
+            var state = GlobalState()
+            state.interfaceLanguage = "zh" // Stable fixture language regardless of the test host.
+            store.saveState(state)
+        }
         if readyBase {
             let media = Data("fixture".utf8)
             let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
@@ -68,7 +73,18 @@ final class UXSnapshotTests: XCTestCase {
             }
             bundle = try XCTUnwrap(Bundle(url: bundleURL))
         } else { bundle = .main }
-        let model = try AppModel(paths: paths, secrets: nil, runtimeBundle: bundle)
+        let languageRoot = root.appendingPathComponent("Interface.bundle/Contents")
+        let languageResources = languageRoot.appendingPathComponent("Resources")
+        try FileManager.default.createDirectory(at: languageResources, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.cchouse.ux-languages",
+            "CFBundlePackageType": "BNDL", "CFBundleDevelopmentRegion": "zh-Hans", "CFBundleLocalizations": ["zh-Hans", "en"]],
+            format: .xml, options: 0).write(to: languageRoot.appendingPathComponent("Info.plist"))
+        let repoResources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources")
+        for language in ["en.lproj", "zh-Hans.lproj"] {
+            try FileManager.default.copyItem(at: repoResources.appendingPathComponent(language), to: languageResources.appendingPathComponent(language))
+        }
+        let interfaceBundle = try XCTUnwrap(Bundle(url: languageRoot.deletingLastPathComponent()))
+        let model = try AppModel(paths: paths, secrets: nil, runtimeBundle: bundle, interfaceBundle: interfaceBundle)
         if runtimeUpdate { XCTAssertTrue(model.baseUpdateAvailable) }
         if readyBase { XCTAssertTrue(model.canCreateAccount) }
         return (model, root)
@@ -850,7 +866,7 @@ final class UXSnapshotTests: XCTestCase {
     func testSourceLintSheetsAnswerEscape() throws {
         let chrome = try source("UI/SheetChrome.swift")
         XCTAssertTrue(chrome.contains("button.keyboardShortcut(.cancelAction)"))
-        XCTAssertTrue(chrome.contains(".help(\"关闭\")") && chrome.contains(".accessibilityLabel(\"关闭\")"))
+        XCTAssertTrue(chrome.contains(".help(model.interfaceText(\"关闭\"))") && chrome.contains(".accessibilityLabel(model.interfaceText(\"关闭\"))"))
         for file in ["UI/NodeSheet.swift", "UI/BackupSheets.swift", "UI/PreferencesSheet.swift"] {
             let text = try source(file)
             for footer in text.components(separatedBy: "var footer: some View {").dropFirst() {
@@ -1230,6 +1246,94 @@ final class UXSnapshotTests: XCTestCase {
         window.contentView = host(RootView(), model: model)
         window.makeKeyAndOrderFront(nil)
         return window
+    }
+
+    private func proxySheetWindow<V: View>(_ view: V, model: AppModel) -> NSWindow {
+        let content = host(view, model: model)
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10000, y: -10000), size: content.fittingSize),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = content
+        window.makeKeyAndOrderFront(nil)
+        settle(content)
+        return window
+    }
+
+    func testRenderEnglishProxySheetsFollowSidebarLanguage() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("en")
+        for expanded in [false, true] {
+            let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+            wizard.relayExpanded = expanded
+            let sheet = AccountEntrySheet(wizard: wizard, restoreFlow: RestoreFlow(model: model))
+            let window = proxySheetWindow(sheet, model: model)
+            defer { window.orderOut(nil) }
+            XCTAssertNil(accessibleControl("interface.language", in: try XCTUnwrap(window.contentView)), "Language belongs in the sidebar footer")
+            for text in ["New account", "Dedicated proxy", "Mac network", "Offline", "Name", "Account 1",
+                         "Proxy link", "Get a dedicated proxy", "Paste a proxy link", "Advanced", "Restore backup"] {
+                _ = try location(of: text, in: window)
+            }
+            let check = try XCTUnwrap(accessibleControl("proxy.check", in: try XCTUnwrap(window.contentView)))
+            XCTAssertEqual(check.accessibilityLabel?(), "Check")
+            XCTAssertEqual(check.isAccessibilityEnabled?(), false)
+            if expanded {
+                for text in ["Relay proxy", "Paste a relay proxy link", "Connection order"] { _ = try location(of: text, in: window) }
+            }
+            try shot(expanded ? "node-new-english-relay" : "node-new-english", sheet, model: model)
+        }
+        for mode: NetworkMode in [.hostDirect, .offline] {
+            let runtime = AccountRuntime(config: fixtureAccount(mode), store: model.store)
+            let sheet = NodeSheet(wizard: NodeWizard(model: model, kind: .replace(runtime), prefill: nil))
+            let window = proxySheetWindow(sheet, model: model)
+            defer { window.orderOut(nil) }
+            XCTAssertNil(accessibleControl("interface.language", in: try XCTUnwrap(window.contentView)))
+            for text in ["Bind proxy", "After binding", "networking pauses", "cannot switch back", "Proxy link", "Advanced"] {
+                _ = try location(of: text, in: window)
+            }
+            let check = try XCTUnwrap(accessibleControl("proxy.check", in: try XCTUnwrap(window.contentView)))
+            XCTAssertEqual(check.accessibilityLabel?(), "Check")
+            XCTAssertEqual(check.isAccessibilityEnabled?(), false)
+            try shot(mode == .hostDirect ? "node-bind-hostdirect-english" : "node-bind-offline-english", sheet, model: model)
+        }
+    }
+
+    func testRenderSamePathToastEnglish() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("en")
+        model.showToast("同路径设置已更新；已打开的终端会话请重新 cd 或重开会话", duration: 30)
+        let window = firstUseWindow(model)
+        defer { window.orderOut(nil) }
+        _ = try location(of: "Same-path setting updated", in: window)
+        try shot("workspace-samepath-toast-english", RootView(), model: model, canvas: CGSize(width: 1120, height: 730))
+        model.showToast("%@ 已关机", arguments: ["Claude Code 已更新到 2.0"], duration: 30)
+        XCTAssertEqual(model.toast?.message, "Claude Code 已更新到 2.0 已关机", "Raw event text stays unchanged")
+        let toast = try XCTUnwrap(model.toast)
+        XCTAssertEqual(model.interfaceFormat(try XCTUnwrap(toast.localizationKey), arguments: toast.arguments),
+                       "Claude Code 已更新到 2.0 shut down")
+    }
+
+    func testEnglishCreatedFailureOnlyCloses() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("en")
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        wizard.phase = .failed("已创建，但启动失败：缺少检测组件")
+        let window = proxySheetWindow(NodeSheet(wizard: wizard), model: model)
+        defer { window.orderOut(nil) }
+        _ = try location(of: "Account created", in: window)
+        var labels: [String] = []
+        var pending: [AnyObject] = [try XCTUnwrap(window.contentView)]
+        var seen = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+            guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+            if node.accessibilityRole?() == .button, let label = node.accessibilityLabel?() { labels.append(label) }
+            pending += (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
+        }
+        XCTAssertTrue(labels.contains("Close"))
+        XCTAssertFalse(labels.contains("Back"))
+        XCTAssertFalse(labels.contains("Create"))
     }
 
     func testLanguageMenuOffersThreeDirectChoices() throws {

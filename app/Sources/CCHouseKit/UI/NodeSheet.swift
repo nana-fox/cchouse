@@ -125,6 +125,7 @@ final class NodeWizard: ObservableObject {
                                                hasExitText: !trimmedExit.isEmpty, latencyMs: result?.latencyMs))
     }
     var title: String { spec.title }
+    var checkedLatencyMs: Int? { result?.latencyMs }
 
     var targetDisplayName: String { targetName }
 
@@ -412,7 +413,7 @@ struct NodeSheetPage {
                 VStack(alignment: .leading, spacing: 8) {
                     ModeTabs(selection: $wizard.netMode)
                     if let desc = wizard.spec.modeDescription {
-                        Text(desc)
+                        Text(model.interfaceText(desc))
                             .font(.system(size: 12))
                             .foregroundStyle(Palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -425,17 +426,17 @@ struct NodeSheetPage {
             }
         case .checking, .failed, .passed:
             if wizard.createsWithoutNode, case .failed(let msg) = wizard.phase {
-                ErrorNote(text: msg)
+                ErrorNote(text: model.interfaceText(msg))
             } else {
                 checkRows
             }
         case .building(let p, _):
-            Text("正在创建「\(wizard.buildingName ?? wizard.displayName)」").bold().foregroundStyle(Palette.ink)
+            Text(model.words("正在创建「\(wizard.buildingName ?? wizard.displayName)」", "Creating “\(wizard.buildingName ?? wizard.displayName)”…")).bold().foregroundStyle(Palette.ink)
             WizardProgressBar(value: p)
         case .ready(let id):
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
-                Text("\(model.runtime(id)?.config.displayName ?? id.rawValue) 已就绪").bold().foregroundStyle(Palette.ink)
+                Text(model.words("\(model.runtime(id)?.config.displayName ?? id.rawValue) 已就绪", "\(model.runtime(id)?.config.displayName ?? id.rawValue) is ready")).bold().foregroundStyle(Palette.ink)
                 Spacer()
             }
         }
@@ -445,7 +446,7 @@ struct NodeSheetPage {
             // The only two warnings the form keeps: binding locks the account to the proxy (and restarts it),
             // and a different region can trip risk control on a logged-in account.
             if let warning = wizard.spec.warning {
-                NoteBox(tone: .amber, text: warning)
+                NoteBox(tone: .amber, text: model.interfaceText(warning))
             }
             CCFormField("代理链接") {
                 CCTextField(text: $wizard.exit, placeholder: "粘贴代理链接，或 IP:端口:用户名:密码", style: .mono,
@@ -457,14 +458,14 @@ struct NodeSheetPage {
                             NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
                         } label: {
                             HStack(spacing: 3) {
-                                Text(title)
+                                Text(model.interfaceText(title))
                                 Image(systemName: "arrow.up.right")
                                     .font(.system(size: 10, weight: .semibold))
                             }
                         }
                         .buttonStyle(.ccLink)
-                        .help("在浏览器中打开 cchouse.app/cloud")
-                        .accessibilityLabel(title)
+                        .help(model.interfaceText("在浏览器中打开 cchouse.app/cloud"))
+                        .accessibilityLabel(model.interfaceText(title))
                     } else {
                         // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
                         Color.clear.frame(width: 0, height: 22)
@@ -484,7 +485,7 @@ struct NodeSheetPage {
                     HStack(spacing: 4) {
                         Image(systemName: wizard.isRelayVisible ? "chevron.down" : "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
-                        Text(wizard.usesRelay && !wizard.isRelayVisible ? "高级：经中转连接（已启用）" : "高级：经中转连接")
+                        Text(model.interfaceText(wizard.usesRelay && !wizard.isRelayVisible ? "高级：经中转连接（已启用）" : "高级：经中转连接"))
                     }
                 }
                 .buttonStyle(.ccLink)
@@ -498,7 +499,7 @@ struct NodeSheetPage {
                                 dot: wizard.usesRelay ? dotColor(for: wizard.frontClassification) : nil)
                 } trailing: {
                     if !wizard.front.isEmpty {
-                        Button("清空") {
+                        Button(model.interfaceText("清空")) {
                             withAnimation(.easeOut(duration: 0.16)) {
                                 wizard.front = ""
                                 wizard.relayExpanded = false
@@ -513,14 +514,14 @@ struct NodeSheetPage {
                 if case .convert(let conversion) = wizard.frontClassification {
                     ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
                 }
-                Text("连接顺序：本机 → 中转代理 → 代理链接（最终 IP）")
+                Text(model.interfaceText("连接顺序：本机 → 中转代理 → 代理链接（最终 IP）"))
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: note) }
+            if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: model.words(note, "Same exit IP as “\(wizard.duplicateOf?.config.displayName ?? "")”")) }
             if let inline = inlineValidationNotice {
-                Text(inline.text)
+                Text(model.interfaceText(inline.text))
                     .font(.system(size: 12))
                     .foregroundStyle(inline.tone == .warning ? Palette.amber : Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -535,8 +536,8 @@ struct NodeSheetPage {
             switch wizard.frontClassification {
             case .empty, .convert: return nil
             case .valid: return (NodeParseError.empty.description, .error)
-            case .unsupported(let msg): return ("中转代理：\(msg)", .warning)
-            case .invalid(let msg): return ("中转代理：\(msg)", .error)
+            case .unsupported(let msg): return (model.words("中转代理：\(msg)", "Relay proxy: \(model.interfaceText(msg))"), .warning)
+            case .invalid(let msg): return (model.words("中转代理：\(msg)", "Relay proxy: \(model.interfaceText(msg))"), .error)
             }
         case .convert:
             return nil
@@ -548,8 +549,8 @@ struct NodeSheetPage {
             guard wizard.usesRelay else { return nil }
             switch wizard.frontClassification {
             case .empty, .valid, .convert: return nil
-            case .unsupported(let msg): return ("中转代理：\(msg)", .warning)
-            case .invalid(let msg): return ("中转代理：\(msg)", .error)
+            case .unsupported(let msg): return (model.words("中转代理：\(msg)", "Relay proxy: \(model.interfaceText(msg))"), .warning)
+            case .invalid(let msg): return (model.words("中转代理：\(msg)", "Relay proxy: \(model.interfaceText(msg))"), .error)
             }
         }
     }
@@ -564,15 +565,15 @@ struct NodeSheetPage {
             ForEach(rows, id: \.step.rawValue) { row in
                 StepRow(title: row.step.title, state: row.state)
             }
-            if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
+            if case .failed(let msg) = wizard.phase { ErrorNote(text: model.interfaceText(msg)) }
             if case .passed = wizard.phase, let warning = wizard.spec.warning {
-                NoteBox(tone: .amber, text: warning)
+                NoteBox(tone: .amber, text: model.interfaceText(warning))
             }
             if case .passed = wizard.phase, let latencyNote = wizard.spec.latencyNote {
-                NoteBox(tone: .amber, text: latencyNote)
+                NoteBox(tone: .amber, text: model.words(latencyNote, "High latency (\(wizard.checkedLatencyMs ?? 0) ms) may trigger disconnect protection. If using a relay, try one closer to you."))
             }
             if let note = wizard.spec.duplicateNote {
-                NoteBox(tone: .amber, text: note)
+                NoteBox(tone: .amber, text: model.words(note, "Same exit IP as “\(wizard.duplicateOf?.config.displayName ?? "")”"))
             }
     }
 
@@ -580,13 +581,14 @@ struct NodeSheetPage {
         switch wizard.phase {
         case .edit where wizard.createsWithoutNode:
             Spacer()
-            Button("创建") { wizard.createWithoutNode() }
+            Button(model.interfaceText("创建")) { wizard.createWithoutNode() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.nameError != nil || !model.canCreateAccount)
                 .keyboardShortcut(.defaultAction)
         case .edit:
             Spacer()
             Button(model.interfaceText(wizard.spec.checkTitle ?? "检测")) { wizard.runCheck() }
+                .accessibilityIdentifier("proxy.check")
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount))
                 .keyboardShortcut(.defaultAction)
@@ -600,10 +602,10 @@ struct NodeSheetPage {
         case .failed(let msg) where msg.hasPrefix("已创建"):
             // The account exists already (only its first boot failed): going back would create a second one.
             Spacer()
-            Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            Button(model.interfaceText("关闭")) { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .failed:
             Spacer()
-            Button("返回") { wizard.returnToEdit() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            Button(model.interfaceText("返回")) { wizard.returnToEdit() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         case .passed:
             Spacer()
             if let title = wizard.spec.secondaryTitle {
@@ -643,19 +645,20 @@ struct NodeSheetPage {
 }
 
 private struct ProxyConversionBox: View {
+    @EnvironmentObject private var model: AppModel
     let conversion: NodeInput.Conversion
     let apply: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(conversion.hint)
+            Text(model.words(conversion.hint, "Proxy address recognized. Choose a protocol to fill the link."))
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.natText)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
-                Button("按 SOCKS5 填入") { apply(conversion.socks5) }
+                Button(model.interfaceText("按 SOCKS5 填入")) { apply(conversion.socks5) }
                     .buttonStyle(.ccLink)
-                Button("按 HTTP 填入") { apply(conversion.http) }
+                Button(model.interfaceText("按 HTTP 填入")) { apply(conversion.http) }
                     .buttonStyle(.ccLink)
             }
         }
@@ -668,18 +671,20 @@ private struct ProxyConversionBox: View {
 
 /// `.mode-tabs`: 固定节点 / 本机网络 / 离线 (order and titles from NodeSheetSpec).
 private struct ModeTabs: View {
+    @EnvironmentObject private var model: AppModel
     @Binding var selection: NetworkMode
 
     var body: some View {
         CCSegmented(selection: $selection,
                     options: NodeSheetSpec.modeOptions.map { .init(value: $0.mode, title: $0.title) },
                     size: .regular30)
-            .accessibilityLabel("网络")
+            .accessibilityLabel(model.interfaceText("网络"))
     }
 }
 
 /// `.dial-ip-box`: the first hop's resolved entry IP, pinned into the link on confirm.
 private struct DialIPBox: View {
+    @EnvironmentObject private var model: AppModel
     var dial: NodeWizard.Dial
     var retry: () -> Void
 
@@ -690,13 +695,13 @@ private struct DialIPBox: View {
             EmptyView()
         case .failed(let host, let message):
             HStack(alignment: .top, spacing: 8) {
-                Text("找不到服务器 \(host)")
+                Text(model.words("找不到服务器 \(host)", "Cannot find server \(host)"))
                     .help(message)
                     .font(.system(size: 12)).foregroundStyle(Palette.dangerText)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重试", action: retry).buttonStyle(.cc)
+                Button(model.interfaceText("重试"), action: retry).buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 9)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.dangerBg))
@@ -723,6 +728,7 @@ struct WizardProgressBar: View {
 }
 
 struct StepRow: View {
+    @EnvironmentObject private var model: AppModel
     var title: String
     var state: NodeWizard.StepState
 
@@ -732,14 +738,14 @@ struct StepRow: View {
         let failed = state.isFailed
         let passed = isPassed
         HStack {
-            Text(title)
+            Text(model.interfaceText(title))
             Spacer()
             switch state {
-            case .waiting, .notRun: Text(state.label).foregroundStyle(Palette.ink3)
-            case .running: HStack(spacing: 6) { ProgressView().controlSize(.mini); Text(state.label) }
+            case .waiting, .notRun: Text(model.interfaceText(state.label)).foregroundStyle(Palette.ink3)
+            case .running: HStack(spacing: 6) { ProgressView().controlSize(.mini); Text(model.interfaceText(state.label)) }
             case .ok:
                 HStack(spacing: 5) {
-                    Text(state.label)
+                    Text(model.interfaceText(state.label))
                         .fontWeight(.medium)
                         .monospacedDigit()
                         .foregroundStyle(Palette.greenText)
@@ -748,7 +754,7 @@ struct StepRow: View {
                         .foregroundStyle(Palette.green)
                 }
             case .failed:
-                Text(state.label).monospacedDigit()
+                Text(model.interfaceText(state.label)).monospacedDigit()
             }
         }
         .font(.system(size: 12.5))

@@ -35,7 +35,7 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 ## Get Started in 3 Steps
 
 ### Step 1 — Prepare the runtime environment (one-time)
-On first launch, choose your language and preview a sample workspace. Name your first environment and choose its network, or select restore from backup. Review the estimated size and select **Start download** to fetch Linux, the built-in browser and Claude Code. **Download later** keeps your name and network choice. You can pause and resume preparation, and future accounts reuse the components. The built-in quick guide remains available from **Help → cchouse Guide**.
+On first launch, choose your language in the sidebar footer and preview a sample workspace. The workspace and dialogs follow that setting; dialogs have no separate language switch. Name your first environment and choose its network, or select restore from backup. Review the estimated size and select **Start download** to fetch Linux, the built-in browser and Claude Code. **Download later** keeps your name and network choice. You can pause and resume preparation, and future accounts reuse the components. The built-in quick guide remains available from **Help → cchouse Guide**.
 
 ### Step 2 — Create or restore an account
 Click **+ New environment** below the environment list (or **Restore from Backup…** / `⌘⇧R`), name your account (English or Chinese), and pick how it connects:

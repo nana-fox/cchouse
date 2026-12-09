@@ -28,15 +28,18 @@ struct RootView: View {
         .toolbar(removing: .sidebarToggle)
         .overlay(alignment: .top) { ToastView() }
         .sheet(item: $model.sheet) { sheet in
-            switch sheet {
-            case .firstAccount: NodeSheet(wizard: model.firstWizard)
-            case .accountEntry(let mode, let prefill): AccountEntrySheet(model: model, mode: mode, prefill: prefill)
-            case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
-            case .exportBackup(let rt): ExportBackupSheet(rt: rt)
-            case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
-            case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
-            case .guide: GuideSheet()
+            Group {
+                switch sheet {
+                case .firstAccount: NodeSheet(wizard: model.firstWizard)
+                case .accountEntry(let mode, let prefill): AccountEntrySheet(model: model, mode: mode, prefill: prefill)
+                case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
+                case .exportBackup(let rt): ExportBackupSheet(rt: rt)
+                case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
+                case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
+                case .guide: GuideSheet()
+                }
             }
+            .environment(\.locale, model.interfaceLocale)
         }
         .modifier(DialogsModifier())
         .environment(\.locale, model.interfaceLocale)
@@ -88,7 +91,7 @@ struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-            .disabled(!model.canCreateAccount).help(model.newAccountHelp)
+            .disabled(!model.canCreateAccount).help(model.interfaceText(model.newAccountHelp))
             Spacer(minLength: 12)
             Text(model.words("本机 · 独立账号环境", "On this Mac · isolated environments"))
                 .font(.system(size: 12)).foregroundStyle(Color(hex: 0xBBCCDF))
@@ -137,10 +140,10 @@ struct SidebarRow: View {
         .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
         .contextMenu {
             let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
-            Button(PowerControlSpec.title(rt.vmState)) { model.powerToggle(rt) }
+            Button(model.interfaceText(PowerControlSpec.title(rt.vmState))) { model.powerToggle(rt) }
                 .disabled(powerRefusal != nil)
-            if let powerRefusal { Text(powerRefusal) }
-            if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认") { model.setDefault(rt) } }
+            if let powerRefusal { Text(model.interfaceText(powerRefusal)) }
+            if model.showsDefaultControls, !model.isDefault(rt) { Button(model.interfaceText("设为默认")) { model.setDefault(rt) } }
         }
     }
 
@@ -218,12 +221,12 @@ struct WorkspaceView: View {
             case .startupError(let err)?:
                 // The button is the hint: 关机, then start again.
                 errorBanner(err) {
-                    Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
+                    Button(model.interfaceText(PowerControlSpec.title(.running))) { model.powerToggle(rt) }.buttonStyle(.cc)
                         .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
                 }
             case .error(let err)?:
                 errorBanner(err) {
-                    Button("好") { rt.lastError = nil }.buttonStyle(.cc)
+                    Button(model.interfaceText("好")) { rt.lastError = nil }.buttonStyle(.cc)
                 }
             case .oauth?:
                 // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
@@ -249,7 +252,7 @@ struct WorkspaceView: View {
 
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
         HStack(spacing: 12) {
-            Text(error).font(.system(size: 12.5)).foregroundStyle(Palette.dangerText)
+            Text(model.interfaceText(error)).font(.system(size: 12.5)).foregroundStyle(Palette.dangerText)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             Spacer()
             action()
@@ -286,7 +289,7 @@ struct WorkspaceHeader: View {
                 Button(model.words(spec.powerTitle, rt.vmState == .stopped ? "Start" : "Stop")) { model.powerToggle(rt) }
                     .buttonStyle(WorkspaceSecondaryButtonStyle())
                     .disabled(spec.powerDisabledReason != nil)
-                    .help(spec.powerDisabledReason ?? model.words(spec.powerTitle, rt.vmState == .stopped ? "Start" : "Stop"))
+                    .help(spec.powerDisabledReason.map(model.interfaceText) ?? model.words(spec.powerTitle, rt.vmState == .stopped ? "Start" : "Stop"))
                     .accessibilityIdentifier("workspace.power")
                 MoreMenu(rt: rt)
             }
@@ -351,7 +354,7 @@ struct MoreMenu: View {
             ForEach(Array(spec.entries.enumerated()), id: \.offset) { _, entry in
                 switch entry {
                 case .status(let text):
-                    Text(text)
+                    Text(model.interfaceText(text))
                 case .separator:
                     Divider()
                 case .item(let item):
@@ -360,7 +363,7 @@ struct MoreMenu: View {
                     } label: {
                         Text(model.interfaceText(item.title))
                         if let subtitle = Self.menuSubtitle(for: item) {
-                            Text(subtitle)
+                            Text(model.interfaceText(subtitle))
                         }
                     }
                     .disabled(!item.isEnabled)
@@ -378,8 +381,8 @@ struct MoreMenu: View {
         .background(Palette.cardSurface, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline2))
         .accessibilityIdentifier("workspace.more")
-        .help("更多")
-        .accessibilityLabel("更多")
+        .help(model.interfaceText("更多"))
+        .accessibilityLabel(model.interfaceText("更多"))
     }
 
     static func menuSubtitle(for item: MoreMenuSpec.Item) -> String? {
@@ -398,7 +401,7 @@ struct MoreMenu: View {
             ForEach(Array(spec.entries.enumerated()), id: \.offset) { _, entry in
                 switch entry {
                 case .status(let text):
-                    Text(text)
+                    Text(model.interfaceText(text))
                         .font(.system(size: 12)).foregroundStyle(Palette.ink3)
                         .lineLimit(2)
                         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -409,7 +412,7 @@ struct MoreMenu: View {
                         perform(item.action)
                     }
                     .disabled(!item.isEnabled)
-                    .help(item.disabledReason ?? item.code ?? "")
+                    .help(model.interfaceText(item.disabledReason ?? item.code ?? ""))
                 }
             }
         }
@@ -431,11 +434,12 @@ struct MoreMenu: View {
     private func copy(_ s: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
-        model.showToast("已复制 \(s.count > 28 ? String(s.prefix(28)) + "…" : s)")
+        model.showToast("已复制 %@", arguments: [String(describing: (s.count > 28 ? String(s.prefix(28)) + "…" : s))])
     }
 }
 
 private struct MoreMenuRow: View {
+    @EnvironmentObject private var model: AppModel
     var title: String
     var code: String? = nil
     var danger = false
@@ -447,7 +451,7 @@ private struct MoreMenuRow: View {
         let lit = hovered && isEnabled
         Button(action: action) {
             HStack(spacing: 12) {
-                Text(title)
+                Text(model.interfaceText(title))
                     .font(.system(size: 13))
                     .foregroundStyle(lit ? .white : (!isEnabled ? Palette.ink3 : (danger ? Palette.red : Palette.ink)))
                 Spacer(minLength: 8)
@@ -477,13 +481,13 @@ struct DisconnectBanner: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            (Text(Self.title).bold().foregroundColor(Palette.dangerStrong)
-             + Text(rt.reconnecting ? " · 重试中（\(max(rt.retryCount, 1))）" : ""))
-                .help(rt.lastError ?? "")
+            (Text(model.interfaceText(Self.title)).bold().foregroundColor(Palette.dangerStrong)
+             + Text(rt.reconnecting ? model.interfaceFormat(" · 重试中（%@）", arguments: [String(max(rt.retryCount, 1))]) : ""))
+                .help(model.interfaceText(rt.lastError ?? ""))
             Spacer()
             HStack(spacing: 7) {
-                Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
-                Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
+                Button(model.interfaceText("更换")) { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                Button(model.interfaceText("重试")) { rt.reconnectNow() }.buttonStyle(.ccPrimary)
             }
         }
         .font(.system(size: 12.5))
@@ -502,10 +506,10 @@ struct OAuthBanner: View {
     var body: some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.mini)
-            Text(model.tab == .browser ? "请在下方完成授权" : "等待浏览器授权…")
+            Text(model.interfaceText(model.tab == .browser ? "请在下方完成授权" : "等待浏览器授权…"))
             Spacer()
-            if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCLinkButtonStyle(tint: Palette.infoText)) }
-            Button("取消") { model.cancelOAuth() }.buttonStyle(.cc)
+            if model.tab != .browser { Button(model.interfaceText("去授权")) { model.setTab(.browser) }.buttonStyle(CCLinkButtonStyle(tint: Palette.infoText)) }
+            Button(model.interfaceText("取消")) { model.cancelOAuth() }.buttonStyle(.cc)
         }
         .font(.system(size: 12.5))
         .foregroundStyle(Palette.infoText)
@@ -523,11 +527,12 @@ extension View {
 }
 
 struct BootOverlay: View {
+    @EnvironmentObject private var model: AppModel
     var text: String
     var body: some View {
         VStack(spacing: 10) {
             ProgressView().controlSize(.small)
-            Text(text).font(.system(size: 13)).foregroundStyle(Palette.ink2)
+            Text(model.interfaceText(text)).font(.system(size: 13)).foregroundStyle(Palette.ink2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial)
@@ -540,9 +545,9 @@ struct ToastView: View {
     var body: some View {
         if let t = model.toast {
             HStack(spacing: 10) {
-                Text(t.message)
+                Text(t.localizationKey.map { model.interfaceFormat($0, arguments: t.arguments) } ?? model.interfaceText(t.message))
                 if let undo = t.undo {
-                    Button("撤销") { undo(); }
+                    Button(model.interfaceText("撤销")) { undo(); }
                         .buttonStyle(.plain)
                         .padding(.horizontal, 9).padding(.vertical, 2)
                         .background(Capsule().fill(Color.white.opacity(0.18)))
@@ -573,12 +578,12 @@ struct WelcomeView: View {
                 .padding(.vertical, 16)
 
             HStack(spacing: 10) {
-                Button(OnboardingSpec.restoreTitle) {
+                Button(model.interfaceText(OnboardingSpec.restoreTitle)) {
                     model.restoreBackup()
                 }
                 .buttonStyle(.cc)
                 .disabled(!model.canCreateAccount)
-                .help(model.newAccountHelp)
+                .help(model.interfaceText(model.newAccountHelp))
 
                 Spacer()
 
@@ -587,12 +592,12 @@ struct WelcomeView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "plus").font(.system(size: 11.5, weight: .semibold))
-                        Text(OnboardingSpec.newAccountTitle)
+                        Text(model.interfaceText(OnboardingSpec.newAccountTitle))
                     }
                 }
                 .buttonStyle(.ccPrimary)
                 .disabled(!model.canCreateAccount)
-                .help(model.newAccountHelp)
+                .help(model.interfaceText(model.newAccountHelp))
                 .keyboardShortcut(.defaultAction)
             }
         }
