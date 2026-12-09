@@ -35,6 +35,14 @@ case "$1" in
   detach) [ -d "$2/cchouse.app" ] ;;
 esac
 STUB
+# Mock only the external UI-consent boundary; hashes, cold-start layout and process draining remain real.
+cat >tools/swift <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == */scripts/confirm-runtime.swift ]]
+[[ "$2" =~ ^[0-9]+$ ]]
+[ "${REFUSE_RUNTIME_CONSENT:-0}" = 0 ]
+STUB
 cat >fixture.app/Contents/MacOS/cchouse <<'STUB'
 #!/usr/bin/env python3
 import hashlib, json, os, signal, subprocess, sys, time
@@ -134,6 +142,8 @@ expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --mode layout
 expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-old.json
 expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json
 expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
+expect_fail env REFUSE_RUNTIME_CONSENT=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/refused-consent.json
+[ ! -e evidence/refused-consent.json ]
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
 expect_fail bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/wrong-guest.json
 [ "$(find evidence -type f | sort | paste -sd ' ' -)" = 'evidence/explicit-full.json evidence/layout-only.json evidence/release-smoke.json' ]

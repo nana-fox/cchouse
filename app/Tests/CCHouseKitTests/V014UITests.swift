@@ -87,10 +87,10 @@ final class V014UITests: XCTestCase {
         let src = try source("UI/RootView.swift")
         let sidebar = try XCTUnwrap(src.components(separatedBy: "struct SidebarView: View").last?
             .components(separatedBy: "struct SidebarRow: View").first)
-        XCTAssertTrue(sidebar.contains("List(selection: $model.selectedID)"), "native selectable sidebar list")
-        XCTAssertTrue(sidebar.contains(".listStyle(.sidebar)"))
+        XCTAssertTrue(sidebar.contains("SidebarRow(rt: rt)"), "the live sidebar renders accessible environment buttons")
         let row = try XCTUnwrap(src.components(separatedBy: "struct SidebarRow: View").last?
             .components(separatedBy: "struct WorkspaceView").first)
+        XCTAssertTrue(row.contains("Button { model.selectedID = rt.id }"))
         XCTAssertFalse(row.contains(".onTapGesture"))
         XCTAssertTrue(row.contains(".accessibilityLabel(Self.accessibilityLabel("))
         XCTAssertTrue(row.contains(".accessibilityAddTraits(Self.accessibilityTraits(active: active))"))

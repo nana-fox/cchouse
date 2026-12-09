@@ -1,0 +1,74 @@
+[
+  {
+    "hasAccounts" : false,
+    "hasDraft" : false,
+    "runtimeReady" : false,
+    "screen" : {
+      "showsGuide" : true,
+      "startsAtConfiguration" : false
+    }
+  },
+  {
+    "hasAccounts" : true,
+    "hasDraft" : false,
+    "runtimeReady" : false,
+    "screen" : {
+      "showsGuide" : false,
+      "startsAtConfiguration" : false
+    }
+  },
+  {
+    "hasAccounts" : false,
+    "hasDraft" : false,
+    "runtimeReady" : true,
+    "screen" : {
+      "showsGuide" : true,
+      "startsAtConfiguration" : false
+    }
+  },
+  {
+    "hasAccounts" : true,
+    "hasDraft" : false,
+    "runtimeReady" : true,
+    "screen" : {
+      "showsGuide" : false,
+      "startsAtConfiguration" : false
+    }
+  },
+  {
+    "hasAccounts" : false,
+    "hasDraft" : true,
+    "runtimeReady" : false,
+    "screen" : {
+      "showsGuide" : true,
+      "startsAtConfiguration" : true
+    }
+  },
+  {
+    "hasAccounts" : true,
+    "hasDraft" : true,
+    "runtimeReady" : false,
+    "screen" : {
+      "showsGuide" : false,
+      "startsAtConfiguration" : false
+    }
+  },
+  {
+    "hasAccounts" : false,
+    "hasDraft" : true,
+    "runtimeReady" : true,
+    "screen" : {
+      "showsGuide" : true,
+      "startsAtConfiguration" : true
+    }
+  },
+  {
+    "hasAccounts" : true,
+    "hasDraft" : true,
+    "runtimeReady" : true,
+    "screen" : {
+      "showsGuide" : false,
+      "startsAtConfiguration" : false
+    }
+  }
+]

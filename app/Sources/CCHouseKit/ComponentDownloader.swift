@@ -201,6 +201,33 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         try await Self.coordination.collect(in: paths, retaining: Set(retained))
     }
 
+    /// A read-only estimate. Preparation still verifies complete files and validates resumed responses.
+    static func estimatedDownloadBytes(_ manifest: RuntimeManifest, in paths: CCHPaths,
+                                       system: Bool, claude: Bool) -> UInt64 {
+        func remaining(_ hash: String, _ size: UInt64) -> UInt64 {
+            if (try? ComponentFiles.size(of: paths.downloadsSHA256Dir.appendingPathComponent(hash))) == size { return 0 }
+            guard size > 20_000_000,
+                  let partial = try? ComponentFiles.size(of: paths.downloadsPartDir.appendingPathComponent(hash + ".part")),
+                  partial < size else { return size }
+            return size - partial
+        }
+        var total: UInt64 = 0
+        if system {
+            total = remaining(manifest.debianImage.sha256, manifest.debianImage.sizeBytes)
+            for package in manifest.debPackages {
+                let (sum, overflow) = total.addingReportingOverflow(remaining(package.sha256, package.sizeBytes))
+                if overflow { return .max }
+                total = sum
+            }
+        }
+        let code = manifest.claudeCode
+        if claude, (try? ComponentFiles.size(of: paths.downloadsSHA256Dir.appendingPathComponent(code.rawSHA256))) != code.rawSizeBytes {
+            let (sum, overflow) = total.addingReportingOverflow(remaining(code.zstSHA256, code.zstSizeBytes))
+            return overflow ? .max : sum
+        }
+        return total
+    }
+
     static func hasPartials(in paths: CCHPaths) -> Bool {
         ((try? partialFiles(in: paths)) ?? []).contains { (try? ComponentFiles.size(of: $0)) ?? 0 > 0 }
     }

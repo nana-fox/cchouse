@@ -28,6 +28,7 @@ final class Issue67OverviewGateTests: XCTestCase {
         config.sharedFolders = [.init(id: "project", hostPath: project.path, guestMount: "/home/claude/share/project")]
         try store.save(config)
         model = try AppModel(paths: paths)
+        model.setInterfaceLanguage("zh") // This fixture asserts Chinese accessibility labels on every host.
     }
 
     override func tearDown() {

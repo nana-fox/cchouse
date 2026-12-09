@@ -103,15 +103,15 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。以 1 表示开启，0 表示关闭。完整输入与页面文案见同目录的 setup.json。
 
-        | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 标题 | 主按钮 | 自动开始 | 可新建账号 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 状态 | 需要准备 | 有新版 | 工作中 | 失败 | 暂停 | 有断点 | 标题 | 主按钮 | 首次助理可返回 | 自动开始 | 可新建账号 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let s = row.snapshot
             let spec = row.spec
             let input = [s.needsSetup, s.updating, s.working, s.failed, s.paused, s.hasPartial].map(bit)
-            let output = [spec.title, spec.primaryTitle, bit(spec.autoStart), bit(spec.newAccountEnabled)]
+            let output = [spec.title, spec.primaryTitle, bit(spec.allowsReturnToReview), bit(spec.autoStart), bit(spec.newAccountEnabled)]
             markdown += "| " + ([row.id] + input + output).joined(separator: " | ") + " |\n"
         }
         try assertGolden("setup.md", markdown)
@@ -744,6 +744,95 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    func testWorkspaceSchemeAMatrix() throws {
+        struct Row: Encodable {
+            let state: String
+            let pending: Bool
+            let busy: Bool
+            let screen: WorkspaceScreenSpec
+        }
+        let states: [(String, AccountRuntime.VMState)] = [("stopped", .stopped), ("starting", .starting), ("running", .running), ("stopping", .stopping)]
+        let rows = states.flatMap { name, state in
+            (0..<4).map { flags in
+                let pending = flags & 1 != 0, busy = flags & 2 != 0
+                return Row(state: name, pending: pending, busy: busy,
+                           screen: .derive(vmState: state, needsBinding: pending, lifecycleRefusal: busy ? "正在重置…" : nil))
+            }
+        }
+        XCTAssertTrue(rows.filter(\.busy).allSatisfy { $0.screen.powerDisabledReason != nil })
+        XCTAssertTrue(rows.filter { $0.state == "stopping" }.allSatisfy { $0.screen.powerDisabledReason != nil })
+        XCTAssertTrue(rows.filter { $0.pending && $0.state == "stopped" }.allSatisfy { $0.screen.powerDisabledReason != nil })
+        XCTAssertEqual(WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil).status, "运行中")
+        XCTAssertFalse(WorkspaceScreenSpec.usesTwoColumns(width: 579))
+        XCTAssertTrue(WorkspaceScreenSpec.usesTwoColumns(width: 580))
+        let timeout = WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil, startupStatus: "未响应")
+        XCTAssertEqual(timeout.status, "未响应")
+        XCTAssertEqual(timeout.englishStatus, "Not responding")
+        XCTAssertFalse(timeout.isRunning)
+        let waiting = WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil,
+                                                startupStatus: "正在启动…", awaitingGuestStartup: true)
+        XCTAssertEqual(waiting.englishStatus, "Starting…")
+        XCTAssertFalse(waiting.isRunning)
+        let disconnected = WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil, disconnected: true)
+        XCTAssertEqual(disconnected.status, AccountPhase.pausedDisconnected.label)
+        try assertSheetMatrix("workspace-scheme-a", title: "方案 A 工作区标题与电源门控", rows: rows + [
+            Row(state: "waiting-for-guest", pending: false, busy: false, screen: waiting),
+            Row(state: "guest-timeout", pending: false, busy: false, screen: timeout)
+        ],
+                              headers: ["电源状态", "待绑定", "账号操作中", "状态标签", "电源动作", "禁用原因"]) {
+            [$0.state, $0.pending ? "是" : "否", $0.busy ? "是" : "否", $0.screen.status, $0.screen.powerTitle, $0.screen.powerDisabledReason ?? "—"]
+        }
+    }
+
+    func testFirstUseCompletionMatrix() throws {
+        struct Row: Encodable {
+            let hasAccounts: Bool
+            let runtimeReady: Bool
+            let hasDraft: Bool
+            let screen: FirstUseScreenSpec
+        }
+        let rows = (0..<8).map { flags in
+            let accounts = flags & 1 != 0, ready = flags & 2 != 0, draft = flags & 4 != 0
+            return Row(hasAccounts: accounts, runtimeReady: ready, hasDraft: draft,
+                       screen: .derive(hasAccounts: accounts, hasDraft: draft))
+        }
+        XCTAssertTrue(rows.filter(\.hasAccounts).allSatisfy { !$0.screen.showsGuide })
+        XCTAssertTrue(rows.filter { !$0.hasAccounts }.allSatisfy { $0.screen.showsGuide })
+        XCTAssertTrue(rows.filter { !$0.hasAccounts && !$0.hasDraft }.allSatisfy { !$0.screen.startsAtConfiguration })
+        try assertSheetMatrix("first-use-completion", title: "无账号引导与运行环境复用", rows: rows,
+                              headers: ["已有账号", "环境就绪", "保留草稿", "显示引导", "继续环境设置"]) {
+            [$0.hasAccounts, $0.runtimeReady, $0.hasDraft, $0.screen.showsGuide, $0.screen.startsAtConfiguration].map { $0 ? "是" : "否" }
+        }
+    }
+
+    func testAccountNameLanguageMatrix() throws {
+        struct Row: Encodable {
+            let language: String
+            let typed: String
+            let existing: [String]
+            let placeholder: String
+            let displayName: String
+            let error: String?
+        }
+        let cases: [(String, String, [String])] = [
+            ("zh", "", []), ("en", "", []), ("en", "", ["account 2"]),
+            ("en", "自定义工作", []), ("zh", "My Work", []),
+            ("en", String(repeating: "x", count: 41), []),
+            ("en", "Work", ["Work"]), ("zh", "工作", ["工作"])
+        ]
+        let rows = cases.map { language, typed, existing in
+            let prefix = language == "en" ? "Account" : "账号"
+            return Row(language: language, typed: typed, existing: existing,
+                       placeholder: NodeWizard.displayName(typed: "", existing: existing, defaultPrefix: prefix),
+                       displayName: NodeWizard.displayName(typed: typed, existing: existing, defaultPrefix: prefix),
+                       error: NodeWizard.nameError(typed: typed, existing: existing, english: language == "en"))
+        }
+        try assertSheetMatrix("account-name-language", title: "账号名称本地化", rows: rows,
+                              headers: ["语言", "输入", "占位提示", "实际名称", "校验提示"]) {
+            [$0.language, $0.typed.isEmpty ? "（空）" : $0.typed, $0.placeholder, $0.displayName, $0.error ?? "—"]
+        }
+    }
+
     func testOnboardingMatrix() throws {
         let rows = OnboardingSpec.Surface.allCases.flatMap { surface in
             OnboardingSpec.Slide.allCases.map { slide in
@@ -929,7 +1018,7 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(NodeSheetSpec.modeOptions.map(\.title), ["独立代理", "本机网络", "离线"])
         XCTAssertEqual(model.onboardingSlide, .isolation)
         let fresh = SetupScreenSpec.derive(.init(surface: .page, needsSetup: true))
-        XCTAssertTrue(fresh.autoStart)
+        XCTAssertFalse(fresh.autoStart, "A fresh install must wait for explicit download consent")
         XCTAssertFalse(fresh.newAccountEnabled)
         // Wording lives in the L2 matrix goldens; only pause behavior is frozen here.
         for surface in Surface.allCases {

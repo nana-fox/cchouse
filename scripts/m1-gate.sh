@@ -84,6 +84,7 @@ ACCT_OFF="gate02"    # offline
 ACCT_NAT="gate03"    # host_direct (only seeded when the base has netmode_dhcp)
 TLS_PID=""
 APP_PID=""
+CONFIRM_PID=""
 DMG_MOUNT=""
 DMG_SHA=""
 APP_COMMIT=""
@@ -101,6 +102,15 @@ stop_tls() {
   fi
 }
 
+stop_runtime_confirmation() {
+  [ -n "$CONFIRM_PID" ] || return 0
+  # The private group also covers Swift's compiler/interpreter children.
+  kill -TERM -- "-$CONFIRM_PID" 2>/dev/null || kill -TERM "$CONFIRM_PID" 2>/dev/null
+  kill -KILL -- "-$CONFIRM_PID" 2>/dev/null || kill -KILL "$CONFIRM_PID" 2>/dev/null
+  wait "$CONFIRM_PID" 2>/dev/null
+  CONFIRM_PID=""
+}
+
 stop_gate_app() {
   local _
   [ -n "$APP_PID" ] || return 0
@@ -113,6 +123,7 @@ stop_gate_app() {
 }
 
 cleanup_work() {
+  stop_runtime_confirmation
   stop_tls
   stop_gate_app
   if [ -n "$DMG_MOUNT" ] && ! hdiutil detach "$DMG_MOUNT" -quiet; then
@@ -481,6 +492,18 @@ seed_account() { # seed_account ACCT MODE (clone of the temporary base)
   kit seed "$CCHOUSE_HOME" "$acct" "$SHARE" "$mode" <"$WORK/base-metadata.json"
 }
 
+confirm_runtime_preparation() {
+  local rc=0
+  # A foreground external command defers Bash's TERM trap. wait is interruptible,
+  # so cleanup can stop confirmation before it presses anything after cancellation.
+  python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' \
+    swift "$ROOT/scripts/confirm-runtime.swift" "$1" &
+  CONFIRM_PID=$!
+  wait "$CONFIRM_PID" || rc=$?
+  stop_runtime_confirmation
+  return "$rc"
+}
+
 prepare_host_claude() {
   local base="$1" prep_home="$WORK/cache-prep-home" version started="$SECONDS" failure
   mkdir -p "$prep_home" || return 1
@@ -501,6 +524,10 @@ prepare_host_claude() {
     python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
   APP_PID=$!
+  if ! confirm_runtime_preparation "$APP_PID" >&2; then
+    stop_gate_app
+    return 1
+  fi
   while [ ! -s "$prep_home/claude-bin/current" ] || [ ! -s "$prep_home/base/manifest.json" ]; do
     # Same fast-fail as release-smoke.sh: the app reports and keeps running after a failed preparation.
     if failure="$(grep -m1 'cchouse: runtime preparation failed:' "$WORK/claude-prep.out" 2>/dev/null)"; then

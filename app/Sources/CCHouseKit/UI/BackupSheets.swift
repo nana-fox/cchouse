@@ -160,7 +160,7 @@ struct ExportBackupSheet: View {
         case .form:
             Spacer()
             Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            Button(spec.primaryTitle ?? "导出…") { chooseDestinationAndExport() }
+            Button(model.interfaceText(spec.primaryTitle ?? "导出…")) { chooseDestinationAndExport() }
                 .buttonStyle(.ccPrimary)
                 .disabled(!canStartExport)
                 .keyboardShortcut(.defaultAction)
@@ -171,15 +171,15 @@ struct ExportBackupSheet: View {
 
         case .failed:
             Spacer()
-            Button(spec.primaryTitle ?? "返回") { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            Button(model.interfaceText(spec.primaryTitle ?? "返回")) { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .done(let url):
-            Button(spec.secondaryTitle ?? "在访达中显示") {
+            Button(model.interfaceText(spec.secondaryTitle ?? "在访达中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
             .buttonStyle(.cc)
             Spacer()
-            Button(spec.primaryTitle ?? "完成") { model.sheet = nil }
+            Button(model.interfaceText(spec.primaryTitle ?? "完成")) { model.sheet = nil }
                 .buttonStyle(.ccPrimary)
                 .keyboardShortcut(.defaultAction)
         }
@@ -248,7 +248,7 @@ struct RestoreBackupSheet {
         switch flow.phase {
         case .pickFile:
             HStack(spacing: 8) {
-                Text(flow.selectedURL?.lastPathComponent ?? "尚未选择 .cchbackup 备份文件")
+                Text(flow.selectedURL?.lastPathComponent ?? model.interfaceText("尚未选择 .cchbackup 备份文件"))
                     .font(.system(size: 12.5, design: flow.selectedURL == nil ? .default : .monospaced))
                     .foregroundStyle(flow.selectedURL == nil ? Palette.ink3 : Palette.ink)
                     .lineLimit(1)
@@ -283,7 +283,7 @@ struct RestoreBackupSheet {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(rt?.config.displayName ?? id.rawValue) 已恢复").bold().foregroundStyle(Palette.ink)
                     if let note = spec.browserNote {
-                        Text(note).font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                        Text(model.interfaceText(note)).font(.system(size: 12)).foregroundStyle(Palette.ink2)
                     }
                 }
                 Spacer()
@@ -360,7 +360,7 @@ struct RestoreBackupSheet {
 
     @ViewBuilder
     private func badge(_ title: String, included: Bool) -> some View {
-        Text(title)
+        Text(model.interfaceText(title))
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(included ? Palette.greenText : Palette.ink3)
             .padding(.horizontal, 8).padding(.vertical, 3)
@@ -373,7 +373,7 @@ struct RestoreBackupSheet {
         case .pickFile:
             Spacer()
             Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            Button(spec.primaryTitle ?? "继续") { flow.inspectSelected() }
+            Button(model.interfaceText(spec.primaryTitle ?? "继续")) { flow.inspectSelected() }
                 .buttonStyle(.ccPrimary)
                 .disabled(!flow.canInspect)
                 .keyboardShortcut(.defaultAction)
@@ -383,30 +383,30 @@ struct RestoreBackupSheet {
             Button("取消") { flow.cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
 
         case .preview(let inspected):
-            Button(spec.secondaryTitle ?? "返回") { flow.reselectFile(inspected) }
+            Button(model.interfaceText(spec.secondaryTitle ?? "返回")) { flow.reselectFile(inspected) }
             .buttonStyle(.cc)
             Spacer()
-            Button(spec.primaryTitle ?? "恢复") { flow.startRestore(inspected) }
+            Button(model.interfaceText(spec.primaryTitle ?? "恢复")) { flow.startRestore(inspected) }
                 .buttonStyle(.ccPrimary)
                 .disabled(!flow.canRestore(inspected))
                 .keyboardShortcut(.defaultAction)
 
         case .failed(_, let inspected):
             Spacer()
-            Button(spec.primaryTitle ?? "返回") { flow.returnFromFailure(inspected) }
+            Button(model.interfaceText(spec.primaryTitle ?? "返回")) { flow.returnFromFailure(inspected) }
                 .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .createdIncomplete(let id, _):
             Spacer()
-            Button(spec.primaryTitle ?? "前往账号") { finish(id) }
+            Button(model.interfaceText(spec.primaryTitle ?? "前往账号")) { finish(id) }
                 .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
 
         case .ready(let id, _):
             Spacer()
             if let secondary = spec.secondaryTitle {
-                Button(secondary) { finish(id) }.buttonStyle(.cc)
+                Button(model.interfaceText(secondary)) { finish(id) }.buttonStyle(.cc)
             }
-            Button(spec.primaryTitle ?? "完成") {
+            Button(model.interfaceText(spec.primaryTitle ?? "完成")) {
                 if let rt = model.runtime(id), NodeWizard.needsBinding(rt) {
                     model.selectedID = id
                     model.tab = .overview
