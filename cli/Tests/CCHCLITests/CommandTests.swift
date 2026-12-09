@@ -70,6 +70,29 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Command.parse(["list", "x"]), .failure(.unexpected("x")))
     }
 
+    func testPluginAccountNamesKeepTheirAttachFallback() throws {
+        for name in ["plugin", "p"] {
+            XCTAssertEqual(try Command.parse([name]).get(), .attach(id(name), exec: []))
+            XCTAssertEqual(try Command.parse([name, "--", "ls", "-a"]).get(),
+                           .attach(id(name), exec: ["ls", "-a"]))
+            XCTAssertEqual(try Command.parse(["attach", name]).get(), .attach(id(name), exec: []))
+            XCTAssertEqual(try Command.parse(["attach", name, "--", "on"]).get(),
+                           .attach(id(name), exec: ["on"]))
+            XCTAssertEqual(Command.parse([name, "unknown"]), .failure(.unexpected("unknown")))
+        }
+    }
+
+    func testClaudeEntryPointsForwardPluginLikeArguments() throws {
+        let args = ["plugin", "on", "hello-http", "-a", "fixture"]
+        for argv in [["cch", "claude"] + args, ["cch-claude"] + args] {
+            let invocation = try Command.Invocation(argv: argv, environment: ["CCH_ACCOUNT": "chosen"],
+                                                    stdinIsTTY: false, stdoutIsTTY: false)
+            XCTAssertEqual(invocation.accountOverride, id("chosen"))
+            XCTAssertEqual(invocation.command, .claude(args))
+            XCTAssertEqual(invocation.session(cols: 80, rows: 24, hostCwd: "/fixture")?.exec, ["claude"] + args)
+        }
+    }
+
     func testCopiedCommandAttachesToStoredAccount() throws {
         let accountIDs = ["claude", "list", "ls", "start", "stop", "ssh-proxy", "attach", "use", "help",
                           "work-01", "12345678901234567890123456789012"]

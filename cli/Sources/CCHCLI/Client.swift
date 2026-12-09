@@ -4,6 +4,7 @@ import Foundation
 
 public enum ClientError: Error, CustomStringConvertible {
     case notRunning, io(String), server(String, code: String?)
+    case accountAmbiguous([AccountID])
     /// `attach` from a directory not shared with the account yet (`folder_unshared`): ask, then retry.
     case folderUnshared(path: String, identity: FolderIdentity, message: String)
     public var description: String {
@@ -11,6 +12,10 @@ public enum ClientError: Error, CustomStringConvertible {
         case .notRunning: return "cchouse 未运行（找不到 control.sock）"
         case .io(let s): return s
         case .server(let m, _): return m
+        case .accountAmbiguous(let accounts):
+            let hint = "请用 -a 指定账号。"
+            if accounts.isEmpty { return hint }
+            return hint + "可选账号：" + accounts.map(\.rawValue).joined(separator: "、")
         case .folderUnshared(_, _, let m): return m
         }
     }
@@ -110,6 +115,9 @@ public final class ControlConnection {
         if !r.ok {
             if r.code == "folder_unshared", let path = r.folderPath, let identity = r.shareToken.flatMap(AttachShare.identity(token:)) {
                 throw ClientError.folderUnshared(path: path, identity: identity, message: r.error ?? "当前目录未共享")
+            }
+            if r.code == PluginControlError.accountAmbiguous.rawValue {
+                throw ClientError.accountAmbiguous((r.ambiguousAccounts ?? []).compactMap(AccountID.init))
             }
             throw ClientError.server(r.error ?? "失败", code: r.code)
         }
