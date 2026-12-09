@@ -66,7 +66,7 @@ stop_gate_app() { wait "$APP_PID" 2>/dev/null || true; APP_PID=""; }
 
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; }
-unshared_cwd_is_guest_home() { [ "${TEST_CWD_OK:-1}" = 1 ]; }
+unshared_cwd_refused() { [ "${TEST_CWD_OK:-1}" = 1 ]; }
 # The guest PTY merges stderr into stdout; cch's own cwd hint has a separate stderr.
 cch_claude() {
   : > "$WORK/claude.err"
