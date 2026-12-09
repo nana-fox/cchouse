@@ -16,6 +16,12 @@
 │   ├── sha256/<hash>            # 已校验组件
 │   └── part/<hash>.part         # 大于 20 MB 的组件断点
 ├── guest-bin/<hash>/            # 校验后的随 App 客机程序，只读挂载
+├── plugins/                     # 全局扩展库（见 plugin.md §6）
+│   ├── .lock                    # 全局扩展库锁（flock，0600）
+│   ├── library.json             # 已安装扩展登记（0600 原子写）
+│   ├── index-state.json         # 官方签名索引 serial 高水位（0600 原子写）
+│   ├── sha256/<hash>/           # 已校验只读制品（目录 0555，文件 0444/0555），cchplugins 共享源
+│   └── part/                    # 0700：<hash>.part 下载断点、<uuid>.staging/ 解包暂存
 ├── claude-bin/
 │   ├── current                  # 当前验证通过的版本
 │   ├── versions/<version>/      # claude、manifest.json
@@ -30,6 +36,7 @@
 │   │   └── .retired-<uuid>/     # 已结算、等待清理
 │   └── <account-id>/
 │       ├── config.json          # 账号元数据（见 §2）
+│       ├── plugins.json         # 扩展启用意图与账号实例 UUID（0600，独立版本化）
 │       ├── disk.raw             # 独立 12 GiB 稀疏客机盘
 │       ├── efi.nvram            # 独立 EFI 变量盘
 │       ├── logs/                # gateway.log、xray.log、console.log
@@ -40,7 +47,8 @@
 │       └── recovery/<uuid>/     # 重置事务的私有原盘及 EFI 备份
 ├── secrets/
 │   ├── <account-id>.json        # 活动代理凭据
-│   └── .<account-id>.replacement # 换节点待提交凭据
+│   ├── .<account-id>.replacement # 换节点待提交凭据
+│   └── plugins/<account-id>/<plugin-id>.json # 扩展稳定端口与令牌（目录 0700、文件 0600）
 └── run/
     ├── app.lock                 # flock，保证一个数据根只有一个应用实例
     ├── control.sock             # 本机同 UID 控制入口（0600）
@@ -60,6 +68,17 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 若有人把旧版（v0.1.7 及更早）的账号目录复制到 layout 3，`.fixed-node-binding.json`、`.reset-new/` 或 `.reset-old/` 任一残留都会导致该账号拒绝加载。只有路径确实不存在（`ENOENT`）才视为无残留，权限或其他查询错误同样阻止加载。启动保留该账号的目录、配置、磁盘和凭据原件，其他健康账号照常加载。
 
 本机网络账号的旧 VM 确认停止且固定节点绑定提交后，删除空的 `nat-marker/`。启动恢复完成后也清理固定节点和离线账号的空标记目录。清理失败只写日志，已提交的配置仍然有效。
+
+### 扩展数据与布局兼容
+
+扩展状态不升级 `layout-version`，仍为 `3`。旧版 App 打开含扩展数据的数据根时照常加载账号，忽略 `plugins/`、`accounts/<id>/plugins.json` 与 `secrets/plugins/`，也不会运行扩展。扩展状态不写入 `config.json`，避免旧版 `AccountConfig` 回写丢弃。
+
+- `accounts/<id>/plugins.json` 的 `version` 当前为 `1`，内含不可复用的 `account_instance_uuid` 与各扩展的 `enabled`。文件随账号目录一起移入删除工件；同名重建账号生成新 UUID。未知 `version` 时该账号扩展保持停用，不改写原文件。
+- `secrets/plugins/<account-id>/<plugin-id>.json` 按账号目录、扩展文件两级分层，避免含连字符的 ID 拼接歧义。文件记录 `account_instance_uuid`、稳定 `host_port`、令牌与令牌版本，与 `plugins.json` 实例 UUID 不符的文件视为孤儿，按 [账号事务契约](account-txn.md#扩展清理) 清扫。令牌不进入配置、日志、`argv`、诊断包或备份。
+- `plugins/sha256/` 以只读 VirtioFS 设备（tag `cchplugins`，独立于 `cchshare`）在 VM 创建时挂入 `fixed_node` 账号，客机挂载为 `/mnt/cchplugins`（`ro,nosuid,nodev`）。`host_direct`、`offline`、待绑定账号与备份/恢复的离线临时 VM 不附加该设备。
+- 客机扩展数据位于客机盘 `/var/lib/cch-plugins/<plugin-id>/`（专属用户 `0700`），不在 `/home/claude` 下，重置账号时随客机盘清空。
+
+完整规则见 [扩展契约](plugin.md)。
 
 ### 备份暂存与恢复标记
 
@@ -119,6 +138,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
   - Claude Code 数据与会话：`/home/claude/.claude/` 与 `/home/claude/.claude.json`
 - **VirtioFS 共享目录仅放项目源码**：
   - 统一挂载在 `/mnt/share/<folder-name>`（单 VirtioFS `VZMultipleDirectoryShare` tag `cchshare`，在客机 `/etc/fstab` 自动挂载至 `/mnt/share`，绑定到 `/home/claude/share`）。
+  - 扩展制品走独立只读设备 `cchplugins`（`/mnt/cchplugins`），不进入 `cchshare` 及其共享代次和同路径绑定。扩展进程的挂载命名空间遮蔽 `/home/claude`、`/mnt/share`、同路径绑定目标与 `__cchouse_transfer__`。
   - 禁止将整个 `$HOME`、`~/.ssh`、`~/.aws` 等敏感目录默认挂载；UI 添加目录时如用户选择家目录或 `~/.ssh` 需弹窗警示。
 
 ## 4. `cch` CLI ↔ 宿主 App 本地控制协议（`run/control.sock`）
@@ -129,6 +149,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
   - `{"cmd":"attach","account":"work","cols":120,"rows":36,"cwd":null,"exec":[]}` → 若账号已关机则自动拉起（等待就绪），成功后同 socket 走 PTY 帧协议（同 `guest-vsock.md` §3）。
   - `attach_v2` 的交互会话成功后返回仅供本次会话使用的 `paste_token`。终端检测到实际的 Ctrl-V 按键后，在另一连接发送 `paste_clipboard_image`，携带 `account` 和该令牌。响应 `disposition` 为 `passthrough`、`ready` 或 `cancelled`，可附 `notice`。图片经用户确认后由 App 直接发送给客机，控制 socket 只传递令牌和结果。
   - `{"cmd":"ssh_proxy","account":"work"}` → 成功后同 socket 裸字节透传至客机 `127.0.0.1:22`。
+  - `plugin_list`、`plugin_on`、`plugin_off`、`plugin_add`、`plugin_rm` → 扩展管理，响应不含令牌，账号在宿主同一请求内按 `-a` > `CCH_ACCOUNT` > 默认账号 > 唯一账号解析。字段与错误码见 [扩展契约 §8](plugin.md#8-控制协议cli-与界面投影)。
 
 
 App 退出时先封闭操作准入，再结束已接收的控制请求和转发会话，等待账号 VM、准备运行环境的临时 VM 及宿主子进程退出。
