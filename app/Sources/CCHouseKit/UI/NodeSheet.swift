@@ -454,8 +454,12 @@ struct NodeSheetPage {
     private var isDialFailure: Bool { if case .failed = wizard.dial { return true }; return false }
 
     @ViewBuilder private var checkRows: some View {
-            ForEach(NodeCheckStep.allCases, id: \.rawValue) { step in
-                StepRow(title: step.title, state: wizard.steps[step.rawValue])
+            // Pass each step's current state by value into ForEach's data; iterating constant
+            // NodeCheckStep.allCases while reading wizard.steps inside the closure lets SwiftUI skip
+            // re-invoking the closure because NodeSheetPage holds only the same wizard reference.
+            let rows = NodeCheckStep.allCases.map { (step: $0, state: wizard.steps[$0.rawValue]) }
+            ForEach(rows, id: \.step.rawValue) { row in
+                StepRow(title: row.step.title, state: row.state)
             }
             if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
             if case .passed = wizard.phase, let warning = wizard.spec.warning {
