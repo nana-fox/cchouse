@@ -154,6 +154,13 @@ fn client(request: &ProbeRequest) -> Result<Client> {
 }
 
 pub fn probe(request: &ProbeRequest) -> Result<ProbeResult> {
+    probe_with_lookup(request, lookup)
+}
+
+fn probe_with_lookup(
+    request: &ProbeRequest,
+    lookup: impl FnOnce(&ProbeRequest, Instant) -> Result<ProbeResult> + Send + 'static,
+) -> Result<ProbeResult> {
     let deadline = Instant::now() + probe_timeout(request, 20_000, 30_000)?;
     let request = Arc::new(request.clone());
     let dns_request = Arc::clone(&request);
@@ -326,7 +333,7 @@ fn result_from_parts(
 mod tests {
     use super::*;
     use hickory_proto::{
-        op::Message,
+        op::{Message, ResponseCode},
         rr::{
             RData, Record, RecordType,
             rdata::{A, AAAA},
@@ -416,6 +423,10 @@ mod tests {
         let mut request = [0; 10];
         client.read_exact(&mut request).unwrap();
         assert_eq!(request, [5, 1, 0, 1, 8, 8, 8, 8, 0, 53]);
+        dns_response(client, fake);
+    }
+
+    fn dns_response(mut client: TcpStream, fake: Option<IpAddr>) {
         // BND.ADDR is the proxy's local address, not the DNS answer.
         client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
         for kind in [RecordType::A, RecordType::AAAA] {
@@ -454,6 +465,197 @@ mod tests {
         let mut query = vec![0; usize::from(u16::from_be_bytes(size))];
         client.read_exact(&mut query).unwrap();
         Message::from_vec(&query).unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum DnsFault {
+        Disconnect,
+        Refuse,
+        Silent,
+        EmptyReply(ResponseCode),
+        Answer(Option<IpAddr>),
+    }
+
+    fn dns_fault_matrix(script: &[([u8; 6], DnsFault)], check: impl FnOnce(&ProbeRequest)) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                for (target, fault) in script {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("missing attempt to {target:?}: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut hello = [0; 3];
+                    stream.read_exact(&mut hello).unwrap();
+                    assert_eq!(hello, [5, 1, 0]);
+                    stream.write_all(&[5, 0]).unwrap();
+                    let mut request = [0; 10];
+                    stream.read_exact(&mut request).unwrap();
+                    assert_eq!(request[..4], [5, 1, 0, 1]);
+                    assert_eq!(request[4..], *target);
+                    match *fault {
+                        DnsFault::Disconnect => {}
+                        DnsFault::Refuse => stream.write_all(&[5, 2, 0, 1]).unwrap(),
+                        DnsFault::Silent => assert_eq!(stream.read(&mut [0]).unwrap(), 0),
+                        DnsFault::EmptyReply(code) => {
+                            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                            let mut reply = read_dns(&mut stream).into_response();
+                            reply.metadata.response_code = code;
+                            let wire = reply.to_vec().unwrap();
+                            stream
+                                .write_all(&(wire.len() as u16).to_be_bytes())
+                                .unwrap();
+                            stream.write_all(&wire).unwrap();
+                        }
+                        DnsFault::Answer(fake) => dns_response(stream, fake),
+                    }
+                }
+            });
+            check(&ProbeRequest {
+                proxy,
+                auth: None,
+                timeout_ms: Some(1200),
+            });
+            server.join().unwrap();
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        });
+    }
+
+    const FIRST_DNS_53: [u8; 6] = [8, 8, 8, 8, 0, 53];
+    const SECOND_DNS_53: [u8; 6] = [1, 1, 1, 1, 0, 53];
+    const FIRST_DNS_443: [u8; 6] = [208, 67, 222, 222, 1, 187];
+    const SECOND_DNS_443: [u8; 6] = [208, 67, 220, 220, 1, 187];
+
+    #[test]
+    fn probe_dns_retries_disconnect_and_refusal_over_tcp_443() {
+        dns_fault_matrix(
+            &[
+                (FIRST_DNS_53, DnsFault::Disconnect),
+                (SECOND_DNS_53, DnsFault::Refuse),
+                (FIRST_DNS_443, DnsFault::Answer(None)),
+            ],
+            |request| probe_dns(request).unwrap(),
+        );
+    }
+
+    #[test]
+    fn probe_dns_falls_back_when_port_53_does_not_return_a_public_a_record() {
+        dns_fault_matrix(
+            &[
+                (FIRST_DNS_53, DnsFault::EmptyReply(ResponseCode::ServFail)),
+                (SECOND_DNS_53, DnsFault::EmptyReply(ResponseCode::NoError)),
+                (FIRST_DNS_443, DnsFault::Answer(None)),
+            ],
+            |request| probe_dns(request).unwrap(),
+        );
+    }
+
+    #[test]
+    fn full_probe_accepts_tcp_443_dns_with_a_valid_exit_lookup() {
+        dns_fault_matrix(
+            &[
+                (FIRST_DNS_53, DnsFault::Disconnect),
+                (SECOND_DNS_53, DnsFault::Refuse),
+                (FIRST_DNS_443, DnsFault::Answer(None)),
+            ],
+            |request| {
+                let result = probe_with_lookup(request, |_, _| {
+                    Lookup::IpInfo.parse(
+                        br#"{"ip":"8.8.8.8","country":"US","org":"AS1 Synthetic ISP"}"#,
+                        20,
+                    )
+                })
+                .unwrap();
+                assert_eq!(result.latency_ms, 20);
+            },
+        );
+    }
+
+    #[test]
+    fn probe_dns_stops_at_proxy_auth_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut hello = [0; 3];
+                client.read_exact(&mut hello).unwrap();
+                assert_eq!(hello, [5, 1, 0]);
+                client.write_all(&[5, 255]).unwrap();
+            });
+            let result = probe_dns(&ProbeRequest {
+                proxy,
+                auth: None,
+                timeout_ms: Some(1200),
+            });
+            server.join().unwrap();
+            assert!(matches!(result, Err(Error::ProxyAuth)));
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        });
+    }
+
+    #[test]
+    fn probe_dns_leaves_budget_for_tcp_443_after_silent_port_53() {
+        dns_fault_matrix(
+            &[
+                (FIRST_DNS_53, DnsFault::Silent),
+                (SECOND_DNS_53, DnsFault::Silent),
+                (FIRST_DNS_443, DnsFault::Refuse),
+                (SECOND_DNS_443, DnsFault::Answer(None)),
+            ],
+            |request| probe_dns(request).unwrap(),
+        );
+    }
+
+    #[test]
+    fn probe_dns_aborts_on_fake_ip_or_private_reply_from_tcp_443() {
+        for fake in ["198.18.0.9", "10.0.0.1"] {
+            let fake = fake.parse().unwrap();
+            dns_fault_matrix(
+                &[
+                    (FIRST_DNS_53, DnsFault::Refuse),
+                    (SECOND_DNS_53, DnsFault::Refuse),
+                    (FIRST_DNS_443, DnsFault::Answer(Some(fake))),
+                ],
+                |request| {
+                    assert!(
+                        matches!(probe_dns(request), Err(Error::DnsHijackFakeIp(ip)) if ip == fake)
+                    )
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn probe_dns_reports_dns_failure_when_both_ports_are_blocked() {
+        dns_fault_matrix(
+            &[FIRST_DNS_53, SECOND_DNS_53, FIRST_DNS_443, SECOND_DNS_443]
+                .map(|target| (target, DnsFault::Refuse)),
+            |request| assert!(matches!(probe_dns(request), Err(Error::DnsProbe))),
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ private struct NodeRow: Encodable {
     let willRestart: Bool
     let hasExitText: Bool
     let duplicateIP: Bool
+    let latencyMs: Int?
     let spec: NodeSheetSpec
 }
 
@@ -71,11 +72,16 @@ private enum UXMatrix {
                     combos = [(false, false)]
                 }
                 return restartStates.flatMap { willRestart in
-                    combos.map { hasExitText, duplicateIP in
-                        NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
-                                phase: phaseName, willRestart: willRestart, hasExitText: hasExitText, duplicateIP: duplicateIP,
-                                spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase, willRestart: willRestart,
-                                                    duplicateName: duplicateIP ? "已有账号" : nil, hasExitText: hasExitText)))
+                    combos.flatMap { hasExitText, duplicateIP in
+                        let samples: [Int?] = flavor == .new && phase == .passed && !duplicateIP ? [2499, 2500] : [nil]
+                        return samples.map { latencyMs in
+                            NodeRow(flavor: name, netMode: wizardMode, accountMode: flavor == .new ? nil : mode,
+                                    phase: phaseName, willRestart: willRestart, hasExitText: hasExitText,
+                                    duplicateIP: duplicateIP, latencyMs: latencyMs,
+                                    spec: .derive(.init(flavor: flavor, netMode: wizardMode, phase: phase,
+                                                        willRestart: willRestart, duplicateName: duplicateIP ? "已有账号" : nil,
+                                                        hasExitText: hasExitText, latencyMs: latencyMs)))
+                        }
                     }
                 }
             }
@@ -129,15 +135,16 @@ final class UXMatrixTests: XCTestCase {
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
-        | 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 已填节点 | 标题 | 显示模式选择 | 提示 | 同 IP 提示 | 获取节点 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
-        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | 用途 | 向导网络模式 | 已有账号网络 | 阶段 | 会重启 | 已填节点 | 标题 | 显示模式选择 | 提示 | 同 IP 提示 | 延迟（ms） | 高延迟提示 | 获取节点 | 检测 | 确认 | 次按钮 | 完成页主按钮 | 完成页次按钮 |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
         """
         for row in rows {
             let spec = row.spec
             let columns = [row.flavor, row.netMode.rawValue, row.accountMode?.rawValue ?? "—", row.phase, bit(row.willRestart),
                            bit(row.hasExitText), spec.title, bit(spec.showModePicker),
-                           spec.warning ?? "—", spec.duplicateNote ?? "—", spec.getNodeLinkTitle ?? "—",
+                           spec.warning ?? "—", spec.duplicateNote ?? "—", row.latencyMs.map(String.init) ?? "—",
+                           spec.latencyNote ?? "—", spec.getNodeLinkTitle ?? "—",
                            spec.checkTitle ?? "—", spec.applyTitle ?? "—",
                            spec.secondaryTitle ?? "—", spec.readyPrimaryTitle ?? "—", spec.readySecondaryTitle ?? "—"]
             markdown += "| " + columns.joined(separator: " | ") + " |\n"
@@ -855,6 +862,18 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(url.path, "/cloud")
         XCTAssertNil(url.query)
         XCTAssertNil(url.fragment)
+    }
+
+    func testNodeSheetHighLatencyNoteIsLimitedToPassedState() {
+        let rows = UXMatrix.node.filter { $0.latencyMs != nil }
+        XCTAssertEqual(rows.compactMap(\.latencyMs), [2499, 2500])
+        XCTAssertNil(rows.first?.spec.latencyNote)
+        XCTAssertEqual(rows.last?.spec.latencyNote,
+                       "延迟较高（2500ms），运行中易触发断线保护；两跳模式建议换用更近的直连前置。")
+        for phase: NodeWizard.Phase in [.edit, .checking, .failed("检查失败")] {
+            XCTAssertNil(NodeSheetSpec.derive(.init(flavor: .new, netMode: .fixedNode, phase: phase,
+                                                   latencyMs: 2500)).latencyNote)
+        }
     }
 
     @MainActor func testFrozenDefaults() async throws {

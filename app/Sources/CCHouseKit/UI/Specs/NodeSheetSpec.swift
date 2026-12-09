@@ -8,6 +8,7 @@ struct NodeSheetSnapshot {
     var willRestart = false
     var duplicateName: String? = nil
     var hasExitText = false
+    var latencyMs: Int? = nil
 }
 
 struct NodeSheetSpec: Equatable, Encodable {
@@ -17,6 +18,7 @@ struct NodeSheetSpec: Equatable, Encodable {
     }
 
     static let defaultNetMode: NetworkMode = .fixedNode
+    static let highLatencyThresholdMs = 2500
     static let modeOptions: [ModeOption] = [
         .init(mode: .fixedNode, title: "固定节点"),
         .init(mode: .hostDirect, title: "本机网络"),
@@ -36,6 +38,7 @@ struct NodeSheetSpec: Equatable, Encodable {
     var secondaryTitle: String? = nil
     var duplicateNote: String? = nil
     var getNodeLinkTitle: String? = nil
+    var latencyNote: String? = nil
 
     static func duplicateNote(_ name: String) -> String { "与「\(name)」IP 相同" }
 
@@ -78,9 +81,15 @@ struct NodeSheetSpec: Equatable, Encodable {
             } else {
                 action = snapshot.flavor == .new ? "创建" : "应用"
             }
+            let latencyNote: String?
+            if let ms = snapshot.latencyMs, ms >= highLatencyThresholdMs {
+                latencyNote = "延迟较高（\(ms)ms），运行中易触发断线保护；两跳模式建议换用更近的直连前置。"
+            } else {
+                latencyNote = nil
+            }
             return Self(title: title, showModePicker: false, warning: bindsExisting ? warning : nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil, applyTitle: action,
-                        secondaryTitle: "返回", duplicateNote: duplicate)
+                        secondaryTitle: "返回", duplicateNote: duplicate, latencyNote: latencyNote)
         case .checking:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil, secondaryTitle: "取消")

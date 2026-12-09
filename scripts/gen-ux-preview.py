@@ -55,8 +55,11 @@ SHOTS = [
      "matrix": "node-sheet", "match": {"flavor": "new", "netMode": "fixed_node", "phase": "checking"},
      "check": ["顶栏只保留标题与关闭", "取消（Esc）回到编辑并保留输入"]},
     {"shot": "node-passed", "label": "新建账号 · 检测通过", "group": "新建账号",
-     "matrix": "node-sheet", "match": {"flavor": "new", "netMode": "fixed_node", "phase": "passed", "duplicateIP": False},
+     "matrix": "node-sheet", "match": {"flavor": "new", "netMode": "fixed_node", "phase": "passed", "latencyMs": 2499},
      "check": ["返回可继续编辑节点", "创建为唯一主操作"]},
+    {"shot": "node-passed-high-latency", "label": "新建账号 · 高延迟通过", "group": "新建账号",
+     "matrix": "node-sheet", "match": {"flavor": "new", "netMode": "fixed_node", "phase": "passed", "latencyMs": 2500},
+     "check": ["显示三次探测中的最高延迟及两跳提醒", "创建仍可用"]},
     {"shot": "node-bind-hostdirect", "label": "本机网络账号 · 绑定固定节点", "group": "已有账号",
      "matrix": "node-sheet", "match": {"flavor": "upgrade", "phase": "edit", "duplicateIP": False},
      "check": ["显示单向锁定及无法切回本机网络的提醒"]},
@@ -312,7 +315,7 @@ function setupDetail(r, img, extra) {
 }
 function nodeDetail(r, img, extra) {
   const title = (D.nodeDefaults.modeOptions || []).find(o => o.mode === r.netMode)?.title || r.netMode;
-  return `<div class="card"><h3>节点向导 · ${esc(r.flavor)} · ${esc(title)} · ${esc(r.phase)}${r.willRestart ? ' · 重启' : ''}</h3>
+  return `<div class="card"><h3>节点向导 · ${esc(r.flavor)} · ${esc(title)} · ${esc(r.phase)}${r.latencyMs ? ' · ' + esc(r.latencyMs) + 'ms' : ''}${r.willRestart ? ' · 重启' : ''}</h3>
     <div class="state">${shotBox(img)}<div>
       <h3 style="font-size:12px;color:var(--ink3)">界面输出（NodeSheetSpec）</h3>${genericTable(r.spec)}
       ${extra || ''}
@@ -394,7 +397,7 @@ document.getElementById('nav').innerHTML =
    ${FLAGS.map(([k, l]) => `<label data-k="${k}">${esc(l)}</label>`).join('')}</div>
    <div class="count" id="setup-count"></div><div id="setup-list"></div>` +
   `<h2>节点向导矩阵（node-sheet.json）</h2>` +
-  D.node.map((r, i) => navButton('node:' + i, `${r.flavor} · ${r.netMode}`, r.phase + (r.willRestart ? ' · 重启' : ''))).join('') +
+  D.node.map((r, i) => navButton('node:' + i, `${r.flavor} · ${r.netMode}`, r.phase + (r.latencyMs ? ' · ' + r.latencyMs + 'ms' : '') + (r.willRestart ? ' · 重启' : ''))).join('') +
   (Object.keys(D.other).length ? '<h2>其他矩阵</h2>' + Object.keys(D.other).map(n => navButton('other:' + n, n + '.json')).join('') : '');
 
 document.querySelectorAll('nav > button[data-id]').forEach(b => b.onclick = () => show(b.dataset.id));

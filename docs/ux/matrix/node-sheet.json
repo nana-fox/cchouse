@@ -85,10 +85,27 @@
       "duplicateIP" : false,
       "flavor" : "new",
       "hasExitText" : false,
+      "latencyMs" : 2499,
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "创建",
+        "secondaryTitle" : "返回",
+        "showModePicker" : false,
+        "title" : "新建账号"
+      },
+      "willRestart" : false
+    },
+    {
+      "duplicateIP" : false,
+      "flavor" : "new",
+      "hasExitText" : false,
+      "latencyMs" : 2500,
+      "netMode" : "fixed_node",
+      "phase" : "passed",
+      "spec" : {
+        "applyTitle" : "创建",
+        "latencyNote" : "延迟较高（2500ms），运行中易触发断线保护；两跳模式建议换用更近的直连前置。",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "新建账号"

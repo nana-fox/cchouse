@@ -4,7 +4,14 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use zeroize::Zeroizing;
 
-pub(crate) const DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
+/// Frozen upstreams for length-prefixed TCP DNS over the bound SOCKS proxy.
+pub const TCP_DNS_RESOLVERS: [SocketAddrV4; 5] = [
+    SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53),
+    SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
+    SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53),
+    SocketAddrV4::new(Ipv4Addr::new(208, 67, 222, 222), 443),
+    SocketAddrV4::new(Ipv4Addr::new(208, 67, 220, 220), 443),
+];
 
 #[derive(Clone)]
 pub(crate) struct ProxyConfig {

@@ -66,9 +66,10 @@ final class NodeWizard: ObservableObject {
     private var checkTask: Task<Void, Never>?
     private var checkGeneration = 0
 
-    init(model: AppModel, kind: Kind, prefill: String?) {
+    init(model: AppModel, kind: Kind, prefill: String?, result: ProxyProbe.Result? = nil) {
         self.model = model
         self.kind = kind
+        self.result = result
         switch kind {
         case .new: flavor = .new
         case .replace(let rt): flavor = Self.flavor(for: rt.mode, needsBinding: Self.needsBinding(rt))
@@ -115,7 +116,7 @@ final class NodeWizard: ObservableObject {
     var spec: NodeSheetSpec {
         NodeSheetSpec.derive(NodeSheetSnapshot(flavor: flavor, netMode: netMode, phase: phase,
                                                willRestart: willRestart, duplicateName: duplicateOf?.config.displayName,
-                                               hasExitText: !trimmedExit.isEmpty))
+                                               hasExitText: !trimmedExit.isEmpty, latencyMs: result?.latencyMs))
     }
     var title: String { spec.title }
 
@@ -464,6 +465,9 @@ struct NodeSheetPage {
             if case .failed(let msg) = wizard.phase { ErrorNote(text: msg) }
             if case .passed = wizard.phase, let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
+            }
+            if case .passed = wizard.phase, let latencyNote = wizard.spec.latencyNote {
+                NoteBox(tone: .amber, text: latencyNote)
             }
             if let note = wizard.spec.duplicateNote {
                 NoteBox(tone: .amber, text: note)

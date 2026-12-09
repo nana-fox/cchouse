@@ -14,7 +14,7 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
         case tlsHandshake
         /// The node rejected our credentials.
         case proxyAuth
-        /// TCP DNS to 8.8.8.8:53 through the node failed (the node blocks TCP 53).
+        /// Guest TCP DNS checks through the node failed on ports 53 and 443.
         case dnsProbe
         /// DNS answers in reserved space (local fake-ip / DNS hijack).
         case dnsHijack
@@ -119,7 +119,7 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
         case .upstreamConnect: return "请确认节点地址、端口可达，两跳时前置节点也要可用。"
         case .tlsHandshake: return "请核对 VLESS REALITY 的 pbk / sni / sid / flow 是否与服务端一致，或节点是否被重定向。"
         case .proxyAuth: return "请核对节点的用户名、密码或 UUID。"
-        case .dnsProbe: return "账号环境域名解析走 TCP 8.8.8.8:53，请确认节点允许 TCP 53。"
+        case .dnsProbe: return "经节点的客机 TCP DNS（TCP 53 / 443）检查失败，请确认节点允许访问解析器并能返回有效 DNS 应答。"
         case .dnsHijack: return "若节点是本机 Clash/Surge 等代理端口，请关闭其 fake-ip / DNS 劫持，或改用远端节点。"
         case .exitLookup, .config, .unknown: return nil
         }

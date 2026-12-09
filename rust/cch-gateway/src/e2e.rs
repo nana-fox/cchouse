@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{DNS, LinkSpec, ProxyConfig},
+    config::{LinkSpec, ProxyConfig},
     gateway::{self, Change, Command, State},
     health::{DialLimiter, Timing},
     link::{Frame, FrameLink, FrameSink, socket_pair},
@@ -42,9 +42,12 @@ const SECOND: Duration = Duration::from_secs(1);
 const BUSINESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38471);
 const PENDING: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38472);
 const CLOSE_AFTER_REQUEST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 38473);
+const DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
 const BACKUP_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 const THIRD_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53);
-const TEST_TARGETS: [SocketAddrV4; 3] = [DNS, BACKUP_DNS, THIRD_DNS];
+const DNS_443: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(208, 67, 222, 222), 443);
+const BACKUP_DNS_443: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(208, 67, 220, 220), 443);
+const TEST_TARGETS: [SocketAddrV4; 5] = [DNS, BACKUP_DNS, THIRD_DNS, DNS_443, BACKUP_DNS_443];
 const GUEST_DNS: SocketAddrV4 = SocketAddrV4::new(GW_IP, 53);
 const ECHO: &[u8] = b"cchouse-s1-echo";
 const QUERY: &[u8] =
@@ -75,6 +78,8 @@ struct Proxy {
 struct Health {
     allowed: AtomicUsize,
     blocked: AtomicUsize,
+    reset_connect: AtomicUsize,
+    silent_connect: AtomicUsize,
     hold_business: AtomicBool,
     handshake_delay_ms: AtomicU64,
     alternate_delay_ms: AtomicU64,
@@ -92,6 +97,8 @@ impl Default for Health {
         Self {
             allowed: AtomicUsize::new(1),
             blocked: AtomicUsize::new(0),
+            reset_connect: AtomicUsize::new(0),
+            silent_connect: AtomicUsize::new(0),
             hold_business: AtomicBool::new(false),
             handshake_delay_ms: AtomicU64::new(0),
             alternate_delay_ms: AtomicU64::new(0),
@@ -157,7 +164,7 @@ impl Proxy {
             assert!(
                 matches!(
                     event,
-                    ProxyEvent::Connected(DNS | BACKUP_DNS | THIRD_DNS)
+                    ProxyEvent::Connected(DNS | BACKUP_DNS | THIRD_DNS | DNS_443 | BACKUP_DNS_443)
                         | ProxyEvent::Closed(DNS)
                         | ProxyEvent::BlackholedProbeClosed(_)
                         | ProxyEvent::Probe(_)
@@ -206,6 +213,17 @@ async fn serve(
         if health.record_dials.load(Ordering::SeqCst) {
             let _ = events.send(ProxyEvent::ColdDial(dst, Instant::now()));
         }
+        if health.silent_connect.load(Ordering::SeqCst) & (1 << target) != 0 {
+            assert!(
+                socket.read_u8().await.is_err(),
+                "pending CONNECT carried DNS bytes"
+            );
+            return Ok(());
+        }
+        if health.reset_connect.load(Ordering::SeqCst) & (1 << target) != 0 {
+            socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
+            return Ok(());
+        }
         if health.allowed.load(Ordering::SeqCst) & (1 << target) == 0 {
             socket.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             return Ok(());
@@ -225,7 +243,7 @@ async fn serve(
         let mut guest_dns = false;
         let result = respond_dns(&mut socket, &events, &health, &mut guest_dns, target).await;
         if guest_dns {
-            let _ = events.send(ProxyEvent::Closed(DNS));
+            let _ = events.send(ProxyEvent::Closed(dst));
         }
         result
     } else if dst == CLOSE_AFTER_REQUEST {
@@ -296,7 +314,7 @@ async fn respond_dns(
         }
         let mut answer = Message::from_vec(&query).unwrap().into_response();
         let name = answer.queries[0].name();
-        if name.to_ascii() == "cache.invalid." {
+        if matches!(name.to_ascii().as_str(), "cache.invalid." | "tcp.invalid.") {
             answer.add_answer(Record::from_rdata(
                 name.clone(),
                 1,
@@ -757,7 +775,7 @@ async fn gateway_only_proxy_and_filters() {
         assert!(
             matches!(
                 event,
-                ProxyEvent::Connected(DNS | BACKUP_DNS | THIRD_DNS)
+                ProxyEvent::Connected(DNS | BACKUP_DNS | THIRD_DNS | DNS_443 | BACKUP_DNS_443)
                     | ProxyEvent::Closed(BUSINESS | DNS)
                     | ProxyEvent::BlackholedProbeClosed(_)
                     | ProxyEvent::Probe(_)
@@ -801,7 +819,7 @@ fn loopback_ipv6(port: u16) -> crate::link::Frame {
     })
 }
 
-async fn udp_dns_round_trip(h: &Harness, port: u16, query: &[u8]) {
+async fn udp_dns_round_trip(h: &Harness, port: u16, query: &[u8]) -> Message {
     h.send(&udp(guest(port), GUEST_DNS, query)).await;
     h.until(|frame| {
         let ip = ipv4(frame, IpProtocol::Udp)?;
@@ -816,9 +834,9 @@ async fn udp_dns_round_trip(h: &Harness, port: u16, query: &[u8]) {
             answer.metadata.response_code,
             hickory_proto::op::ResponseCode::NoError
         );
-        Some(())
+        Some(answer)
     })
-    .await;
+    .await
 }
 
 #[tokio::test]
@@ -1422,6 +1440,166 @@ async fn admission_and_heartbeats_use_the_same_verified_target() {
     proxy
         .expect(|event| matches!(event, ProxyEvent::Probe(BACKUP_DNS)))
         .await;
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn port_443_only_gateway_keeps_warm_and_cold_health_and_reuses_guest_dns() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.allowed.store(0b11000, Ordering::SeqCst);
+    proxy.health.reset_connect.store(1, Ordering::SeqCst);
+    let mut h = Harness::new().await;
+    h.configure(proxy.endpoint).await;
+    h.state(State::Connected).await;
+    let mut admitted = Vec::new();
+    while let Ok(event) = proxy.events.try_recv() {
+        if let ProxyEvent::Probe(target) = event {
+            admitted.push(target);
+        }
+    }
+    admitted.sort();
+    assert_eq!(admitted, [BACKUP_DNS_443, DNS_443]);
+
+    let mut udp_query = Message::from_vec(QUERY).unwrap();
+    udp_query.queries[0].set_name(hickory_proto::rr::Name::from_ascii("cache.invalid.").unwrap());
+    let udp_query = udp_query.to_vec().unwrap();
+    assert_eq!(
+        udp_dns_round_trip(&h, 43111, &udp_query)
+            .await
+            .answers
+            .len(),
+        1
+    );
+    proxy
+        .expect(|event| *event == ProxyEvent::GuestDnsOpened)
+        .await;
+    let mut dns = h.tcp(43112, GUEST_DNS).await;
+    let mut closing = Message::from_vec(QUERY).unwrap();
+    closing.metadata.id = u16::from_be_bytes(CLOSE_AFTER_REPLY_ID);
+    closing.queries[0].set_name(hickory_proto::rr::Name::from_ascii("tcp.invalid.").unwrap());
+    let closing = closing.to_vec().unwrap();
+    dns.write(&h, &dns_wire(&closing)).await;
+    let reply = dns.receive(&h, closing.len() + 2).await;
+    assert_eq!(
+        usize::from(u16::from_be_bytes([reply[0], reply[1]])),
+        reply.len() - 2
+    );
+    let answer = Message::from_vec(&reply[2..]).unwrap();
+    assert_eq!(answer.answers.len(), 1);
+    assert_eq!(answer.metadata.id.to_be_bytes(), CLOSE_AFTER_REPLY_ID);
+    assert_eq!(
+        answer.metadata.response_code,
+        hickory_proto::op::ResponseCode::NoError
+    );
+    loop {
+        match timeout(SECOND, proxy.events.recv()).await.unwrap().unwrap() {
+            ProxyEvent::Closed(DNS_443) => break,
+            ProxyEvent::GuestDnsOpened => panic!("TCP DNS should reuse the UDP lane"),
+            _ => {}
+        }
+    }
+
+    udp_dns_round_trip(&h, 43113, QUERY).await;
+    assert_eq!(
+        proxy.events.try_recv().unwrap(),
+        ProxyEvent::Connected(DNS_443)
+    );
+    proxy
+        .expect(|event| *event == ProxyEvent::GuestDnsOpened)
+        .await;
+
+    let mut business = active(&h, 43114).await;
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.record_dials.store(true, Ordering::SeqCst);
+    business.write(&h, ECHO).await;
+    loop {
+        match timeout(SECOND, proxy.events.recv()).await.unwrap().unwrap() {
+            ProxyEvent::Probe(DNS_443 | BACKUP_DNS_443) => break,
+            ProxyEvent::ColdDial(..) => panic!("the warm paths should respond without a cold dial"),
+            _ => {}
+        }
+    }
+    proxy.health.expire_health.send_modify(|n| *n += 1);
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::ColdDial(DNS_443 | BACKUP_DNS_443, _)))
+        .await;
+    proxy
+        .expect(|event| matches!(event, ProxyEvent::Probe(DNS_443 | BACKUP_DNS_443)))
+        .await;
+    assert!(h.states.try_recv().is_err());
+    proxy.health.hold_business.store(false, Ordering::SeqCst);
+    business.write(&h, ECHO).await;
+    assert_eq!(business.receive(&h, ECHO.len()).await, ECHO);
+    h.command(Change::Stop).await;
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn port_443_admission_survives_silent_port_53_and_revokes_a_full_blackhole() {
+    let mut proxy = Proxy::start().await;
+    proxy.health.silent_connect.store(0b00111, Ordering::SeqCst);
+    proxy.health.allowed.store(0b11000, Ordering::SeqCst);
+    let mut h = Harness::with_timing(None).await;
+    let admission = Instant::now();
+    h.configure(proxy.endpoint).await;
+    assert_eq!(
+        timeout(Duration::from_secs(16), h.states.recv())
+            .await
+            .unwrap(),
+        Some(State::Connected)
+    );
+    let mut probes = Vec::new();
+    while let Ok(event) = proxy.events.try_recv() {
+        if let ProxyEvent::Probe(target) = event {
+            probes.push(target);
+        }
+    }
+    probes.sort();
+    assert_eq!(probes, [BACKUP_DNS_443, DNS_443]);
+
+    let mut business = active(&h, 43115).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::Connected(BUSINESS))
+        .await;
+    proxy.health.hold_business.store(true, Ordering::SeqCst);
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    let fault = Instant::now();
+    business.write(&h, ECHO).await;
+    assert_eq!(
+        timeout(Duration::from_secs(20), h.states.recv())
+            .await
+            .unwrap(),
+        Some(State::PausedDisconnected)
+    );
+    timeout(SECOND, wait_for_resets(&h, &[&business], None))
+        .await
+        .expect("guest received a reset after the proxy blackhole");
+    let elapsed = fault.elapsed();
+    assert!(
+        elapsed <= Duration::from_secs(20),
+        "revocation took {elapsed:?}"
+    );
+    h.refuses(43116).await;
+    let mut cold = timeout(SECOND, async {
+        let mut cold = Vec::new();
+        while let Some(event) = proxy.events.recv().await {
+            match event {
+                ProxyEvent::Connected(target) => cold.push(target),
+                ProxyEvent::Closed(BUSINESS) => return cold,
+                _ => {}
+            }
+        }
+        panic!("proxy did not observe closure of the business socket");
+    })
+    .await
+    .expect("host business socket closed");
+    cold.sort();
+    assert_eq!(cold, [BACKUP_DNS_443, DNS_443]);
+    println!(
+        "silent port 53: admitted in {:?}, guest reset in {elapsed:?}",
+        fault - admission
+    );
     h.command(Change::Stop).await;
     h.task.await.unwrap().unwrap();
 }

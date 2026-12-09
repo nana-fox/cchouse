@@ -68,6 +68,7 @@ final class ProbeTests: XCTestCase {
         XCTAssertThrowsError(try ProxyProbe(proxy: .init(ipv4: "127.0.0.1", port: 1), timeout: 2).exitIP(helper: helper)) {
             guard case .nethelper(let f)? = $0 as? ProxyProbe.ProbeError else { return XCTFail("\($0)") }
             XCTAssertEqual(f.kind, .dnsProbe)
+            XCTAssertEqual(f.hint, "经节点的客机 TCP DNS（TCP 53 / 443）检查失败，请确认节点允许访问解析器并能返回有效 DNS 应答。")
             // From probe-exit (step 2) it stays on step 2: step 3 has not run.
             XCTAssertEqual(NodeCheckReport.step(for: $0, during: .stableIP), .stableIP)
             XCTAssertEqual(NodeCheckReport.step(for: $0, during: .dns), .dns)
