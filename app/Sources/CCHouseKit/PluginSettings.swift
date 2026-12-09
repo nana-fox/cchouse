@@ -144,7 +144,7 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
 
     static func read(_ account: AccountID, in paths: CCHPaths) -> ReadResult {
         do {
-            guard let root = try PluginDirectory.openRoot(paths.root, prepare: false),
+            guard let root = try PluginDirectory.openTrustedRoot(paths.root),
                   let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
                   let directory = try accounts.openDirectory(account.rawValue),
                   let data = try directory.readPrivate(paths.accountPluginsFile(account).lastPathComponent,

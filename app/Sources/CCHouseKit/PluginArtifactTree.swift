@@ -105,16 +105,16 @@ struct PluginArtifactTree {
     }
 
     /// An existing artifact is reusable only when its on-disk tree matches the verified candidate.
-    func verifyPublished(_ directory: PluginDirectory, expectedDigest: String) throws {
+    func verifyPublished(_ directory: PluginDirectory, expectedDigest: String, rootMode: mode_t = 0o555) throws {
         var digestNodes: [PluginTreeDigest.Node] = []
-        try readPublished(root, in: directory, digestNodes: &digestNodes)
+        try readPublished(root, in: directory, mode: rootMode, digestNodes: &digestNodes)
         guard PluginTreeDigest.digest(digestNodes) == expectedDigest else { throw PluginStoreError.pluginInvalid }
     }
 
-    private func readPublished(_ node: Node, in directory: PluginDirectory,
+    private func readPublished(_ node: Node, in directory: PluginDirectory, mode: mode_t = 0o555,
                                digestNodes: inout [PluginTreeDigest.Node]) throws {
         let info = try PluginFiles.stat(directory.fd)
-        guard info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o555 else {
+        guard info.st_uid == geteuid(), info.st_mode & 0o7777 == mode else {
             throw PluginStoreError.pluginInvalid
         }
         try PluginFiles.requirePlainMetadata(directory.fd)

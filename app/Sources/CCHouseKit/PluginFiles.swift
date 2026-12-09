@@ -9,6 +9,18 @@ final class PluginDirectory {
     init(fd: Int32) { self.fd = fd }
     deinit { close(fd) }
 
+    /// Account storage accepts aliases to the configured data root. Resolve that trusted path
+    /// once, then use no-follow directory-relative access for everything inside it.
+    static func openTrustedRoot(_ url: URL) throws -> PluginDirectory? {
+        guard url.isFileURL, let path = realpath(url.path, nil) else {
+            if url.isFileURL, errno == ENOENT { return nil }
+            throw PluginStoreError.storeUnavailable
+        }
+        defer { free(path) }
+        guard let canonical = String(validatingUTF8: path) else { throw PluginStoreError.storeUnavailable }
+        return try openRoot(URL(fileURLWithPath: canonical, isDirectory: true), prepare: false)
+    }
+
     static func openRoot(_ url: URL, prepare: Bool) throws -> PluginDirectory? {
         guard url.isFileURL, url.path.hasPrefix("/") else { throw PluginStoreError.storeUnavailable }
         func walk() throws -> PluginDirectory? {

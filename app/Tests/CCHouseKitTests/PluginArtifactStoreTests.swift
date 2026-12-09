@@ -144,7 +144,7 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     func testOfficialDownloadResumeAndAtomicPublish() async throws {
         let paths = try paths()
-        let (_, archive) = try makeArchive(in: paths)
+        let (archiveURL, archive) = try makeArchive(in: paths)
         let store = store(paths)
         let envelope = try signed(payload(archive, serial: 1))
         let breakpoint = archive.count / 2
@@ -173,14 +173,129 @@ final class PluginArtifactStoreTests: XCTestCase {
         let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
         XCTAssertEqual(item.source, .official)
         XCTAssertEqual(item.sha256, sha256)
-        XCTAssertTrue(PluginRules.validDigest(item.treeSHA256))
+        // Independently computed from the fixture's three file contents and four directory records.
+        let expectedTreeSHA256 = "4f47243c2dc9b552070efa2f5062aca5a81ed71585198e40daa0589f2f826b07"
+        XCTAssertEqual(item.treeSHA256, expectedTreeSHA256)
         let lib = try await store.library()
         XCTAssertEqual(lib.plugins, [item])
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginPartDir.path).isEmpty)
         let published = try XCTUnwrap(paths.pluginArtifact(sha256))
         try assertPublishedTree(published)
+        let shared = try PluginArtifactStore.prepareShare(in: paths)
+        let sharedRoot = try XCTUnwrap(PluginDirectory.openRoot(shared.url, prepare: false))
+        let artifactRoot = try XCTUnwrap(sharedRoot.openDirectory(sha256, mode: 0o555))
+        let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
+        let tar = try directory.createFile("hello-http.tar")
+        try PluginTar.inflateArchive(FileHandle(forReadingFrom: archiveURL), size: archive.count, to: tar)
+        try PluginArtifactTree(tar: tar).verifyPublished(artifactRoot, expectedDigest: expectedTreeSHA256)
         await assertFailure(.alreadyInstalled) {
             _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        }
+    }
+
+    func testIndexRejectsRedirectsNonOKResponsesAndContentEncoding() async throws {
+        let paths = try paths()
+        let store = store(paths)
+        let (_, archive) = try makeArchive(in: paths)
+        let envelope = try signed(payload(archive, serial: 1))
+        let redirect = try XCTUnwrap(URL(string: Self.archiveURL))
+        let replies: [FixtureProtocol.Reply] = [
+            .redirect(status: 301, location: Self.archiveURL, to: redirect),
+            .redirect(status: 302, location: Self.archiveURL, to: redirect),
+            .init(status: 204, body: envelope),
+            .init(status: 206, body: envelope),
+            .init(headers: ["Content-Encoding": "gzip"], body: envelope),
+        ]
+        for reply in replies {
+            FixtureProtocol.handle = { request in
+                XCTAssertEqual(request.url, PluginIndex.officialURL)
+                return request.url == PluginIndex.officialURL ? reply : .init(status: 500, body: Data())
+            }
+            await assertFailure(.invalidDownload) { _ = try await store.fetchOfficialIndex() }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginIndexStateFile.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginPartDir.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+        }
+    }
+
+    func testArchiveRejectsInvalidRedirectsAndFramingWithoutLosingResumeData() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        let index = try await store.acceptSignedIndex(signed(payload(archive, serial: 1)))
+        let prefix = archive.prefix(archive.count / 2)
+        let partial = paths.pluginPartDir.appendingPathComponent("\(Self.digest(archive)).part")
+        try FileOps.writeAtomically(prefix, to: partial, mode: 0o600)
+        XCTAssertEqual(chmod(paths.pluginPartDir.path, 0o700), 0)
+        let invalidLocations = [
+            "http://cchouse.app/plugins/hello-http.tar.gz",
+            "https://hello-http@example.invalid/plugins/hello-http.tar.gz",
+            "https://cchouse.app:443/plugins/hello-http.tar.gz",
+            "https://CCHOUSE.APP/plugins/hello-http.tar.gz",
+            "/plugins/%2e%2e/hello-http.tar.gz",
+            "/plugins/%ZZ/hello-http.tar.gz",
+        ]
+        let initial = try XCTUnwrap(URL(string: Self.archiveURL))
+        let redirects: [FixtureProtocol.Reply] = try invalidLocations.map { location in
+            let target = try XCTUnwrap(URL(string: location, relativeTo: initial)?.absoluteURL)
+            return .redirect(status: 302, location: location, to: target)
+        }
+        let replies = redirects + [
+            .init(status: 404, body: archive),
+            .init(headers: ["Content-Encoding": "gzip"], body: archive),
+            .init(status: 206, headers: ["Content-Range": "bytes 0-0/1"], body: archive),
+            .init(headers: ["Content-Range": "bytes 0-0/1"], body: archive),
+            .init(headers: ["Content-Length": String(archive.count + 1)], body: archive),
+        ]
+        for (caseNumber, reply) in replies.enumerated() {
+            FixtureProtocol.handle = { request in
+                XCTAssertEqual(request.url, initial)
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(prefix.count)-")
+                return request.url == initial ? reply : .init(status: 500, body: Data())
+            }
+            await assertFailure(.invalidDownload) {
+                _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+            }
+            XCTAssertEqual(try Data(contentsOf: partial), prefix, "case \(caseNumber)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+        }
+    }
+
+    func testArchiveAllowsThreeHTTPSRedirectsAndRejectsTheFourth() async throws {
+        let paths = try paths()
+        let (_, archive) = try makeArchive(in: paths)
+        let store = store(paths)
+        let index = try await store.acceptSignedIndex(signed(payload(archive, serial: 1)))
+        let start = try XCTUnwrap(URL(string: Self.archiveURL))
+        let urls = [start] + (1...4).map { start.deletingPathExtension().appendingPathExtension("\($0).gz") }
+        // The rejected fourth target would have produced a valid archive if contacted.
+        for allowed in [false, true] {
+            let landing = allowed ? 3 : 4
+            FixtureProtocol.handle = { request in
+                guard let offset = urls.firstIndex(where: { $0 == request.url }) else {
+                    XCTFail("unexpected redirect target")
+                    return .init(status: 500, body: Data())
+                }
+                if offset == landing {
+                    XCTAssertTrue(allowed, "the fourth redirect was followed")
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "cchouse")
+                    XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+                    return .init(body: archive)
+                }
+                let next = urls[offset + 1]
+                return .redirect(status: 302, location: next.absoluteString, to: next)
+            }
+            if allowed {
+                let item = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+                XCTAssertEqual(item.sha256, Self.digest(archive))
+            } else {
+                await assertFailure(.invalidDownload) {
+                    _ = try await store.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+                }
+                let partial = paths.pluginPartDir.appendingPathComponent("\(Self.digest(archive)).part")
+                XCTAssertTrue(try Data(contentsOf: partial).isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+            }
         }
     }
 
@@ -192,7 +307,7 @@ final class PluginArtifactStoreTests: XCTestCase {
         let firstEnvelope = try signed(payload(archive, serial: 1))
         let first = try await store.acceptSignedIndex(firstEnvelope)
         FixtureProtocol.handle = { _ in
-            clock.expireAfterOneRead()
+            clock.expire()
             return .init(body: archive)
         }
         await assertFailure(.indexExpired) {
@@ -311,21 +426,23 @@ final class PluginArtifactStoreTests: XCTestCase {
 
     func testExistingArtifactIsReverifiedAndCorruptionPreserved() async throws {
         let paths = try paths()
-        let (url, archive) = try makeArchive(in: paths)
+        let (url, _) = try makeArchive(in: paths)
         let store = store(paths)
-        _ = try PluginArtifactStore.prepareShare(in: paths)
-        let pending = paths.pluginSHA256Dir.appendingPathComponent(".publish-\(Self.digest(archive))")
-        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: false,
-                                                 attributes: [.posixPermissions: 0o700])
-        try Data().write(to: pending.appendingPathComponent("hello-http"))
         let first = try await store.addLocal(url)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
-        try FileManager.default.removeItem(at: paths.pluginLibraryFile) // Simulate a crash before registration.
-        let reused = try await store.addLocal(url)
-        XCTAssertEqual(reused.treeSHA256, first.treeSHA256)
+        let root = try XCTUnwrap(paths.pluginArtifact(first.sha256))
+        let before = try FileManager.default.attributesOfItem(atPath: root.path)[.systemFileNumber] as? UInt64
+        for mode: mode_t in [0o555, 0o700] {
+            // Simulate interruption before registration, with and without the final seal.
+            try FileManager.default.removeItem(at: paths.pluginLibraryFile)
+            XCTAssertEqual(chmod(root.path, mode), 0)
+            let reused = try await store.addLocal(url)
+            XCTAssertEqual(reused.treeSHA256, first.treeSHA256)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: root.path)[.systemFileNumber] as? UInt64, before)
+            try assertPublishedTree(root)
+        }
 
         try FileManager.default.removeItem(at: paths.pluginLibraryFile)
-        let root = try XCTUnwrap(paths.pluginArtifact(first.sha256))
+        XCTAssertEqual(chmod(root.path, 0o700), 0)
         let resource = root.appendingPathComponent("share/doc/readme.txt")
         XCTAssertEqual(chmod(resource.path, 0o644), 0)
         let tampered = Data("no\n".utf8)
@@ -333,7 +450,36 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(chmod(resource.path, 0o444), 0)
         await assertFailure(.pluginInvalid) { _ = try await store.addLocal(url) }
         XCTAssertEqual(try Data(contentsOf: resource), tampered)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int, 0o700)
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginLibraryFile.path))
+    }
+
+    func testSettingsAcceptTrustedRootAliasButRejectAccountPathAliases() throws {
+        let original = try paths()
+        let aliases = try paths()
+        let id = try XCTUnwrap(AccountID(Self.pluginID))
+        let alias = aliases.root.appendingPathComponent("hello-http")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: original.root.deletingLastPathComponent())
+        let paths = CCHPaths(root: alias.appendingPathComponent(original.root.lastPathComponent))
+        XCTAssertEqual(AccountPluginSettings.read(id, in: paths), .missing)
+
+        try FileManager.default.createDirectory(at: original.accountDir(id), withIntermediateDirectories: true)
+        let uuid = UUID()
+        let json = #"{"version":1,"account_instance_uuid":"\#(uuid)","plugins":{"hello-http":{"enabled":true}}}"#
+        let data = Data(json.utf8)
+        try FileOps.writeAtomically(data, to: original.accountPluginsFile(id), mode: 0o600)
+        guard case .available(let settings) = AccountPluginSettings.read(id, in: paths) else {
+            return XCTFail("trusted root alias should resolve")
+        }
+        XCTAssertEqual(settings.accountInstanceUUID, uuid)
+        XCTAssertEqual(settings.plugins[Self.pluginID]?.enabled, true)
+
+        let account = original.accountDir(id)
+        let moved = original.root.appendingPathComponent("old-hello-http")
+        try FileManager.default.moveItem(at: account, to: moved)
+        try FileManager.default.createSymbolicLink(at: account, withDestinationURL: moved)
+        XCTAssertEqual(AccountPluginSettings.read(id, in: paths), .unreadable)
+        XCTAssertEqual(try Data(contentsOf: moved.appendingPathComponent("plugins.json")), data)
     }
 
     func testVMPluginShareEligibilityAndIdentity() throws {
@@ -360,6 +506,7 @@ final class PluginArtifactStoreTests: XCTestCase {
 
         let built = try build(configured: .fixedNode, boot: .fixedNode)
         XCTAssertTrue(built.pluginDeviceAttached)
+        XCTAssertNil(built.pluginDeviceUnavailableReason)
         let pin = try XCTUnwrap(built.pluginShareRoot)
         let devices = built.config.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }
         let plugin = try XCTUnwrap(devices.first { $0.tag == VMFactory.pluginTag })
@@ -368,7 +515,9 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(share.directory.url, pin.url)
         XCTAssertTrue(pin.isStillInPlace(in: paths))
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: paths.pluginSHA256Dir.path).isEmpty)
-        XCTAssertFalse(try build(configured: .fixedNode, boot: .offline).pluginDeviceAttached)
+        let offline = try build(configured: .fixedNode, boot: .offline)
+        XCTAssertFalse(offline.pluginDeviceAttached)
+        XCTAssertNil(offline.pluginDeviceUnavailableReason)
         XCTAssertFalse(try build(configured: .hostDirect, boot: .hostDirect).pluginDeviceAttached)
         XCTAssertFalse(try build(configured: .offline, boot: .fixedNode).pluginDeviceAttached)
         XCTAssertFalse(try build(configured: .fixedNode, boot: .fixedNode, pending: true).pluginDeviceAttached)
@@ -377,7 +526,9 @@ final class PluginArtifactStoreTests: XCTestCase {
         try FileManager.default.moveItem(at: paths.pluginSHA256Dir, to: moved)
         try FileManager.default.createSymbolicLink(at: paths.pluginSHA256Dir, withDestinationURL: moved)
         XCTAssertFalse(pin.isStillInPlace(in: paths))
-        XCTAssertFalse(try build(configured: .fixedNode, boot: .fixedNode).pluginDeviceAttached)
+        let unavailable = try build(configured: .fixedNode, boot: .fixedNode)
+        XCTAssertFalse(unavailable.pluginDeviceAttached)
+        XCTAssertEqual(unavailable.pluginDeviceUnavailableReason, .storeUnavailable)
     }
 
     private func assertPublishedTree(_ root: URL) throws {
@@ -502,19 +653,9 @@ final class PluginArtifactStoreTests: XCTestCase {
     private final class Clock: @unchecked Sendable {
         private let lock = NSLock()
         private var value = fixedNow
-        private var expireAfterRead = false
-        var time: Date {
-            lock.withLock {
-                let current = value
-                if expireAfterRead {
-                    expireAfterRead = false
-                    value.addTimeInterval(24 * 3600)
-                }
-                return current
-            }
-        }
+        var time: Date { lock.withLock { value } }
 
-        func expireAfterOneRead() { lock.withLock { expireAfterRead = true } }
+        func expire() { lock.withLock { value.addTimeInterval(24 * 3600) } }
     }
 
     private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
@@ -522,6 +663,11 @@ final class PluginArtifactStoreTests: XCTestCase {
             var status = 200
             var headers: [String: String] = [:]
             let body: Data
+            var redirect: URL?
+
+            static func redirect(status: Int, location: String, to url: URL) -> Self {
+                .init(status: status, headers: ["Location": location], body: Data(), redirect: url)
+            }
         }
 
         private static let lock = NSLock()
@@ -541,6 +687,10 @@ final class PluginArtifactStoreTests: XCTestCase {
                                                  httpVersion: "HTTP/1.1", headerFields: reply.headers)
             else {
                 client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+                return
+            }
+            if let redirect = reply.redirect {
+                client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: redirect), redirectResponse: response)
                 return
             }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

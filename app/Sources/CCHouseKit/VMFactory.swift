@@ -32,12 +32,17 @@ enum VMFactory {
     /// Folders refused at build time (changed identity / needs re-authorization), with the reason.
     typealias Rejected = [(folder: AccountConfig.SharedFolder, reason: String)]
 
+    enum PluginDeviceUnavailableReason: String {
+        case storeUnavailable = "store_unavailable"
+    }
+
     /// A built configuration plus the folder fds that must stay open while the VM may use them.
     struct Built {
         var config: VZVirtualMachineConfiguration
         var rejected: Rejected
         var namedPins: [String: PinnedFolder]
         var pluginShareRoot: PluginArtifactStore.ShareRoot?
+        var pluginDeviceUnavailableReason: PluginDeviceUnavailableReason?
         var pluginDeviceAttached: Bool { pluginShareRoot != nil }
 
         @discardableResult
@@ -47,8 +52,14 @@ enum VMFactory {
                 ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == VMFactory.pluginTag
             }
             pluginShareRoot = nil
+            pluginDeviceUnavailableReason = .storeUnavailable
+            VMFactory.logPluginStoreUnavailable()
             return true
         }
+    }
+
+    private static func logPluginStoreUnavailable() {
+        NSLog("cchouse: cchplugins unavailable (store_unavailable)")
     }
 
     /// One share for VZ plus its pins (see `share(for:dataRoot:)`).
@@ -147,13 +158,18 @@ enum VMFactory {
             c.directorySharingDevices.append(guestBin)
         }
         var pluginRoot: PluginArtifactStore.ShareRoot?
-        if i.config.network == .fixedNode, i.network == .fixedNode, i.config.proxy?.isPendingBinding == false,
-           let root = try? PluginArtifactStore.prepareShare(in: i.paths) {
-            let plugins = VZVirtioFileSystemDeviceConfiguration(tag: pluginTag)
-            plugins.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: root.url, readOnly: true))
-            if root.isStillInPlace(in: i.paths) {
+        var pluginDeviceUnavailableReason: PluginDeviceUnavailableReason?
+        if i.config.network == .fixedNode, i.network == .fixedNode, i.config.proxy?.isPendingBinding == false {
+            do {
+                let root = try PluginArtifactStore.prepareShare(in: i.paths)
+                let plugins = VZVirtioFileSystemDeviceConfiguration(tag: pluginTag)
+                plugins.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: root.url, readOnly: true))
+                guard root.isStillInPlace(in: i.paths) else { throw PluginStoreError.storeUnavailable }
                 c.directorySharingDevices.append(plugins)
                 pluginRoot = root
+            } catch {
+                pluginDeviceUnavailableReason = .storeUnavailable
+                logPluginStoreUnavailable()
             }
         }
         if i.network == .hostDirect {
@@ -174,7 +190,8 @@ enum VMFactory {
         }
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
-        return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins, pluginShareRoot: pluginRoot)
+        return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins,
+                     pluginShareRoot: pluginRoot, pluginDeviceUnavailableReason: pluginDeviceUnavailableReason)
     }
 
     /// Defense in depth: exactly one NIC, no console devices. `fixed_node` / `offline` must have the

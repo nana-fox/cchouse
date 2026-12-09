@@ -295,28 +295,40 @@ struct PluginArtifactStore: Sendable {
         let shared = try directory.ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
         try PluginFiles.requirePlainMetadata(shared.fd)
         let artifact = candidate.sha256
-        try Task.checkCancellation()
-        try authorization()
-        // APFS requires a writable directory for a cross-parent rename. Move the verified private
-        // root under a temporary name, seal it by fd, then publish by a same-parent exclusive rename.
-        let incoming = ".publish-\(artifact)"
-        try PluginArtifactTree.discardStaging(incoming, in: shared)
-        guard let stagedRoot = try part.openDirectory(candidate.name, mode: 0o700),
-              renameatx_np(part.fd, candidate.name, shared.fd, incoming, UInt32(RENAME_EXCL)) == 0
-        else { throw PluginStoreError.storeUnavailable }
-        defer { try? PluginArtifactTree.discardStaging(incoming, in: shared) }
-        guard let moved = try shared.openDirectory(incoming, mode: 0o700), moved.matches(stagedRoot),
-              fchmod(stagedRoot.fd, 0o555) == 0, fsync(stagedRoot.fd) == 0
-        else { throw PluginStoreError.storeUnavailable }
-        try authorization()
-        if renameatx_np(shared.fd, incoming, shared.fd, artifact, UInt32(RENAME_EXCL)) != 0 {
-            guard errno == EEXIST, let installed = try shared.openDirectory(artifact, mode: 0o555)
-            else { throw PluginStoreError.storeUnavailable }
-            try candidate.tree.verifyPublished(installed, expectedDigest: candidate.treeSHA256)
-            try authorization()
-        } else {
-            guard fsync(shared.fd) == 0, fsync(part.fd) == 0 else { throw PluginStoreError.storeUnavailable }
+        guard let stagedRoot = try part.openDirectory(candidate.name, mode: 0o700) else {
+            throw PluginStoreError.storeUnavailable
         }
+        try Task.checkCancellation()
+        // The authorized name becomes visible in one exclusive rename. Its children are already sealed.
+        // macOS 14/15 require a writable source directory for rename, so seal the pinned root afterwards.
+        try authorization()
+        let root: PluginDirectory
+        let needsSeal: Bool
+        if renameatx_np(part.fd, candidate.name, shared.fd, artifact, UInt32(RENAME_EXCL)) == 0 {
+            root = stagedRoot
+            needsSeal = true
+        } else {
+            guard errno == EEXIST, let installed = try shared.openDirectory(artifact) else {
+                throw PluginStoreError.storeUnavailable
+            }
+            let mode = try PluginFiles.stat(installed.fd).st_mode & 0o7777
+            guard mode == 0o700 || mode == 0o555 else { throw PluginStoreError.pluginInvalid }
+            // A crash between rename and seal leaves a private, unregistered root. Its contents
+            // must pass the same verification as a sealed artifact before it can enter the library.
+            try candidate.tree.verifyPublished(installed, expectedDigest: candidate.treeSHA256, rootMode: mode)
+            try authorization()
+            root = installed
+            needsSeal = mode == 0o700
+        }
+
+        if needsSeal {
+            guard let moved = try shared.openDirectory(artifact, mode: 0o700), root.matches(moved),
+                  fchmod(root.fd, 0o555) == 0, fsync(root.fd) == 0
+            else { throw PluginStoreError.storeUnavailable }
+        }
+        guard let sealed = try shared.openDirectory(artifact, mode: 0o555), root.matches(sealed),
+              fsync(shared.fd) == 0, fsync(part.fd) == 0
+        else { throw PluginStoreError.storeUnavailable }
 
         let item = PluginLibrary.Entry(manifest: candidate.tree.manifest, sha256: artifact,
                                        treeSHA256: candidate.treeSHA256, source: source, now: now())

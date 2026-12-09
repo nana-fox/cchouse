@@ -112,10 +112,12 @@ struct PluginHTTPS: Sendable {
             guard file != nil, hops < 3, let url = request.url, PluginHTTPS.validURL(url.absoluteString) != nil,
                   let location = response.value(forHTTPHeaderField: "Location"),
                   let rawLocation = URLComponents(string: location),
+                  rawLocation.string == location,
                   PluginHTTPS.validURLPath(rawLocation.percentEncodedPath),
                   URL(string: location, relativeTo: response.url)?.absoluteURL.absoluteString == url.absoluteString else {
                 failure = PluginStoreError.invalidDownload
                 completionHandler(nil)
+                task.cancel()
                 return
             }
             hops += 1
@@ -137,24 +139,26 @@ struct PluginHTTPS: Sendable {
                       (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
                 else { throw PluginStoreError.invalidDownload }
 
+                let acceptedOffset: Int
                 switch http.statusCode {
                 case 200:
                     guard http.value(forHTTPHeaderField: "Content-Range") == nil else {
                         throw PluginStoreError.invalidDownload
                     }
-                    try file?.truncate(atOffset: 0)
-                    try file?.seek(toOffset: 0)
+                    acceptedOffset = 0
                 case 206 where file != nil && offset > 0:
                     guard http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(limit - 1)/\(limit)"
                     else { throw PluginStoreError.invalidDownload }
-                    try file?.seek(toOffset: UInt64(offset))
-                    received = offset
+                    acceptedOffset = offset
                 default: throw PluginStoreError.invalidDownload
                 }
                 let length = http.expectedContentLength
-                guard length < 0 || (file == nil ? length <= limit : length == limit - received) else {
+                guard length < 0 || (file == nil ? length <= limit : length == limit - acceptedOffset) else {
                     throw PluginStoreError.invalidDownload
                 }
+                if acceptedOffset == 0 { try file?.truncate(atOffset: 0) }
+                try file?.seek(toOffset: UInt64(acceptedOffset))
+                received = acceptedOffset
                 responseAccepted = true
                 completionHandler(.allow)
             } catch {
