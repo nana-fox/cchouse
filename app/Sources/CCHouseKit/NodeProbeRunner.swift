@@ -92,8 +92,8 @@ struct NodeProbeRunner: Sendable {
         case XraySupervisor.Failure.missingBinary: return "缺少检测组件"
         case XraySupervisor.Failure.startTimeout: return "检测组件启动超时"
         case is XraySupervisor.Failure: return "检测组件启动失败"
-        case NodeCheckError.unstableIP: return "出口 IP 不稳定"
-        case NodeCheckError.reservedExit: return "出口 IP 不可用"
+        case NodeCheckError.unstableIP: return "IP 不固定"
+        case NodeCheckError.reservedExit: return "IP 不可用"
         default: return NodeCheckReport.label(for: error)
         }
     }

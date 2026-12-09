@@ -3,7 +3,7 @@
   "modeOptions" : [
     {
       "mode" : "fixed_node",
-      "title" : "固定节点"
+      "title" : "独立代理"
     },
     {
       "mode" : "host_direct",
@@ -23,7 +23,8 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享节点",
+        "getNodeLinkTitle" : "获取独享代理",
+        "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -37,6 +38,7 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
+        "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -51,6 +53,7 @@
       "spec" : {
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
+        "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -105,7 +108,7 @@
       "phase" : "passed",
       "spec" : {
         "applyTitle" : "创建",
-        "latencyNote" : "延迟较高（2500ms），运行中易触发断线保护；两跳模式建议换用更近的直连前置。",
+        "latencyNote" : "延迟较高（2500ms），运行中易触发断线保护；经中转连接时建议换用更近的中转代理。",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "新建账号"
@@ -160,6 +163,7 @@
       "netMode" : "host_direct",
       "phase" : "edit",
       "spec" : {
+        "modeDescription" : "直接用这台 Mac 的网络，多个账号共用同一 IP。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -210,6 +214,7 @@
       "netMode" : "offline",
       "phase" : "edit",
       "spec" : {
+        "modeDescription" : "不联网，之后可随时绑定代理。",
         "showModePicker" : true,
         "title" : "新建账号"
       },
@@ -262,9 +267,9 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享节点",
+        "getNodeLinkTitle" : "获取独享代理",
         "showModePicker" : false,
-        "title" : "更换节点",
+        "title" : "更换代理",
         "warning" : "更换地区可能触发风控"
       },
       "willRestart" : false
@@ -279,7 +284,7 @@
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "更换节点",
+        "title" : "更换代理",
         "warning" : "更换地区可能触发风控"
       },
       "willRestart" : false
@@ -295,7 +300,7 @@
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "更换节点",
+        "title" : "更换代理",
         "warning" : "更换地区可能触发风控"
       },
       "willRestart" : false
@@ -310,7 +315,7 @@
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "更换节点"
+        "title" : "更换代理"
       },
       "willRestart" : false
     },
@@ -323,7 +328,7 @@
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "更换节点"
+        "title" : "更换代理"
       },
       "willRestart" : false
     },
@@ -338,7 +343,7 @@
         "applyTitle" : "应用",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "更换节点"
+        "title" : "更换代理"
       },
       "willRestart" : false
     },
@@ -354,7 +359,7 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "更换节点"
+        "title" : "更换代理"
       },
       "willRestart" : false
     },
@@ -367,10 +372,10 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享节点",
+        "getNodeLinkTitle" : "获取独享代理",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -384,8 +389,8 @@
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -400,8 +405,8 @@
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -415,7 +420,7 @@
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -428,7 +433,7 @@
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -443,8 +448,8 @@
         "applyTitle" : "绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -460,8 +465,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : false
     },
@@ -476,8 +481,8 @@
         "applyTitle" : "重启并绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : true
     },
@@ -493,8 +498,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
       },
       "willRestart" : true
     },
@@ -507,10 +512,10 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享节点",
+        "getNodeLinkTitle" : "获取独享代理",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -524,8 +529,8 @@
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -540,8 +545,8 @@
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -555,7 +560,7 @@
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -568,7 +573,7 @@
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -583,8 +588,8 @@
         "applyTitle" : "绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -600,8 +605,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -614,10 +619,10 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享节点",
+        "getNodeLinkTitle" : "获取独享代理",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -631,8 +636,8 @@
       "spec" : {
         "checkTitle" : "检测",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -647,8 +652,8 @@
         "checkTitle" : "仍然检测",
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -662,7 +667,7 @@
       "spec" : {
         "secondaryTitle" : "取消",
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -675,7 +680,7 @@
       "phase" : "failed",
       "spec" : {
         "showModePicker" : false,
-        "title" : "绑定固定节点"
+        "title" : "绑定代理"
       },
       "willRestart" : false
     },
@@ -690,8 +695,8 @@
         "applyTitle" : "绑定",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     },
@@ -707,8 +712,8 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
-        "title" : "绑定固定节点",
-        "warning" : "绑定后单向锁定，无法切回离线或本机网络。"
+        "title" : "绑定代理",
+        "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
       },
       "willRestart" : false
     }

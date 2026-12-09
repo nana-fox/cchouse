@@ -22,7 +22,7 @@ public enum Command: Equatable {
       cch-claude [参数…]           直接运行 claude，可用 CCH_ACCOUNT 按次选号
 
     会话选项放在子命令前：-t 强制终端，-T 强制管道，--stdin=pipe 或 --stdin=null，
-    --guest-cwd <客机目录>，--require-cgroup-reap。CCH_TTY=0 或 1 可设置默认模式。
+    --guest-cwd <环境内目录>，--require-cgroup-reap。CCH_TTY=0 或 1 可设置默认模式。
 
     当前目录还没共享给该账号时，cch 会先问「共享当前目录？[Y/n]」：选 Y 记住并进入，
     选 n 则在账号环境的家目录（~）运行。家目录本身与存放密钥的目录不会从终端共享。

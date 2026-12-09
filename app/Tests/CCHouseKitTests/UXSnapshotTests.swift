@@ -93,10 +93,10 @@ final class UXSnapshotTests: XCTestCase {
     private func fitting<V: View>(_ view: V, model: AppModel) -> CGSize { host(view, model: model).fittingSize }
 
     /// 新建账号 on the given network mode inside the account-entry sheet.
-    private func nodeSheet(_ model: AppModel, _ mode: NetworkMode, twoHop: Bool = false) -> AccountEntrySheet {
+    private func nodeSheet(_ model: AppModel, _ mode: NetworkMode, relayExpanded: Bool = false) -> AccountEntrySheet {
         let w = NodeWizard(model: model, kind: .new, prefill: nil)
         w.netMode = mode
-        w.twoHop = twoHop
+        w.relayExpanded = relayExpanded
         return AccountEntrySheet(wizard: w, restoreFlow: RestoreFlow(model: model))
     }
 
@@ -125,10 +125,10 @@ final class UXSnapshotTests: XCTestCase {
         let offline = NodeWizard(model: model, kind: .replace(AccountRuntime(config: fixtureAccount(.offline), store: store)), prefill: nil)
         XCTAssertTrue(offline.spec.warning?.contains("离线") == true)
         offline.phase = .passed
-        XCTAssertTrue(offline.spec.warning?.contains("单向锁定") == true)
+        XCTAssertTrue(offline.spec.warning?.contains("只通过代理上网") == true)
         let host = NodeWizard(model: model, kind: .replace(AccountRuntime(config: fixtureAccount(.hostDirect), store: store)), prefill: nil)
         host.phase = .passed
-        XCTAssertTrue(host.spec.warning?.contains("单向锁定") == true)
+        XCTAssertTrue(host.spec.warning?.contains("只通过代理上网") == true)
         XCTAssertEqual(offline.spec.applyTitle, "绑定")
         XCTAssertEqual(host.spec.applyTitle, "绑定")
         XCTAssertEqual(NodeSheetSpec.derive(.init(flavor: .upgrade, netMode: .fixedNode, phase: .passed,
@@ -314,7 +314,7 @@ final class UXSnapshotTests: XCTestCase {
         for removed in ["其他来源", "从文件导入…", "需要更新运行环境"] {
             XCTAssertFalse(src.contains(removed), removed)
         }
-        XCTAssertTrue(src.contains("丢弃断点"))
+        XCTAssertTrue(src.contains("清除未完成的下载"))
     }
 
     /// 新建账号 uses only the feedback specified by the wizard.
@@ -328,7 +328,7 @@ final class UXSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(sheet.contains("wizard.spec.warning"), "升级 / 更换 warnings come from NodeSheetSpec")
         XCTAssertTrue(sheet.contains("wizard.spec.latencyNote"), "the passed-state latency warning comes from NodeSheetSpec")
-        XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连通", "出口 IP", "DNS"])
+        XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连接代理", "IP 固定", "域名解析"])
     }
 
     func testSourceLintGetNodeLinkRestraint() throws {
@@ -337,8 +337,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(nodeSheet.contains(".buttonStyle(.ccLink)"))
         XCTAssertTrue(nodeSheet.contains("NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)"))
         for file in ["UI/RootView.swift", "UI/Tabs.swift", "UI/AccountEntrySheet.swift",
-                     "UI/PreferencesSheet.swift", "UI/BackupSheets.swift"] {
+                     "UI/PreferencesSheet.swift", "UI/BackupSheets.swift", "UI/OnboardingGuide.swift"] {
             let text = try source(file)
+            XCTAssertFalse(text.contains("获取独享代理"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("获取独享节点"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("cloudNodesURL"), "\(file) must not reference cloudNodesURL")
         }
@@ -350,19 +351,19 @@ final class UXSnapshotTests: XCTestCase {
 
         let newWizard = NodeWizard(model: model, kind: .new, prefill: nil)
         XCTAssertEqual(newWizard.netMode, .fixedNode)
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
         newWizard.exit = "  \t\n "
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
         newWizard.exit = "socks5://192.0.2.10:1080"
         XCTAssertNil(newWizard.spec.getNodeLinkTitle)
         newWizard.exit = ""
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
         for mode in [NetworkMode.hostDirect, .offline] {
             newWizard.netMode = mode
             XCTAssertNil(newWizard.spec.getNodeLinkTitle)
         }
         newWizard.netMode = .fixedNode
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享节点")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
 
         let prefilled = NodeWizard(model: model, kind: .new, prefill: "socks5://192.0.2.10:1080")
         XCTAssertNil(prefilled.spec.getNodeLinkTitle)
@@ -375,9 +376,9 @@ final class UXSnapshotTests: XCTestCase {
         for account in [fixed, pending, fixtureAccount(.hostDirect), fixtureAccount(.offline)] {
             let rt = AccountRuntime(config: account, store: model.store)
             let wizard = NodeWizard(model: model, kind: .replace(rt), prefill: nil)
-            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享节点")
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享代理")
             wizard.exit = " \n "
-            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享节点")
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享代理")
             wizard.exit = "vless://uuid@example.com:443"
             XCTAssertNil(wizard.spec.getNodeLinkTitle)
             wizard.exit = ""
@@ -407,7 +408,7 @@ final class UXSnapshotTests: XCTestCase {
 
     /// Alerts: one consequence each; the data-loss and safety sentences stay.
     func testAlertsKeepOnlyTheConsequence() {
-        XCTAssertTrue(DialogsModifier.resetMessage.contains("清空客机内所有文件"))
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("清空账号内文件与登录"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("不可恢复"))
         XCTAssertTrue(FolderPolicy.Warning.homeDirectory.message.contains("家目录"))
         XCTAssertTrue(FolderPolicy.Warning.sensitive("~/.ssh").message.contains("密钥"))
@@ -416,10 +417,10 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// The workspace shows at most one banner: 启动未确认 > 断开 > 错误 > 登录中.
+    /// The workspace shows at most one banner: 未响应 > 断开 > 错误 > 登录中.
     func testOneBannerAtATime() {
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true,
-                                           startupError: "启动未确认"), .startupError("启动未确认"))
+                                           startupError: "未响应"), .startupError("未响应"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: true, error: "x", oauthPending: true), .disconnect)
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: "x", oauthPending: true), .error("x"))
         XCTAssertEqual(WorkspaceBanner.pick(disconnected: false, error: nil, oauthPending: true), .oauth)
@@ -441,12 +442,21 @@ final class UXSnapshotTests: XCTestCase {
             heights[mode] = size.height
         }
         let folded = try XCTUnwrap(heights[.fixedNode])
-        let unfolded = fitting(nodeSheet(model, .fixedNode, twoHop: true), model: model).height
-        XCTAssertGreaterThan(unfolded, folded, "两跳 adds the 前置节点 field")
-        XCTAssertLessThanOrEqual(unfolded, Self.sheetLimit, "两跳: \(unfolded)pt is cut off")
+        let unfolded = fitting(nodeSheet(model, .fixedNode, relayExpanded: true), model: model).height
+        XCTAssertGreaterThan(unfolded, folded, "relayExpanded adds the 中转代理 field")
+        XCTAssertLessThanOrEqual(unfolded, Self.sheetLimit, "relayExpanded: \(unfolded)pt is cut off")
         // Short tabs shrink: no blank space left over from the fixed-node form.
         XCTAssertLessThan(try XCTUnwrap(heights[.hostDirect]), folded)
         XCTAssertLessThan(try XCTUnwrap(heights[.offline]), folded)
+
+        // Bare IP:port:user:pass shows the amber conversion box without exceeding the sheet limit.
+        let convertWizard = NodeWizard(model: model, kind: .new, prefill: "198.51.100.77:6159:user_01:pass_01")
+        let convertSize = fitting(AccountEntrySheet(wizard: convertWizard, restoreFlow: RestoreFlow(model: model)), model: model)
+        XCTAssertLessThanOrEqual(convertSize.height, Self.sheetLimit)
+        XCTAssertFalse(convertWizard.usesRelay)
+        convertWizard.front = "vless://8f2c1a2b-0000-4000-8000-000000000000@198.51.100.10:443?security=reality&pbk=K"
+        XCTAssertTrue(convertWizard.usesRelay)
+        XCTAssertTrue(convertWizard.relayExpanded, "setting front auto-expands the relay section")
 
         // Hiding the trailing link as text is typed must not resize the sheet.
         let entryWizard = NodeWizard(model: model, kind: .new, prefill: nil)
@@ -480,6 +490,40 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(sheet.height, Self.sheetLimit)
     }
 
+    func testOnboardingSlidesShareUniformHeightAndFitMinWindow() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+
+        // Detail area inside the 940×600 minimum window beneath the 52pt unified toolbar.
+        let minDetailHeight: CGFloat = 548
+        var welcomeHeights: [CGFloat] = []
+        for slide in OnboardingSpec.Slide.allCases {
+            model.onboardingSlide = slide
+            let size = fitting(WelcomeView(), model: model)
+            XCTAssertLessThanOrEqual(size.width, Self.pageCanvas.width)
+            XCTAssertLessThanOrEqual(size.height, minDetailHeight, "\(slide): \(size.height)pt exceeds 940×600 detail height")
+            welcomeHeights.append(size.height)
+        }
+        for h in welcomeHeights {
+            XCTAssertEqual(h, welcomeHeights[0], accuracy: 0.5, "WelcomeView height must not jump across slides")
+        }
+
+        // Setup page in downloading / paused / installing states fits 940×600 without scrolling, and preserves onboardingSlide.
+        let (freshModel, freshRoot) = try makeModel()
+        defer { dispose(freshModel, freshRoot) }
+        freshModel.onboardingSlide = .network
+        for (name, facts) in [("fresh", freshDownloading), ("paused", freshPaused), ("installing", freshInstalling)] {
+            let size = fitting(setupView(freshModel, facts), model: freshModel)
+            XCTAssertLessThanOrEqual(size.height, minDetailHeight, "\(name): \(size.height)pt exceeds 940×600 detail height")
+        }
+        XCTAssertEqual(freshModel.onboardingSlide, .network)
+
+        // Built-in GuideSheet is 456pt wide and fits well under the sheet limit.
+        let guideSize = fitting(GuideSheet(), model: model)
+        XCTAssertEqual(guideSize.width, SheetLayout.standardWidth, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(guideSize.height, Self.sheetLimit)
+    }
+
     func testBackupAndRestoreSheetsFitSheetLimit() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
@@ -506,8 +550,8 @@ final class UXSnapshotTests: XCTestCase {
             config.proxy = proxy
             let runtime = AccountRuntime(config: config, store: model.store)
             let wizard = NodeWizard(model: model, kind: .replace(runtime), prefill: nil)
-            XCTAssertEqual(wizard.title, "绑定固定节点")
-            XCTAssertEqual(wizard.spec.warning, "绑定后单向锁定，无法切回离线或本机网络。")
+            XCTAssertEqual(wizard.title, "绑定代理")
+            XCTAssertEqual(wizard.spec.warning, "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。")
         }
     }
 
@@ -519,7 +563,7 @@ final class UXSnapshotTests: XCTestCase {
             try FileManager.default.createDirectory(at: inspected.stagingDir, withIntermediateDirectories: false)
             let flow = RestoreFlow(model: model, probeNode: { _, _ in
                 if passes { return BackupUXFixture.probe }
-                throw NodeProbeRunner.Failure(step: .connectivity, label: "节点认证失败", message: "fixture")
+                throw NodeProbeRunner.Failure(step: .connectivity, label: "代理用户名或密码错误", message: "fixture")
             })
             flow.preparePreview(inspected)
             if case .checking = flow.probeState {} else { XCTFail("Preview must start probing") }
@@ -542,7 +586,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertEqual(config.lastProbe, passes ? BackupUXFixture.probe : nil)
             XCTAssertEqual(config.proxy?.isPendingBinding, !passes)
             XCTAssertTrue(model.store.isFixedNodeLocked(id))
-            XCTAssertEqual(flow.spec.primaryTitle, passes ? "打开" : "绑定节点")
+            XCTAssertEqual(flow.spec.primaryTitle, passes ? "打开" : "绑定代理")
             XCTAssertNil(flow.spec.browserNote)
             XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path))
         }
@@ -570,6 +614,7 @@ final class UXSnapshotTests: XCTestCase {
             ("AccountEntrySheet / 恢复", AnyView(AccountEntrySheet(model: model, mode: .restore, prefill: nil))),
             ("PreferencesSheet", AnyView(PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache))),
             ("BaseSetupView(inSheet:)", AnyView(setupView(model, freshPaused, inSheet: true))),
+            ("GuideSheet", AnyView(GuideSheet())),
         ]
         for (name, sheet) in sheets {
             let size = fitting(sheet, model: model)
@@ -677,9 +722,9 @@ final class UXSnapshotTests: XCTestCase {
 
         // 2. NodeSheet (更换节点): .checking -> .failed, before and after the other rows pass.
         let failures: [(String, [NodeWizard.StepState], [NodeWizard.StepState], String)] = [
-            ("connectivity", [.running, .waiting, .waiting], [.failed("连接失败"), .notRun, .notRun], "「连通」未通过：连接失败"),
+            ("connectivity", [.running, .waiting, .waiting], [.failed("连接代理失败"), .notRun, .notRun], "「连接代理」未通过：连接代理失败"),
             ("dns", [.ok("148ms"), .ok("Boston"), .running],
-             [.ok("148ms"), .ok("Boston"), .failed("经节点的 DNS 检查失败")], "「DNS」未通过：经节点的 DNS 检查失败"),
+             [.ok("148ms"), .ok("Boston"), .failed("无法经代理解析域名")], "「域名解析」未通过：无法经代理解析域名"),
         ]
         for (stage, checkingSteps, failedSteps, failedMsg) in failures {
             let rt = try XCTUnwrap(model.runtimes.first)
@@ -770,7 +815,7 @@ final class UXSnapshotTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet"])
+        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet", "GuideSheet"])
         let setup = try source("UI/BaseSetupView.swift")
         XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
     }
@@ -1079,8 +1124,8 @@ final class UXSnapshotTests: XCTestCase {
         var deadline: (@MainActor () -> Void)?
         runtime.didStartMachine(for: instance, scheduleDeadline: { deadline = $0 }, connectGuest: {})
         try XCTUnwrap(deadline)()
-        XCTAssertEqual(runtime.workspaceSidebarStatus, "启动未确认")
-        XCTAssertEqual(runtime.workspaceToolbarStatus, "启动未确认")
+        XCTAssertEqual(runtime.workspaceSidebarStatus, "未响应")
+        XCTAssertEqual(runtime.workspaceToolbarStatus, "未响应")
         XCTAssertEqual(runtime.workspaceStatusDot, Palette.grayDot)
         XCTAssertFalse(runtime.workspaceStatusHalo)
         XCTAssertNil(runtime.workspaceBootOverlay(for: .browser))
@@ -1100,8 +1145,12 @@ final class UXSnapshotTests: XCTestCase {
         let (ready, readyRoot) = try makeModel(readyBase: true)
         defer { dispose(ready, readyRoot) }
         XCTAssertTrue(ready.canCreateAccount, "fixture: 新建账号 shows its enabled state")
+        try shot("welcome-ready", WelcomeView(), model: ready, canvas: Self.pageCanvas)
+        try shot("guide-sheet", GuideSheet(), model: ready)
         try shot("node-fixed-default", nodeSheet(ready, .fixedNode), model: ready)
-        try shot("node-fixed-advanced", nodeSheet(ready, .fixedNode, twoHop: true), model: ready)
+        let converting = NodeWizard(model: ready, kind: .new, prefill: "198.51.100.77:6159:user_01:pass_01")
+        try shot("node-fixed-convert", AccountEntrySheet(wizard: converting, restoreFlow: RestoreFlow(model: ready)), model: ready)
+        try shot("node-fixed-advanced", nodeSheet(ready, .fixedNode, relayExpanded: true), model: ready)
         try shot("node-hostdirect", nodeSheet(ready, .hostDirect), model: ready)
         try shot("node-offline", nodeSheet(ready, .offline), model: ready)
         let checking = NodeWizard(model: ready, kind: .new, prefill: nil)
@@ -1172,7 +1221,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(inspected.endpointPreview, "SOCKS5 · 192.0.2.10:1080")
         let states: [(String, RestoreFlow.ProbeState)] = [
             ("restore-preview-ok", .passed(BackupUXFixture.probe)),
-            ("restore-preview-failed", .failed("检测失败：节点认证失败")),
+            ("restore-preview-failed", .failed("检测失败：代理用户名或密码错误")),
         ]
         for (name, state) in states {
             let flow = RestoreFlow(model: model, phase: .preview(inspected), probeState: state)

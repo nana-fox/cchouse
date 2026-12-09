@@ -23,6 +23,7 @@ struct RootView: View {
             case .exportBackup(let rt): ExportBackupSheet(rt: rt)
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
+            case .guide: GuideSheet()
             }
         }
         .modifier(DialogsModifier())
@@ -122,7 +123,7 @@ struct SidebarRow: View {
 extension AccountRuntime {
     var startupStatusLabel: String? {
         if awaitingGuestStartup { return "正在启动…" }
-        return guestStartupError == nil ? nil : "启动未确认"
+        return guestStartupError == nil ? nil : "未响应"
     }
 
     var workspaceSidebarStatus: String {
@@ -527,7 +528,7 @@ struct DisconnectBanner: View {
     }
 
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
-    static let title = "节点已断开，" + AccountPhase.pausedDisconnected.label
+    static let title = "代理已断开，" + AccountPhase.pausedDisconnected.label
 }
 
 struct OAuthBanner: View {
@@ -594,39 +595,42 @@ struct ToastView: View {
     }
 }
 
-/// Empty state: icon, 「还没有账号」 and the same 新建账号 as the sidebar.
+/// Empty state: 3-slide beginner onboarding card with 从备份恢复… and 新建账号.
 struct WelcomeView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Palette.accentSoft)
-                Image(systemName: "house.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
-            }
-            .frame(width: 52, height: 52)
+        OnboardingCardContainer {
+            OnboardingGuide(selection: $model.onboardingSlide, surface: .welcome)
 
-            Text("还没有账号")
-                .font(.system(size: 20, weight: .semibold))
-                .tracking(-0.35)
-                .foregroundStyle(Palette.ink)
+            Rectangle()
+                .fill(Palette.hairline)
+                .frame(height: 0.5)
+                .padding(.vertical, 16)
 
-            Button { model.newAccount() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus").font(.system(size: 12.5, weight: .semibold))
-                    Text("新建账号")
+            HStack(spacing: 10) {
+                Button(OnboardingSpec.restoreTitle) {
+                    model.restoreBackup()
                 }
-                .padding(.horizontal, 12)
+                .buttonStyle(.cc)
+                .disabled(!model.canCreateAccount)
+                .help(model.newAccountHelp)
+
+                Spacer()
+
+                Button {
+                    model.newAccount()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus").font(.system(size: 11.5, weight: .semibold))
+                        Text(OnboardingSpec.newAccountTitle)
+                    }
+                }
+                .buttonStyle(.ccPrimary)
+                .disabled(!model.canCreateAccount)
+                .help(model.newAccountHelp)
+                .keyboardShortcut(.defaultAction)
             }
-            .buttonStyle(CCButtonStyle(kind: .primary, large: true))
-            .disabled(!model.canCreateAccount)
-            .help(model.newAccountHelp)
         }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.canvas)
     }
 }

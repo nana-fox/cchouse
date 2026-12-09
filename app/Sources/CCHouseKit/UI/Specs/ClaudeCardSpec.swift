@@ -14,7 +14,7 @@ struct ClaudeCardSpec: Equatable {
         case browserSession
     }
 
-    static let offlineHint = "绑定节点后可登录"
+    static let offlineHint = "绑定代理后可登录"
     static let stopped = "已关机"
     static let loggedOut = "未登录"
     static let loading = "正在读取…"

@@ -41,7 +41,7 @@ struct PreferencesSheet: View {
         let version = model.baseVersion ?? "未安装"
         let cache = usage.map { DiskUsage.format($0.downloads) } ?? "正在计算…"
         let update = model.baseUpdateAvailable ? " · 有新版运行环境" : ""
-        return "清单 \(version) · 下载缓存 \(cache)\(update)"
+        return "版本 \(version) · 下载缓存 \(cache)\(update)"
     }
 
     static let width: CGFloat = SheetLayout.standardWidth

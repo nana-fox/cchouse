@@ -25,7 +25,7 @@ public enum XrayConfig {
         public var description: String {
             switch self {
             case .unsupported(let s): return "暂不支持：\(s)"
-            case .invalid(let s): return "节点参数无效：\(s)"
+            case .invalid(let s): return "代理参数无效：\(s)"
             }
         }
     }

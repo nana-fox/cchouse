@@ -1,0 +1,242 @@
+[
+  {
+    "bullets" : [
+      {
+        "detail" : "各自保存网页与终端登录状态，随时切换不用退出重登。",
+        "icon" : "person.2.crop.square.stack",
+        "title" : "独立登录"
+      },
+      {
+        "detail" : "各用各的代理 IP；代理一旦断开就自动暂停联网，不漏本机 IP。",
+        "icon" : "network.badge.shield.half.filled",
+        "title" : "独立网络"
+      },
+      {
+        "detail" : "只能访问你添加的项目文件夹，碰不到电脑里的其他私人文件。",
+        "icon" : "folder.badge.gearshape",
+        "title" : "文件隔离"
+      }
+    ],
+    "headline" : "多个 Claude 账号，同时在线不串号",
+    "lead" : "每个账号都有自己的浏览器、终端和登录状态，互不影响。",
+    "networkCards" : [
+
+    ],
+    "slide" : "isolation",
+    "surface" : "setup"
+  },
+  {
+    "bullets" : [
+
+    ],
+    "footnote" : "也可以先选「离线」，以后再随时绑定代理。",
+    "headline" : "选一种联网方式",
+    "lead" : "新建账号时，按你手头的情况选择即可：",
+    "networkCards" : [
+      {
+        "badge" : "推荐",
+        "detail" : "每个账号走你自己的代理，IP 互相独立。代理断开时自动暂停联网，不会改用本机网络。",
+        "recommended" : true,
+        "title" : "独立代理"
+      },
+      {
+        "badge" : "免设置",
+        "detail" : "不用任何代理设置，直接用这台 Mac 的网络。多个账号会共用同一个 IP。",
+        "recommended" : false,
+        "title" : "本机网络"
+      }
+    ],
+    "slide" : "network",
+    "surface" : "setup"
+  },
+  {
+    "bullets" : [
+      {
+        "detail" : "在顶部「浏览器」页直接登录 claude.ai 对话。",
+        "icon" : "safari",
+        "title" : "浏览器"
+      },
+      {
+        "detail" : "在「概览」添加项目文件夹，切到「终端」输入 claude。",
+        "icon" : "terminal",
+        "title" : "终端"
+      },
+      {
+        "detail" : "可选在偏好设置（⌘,）启用终端命令，在项目目录直接运行 cch claude。",
+        "icon" : "apple.terminal",
+        "title" : "外部终端"
+      }
+    ],
+    "headline" : "建好后这样用",
+    "lead" : "账号创建后会自动启动，网页对话和终端写代码都能直接开始：",
+    "networkCards" : [
+
+    ],
+    "slide" : "start",
+    "surface" : "setup"
+  },
+  {
+    "bullets" : [
+      {
+        "detail" : "各自保存网页与终端登录状态，随时切换不用退出重登。",
+        "icon" : "person.2.crop.square.stack",
+        "title" : "独立登录"
+      },
+      {
+        "detail" : "各用各的代理 IP；代理一旦断开就自动暂停联网，不漏本机 IP。",
+        "icon" : "network.badge.shield.half.filled",
+        "title" : "独立网络"
+      },
+      {
+        "detail" : "只能访问你添加的项目文件夹，碰不到电脑里的其他私人文件。",
+        "icon" : "folder.badge.gearshape",
+        "title" : "文件隔离"
+      }
+    ],
+    "headline" : "多个 Claude 账号，同时在线不串号",
+    "lead" : "每个账号都有自己的浏览器、终端和登录状态，互不影响。",
+    "networkCards" : [
+
+    ],
+    "primaryActionTitle" : "新建账号",
+    "secondaryActionTitle" : "从备份恢复…",
+    "slide" : "isolation",
+    "surface" : "welcome"
+  },
+  {
+    "bullets" : [
+
+    ],
+    "footnote" : "也可以先选「离线」，以后再随时绑定代理。",
+    "headline" : "选一种联网方式",
+    "lead" : "新建账号时，按你手头的情况选择即可：",
+    "networkCards" : [
+      {
+        "badge" : "推荐",
+        "detail" : "每个账号走你自己的代理，IP 互相独立。代理断开时自动暂停联网，不会改用本机网络。",
+        "recommended" : true,
+        "title" : "独立代理"
+      },
+      {
+        "badge" : "免设置",
+        "detail" : "不用任何代理设置，直接用这台 Mac 的网络。多个账号会共用同一个 IP。",
+        "recommended" : false,
+        "title" : "本机网络"
+      }
+    ],
+    "primaryActionTitle" : "新建账号",
+    "secondaryActionTitle" : "从备份恢复…",
+    "slide" : "network",
+    "surface" : "welcome"
+  },
+  {
+    "bullets" : [
+      {
+        "detail" : "在顶部「浏览器」页直接登录 claude.ai 对话。",
+        "icon" : "safari",
+        "title" : "浏览器"
+      },
+      {
+        "detail" : "在「概览」添加项目文件夹，切到「终端」输入 claude。",
+        "icon" : "terminal",
+        "title" : "终端"
+      },
+      {
+        "detail" : "可选在偏好设置（⌘,）启用终端命令，在项目目录直接运行 cch claude。",
+        "icon" : "apple.terminal",
+        "title" : "外部终端"
+      }
+    ],
+    "headline" : "建好后这样用",
+    "lead" : "账号创建后会自动启动，网页对话和终端写代码都能直接开始：",
+    "networkCards" : [
+
+    ],
+    "primaryActionTitle" : "新建账号",
+    "secondaryActionTitle" : "从备份恢复…",
+    "slide" : "start",
+    "surface" : "welcome"
+  },
+  {
+    "bullets" : [
+      {
+        "detail" : "各自保存网页与终端登录状态，随时切换不用退出重登。",
+        "icon" : "person.2.crop.square.stack",
+        "title" : "独立登录"
+      },
+      {
+        "detail" : "各用各的代理 IP；代理一旦断开就自动暂停联网，不漏本机 IP。",
+        "icon" : "network.badge.shield.half.filled",
+        "title" : "独立网络"
+      },
+      {
+        "detail" : "只能访问你添加的项目文件夹，碰不到电脑里的其他私人文件。",
+        "icon" : "folder.badge.gearshape",
+        "title" : "文件隔离"
+      }
+    ],
+    "docsLinkTitle" : "完整说明",
+    "headline" : "多个 Claude 账号，同时在线不串号",
+    "lead" : "每个账号都有自己的浏览器、终端和登录状态，互不影响。",
+    "networkCards" : [
+
+    ],
+    "primaryActionTitle" : "好",
+    "slide" : "isolation",
+    "surface" : "guideSheet"
+  },
+  {
+    "bullets" : [
+
+    ],
+    "docsLinkTitle" : "完整说明",
+    "footnote" : "也可以先选「离线」，以后再随时绑定代理。",
+    "headline" : "选一种联网方式",
+    "lead" : "新建账号时，按你手头的情况选择即可：",
+    "networkCards" : [
+      {
+        "badge" : "推荐",
+        "detail" : "每个账号走你自己的代理，IP 互相独立。代理断开时自动暂停联网，不会改用本机网络。",
+        "recommended" : true,
+        "title" : "独立代理"
+      },
+      {
+        "badge" : "免设置",
+        "detail" : "不用任何代理设置，直接用这台 Mac 的网络。多个账号会共用同一个 IP。",
+        "recommended" : false,
+        "title" : "本机网络"
+      }
+    ],
+    "primaryActionTitle" : "好",
+    "slide" : "network",
+    "surface" : "guideSheet"
+  },
+  {
+    "bullets" : [
+      {
+        "detail" : "在顶部「浏览器」页直接登录 claude.ai 对话。",
+        "icon" : "safari",
+        "title" : "浏览器"
+      },
+      {
+        "detail" : "在「概览」添加项目文件夹，切到「终端」输入 claude。",
+        "icon" : "terminal",
+        "title" : "终端"
+      },
+      {
+        "detail" : "可选在偏好设置（⌘,）启用终端命令，在项目目录直接运行 cch claude。",
+        "icon" : "apple.terminal",
+        "title" : "外部终端"
+      }
+    ],
+    "docsLinkTitle" : "完整说明",
+    "headline" : "建好后这样用",
+    "lead" : "账号创建后会自动启动，网页对话和终端写代码都能直接开始：",
+    "networkCards" : [
+
+    ],
+    "primaryActionTitle" : "好",
+    "slide" : "start",
+    "surface" : "guideSheet"
+  }
+]

@@ -362,7 +362,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
     @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
-    @objc private func openGuide() { NSWorkspace.shared.open(Self.projectURL.appendingPathComponent("blob/main/README.md")) }
+    @objc func openGuide() { showMainWindow(); model.sheet = .guide }
     @objc private func reportIssue() {
         guard let model else { return }
         let runtimeVersion = model.baseAvailable ? (model.baseVersion ?? "") : nil

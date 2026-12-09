@@ -108,7 +108,7 @@ public enum FolderPolicy {
 
         public var message: String {
             switch self {
-            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有节点密钥），任何情况下都不能共享给账号环境。"
+            case .dataDirectory: return "这是 cchouse 的数据目录、其中的子目录或包含它的上级目录（内有代理密钥），任何情况下都不能共享给账号环境。"
             case .homeDirectory: return "将可读写整个家目录，含密钥与浏览器数据。"
             case .sensitive(let name): return "「\(name)」存放密钥或凭据，共享后账号环境可直接读取。确定要共享吗？"
             case .systemRoot: return "不能共享系统根目录。"

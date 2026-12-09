@@ -881,7 +881,7 @@ final class AccountBackupTests: XCTestCase {
         guard case .failure(let error) = try XCTUnwrap(startResult) else {
             return XCTFail("Expected pending fixed node to refuse startup")
         }
-        XCTAssertTrue(error.localizedDescription.contains("尚未绑定节点"))
+        XCTAssertTrue(error.localizedDescription.contains("尚未绑定代理"))
         XCTAssertEqual(pendingRuntime.vmState, .stopped)
 
         // host_direct explicit opt-in stays .hostDirect

@@ -52,6 +52,7 @@ final class AppModel: ObservableObject {
         case preferences
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
+        case guide
         var id: String {
             switch self {
             case .accountEntry: return "account-entry"
@@ -59,6 +60,7 @@ final class AppModel: ObservableObject {
             case .exportBackup(let r): return "export-\(r.id)"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
+            case .guide: return "guide"
             }
         }
     }
@@ -73,6 +75,8 @@ final class AppModel: ObservableObject {
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
     @Published private(set) var clipboardPaused: Set<AccountID> = []
     @Published var imeVisible = false
+    /// Preserved across the first-run preparation page and the 0-account welcome page.
+    @Published var onboardingSlide: OnboardingSpec.Slide = .isolation
     /// Bumped when 从备份恢复账号… is asked for while the account-entry sheet is already open.
     @Published private(set) var accountEntryRestoreRequest = 0
     @Published var toast: Toast?
@@ -175,11 +179,11 @@ final class AppModel: ObservableObject {
         }
         var recovered: [String] = []
         if !recovery.bindingRecovered.isEmpty {
-            recovered.append("已处理上次中断的节点绑定："
+            recovered.append("已处理上次中断的代理绑定："
                              + recovery.bindingRecovered.map(\.rawValue).joined(separator: "、"))
         }
         if !recovery.bindingFailed.isEmpty {
-            recovered.append("以下账号的节点绑定恢复失败，暂不加载：\n"
+            recovered.append("以下账号的代理绑定恢复失败，暂不加载：\n"
                              + recovery.bindingFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
         }
         if !recovery.resetRecovered.isEmpty {
@@ -345,6 +349,8 @@ final class AppModel: ObservableObject {
                 sheet = .accountEntry(.new, prefill: nil)
             case "preferences":
                 sheet = .preferences
+            case "guide":
+                sheet = .guide
             default:
                 break
             }

@@ -130,7 +130,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         var title: String {
             switch self {
             case .ordinary: return "账号环境服务未响应"
-            case .boundFixedNode: return "已绑定固定节点，账号环境未响应"
+            case .boundFixedNode: return "已绑定代理，账号环境未响应"
             }
         }
 
@@ -140,7 +140,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     struct BoundNodeStartupError: Error, CustomStringConvertible {
         let cause: Error
-        var description: String { "已绑定固定节点，启动失败：\(cause)" }
+        var description: String { "已绑定代理，启动失败：\(cause)" }
     }
 
     enum StartDisposition: Equatable {
@@ -502,9 +502,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             var secret: ProxySecret?
             if mode == .fixedNode {
                 if config.proxy?.isPendingBinding == true {
-                    throw RuntimeError("该固定节点账号尚未绑定节点，请先点击「绑定节点」配置节点")
+                    throw RuntimeError("该账号尚未绑定代理，请先点击「绑定代理」")
                 }
-                guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的节点信息（\(store.secrets.kind.label)），请重新「更换」节点") }
+                guard let s = try store.secrets.load(id) else { throw RuntimeError("没有找到该账号的代理信息（\(store.secrets.kind.label)），请重新「更换」代理") }
                 secret = s
             }
             try FileManager.default.createDirectory(at: paths.logsDir(id), withIntermediateDirectories: true)
@@ -728,7 +728,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         case .idle: return owner == nil ? nil : "账号操作已取消"
         case .operating(let permit): return owner == permit ? nil : permit.kind.status
         case .recovering: return "正在恢复账号环境"
-        case .blocked(.bind): return "节点绑定尚未恢复，请重启 cchouse"
+        case .blocked(.bind): return "代理绑定尚未恢复，请重启 cchouse"
         case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
         case .blocked: return "账号有未完成的事务，暂不可用"
         }
@@ -916,7 +916,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
-    static let gatewayProbeFailure = "网关经节点的连通性检查未通过（探针超时或失败，可能是节点延迟过高或不可达），已暂停联网并自动重试。"
+    static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
 
     private func startReconnectStabilityCheck() {
         guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
@@ -1101,7 +1101,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let secret: ProxySecret
         if netGate.acceptsTraffic {
             guard let active = try? store.secrets.load(id) else {
-                lastError = "没有找到该账号的节点信息（\(store.secrets.kind.label)）"
+                lastError = "没有找到该账号的代理信息（\(store.secrets.kind.label)）"
                 return nil
             }
             secret = active
@@ -1140,7 +1140,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         waiters.forEach { $0(text) }
     }
 
-    static let fixedNodeBindingStatus = "正在切换到固定节点…"
+    static let fixedNodeBindingStatus = "正在切换到代理…"
 
     nonisolated static func canResumeBindingVM(expected: UUID, current: UUID?, running: Bool, fixedNodeLocked: Bool) -> Bool {
         expected == current && running && fixedNodeLocked
@@ -1169,9 +1169,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                       restarted: ((Result<Void, Error>) -> Void)? = nil) throws {
         if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
         guard activeBootNetworkOverride == nil else {
-            throw RuntimeError("当前处于临时离线维护状态，请等待完成后再绑定节点")
+            throw RuntimeError("当前处于临时离线维护状态，请等待完成后再绑定代理")
         }
-        guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定固定节点") }
+        guard canApplyNodeBinding else { throw RuntimeError("请等账号环境启动或关机后再绑定代理") }
         guard NetworkMode.canTransition(from: mode, to: .fixedNode) else {
             throw AccountStore.StoreError.illegalTransition(from: mode, to: .fixedNode)
         }
@@ -1231,7 +1231,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         holdForUser = false
         if pendingHostPath?.satisfied == false {
             acceptIPChange = true  // This binding was confirmed by the user. Apply it when the path returns.
-            lastError = "节点已保存，等待本机网络恢复。"
+            lastError = "代理已保存，等待本机网络恢复。"
             return
         }
         pendingHostPath = nil

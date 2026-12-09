@@ -166,7 +166,7 @@ public enum AttachCwd {
         case .systemRoot:
             return "不能共享系统根目录；\(tail)"
         case .dataDirectory:
-            return "「\(path)」与 cchouse 数据目录（内有节点密钥）重叠，任何情况下都不能共享；\(tail)"
+            return "「\(path)」与 cchouse 数据目录（内有代理密钥）重叠，任何情况下都不能共享；\(tail)"
         }
     }
 }

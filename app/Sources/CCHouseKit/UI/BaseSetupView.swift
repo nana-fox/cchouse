@@ -46,37 +46,80 @@ struct BaseSetupView: View {
         if inSheet {
             // Closing (× / Esc) only hides the sheet: a running download / install continues in the background
             // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate 取消 button.
-            CCSheet(title, onClose: { model.sheet = nil }) { content }
+            CCSheet(title, onClose: { model.sheet = nil }) { sheetContent }
         } else {
-            VStack(alignment: .leading, spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(LinearGradient(colors: [Color(hex: 0x2B8FFF), Color(hex: 0x0066D6)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .shadow(color: Palette.accent.opacity(0.24), radius: 8, x: 0, y: 4)
-                    Image(systemName: "house.fill").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
-                }
-                .frame(width: 42, height: 42)
-                .padding(.bottom, 18)
-                Text(title).font(.system(size: 20, weight: .semibold)).tracking(-0.35).foregroundStyle(Palette.ink).padding(.bottom, 20)
-                content
+            OnboardingCardContainer {
+                pageSetupHeader
+                Rectangle()
+                    .fill(Palette.hairline)
+                    .frame(height: 0.5)
+                    .padding(.vertical, 16)
+                OnboardingGuide(selection: $model.onboardingSlide, surface: .setup)
             }
-            .padding(30)
-            .frame(width: 460)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Palette.cardSurface)
-            )
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Palette.canvas)
         }
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private var pageSetupHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(hex: 0x2B8FFF), Color(hex: 0x0066D6)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "house.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 26, height: 26)
+
+                Text(title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 12)
+
+                switch facts.state {
+                case .working:
+                    Button(SetupScreenSpec.cancelTitle) { setup.cancel() }
+                        .buttonStyle(.cc)
+                        .disabled(facts.cancelling)
+                case .idle, .failed:
+                    actionButtons
+                }
+            }
+
+            switch facts.state {
+            case .working(let stepTitle, let detail, let fraction):
+                if let fraction { WizardProgressBar(value: fraction) }
+                else { ProgressView().progressViewStyle(.linear) }
+                HStack(spacing: 8) {
+                    Text(stepTitle)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Palette.ink)
+                    Spacer(minLength: 8)
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.ink2)
+                            .monospacedDigit()
+                    }
+                }
+            case .failed(let message, let detail):
+                FailureNote(message: message, detail: detail)
+            case .idle:
+                EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var sheetContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch facts.state {
-            case .working(let title, let detail, let fraction):
-                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+            case .working(let stepTitle, let detail, let fraction):
+                Text(stepTitle).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
                 if let fraction { WizardProgressBar(value: fraction) }
                 else { ProgressView().progressViewStyle(.linear) }
                 if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Palette.ink2).monospacedDigit() }
@@ -84,17 +127,21 @@ struct BaseSetupView: View {
                     .buttonStyle(.cc).disabled(facts.cancelling)
             case .idle, .failed:
                 if case .failed(let message, let detail) = facts.state { FailureNote(message: message, detail: detail) }
-                // Secondary left, primary right (docs/ux/README.md §5).
-                HStack(spacing: 8) {
-                    if facts.hasPartial {
-                        Button("丢弃断点") { setup.discardResume() }.buttonStyle(.cc)
-                    }
-                    Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
-                        .keyboardShortcut(.defaultAction)
-                }
+                actionButtons
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var actionButtons: some View {
+        // Secondary left, primary right (docs/ux/README.md §5).
+        HStack(spacing: 8) {
+            if facts.hasPartial {
+                Button("清除未完成的下载") { setup.discardResume() }.buttonStyle(.cc)
+            }
+            Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
+                .keyboardShortcut(.defaultAction)
+        }
     }
 }
 

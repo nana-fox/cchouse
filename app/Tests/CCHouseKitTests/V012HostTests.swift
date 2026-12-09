@@ -80,16 +80,17 @@ final class V012HostTests: XCTestCase {
     // MARK: download errors in plain words
 
     func testSourceLintUserFacingVocabulary() throws {
-        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
-        for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".swift") {
-            let text = try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
-            for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
-                for quoted in line.split(separator: "\"").enumerated().filter({ $0.offset % 2 == 1 }).map(\.element) {
-                    for bad in ["底包", "客机", "虚拟机", "宿主机"] {
-                        if name == "Dialogs.swift", bad == "客机", quoted == "将清空客机内所有文件，节点与共享文件夹保留。" {
-                            continue
+        let base = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
+        let dirs = [base, base.appendingPathComponent("Specs")]
+        let banned = ["底包", "客机", "虚拟机", "宿主机", "固定节点", "两跳", "前置节点", "出口节点", "丢弃断点", "启动未确认"]
+        for dir in dirs {
+            for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".swift") {
+                let text = try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
+                for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
+                    for quoted in line.split(separator: "\"").enumerated().filter({ $0.offset % 2 == 1 }).map(\.element) {
+                        for bad in banned {
+                            XCTAssertFalse(quoted.contains(bad), "\(name): \"\(quoted)\"")
                         }
-                        XCTAssertFalse(quoted.contains(bad), "\(name): \"\(quoted)\"")
                     }
                 }
             }

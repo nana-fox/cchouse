@@ -312,7 +312,7 @@ struct RestoreBackupSheet {
             badge("Claude 登录态", included: m.contents.hasClaudeState)
             badge("浏览器登录态", included: m.contents.hasBrowserState)
             if inspected.restoresFixedNode, !inspected.hasProxySecret {
-                badge("需重绑节点", included: false)
+                badge("需重绑代理", included: false)
             }
         }
 
@@ -330,7 +330,7 @@ struct RestoreBackupSheet {
         }
 
         if m.account.network == .hostDirect, !inspected.restoresFixedNode {
-            Toggle("恢复为本机网络（出口 IP 不隔离；不勾选则先以离线恢复）", isOn: $flow.allowHostDirect)
+            Toggle("恢复为本机网络（多个账号共用这台 Mac 的 IP；不勾选则先离线恢复）", isOn: $flow.allowHostDirect)
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
         }
@@ -471,7 +471,7 @@ final class RestoreFlow: ObservableObject {
         }
 
         func nodeLine(endpoint: String?) -> String {
-            let node = endpoint ?? "备份节点"
+            let node = endpoint ?? "备份代理"
             switch self {
             case .idle: return node
             case .checking: return "\(node) · 检测中…"
@@ -598,13 +598,13 @@ final class RestoreFlow: ObservableObject {
             let outcome: ProbeState
             do {
                 if let probe = try await probeNode(inspected, store) { outcome = .passed(probe) }
-                else { outcome = .failed("无法检测节点") }
+                else { outcome = .failed("无法检测代理") }
             } catch let failure as NodeProbeRunner.Failure {
                 let reason = failure.label == "失败" ? "\(failure.step.title)未通过" : failure.label
                 outcome = .failed("检测失败：\(reason)")
             } catch {
                 // Use fixed labels for errors outside the runner. A parser error can contain backup data.
-                outcome = .failed("节点配置无法检测")
+                outcome = .failed("代理配置无法检测")
             }
             guard !Task.isCancelled, let self else { return }
             self.probeState = outcome

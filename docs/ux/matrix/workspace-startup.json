@@ -49,10 +49,10 @@
     "dot" : "灰",
     "halo" : false,
     "id" : "timeout",
-    "sidebar" : "启动未确认",
+    "sidebar" : "未响应",
     "start" : "start_failed",
     "state" : "服务应答超时",
-    "toolbar" : "启动未确认"
+    "toolbar" : "未响应"
   },
   {
     "banner" : "—",

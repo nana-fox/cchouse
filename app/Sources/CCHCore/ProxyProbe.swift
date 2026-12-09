@@ -36,7 +36,7 @@ public struct ProxyProbe: Sendable {
         public var description: String {
             switch self {
             case .notIPv4: return "代理地址必须是 IPv4"
-            case .timeout: return "超时：节点在限定时间内没有应答"
+            case .timeout: return "超时：代理在限定时间内没有应答"
             case .helperMissing: return "缺少 cch-nethelper，无法安全检测出口（请用 app/scripts/build-app.sh 构建完整的 cchouse.app）"
             case .helper(let s): return "出口检测失败：\(s)"
             case .nethelper(let f): return f.description
@@ -147,9 +147,9 @@ public enum NodeCheckStep: Int, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .connectivity: return "连通"
-        case .stableIP: return "出口 IP"
-        case .dns: return "DNS"
+        case .connectivity: return "连接代理"
+        case .stableIP: return "IP 固定"
+        case .dns: return "域名解析"
         }
     }
 }
@@ -219,7 +219,7 @@ public enum NodeCheckReport {
     /// Full multi-line message for the error bar (complete text, selectable).
     public static func message(for error: Error, at step: NodeCheckStep, xrayDiagnostics: [String] = []) -> String {
         var lines = ["「\(step.title)」未通过：\(error)"]
-        if !xrayDiagnostics.isEmpty { lines.append("Xray 诊断：" + xrayDiagnostics.joined(separator: "、")) }
+        if !xrayDiagnostics.isEmpty { lines.append("详细原因：" + xrayDiagnostics.joined(separator: "、")) }
         return lines.joined(separator: "\n")
     }
 }
@@ -230,9 +230,10 @@ public enum NodeCheckError: Error, Equatable, CustomStringConvertible {
     case reservedExit(String)
     public var description: String {
         switch self {
-        case .unstableIP(let ips): return "每次测出的 IP 不同（\(ips.joined(separator: " / "))），请换一个固定 IP 节点。"
+        case .unstableIP(let ips):
+            return "每次测出的 IP 都不同（\(ips.joined(separator: " / "))），这是轮换 IP 的代理。请换用固定 IP 的代理。"
         case .reservedExit(let ip):
-            return "测出的出口 IP \(ip) 属于保留/内网地址段（常见于本机代理的 fake-ip），账号环境流量会被网关拒绝。请改用真实公网出口的节点。"
+            return "测出的 IP \(ip) 不是公网地址，通常是本机代理软件开了 fake-ip。请关闭 fake-ip，或换用远程代理。"
         }
     }
 }
