@@ -12,6 +12,7 @@ final class PluginWireTests: XCTestCase {
         let command = ControlRequest.pluginOn(plugin, selection)
         XCTAssertEqual(try ControlRequest.parse(command.line()).get(), command)
         XCTAssertEqual(try ControlRequest.parse(Data(#"{"cmd":"plugin_list"}"#.utf8)).get(), .pluginList)
+        XCTAssertThrowsError(try ControlRequest.parse(Data(#"{"cmd":"plugin_ls"}"#.utf8)).get())
         XCTAssertEqual(try ControlRequest.parse(Data(#"{"cmd":"plugin_on","plugin":"hello-http","env_account":null}"#.utf8)).get(),
                        .pluginOn(plugin, .init()))
         XCTAssertThrowsError(try ControlRequest.parse(Data(#"{"cmd":"plugin_on","plugin":"hello-http","account_flag":null,"account_flag":"hello-http"}"#.utf8)).get())
@@ -27,6 +28,20 @@ final class PluginWireTests: XCTestCase {
         XCTAssertThrowsError(try PluginAccountSelection().resolve(accounts: [first, second], defaultAccount: nil)) {
             XCTAssertEqual($0 as? PluginControlError, .accountAmbiguous)
         }
+    }
+
+    func testPluginRemovalWireDistinguishesPartialFromComplete() throws {
+        let account = try XCTUnwrap(AccountID("hello-http"))
+        let second = try XCTUnwrap(AccountID("hello-http-two"))
+        let partial = ControlResponse.pluginRemoved(plugin, pendingAccounts: [second, account, second])
+        let wire = try XCTUnwrap(try JSONSerialization.jsonObject(with: partial) as? [String: Any])
+        XCTAssertEqual(Set(wire.keys), ["ok", "plugin", "pending_accounts"])
+        let parsed = try XCTUnwrap(ControlResponse.parse(partial))
+        XCTAssertTrue(parsed.ok)
+        XCTAssertEqual(parsed.plugin, plugin)
+        XCTAssertEqual(parsed.pendingAccounts, [account, second])
+        XCTAssertNil(ControlResponse.parse(ControlResponse.pluginRemoved(plugin, pendingAccounts: []))?.pendingAccounts)
+        XCTAssertNil(ControlResponse.parse(Data(#"{"ok":true,"plugin":"hello-http","pending_accounts":[]}"#.utf8)))
     }
 
     func testSyncProofRequiresCurrentBootGenerationCleanSweepAndExplicitResult() throws {

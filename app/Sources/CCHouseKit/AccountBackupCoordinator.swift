@@ -797,6 +797,12 @@ enum AccountBackupCoordinator {
 
 extension AccountRuntime: BackupAccountHost {
     func provePluginsQuiescentForExport(owner: AccountTxn.Permit) async throws {
+        guard ownsPluginStopPermit(owner), owner.kind == .exportBackup, !pluginAdmissionClosed else {
+            throw AccountBackupCoordinator.BackupError.guestFailed("无法暂停扩展")
+        }
+        // The guest host probe cannot succeed without the boot-pinned device. This is
+        // independent of guestd's version or ability to inspect its cgroup.
+        guard pluginDeviceAttached else { return }
         do { try await plugins.proveStopped(nil, owner: owner, timeout: .seconds(10)) }
         catch { throw AccountBackupCoordinator.BackupError.guestFailed("无法暂停扩展") }
     }

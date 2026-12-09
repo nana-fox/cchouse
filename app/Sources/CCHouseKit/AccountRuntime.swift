@@ -453,7 +453,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func beginStartAttempt(instance: UUID = UUID(), mode: NetworkMode, bootLabel: String?,
                            networkOverride: NetworkMode? = nil,
+                           pluginShare: PluginArtifactStore.ShareRoot? = nil, pluginStoreUnavailable: Bool = false,
                            completion: ((Result<Void, Error>) -> Void)?) -> UUID {
+        pluginShareRoot = pluginShare
+        self.pluginStoreUnavailable = pluginStoreUnavailable
+        plugins.beginVM()
         readyVM = instance
         if let completion { startWaiters[instance, default: []].append(completion) }
         bootedMode = mode
@@ -522,6 +526,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             completion?(.failure(RuntimeError("请等待账号环境停止")))
             return
         }
+        if pluginEdit != nil {
+            completion?(.failure(RuntimeError(AccountTxn.Kind.configurePlugin.status)))
+            return
+        }
         lastError = nil
         do {
             config = try store.load(id)
@@ -554,15 +562,15 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: guestBinDir))
             noteFolderRejections(built.rejected)
-            pluginShareRoot = built.pluginShareRoot
-            pluginStoreUnavailable = built.pluginDeviceUnavailableReason != nil
             folderPins = built.namedPins
             let machine = VZVirtualMachine(configuration: built.config)
             machine.delegate = self
             gateway = gw
             vm = machine
             let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel,
-                                            networkOverride: bootNetworkOverride, completion: completion)
+                                            networkOverride: bootNetworkOverride, pluginShare: built.pluginShareRoot,
+                                            pluginStoreUnavailable: built.pluginDeviceUnavailableReason != nil,
+                                            completion: completion)
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
             machine.start { [weak self] r in
                 // In particular a host_direct VM can finish starting after a fixed_node upgrade
@@ -607,8 +615,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             plugins.networkChanged(generation: nil)
             cancelActiveOperation()
             if let operation { finishOperation(operation) }
+            if let pluginEdit { finishPluginEdit(pluginEdit.permit) }
             isBindingFixedNode = false
-        } else if owner != operation {
+        } else if owner != operation || pluginEdit != nil {
             return false
         }
         onExternalSessionsRevoked?()
@@ -677,6 +686,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     typealias OperationPermit = AccountTxn.Permit
 
     @Published private(set) var operation: OperationPermit?
+    private var pluginEdit: (id: String, permit: OperationPermit)?
+    var pluginBeingEdited: String? { pluginEdit?.id }
     private var admissionClosed = false { didSet { publishHostRevocation() } }
 
     func closeAdmission() {
@@ -685,6 +696,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         onExternalSessionsRevoked?()
         cancelActiveOperation()
         if let operation { finishOperation(operation) }
+        if let pluginEdit { finishPluginEdit(pluginEdit.permit) }
         netGate.close()
         pauseNetwork()
         guest.setInteractionsAllowed(false)
@@ -706,7 +718,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var isResetting: Bool { operation?.kind == .reset }
 
     func beginOperation(_ kind: OperationKind) -> OperationPermit? {
-        guard lifecycleRefusal == nil else { return nil }
+        guard kind != .configurePlugin, lifecycleRefusal == nil else { return nil }
         guard let permit = store.reserve(kind, for: id) else { return nil }
         operation = permit
         plugins.permissionChanged()
@@ -715,6 +727,30 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             onExternalSessionsRevoked?()
         }
         return permit
+    }
+
+    /// Share the store's write exclusion with lifecycle operations, while gating only the edited
+    /// extension. An extension edit leaves VM, terminal, browser and SSH admission alone.
+    func beginPluginEdit(_ id: String) -> OperationPermit? {
+        guard !admissionClosed, let permit = store.reserve(.configurePlugin, for: self.id) else { return nil }
+        pluginEdit = (id, permit)
+        plugins.pluginEditBegan()
+        return permit
+    }
+
+    func finishPluginEdit(_ permit: OperationPermit) {
+        guard pluginEdit?.permit == permit else { return }
+        store.release(permit)
+        pluginEdit = nil
+        plugins.configurationChanged()
+    }
+
+    func ownsPluginStopPermit(_ permit: OperationPermit) -> Bool {
+        switch permit.kind {
+        case .configurePlugin: return pluginEdit?.permit == permit
+        case .exportBackup: return operation == permit
+        default: return false
+        }
     }
 
     func finishOperation(_ permit: OperationPermit) {
@@ -763,7 +799,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         switch store.state(of: id, owner: owner) {
         case .absent: return "账号不存在"
         case .idle: return owner == nil ? nil : "账号操作已取消"
-        case .operating(let permit): return owner == permit ? nil : permit.kind.status
+        case .operating(let permit):
+            return owner == permit || (owner == nil && pluginEdit?.permit == permit) ? nil : permit.kind.status
         case .recovering: return "正在恢复账号环境"
         case .blocked(.bind): return "代理绑定尚未恢复，请重启 cchouse"
         case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"

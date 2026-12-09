@@ -43,6 +43,24 @@ private final class PluginAcceptQueue: @unchecked Sendable {
 
     func unregister(_ key: Int) { lock.withLock { handlers[key] = nil } }
 
+    func backOff(_ socket: PluginSocket, registration: Int) {
+        guard changeReadEvents(socket, registration: registration, flags: UInt16(EV_DISABLE)) else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) { [self] in
+            _ = changeReadEvents(socket, registration: registration, flags: UInt16(EV_ENABLE))
+        }
+    }
+
+    private func changeReadEvents(_ socket: PluginSocket, registration: Int, flags: UInt16) -> Bool {
+        lock.withLock {
+            guard handlers[registration] != nil else { return false }
+            return (try? socket.withFD { fd in
+                var change = kevent(ident: UInt(fd), filter: Int16(EVFILT_READ), flags: flags,
+                                    fflags: 0, data: 0, udata: UnsafeMutableRawPointer(bitPattern: registration))
+                return kevent(queue, &change, 1, nil, 0, nil) == 0
+            }) == true
+        }
+    }
+
     func reserveClient() -> Bool {
         lock.withLock {
             guard clients < 256 else { return false }
@@ -201,8 +219,15 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         // Accept and enroll before yielding the domain, including clients which have sent no bytes.
         let session = lock.withLock { () -> Session? in
             guard listeners[id] === listener else { return nil }
-            guard let accepted = try? listener.socket.withFD({ Darwin.accept($0, nil, nil) }), accepted >= 0,
-                  let socket = try? PluginSocket(accepted) else { return nil }
+            guard let (fd, error) = try? listener.socket.withFD({ fd in
+                let accepted = Darwin.accept(fd, nil, nil)
+                return (accepted, accepted < 0 ? errno : 0)
+            }) else { return nil }
+            if (error == EMFILE || error == ENFILE), let registration = listener.registration {
+                acceptQueue.backOff(listener.socket, registration: registration)
+                return nil
+            }
+            guard fd >= 0, let socket = try? PluginSocket(fd) else { return nil }
             guard listener.sessions.count < 36, acceptQueue.reserveClient() else { socket.close(); return nil }
             let limited = listener.sessions.count >= 32
             let ticket = network == nil ? nil : listener.guest?.identity

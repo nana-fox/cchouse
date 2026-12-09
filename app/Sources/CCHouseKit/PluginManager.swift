@@ -17,9 +17,12 @@ final class PluginManager {
     var library: PluginLibrary? { model.store.pluginLibrary }
 
     private func publish(_ library: PluginLibrary?) {
-        guard model.store.pluginLibrary != library else { return }
+        let previous = model.store.pluginLibrary
+        guard previous != library else { return }
         model.store.pluginLibrary = library
-        for runtime in model.runtimes { runtime.plugins.configurationChanged() }
+        if previous?.plugins.filter({ $0.state == .installed }) != library?.plugins.filter({ $0.state == .installed }) {
+            for runtime in model.runtimes { runtime.plugins.configurationChanged() }
+        }
         model.objectWillChange.send()
         startRemovalRecovery()
     }
@@ -47,9 +50,15 @@ final class PluginManager {
     }
 
     func list() throws -> [PluginSummary] {
-        let lease = try lock()
-        defer { withExtendedLifetime(lease) {} }
-        let library = try read(lease)
+        let library: PluginLibrary
+        do {
+            let lease = try lock()
+            defer { withExtendedLifetime(lease) {} }
+            library = try read(lease)
+        } catch PluginControlError.libraryBusy {
+            guard let cached = self.library else { throw PluginControlError.libraryBusy }
+            library = cached
+        }
         let runtimes = model.runtimes.sorted { $0.id < $1.id }
         for runtime in runtimes { runtime.plugins.refreshListeners() }
         return library.plugins.sorted { $0.id < $1.id }.map { entry in
@@ -79,7 +88,6 @@ final class PluginManager {
 
     private struct Change {
         let runtime: AccountRuntime
-        let entry: PluginLibrary.Entry
         let owner: AccountTxn.Permit
         let credential: PluginCredential?
         let initialState: AccountRuntime.VMState
@@ -94,7 +102,7 @@ final class PluginManager {
         guard let runtime = model.runtime(account) else { throw PluginControlError.busy }
         guard let entry = library.plugins.first(where: { $0.id == id }) else { throw PluginControlError.pluginNotFound }
         guard entry.state == .installed else { throw PluginControlError.libraryBusy }
-        guard let permit = runtime.beginOperation(.configurePlugin) else { throw PluginControlError.busy }
+        guard let permit = runtime.beginPluginEdit(id) else { throw PluginControlError.busy }
         do {
             var settings: AccountPluginSettings
             let missing: Bool
@@ -127,9 +135,9 @@ final class PluginManager {
             }
             let initial = runtime.vmState
             runtime.plugins.configurationChanged()
-            return Change(runtime: runtime, entry: entry, owner: permit, credential: credential, initialState: initial)
+            return Change(runtime: runtime, owner: permit, credential: credential, initialState: initial)
         } catch {
-            runtime.finishOperation(permit)
+            runtime.finishPluginEdit(permit)
             throw error
         }
     }
@@ -145,7 +153,7 @@ final class PluginManager {
     func enable(_ id: String, selection: PluginAccountSelection) async throws -> Enabled {
         let change = try beginChange(id, selection: selection, enabled: true)
         let runtime = change.runtime
-        runtime.finishOperation(change.owner)
+        runtime.finishPluginEdit(change.owner)
         guard let credential = change.credential else { throw PluginControlError.writeFailed }
         let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while true {
@@ -153,57 +161,86 @@ final class PluginManager {
             guard !model.isQuitting, model.runtime(runtime.id) === runtime else { throw PluginControlError.busy }
             guard let entry = library?.plugins.first(where: { $0.id == id }) else { throw PluginControlError.pluginNotFound }
             let projected = runtime.plugins.projection(entry)
-            let phase: PluginPhase = runtime.vmState == .stopping ? .waitingVM : projected.phase
-            if phase != .starting {
+            if let phase = try Self.enableState(vm: runtime.vmState, projected: projected.phase, expired: .now >= deadline) {
                 return .init(account: runtime.id, plugin: id, state: phase, port: credential.hostPort,
                              listening: projected.listening)
             }
-            guard .now < deadline else { throw PluginControlError.timeout }
-            try await Task.sleep(for: .milliseconds(100))
+            try await ContinuousClock().sleep(until: min(deadline, .now.advanced(by: .milliseconds(100))))
         }
+    }
+
+    static func enableState(vm: AccountRuntime.VMState, projected: PluginPhase, expired: Bool) throws -> PluginPhase? {
+        if vm == .stopped || vm == .stopping { return .waitingVM }
+        if projected != .starting { return projected }
+        if expired { throw PluginControlError.timeout }
+        return nil
+    }
+
+    static func disableTimeout(vm: AccountRuntime.VMState) -> Duration {
+        .seconds(vm == .running ? 10 : 30)
     }
 
     func disable(_ id: String, selection: PluginAccountSelection) async throws -> AccountID {
         let change = try beginChange(id, selection: selection, enabled: false)
-        defer { change.runtime.finishOperation(change.owner) }
-        let timeout: Duration = .seconds(change.initialState == .running ? 10 : 30)
-        try await change.runtime.plugins.proveStopped(id, owner: change.owner, timeout: timeout)
+        defer { change.runtime.finishPluginEdit(change.owner) }
+        try await change.runtime.plugins.proveStopped(id, owner: change.owner,
+                                                      timeout: Self.disableTimeout(vm: change.initialState))
         return change.runtime.id
     }
 
     /// The library's removing marker is the durable freeze. The artifact stays available until
     /// every running account has provided a stop proof, independently of settings readability.
     @discardableResult
-    func remove(_ id: String) async throws -> Bool {
+    func remove(_ id: String) async throws -> [AccountID] {
+        try await remove(id, recovering: false)
+    }
+
+    private func remove(_ id: String, recovering: Bool) async throws -> [AccountID] {
         let lease = try lock()
         defer { if !model.isQuitting { _ = try? read(lease) } }
         var library = try read(lease)
         guard let index = library.plugins.firstIndex(where: { $0.id == id }) else { throw PluginControlError.pluginNotFound }
+        if recovering, library.plugins[index].pendingAccounts?.isEmpty != false { return [] }
         if library.plugins[index].state == .installed {
             library.plugins[index].state = .removing
             try artifacts.writeLibrary(library, in: lease.directory)
             publish(library)
         }
+        // A non-nil pending list is written only after every account has been proven stopped
+        // for this extension. Its removing state freezes re-enabling until cleanup completes.
+        let previousPending = library.plugins[index].pendingAccounts
+        let accounts = try previousPending ?? model.store.pluginAccountIDs()
         var pending: [AccountID] = []
-        for account in try model.store.pluginAccountIDs() {
+        for account in accounts {
             try Task.checkCancellation()
             guard !model.isQuitting else { throw PluginControlError.busy }
-            let cleaned: Bool
-            if let runtime = model.runtime(account) {
-                guard let permit = runtime.beginOperation(.configurePlugin) else { throw PluginControlError.busy }
-                defer { runtime.finishOperation(permit) }
-                try await runtime.plugins.proveStopped(id, owner: permit, timeout: .seconds(30))
-                cleaned = try model.store.cleanUninstalledPlugin(id, account: account, owner: permit)
-            } else {
-                cleaned = try model.store.cleanUninstalledPlugin(id, account: account, owner: nil)
+            if previousPending != nil, AccountPluginSettings.read(account, in: model.store.paths) == .unreadable {
+                pending.append(account)
+                continue
             }
-            if !cleaned { pending.append(account) }
+            do {
+                if try await !cleanRemoval(id, account: account, proveStopped: previousPending == nil) { pending.append(account) }
+            } catch PluginControlError.busy where previousPending != nil {
+                pending.append(account)
+            }
         }
         try Task.checkCancellation()
         guard !model.isQuitting else { throw PluginControlError.busy }
         try Self.finishRemoval(in: &library, at: index, pending: pending, artifacts: artifacts, lease: lease)
         publish(library)
-        return pending.isEmpty
+        return pending
+    }
+
+    private func cleanRemoval(_ plugin: String, account: AccountID, proveStopped: Bool) async throws -> Bool {
+        guard let runtime = model.runtime(account) else {
+            return try model.store.cleanUninstalledPlugin(plugin, account: account, owner: nil)
+        }
+        guard let permit = runtime.beginPluginEdit(plugin) else { throw PluginControlError.busy }
+        defer { runtime.finishPluginEdit(permit) }
+        if proveStopped, runtime.vmState != .stopped {
+            try await runtime.plugins.proveStopped(plugin, owner: permit, timeout: .seconds(30))
+        }
+        return try model.store.cleanUninstalledPlugin(plugin, account: account, owner: permit)
     }
 
     private static func finishRemoval(in library: inout PluginLibrary, at index: Int, pending: [AccountID],
@@ -237,7 +274,8 @@ final class PluginManager {
             for id in library.plugins.filter({ $0.state == .removing }).map(\.id).sorted() {
                 guard let index = library.plugins.firstIndex(where: { $0.id == id }) else { continue }
                 do {
-                    let pending = try accounts.filter { try !store.cleanUninstalledPlugin(id, account: $0, owner: nil) }
+                    let pending = try (library.plugins[index].pendingAccounts ?? accounts)
+                        .filter { try !store.cleanUninstalledPlugin(id, account: $0, owner: nil) }
                     try finishRemoval(in: &library, at: index, pending: pending, artifacts: artifacts, lease: lease)
                     store.pluginLibrary = library
                 } catch {
@@ -256,13 +294,13 @@ final class PluginManager {
     /// can unblock the durable marker without requiring another explicit remove request.
     func startRemovalRecovery() {
         guard recoveryTask == nil, !model.isQuitting,
-              library?.plugins.contains(where: { $0.state == .removing }) == true else { return }
+              library?.plugins.contains(where: { $0.pendingAccounts?.isEmpty == false }) == true else { return }
         recoveryTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
-                guard let self, !self.model.isQuitting, let library = self.library,
-                      library.plugins.contains(where: { $0.state == .removing }) else { break }
-                await self.resumePendingRemovals(library)
+                guard let self, !self.model.isQuitting,
+                      self.library?.plugins.contains(where: { $0.pendingAccounts?.isEmpty == false }) == true else { break }
+                await self.resumePendingRemovals()
             }
             self?.recoveryTask = nil
         }
@@ -270,13 +308,14 @@ final class PluginManager {
 
     func cancelRecovery() { recoveryTask?.cancel() }
 
-    private func resumePendingRemovals(_ library: PluginLibrary) async {
-        for entry in library.plugins where entry.state == .removing {
+    func resumePendingRemovals() async {
+        guard let library else { return }
+        for entry in library.plugins {
             guard !Task.isCancelled, !model.isQuitting else { return }
-            let pending = entry.pendingAccounts ?? []
-            if !pending.isEmpty,
-               pending.allSatisfy({ AccountPluginSettings.read($0, in: model.store.paths) == .unreadable }) { continue }
-            _ = try? await remove(entry.id)
+            guard let pending = entry.pendingAccounts, pending.contains(where: {
+                AccountPluginSettings.read($0, in: model.store.paths) != .unreadable
+            }) else { continue }
+            _ = try? await remove(entry.id, recovering: true)
         }
     }
 

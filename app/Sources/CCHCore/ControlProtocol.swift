@@ -140,7 +140,7 @@ public enum ControlRequest: Equatable, Sendable {
         }
         if cmd == "list" { return .success(.list) }
         if cmd == "get_default" { return .success(.getDefault) }
-        if ["plugin_list", "plugin_ls", "plugin_on", "plugin_off", "plugin_add", "plugin_rm"].contains(cmd) {
+        if ["plugin_list", "plugin_on", "plugin_off", "plugin_add", "plugin_rm"].contains(cmd) {
             return parsePlugin(cmd, obj: obj, line: line)
         }
         guard let raw = obj["account"] as? String, let id = AccountID(raw) else { return .failure(.badAccount) }
@@ -189,7 +189,7 @@ public enum ControlRequest: Equatable, Sendable {
         let invalid: Result<Self, ParseError> = .failure(.badArgs("invalid plugin request"))
         guard (try? PluginJSON.rejectDuplicateKeys(line, allowNull: true)) != nil else { return invalid }
         switch cmd {
-        case "plugin_list", "plugin_ls":
+        case "plugin_list":
             return obj.count == 1 ? .success(.pluginList) : invalid
         case "plugin_add":
             guard obj.count == 2, let path = obj["path"] as? String, path.hasPrefix("/"),
@@ -310,6 +310,16 @@ public enum ControlResponse {
         return ok(["accounts": arr])
     }
 
+    /// plugin_rm completes immediately unless a nonempty pending_accounts list names accounts
+    /// whose settings prevented cleanup. That partial success leaves the item in removing.
+    public static func pluginRemoved(_ id: String, pendingAccounts: [AccountID]) -> Data {
+        var fields: [String: Any] = ["plugin": id]
+        if !pendingAccounts.isEmpty {
+            fields["pending_accounts"] = Set(pendingAccounts).sorted().map(\.rawValue)
+        }
+        return ok(fields)
+    }
+
     private static func encode(_ obj: [String: Any]) -> Data {
         var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{\"ok\":false}".utf8)
         data.append(0x0A)
@@ -348,6 +358,7 @@ public enum ControlResponse {
         public var version: String?
         public var sha256: String?
         public var ambiguousAccounts: [String]?
+        public var pendingAccounts: [AccountID]?
     }
 
     public static func parse(_ line: Data) -> Parsed? {
@@ -361,6 +372,12 @@ public enum ControlResponse {
         let pluginList = obj["plugins"].flatMap { try? JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed) }
             .flatMap { try? JSONDecoder().decode([PluginSummary].self, from: $0) }
         let extra = obj["extra"] as? [String: Any]
+        let pending = (obj["pending_accounts"] as? [String]).flatMap { names -> [AccountID]? in
+            let accounts = names.compactMap(AccountID.init)
+            guard !accounts.isEmpty, accounts.count == names.count, accounts == Set(accounts).sorted() else { return nil }
+            return accounts
+        }
+        guard obj["pending_accounts"] == nil || pending != nil else { return nil }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
                       state: (obj["state"] as? String).flatMap(AccountPhase.init(rawValue:)),
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
@@ -375,6 +392,7 @@ public enum ControlResponse {
                       pluginState: (obj["state"] as? String).flatMap(PluginPhase.init(rawValue:)),
                       host: obj["host"] as? String, port: (obj["port"] as? Int).flatMap(UInt16.init(exactly:)),
                       listening: obj["listening"] as? Bool, version: obj["version"] as? String,
-                      sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String])
+                      sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String],
+                      pendingAccounts: pending)
     }
 }

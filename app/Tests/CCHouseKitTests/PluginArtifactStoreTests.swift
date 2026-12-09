@@ -149,6 +149,8 @@ final class PluginArtifactStoreTests: XCTestCase {
         try accountStore.prepareDirectories()
         let id = try XCTUnwrap(AccountID(Self.pluginID))
         let config = try seedFixedAccount(id, in: accountStore)
+        let unrelated = try XCTUnwrap(AccountID("hello-http-other"))
+        _ = try seedFixedAccount(unrelated, in: accountStore)
         let (archive, _) = try makeArchive(in: paths)
         let model = try AppModel(paths: paths, secrets: accountStore.secrets)
         defer { model.plugins.cancelRecovery(); model.shutdownControl() }
@@ -182,22 +184,77 @@ final class PluginArtifactStoreTests: XCTestCase {
         }
         XCTAssertEqual(try model.store.load(id), config)
         let partial = try await model.plugins.remove(entry.id)
-        XCTAssertFalse(partial)
+        XCTAssertEqual(partial, [id])
         XCTAssertEqual(model.plugins.library?.plugins.first?.pendingAccounts, [id])
         XCTAssertEqual(try Data(contentsOf: settingsPath), broken)
         XCTAssertTrue(try credentials.load(id, plugin: entry.id) == initial)
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(entry.sha256)).path))
 
         try FileOps.writeAtomically(settings, to: settingsPath, mode: 0o600)
-        var failures: [Error] = []
-        PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
-        XCTAssertTrue(failures.isEmpty)
+        let otherRuntime = try XCTUnwrap(model.runtime(unrelated))
+        let export = try XCTUnwrap(otherRuntime.beginOperation(.exportBackup))
+        defer { otherRuntime.finishOperation(export) }
+        var revoked = 0
+        otherRuntime.onExternalSessionsRevoked = { revoked += 1 }
+        await model.plugins.resumePendingRemovals()
+        XCTAssertEqual(otherRuntime.operation, export)
+        XCTAssertEqual(revoked, 0)
         XCTAssertEqual(model.plugins.library?.plugins.count, 0)
         XCTAssertNil(try credentials.load(id, plugin: entry.id))
         guard case .available(let repaired) = AccountPluginSettings.read(id, in: paths) else {
             return XCTFail("Uninstall discarded account settings")
         }
         XCTAssertNil(repaired.plugins[entry.id])
+    }
+
+    @MainActor
+    func testFailedStopProofDoesNotScheduleAnotherRemoval() async throws {
+        let paths = try paths()
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        let id = try XCTUnwrap(AccountID(Self.pluginID))
+        _ = try seedFixedAccount(id, in: store)
+        let (archive, _) = try makeArchive(in: paths)
+        let model = try AppModel(paths: paths, secrets: store.secrets)
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let entry = try await model.plugins.addLocal(archive.path)
+        _ = try await model.plugins.enable(entry.id, selection: .init(accountFlag: id.rawValue))
+        let runtime = try XCTUnwrap(model.runtime(id))
+        let export = try XCTUnwrap(runtime.beginOperation(.exportBackup))
+        do {
+            _ = try await model.plugins.remove(entry.id)
+            XCTFail("An account with an export permit cannot be removed")
+        } catch { XCTAssertEqual(error as? PluginControlError, .busy) }
+        runtime.finishOperation(export)
+        var revoked = 0
+        runtime.onExternalSessionsRevoked = { revoked += 1 }
+        await model.plugins.resumePendingRemovals()
+        let removing = try XCTUnwrap(model.plugins.library?.plugins.first)
+        XCTAssertEqual(removing.state, .removing)
+        XCTAssertNil(removing.pendingAccounts)
+        XCTAssertEqual(revoked, 0)
+        XCTAssertNotNil(try PluginSecrets(paths: paths).load(id, plugin: entry.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(entry.sha256)).path))
+    }
+
+    @MainActor
+    func testPluginControlVMPowerStateMatrix() throws {
+        for vm in [AccountRuntime.VMState.stopped, .stopping] {
+            XCTAssertEqual(try PluginManager.enableState(vm: vm, projected: .starting, expired: false), .waitingVM)
+            XCTAssertEqual(try PluginManager.enableState(vm: vm, projected: .starting, expired: true), .waitingVM)
+            XCTAssertEqual(PluginManager.disableTimeout(vm: vm), .seconds(30))
+        }
+        for vm in [AccountRuntime.VMState.starting, .running] {
+            XCTAssertNil(try PluginManager.enableState(vm: vm, projected: .starting, expired: false))
+            XCTAssertThrowsError(try PluginManager.enableState(vm: vm, projected: .starting, expired: true)) {
+                XCTAssertEqual($0 as? PluginControlError, .timeout)
+            }
+            for phase in [PluginPhase.running, .paused, .unavailable, .portInUse, .failed, .unsupported, .restartRequired] {
+                XCTAssertEqual(try PluginManager.enableState(vm: vm, projected: phase, expired: false), phase)
+            }
+        }
+        XCTAssertEqual(PluginManager.disableTimeout(vm: .starting), .seconds(30))
+        XCTAssertEqual(PluginManager.disableTimeout(vm: .running), .seconds(10))
     }
 
     func testDeleteReplayDoesNotRemoveRecreatedAccountCredential() throws {

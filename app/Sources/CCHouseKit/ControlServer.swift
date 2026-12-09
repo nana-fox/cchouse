@@ -384,8 +384,8 @@ final class ControlServer {
                 let entry = try await model.plugins.addLocal(path)
                 return ControlResponse.ok(["plugin": entry.id, "version": entry.version, "sha256": entry.sha256])
             case .pluginRemove(let id):
-                guard try await model.plugins.remove(id) else { throw PluginControlError.settingsUnreadable }
-                return ControlResponse.ok(["plugin": id])
+                let pending = try await model.plugins.remove(id)
+                return ControlResponse.pluginRemoved(id, pendingAccounts: pending)
             default:
                 return ControlResponse.error("无效的扩展请求", code: "bad_request")
             }

@@ -23,6 +23,8 @@ final class AccountPlugins {
     private var credentials: [String: PluginCredential] = [:]
     private var lastPhase: [String: PluginPhase] = [:]
     private var admittedItems: Set<String> = []
+    // Set before queuing any enabled item. A disconnect or guestd restart never erases it.
+    private var mayHaveStarted = false
 
     init(runtime: AccountRuntime, gate: NetGate) {
         self.runtime = runtime
@@ -76,6 +78,18 @@ final class AccountPlugins {
         }
     }
 
+    func beginVM() {
+        disconnected()
+        generationBoot = nil
+        sent = 0
+        mayHaveStarted = false
+    }
+
+    func pluginEditBegan() {
+        cancelUnsent()
+        refreshForwarding()
+    }
+
     func refreshListeners() {
         guard let runtime else { return }
         settings = AccountPluginSettings.read(runtime.id, in: runtime.paths)
@@ -115,7 +129,7 @@ final class AccountPlugins {
             return
         }
         var guests: [String: PluginLoopbackProxy.GuestRoute] = [:]
-        for entry in eligible where admittedItems.contains(entry.id) {
+        for entry in eligible where entry.id != runtime.pluginBeingEdited && admittedItems.contains(entry.id) {
             guard let status = snapshot.results[entry.id], status.state == .running, let instance = status.instanceID
             else { continue }
             guests[entry.id] = .init(bootID: snapshot.bootID, instanceID: instance, generation: snapshot.generation)
@@ -221,11 +235,14 @@ final class AccountPlugins {
               let peer, runtime.guest.isConnected, sent < UInt64.max else { throw PluginControlError.busy }
         // Settings can have been repaired or become unreadable since the last queued reconciliation.
         if settings != AccountPluginSettings.read(runtime.id, in: runtime.paths) { refreshListeners() }
-        let expected = empty || startupBanned || peer.host == false ? [] : eligible.filter { $0.id != stop }
+        let expected = empty || startupBanned || peer.host == false ? [] : eligible.filter {
+            $0.id != stop && $0.id != runtime.pluginBeingEdited
+        }
         let items = expected.map {
             GuestPluginProtocol.Item(id: $0.id, version: $0.version, sha256: $0.sha256,
                                      treeSHA256: $0.treeSHA256, entry: $0.entry, enabled: true)
         }
+        if !items.isEmpty { mayHaveStarted = true }
         sent += 1
         let command = GuestPluginProtocol.Sync(bootID: peer.bootID, generation: sent, items: items, stopIDs: stop.map { [$0] } ?? [])
         let connection = attachment
@@ -262,16 +279,25 @@ final class AccountPlugins {
     func proveStopped(_ plugin: String?, owner: AccountTxn.Permit, timeout: Duration) async throws {
         cancelUnsent()
         let deadline = ContinuousClock.now.advanced(by: timeout)
-        while let runtime, runtime.operation == owner, !runtime.pluginAdmissionClosed, .now < deadline {
+        while let runtime, runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed, .now < deadline {
             try Task.checkCancellation()
             if runtime.vmState == .stopped { return }
             if runtime.vmState == .running, runtime.guest.isConnected {
                 if peer == nil { try await reping(deadline: deadline) }
+                // With a device present, capability absence alone is insufficient after a
+                // guestd restart. A VM which never received any enabled item cannot hold an
+                // instance, even on a legacy guest that cannot prove a clean cgroup sweep.
+                if owner.kind == .exportBackup, runtime.pluginDeviceAttached, supportsGuest == false, !mayHaveStarted {
+                    guard runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed else {
+                        throw PluginControlError.busy
+                    }
+                    return
+                }
                 if peer != nil {
-                    guard peer?.supportsSync == true else { throw PluginControlError.unsupported }
+                    guard peer?.supportsSync == true else { throw PluginControlError.busy }
                     do {
                         let proof = try await sync(stop: plugin, empty: plugin == nil, timeout: seconds(until: deadline))
-                        guard runtime.operation == owner, !runtime.pluginAdmissionClosed, .now <= deadline,
+                        guard runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed, .now <= deadline,
                               proof.bootID == peer?.bootID else { throw PluginControlError.busy }
                         if plugin.map(proof.provesStopped) ?? proof.provesEmpty { return }
                         if proof.sweep == .residual || proof.sweep == .unknown
@@ -287,9 +313,9 @@ final class AccountPlugins {
                     }
                 }
             }
-            try await Task.sleep(for: .milliseconds(150))
+            try await ContinuousClock().sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))))
         }
-        if runtime?.operation == owner, runtime?.vmState == .stopped { return }
+        if runtime?.ownsPluginStopPermit(owner) == true, runtime?.vmState == .stopped { return }
         throw PluginControlError.timeout
     }
 
@@ -331,7 +357,8 @@ final class AccountPlugins {
         } else if let runtime, runtime.mode == .fixedNode, runtime.config.proxy?.isPendingBinding != true {
             enabled = intended
             if startupBanned { (phase, toggleAllowed) = (.paused, false) }
-            else if runtime.operation != nil || runtime.vmState == .stopping || runtime.pluginAdmissionClosed {
+            else if runtime.operation != nil || runtime.pluginBeingEdited == entry.id
+                || runtime.vmState == .stopping || runtime.pluginAdmissionClosed {
                 (phase, toggleAllowed) = (lastPhase[entry.id] ?? (intended ? .waitingVM : .stopped), false)
             } else if !intended { (phase, toggleAllowed) = (.stopped, true) }
             else if runtime.vmState == .stopped { (phase, toggleAllowed) = (.waitingVM, true) }

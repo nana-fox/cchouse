@@ -7,6 +7,183 @@ import XCTest
 @MainActor
 final class GuestChannelAdmissionTests: XCTestCase {
 
+    func testPluginPermitKeepsTerminalLiveAndRetainsAccountWriteExclusion() throws {
+        let rt = try pluginRuntime()
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail("socketpair failed") }
+        let terminalFD = fds[0]
+        let peer = try PluginSocket(fds[1])
+        let terminal = rt.terminal
+        terminal.adopt(fd: terminalFD, owner: nil, release: { close(terminalFD) }, cwd: nil)
+        defer { terminal.close() }
+        var externalRevocations = 0
+        rt.onExternalSessionsRevoked = { externalRevocations += 1 }
+        let permit = try XCTUnwrap(rt.beginPluginEdit("hello-http"))
+        XCTAssertNil(rt.lifecycleRefusal)
+        XCTAssertNil(rt.operation)
+        XCTAssertNil(rt.beginOperation(.exportBackup))
+        XCTAssertNil(rt.beginPluginEdit("hello-http"))
+        XCTAssertTrue(terminal.isLive)
+        terminal.changeDirectory("hello-http")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        var decoder = PTYFrameDecoder()
+        var frames: [PTYFrame] = []
+        while frames.count < 2 { frames += try decoder.feed(peer.receive(upTo: 4096, by: deadline)) }
+        XCTAssertEqual(frames.map(\.kind), [.open, .data])
+        XCTAssertEqual(frames.last?.payload, Data("cd 'hello-http'\r".utf8))
+        rt.finishPluginEdit(permit)
+        XCTAssertTrue(terminal.isLive)
+        XCTAssertEqual(externalRevocations, 0)
+    }
+
+    func testOffRequiresExplicitProofAndReportsStopTimeoutAsBusy() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let vm = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        let boot = String(repeating: "a", count: 32)
+        reportPluginPing(rt, vm: vm, boot: boot, supported: false, sweep: "clean")
+        let permit = try XCTUnwrap(rt.beginPluginEdit("hello-http"))
+        defer { rt.finishPluginEdit(permit) }
+        let service = Task.detached {
+            let reader = PluginSocketReader(peer)
+            let line = try reader.line(limit: 4096, by: .now.advanced(by: .seconds(2)))
+            let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+            XCTAssertEqual(request["stop_ids"] as? [String], ["hello-http"])
+            let bytes = try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(request["id"]), "ok": true, "guestd_boot_id": boot,
+                "sync_generation": try XCTUnwrap(request["sync_generation"]), "forward_ready": false,
+                "plugin_sweep_state": "clean", "results": [["id": "hello-http", "state": "failed", "code": "stop_timeout"]]
+            ])
+            await guest.handle(bytes)
+        }
+        do {
+            try await rt.plugins.proveStopped("hello-http", owner: permit, timeout: .seconds(2))
+            XCTFail("stop_timeout is not a stop proof")
+        } catch { XCTAssertEqual(error as? PluginControlError, .busy) }
+        try await service.value
+    }
+
+    func testOffTimesOutDuringStartAndAcceptsConfirmedStop() async throws {
+        let rt = try pluginRuntime()
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        _ = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        let permit = try XCTUnwrap(rt.beginPluginEdit("hello-http"))
+        defer { rt.finishPluginEdit(permit) }
+        do {
+            try await rt.plugins.proveStopped("hello-http", owner: permit, timeout: .milliseconds(10))
+            XCTFail("A starting VM cannot supply a stop proof")
+        } catch { XCTAssertEqual(error as? PluginControlError, .timeout) }
+        XCTAssertEqual(rt.vmState, .starting)
+        rt.teardown(error: nil)
+        try await rt.plugins.proveStopped("hello-http", owner: permit, timeout: .seconds(1))
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
+    func testLegacyOnlineExportCanProceedWhenBootNeverAdmittedAnExtension() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        for share in [nil, try PluginArtifactStore.prepareShare(in: rt.paths)] {
+            let vm = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, pluginShare: share, completion: nil)
+            rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+            let boot = String(repeating: "a", count: 32)
+            reportPluginPing(rt, vm: vm, boot: boot, supported: false, sweep: "unknown")
+            let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+            try await rt.provePluginsQuiescentForExport(owner: permit)
+            rt.finishOperation(permit)
+        }
+        let noSync = try peer.withFD { fd in
+            var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            return poll(&ready, 1, 0) == 0
+        }
+        XCTAssertTrue(noSync)
+    }
+
+    func testGuestRestartCannotErasePreviousLaunchRiskForExport() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let plugin = "hello-http"
+        let digest = String(repeating: "a", count: 64)
+        let manifest = try PluginManifest.decode(Data(#"""
+        {"schema":0,"id":"hello-http","name":"Hello HTTP","version":"0.1.0","arch":"linux-arm64",
+         "entry":"bin/hello-http","health":{"path":"/healthz"},"capabilities":["http"],
+         "http":{"methods":["GET"],"path_prefixes":["/v1/"],"response_types":["text/plain"]}}
+        """#.utf8))
+        var library = PluginLibrary()
+        library.plugins.append(.init(manifest: manifest, sha256: digest, treeSHA256: digest, source: .local, now: Date()))
+        rt.store.pluginLibrary = library
+        var settings = AccountPluginSettings()
+        settings.plugins[plugin] = .init(enabled: true)
+        try settings.write(rt.id, in: rt.paths)
+        let share = try PluginArtifactStore.prepareShare(in: rt.paths)
+        let vm = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, pluginShare: share, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        let oldBoot = String(repeating: "a", count: 32)
+        let newBoot = String(repeating: "b", count: 32)
+        reportPluginPing(rt, vm: vm, boot: oldBoot, supported: true, sweep: "clean")
+        let enabledLine = try await Task.detached {
+            try PluginSocketReader(peer).line(limit: 4096, by: .now.advanced(by: .seconds(2)), exact: true)
+        }.value
+        let enabled = try XCTUnwrap(try JSONSerialization.jsonObject(with: enabledLine) as? [String: Any])
+        XCTAssertEqual((enabled["plugins"] as? [[String: Any]])?.first?["id"] as? String, plugin)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        defer { rt.finishOperation(permit) }
+        reportPluginPing(rt, vm: vm, boot: newBoot, supported: false, sweep: "unknown")
+        let service = Task.detached {
+            let line = try PluginSocketReader(peer).line(limit: 4096, by: .now.advanced(by: .seconds(2)))
+            let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+            XCTAssertEqual(request["guestd_boot_id"] as? String, newBoot)
+            XCTAssertEqual(request["plugins"] as? [String], [])
+            XCTAssertNil(request["stop_ids"])
+            let data = try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(request["id"]), "ok": true, "guestd_boot_id": newBoot,
+                "sync_generation": try XCTUnwrap(request["sync_generation"]), "forward_ready": false,
+                "plugin_sweep_state": "unknown", "results": []
+            ])
+            await guest.handle(data)
+        }
+        do {
+            try await rt.provePluginsQuiescentForExport(owner: permit)
+            XCTFail("Previously admitted instances require a clean sweep after guestd restarts")
+        } catch let error as AccountBackupCoordinator.BackupError {
+            guard case .guestFailed = error else { return XCTFail("Expected guest proof failure") }
+        }
+        try await service.value
+    }
+
+    private func pluginGuest() throws -> (GuestChannel, PluginSocket, Int32) {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
+        return (GuestChannel(writer: SerialFDWriter(fd: fds[0], generation: 1)), try PluginSocket(fds[1]), fds[0])
+    }
+
+    private func pluginRuntime(guest: GuestChannel? = nil) throws -> AccountRuntime {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-plugin-control-\(UUID())")
+        let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        let id = try XCTUnwrap(AccountID("hello-http"))
+        let config = AccountConfig(id: id, displayName: "Hello HTTP", macAddress: "02:11:22:33:44:55", cpus: 2,
+                                   memoryMiB: 2048, network: .fixedNode,
+                                   proxy: .init(mode: "single", proto: "socks5", endpointLabel: "hello-http",
+                                                keychainRef: AccountConfig.keychainRef(for: id)), machineIdB64: "AAAA")
+        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: false)
+        return AccountRuntime(config: try store.save(config), store: store, guest: guest)
+    }
+
+    private func reportPluginPing(_ runtime: AccountRuntime, vm: UUID, boot: String, supported: Bool, sweep: String) {
+        runtime.confirmGuestPing(for: vm, body: [
+            "guestd_boot_id": .string(boot), "plugin_sync_generation": .unsigned(0), "plugin_sweep_state": .string(sweep),
+            "capabilities": .array(supported ? [.string("plugin_host")] : [])
+        ])
+    }
+
     func testPluginStopProofContinuesFromPingGenerationAndWaitsForCleanSweep() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-plugin-control-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

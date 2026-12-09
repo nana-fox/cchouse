@@ -16,7 +16,7 @@ final class PluginSocket: @unchecked Sendable {
         self.release = release
         guard fd >= 0 else { throw Failure.io }
         var yes: Int32 = 1
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
               setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0
         else {
             close()
@@ -89,26 +89,46 @@ final class PluginSocket: @unchecked Sendable {
     static func bindLoopback(port: UInt16) throws -> (socket: PluginSocket, port: UInt16) {
         let socket = try PluginSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0))
         return try socket.withFD { fd in
-            // Reopen the same port after serving connections that are now in TIME_WAIT.
-            var yes: Int32 = 1
-            guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-                throw Failure.io
-            }
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = port.bigEndian
             addr.sin_addr.s_addr = in_addr_t(INADDR_LOOPBACK).bigEndian
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let result = withUnsafeMutablePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    if Darwin.bind(fd, $0, len) != 0 { return -1 }
-                    return Int(getsockname(fd, $0, &len))
+            let result = try withUnsafeMutablePointer(to: &addr) {
+                try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                    if Darwin.bind(fd, address, len) != 0 {
+                        // Darwin permits a reused specific address over a live wildcard listener.
+                        // Require refusal from loopback before retrying a bind blocked by TIME_WAIT.
+                        guard errno == EADDRINUSE, port != 0,
+                              refusedConnection(to: address, length: len) else { throw PluginControlError.portInUse }
+                        var yes: Int32 = 1
+                        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0,
+                              Darwin.bind(fd, address, len) == 0 else { throw PluginControlError.portInUse }
+                    }
+                    return getsockname(fd, address, &len)
                 }
             }
             guard result == 0 else { throw PluginControlError.portInUse }
             return (socket, UInt16(bigEndian: addr.sin_port))
         }
+    }
+
+    private static func refusedConnection(to address: UnsafePointer<sockaddr>, length: socklen_t) -> Bool {
+        let probe = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard probe >= 0 else { return false }
+        defer { Darwin.close(probe) }
+        guard fcntl(probe, F_SETFD, FD_CLOEXEC) == 0, fcntl(probe, F_SETFL, O_NONBLOCK) == 0,
+              Darwin.connect(probe, address, length) != 0 else { return false }
+        if errno == ECONNREFUSED { return true }
+        guard errno == EINPROGRESS else { return false }
+        var ready = pollfd(fd: probe, events: Int16(POLLOUT), revents: 0)
+        // Even a refused loopback connect can report EINPROGRESS until the SYN is processed.
+        // Bound the probe so port conflicts cannot stall the listener's revocation domain.
+        guard poll(&ready, 1, 5) == 1 else { return false }
+        var error: Int32 = 0
+        var size = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(probe, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == ECONNREFUSED
     }
 }
 

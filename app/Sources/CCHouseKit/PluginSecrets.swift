@@ -101,14 +101,21 @@ struct PluginSecrets {
         for account in try accounts(in: root) {
             guard let directory = try root.openDirectory(account.rawValue, mode: 0o700) else { continue }
             for plugin in try plugins(in: directory) {
-                if let entry = try? load(plugin, in: directory) { result[entry.hostPort, default: 0] += 1 }
+                if let data = try? directory.readPrivate("\(plugin).json", limit: 1024),
+                   let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let raw = fields["host_port"].flatMap({ SendableJSON($0).uint64 }),
+                   let port = UInt16(exactly: raw), port != 0 {
+                    // A damaged token can still hold a stable port reference. Count the port
+                    // without granting the credential any authority to listen.
+                    result[port, default: 0] += 1
+                }
             }
         }
         return result
     }
 
-    /// The caller holds the library lock and the account permit. The kernel reserves the port
-    /// through the atomic write, even when the VM is stopped and there is no listener.
+    /// Hold the port through the atomic write while the library and account are locked. An
+    /// inactive account releases the socket afterwards and retains its port number on disk.
     func create(_ account: AccountID, plugin: String, instance: UUID) throws -> PluginCredential {
         guard let root = try root(create: true) else { throw PluginControlError.writeFailed }
         let directory = try root.ensureDirectory(account.rawValue, mode: 0o700)

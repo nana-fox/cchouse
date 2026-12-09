@@ -256,6 +256,10 @@ final class PluginLoopbackProxyTests: XCTestCase {
                                                          instanceID: String(repeating: "c", count: 32), generation: 1)])
             XCTAssertTrue(try client.receive(upTo: 1024, by: revokeDeadline).isEmpty)
         }.value
+        fixture.proxy.closeAll()
+        let reopened = try PluginSocket.bindLoopback(port: fixture.credential.hostPort)
+        XCTAssertEqual(reopened.port, fixture.credential.hostPort)
+        reopened.socket.close()
     }
 
     func testRevocationCancelsAnInFlightDialAndClosesItsLateSocket() async throws {
@@ -276,6 +280,27 @@ final class PluginLoopbackProxyTests: XCTestCase {
         let guest = try PluginSocket(fds[1])
         complete(.init(fds[0]))
         XCTAssertTrue(try guest.receive(upTo: 1024, by: revokeDeadline).isEmpty)
+    }
+
+    func testStablePortCannotShadowAnExistingWildcardSocket() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return XCTFail("socket failed") }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let status = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                guard Darwin.bind(fd, $0, length) == 0, listen(fd, 1) == 0 else { return -1 }
+                return Int(getsockname(fd, $0, &length))
+            }
+        }
+        XCTAssertEqual(status, 0)
+        XCTAssertNotEqual(address.sin_port, 0)
+        XCTAssertThrowsError(try PluginSocket.bindLoopback(port: UInt16(bigEndian: address.sin_port))) {
+            XCTAssertEqual($0 as? PluginControlError, .portInUse)
+        }
     }
 
     @MainActor
