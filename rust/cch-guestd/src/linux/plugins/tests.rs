@@ -90,6 +90,38 @@ async fn lost_ack_is_recoverable_and_generation_events_follow_the_response() {
 }
 
 #[tokio::test]
+async fn full_ledger_rejects_new_starts_without_advancing_generation() {
+    let plugins = Arc::new(Supervisor::new(BOOT.into(), None));
+    plugins.availability.send_modify(|state| {
+        state.sweep = SweepState::Clean;
+        state.platform = Some(Arc::new(Platform {
+            plugins: PathBuf::new(),
+            mount: 0,
+            masks: Vec::new(),
+        }));
+    });
+    {
+        let mut inner = plugins.inner.lock().unwrap();
+        for index in 0..MAX_LEDGER {
+            inner.ledger.insert(
+                format!("hello-http-{index}"),
+                Slot {
+                    desired: None,
+                    status: Status::Stopped,
+                    instance: None,
+                    worker: None,
+                },
+            );
+        }
+    }
+    let reply = reconcile(&plugins, sync(1, vec![spec()], vec![])).await;
+    assert_eq!(reply["code"], "protocol_error");
+    let inner = plugins.inner.lock().unwrap();
+    assert_eq!(inner.generation, 0);
+    assert_eq!(inner.ledger.len(), MAX_LEDGER);
+}
+
+#[tokio::test]
 async fn an_unchanged_enabled_item_keeps_its_instance_across_generations() {
     let plugins = Arc::new(Supervisor::new(BOOT.into(), None));
     seeded(&plugins, Status::Running);

@@ -168,7 +168,9 @@ impl Store {
         self.verified.remove(&spec.tree_sha256);
         safe::remove_tree(parent, &name, local_mount)?;
         let share = safe::open_absolute(Path::new(SHARE))?;
-        check_share_fd(&share, mount)?;
+        if verify_share(&share)? != mount {
+            return Err(safe::invalid());
+        }
         let source = open_dir(share.as_raw_fd(), &CString::new(spec.sha256.as_str())?)?.into();
         let local = copy_verified(parent, &source, mount, &name, spec)?;
         let metadata = local.metadata()?;
