@@ -25,7 +25,10 @@ let command = invocation.command
 if command == .help { print(Command.usage); exit(0) }
 
 let socketPaths = SocketLocator.candidates(environment: environment)
-if let refusal = CCHPaths.devRootRefusal(environment: environment) { fail(refusal, code: 125) }
+if let refusal = CCHPaths.devRootRefusal(environment: environment) {
+    if case .plugin = command { fail(refusal) }
+    fail(refusal, code: 125)
+}
 
 let candidatePID = environment["CCH_EXPECT_APP_PID"]
 let expectedPeer = candidatePID.flatMap(pid_t.init)
@@ -40,7 +43,7 @@ func connect(code: Int32 = 1) -> ControlConnection {
     do {
         return try connectIfRunning()
     } catch ClientError.notRunning {
-        if command == .list || expectedPeer != nil { fail("cchouse 未运行。", code: code) }
+        if command == .list || command == .plugin(.list) || expectedPeer != nil { fail("cchouse 未运行。", code: code) }
         if isatty(STDERR_FILENO) == 1 { CLIOutput.diagnostic("正在启动 cchouse…") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -165,6 +168,21 @@ case .claude:
     } catch { fail("\(error)", code: 125) }
 case .attach(let account, _):
     runAttach(account)
+case .plugin(let plugin):
+    do {
+        let request = try plugin.request(cwd: FileManager.default.currentDirectoryPath,
+                                         envAccount: invocation.accountOverride?.rawValue)
+        let response = try connect().request(request)
+        print(try plugin.render(response))
+        exit(0)
+    } catch let error as Command.ParseError {
+        fail("\(error)\n\n\(Command.usage)", code: 2)
+    } catch let error as ClientError {
+        if case .accountAmbiguous = error { fail(error.description, code: 2) }
+        fail(error.description)
+    } catch {
+        fail("\(error)")
+    }
 default:
     break
 }
@@ -200,6 +218,6 @@ case .use(let id):
         let name = (response.displayName ?? account) == account ? "" : "（\(response.displayName ?? "")）"
         print(id == nil ? "默认账号：\(account)\(name)" : "已将 \(account)\(name) 设为默认账号（cch claude）")
     } catch { fail("\(error)") }
-case .help, .attach, .claude:
+case .help, .attach, .claude, .plugin:
     break
 }

@@ -14,6 +14,7 @@ public enum Command: Equatable {
     case use(AccountID?)
     /// `cch claude [args…]`: claude in the default account's VM, in the current (shared) directory.
     case claude([String])
+    case plugin(PluginCommand)
 
     public static let usage = """
     用法：
@@ -33,6 +34,12 @@ public enum Command: Equatable {
       cch stop <账号>              关机
       cch ssh-proxy <账号>         供 ssh ProxyCommand 使用的裸字节通道
       cch attach <账号>            同 cch <账号>（账号名与子命令重名时用，如 claude / use）
+
+      cch plugin ls               列出已安装扩展与各账号状态（别名 cch p）
+      cch plugin on <扩展> [-a <账号>]   启用扩展并显示回环地址
+      cch plugin off <扩展> [-a <账号>]  停用扩展
+      cch plugin add <本地包路径>  安装本地扩展包（.tar.gz）
+      cch plugin rm <扩展>         从扩展库卸载
 
     SSH：ssh -o ProxyCommand='cch ssh-proxy <账号>' -o StrictHostKeyChecking=accept-new claude@cch-<账号>
     """
@@ -74,6 +81,8 @@ public enum Command: Equatable {
             return rest.count > 1 ? .failure(.unexpected(rest[1])) : .success(.use(id))
         case "claude":
             return .success(.claude(rest))
+        case "plugin", "p":
+            return PluginCommand.parse(rest)?.map(Command.plugin) ?? attach(args, cmd: "attach")
         default: return attach(args, cmd: "attach")
         }
     }
@@ -86,11 +95,11 @@ public enum Command: Equatable {
         return .success(.attach(id, exec: rest))
     }
 
-    /// The first request line; `attach` carries the window size, the caller's host cwd and, on a retry
-    /// after 「共享当前目录？」, the answer.
+    /// The first request line for account commands. Plugin commands build their requests separately
+    /// with the caller's working directory and account selection.
     public func request(cols: Int, rows: Int, cwd: String?, share: AttachShare = .ask) -> ControlRequest? {
         switch self {
-        case .help: return nil
+        case .help, .plugin: return nil
         case .list: return .list
         case .start(let a): return .start(a)
         case .stop(let a): return .stop(a)

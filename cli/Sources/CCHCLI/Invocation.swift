@@ -47,16 +47,19 @@ extension Command {
             default: throw ParseError.invalidOption("CCH_TTY 只能为 0 或 1")
             }
             switch command {
-            case .claude(let args):
+            case .claude, .plugin(.on), .plugin(.off):
                 if let raw = environment["CCH_ACCOUNT"], !raw.isEmpty {
                     guard let account = AccountID(raw) else { throw ParseError.invalidOption("CCH_ACCOUNT 不是有效的账号 ID") }
                     accountOverride = account
                 } else {
                     accountOverride = nil
                 }
-                isVersionProbe = args == ["--version"] || args == ["-v"]
             default:
                 accountOverride = nil
+            }
+            if case .claude(let args) = command {
+                isVersionProbe = args == ["--version"] || args == ["-v"]
+            } else {
                 isVersionProbe = false
             }
             let exec: [String]

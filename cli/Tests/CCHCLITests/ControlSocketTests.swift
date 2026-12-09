@@ -5,6 +5,135 @@ import Darwin
 import XCTest
 
 final class ControlSocketTests: XCTestCase {
+    func testPluginListShowsAccountStatesWithoutConnectionSecrets() throws {
+        try withSocketRoot { root in
+            let secret = "fixture-secret"
+            let reply = ControlResponse.ok(["token": secret, "plugins": [[
+                "id": "hello-http", "name": "Hello HTTP", "version": "0.1.0", "source": "local", "state": "installed",
+                "token": secret, "host": "127.0.0.1", "port": 43210,
+                "accounts": [
+                    ["account": "chosen", "enabled": true, "state": "running", "token": secret, "port": 43210],
+                    ["account": "fixture", "enabled": false, "state": "stopped"],
+                ],
+            ]]])
+            for name in ["plugin", "p"] {
+                let result = try runPlugin(root, [name, "ls"], request: .pluginList, reply: reply)
+                XCTAssertEqual(result.status, 0)
+                for value in ["hello-http", "0.1.0", "chosen", "running", "fixture", "stopped"] {
+                    XCTAssertTrue(result.output.contains(value), result.output)
+                }
+                for value in [secret, "127.0.0.1", "43210"] {
+                    XCTAssertFalse((result.output + result.error).contains(value))
+                }
+            }
+        }
+    }
+
+    func testPluginOnAndOffSendRawSelectionInOneRequest() throws {
+        try withSocketRoot { root in
+            let on = try runPlugin(root, ["p", "on", "hello-http", "-a", "chosen"],
+                                   environment: ["CCH_ACCOUNT": "fixture"],
+                                   request: .pluginOn("hello-http", .init(accountFlag: "chosen", envAccount: "fixture")),
+                                   reply: ControlResponse.ok(["account": "chosen", "plugin": "hello-http",
+                                                              "state": "waiting_vm", "host": "127.0.0.1",
+                                                              "port": 43210, "listening": false]))
+            XCTAssertEqual(on.status, 0)
+            XCTAssertTrue(on.output.contains("127.0.0.1:43210"), on.output)
+            XCTAssertTrue(on.output.contains("waiting_vm"), on.output)
+
+            for (env, selection) in [("fixture", PluginAccountSelection(envAccount: "fixture")),
+                                     ("", PluginAccountSelection())] {
+                let off = try runPlugin(root, ["plugin", "off", "hello-http"],
+                                        environment: ["CCH_ACCOUNT": env], request: .pluginOff("hello-http", selection),
+                                        reply: ControlResponse.ok(["account": "fixture", "plugin": "hello-http",
+                                                                   "state": "stopped"]))
+                XCTAssertEqual(off.status, 0)
+                XCTAssertTrue(off.output.contains("fixture"), off.output)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: CCHPaths(root: root).stateFile.path))
+        }
+    }
+
+    func testPluginAddSendsAnAbsoluteLocalPath() throws {
+        try withSocketRoot { root in
+            let absolute = root.path + "/hello-http.tar.gz"
+            let resolved = try XCTUnwrap(realpath(root.path, nil))
+            defer { free(resolved) }
+            let cwd = String(cString: resolved)
+            let reply = ControlResponse.ok(["plugin": "hello-http", "version": "0.1.0", "sha256": String(repeating: "a", count: 64)])
+            for (argument, path) in [("hello-http.tar.gz", cwd + "/hello-http.tar.gz"),
+                                     ("./hello-http.tar.gz", cwd + "/./hello-http.tar.gz"),
+                                     (absolute, absolute)] {
+                let result = try runPlugin(root, ["plugin", "add", argument], request: .pluginAdd(path: path), reply: reply)
+                XCTAssertEqual(result.status, 0)
+                XCTAssertTrue(result.output.contains("hello-http"), result.output)
+            }
+        }
+    }
+
+    func testPluginRemoveReportsPendingAccountsAsPartialSuccess() throws {
+        try withSocketRoot { root in
+            for accounts in [[], ["chosen", "fixture"].compactMap(AccountID.init)] {
+                let result = try runPlugin(root, ["p", "rm", "hello-http"], request: .pluginRemove("hello-http"),
+                                           reply: ControlResponse.pluginRemoved("hello-http", pendingAccounts: accounts))
+                XCTAssertEqual(result.status, 0)
+                let text = result.output + result.error
+                if accounts.isEmpty {
+                    XCTAssertTrue(text.contains("已卸载"), text)
+                } else {
+                    for value in ["正在移除", "chosen", "fixture", "修复"] { XCTAssertTrue(text.contains(value), text) }
+                    XCTAssertFalse(text.contains("已卸载"), text)
+                }
+            }
+        }
+    }
+
+    func testPluginParameterErrorsExitTwoBeforeIPC() throws {
+        try withSocketRoot { root in
+            let cases = [
+                ["ls", "hello-http"], ["ls", "-a", "chosen"], ["on"], ["off", "-a", "chosen"],
+                ["on", "hello-http", "-a"], ["off", "hello-http", "-a", "Bad"], ["on", "hello-http", "-a", ""],
+                ["off", "hello-http", "-a", "chosen", "-a", "fixture"], ["on", "hello-http", "--account", "chosen"],
+                ["add"], ["add", ""], ["add", "--remote"], ["add", "hello-http.tar.gz", "-a", "chosen"],
+                ["add", "/" + String(repeating: "a", count: 4095)],
+                ["rm"], ["rm", "hello-http", "-a", "chosen"], ["rm", "Bad"],
+            ]
+            for args in cases {
+                let result = try capture(process(root, ["plugin"] + args))
+                XCTAssertEqual(result.status, 2, "\(args): \(result.error)")
+                XCTAssertTrue(result.error.contains("用法"), result.error)
+            }
+            let result = try capture(process(root, ["p", "on", "hello-http", "-a", "chosen"],
+                                             environment: ["CCH_ACCOUNT": "Invalid Environment Value"]))
+            XCTAssertEqual(result.status, 2)
+            XCTAssertTrue(result.error.contains("CCH_ACCOUNT"), result.error)
+            XCTAssertFalse(result.error.contains("Invalid Environment Value"))
+        }
+    }
+
+    func testPluginHostAndIPCErrorsUseContractExitCodes() throws {
+        try withSocketRoot { root in
+            let args = ["plugin", "on", "hello-http"]
+            let request = ControlRequest.pluginOn("hello-http", .init())
+            let unavailable = try capture(process(root, args))
+            XCTAssertEqual(unavailable.status, 1)
+
+            let ambiguous = try runPlugin(root, args, request: request,
+                                          reply: ControlResponse.error("请指定账号", code: "account_ambiguous",
+                                                                       extra: ["extra": ["accounts": ["chosen", "fixture"]]]))
+            XCTAssertEqual(ambiguous.status, 2)
+            for value in ["-a", "chosen", "fixture"] { XCTAssertTrue(ambiguous.error.contains(value), ambiguous.error) }
+
+            let missing = try runPlugin(root, args, request: request,
+                                        reply: ControlResponse.error("扩展未安装", code: "plugin_not_found"))
+            XCTAssertEqual(missing.status, 1)
+            XCTAssertTrue(missing.error.contains("扩展未安装"), missing.error)
+
+            let closed = try runPlugin(root, args, request: request, reply: nil)
+            XCTAssertEqual(closed.status, 1)
+        }
+    }
+
     func testUnavailableSocketsDoNotHidePermissionDenied() throws {
         guard geteuid() != 0 else { throw XCTSkip("Root bypasses directory search permissions") }
         try withSocketRoot { root in
@@ -492,6 +621,40 @@ final class ControlSocketTests: XCTestCase {
             wait(for: [ended], timeout: 3)
             if !p.isRunning { XCTAssertEqual(p.terminationStatus, 125) }
         }
+    }
+
+    private func runPlugin(_ root: URL, _ args: [String], environment: [String: String] = [:],
+                           request: ControlRequest, reply: Data?) throws -> (status: Int32, output: String, error: String) {
+        let paths = CCHPaths(root: root)
+        try FileManager.default.createDirectory(at: paths.runDir, withIntermediateDirectories: true)
+        let listener = try bindSocket(paths.controlSocket.path)
+        defer { close(listener); unlink(paths.controlSocket.path) }
+        XCTAssertEqual(listen(listener, 2), 0)
+        let result = try capture(process(root, args, environment: environment)) {
+            let peer = try acceptPeer(listener)
+            defer { close(peer) }
+            XCTAssertEqual(try receiveRequest(peer), request)
+            if let reply { XCTAssertTrue(IO.writeAll(peer, reply)) }
+        }
+        var ready = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&ready, 1, 0), 0, "Extension command opened a second connection")
+        return result
+    }
+
+    private func capture(_ process: Process, exchange: () throws -> Void = {}) throws
+        -> (status: Int32, output: String, error: String) {
+        let output = Pipe(), error = Pipe()
+        process.standardOutput = output
+        process.standardError = error
+        let ended = observe(process)
+        try process.run()
+        defer { killIfRunning(process) }
+        let exchanged = Result { try exchange() }
+        wait(for: [ended], timeout: 3)
+        try exchanged.get()
+        guard !process.isRunning else { throw POSIXError(.ETIMEDOUT) }
+        return (process.terminationStatus, String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+                String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
     }
 
     private var executable: URL {
