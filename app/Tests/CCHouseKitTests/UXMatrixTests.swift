@@ -533,6 +533,17 @@ final class UXMatrixTests: XCTestCase {
             for always in [MoreMenuSpec.Action.restart, .exportBackup, .reset, .delete] {
                 XCTAssertTrue(actions.contains(always), "\(row.id): \(always) is disabled, never hidden")
             }
+            // 扩展… sits alone just above the red 删除…, a separator on each side (§11.1).
+            let kindsOnly = Array(kinds)
+            let extensionsIndex = try XCTUnwrap(kindsOnly.firstIndex { if case .item(let i) = $0 { return i.action == .extensions }; return false }, row.id)
+            XCTAssertEqual(kindsOnly[extensionsIndex - 1], .separator, row.id)
+            XCTAssertEqual(kindsOnly[extensionsIndex + 1], .separator, row.id)
+            if case .item(let last) = kindsOnly[extensionsIndex + 2] { XCTAssertEqual(last.action, .delete, row.id) } else { XCTFail(row.id) }
+            let extensionsItem = try XCTUnwrap(spec.items.first { $0.action == .extensions })
+            XCTAssertEqual(extensionsItem.title, "扩展…", row.id)
+            XCTAssertTrue(extensionsItem.isEnabled, "\(row.id): 扩展… does not depend on the account")
+            XCTAssertFalse(extensionsItem.danger, row.id)
+            XCTAssertNil(extensionsItem.code, "\(row.id): no duplicated shortcut or command subtitle")
             XCTAssertEqual(actions.contains(.copyCommand), row.cliInstalled, row.id)
             XCTAssertEqual(actions.contains(.setDefault), row.cliInstalled && !row.isDefault, row.id)
             for item in spec.items where !item.isEnabled {
@@ -563,6 +574,242 @@ final class UXMatrixTests: XCTestCase {
                 }
             }
             return [row.id, status, items.joined(separator: " · ")]
+        }
+    }
+
+    /// 「扩展…」 entry points (docs/ux/README.md §11.1): global, 0-account reachable, disabled only behind another sheet.
+    func testExtensionsEntryMatrix() throws {
+        struct Row: Encodable {
+            let surface: String
+            let accounts: Int
+            let sheetOpen: Bool
+            let title: String
+            let enabled: Bool
+        }
+        var rows: [Row] = []
+        for surface in ["cchouse 菜单", "状态栏菜单", "账号「…」菜单"] {
+            // The account menu only exists with an account; the other two are reachable with none.
+            for accounts in surface == "账号「…」菜单" ? [1] : [0, 1] {
+                for sheetOpen in surface == "账号「…」菜单" ? [false] : [false, true] {
+                    rows.append(Row(surface: surface, accounts: accounts, sheetOpen: sheetOpen, title: ExtensionsEntrySpec.title,
+                                    enabled: ExtensionsEntrySpec.isEnabled(sheetOpen: sheetOpen)))
+                }
+            }
+        }
+        for row in rows {
+            XCTAssertEqual(row.title, "扩展…")
+            XCTAssertEqual(row.enabled, !row.sheetOpen, row.surface)
+        }
+        try assertSheetMatrix("extensions-entry", title: "扩展 · 入口", rows: rows,
+                              headers: ["入口", "账号数", "其他弹窗打开", "菜单项", "可用"]) {
+            [$0.surface, "\($0.accounts)", bit($0.sheetOpen), $0.title, bit($0.enabled)]
+        }
+    }
+
+    /// 「扩展」 sheet list (docs/ux/README.md §11.2): official, 已下架, 本地, 正在移除, list failure, unreadable library.
+    func testExtensionsSheetMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let spec: ExtensionsSheetSpec
+        }
+        typealias Index = ExtensionsSheetSpec.IndexItem
+        typealias Installed = ExtensionsSheetSpec.InstalledItem
+        let official = Index(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展", installable: true)
+        let next = Index(id: "hello-http-next", name: "Hello HTTP Next", version: "0.3.0", description: nil, installable: true)
+        let newer = Index(id: "hello-http-pro", name: "Hello HTTP Pro", version: "1.0.0", description: "需要新版 App",
+                          installable: false)
+        let installed = Installed(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: "示例 HTTP 扩展",
+                                  local: false, removing: false)
+        let delisted = Installed(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
+                                 local: false, removing: false)
+        let local = Installed(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
+                              local: true, removing: false)
+        let localMatchingIndex = Installed(id: official.id, name: "Hello HTTP Local", version: "0.1.0",
+                                           description: nil, local: true, removing: false)
+        let removing = Installed(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: nil, local: false,
+                                 removing: true)
+        let cases: [(String, ExtensionsSheetSpec)] = [
+            ("loading", .derive(listing: .loading, library: [installed])),
+            ("official", .derive(listing: .loaded([official, next, newer]), library: [installed])),
+            ("installing", .derive(listing: .loaded([official, next]), library: [],
+                                   installing: ["hello-http-next": ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])),
+            ("delisted-and-local", .derive(listing: .loaded([official]), library: [local, delisted, installed])),
+            ("local-matches-index", .derive(listing: .loaded([official, next]), library: [localMatchingIndex, delisted])),
+            ("removing", .derive(listing: .loaded([official]), library: [removing])),
+            ("removing-in-flight", .derive(listing: .loaded([official]), library: [installed], removing: ["hello-http"])),
+            ("failed", .derive(listing: .failed("无法连接"), library: [installed, local])),
+            ("failed-empty", .derive(listing: .failed("签名无效"), library: [])),
+            ("library-unreadable", .derive(listing: .loaded([official]), library: nil)),
+            ("empty-index", .derive(listing: .loaded([]), library: [])),
+        ]
+        let rows = cases.map { Row(id: $0.0, spec: $0.1) }
+        for row in rows {
+            XCTAssertEqual(Set(row.spec.rows.map(\.id)).count, row.spec.rows.count, "\(row.id): one row per id")
+            for item in row.spec.rows {
+                XCTAssertTrue(["安装", "移除", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
+                              "\(row.id): only 安装 / 移除 per row")
+                XCTAssertFalse(item.detail.contains("://"), "\(row.id): never a URL")
+            }
+            if row.spec.libraryUnreadable { XCTAssertTrue(row.spec.rows.isEmpty, row.id) }
+        }
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.spec) })
+        // Index order first, then delisted official, then local.
+        XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.id), ["hello-http", "hello-http-legacy", "hello-http-dev"])
+        XCTAssertEqual(byID["delisted-and-local"]?.rows.map(\.badge), [nil, "已下架", "本地"])
+        XCTAssertEqual(byID["local-matches-index"]?.rows.map(\.id), [next.id, delisted.id, localMatchingIndex.id])
+        XCTAssertEqual(byID["local-matches-index"]?.rows.last?.name, localMatchingIndex.name)
+        XCTAssertEqual(byID["local-matches-index"]?.rows.last?.action, .remove)
+        // An installed row shows the installed manifest's version, not the index's.
+        XCTAssertEqual(byID["official"]?.rows.first?.detail, "版本 0.1.0 · 示例 HTTP 扩展")
+        XCTAssertEqual(byID["official"]?.rows.map(\.action), [.remove, .install, .updateRequired])
+        XCTAssertEqual(byID["official"]?.rows[1].detail, "版本 0.3.0", "no description: version only")
+        XCTAssertEqual(byID["installing"]?.rows[1].actionTitle, "1.2 / 3.4 MB")
+        XCTAssertEqual(byID["removing"]?.rows.first?.action, .removing)
+        XCTAssertEqual(byID["removing-in-flight"]?.rows.first?.action, .removing)
+        // A failed list keeps installed extensions removable, without calling them 已下架.
+        XCTAssertEqual(byID["failed"]?.rows.map(\.action), [.remove, .remove])
+        XCTAssertEqual(byID["failed"]?.rows.map(\.badge), [nil, "本地"])
+        XCTAssertEqual(byID["failed"]?.retry, true)
+        XCTAssertEqual(byID["library-unreadable"]?.status, "扩展库无法读取")
+        XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.pluginInvalid), "签名无效")
+        XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.indexExpired), "列表已过期")
+        XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.indexRollback), "列表版本回退")
+        XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.indexStateCorrupt), "扩展列表状态损坏")
+        XCTAssertEqual(ExtensionsSheetSpec.failureReason(URLError(.notConnectedToInternet)), "无法连接")
+        XCTAssertEqual(ExtensionsSheetSpec.removeTitle("Hello HTTP"), "移除「Hello HTTP」？")
+
+        try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
+                              headers: ["状态", "状态行", "重试", "行（名称〔标记〕 · 第二行 · 按钮）"]) { row in
+            let items = row.spec.rows.map { item -> String in
+                let badge = item.badge.map { "〔\($0)〕" } ?? ""
+                let button = item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)]"
+                return "\(item.name)\(badge) · \(item.detail) · \(button)"
+            }
+            return [row.id, row.spec.status ?? "—", bit(row.spec.retry), items.isEmpty ? "—" : items.joined(separator: "<br>")]
+        }
+    }
+
+    /// 概览「扩展」 card: the 20 rows of docs/contracts/plugin.md §8.3 in order, the library-level state, and
+    /// the live projection for export (row 5, never row 6), operations, network modes and a stopped account.
+    @MainActor func testExtensionsCardMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let content: ExtensionsCardSpec.Content
+            let spec: PluginRowSpec?
+        }
+        typealias F = PluginRowSpec.Facts
+        let contract: [(String, F, Int)] = [
+            ("removing", F(phase: .removing, enabled: true, toggleAllowed: false), 1),
+            ("settings-unreadable", F(phase: .settingsUnreadable, enabled: false, toggleAllowed: false), 2),
+            ("offline-or-pending", F(phase: .notAllowed, enabled: false, toggleAllowed: false), 3),
+            ("host-direct", F(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true), 4),
+            ("exporting", F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
+                            gateReason: AccountTxn.Kind.exportBackup.status), 5),
+            ("operation", F(phase: .running, enabled: true, toggleAllowed: false,
+                            gateReason: AccountTxn.Kind.restart.status), 6),
+            ("stopped", F(phase: .stopped, enabled: false, toggleAllowed: true), 7),
+            ("vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true), 8),
+            ("vm-starting", F(phase: .starting, enabled: true, toggleAllowed: true, vmStarting: true), 9),
+            ("restart-required", F(phase: .restartRequired, enabled: true, toggleAllowed: true), 10),
+            ("store-unavailable", F(phase: .storeUnavailable, enabled: true, toggleAllowed: true), 11),
+            ("guest-not-ready", F(phase: .starting, enabled: true, toggleAllowed: true), 12),
+            ("unsupported", F(phase: .unsupported, enabled: true, toggleAllowed: false, guestReady: true), 13),
+            ("network-paused", F(phase: .paused, enabled: true, toggleAllowed: true, guestReady: true), 14),
+            ("connecting", F(phase: .starting, enabled: true, toggleAllowed: true, guestReady: true, connecting: true), 15),
+            ("port-in-use", F(phase: .portInUse, enabled: true, toggleAllowed: true, guestReady: true), 16),
+            ("failed", F(phase: .failed, enabled: true, toggleAllowed: true, guestReady: true,
+                         failureCode: "artifact_mismatch"), 17),
+            ("unavailable", F(phase: .unavailable, enabled: true, toggleAllowed: true, guestReady: true), 18),
+            ("running", F(phase: .running, enabled: true, toggleAllowed: true, guestReady: true, port: 43125), 19),
+            ("other", F(phase: .starting, enabled: true, toggleAllowed: true, guestReady: true), 20),
+        ]
+        var rows: [Row] = [
+            Row(id: "no-extensions", content: ExtensionsCardSpec.content(installedCount: 0), spec: nil),
+            Row(id: "library-unreadable", content: ExtensionsCardSpec.content(installedCount: nil), spec: nil),
+        ]
+        XCTAssertEqual(rows.map(\.content), [.hidden, .unreadable])
+        XCTAssertEqual(ExtensionsCardSpec.content(installedCount: 1), .rows)
+        for (id, facts, expected) in contract {
+            let spec = PluginRowSpec.derive(facts)
+            XCTAssertEqual(spec.row, expected, id)
+            rows.append(Row(id: "\(expected)-\(id)", content: .rows, spec: spec))
+        }
+        XCTAssertEqual(Set(contract.map(\.2)), Set(1...20), "every contract row is covered")
+        let specs = rows.compactMap(\.spec)
+        let byRow = Dictionary(uniqueKeysWithValues: specs.map { ($0.row, $0) })
+        // Rows 3/4: offline, pending proxy and 本机网络 are off and disabled.
+        for n in [2, 3, 4] { XCTAssertEqual([byRow[n]?.toggleOn, byRow[n]?.toggleEnabled], [false, false], "row \(n)") }
+        // Rows 1, 5, 6 keep the current intent and disable the switch.
+        for n in [1, 5, 6] { XCTAssertEqual([byRow[n]?.toggleOn, byRow[n]?.toggleEnabled], [true, false], "row \(n)") }
+        XCTAssertEqual(byRow[6]?.text, AccountTxn.Kind.restart.status, "the overview's shared gate reason")
+        let unsupportedDuringOperation = PluginRowSpec.derive(F(phase: .unsupported, enabled: true, toggleAllowed: false,
+                                                                gateReason: AccountTxn.Kind.restart.status))
+        XCTAssertEqual(unsupportedDuringOperation.row, 6, "an operation takes priority over an earlier unsupported state")
+        XCTAssertEqual(byRow[14]?.text, AccountPhase.pausedDisconnected.label, "a network pause is not 未启动")
+        XCTAssertEqual(byRow[14]?.toggleOn, true)
+        XCTAssertEqual(byRow[13]?.toggleEnabled, false)
+        XCTAssertNotNil(byRow[13]?.help)
+        XCTAssertNotNil(byRow[17]?.help)
+        for n in [2, 11, 16, 17] { XCTAssertEqual(byRow[n]?.red, true, "row \(n) is red") }
+        XCTAssertEqual(byRow[19]?.address, "127.0.0.1:43125")
+        XCTAssertNil(byRow[19]?.text)
+        XCTAssertEqual(specs.filter { $0.address != nil }.map(\.row), [19], "only a running row shows connection info")
+        XCTAssertEqual(PluginRowSpec.tokenMask, "cchp_••••••••")
+        XCTAssertEqual(ExtensionsCardSpec.wrapWidth, 480)
+
+        // The live projection, from a real account runtime.
+        let root = URL(fileURLWithPath: "/tmp/cch-ext-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(paths: CCHPaths(root: root))
+        try store.prepareDirectories()
+        let entry = try ExtensionsUXFixture.entry()
+        var library = PluginLibrary()
+        library.plugins = [entry]
+        store.pluginLibrary = library
+        let id = AccountID("ext")!
+        func runtime(_ mode: NetworkMode, _ proxy: AccountConfig.Proxy?, name: String = "ext") throws -> AccountRuntime {
+            let config = AccountConfig(id: AccountID(name)!, displayName: "示例账号", macAddress: "02:11:22:33:44:55",
+                                       cpus: 2, memoryMiB: 2048, network: mode, proxy: proxy, machineIdB64: "AAAA")
+            try store.save(config)
+            return AccountRuntime(config: config, store: store)
+        }
+        let bound = AccountConfig.Proxy(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                                        keychainRef: AccountConfig.keychainRef(for: id))
+        func live(_ rt: AccountRuntime) -> PluginRowSpec { .derive(ExtensionsCard.facts(entry, rt: rt)) }
+        let fixed = try runtime(.fixedNode, bound)
+        XCTAssertEqual(live(fixed).row, 7, "a stopped account with the intent off reads 未启动")
+        let export = try XCTUnwrap(fixed.beginOperation(.exportBackup))
+        let exporting = live(fixed)
+        XCTAssertEqual(exporting.row, 5, "export holds the start ban: row 5, not the generic row 6")
+        XCTAssertEqual(exporting.text, "正在导出备份")
+        XCTAssertFalse(exporting.toggleEnabled)
+        fixed.finishOperation(export)
+        let restart = try XCTUnwrap(fixed.beginOperation(.restart))
+        let restarting = live(fixed)
+        XCTAssertEqual(restarting.row, 6)
+        XCTAssertEqual(restarting.text, AccountTxn.Kind.restart.status)
+        fixed.finishOperation(restart)
+        var liveRows: [(String, PluginRowSpec)] = [("live-fixed-stopped", live(fixed)), ("live-fixed-exporting", exporting),
+                                                   ("live-fixed-restarting", restarting)]
+        for (name, mode, proxy, expected) in [("live-offline", NetworkMode.offline, nil as AccountConfig.Proxy?, 3),
+                                              ("live-pending", .fixedNode, .pendingBinding(for: AccountID("pending")!), 3),
+                                              ("live-host-direct", .hostDirect, nil, 4)] {
+            let account = name == "live-pending" ? "pending" : (mode == .offline ? "offline" : "direct")
+            let spec = live(try runtime(mode, proxy, name: account))
+            XCTAssertEqual(spec.row, expected, name)
+            liveRows.append((name, spec))
+        }
+        rows += liveRows.map { Row(id: $0.0, content: .rows, spec: $0.1) }
+
+        try assertSheetMatrix("extensions-card", title: "概览 · 扩展卡片", rows: rows,
+                              headers: ["状态", "卡片", "契约行", "中间区", "标红", "悬停", "启动开关"]) { row in
+            guard let spec = row.spec else {
+                return [row.id, row.content.rawValue, "—",
+                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—"]
+            }
+            let middle = spec.address.map { "\($0) · \(PluginRowSpec.tokenMask)" } ?? spec.text ?? "—"
+            let toggle = (spec.toggleOn ? "开" : "关") + (spec.toggleEnabled ? "" : "、禁用")
+            return [row.id, row.content.rawValue, "\(spec.row)", middle, bit(spec.red), spec.help ?? "—", toggle]
         }
     }
 
@@ -941,6 +1188,19 @@ final class UXInvariantTests: XCTestCase {
                 XCTAssertFalse(paused.newAccountEnabled)
             }
         }
+    }
+}
+
+/// The only extension fixture name in previews and tests.
+enum ExtensionsUXFixture {
+    static func entry(source: PluginLibrary.Entry.Source = .official) throws -> PluginLibrary.Entry {
+        let manifest = try PluginManifest.decode(Data(#"""
+        {"schema":0,"id":"hello-http","name":"Hello HTTP","version":"0.1.0","arch":"linux-arm64",
+         "entry":"bin/hello-http","health":{"path":"/healthz"},"capabilities":["http"],
+         "http":{"methods":["GET"],"path_prefixes":["/v1/"],"response_types":["text/plain"]}}
+        """#.utf8))
+        let digest = String(repeating: "a", count: 64)
+        return .init(manifest: manifest, sha256: digest, treeSHA256: digest, source: source, now: Date(timeIntervalSince1970: 0))
     }
 }
 

@@ -1,0 +1,236 @@
+[
+  {
+    "id" : "loading",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        }
+      ],
+      "status" : "正在读取扩展列表…",
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "official",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : true,
+          "detail" : "版本 0.3.0",
+          "id" : "hello-http-next",
+          "name" : "Hello HTTP Next"
+        },
+        {
+          "action" : "安装",
+          "actionEnabled" : false,
+          "detail" : "版本 1.0.0 · 需要新版 App",
+          "id" : "hello-http-pro",
+          "name" : "Hello HTTP Pro"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "installing",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "安装",
+          "actionEnabled" : true,
+          "detail" : "版本 0.2.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        },
+        {
+          "action" : "1.2 \/ 3.4 MB",
+          "actionEnabled" : false,
+          "detail" : "版本 0.3.0",
+          "id" : "hello-http-next",
+          "name" : "Hello HTTP Next"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "delisted-and-local",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        },
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "badge" : "已下架",
+          "detail" : "版本 0.0.9",
+          "id" : "hello-http-legacy",
+          "name" : "Hello HTTP Legacy"
+        },
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "badge" : "本地",
+          "detail" : "版本 0.1.0-dev · 本地开发包",
+          "id" : "hello-http-dev",
+          "name" : "Hello HTTP Dev"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "local-matches-index",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "安装",
+          "actionEnabled" : true,
+          "detail" : "版本 0.3.0",
+          "id" : "hello-http-next",
+          "name" : "Hello HTTP Next"
+        },
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "badge" : "已下架",
+          "detail" : "版本 0.0.9",
+          "id" : "hello-http-legacy",
+          "name" : "Hello HTTP Legacy"
+        },
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "badge" : "本地",
+          "detail" : "版本 0.1.0",
+          "id" : "hello-http",
+          "name" : "Hello HTTP Local"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "removing",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "正在移除…",
+          "actionEnabled" : false,
+          "detail" : "版本 0.1.0",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "removing-in-flight",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "正在移除…",
+          "actionEnabled" : false,
+          "detail" : "版本 0.1.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "failed",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : true,
+      "rows" : [
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        },
+        {
+          "action" : "移除",
+          "actionEnabled" : true,
+          "badge" : "本地",
+          "detail" : "版本 0.1.0-dev · 本地开发包",
+          "id" : "hello-http-dev",
+          "name" : "Hello HTTP Dev"
+        }
+      ],
+      "status" : "无法连接",
+      "statusIsError" : true
+    }
+  },
+  {
+    "id" : "failed-empty",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : true,
+      "rows" : [
+
+      ],
+      "status" : "签名无效",
+      "statusIsError" : true
+    }
+  },
+  {
+    "id" : "library-unreadable",
+    "spec" : {
+      "libraryUnreadable" : true,
+      "retry" : false,
+      "rows" : [
+
+      ],
+      "status" : "扩展库无法读取",
+      "statusIsError" : true
+    }
+  },
+  {
+    "id" : "empty-index",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+
+      ],
+      "statusIsError" : false
+    }
+  }
+]

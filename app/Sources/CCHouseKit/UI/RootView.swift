@@ -24,6 +24,7 @@ struct RootView: View {
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
             case .guide: GuideSheet()
+            case .extensions: ExtensionsSheet(catalog: model.extensionsCatalog)
             }
         }
         .modifier(DialogsModifier())
@@ -406,7 +407,7 @@ struct MoreMenu: View {
                             Text(subtitle)
                         }
                     }
-                    .disabled(!item.isEnabled)
+                    .disabled(!isEnabled(item))
                 }
             }
         } label: {
@@ -444,7 +445,7 @@ struct MoreMenu: View {
                         open = false
                         perform(item.action)
                     }
-                    .disabled(!item.isEnabled)
+                    .disabled(!isEnabled(item))
                     .help(item.disabledReason ?? item.code ?? "")
                 }
             }
@@ -460,8 +461,13 @@ struct MoreMenu: View {
         case .restart: model.restart(rt)
         case .exportBackup: model.sheet = .exportBackup(rt)
         case .reset: model.dialog = .reset(rt)
+        case .extensions: model.showExtensions()
         case .delete: model.dialog = .delete(rt)
         }
+    }
+
+    private func isEnabled(_ item: MoreMenuSpec.Item) -> Bool {
+        item.isEnabled && (item.action != .extensions || model.canOpenExtensions)
     }
 
     private func copy(_ s: String) {

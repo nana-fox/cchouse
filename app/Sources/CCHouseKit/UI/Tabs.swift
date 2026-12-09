@@ -10,6 +10,8 @@ struct OverviewView: View {
     @ObservedObject var rt: AccountRuntime
     @State private var canvasWidth: CGFloat = 900
     var claudePreview: ClaudeCard.Preview?
+    /// Snapshot tests pin the 扩展 card's rows.
+    var extensionsPreview: ExtensionsCard.Preview?
 
     /// From this canvas width the node and Claude cards sit side by side at equal height (2+1).
     static let twoColumnMinWidth: CGFloat = 760
@@ -35,6 +37,9 @@ struct OverviewView: View {
                     ClaudeCard(rt: rt, compact: false, preview: claudePreview)
                 }
                 FoldersCard(rt: rt)
+                if ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: extensionsPreview) {
+                    ExtensionsCard(rt: rt, preview: extensionsPreview)
+                }
             }
             .frame(maxWidth: twoColumn ? 860 : 700)
             .padding(.horizontal, 36).padding(.top, 24).padding(.bottom, 36)

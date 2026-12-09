@@ -76,9 +76,9 @@ final class UXSnapshotTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func host<V: View>(_ view: V, model: AppModel) -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: AnyView(view.environmentObject(model).environment(\.colorScheme, .light)))
-        host.appearance = NSAppearance(named: .aqua)
+    private func host<V: View>(_ view: V, model: AppModel, dark: Bool = false) -> NSHostingView<AnyView> {
+        let host = NSHostingView(rootView: AnyView(view.environmentObject(model).environment(\.colorScheme, dark ? .dark : .light)))
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.layoutSubtreeIfNeeded()
         settle(host)
         return host
@@ -615,6 +615,7 @@ final class UXSnapshotTests: XCTestCase {
             ("PreferencesSheet", AnyView(PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache))),
             ("BaseSetupView(inSheet:)", AnyView(setupView(model, freshPaused, inSheet: true))),
             ("GuideSheet", AnyView(GuideSheet())),
+            ("ExtensionsSheet", AnyView(ExtensionsSheet(catalog: model.extensionsCatalog, preview: Self.extensionsSheetFixture))),
         ]
         for (name, sheet) in sheets {
             let size = fitting(sheet, model: model)
@@ -829,7 +830,8 @@ final class UXSnapshotTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet", "GuideSheet"])
+        XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet", "GuideSheet",
+                                     "ExtensionsSheet"])
         let setup = try source("UI/BaseSetupView.swift")
         XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
     }
@@ -872,6 +874,55 @@ final class UXSnapshotTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// 扩展… entry points (docs/ux/README.md §11.1): below 偏好设置… in the cchouse and status menus without a
+    /// shortcut, gated only by another open sheet; 偏好设置 itself gains no extension page.
+    func testSourceLintExtensionsEntries() throws {
+        let appDelegate = try source("AppDelegate.swift")
+        let lines = appDelegate.components(separatedBy: "\n")
+        let entries = lines.indices.filter { lines[$0].contains("withTitle: ExtensionsEntrySpec.title, action: #selector(extensions)") }
+        XCTAssertEqual(entries.count, 2, "cchouse menu and status menu")
+        for index in entries {
+            XCTAssertTrue(lines[index].contains("keyEquivalent: \"\""), "扩展… has no shortcut")
+            XCTAssertTrue(lines[index - 1].contains("\"偏好设置…\""), "扩展… sits right below 偏好设置…")
+        }
+        XCTAssertTrue(appDelegate.contains("return model?.canOpenExtensions == true"))
+        let root = try source("UI/RootView.swift")
+        XCTAssertTrue(root.contains("case .extensions: model.showExtensions()"))
+        XCTAssertTrue(root.contains("item.action != .extensions || model.canOpenExtensions"))
+        let preferences = try source("UI/PreferencesSheet.swift")
+        XCTAssertFalse(preferences.contains("扩展"), "偏好设置 stays free of extension management")
+        XCTAssertFalse(preferences.contains("Extensions"))
+        let sheet = try source("UI/ExtensionsSheet.swift")
+        XCTAssertFalse(sheet.contains("从文件安装"), "no install-from-file")
+        XCTAssertFalse(sheet.contains("NSOpenPanel"))
+        XCTAssertFalse(sheet.contains("searchable"), "no search field")
+        XCTAssertTrue(sheet.contains("role: .destructive"), "移除 confirms with a native destructive alert")
+        XCTAssertTrue(sheet.contains("Button(\"完成\")") && sheet.contains(".keyboardShortcut(.defaultAction)"))
+        let card = try source("UI/ExtensionsCard.swift")
+        XCTAssertTrue(card.contains("BackupPassphraseClipboard.copy(address"), "the address is copied through the private-marker path")
+        XCTAssertTrue(card.contains("rt.plugins.copyToken(for: entry)"), "the token is copied through the private-marker path")
+        XCTAssertFalse(card.contains("PluginSecrets") || card.contains("credentials["), "the card never reads the token itself")
+        XCTAssertFalse(card.contains("本机使用"), "Phase 1 has the one 启动 switch")
+    }
+
+    func testExtensionsEntryOpensWithoutAccountsAndRespectsModalState() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        XCTAssertTrue(model.runtimes.isEmpty)
+        XCTAssertTrue(model.canOpenExtensions)
+        model.sheet = .preferences
+        model.showExtensions()
+        XCTAssertEqual(model.sheet?.id, AppModel.Sheet.preferences.id)
+        model.sheet = nil
+        model.dialog = .error("示例错误")
+        model.showExtensions()
+        XCTAssertNil(model.sheet)
+        model.dialog = nil
+        model.showExtensions()
+        XCTAssertEqual(model.sheet?.id, AppModel.Sheet.extensions.id)
+        XCTAssertFalse(model.canOpenExtensions)
     }
 
     /// 4. No button hidden until hovered.
@@ -1309,6 +1360,110 @@ final class UXSnapshotTests: XCTestCase {
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
     }
 
+    static let extensionsSheetFixture = ExtensionsSheetSpec.derive(
+        listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展",
+                                installable: true)]),
+        library: [.init(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
+                        local: true, removing: false)])
+
+    private static func cardRow(_ facts: PluginRowSpec.Facts) -> ExtensionsCard.Preview {
+        .rows([(name: "Hello HTTP", spec: .derive(facts))])
+    }
+
+    private static let runningCard = cardRow(.init(phase: .running, enabled: true, toggleAllowed: true, guestReady: true,
+                                                   port: 43125))
+
+    /// 扩展 (docs/ux/README.md §11.4): the sheet reachable with 0 accounts, the account menu entry, 0 extensions
+    /// leaving 概览 unchanged, and the card's states in light and dark.
+    func testRenderExtensionsShots() throws {
+        let (empty, emptyRoot) = try makeModel(readyBase: true)
+        defer { dispose(empty, emptyRoot) }
+        XCTAssertTrue(empty.runtimes.isEmpty, "fixture: 0 accounts")
+        XCTAssertEqual(empty.store.pluginLibrary?.plugins.count, 0)
+        let listed = ExtensionsSheetSpec.derive(
+            listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展",
+                                    installable: true),
+                              .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: nil,
+                                    installable: true),
+                              .init(id: "hello-http-next", name: "Hello HTTP Next", version: "0.3.0", description: nil,
+                                    installable: false)]),
+            library: [.init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
+                            local: false, removing: false),
+                      .init(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
+                            local: true, removing: true)],
+            installing: ["hello-http": ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])
+        for dark in [false, true] {
+            try shot("extensions-sheet" + (dark ? "-dark" : ""),
+                     ExtensionsSheet(catalog: empty.extensionsCatalog, preview: listed), model: empty, dark: dark)
+        }
+        let failed = ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: [
+            .init(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: "示例 HTTP 扩展", local: false, removing: false),
+        ])
+        try shot("extensions-sheet-failed", ExtensionsSheet(catalog: empty.extensionsCatalog, preview: failed), model: empty)
+        try shot("extensions-sheet-unreadable",
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: nil)), model: empty)
+        try shot("extensions-sheet-loading",
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: [])), model: empty)
+
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        fixed.lastProbe = BackupUXFixture.probe
+        let (model, root) = try makeModel(readyBase: true, account: fixed)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        for dark in [false, true] {
+            try shot("account-menu-extensions" + (dark ? "-dark" : ""), MoreMenu(rt: rt, previewOpen: true), model: model, dark: dark)
+        }
+        // 0 extensions: the card is absent and 概览 is the same as before.
+        XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
+        try shot("overview-extensions-none", OverviewView(rt: rt), model: model, canvas: CGSize(width: 720, height: 700))
+
+        // Installed, the live projection of a stopped account with the intent off: 未启动.
+        var library = PluginLibrary()
+        library.plugins = [try ExtensionsUXFixture.entry()]
+        model.store.pluginLibrary = library
+        XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
+        XCTAssertEqual(PluginRowSpec.derive(ExtensionsCard.facts(library.plugins[0], rt: rt)).text, "未启动")
+        for dark in [false, true] {
+            try shot("overview-extensions-stopped" + (dark ? "-dark" : ""), OverviewView(rt: rt), model: model,
+                     canvas: CGSize(width: 720, height: 760), dark: dark)
+            try shot("overview-extensions-running" + (dark ? "-dark" : ""),
+                     OverviewView(rt: rt, extensionsPreview: Self.runningCard), model: model,
+                     canvas: CGSize(width: 900, height: 700), dark: dark)
+        }
+
+        typealias F = PluginRowSpec.Facts
+        let states: [(String, ExtensionsCard.Preview)] = [
+            ("运行中", Self.runningCard),
+            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true))),
+            ("已暂停联网", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: true, guestReady: true))),
+            ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
+                                         gateReason: AccountTxn.Kind.exportBackup.status))),
+            ("本机网络", Self.cardRow(F(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true))),
+            ("重启后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
+            ("启动失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, guestReady: true,
+                                     failureCode: "artifact_mismatch"))),
+            ("扩展库无法读取", .unreadable),
+        ]
+        for dark in [false, true] {
+            try shot("extensions-card-states" + (dark ? "-dark" : ""),
+                     VStack(alignment: .leading, spacing: 8) {
+                         ForEach(states.indices, id: \.self) { index in
+                             Text(states[index].0).font(.system(size: 11)).foregroundStyle(Palette.ink3)
+                             ExtensionsCard(rt: rt, preview: states[index].1).fixedSize(horizontal: false, vertical: true)
+                         }
+                     }
+                     .frame(width: 640).padding(16).background(Palette.canvas),
+                     model: model, dark: dark)
+            // Narrow: below 480pt of card content the address and token wrap under the name.
+            try shot("extensions-card-narrow" + (dark ? "-dark" : ""),
+                     ExtensionsCard(rt: rt, preview: Self.runningCard).fixedSize(horizontal: false, vertical: true)
+                         .frame(width: 440).padding(16).background(Palette.canvas),
+                     model: model, dark: dark)
+        }
+    }
+
     /// 终端 on a stopped account, the 节点断开 banner and the 中文输入 bar (Issue #150 B2 / B4 / e).
     func testRenderWorkspacePieces() throws {
         var fixed = fixtureAccount(.fixedNode)
@@ -1343,15 +1498,16 @@ final class UXSnapshotTests: XCTestCase {
                  canvas: Self.pageCanvas)
     }
 
-    /// Renders at the display's backing scale in the light (aqua) appearance.
+    /// Renders at the display's backing scale in the light (aqua) or dark (darkAqua) appearance.
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               comparePixels: Bool = false) throws {
-        let host = host(view, model: model)
+                               comparePixels: Bool = false, dark: Bool = false) throws {
+        let host = host(view, model: model, dark: dark)
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
         // Use an offscreen window so the system draws layers and text fields at its native backing scale.
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
                               styleMask: .borderless, backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = appearance
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.contentView = nil; window.close() }
@@ -1363,7 +1519,7 @@ final class UXSnapshotTests: XCTestCase {
 
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         XCTAssertGreaterThanOrEqual(rep.pixelsWide, Int(size.width), name)
-        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
+        appearance.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))

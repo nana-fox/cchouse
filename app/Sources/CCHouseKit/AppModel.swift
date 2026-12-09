@@ -53,6 +53,8 @@ final class AppModel: ObservableObject {
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
         case guide
+        /// The global 扩展 sheet (docs/ux/README.md §11.2).
+        case extensions
         var id: String {
             switch self {
             case .accountEntry: return "account-entry"
@@ -61,6 +63,7 @@ final class AppModel: ObservableObject {
             case .preferences: return "prefs"
             case .baseSetup: return "base"
             case .guide: return "guide"
+            case .extensions: return "extensions"
             }
         }
     }
@@ -83,9 +86,20 @@ final class AppModel: ObservableObject {
     @Published var dialog: Dialog?
     @Published var sheet: Sheet? {
         didSet {
+            if case .extensions? = oldValue, sheet?.id != Sheet.extensions.id {
+                extensionsCatalog.cancelLoad()
+            }
             // Changing the node may restart the VM: not while another operation owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
         }
+    }
+    var canOpenExtensions: Bool {
+        ExtensionsEntrySpec.isEnabled(sheetOpen: sheet != nil || dialog != nil)
+    }
+
+    func showExtensions() {
+        guard canOpenExtensions else { return }
+        sheet = .extensions
     }
     @Published var global: GlobalState
     @Published private(set) var baseInfo: BaseManifest?
@@ -113,6 +127,8 @@ final class AppModel: ObservableObject {
 
     let store: AccountStore
     lazy var plugins = PluginManager(model: self)
+    /// The 扩展 sheet's index, installs and removals; outlives the sheet so work continues in the background.
+    lazy var extensionsCatalog = ExtensionsCatalog(model: self)
     /// Exclusive per-data-root lock, held for the life of the process (released by the kernel on exit).
     private let instanceLock: InstanceLock
     private var control: ControlServer?
@@ -301,6 +317,11 @@ final class AppModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         guard Self.isSafeUIPreviewRoot(store.paths.root, environment: env) else { return }
         isUIPreviewMode = true
+        let artifacts = PluginArtifactStore(paths: store.paths)
+        if let lease = try? artifacts.tryLibraryLock() {
+            defer { withExtendedLifetime(lease) {} }
+            store.pluginLibrary = try? artifacts.readLibrary(in: lease.directory)
+        }
         if env["CCH_PREVIEW_SHOWCASE"] == "1" {
             if let work = runtimes.first(where: { $0.id.rawValue == "work" }) {
                 let status = ClaudeStatus(
@@ -907,6 +928,25 @@ final class AppModel: ObservableObject {
                 self?.dialog = .error("撤销失败：\(error)")
             }
         })
+    }
+
+    /// 概览「扩展」 启动 switch: writes the intent; a stopped account is not booted. A timeout is not an
+    /// enable error because the intent is written and the card keeps showing the live state.
+    func setPlugin(_ id: String, enabled: Bool, for rt: AccountRuntime) {
+        let selection = PluginAccountSelection(accountFlag: rt.id.rawValue)
+        Task {
+            guard runtime(rt.id) === rt else { return }
+            do {
+                if enabled {
+                    _ = try await plugins.enable(id, selection: selection)
+                } else {
+                    _ = try await plugins.disable(id, selection: selection)
+                }
+            } catch PluginControlError.timeout where enabled {
+            } catch {
+                dialog = .error("\(enabled ? "启动" : "停止")扩展失败：\(PluginManager.errorMessage(error))")
+            }
+        }
     }
 
     // MARK: toast

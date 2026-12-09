@@ -1,0 +1,291 @@
+import CCHCore
+import Foundation
+
+/// 「扩展…」 entry points (docs/ux/README.md §11.1): the cchouse menu, the status menu and the account
+/// 「…」 menu all open the one global sheet, reachable with 0 accounts.
+enum ExtensionsEntrySpec {
+    static let title = "扩展…"
+
+    /// Disabled only while another sheet is open.
+    static func isEnabled(sheetOpen: Bool) -> Bool { !sheetOpen }
+}
+
+/// The 「扩展」 sheet's list (docs/ux/README.md §11.2): official index rows in index order, then installed
+/// official extensions missing from this index result, then locally installed ones. One row per `id`.
+struct ExtensionsSheetSpec: Encodable, Equatable {
+    static let title = "扩展"
+    static let note = "下载经本机网络，运行时经账号代理。"
+    static let loading = "正在读取扩展列表…"
+    static let libraryUnreadable = ExtensionsCardSpec.libraryUnreadable
+    static let retry = "重试"
+    static let updateRequired = "需要更新 cchouse"
+    static let delisted = "已下架"
+    static let local = "本地"
+    static let removing = "正在移除…"
+    static let indexUpdated = "扩展列表已更新"
+    static let indexExpired = "扩展列表已过期"
+
+    enum Listing: Equatable {
+        case loading
+        /// One short reason; never a URL.
+        case failed(String)
+        case loaded([IndexItem])
+    }
+
+    struct IndexItem: Equatable {
+        let id: String
+        let name: String
+        let version: String
+        let description: String?
+        let installable: Bool
+    }
+
+    struct InstalledItem: Equatable {
+        let id: String
+        let name: String
+        let version: String
+        let description: String?
+        let local: Bool
+        let removing: Bool
+    }
+
+    enum Action: Equatable {
+        case install
+        /// 已下载 / 总量 MB in the button's place.
+        case installing(String)
+        case remove
+        case removing
+        /// 安装 disabled, help 「需要更新 cchouse」.
+        case updateRequired
+    }
+
+    struct Row: Encodable, Equatable {
+        let id: String
+        let name: String
+        let detail: String
+        /// 11pt `ink3` after the name: 已下架 or 本地.
+        let badge: String?
+        let action: Action
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(name, forKey: .name)
+            try c.encode(detail, forKey: .detail)
+            try c.encodeIfPresent(badge, forKey: .badge)
+            try c.encode(actionTitle, forKey: .action)
+            try c.encode(actionEnabled, forKey: .actionEnabled)
+        }
+        private enum Keys: String, CodingKey { case id, name, detail, badge, action, actionEnabled }
+
+        var actionTitle: String {
+            switch action {
+            case .install: return "安装"
+            case .installing(let progress): return progress
+            case .remove: return "移除"
+            case .removing: return ExtensionsSheetSpec.removing
+            case .updateRequired: return "安装"
+            }
+        }
+
+        var actionEnabled: Bool { action == .install || action == .remove }
+    }
+
+    /// The line under the list header: loading or the failure reason (with 重试), else nothing.
+    let status: String?
+    let statusIsError: Bool
+    let retry: Bool
+    /// 扩展库无法读取: no list, no 安装 / 移除.
+    let libraryUnreadable: Bool
+    let rows: [Row]
+
+    /// `library == nil` means 扩展库无法读取. `installing` maps an id to its progress text.
+    static func derive(listing: Listing, library: [InstalledItem]?, installing: [String: String] = [:],
+                       removing: Set<String> = []) -> Self {
+        guard let library else {
+            return .init(status: libraryUnreadable, statusIsError: true, retry: false, libraryUnreadable: true, rows: [])
+        }
+        var rows: [Row] = []
+        var seen = Set<String>()
+        let installedByID = Dictionary(library.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        func installedRow(_ item: InstalledItem, badge: String?) -> Row {
+            Row(id: item.id, name: item.name, detail: detail(item.version, item.description), badge: badge,
+                action: item.removing || removing.contains(item.id) ? .removing : .remove)
+        }
+
+        if case .loaded(let index) = listing {
+            for entry in index where !seen.contains(entry.id) && installedByID[entry.id]?.local != true {
+                seen.insert(entry.id)
+                if let installed = installedByID[entry.id] {
+                    rows.append(installedRow(installed, badge: nil))
+                } else if let progress = installing[entry.id] {
+                    rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
+                                    badge: nil, action: .installing(progress)))
+                } else {
+                    rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
+                                    badge: nil, action: entry.installable ? .install : .updateRequired))
+                }
+            }
+        }
+        let indexKnown: Bool = { if case .loaded = listing { return true }; return false }()
+        for item in library where !item.local && !seen.contains(item.id) {
+            seen.insert(item.id)
+            rows.append(installedRow(item, badge: indexKnown ? delisted : nil))
+        }
+        for item in library where item.local && !seen.contains(item.id) {
+            seen.insert(item.id)
+            rows.append(installedRow(item, badge: local))
+        }
+
+        switch listing {
+        case .loading:
+            return .init(status: loading, statusIsError: false, retry: false, libraryUnreadable: false, rows: rows)
+        case .failed(let reason):
+            return .init(status: reason, statusIsError: true, retry: true, libraryUnreadable: false, rows: rows)
+        case .loaded:
+            return .init(status: nil, statusIsError: false, retry: false, libraryUnreadable: false, rows: rows)
+        }
+    }
+
+    static func detail(_ version: String, _ description: String?) -> String {
+        guard let description, !description.isEmpty else { return "版本 \(version)" }
+        return "版本 \(version) · \(description)"
+    }
+
+    /// Readable progress in the button's place: 已下载 / 总量 MB.
+    static func progress(received: Int64, total: Int64) -> String {
+        let megabyte = 1_000_000.0
+        return String(format: "%.1f / %.1f MB", Double(max(0, min(received, total))) / megabyte, Double(total) / megabyte)
+    }
+
+    /// One short reason for a failed index read; never a URL or transport detail.
+    static func failureReason(_ error: Error) -> String {
+        switch error as? PluginStoreError {
+        case .pluginInvalid?: return "签名无效"
+        case .indexExpired?: return "列表已过期"
+        case .indexRollback?: return "列表版本回退"
+        case .indexStateCorrupt?: return "扩展列表状态损坏"
+        case .settingsUnreadable?, .storeUnavailable?: return libraryUnreadable
+        default: return "无法连接"
+        }
+    }
+
+    /// Removal confirmation (native alert, `.destructive`).
+    static func removeTitle(_ name: String) -> String { "移除「\(name)」？" }
+    static let removeMessage = "所有账号将停止使用此扩展。账号环境内的扩展数据会保留。"
+}
+
+/// 概览「扩展」 card (docs/ux/README.md §11.3, docs/contracts/plugin.md §8.3).
+enum ExtensionsCardSpec {
+    static let title = "扩展"
+    static let libraryUnreadable = "扩展库无法读取"
+    /// Below this card content width, address and token wrap under the name.
+    static let wrapWidth: CGFloat = 480
+
+    enum Content: String, Encodable {
+        /// No extension installed: the overview is unchanged.
+        case hidden
+        /// The library cannot be read: one red line, no switches. Same for every account.
+        case unreadable
+        case rows
+    }
+
+    /// `library == nil` means 扩展库无法读取.
+    static func content(installedCount: Int?) -> Content {
+        guard let installedCount else { return .unreadable }
+        return installedCount > 0 ? .rows : .hidden
+    }
+}
+
+/// One 「账号 × 扩展」 row of the 概览 card, row by row as docs/contracts/plugin.md §8.3 (first match wins).
+/// A network pause is never shown as the user turning the extension off.
+struct PluginRowSpec: Encodable, Equatable {
+    /// What the projection in `AccountPlugins` reports, plus the account context the card needs for wording.
+    struct Facts: Equatable {
+        var phase: PluginPhase
+        /// The 「当前意图」 as projected (false for rows 2–4).
+        var enabled: Bool
+        var toggleAllowed: Bool
+        /// Row 5: the account holds the extension start ban (online export).
+        var exportBanned = false
+        /// Row 6: the overview's shared operation-gate reason.
+        var gateReason: String? = nil
+        /// Row 4 vs 3: 本机网络 rather than offline / pending proxy.
+        var hostDirect = false
+        /// Rows 9 / 12 / 15 / 20 all project `starting`: the VM is still booting (9), guestd has not
+        /// answered the capability probe or sync yet (12), the gateway is not armed (15), or other (20).
+        var vmStarting = false
+        var guestReady = false
+        var connecting = false
+        var port: UInt16? = nil
+        var failureCode: String? = nil
+    }
+
+    static let gateFallback = "账号操作进行中"
+    static let tokenMask = "cchp_••••••••"
+
+    /// 1…20, the contract row this state hit.
+    let row: Int
+    let state: String
+    /// The middle text, or nil when running (address and token instead).
+    let text: String?
+    let red: Bool
+    let help: String?
+    let toggleOn: Bool
+    let toggleEnabled: Bool
+    /// `127.0.0.1:<port>` when running.
+    let address: String?
+
+    static func derive(_ f: Facts) -> Self {
+        func row(_ n: Int, _ text: String?, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
+                 address: String? = nil) -> Self {
+            .init(row: n, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
+                  address: address)
+        }
+        switch f.phase {
+        case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)
+        case .settingsUnreadable: return row(2, "扩展设置无法读取", red: true, on: false, enabled: false)
+        case .notAllowed:
+            return f.hostDirect ? row(4, "本机网络不可用", on: false, enabled: false)
+                : row(3, "绑定代理后可用", on: false, enabled: false)
+        default: break
+        }
+        if !f.toggleAllowed, f.exportBanned { return row(5, "正在导出备份", on: f.enabled, enabled: false) }
+        if !f.toggleAllowed, f.gateReason != nil || f.phase != .unsupported {
+            return row(6, f.gateReason ?? gateFallback, on: f.enabled, enabled: false)
+        }
+        switch f.phase {
+        case .stopped: return row(7, "未启动", on: false, enabled: true)
+        case .waitingVM: return row(8, "开机后启动", on: true, enabled: true)
+        case .restartRequired: return row(10, "重启后可用", on: true, enabled: true)
+        case .storeUnavailable: return row(11, "扩展存储异常", red: true, on: true, enabled: true)
+        case .unsupported:
+            return row(13, "此账号环境暂不支持", help: "重启或重置账号环境后再试", on: true, enabled: false)
+        case .paused: return row(14, AccountPhase.pausedDisconnected.label, on: true, enabled: true)
+        case .portInUse: return row(16, "端口被占用", red: true, on: true, enabled: true)
+        case .failed: return row(17, "启动失败", red: true, help: failureHelp(f.failureCode), on: true, enabled: true)
+        case .unavailable: return row(18, "暂不可用", on: true, enabled: true)
+        case .running:
+            guard let port = f.port else { return row(20, "正在启动…", on: true, enabled: true) }
+            return row(19, nil, on: true, enabled: true, address: "127.0.0.1:\(port)")
+        case .starting:
+            if f.vmStarting { return row(9, "正在启动…", on: true, enabled: true) }
+            if !f.guestReady { return row(12, "正在启动…", on: true, enabled: true) }
+            if f.connecting { return row(15, "正在连接…", on: true, enabled: true) }
+            return row(20, "正在启动…", on: true, enabled: true)
+        case .removing, .settingsUnreadable, .notAllowed:
+            return row(20, "正在启动…", on: true, enabled: true)
+        }
+    }
+
+    /// 启动失败's hover: a readable cause, the guest's code otherwise.
+    static func failureHelp(_ code: String?) -> String {
+        switch code {
+        case nil: return "启动失败，可关闭后重新打开"
+        case "artifact_mismatch"?: return "扩展文件校验失败"
+        case "stop_timeout"?: return "扩展未能按时停止"
+        case let code?: return "启动失败（\(code)）"
+        }
+    }
+}
