@@ -35,10 +35,10 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 ## Get Started in 3 Steps
 
 ### Step 1 — Prepare the runtime environment (one-time)
-On first launch, choose your language and preview a sample workspace. Name your first environment and choose its network, or select restore from backup. Review the estimated size and select **Start download** to fetch Linux, the built-in browser and Claude Code. **Download later** keeps your name and network choice. You can pause and resume preparation, and future accounts reuse the components. The built-in quick guide remains available from **Help → cchouse Guide**.
+On first launch, **Preparing cchouse** automatically downloads and verifies the locked components while showing a compact 3-slide quick guide (also accessible anytime via **Help → cchouse Guide**), then provisions the system disk offline. Claude Code is prepared in parallel. Each account clones the shared system disk and uses the host’s read-only cache for Claude Code. If a download is interrupted, resume from the same screen.
 
 ### Step 2 — Create or restore an account
-Click **+ New environment** below the environment list (or **Restore from Backup…** / `⌘⇧R`), name your account (English or Chinese), and pick how it connects:
+Click **+ New Account** at the bottom of the sidebar (or **Restore from Backup…** / `⌘⇧R`), name your account (English or Chinese), and pick how it connects:
 - **Have a proxy link?** Choose **Dedicated Proxy** (default) — paste a single `socks5://`, `http://`, `vless://`, `trojan://`, or `ss://` proxy link (or common residential `IP:port:user:pass` shorthand for one-click conversion; note that provider `https://` subscription URLs must first be copied as a single proxy link from your proxy client; optional relay hops live under **Advanced: Connect via Relay**) and let cchouse verify connectivity and fixed exit IP. Exporting a backup automatically packs its encrypted proxy credentials too.
 - **No proxy yet?** Choose **Local Network** to use this Mac’s connection right away (multiple accounts share the same IP), and bind a proxy anytime later.
 - **Need an air-gapped workspace?** Choose **Offline** — no network connectivity until you bind a proxy later.

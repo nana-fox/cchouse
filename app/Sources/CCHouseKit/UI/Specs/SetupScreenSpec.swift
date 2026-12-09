@@ -19,7 +19,6 @@ struct SetupScreenSpec: Equatable, Encodable {
     let surface: Surface
     let title: String
     let primaryTitle: String
-    let allowsReturnToReview: Bool
     let autoStart: Bool
     let newAccountEnabled: Bool
 
@@ -33,8 +32,8 @@ struct SetupScreenSpec: Equatable, Encodable {
         else { primaryTitle = snapshot.updating ? "更新" : "下载" }
 
         return Self(surface: snapshot.surface, title: title, primaryTitle: primaryTitle,
-                    allowsReturnToReview: snapshot.surface == .page && !snapshot.working,
-                    autoStart: false,
+                    autoStart: snapshot.surface == .page && snapshot.needsSetup && !snapshot.updating
+                        && !snapshot.working && !snapshot.failed && !paused,
                     newAccountEnabled: !snapshot.needsSetup && !snapshot.working)
     }
 }

@@ -50,7 +50,6 @@ final class AppModel: ObservableObject {
         case replaceNode(AccountRuntime)
         case exportBackup(AccountRuntime)
         case preferences
-        case firstAccount
         /// 获取 / 更新系统底包 (download or import).
         case baseSetup
         case guide
@@ -59,7 +58,6 @@ final class AppModel: ObservableObject {
             case .accountEntry: return "account-entry"
             case .replaceNode(let r): return "replace-\(r.id)"
             case .exportBackup(let r): return "export-\(r.id)"
-            case .firstAccount: return "first-account"
             case .preferences: return "prefs"
             case .baseSetup: return "base"
             case .guide: return "guide"
@@ -85,21 +83,6 @@ final class AppModel: ObservableObject {
     @Published var dialog: Dialog?
     @Published var sheet: Sheet? {
         didSet {
-            if case .firstAccount? = oldValue, sheet?.id != oldValue?.id {
-                // Clear proxy fields while preserving the unfinished non-secret settings.
-                if runtimes.isEmpty, global.firstEnvironment != nil {
-                    global.firstEnvironment?.confirmed = false
-                    store.saveState(global)
-                    firstUseStage = .configure
-                }
-                firstWizard = makeFirstWizard()
-            }
-            if case .accountEntry? = oldValue, sheet?.id == nil,
-               runtimes.isEmpty, global.firstEnvironment?.restore == true {
-                global.firstEnvironment?.confirmed = false
-                store.saveState(global)
-                firstUseStage = .review
-            }
             // Changing the node may restart the VM: not while another operation owns it.
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
         }
@@ -114,18 +97,7 @@ final class AppModel: ObservableObject {
     private(set) var baseSetup: BaseSetup!
     /// 检查更新 / 诊断包 / 磁盘占用.
     let maintenance: MaintenanceCenter
-    enum FirstUseStage { case welcome, preview, configure, review, progress }
-    @Published var firstUseStage: FirstUseStage = .welcome
-    lazy var firstWizard: NodeWizard = makeFirstWizard()
-
-    private func makeFirstWizard() -> NodeWizard {
-        let wizard = NodeWizard(model: self, kind: .new, prefill: nil)
-        if let draft = global.firstEnvironment {
-            wizard.name = draft.name
-            wizard.netMode = draft.network
-        }
-        return wizard
-    }
+    private var didCheckRuntimeAtFirstWindow = false
     /// Claude Code downloaded once on the Mac (host network) and shared by every account.
     let claudeCache: ClaudeCache
     private lazy var netWatcher = HostNetworkWatcher(pathChanged: { [hostRevocations] change in
@@ -194,20 +166,11 @@ final class AppModel: ObservableObject {
         #endif
         let legacyClipboardDisabled = !global.clipboardSync
         runtimes = loaded.configs.map { AccountRuntime(config: $0, store: store, legacyClipboardDisabled: legacyClipboardDisabled) }
-        clearFirstUseDraftAfterAccountAdded()
         runtimes.forEach(wire)
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
         baseSetup = BaseSetup(store: store, claudeCache: claudeCache, bundle: runtimeBundle) { [weak self] ok in self?.setupFinished(ok) }
         // 「+ 新建账号」 and the menu follow the download / install state (canCreateAccount).
-        let interruptedSetup = baseSetup.downloadPaused || baseSetup.hasPartial
-        if runtimes.isEmpty, global.firstEnvironment?.confirmed == true || (global.firstEnvironment == nil && interruptedSetup) {
-            firstUseStage = showsSetupPage ? .progress : .review
-        } else if runtimes.isEmpty, global.firstEnvironment?.restore == true {
-            firstUseStage = .review
-        } else if firstUseScreen.startsAtConfiguration {
-            firstUseStage = .configure
-        }
         baseSetupSink = baseSetup.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         normalizeDefault()
         store.onLayoutRefusal = { [weak self] r in
@@ -485,52 +448,13 @@ final class AppModel: ObservableObject {
         sheet = .accountEntry(mode, prefill: prefill)
     }
 
-    var firstUseScreen: FirstUseScreenSpec {
-        .derive(hasAccounts: !runtimes.isEmpty || !recoveryAccountIDs.isEmpty,
-                hasDraft: global.firstEnvironment != nil)
-    }
-
-    var showsFirstUse: Bool { firstUseScreen.showsGuide }
-
-    func rememberFirstUse(restore: Bool, confirmed: Bool = false) {
-        global.firstEnvironment = FirstEnvironmentDraft(name: firstWizard.name, network: firstWizard.netMode,
-                                                      restore: restore, confirmed: confirmed)
-        store.saveState(global)
-    }
-
-    func confirmFirstUse() {
-        guard firstUseStage == .review, !baseSetup.isWorking, !isQuitting else { return }
-        rememberFirstUse(restore: global.firstEnvironment?.restore == true, confirmed: true)
-        firstUseStage = .progress
-        if canCreateAccount { continueFirstUseAfterPreparation() } else { startRuntimePreparation() }
-    }
-
-    func returnToFirstUseReview() {
-        guard showsFirstUse, !baseSetup.isWorking else { return }
-        rememberFirstUse(restore: global.firstEnvironment?.restore == true)
-        firstUseStage = .review
-    }
-
-    private func continueFirstUseAfterPreparation() {
-        guard canCreateAccount, runtimes.isEmpty else { return }
-        guard let draft = global.firstEnvironment, draft.confirmed else {
-            // Older releases could leave a paused download without an environment draft.
-            // Once preparation finishes, collect the user's intent on the guide again.
-            if global.firstEnvironment == nil, firstUseStage == .progress { firstUseStage = .welcome }
-            return
-        }
-        if !draft.restore && draft.network == .fixedNode && firstWizard.phase != .passed {
-            firstUseStage = .configure
-            return
-        }
-        // Keep the draft and guide until an account has actually been created.
-        firstUseStage = .review
-        if draft.restore {
-            restoreBackup()
-        } else {
-            sheet = .firstAccount
-            if firstWizard.createsWithoutNode { firstWizard.createWithoutNode() }
-            else { firstWizard.apply() }
+    func prepareRuntimeOnFirstWindow() {
+        guard !didCheckRuntimeAtFirstWindow else { return }
+        didCheckRuntimeAtFirstWindow = true
+        let spec = SetupScreenSpec.derive(.init(surface: .page, needsSetup: showsSetupPage,
+                                               paused: baseSetup.downloadPaused))
+        if spec.autoStart && runtimes.isEmpty {
+            startRuntimePreparation()
         }
     }
 
@@ -550,13 +474,12 @@ final class AppModel: ObservableObject {
         startRuntimePreparation()
     }
 
-    func setupFinished(_ ok: Bool) {
+    private func setupFinished(_ ok: Bool) {
         baseInfo = store.baseInfo
         refreshDiskUsage()
         guard ok, !isQuitting else { return }
         if sheet?.id == Sheet.baseSetup.id { sheet = nil }
         showToast("运行环境已就绪")
-        continueFirstUseAfterPreparation()
     }
 
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
@@ -729,15 +652,8 @@ final class AppModel: ObservableObject {
         wire(rt)
         runtimes.append(rt)
         selectedID = rt.id
-        clearFirstUseDraftAfterAccountAdded()
         normalizeDefault()
         return rt
-    }
-
-    private func clearFirstUseDraftAfterAccountAdded() {
-        guard !runtimes.isEmpty, global.firstEnvironment != nil else { return }
-        global.firstEnvironment = nil
-        store.saveState(global)
     }
 
     // MARK: default account (`cch claude`)
@@ -807,12 +723,6 @@ final class AppModel: ObservableObject {
             if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
             self.normalizeDefault()
             self.tab = .overview
-            if self.runtimes.isEmpty, self.recoveryAccountIDs.isEmpty {
-                self.global.firstEnvironment = nil
-                self.store.saveState(self.global)
-                self.firstWizard = self.makeFirstWizard()
-                self.firstUseStage = .welcome
-            }
             if let cleanupError { self.dialog = .error(String(describing: cleanupError)) }
             else { self.showToast("已删除 \(name)") }
         }
