@@ -1177,21 +1177,36 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// Locate a visible English button in the real offscreen window. Send clicks only to that window.
-    private func location(of text: String, in window: NSWindow, recognitionLevel: VNRequestTextRecognitionLevel = .fast) throws -> NSPoint {
+    private func location(of text: String, in window: NSWindow, recognitionLevel: VNRequestTextRecognitionLevel? = nil) throws -> NSPoint {
         let view = try XCTUnwrap(window.contentView)
         settle(view)
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
-        let recognition = VNRecognizeTextRequest()
-        recognition.recognitionLevel = recognitionLevel
-        recognition.recognitionLanguages = ["en-US"]
-        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([recognition])
-        let matches = (recognition.results ?? []).compactMap { result -> (String, CGRect)? in
-            guard let line = result.topCandidates(1).first?.string, line.localizedCaseInsensitiveContains(text) else { return nil }
-            return (line, result.boundingBox)
+        let cgImage = try XCTUnwrap(bitmap.cgImage)
+        // Accurate recognizes the small English labels on CI. Some newer Vision/device
+        // combinations cannot initialize that model, so retain fast as a real-text fallback.
+        let levels: [VNRequestTextRecognitionLevel] = recognitionLevel.map { [$0] } ?? [.accurate, .fast]
+        var observed: [String] = []
+        for (index, level) in levels.enumerated() {
+            let recognition = VNRecognizeTextRequest()
+            recognition.recognitionLevel = level
+            recognition.recognitionLanguages = ["en-US"]
+            do { try VNImageRequestHandler(cgImage: cgImage).perform([recognition]) }
+            catch {
+                if index == levels.count - 1 { throw error }
+                continue
+            }
+            let matches = (recognition.results ?? []).compactMap { result -> (String, CGRect)? in
+                guard let line = result.topCandidates(1).first?.string else { return nil }
+                observed.append(line)
+                return line.localizedCaseInsensitiveContains(text) ? (line, result.boundingBox) : nil
+            }
+            if let box = matches.min(by: { $0.0.count < $1.0.count })?.1 {
+                return NSPoint(x: box.midX * view.bounds.width, y: box.midY * view.bounds.height)
+            }
         }
-        let box = try XCTUnwrap(matches.min { $0.0.count < $1.0.count }, "Missing visible text: " + text).1
-        return NSPoint(x: box.midX * view.bounds.width, y: box.midY * view.bounds.height)
+        XCTFail("Missing visible text: " + text + "; recognized: " + observed.joined(separator: "; "))
+        throw NSError(domain: "UXVisibleText", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
     }
 
     private func click(_ text: String, in window: NSWindow) throws {
