@@ -81,6 +81,11 @@ CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
 
 在所选账号的「项目文件夹」卡片勾选 **Mac 同路径**，即可在账号环境中使用相同的 `/Users/<user>/…` 或 `/Volumes/…` 绝对路径。使用 Orca、Paseo 或 T3 Code 的外部 Git worktree 时，请同时共享 worktree 和主仓库所在的目录。共享目录必须互不重叠，可由同一个父目录覆盖两个位置。
 
+### 扩展
+
+从菜单打开「扩展…」安装，在独立代理账号的概览页打开「启动」，即可复制本机地址与令牌供客户端连接。
+详见[扩展使用指南](docs/plugins-user-guide.md)和[扩展开发指南](docs/plugins-dev-guide.md)。
+
 ---
 
 ## 它能帮你解决什么问题？

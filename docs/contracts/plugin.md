@@ -567,8 +567,10 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 
 **准入票据**：每条客户端连接在 accept 时（读请求之前）就在账号撤销域内登记，并取得票据 `(listener_epoch, arming_epoch, forward_epoch, guestd_boot_id, instance_id, token_version)`。每个请求开始转发前、`1028` 连接建立后、握手回复到达后，都在撤销域内核对票据仍等于当前值，不等即关闭全部相关 fd，不转发。
 
-- `forward_epoch` 为账号 × 扩展的内存计数，F 的任一条件由成立变为不成立时递增：`forward_ready` 变为 `false`、取得扩展启动禁令或其他账号写许可、宿主对该扩展采纳的实例状态离开 `running`。
+- `forward_epoch` 为账号 × 扩展的内存计数，F 的任一条件由成立变为不成立时递增：`forward_ready` 变为 `false`、取得扩展启动禁令或其他账号写许可、取得该扩展的编辑许可、宿主对该扩展采纳的实例状态离开 `running`。
 - `sync_generation` 不在票据内：未变启用项跨代次沿用同一实例（§5.1），不相关的同步不打断其连接；实例更换由 `instance_id` 覆盖。
+
+**扩展编辑许可**：启用、停用与卸载的逐账号清理使用 `.configurePlugin`，与其他账号写操作共用互斥许可。编辑期间取消尚未发出的扩展对账，从转发路由和新同步的启用集合中排除正在编辑的扩展，其他扩展的转发及终端、浏览器、SSH 的会话准入与已有连接照常。持有许可期间，已关机的 VM 不能开始开机，普通关机也会被拒绝。启用写入意图后先释放许可，再等待状态投影。停用及需要停止证明的卸载清理在许可内等待，释放时按当前意图重新对账。
 
 **失效事件与入域**（每个事件都在账号撤销域内推进对应字段，并立即执行撤流动作）：
 
@@ -580,6 +582,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_forward` 为 `false` 或响应中 `forward_ready:false` | `forward_epoch` | 宿主读到该消息 |
 | 采纳到新 `instance_id`，或实例状态离开 `running` | `instance_id` / `forward_epoch` | 宿主读到该响应或事件 |
 | 启动禁令、其他账号写许可 | `forward_epoch` | 取得禁令或许可 |
+| 扩展编辑许可 | 被编辑扩展的 `forward_epoch` | 取得许可 |
 | 停用、卸载、删号 | `listener_epoch` | 进入撤销域 |
 | 令牌重新生成（Phase 1 无入口） | `token_version` | 写入新令牌 |
 
@@ -695,7 +698,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 - **`CCHBK01`** 保持 `format_version = 1`，不包含扩展制品、库状态、启用意图、端口、令牌与客机扩展数据目录。恢复的账号扩展全部停用。离线临时启动的导出/恢复 VM 不附加 `cchplugins`，不运行扩展。
 - **在线导出的扩展启动禁令**：禁令是账号的内存标志，由导出的账号独占操作许可（`beginOperation(.exportBackup)`）持有，窗口如下：
   1. 取得导出许可后、做任何传输共享操作之前，在撤销域内设置禁令，并**取消**尚未发出的对账与排队重试；已经发出但尚未应答的同步不撤回，其效果由第 2 步代次更大的空同步覆盖（客机按代次串行处理，空同步同时停止退避重启中的项）。从此刻起宿主不再发出含启用项的同步，客机也不会因宿主请求启动新实例。F 随之不成立（`forward_epoch` 推进，§5.6），撤流；之后新请求得到 `503`。
-  2. 下发 `plugins: []` 的 `plugin_sync`（不带 `stop_ids`，不受其 256 项上限约束）。响应须为 `plugin_sweep_state == "clean"`，且 `results`（此时即完整账本）每一项都是 `stopped`。`clean` 保证本生命周期之外没有扩展进程，账本覆盖本生命周期进入过启动流程的全部实例，因此这一响应证明该账号**零实例**。任一条件不满足即中止导出，报告「无法暂停扩展」：尚未挂载传输共享，直接清除禁令、释放许可并按意图重新对账。
+  2. 确认账号**零实例**。本次开机未附加 `cchplugins` 时可直接放行。已附加设备时，若已确认客机缺少 `plugin_host`，且本次 VM 开机以来从未下发含启用项的同步，也可直接放行。客机能力缺失本身不足以放行，已下发过启用项的 VM 即使 guestd 重启也须取得停止证明。需要停止证明时，下发 `plugins: []` 的 `plugin_sync`（不带 `stop_ids`，不受其 256 项上限约束），在 10 秒内取得 `plugin_sweep_state == "clean"` 且 `results`（此时即完整账本）每一项都是 `stopped` 的响应。`clean` 保证本生命周期之外没有扩展进程，账本覆盖本生命周期进入过启动流程的全部实例。无法确认零实例时中止导出并报告「无法暂停扩展」。此时尚未挂载传输共享，清除禁令、释放许可并按意图重新对账。
   3. 向 `cchshare` 加入 `__cchouse_transfer__`，执行导出。
   4. 禁令持有期间，普通对账、控制通道重连、guestd 重启后的重新对账、排队的重试一律按空期望集合下发，不会启动任何扩展；listener 保持（L 成立时），新请求得到 `503`。
   5. 导出清理（`AccountBackupCoordinator.cleanupResources`）移除传输共享，且对应 `share_fence_commit` 成功之后，才清除禁令，再释放许可并按意图重新对账。
@@ -738,7 +741,9 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_on` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state, host:"127.0.0.1", port, listening:bool}`，不含令牌 |
 | `plugin_off` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state:"stopped"}` |
 | `plugin_add` | `path`（本机绝对路径，由宿主以 `O_NOFOLLOW` 打开） | `{plugin, version, sha256}` |
-| `plugin_rm` | `plugin` | `{plugin}` |
+| `plugin_rm` | `plugin` | `{plugin, pending_accounts?}` |
+
+`plugin_rm` 全部完成时只返回 `ok:true` 与 `plugin`。部分完成时同样返回 `ok:true`，并附 `pending_accounts`，其值为非空、去重且按字典序排列的账号 ID 字符串数组。该扩展保留 `removing` 状态，待账号设置清理后完成卸载（见 §7.4）。
 
 **账号解析**（宿主在同一请求内原子完成）：
 
