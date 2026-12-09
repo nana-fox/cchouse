@@ -20,6 +20,8 @@ final class V012HostTests: XCTestCase {
         XCTAssertEqual(NodeWizard.displayName(typed: "  ", existing: []), "账号 1")
         XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["work", "账号 2"]), "账号 3")
         XCTAssertEqual(NodeWizard.displayName(typed: " 工作号 ", existing: []), "工作号")
+        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: [], defaultPrefix: "Account"), "Account 1")
+        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["account 2"], defaultPrefix: "Account"), "Account 3")
     }
 
     func testNameErrorsShowBeforeCreate() {
@@ -27,6 +29,8 @@ final class V012HostTests: XCTestCase {
         XCTAssertNil(NodeWizard.nameError(typed: "个人号", existing: ["工作号"]))
         XCTAssertEqual(NodeWizard.nameError(typed: " 工作号", existing: ["工作号"]), "已有同名账号「工作号」，换一个名称吧")
         XCTAssertNotNil(NodeWizard.nameError(typed: "WORK", existing: ["work"]))
+        XCTAssertEqual(NodeWizard.nameError(typed: "Work", existing: ["Work"], english: true),
+                       "An account named “Work” already exists. Choose another name.")
         XCTAssertNotNil(NodeWizard.nameError(typed: String(repeating: "长", count: 41), existing: []))
         XCTAssertNil(NodeWizard.nameError(typed: String(repeating: "长", count: 40), existing: []))
     }
@@ -86,6 +90,9 @@ final class V012HostTests: XCTestCase {
             for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
                 for quoted in line.split(separator: "\"").enumerated().filter({ $0.offset % 2 == 1 }).map(\.element) {
                     for bad in ["底包", "客机", "虚拟机", "宿主机"] {
+                        // First use defines the term "environment" once, as required by the onboarding contract.
+                        if name == "FirstUseView.swift", bad == "虚拟机",
+                           quoted.hasPrefix("一个「环境」就是运行在你 Mac 上的一台独立虚拟机") { continue }
                         if name == "Dialogs.swift", bad == "客机", quoted == "将清空客机内所有文件，节点与共享文件夹保留。" {
                             continue
                         }

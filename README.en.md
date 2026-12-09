@@ -35,7 +35,7 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 ## Get Started in 3 Steps
 
 ### Step 1 — Prepare the runtime environment (one-time)
-On first launch, **Preparing cchouse** automatically downloads and verifies the locked components, then provisions the system disk offline. Claude Code is prepared in parallel. Each account clones the shared system disk and uses the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
+On first launch, choose your language and preview a sample workspace. Name your first environment and choose its network, or select restore from backup. Review the estimated size and select **Start download** to fetch Linux, the built-in browser and Claude Code. **Download later** keeps your name and network choice. You can pause and resume preparation, and future accounts reuse the components.
 
 ### Step 2 — Create your first account
 Give your account a name (supports English or Chinese) and choose how it connects:

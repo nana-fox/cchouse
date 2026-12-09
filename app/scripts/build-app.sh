@@ -112,6 +112,7 @@ fi
 /usr/bin/plutil -replace CCHGitCommit -string "$git_commit" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXrayVersion -string "$XRAY_VERSION" "$OUT/Contents/Info.plist"
 /usr/bin/plutil -replace CCHXraySHA256 -string "$XRAY_SHA256" "$OUT/Contents/Info.plist"
+cp -R "$APP_DIR/Resources/en.lproj" "$APP_DIR/Resources/zh-Hans.lproj" "$OUT/Contents/Resources/"
 cp "$APP_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 for resource in runtime-manifest.json Packages.gz; do
   [ -f "$APP_DIR/Resources/$resource" ] || die "missing runtime resource: $resource"

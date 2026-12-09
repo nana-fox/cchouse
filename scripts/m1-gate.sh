@@ -497,6 +497,10 @@ prepare_host_claude() {
     python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
     "$APP/Contents/MacOS/cchouse" >"$WORK/claude-prep.out" 2>&1 &
   APP_PID=$!
+  if ! swift "$ROOT/scripts/confirm-runtime.swift" "$APP_PID" >&2; then
+    stop_gate_app
+    return 1
+  fi
   while [ ! -s "$prep_home/claude-bin/current" ] || [ ! -s "$prep_home/base/manifest.json" ]; do
     # Same fast-fail as release-smoke.sh: the app reports and keeps running after a failed preparation.
     if failure="$(grep -m1 'cchouse: runtime preparation failed:' "$WORK/claude-prep.out" 2>/dev/null)"; then

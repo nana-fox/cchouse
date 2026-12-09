@@ -2,6 +2,7 @@ import AppKit
 import CCHCore
 import CryptoKit
 import SwiftUI
+import Vision
 import XCTest
 @testable import CCHouseKit
 
@@ -23,13 +24,20 @@ final class UXSnapshotTests: XCTestCase {
     // MARK: fixtures
 
     /// Short root under /tmp so control.sock fits a unix socket path.
-    private func makeModel(readyBase: Bool = false, account: AccountConfig? = nil, runtimeUpdate: Bool = false) throws -> (AppModel, URL) {
+    private func makeModel(readyBase: Bool = false, account: AccountConfig? = nil, runtimeUpdate: Bool = false, pausedDownload: Bool = false, state: GlobalState? = nil) throws -> (AppModel, URL) {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths)
         try store.prepareDirectories()
+        if pausedDownload {
+            try FileOps.writeAtomically(Data("paused\n".utf8), to: paths.runDir.appendingPathComponent("base-paused"), mode: 0o600)
+            try FileManager.default.createDirectory(at: paths.downloadsPartDir, withIntermediateDirectories: true)
+            let partial = paths.downloadsPartDir.appendingPathComponent(String(repeating: "a", count: 64) + ".part")
+            try Data("partial".utf8).write(to: partial)
+        }
         if let account { try store.save(account) }
+        if let state { store.saveState(state) }
         if readyBase {
             let media = Data("fixture".utf8)
             let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
@@ -560,8 +568,8 @@ final class UXSnapshotTests: XCTestCase {
     /// 1. Three button levels only: no ghost / danger / amber, no bare `.plain` text buttons.
     func testSourceLintButtonHierarchy() throws {
         // Custom-chromed rows, segments and icon buttons draw their own states.
-        let plainAllowed: Set = ["SidebarRow", "LiquidGlassSegmentedControl", "MoreMenuRow", "ToastView", "CCSegmented",
-                                 "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow"]
+        let plainAllowed: Set = ["SidebarView", "SidebarRow", "WorkspaceTabs", "MoreMenuRow", "ToastView", "CCSegmented",
+                                 "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow", "SampleWorkspaceView"]
         for (name, text) in try uiSources() {
             for gone in [".ccGhost", ".ccDanger", ".ccAmber", "kind: .ghost", "kind: .danger", "kind: .amber"] {
                 XCTAssertFalse(text.contains(gone), "\(name): \(gone)")
@@ -694,7 +702,7 @@ final class UXSnapshotTests: XCTestCase {
                               "\(name):\(i + 1): labelsHidden() Toggle needs a title or .accessibilityLabel")
             }
         }
-        XCTAssertGreaterThan(checked, 0, "the toolbar power switch is checked")
+        XCTAssertGreaterThan(checked, 0, "hidden terminal and form toggles are checked")
     }
 
     /// 7. Every custom segmented control marks its selected segment for VoiceOver.
@@ -707,7 +715,7 @@ final class UXSnapshotTests: XCTestCase {
                               "\(s.name): segments need .accessibilityAddTraits(.isSelected)")
             }
         }
-        XCTAssertEqual(Set(controls), ["LiquidGlassSegmentedControl", "CCSegmented"])
+        XCTAssertEqual(Set(controls), ["CCSegmented"])
     }
 
     /// 8. Native macOS 26/27 adaptive chrome & SDK stamping (docs/ux/README.md §10).
@@ -734,7 +742,7 @@ final class UXSnapshotTests: XCTestCase {
 
         let rootView = try source("UI/RootView.swift")
         XCTAssertTrue(rootView.contains("NavigationSplitView("), "RootView must use native NavigationSplitView")
-        XCTAssertTrue(rootView.contains(".listStyle(.sidebar)"))
+        XCTAssertTrue(rootView.contains("WorkspaceTabs(rt: rt)"))
         let moreMenuSection = rootView.components(separatedBy: "struct MoreMenu:").last ?? ""
         let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
         XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
@@ -764,16 +772,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(backupSheets.contains("RestoreSheetSpec.failedNodeNote"))
     }
 
-    func testWorkspaceViewOwnsLiveToolbarAndTitles() throws {
-        let rootView = try source("UI/RootView.swift")
-        let rootBody = rootView.components(separatedBy: "struct SidebarView: View").first ?? ""
-        XCTAssertFalse(rootBody.contains(".toolbar { workspaceToolbar }"), "RootView must not host rt-dependent toolbar outside WorkspaceView")
-        let workspaceSection = rootView.components(separatedBy: "struct WorkspaceView: View").last?
-            .components(separatedBy: "struct ToolbarView: View").first ?? ""
-        XCTAssertTrue(workspaceSection.contains(".navigationTitle(rt.config.displayName)"))
-        XCTAssertTrue(workspaceSection.contains(".navigationSubtitle(rt.workspaceToolbarStatus)"))
-        XCTAssertTrue(workspaceSection.contains(".toolbar { workspaceToolbar }"))
-
+    func testWorkspaceHeaderUsesAccountOperationGate() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
@@ -911,6 +910,364 @@ final class UXSnapshotTests: XCTestCase {
         try shot("workspace-startup-unconfirmed", RootView(), model: model, canvas: CGSize(width: 940, height: 600))
     }
 
+    /// Locate a visible English button in the real offscreen window. Send clicks only to that window.
+    private func location(of text: String, in window: NSWindow, recognitionLevel: VNRequestTextRecognitionLevel = .accurate) throws -> NSPoint {
+        let view = try XCTUnwrap(window.contentView)
+        settle(view)
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLevel = recognitionLevel
+        recognition.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([recognition])
+        let matches = (recognition.results ?? []).compactMap { result -> (String, CGRect)? in
+            guard let line = result.topCandidates(1).first?.string, line.localizedCaseInsensitiveContains(text) else { return nil }
+            return (line, result.boundingBox)
+        }
+        let box = try XCTUnwrap(matches.min { $0.0.count < $1.0.count }, "Missing visible text: " + text).1
+        return NSPoint(x: box.midX * view.bounds.width, y: box.midY * view.bounds.height)
+    }
+
+    private func click(_ text: String, in window: NSWindow) throws {
+        let point = try location(of: text, in: window)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                             context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        window.sendEvent(try event(.mouseMoved))
+        window.sendEvent(try event(.leftMouseDown))
+        window.sendEvent(try event(.leftMouseUp))
+        settle(try XCTUnwrap(window.contentView))
+    }
+
+    private func firstUseWindow(_ model: AppModel) -> NSWindow {
+        model.setInterfaceLanguage("en")
+        let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 1050, height: 650),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host(RootView(), model: model)
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    func testLanguageMenuOffersThreeDirectChoices() throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu requires macOS 14.4") }
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        for language in ["zh", "en", "system"] {
+            model.setInterfaceLanguage(language)
+            let hostMenu = NSHostingMenu(rootView: InterfaceLanguagePicker().environmentObject(model))
+            hostMenu.update()
+            let menu = try XCTUnwrap(hostMenu.items.first?.submenu)
+            menu.update()
+            let choices = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
+            let system = model.words("跟随系统", "System default")
+            XCTAssertEqual(choices.map(\.title), [system, "简体中文", "English"])
+            XCTAssertTrue(choices.allSatisfy { $0.submenu == nil })
+            let selected = language == "zh" ? "简体中文" : (language == "en" ? "English" : system)
+            XCTAssertEqual(choices.filter { $0.state == .on }.map(\.title), [selected])
+        }
+    }
+
+    func testFirstUseNameUsesTheInterfaceLanguage() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        let wizard = model.firstWizard
+        model.setInterfaceLanguage("en")
+        XCTAssertEqual(wizard.displayName, "Account 1")
+        XCTAssertEqual(wizard.suggestedName, "Account 1")
+        wizard.name = String(repeating: "x", count: 41)
+        XCTAssertEqual(wizard.nameError, "Use 40 characters or fewer.")
+        wizard.name = "自定义工作"
+        model.setInterfaceLanguage("zh")
+        XCTAssertEqual(wizard.displayName, "自定义工作")
+        model.setInterfaceLanguage("en")
+        XCTAssertEqual(wizard.displayName, "自定义工作")
+        wizard.name = ""
+        model.setInterfaceLanguage("zh")
+        XCTAssertEqual(wizard.displayName, "账号 1")
+    }
+
+    func testWorkspaceLanguageControlStaysInFooter() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        let window = firstUseWindow(model)
+        defer { window.orderOut(nil) }
+        let language = try location(of: "Language", in: window, recognitionLevel: .fast)
+        XCTAssertLessThan(language.y, 48, "Language belongs below the new-account action in the sidebar footer")
+    }
+
+    func testFirstUseSampleInteractions() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        model.firstUseStage = .preview
+        let window = firstUseWindow(model)
+        defer { window.orderOut(nil) }
+        try click("Open Claude web", in: window)
+        try click("View sample conversation", in: window)
+        _ = try location(of: "launch checklist", in: window)
+        try click("Overview", in: window)
+        try click("Open terminal", in: window)
+        try click("Run sample command", in: window)
+        _ = try location(of: "checklist.md", in: window)
+        try click("Overview", in: window)
+        try click("launch-notes", in: window)
+        _ = try location(of: "checklist.md", in: window)
+        try click("Back to setup", in: window)
+        XCTAssertEqual(model.firstUseStage, .welcome)
+        XCTAssertTrue(model.runtimes.isEmpty)
+        XCTAssertNil(model.global.firstEnvironment)
+        XCTAssertFalse(model.baseSetup.isWorking)
+    }
+
+    func testFirstUsePausedDownloadCanGoBack() throws {
+        let (model, root) = try makeModel(pausedDownload: true)
+        defer { dispose(model, root) }
+        model.firstWizard.name = "Design"
+        model.firstWizard.netMode = .offline
+        model.rememberFirstUse(restore: false, confirmed: true)
+        XCTAssertEqual(model.firstUseStage, .progress)
+        XCTAssertTrue(model.baseSetup.downloadPaused)
+        let window = firstUseWindow(model)
+        defer { window.orderOut(nil) }
+        _ = try location(of: "saved partial", in: window)
+        try click("Back to review", in: window)
+        XCTAssertEqual(model.firstUseStage, .review)
+        let draft = try XCTUnwrap(model.store.loadState().firstEnvironment)
+        XCTAssertFalse(draft.confirmed)
+        XCTAssertEqual(draft.name, "Design")
+        XCTAssertEqual(draft.network, .offline)
+        try click("Back", in: window)
+        XCTAssertEqual(model.firstUseStage, .configure)
+        XCTAssertEqual(model.firstWizard.name, "Design")
+        XCTAssertTrue(model.baseSetup.downloadPaused)
+        XCTAssertTrue(ComponentDownloader.hasPartials(in: model.store.paths))
+        XCTAssertFalse(model.baseSetup.isWorking)
+    }
+
+    func testFirstUseDraftAndConsent() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        XCTAssertTrue(model.showsFirstUse)
+        model.firstWizard.name = "Design"
+        model.firstWizard.netMode = .offline
+        model.firstWizard.exit = "fixture-only-not-a-proxy"
+        model.setInterfaceLanguage("en")
+        model.firstUseStage = .review
+        model.rememberFirstUse(restore: false)
+        XCTAssertFalse(model.baseSetup.isWorking)
+        XCTAssertTrue(model.runtimes.isEmpty)
+        let saved = model.store.loadState()
+        XCTAssertEqual(saved.interfaceLanguage, "en")
+        XCTAssertEqual(saved.firstEnvironment?.name, "Design")
+        XCTAssertEqual(saved.firstEnvironment?.network, .offline)
+        XCTAssertEqual(saved.firstEnvironment?.confirmed, false)
+        let json = String(decoding: try Data(contentsOf: model.store.paths.stateFile), as: UTF8.self)
+        XCTAssertFalse(json.contains(model.firstWizard.exit))
+        model.firstUseStage = .welcome
+        model.confirmFirstUse()
+        XCTAssertFalse(model.baseSetup.isWorking)
+        XCTAssertEqual(model.global.firstEnvironment?.confirmed, false)
+    }
+
+    func testFirstUseAddedAccountClearsDraft() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        model.firstWizard.name = "Draft"
+        model.rememberFirstUse(restore: false)
+        let config = fixtureAccount(.offline)
+        try model.store.save(config)
+        _ = model.added(config)
+        XCTAssertFalse(model.showsFirstUse)
+        XCTAssertNil(model.global.firstEnvironment)
+    }
+
+    func testFirstUseReturnsToWelcomeAfterDeletingLastAccount() async throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        XCTAssertFalse(model.showsFirstUse)
+        model.firstUseStage = .review
+        model.delete(try XCTUnwrap(model.selected))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !model.runtimes.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.runtimes.isEmpty)
+        XCTAssertTrue(model.showsFirstUse, "Deleting the last account returns to the product guide")
+        XCTAssertEqual(model.firstUseStage, .welcome)
+        XCTAssertNil(model.global.firstEnvironment)
+        XCTAssertTrue(model.canCreateAccount)
+        XCTAssertFalse(model.baseSetup.isWorking)
+        let (reopened, reopenedRoot) = try makeModel(readyBase: true, state: model.store.loadState())
+        defer { dispose(reopened, reopenedRoot) }
+        XCTAssertTrue(reopened.showsFirstUse)
+        XCTAssertEqual(reopened.firstUseStage, .welcome)
+        XCTAssertTrue(reopened.canCreateAccount)
+        XCTAssertFalse(reopened.baseSetup.isWorking)
+    }
+
+    func testFirstUseIgnoresLegacyCompletionState() throws {
+        let saved = try JSONDecoder().decode(GlobalState.self, from: Data(#"{"first_use_completed":true,"interface_language":"en"}"#.utf8))
+        let (model, root) = try makeModel(readyBase: true, state: saved)
+        defer { dispose(model, root) }
+        XCTAssertTrue(model.showsFirstUse, "No accounts always shows the guide, including older preview state")
+        XCTAssertEqual(model.firstUseStage, .welcome)
+        XCTAssertEqual(model.global.interfaceLanguage, "en")
+        XCTAssertFalse(model.baseSetup.isWorking)
+    }
+
+    func testRenderFirstUsePreparedRuntime() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        let canvas = CGSize(width: 1050, height: 650)
+        model.setInterfaceLanguage("zh")
+        try shot("first-use-empty-runtime-ready", RootView(), model: model, canvas: canvas)
+        model.setInterfaceLanguage("en")
+        try shot("first-use-empty-runtime-ready-english", RootView(), model: model, canvas: canvas)
+        model.setInterfaceLanguage("zh")
+        model.firstUseStage = .configure
+        try shot("first-use-runtime-ready", RootView(), model: model, canvas: canvas)
+        model.firstUseStage = .review
+        try shot("first-use-runtime-ready-review", RootView(), model: model, canvas: canvas)
+        model.setInterfaceLanguage("en")
+        try shot("first-use-runtime-ready-review-english", RootView(), model: model, canvas: canvas)
+    }
+
+    func testFirstUseContinuesWithPreparedRuntime() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        XCTAssertTrue(model.showsFirstUse, "A prepared runtime does not complete the first environment")
+        XCTAssertEqual(model.firstUseStage, .welcome)
+        XCTAssertTrue(model.canCreateAccount)
+        XCTAssertFalse(model.baseSetup.isWorking, "Reusing a prepared runtime must not start another download")
+    }
+
+    func testFirstUseCancelledRestoreKeepsGuide() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        model.rememberFirstUse(restore: true)
+        model.firstUseStage = .review
+        model.confirmFirstUse()
+        model.sheet = nil
+        XCTAssertTrue(model.showsFirstUse)
+        XCTAssertEqual(model.global.firstEnvironment?.restore, true)
+        XCTAssertEqual(model.firstUseStage, .review)
+        XCTAssertTrue(model.runtimes.isEmpty)
+        XCTAssertFalse(model.baseSetup.isWorking)
+    }
+
+    func testFirstUseFailedCreationKeepsDraft() async throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        model.firstWizard.name = "Draft"
+        model.firstWizard.netMode = .offline
+        model.firstWizard.exit = "fixture-private-proxy-value"
+        model.rememberFirstUse(restore: false)
+        model.firstUseStage = .review
+        model.store.closeAccountWrites()
+        model.confirmFirstUse()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while case .building = model.firstWizard.phase, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .failed = model.firstWizard.phase else { return XCTFail("Expected the refused account write") }
+        XCTAssertTrue(model.runtimes.isEmpty)
+        XCTAssertTrue(model.showsFirstUse)
+        XCTAssertEqual(model.global.firstEnvironment?.name, "Draft")
+        model.sheet = nil
+        XCTAssertEqual(model.firstUseStage, .configure)
+        XCTAssertEqual(model.firstWizard.name, "Draft")
+        XCTAssertEqual(model.firstWizard.netMode, .offline)
+        let saved = try String(contentsOf: model.store.paths.stateFile)
+        XCTAssertFalse(saved.contains("fixture-private-proxy-value"))
+        let (reopened, reopenedRoot) = try makeModel(readyBase: true, state: model.store.loadState())
+        defer { dispose(reopened, reopenedRoot) }
+        XCTAssertTrue(reopened.showsFirstUse)
+        XCTAssertEqual(reopened.firstWizard.name, "Draft")
+        XCTAssertEqual(reopened.firstWizard.netMode, .offline)
+    }
+
+    func testFirstUseRestoreAfterPreparation() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        model.rememberFirstUse(restore: true)
+        model.firstUseStage = .review
+        model.confirmFirstUse()
+        guard case .accountEntry(.restore, _)? = model.sheet else { return XCTFail("Restore sheet expected") }
+        XCTAssertEqual(model.global.firstEnvironment?.restore, true)
+        XCTAssertTrue(model.showsFirstUse)
+        XCTAssertTrue(model.runtimes.isEmpty)
+    }
+
+    /// Sample areas large enough to survive font, antialiasing and display-scale differences.
+    private func assertWelcomeArtwork(_ bitmap: NSBitmapImageRep) throws {
+        let width = bitmap.pixelsWide, height = bitmap.pixelsHigh
+        let pixels = try rgba(bitmap)
+        var rail = 0, paper = 0, amber = 0
+        for y in stride(from: 0, to: height, by: 4) {
+            for x in stride(from: 0, to: width, by: 4) {
+                let i = 4 * (y * width + x)
+                let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+                if x < width / 6, r < 55, g < 85, b > g + 12 { rail += 1 }
+                if x > width / 3, min(r, g, b) > 235 { paper += 1 }
+                if x > width / 3, r > 220, (185...233).contains(g), (140...203).contains(b),
+                   r > g + 12, g > b + 24 { amber += 1 }
+            }
+        }
+        let samples = width * height / 16
+        XCTAssertGreaterThan(rail, samples / 16, "The left sidebar has a navy background")
+        XCTAssertGreaterThan(paper, samples / 8, "The right panel has a light reading surface")
+        XCTAssertGreaterThan(amber, samples / 2500, "The illustration includes its amber lock shield")
+    }
+
+    func testRenderFirstUseWorkspaceAndPause() throws {
+        let (model, root) = try makeModel(pausedDownload: true)
+        defer { dispose(model, root) }
+        let size = CGSize(width: 1050, height: 650)
+        model.setInterfaceLanguage("zh")
+        try shot("first-use-paused", RootView(), model: model, canvas: size)
+        model.firstUseStage = .preview
+        try shot("first-use-sample", RootView(), model: model, canvas: size)
+        let stages: [(String, BaseSetupView.Facts)] = [
+            ("first-use-downloading", freshDownloading), ("first-use-paused-empty", .init(downloadPaused: true))
+        ]
+        model.firstUseStage = .progress
+        for (name, facts) in stages {
+            try shot(name, HStack(spacing: 0) {
+                FirstUseSidebar().frame(width: 244)
+                BaseSetupView(setup: model.baseSetup, preview: facts, backToReview: model.returnToFirstUseReview)
+            }, model: model, canvas: size)
+        }
+    }
+
+    func testRenderFirstUseEnglishName() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("en")
+        let wizard = model.firstWizard
+        let field = NodeSheetPage(wizard: wizard).nameField.padding(24).frame(width: 456).background(Palette.cardSurface)
+        try shot("first-use-name-english", field, model: model)
+        wizard.name = String(repeating: "x", count: 41)
+        try shot("first-use-name-error-english", NodeSheetPage(wizard: wizard).nameField.padding(24).frame(width: 456).background(Palette.cardSurface), model: model)
+    }
+
+    func testRenderFirstUse() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("zh")
+        let windowSize = CGSize(width: 1050, height: 650)
+        try shot("first-use-welcome", RootView(), model: model, canvas: windowSize,
+                 check: assertWelcomeArtwork)
+        for (stage, name) in [(AppModel.FirstUseStage.configure, "configure"), (.review, "review")] {
+            model.firstUseStage = stage
+            try shot("first-use-" + name, FirstUseView(wizard: model.firstWizard), model: model, canvas: Self.pageCanvas)
+        }
+        model.setInterfaceLanguage("en")
+        model.firstUseStage = .welcome
+        try shot("first-use-english", RootView(), model: model, canvas: windowSize, check: assertWelcomeArtwork)
+    }
+
     func testRenderShots() throws {
         let (model, root) = try makeModel()
         defer { dispose(model, root) }
@@ -1042,6 +1399,45 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// 终端 on a stopped account, the 节点断开 banner and the 中文输入 bar (Issue #150 B2 / B4 / e).
+    func testRenderWorkspaceSchemeA() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("zh")
+        try shot("workspace-scheme-a", RootView(), model: model, canvas: CGSize(width: 1050, height: 700)) { bitmap in
+            let width = bitmap.pixelsWide, height = bitmap.pixelsHigh
+            let pixels = try self.rgba(bitmap)
+            var navyRail = 0, warmEntry = 0, terminalEntry = 0
+            for y in stride(from: 0, to: height, by: 4) {
+                for x in stride(from: 0, to: width, by: 4) {
+                    let i = 4 * (y * width + x)
+                    let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+                    if x < width / 6, r < 60, g < 95, b > g + 10 { navyRail += 1 }
+                    if x > width / 3, r > 225, (190...243).contains(g), (140...221).contains(b), r > b + 15 { warmEntry += 1 }
+                    if x > width / 3, r < 60, (30...85).contains(g), (55...125).contains(b), b > r + 20 { terminalEntry += 1 }
+                }
+            }
+            let samples = width * height / 16
+            XCTAssertGreaterThan(navyRail, samples / 10, "The real workspace uses the prototype's navy sidebar")
+            XCTAssertGreaterThan(warmEntry, samples / 150, "The web entry includes its warm illustration")
+            XCTAssertGreaterThan(terminalEntry, samples / 400, "The terminal entry includes its dark command illustration")
+        }
+    }
+
+    func testRenderWorkspaceChrome() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        model.setInterfaceLanguage("zh")
+        for (name, size) in [("workspace-chrome-narrow", CGSize(width: 940, height: 650)),
+                             ("workspace-chrome-wide", CGSize(width: 1180, height: 760))] {
+            try shot(name, RootView(), model: model, canvas: size)
+        }
+        model.setInterfaceLanguage("en")
+        try shot("workspace-scheme-a-english", RootView(), model: model, canvas: CGSize(width: 1180, height: 760))
+        model.setInterfaceLanguage("zh")
+        model.tab = .terminal
+        try shot("workspace-scheme-a-terminal", RootView(), model: model, canvas: CGSize(width: 1050, height: 700))
+    }
+
     func testRenderWorkspacePieces() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
@@ -1077,7 +1473,7 @@ final class UXSnapshotTests: XCTestCase {
 
     /// Renders at the display's backing scale in the light (aqua) appearance.
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               comparePixels: Bool = false) throws {
+                               comparePixels: Bool = false, check: ((NSBitmapImageRep) throws -> Void)? = nil) throws {
         let host = host(view, model: model)
         let size = canvas ?? host.fittingSize
         // Use an offscreen window so the system draws layers and text fields at its native backing scale.
@@ -1098,6 +1494,7 @@ final class UXSnapshotTests: XCTestCase {
         NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
             host.cacheDisplay(in: host.bounds, to: rep)
         }
+        try check?(rep)
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         let path = Self.shotsDir.appendingPathComponent("\(name).png")
         let rendererPath = path.deletingPathExtension().appendingPathExtension("renderer.txt")

@@ -12,17 +12,23 @@ struct OverviewView: View {
     var claudePreview: ClaudeCard.Preview?
 
     var body: some View {
-        let twoColumn = canvasWidth >= 760
+        let twoColumn = WorkspaceScreenSpec.usesTwoColumns(width: Double(canvasWidth))
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseSetup.isWorking {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
                 if rt.restorePending {
                     NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
+                Text(model.words("可以先打开网页对话，也可以进入终端写代码。", "Open the web app to chat, or use the terminal to code."))
+                    .font(.system(size: 13)).foregroundStyle(Palette.ink2)
+                HStack(spacing: 12) {
+                    workspaceAction(.browser, title: model.words("打开 Claude 网页", "Open Claude web"))
+                    workspaceAction(.terminal, title: model.words("打开终端", "Open terminal"))
+                }
                 if twoColumn {
-                    HStack(alignment: .top, spacing: 16) {
+                    HStack(alignment: .top, spacing: 12) {
                         NodeCard(rt: rt, compact: true)
                         ClaudeCard(rt: rt, compact: true, preview: claudePreview)
                     }
@@ -33,13 +39,35 @@ struct OverviewView: View {
                 }
                 FoldersCard(rt: rt)
             }
-            .frame(maxWidth: twoColumn ? 860 : 700)
-            .padding(.horizontal, 36).padding(.top, 24).padding(.bottom, 36)
+            .frame(maxWidth: 1040)
+            .padding(.horizontal, 36).padding(.top, 21).padding(.bottom, 36)
             .frame(maxWidth: .infinity)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
-        .background(Palette.canvas)
+        .background(Palette.workspaceSurface)
         .onAppear { rt.refreshClaudeStatus() }
+    }
+
+    private func workspaceAction(_ tab: AppModel.Tab, title: String) -> some View {
+        Button { model.setTab(tab) } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                WorkspaceEntryArtwork(web: tab == .browser)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(title).font(.system(size: 15, weight: .semibold))
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+                        Spacer(minLength: 0)
+                    }
+                    Text(tab == .browser ? model.words("在隔离浏览器中对话", "Chat in the isolated browser") :
+                                             model.words("在这个环境中使用 Claude Code", "Use Claude Code in this environment"))
+                        .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                }.padding(.horizontal, 13).padding(.vertical, 11)
+            }
+        }
+        .buttonStyle(WorkspaceEntryButtonStyle())
+        .disabled(rt.lifecycleRefusal != nil)
+        .help(rt.lifecycleRefusal ?? title)
+        .accessibilityIdentifier("workspace.entry." + tab.rawValue)
     }
 
     static let restorePendingNote = "备份恢复未完成，登录态可能缺失。可删除此账号后重新恢复。"
@@ -99,6 +127,7 @@ struct ClaudeCodeBanner: View {
 
 
 struct Card<Content: View, Actions: View>: View {
+    @EnvironmentObject private var model: AppModel
     var label: String
     var fillHeight: Bool = false
     @ViewBuilder var actions: Actions
@@ -107,22 +136,22 @@ struct Card<Content: View, Actions: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(label)
+                Text(model.interfaceText(label))
                     .font(.system(size: 12, weight: .medium))
                     .tracking(0.2)
                     .foregroundStyle(Palette.ink3)
                 Spacer()
                 actions
             }
-            .frame(minHeight: 26)
-            .padding(.bottom, 12)
+            .frame(minHeight: 20)
+            .padding(.bottom, 9)
             content
             if fillHeight {
                 Spacer(minLength: 0)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
-        .padding(.horizontal, 22).padding(.vertical, 20)
+        .padding(16)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Palette.cardSurface)
@@ -147,7 +176,7 @@ struct ClaudeCard: View {
         let s = preview?.status ?? rt.claude
         let spec = ClaudeCardSpec.derive(status: s, vmState: preview?.vmState ?? rt.vmState, mode: rt.mode,
                                          needsBinding: NodeWizard.needsBinding(rt), loadError: rt.claudeStatusError)
-        Card(label: "Claude 账号", fillHeight: compact) {
+        Card(label: model.words("Claude 登录状态", "Claude sign-in"), fillHeight: compact) {
             if spec.body == .account, let s {
                 Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
                     .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
@@ -157,7 +186,7 @@ struct ClaudeCard: View {
             case .account:
                 if let s {
                     HStack(alignment: .center, spacing: 8) {
-                        Text(s.email ?? "已登录")
+                        Text(s.email ?? model.words("已登录", "Signed in"))
                             .font(.system(size: compact ? 15.5 : 16, weight: .semibold))
                             .tracking(-0.2)
                             .lineLimit(1)
@@ -186,23 +215,37 @@ struct ClaudeCard: View {
                 }
             case .browserSession:
                 // Display only: Claude Code stays logged out, so nothing here prompts an authorization.
-                Text(ClaudeCardSpec.browserSession)
+                Text(model.words(ClaudeCardSpec.browserSession, "Signed in on the web"))
                     .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
                     .foregroundStyle(Palette.ink)
             case .note(let text):
                 // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 HStack {
-                    Text(text).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
+                    Text(statusText(text)).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
                     Spacer()
                     if spec.login {
                         // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
-                        Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
+                        Button(model.words("登录", "Sign in")) { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
                             .gated(.login, by: rt.overview)
                     }
                 }
             }
+            Text(model.words("网页版和 Claude Code 分别授权。", "Web and Claude Code have separate sign-ins."))
+                .font(.system(size: 11.5)).foregroundStyle(Palette.ink3).padding(.top, 10)
         }
     }
+    private func statusText(_ text: String) -> String {
+        let english: String
+        switch text {
+        case ClaudeCardSpec.stopped: english = "Stopped"
+        case ClaudeCardSpec.loggedOut: english = "Sign-in pending"
+        case ClaudeCardSpec.loading: english = "Reading…"
+        case ClaudeCardSpec.offlineHint: english = "Bind a proxy to sign in"
+        default: return model.interfaceText(text)
+        }
+        return model.words(text, english)
+    }
+
 }
 
 struct QuotaBar: View {
@@ -258,167 +301,65 @@ struct NodeCard: View {
     var compact: Bool = false
     var previewBinding = false
 
+    private var pending: Bool { NodeWizard.needsBinding(rt) }
+    private var modeTitle: String {
+        switch rt.mode {
+        case .fixedNode: return model.words("固定节点", "Fixed proxy")
+        case .hostDirect: return model.words("本机网络", "Mac network")
+        case .offline: return model.words("离线", "Offline")
+        }
+    }
     var body: some View {
-        if rt.isBindingFixedNode || previewBinding {
-            Card(label: "网络出口", fillHeight: compact) {
-                ProgressView().controlSize(.small)
-            } content: {
-                Text(AccountRuntime.fixedNodeBindingStatus).font(.system(size: 18, weight: .semibold))
-            }
-        } else {
-            switch rt.mode {
-            case .offline: offlineCard
-            case .hostDirect: hostDirectCard
-            case .fixedNode: fixedCard
-            }
-        }
-    }
-
-    @ViewBuilder private var networkButton: some View {
-        let action = OverviewSpec.networkAction(mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt))
-        let button = Button(action.title) { model.sheet = .replaceNode(rt) }
-        Group {
-            if action.primary { button.buttonStyle(.ccPrimary) } else { button.buttonStyle(.cc) }
-        }
-        .gated(.network, by: rt.overview)
-    }
-
-    /// Offline: the state in large type and one button.
-    private var offlineCard: some View {
-        Card(label: "网络出口", fillHeight: compact) {
-            networkButton
+        Card(label: model.words("网络出口", "Network egress"), fillHeight: compact) {
+            if rt.isBindingFixedNode || previewBinding { ProgressView().controlSize(.small) }
+            else { networkButton }
         } content: {
-            Text("未联网")
-                .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
-                .foregroundStyle(Palette.ink)
-        }
-    }
-
-    /// 本机网络 (VZNAT): a neutral state, with 绑定节点 one click away.
-    private var hostDirectCard: some View {
-        Card(label: "网络出口", fillHeight: compact) {
-            networkButton
-        } content: {
-            Text("本机网络")
-                .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
-                .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-        }
-    }
-
-    private var fixedCard: some View {
-        let probe = rt.config.lastProbe
-        let pending = NodeWizard.needsBinding(rt)
-        return Card(label: "网络出口", fillHeight: compact) {
-            HStack(spacing: 8) {
-                if !pending {
-                    Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测")
-                        .font(.system(size: 12)).foregroundStyle(Palette.ink3)
-                    if rt.phase == .online { NodeProbeButton(rt: rt) }
-                }
-                networkButton
-            }
-        } content: {
-            let detailTooltip = [rt.config.proxy?.endpointLabel, probe.map { "\($0.latencyMs)ms" }]
-                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            if compact {
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                            .font(.system(size: pending ? 18 : 26, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
-                            .monospacedDigit()
-                            .tracking(pending ? -0.27 : -0.7)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
-                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
-                            .lineLimit(1)
-                    }
-                    if !pending, let probe, !rt.showsDisconnect {
-                        Spacer(minLength: 14)
-                        Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.bottom, 12)
-                        HStack(alignment: .center) {
-                            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                Text("延迟").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
-                                Text("\(probe.latencyMs)")
-                                    .font(.system(size: 16, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                                Text("ms").font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
-                            }
-                            Spacer(minLength: 8)
-                            RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
-                        }
+            VStack(alignment: .leading, spacing: 8) {
+                Text(rt.isBindingFixedNode || previewBinding ? AccountRuntime.fixedNodeBindingStatus :
+                     pending ? model.words("待绑定节点", "Proxy required") : modeTitle)
+                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.ink)
+                if !rt.isBindingFixedNode, !previewBinding {
+                    HStack(spacing: 6) {
+                        routeToken(model.words("环境", "Environment"))
+                        Image(systemName: "arrow.right").font(.system(size: 11))
+                        routeToken(rt.mode == .hostDirect ? "Mac" : modeTitle)
+                    }.foregroundStyle(Palette.ink2)
+                    Text(hint).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    if rt.mode == .fixedNode, !pending, let probe = rt.config.lastProbe {
+                        HStack(spacing: 6) {
+                            Text(verbatim: probe.ip).font(.system(size: 12, design: .monospaced))
+                            Text(verbatim: "· \(rt.city) · \(probe.latencyMs) ms").font(.system(size: 11.5))
+                            Spacer(minLength: 0)
+                            if rt.phase == .online { NodeProbeButton(rt: rt) }
+                        }.foregroundStyle(Palette.ink2).padding(.top, 3)
                     }
                 }
-                .help(detailTooltip)
-            } else {
-                HStack(alignment: .center, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                            .font(.system(size: pending ? 18 : 30, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
-                            .monospacedDigit()
-                            .tracking(pending ? -0.27 : -0.8)
-                            .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
-                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
-                    }
-                    Spacer(minLength: 16)
-                    if !pending, let probe, !rt.showsDisconnect {
-                        VStack(alignment: .trailing, spacing: 8) {
-                            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                Text("\(probe.latencyMs)")
-                                    .font(.system(size: 22, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                                Text("ms")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Palette.ink2)
-                            }
-                            RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
-                        }
-                    }
-                }
-                .help(detailTooltip)
             }
         }
+    }
+    private var hint: String {
+        if pending { return model.words("绑定后即可启动", "Bind a proxy to start") }
+        switch rt.mode {
+        case .hostDirect: return model.words("与 Mac 共用出口 IP", "Shares the Mac’s public IP")
+        case .offline: return model.words("当前环境无法联网", "No internet connection")
+        case .fixedNode: return rt.showsDisconnect ? model.interfaceText(AccountPhase.pausedDisconnected.label) :
+                model.words("节点失联时暂停联网", "Losing the proxy pauses networking")
+        }
+    }
+    private func routeToken(_ text: String) -> some View {
+        Text(text).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 5))
+    }
+    private var networkButton: some View {
+        let action = OverviewSpec.networkAction(mode: rt.mode, needsBinding: pending)
+        let button = Button(model.words(action.title, action.title == "更换" ? "Change" : "Bind proxy")) { model.sheet = .replaceNode(rt) }
+        return Group {
+            if action.primary { button.buttonStyle(.ccPrimary) }
+            else { button.buttonStyle(.ccLink) }
+        }.gated(.network, by: rt.overview)
     }
 }
 
-private struct RouteHopsIndicator: View {
-    var twoHop: Bool
-    var active: Bool
-
-    private var stops: [String] { twoHop ? ["宿主", "中继", "出口"] : ["宿主", "出口"] }
-
-    var body: some View {
-        VStack(alignment: .center, spacing: 4) {
-            HStack(spacing: 0) {
-                ForEach(Array(stops.enumerated()), id: \.offset) { idx, _ in
-                    Circle()
-                        .fill(active ? (idx == stops.count - 1 ? Palette.green : Palette.ink2) : Palette.grayDot)
-                        .frame(width: 5, height: 5)
-                    if idx < stops.count - 1 {
-                        Rectangle()
-                            .fill(Palette.hairline2)
-                            .frame(width: 22, height: 1)
-                    }
-                }
-            }
-            HStack(spacing: twoHop ? 9 : 14) {
-                ForEach(stops, id: \.self) { label in
-                    Text(label)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.ink3)
-                }
-            }
-        }
-    }
-}
-
-/// Fixed-node health checks can update diagnostics or pause the connection.
 struct NodeProbeButton: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -437,14 +378,14 @@ struct FoldersCard: View {
     @ObservedObject var rt: AccountRuntime
 
     var body: some View {
-        Card(label: "项目文件夹") {
-            Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
+        Card(label: model.words("项目文件夹", "Project folders")) {
+            Button { model.pickFolder(for: rt) } label: { Label(model.words("添加", "Add"), systemImage: "plus") }
             .buttonStyle(.ccLink)
             .gated(.addFolder, by: rt.overview)
         } content: {
             if rt.config.sharedFolders.isEmpty {
                 let text = rt.restoredFolderNames.isEmpty
-                    ? "暂无文件夹"
+                    ? model.words("选择要交给这个环境的项目", "Choose a project for this environment")
                     : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))，可按需重新添加）"
                 Text(text)
                     .font(.system(size: 12.5))

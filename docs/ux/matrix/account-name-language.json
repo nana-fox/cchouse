@@ -1,0 +1,77 @@
+[
+  {
+    "displayName" : "账号 1",
+    "existing" : [
+
+    ],
+    "language" : "zh",
+    "placeholder" : "账号 1",
+    "typed" : ""
+  },
+  {
+    "displayName" : "Account 1",
+    "existing" : [
+
+    ],
+    "language" : "en",
+    "placeholder" : "Account 1",
+    "typed" : ""
+  },
+  {
+    "displayName" : "Account 3",
+    "existing" : [
+      "account 2"
+    ],
+    "language" : "en",
+    "placeholder" : "Account 3",
+    "typed" : ""
+  },
+  {
+    "displayName" : "自定义工作",
+    "existing" : [
+
+    ],
+    "language" : "en",
+    "placeholder" : "Account 1",
+    "typed" : "自定义工作"
+  },
+  {
+    "displayName" : "My Work",
+    "existing" : [
+
+    ],
+    "language" : "zh",
+    "placeholder" : "账号 1",
+    "typed" : "My Work"
+  },
+  {
+    "displayName" : "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "error" : "Use 40 characters or fewer.",
+    "existing" : [
+
+    ],
+    "language" : "en",
+    "placeholder" : "Account 1",
+    "typed" : "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+    "displayName" : "Work",
+    "error" : "An account named “Work” already exists. Choose another name.",
+    "existing" : [
+      "Work"
+    ],
+    "language" : "en",
+    "placeholder" : "Account 2",
+    "typed" : "Work"
+  },
+  {
+    "displayName" : "工作",
+    "error" : "已有同名账号「工作」，换一个名称吧",
+    "existing" : [
+      "工作"
+    ],
+    "language" : "zh",
+    "placeholder" : "账号 2",
+    "typed" : "工作"
+  }
+]

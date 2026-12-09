@@ -21,6 +21,8 @@ enum Palette {
     static let amber = Color.dynamic(light: 0xB45309, dark: 0xFBBF24)
     static let amberSoft = Color.dynamic(light: 0xF59E0B, lightAlpha: 0.12, dark: 0xF59E0B, darkAlpha: 0.18)
     static let grayDot = Color(nsColor: .tertiaryLabelColor)
+    static let workspaceSurface = Color.dynamic(light: 0xFCFCFF, dark: 0x151C29)
+    static let workspaceAccent = Color.dynamic(light: 0x2458A5, dark: 0x8DBBFF)
     static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x151619)
     static let cardSurface = Color.dynamic(light: 0xFFFFFF, dark: 0x1D1F24)
     static let controlSurface = Color.dynamic(light: 0x0F172A, lightAlpha: 0.045, dark: 0xFFFFFF, darkAlpha: 0.07)
@@ -132,6 +134,56 @@ extension AccountRuntime {
         if phase == .stopped { return "已关机" }
         if mode == .offline { return "已就绪 · 未联网" }
         return city
+    }
+}
+
+/// Scheme A entry tiles own the illustrated surface and their complete hit area.
+struct WorkspaceEntryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { WorkspaceEntryButtonBody(configuration: configuration) }
+}
+
+private struct WorkspaceEntryButtonBody: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+    let configuration: ButtonStyle.Configuration
+    var body: some View {
+        configuration.label
+            .foregroundStyle(Palette.ink).frame(maxWidth: .infinity)
+            .background(Palette.cardSurface).clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(hovered ? Palette.workspaceAccent.opacity(0.65) : Palette.hairline2))
+            .contentShape(RoundedRectangle(cornerRadius: 12))
+            .opacity(isEnabled ? 1 : 0.42).scaleEffect(configuration.isPressed ? 0.99 : 1)
+            .onHover { hovered = $0 && isEnabled }
+    }
+}
+
+struct WorkspaceSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 13).padding(.vertical, 8)
+            .foregroundStyle(Palette.ink)
+            .background(configuration.isPressed ? Palette.controlSurface : Palette.cardSurface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline2))
+            .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+struct WorkspaceEntryArtwork: View {
+    var web: Bool
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: web ? [Color(hex: 0xF1DEC3), Color(hex: 0xFFF3DD)] : [Color(hex: 0xCFDEF6), Color(hex: 0xE7EDF9)],
+                           startPoint: .bottomLeading, endPoint: .topTrailing)
+            Text(verbatim: web ? "Claude" : "› claude ▍")
+                .font(web ? .system(size: 25, design: .serif) : .system(size: 13, design: .monospaced))
+                .foregroundStyle(Color(hex: web ? 0x58482F : 0xDCF1D8))
+                .frame(width: 112, height: 58)
+                .background(Color(hex: web ? 0xFFF9EE : 0x21354F), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(hex: web ? 0xD5C1A0 : 0x324761)))
+                .rotationEffect(.degrees(web ? -5 : 5))
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
+        }.frame(height: 77).clipped().accessibilityHidden(true)
     }
 }
 

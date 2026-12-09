@@ -97,13 +97,14 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     private var header: some View {
         HStack(spacing: 8) {
             leadingAccessory
-            Text(title)
+            Text(LocalizedStringKey(title))
                 .font(.system(size: 16, weight: .semibold))
                 .tracking(-0.2)
                 .foregroundStyle(Palette.ink)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             trailingAccessory
+            InterfaceLanguagePicker().controlSize(.small)
             closeButton
         }
         .padding(.leading, SheetLayout.horizontalPadding).padding(.trailing, 16)
@@ -261,7 +262,7 @@ struct CCFormField<Control: View, Trailing: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Text(LocalizedStringKey(label)).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
                 Spacer(minLength: 4)
                 // A link's hover inset hangs outside so its text lines up with the field's edge.
                 trailing.padding(.trailing, -5)
@@ -350,7 +351,7 @@ struct CCTextField: View {
             )
             .animation(.easeOut(duration: 0.12), value: isFocused)
             if let error {
-                Text(error).font(.system(size: 12)).foregroundStyle(Palette.red)
+                Text(LocalizedStringKey(error)).font(.system(size: 12)).foregroundStyle(Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -366,7 +367,7 @@ struct CCTextField: View {
     }
 
     /// Explicit soft gray: an inherited foreground style would draw the prompt as dark as typed text.
-    private var prompt: Text { Text(placeholder).foregroundStyle(Palette.ink3) }
+    private var prompt: Text { Text(LocalizedStringKey(placeholder)).foregroundStyle(Palette.ink3) }
 
     private var font: Font {
         switch style {
@@ -402,7 +403,7 @@ struct CCSegmented<Value: Hashable>: View {
     static func inset(_ size: Size) -> CGFloat { size == .regular30 ? 3 : 2.5 }
 
     static func segmentLabel(_ title: String, active: Bool, size: Size) -> some View {
-        Text(title)
+        Text(LocalizedStringKey(title))
             .font(.system(size: size == .regular30 ? 11.5 : 12, weight: active ? .semibold : .medium))
             .lineLimit(1).truncationMode(.tail)
             .padding(.horizontal, size == .regular30 ? 6 : 12)

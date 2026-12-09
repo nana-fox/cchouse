@@ -37,7 +37,7 @@ if [ -n "$dmg" ]; then
   app="$mounted/cchouse.app"
 fi
 pin="$(python3 -I "$ROOT/scripts/release-acceptance.py" runtime-pin "$app")"
-python3 -I - "$app" "$work" "$pin" <<'PY'
+python3 -I - "$app" "$work" "$pin" "$ROOT/scripts/confirm-runtime.swift" <<'PY'
 import hashlib
 import json
 import os
@@ -59,6 +59,8 @@ def await_launch(home, name, check, timeout):
         env.pop("CCH_LAUNCHED_BY_CLI", None)
         process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
         try:
+            if name == "fresh":
+                subprocess.run(["swift", sys.argv[4], str(process.pid)], check=True, timeout=90)
             deadline = time.monotonic() + timeout
             while not check(log):
                 if name == "fresh":
