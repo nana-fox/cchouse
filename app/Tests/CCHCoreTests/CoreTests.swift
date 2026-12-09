@@ -76,16 +76,6 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(s.clipboardSync)
     }
 
-    func testFirstUseLegacyCompletionIsIgnored() throws {
-        let state = try JSONDecoder().decode(GlobalState.self, from: Data(#"{"first_use_completed":true,"interface_language":"en","clipboard_sync":false}"#.utf8))
-        XCTAssertEqual(state.interfaceLanguage, "en")
-        XCTAssertFalse(state.clipboardSync)
-        let data = try JSONEncoder().encode(state)
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertNil(object["first_use_completed"])
-        XCTAssertEqual(try JSONDecoder().decode(GlobalState.self, from: data), state)
-    }
-
     func testPaths() {
         let p = CCHPaths.resolve(environment: ["CCHOUSE_HOME": "/tmp/cch-x"])
         XCTAssertEqual(p.controlSocket.path, "/tmp/cch-x/run/control.sock")

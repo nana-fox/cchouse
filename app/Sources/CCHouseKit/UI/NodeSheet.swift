@@ -136,14 +136,8 @@ final class NodeWizard: ObservableObject {
     /// 新建 with 本机网络: no node at all.
     var createsWithoutNode: Bool { flavor == .new && netMode != .fixedNode }
 
-    /// Typed names keep their language; the unused default follows the interface language.
-    var suggestedName: String { resolvedName(typed: "") }
-    var displayName: String { resolvedName(typed: name) }
-
-    private func resolvedName(typed: String) -> String {
-        Self.displayName(typed: typed, existing: model.runtimes.map(\.config.displayName),
-                         defaultPrefix: model.words("账号", "Account"))
-    }
+    /// What the account is called in the app: the name as typed (any language), or 「账号 N」.
+    var displayName: String { Self.displayName(typed: name, existing: model.runtimes.map(\.config.displayName)) }
 
     /// The account's ID (directory name, `cch <id>`), derived from the display name — never typed.
     var accountID: AccountID? {
@@ -151,28 +145,25 @@ final class NodeWizard: ObservableObject {
         return AccountID.make(forDisplayName: displayName, taken: model.store.takenAccountIDs)
     }
 
-    nonisolated static func displayName(typed: String, existing: [String], defaultPrefix: String = "账号") -> String {
+    nonisolated static func displayName(typed: String, existing: [String]) -> String {
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty { return t }
         var n = existing.count + 1
-        while existing.contains(where: { $0.caseInsensitiveCompare("\(defaultPrefix) \(n)") == .orderedSame }) { n += 1 }
-        return "\(defaultPrefix) \(n)"
+        while existing.contains("账号 \(n)") { n += 1 }
+        return "账号 \(n)"
     }
 
     /// Shown as soon as the name is typed (not only after pressing 创建).
-    nonisolated static func nameError(typed: String, existing: [String], english: Bool = false) -> String? {
+    nonisolated static func nameError(typed: String, existing: [String]) -> String? {
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.count > 40 { return english ? "Use 40 characters or fewer." : "名称最多 40 个字" }
-        if !t.isEmpty, existing.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) {
-            return english ? "An account named “\(t)” already exists. Choose another name." : "已有同名账号「\(t)」，换一个名称吧"
-        }
+        if t.count > 40 { return "名称最多 40 个字" }
+        if !t.isEmpty, existing.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) { return "已有同名账号「\(t)」，换一个名称吧" }
         return nil
     }
 
     var nameError: String? {
         guard !isReplace else { return nil }
-        return Self.nameError(typed: name, existing: model.runtimes.map(\.config.displayName),
-                              english: model.interfaceLocale.language.languageCode?.identifier == "en")
+        return Self.nameError(typed: name, existing: model.runtimes.map(\.config.displayName))
     }
 
     var usesRelay: Bool { !trimmedFront.isEmpty }
@@ -384,10 +375,6 @@ struct NodeSheet: View {
         } footer: {
             page.footer
         }
-        .onChange(of: wizard.phase, initial: true) {
-            guard case .firstAccount? = wizard.model.sheet, case .ready = wizard.phase else { return }
-            wizard.model.sheet = nil
-        }
         .onDisappear { wizard.cancelCheck() }
     }
 }
@@ -398,12 +385,6 @@ struct NodeSheetPage {
     private var model: AppModel { wizard.model }
 
     var isBuilding: Bool { if case .building = wizard.phase { return true }; return false }
-
-    var nameField: some View {
-        CCFormField(model.words("名称", "Name")) {
-            CCTextField(text: $wizard.name, placeholder: wizard.suggestedName, error: wizard.nameError)
-        }
-    }
 
     @ViewBuilder var content: some View {
         switch wizard.phase {
@@ -418,7 +399,11 @@ struct NodeSheetPage {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                nameField
+                CCFormField("名称") {
+                    CCTextField(text: $wizard.name,
+                                placeholder: NodeWizard.displayName(typed: "", existing: model.runtimes.map(\.config.displayName)),
+                                error: wizard.nameError)
+                }
             }
             if !wizard.createsWithoutNode {
                 nodeFields
@@ -451,25 +436,23 @@ struct NodeSheetPage {
                 CCTextField(text: $wizard.exit, placeholder: "粘贴代理链接，或 IP:端口:用户名:密码", style: .mono,
                             dot: dotColor(for: wizard.exitClassification))
             } trailing: {
-                Group {
-                    if let title = wizard.spec.getNodeLinkTitle {
-                        Button {
-                            NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text(title)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
+                if let title = wizard.spec.getNodeLinkTitle {
+                    Button {
+                        NSWorkspace.shared.open(NodeSheetSpec.cloudNodesURL)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(title)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
                         }
-                        .buttonStyle(.ccLink)
-                        .help("在浏览器中打开 cchouse.app/cloud")
-                        .accessibilityLabel(title)
-                    } else {
-                        // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
-                        Color.clear.frame(width: 0, height: 22)
                     }
-                }.frame(height: 22)
+                    .buttonStyle(.ccLink)
+                    .help("在浏览器中打开 cchouse.app/cloud")
+                    .accessibilityLabel(title)
+                } else {
+                    // Keep the label row height steady (matching CCLinkButtonStyle's 22pt minHeight) so typing does not shift the sheet.
+                    Color.clear.frame(width: 0, height: 22)
+                }
             }
             if case .convert(let conversion) = wizard.exitClassification {
                 ProxyConversionBox(conversion: conversion) { wizard.exit = $0 }
@@ -586,14 +569,14 @@ struct NodeSheetPage {
                 .keyboardShortcut(.defaultAction)
         case .edit:
             Spacer()
-            Button(model.interfaceText(wizard.spec.checkTitle ?? "检测")) { wizard.runCheck() }
+            Button(wizard.spec.checkTitle ?? "检测") { wizard.runCheck() }
                 .buttonStyle(.ccPrimary)
                 .disabled(wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount))
                 .keyboardShortcut(.defaultAction)
         case .checking:
             Spacer()
             if let title = wizard.spec.secondaryTitle {
-                Button(model.interfaceText(title)) { wizard.returnToEdit() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+                Button(title) { wizard.returnToEdit() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
             }
         case .building:
             Spacer()
@@ -607,14 +590,14 @@ struct NodeSheetPage {
         case .passed:
             Spacer()
             if let title = wizard.spec.secondaryTitle {
-                Button(model.interfaceText(title)) { wizard.returnToEdit() }.buttonStyle(.cc)
+                Button(title) { wizard.returnToEdit() }.buttonStyle(.cc)
             }
             if let title = wizard.spec.applyTitle {
-                Button(model.interfaceText(title)) { wizard.apply() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+                Button(title) { wizard.apply() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
                     .disabled(!wizard.canApplyNodeBinding)
             }
         case .ready(let id):
-            Button(model.interfaceText(wizard.spec.readySecondaryTitle ?? "添加文件夹…")) {
+            Button(wizard.spec.readySecondaryTitle ?? "添加文件夹…") {
                 model.sheet = nil
                 guard let rt = model.runtime(id) else { return }
                 model.selectedID = id
@@ -623,7 +606,7 @@ struct NodeSheetPage {
             }
             .buttonStyle(.cc)
             Spacer()
-            Button(model.interfaceText(wizard.spec.readyPrimaryTitle ?? "完成")) {
+            Button(wizard.spec.readyPrimaryTitle ?? "完成") {
                 model.sheet = nil
                 if wizard.netMode != .offline, let rt = model.runtime(id) { model.loginInTerminal(rt) }
             }

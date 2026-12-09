@@ -105,22 +105,6 @@ final class BaseSetup: ObservableObject {
     }
     private var pauseFile: URL { store.paths.runDir.appendingPathComponent("base-paused") }
 
-    private func requirements(_ manifest: RuntimeManifest) -> (system: Bool, claude: Bool) {
-        let installed = claudeCache.installedVersion.flatMap(ReleaseVersion.init)
-        let pinned = ReleaseVersion(manifest.claudeCode.version)
-        return (store.baseInfo?.diskID != manifest.diskID,
-                installed.map { current in pinned.map { current < $0 } ?? true } ?? true)
-    }
-
-    func estimatedDownloadBytes() async -> UInt64? {
-        guard let manifest else { return nil }
-        let needed = requirements(manifest)
-        let paths = store.paths
-        return await Task.detached(priority: .utility) {
-            ComponentDownloader.estimatedDownloadBytes(manifest, in: paths, system: needed.system, claude: needed.claude)
-        }.value
-    }
-
     func start() {
         guard work == nil, !claudeCache.isWorking else { return }
         guard let inputs else {
@@ -128,7 +112,10 @@ final class BaseSetup: ObservableObject {
             return
         }
         let manifest = inputs.manifest
-        let (systemNeeded, claudeNeeded) = requirements(manifest)
+        let systemNeeded = store.baseInfo?.diskID != manifest.diskID
+        let installed = claudeCache.installedVersion.flatMap(ReleaseVersion.init)
+        let pinned = ReleaseVersion(manifest.claudeCode.version)
+        let claudeNeeded = installed.map { current in pinned.map { current < $0 } ?? true } ?? true
         let total: UInt64
         do {
             total = try inputs.total(system: systemNeeded, claude: claudeNeeded)

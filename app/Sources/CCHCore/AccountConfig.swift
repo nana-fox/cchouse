@@ -254,26 +254,10 @@ public enum SizeTier: String, Codable, Sendable, CaseIterable {
 }
 
 /// Global `state.json`.
-/// Only non-secret fields survive closing the setup assistant.
-public struct FirstEnvironmentDraft: Codable, Equatable, Sendable {
-    public var name: String
-    public var network: NetworkMode
-    public var restore: Bool
-    public var confirmed: Bool
-    public init(name: String, network: NetworkMode, restore: Bool, confirmed: Bool) {
-        self.name = name
-        self.network = network
-        self.restore = restore
-        self.confirmed = confirmed
-    }
-}
-
 public struct GlobalState: Codable, Equatable, Sendable {
     public var selectedAccount: AccountID?
     public var defaultTier: SizeTier
     public var clipboardSync: Bool
-    public var interfaceLanguage: String?
-    public var firstEnvironment: FirstEnvironmentDraft?
     public var windowFrame: String?
     /// Target of `cch claude` (M2a).
     public var defaultAccount: AccountID?
@@ -285,15 +269,12 @@ public struct GlobalState: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case interfaceLanguage = "interface_language", firstEnvironment = "first_environment"
         case selectedAccount = "selected_account", defaultTier = "default_tier"
         case clipboardSync = "clipboard_sync", windowFrame = "window_frame", defaultAccount = "default_account"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        interfaceLanguage = try? c.decodeIfPresent(String.self, forKey: .interfaceLanguage)
-        firstEnvironment = try? c.decodeIfPresent(FirstEnvironmentDraft.self, forKey: .firstEnvironment)
         selectedAccount = try? c.decodeIfPresent(AccountID.self, forKey: .selectedAccount)
         defaultTier = (try? c.decodeIfPresent(SizeTier.self, forKey: .defaultTier)) ?? .light
         clipboardSync = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardSync)) ?? true

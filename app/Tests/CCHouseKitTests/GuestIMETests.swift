@@ -504,8 +504,7 @@ final class GuestDisplayViewIMETests: XCTestCase {
             return NSEvent(cgEvent: cg)!
         }
         let restore = key(15, [.maskCommand, .maskShift])
-        // AppKit versions differ in whether the shifted characters field is already uppercase.
-        XCTAssertEqual(restore.characters?.lowercased(), "r")
+        XCTAssertEqual(restore.characters, "r")
         XCTAssertEqual(restore.charactersIgnoringModifiers, "R")
         for (code, flags) in [(CGKeyCode(18), CGEventFlags.maskCommand), (20, .maskCommand), (15, [.maskCommand, .maskShift])] {
             h.view.keyDown(with: key(code, flags))

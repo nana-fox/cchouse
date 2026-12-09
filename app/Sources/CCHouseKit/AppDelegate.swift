@@ -99,19 +99,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if Self.isDevBuild() { NSApp.dockTile.badgeLabel = "DEV" }
         buildWindow()
         buildStatusItem()
-        model.$global.map(\.interfaceLanguage).removeDuplicates().dropFirst()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                NSApp.mainMenu = self.buildMainMenu()
-            }.store(in: &cancellables)
         model.anyChange
             .throttle(for: .milliseconds(200), scheduler: RunLoop.main, latest: true)
-            .sink { [weak self] in
-                guard let self else { return }
-                self.refreshStatusItem()
-                self.window?.titleVisibility = .hidden
-            }
+            .sink { [weak self] in self?.refreshStatusItem() }
             .store(in: &cancellables)
         refreshStatusItem()
         if Self.showsWindowAtLaunch(environment: environment) { showMainWindow() }
@@ -225,7 +215,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = "cchouse"
-        w.titleVisibility = .hidden
         w.toolbarStyle = .unified
         w.titlebarSeparatorStyle = .none
         w.isReleasedWhenClosed = false
@@ -254,6 +243,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let w = window else { return }
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // A menu action can present its own sheet immediately after showing the window.
+        DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
         #if DEBUG
         if model.isUIPreviewMode && ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak w] in
@@ -266,19 +257,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     #if DEBUG
     private static func openPreviewMoreMenu(in window: NSWindow) {
-        guard let content = window.contentView else { return }
-        _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
-                          with: true as NSNumber, with: "AXEnhancedUserInterface")
-        var pending: [AnyObject] = [content]
-        var seen = Set<ObjectIdentifier>()
-        while let node = pending.popLast() {
-            guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
-            if node.accessibilityIdentifier?() == "workspace.more",
-               node.accessibilityPerformPress?() == true { return }
-            pending += (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
+        guard let items = window.toolbar?.items else { return }
+        for item in items.reversed() {
+            if let menu = item.menuFormRepresentation?.submenu, let view = item.view {
+                NSApp.activate(ignoringOtherApps: true)
+                let pt = NSPoint(x: 0, y: view.isFlipped ? view.bounds.maxY + 4 : -4)
+                menu.popUp(positioning: nil, at: pt, in: view)
+                return
+            }
         }
     }
-
     #endif
 
     public func windowWillClose(_ notification: Notification) {
@@ -296,36 +284,36 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let main = NSMenu()
 
         let appItem = NSMenuItem()
-        let app = NSMenu(title: model.interfaceText("cchouse"))
-        app.addItem(withTitle: model.interfaceText("关于 cchouse"), action: #selector(about), keyEquivalent: "").target = self
-        app.addItem(withTitle: model.interfaceText("检查更新…"), action: #selector(checkUpdates), keyEquivalent: "").target = self
+        let app = NSMenu(title: "cchouse")
+        app.addItem(withTitle: "关于 cchouse", action: #selector(about), keyEquivalent: "").target = self
+        app.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: model.interfaceText("偏好设置…"), action: #selector(preferences), keyEquivalent: ",").target = self
+        app.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: model.interfaceText("隐藏 cchouse"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "隐藏 cchouse", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(.separator())
-        app.addItem(withTitle: model.interfaceText("退出 cchouse"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = app
         main.addItem(appItem)
 
         // Text fields and the SwiftTerm terminal rely on the responder-chain edit actions.
         let editItem = NSMenuItem()
-        let edit = NSMenu(title: model.interfaceText("编辑"))
-        edit.addItem(withTitle: model.interfaceText("撤销"), action: Selector(("undo:")), keyEquivalent: "z")
-        edit.addItem(withTitle: model.interfaceText("重做"), action: Selector(("redo:")), keyEquivalent: "Z")
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: model.interfaceText("剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: model.interfaceText("拷贝"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: model.interfaceText("粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: model.interfaceText("全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = edit
         main.addItem(editItem)
 
         // 视图: the workspace tabs, ⌘1 概览 / ⌘2 浏览器 / ⌘3 终端.
         let viewItem = NSMenuItem()
-        let view = NSMenu(title: model.interfaceText("视图"))
+        let view = NSMenu(title: "视图")
         for tab in AppModel.Tab.allCases {
-            let item = view.addItem(withTitle: model.interfaceText(tab.title), action: #selector(selectTab(_:)), keyEquivalent: tab.keyEquivalent)
+            let item = view.addItem(withTitle: tab.title, action: #selector(selectTab(_:)), keyEquivalent: tab.keyEquivalent)
             item.target = self
             item.representedObject = tab.rawValue
         }
@@ -333,28 +321,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         main.addItem(viewItem)
 
         let acctItem = NSMenuItem()
-        let acct = NSMenu(title: model.interfaceText("账号"))
-        acct.addItem(withTitle: model.interfaceText("新建账号…"), action: #selector(newAccount), keyEquivalent: "n").target = self
-        let restore = acct.addItem(withTitle: model.interfaceText("从备份恢复账号…"), action: #selector(restoreBackup), keyEquivalent: "r")
+        let acct = NSMenu(title: "账号")
+        acct.addItem(withTitle: "新建账号…", action: #selector(newAccount), keyEquivalent: "n").target = self
+        let restore = acct.addItem(withTitle: "从备份恢复账号…", action: #selector(restoreBackup), keyEquivalent: "r")
         restore.target = self
         restore.keyEquivalentModifierMask = [.command, .shift]
         acctItem.submenu = acct
         main.addItem(acctItem)
 
         let winItem = NSMenuItem()
-        let win = NSMenu(title: model.interfaceText("窗口"))
-        win.addItem(withTitle: model.interfaceText("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        win.addItem(withTitle: model.interfaceText("cchouse 主窗口"), action: #selector(showMain), keyEquivalent: "0").target = self
+        let win = NSMenu(title: "窗口")
+        win.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        win.addItem(withTitle: "cchouse 主窗口", action: #selector(showMain), keyEquivalent: "0").target = self
         winItem.submenu = win
         main.addItem(winItem)
         NSApp.windowsMenu = win
 
         let helpItem = NSMenuItem()
-        let help = NSMenu(title: model.interfaceText("帮助"))
-        help.addItem(withTitle: model.interfaceText("cchouse 使用说明"), action: #selector(openGuide), keyEquivalent: "").target = self
-        help.addItem(withTitle: model.interfaceText("报告问题…"), action: #selector(reportIssue), keyEquivalent: "").target = self
+        let help = NSMenu(title: "帮助")
+        help.addItem(withTitle: "cchouse 使用说明", action: #selector(openGuide), keyEquivalent: "").target = self
+        help.addItem(withTitle: "报告问题…", action: #selector(reportIssue), keyEquivalent: "").target = self
         help.addItem(.separator())
-        help.addItem(withTitle: model.interfaceText("导出诊断包…"), action: #selector(exportDiagnostics), keyEquivalent: "").target = self
+        help.addItem(withTitle: "导出诊断包…", action: #selector(exportDiagnostics), keyEquivalent: "").target = self
         helpItem.submenu = help
         main.addItem(helpItem)
         NSApp.helpMenu = help

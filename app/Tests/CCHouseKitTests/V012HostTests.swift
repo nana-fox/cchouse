@@ -20,8 +20,6 @@ final class V012HostTests: XCTestCase {
         XCTAssertEqual(NodeWizard.displayName(typed: "  ", existing: []), "账号 1")
         XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["work", "账号 2"]), "账号 3")
         XCTAssertEqual(NodeWizard.displayName(typed: " 工作号 ", existing: []), "工作号")
-        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: [], defaultPrefix: "Account"), "Account 1")
-        XCTAssertEqual(NodeWizard.displayName(typed: "", existing: ["account 2"], defaultPrefix: "Account"), "Account 3")
     }
 
     func testNameErrorsShowBeforeCreate() {
@@ -29,8 +27,6 @@ final class V012HostTests: XCTestCase {
         XCTAssertNil(NodeWizard.nameError(typed: "个人号", existing: ["工作号"]))
         XCTAssertEqual(NodeWizard.nameError(typed: " 工作号", existing: ["工作号"]), "已有同名账号「工作号」，换一个名称吧")
         XCTAssertNotNil(NodeWizard.nameError(typed: "WORK", existing: ["work"]))
-        XCTAssertEqual(NodeWizard.nameError(typed: "Work", existing: ["Work"], english: true),
-                       "An account named “Work” already exists. Choose another name.")
         XCTAssertNotNil(NodeWizard.nameError(typed: String(repeating: "长", count: 41), existing: []))
         XCTAssertNil(NodeWizard.nameError(typed: String(repeating: "长", count: 40), existing: []))
     }
