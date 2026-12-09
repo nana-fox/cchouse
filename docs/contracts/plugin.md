@@ -54,7 +54,7 @@ Phase 1 不修改宿主机 `~/.claude/settings.json`，不提供无端口 CLI �
 | `arch` | string | 是 | 恰为 `linux-arm64` |
 | `entry` | string | 是 | 制品内相对路径，按 §4.4 的组件规则逐组件校验，原始字节须与归档中某个普通文件条目的路径完全一致（不经大小写或 Unicode 折叠匹配），该条目归档模式为 `0755` |
 | `args` | [string] | 否 | ≤ 32 项，每项 ≤ 256 UTF-8 字节，禁止 NUL。按字面传入，**不做任何模板、变量或 shell 展开** |
-| `listen.port` | integer | 是 | 客机内 TCP 端口，`1024..=65535`，排除 `22` 与 `cch-guestd` 保留端口集（§3.6） |
+| `listen.port` | integer | 是 | 客机内 TCP 端口，`1024..=65535`，排除 `22` 与 `cch-guestd` 保留端口集（§3.6）。该端口由 supervisor 绑定并以 fd 3 交给扩展（§3.7），扩展不得自行 `bind` |
 | `health.path` | string | 是 | 满足 §5.5 的路径规则，≤ 128 字节，不含查询串 |
 | `health.interval_ms` | integer | 否 | `1000..=60000`，缺省 `5000` |
 | `http.methods` | [string] | 是 | 非空子集，取自 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`，不重复 |
@@ -103,6 +103,9 @@ Phase 1 不修改宿主机 `~/.claude/settings.json`，不提供无端口 CLI �
 | `CCH_PLUGIN_ID` | 清单 `id` |
 | `CCH_PLUGIN_PORT` | 清单 `listen.port` |
 | `CCH_PLUGIN_DATA` | 同 `HOME` |
+| `LISTEN_FDS` | `1`（fd 3 为 supervisor 持有的监听 socket，§3.7） |
+| `LISTEN_FDNAMES` | `http` |
+| `LISTEN_PID` | 扩展主进程 PID（子进程在第 8 步前以 `getpid()` 填入） |
 
 扩展的登录态由扩展自行保存在 `CCH_PLUGIN_DATA`，不得读取 `/home/claude/.claude` 或宿主任何文件。
 
@@ -132,7 +135,8 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 - `cch-guestd` 启动后、创建任何子进程之前，把自身 PID 写入 `daemon/cgroup.procs`，再在委派根启用控制器。没有委派时保持现状（无会话叶子、无扩展），`cgroup_reap` 与 `plugin_host` 都不报告。
 - 委派根或 `plugins/` 启用控制器失败只影响 `plugin_host`。会话叶子改建在 `sessions/` 下，`cgroup_reap` 自检照旧进行。
-- 启动清扫：先回收旧布局中直接位于委派根下的 `cch-session-*` 叶子（旧版 guestd 遗留），再回收 `sessions/` 与 `plugins/` 下的全部叶子。`plugins/` 下的叶子都属于已失效的 guestd 实例，一律 `cgroup.kill` 后 `rmdir`。
+- 启动清扫：先回收旧布局中直接位于委派根下的 `cch-session-*` 叶子（旧版 guestd 遗留）与 `sessions/` 下的叶子，语义同现行会话回收。
+- **扩展清扫（限时、只降级扩展）**：`plugins/` 下的叶子都属于已失效的 guestd 实例，在后台对每个叶子 `cgroup.kill`、轮询 `cgroup.events` 的 `populated 0` 后 `rmdir`。单叶子硬截止 2 秒，全部叶子合计硬截止 3 秒，按单调钟计时。超过截止仍有残留叶子时：保留该叶子（不重命名、不迁移进程），记录 `plugin_residual` 诊断，本次 guestd 生命周期内**不报告 `plugin_host`**，`ping` 的 `plugin_residual` 为 `true`（§5.1）。扩展清扫与探针都不阻塞 `ping`、`1024` 控制通道、`1025`/`1026` 或会话准入；这些通道在会话清扫完成后即照常开放（[guest-vsock](guest-vsock.md#22-两阶段共享代次栅栏) 的独立降级保证）。
 
 ### 3.3 启动器
 
@@ -140,7 +144,10 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 - 扩展叶子目录 fd（`O_DIRECTORY | O_CLOEXEC`），叶子的 `memory.max`、`cpu.max`、`pids.max` 已写入并回读一致；
 - 已核验的执行文件 fd（§4.6，`O_RDONLY | O_CLOEXEC`）与数据目录 fd（`O_DIRECTORY | O_CLOEXEC`）；
-- 启动状态管道（`O_CLOEXEC`，写端交给子进程）。
+- 启动状态管道（`O_CLOEXEC`，写端交给子进程）；
+- 该实例的监听 socket（§3.7，`O_CLOEXEC`）。
+
+以上 fd 编号均 ≥ 4（以 `F_DUPFD_CLOEXEC` 4 取得），避免与第 3 步的目标编号冲突。
 
 **原子入组**：以 `clone3(CLONE_INTO_CGROUP)` 携带叶子目录 fd 创建子进程，子进程从诞生起就在叶子内。内核不支持 `CLONE_INTO_CGROUP` 时 `plugin_host` 不报告，不退回到 `fork` 后写入 `cgroup.procs`。
 
@@ -148,7 +155,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 1. 新建挂载命名空间，递归设为私有传播，按 §3.5 完成遮蔽并读取 `/proc/self/mountinfo` 核验。
 2. `fchdir` 到数据目录 fd。
-3. 关闭 fd：保留 0（`/dev/null`）、1 和 2（supervisor 的有界日志管道）、状态管道写端和执行文件 fd，其余全部关闭。保留的两个 fd 都带 `O_CLOEXEC`，`execveat` 成功时自动关闭。
+3. 把监听 socket `dup2` 到 fd 3（不带 `O_CLOEXEC`）。关闭 fd：保留 0（`/dev/null`）、1 和 2（supervisor 的有界日志管道）、3（监听 socket）、状态管道写端和执行文件 fd，其余全部关闭。状态管道与执行文件 fd 带 `O_CLOEXEC`，`execveat` 成功时自动关闭。探针（§3.4）没有监听 socket，不设 fd 3 与 `LISTEN_*`。
 4. 仍为 root 时，用 `PR_CAPBSET_DROP` 逐项清空 bounding set，清空 ambient 集，并确认 `PR_SET_KEEPCAPS` 为 0。
 5. `setgroups(0, NULL)`、`setresgid`、`setresuid` 降为专属 UID/GID。
 6. 复核：`getresuid`/`getresgid` 三项都等于目标 ID，`getgroups` 为空，`capget` 的 effective/permitted/inheritable 为空，所有能力的 `PR_CAP_AMBIENT_IS_SET` 与 `PR_CAPBSET_READ` 均为 0。
@@ -161,7 +168,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 ### 3.4 `plugin_host` 能力探针
 
-`cch-guestd` 启动后在后台执行一次 `plugin_host` 探针，全部通过才在 `ping.capabilities` 报告 `plugin_host`。探针完成前不报告该能力，此时收到的 `plugin_sync` 最多等待探针截止时间后再处理。
+`cch-guestd` 在扩展清扫（§3.2）成功后于后台执行一次 `plugin_host` 探针，全部通过才在 `ping.capabilities` 报告 `plugin_host`。清扫有残留时不执行探针。清扫与探针完成前不报告该能力，此时收到的 `plugin_sync` 最多等待 6 秒（清扫 3 秒 + 探针 3 秒），之后按结果处理：未通过则所有启用项返回 `unsupported`。
 
 探针**走与真实扩展相同的启动器**，只是用户换为 `nobody`，执行文件换为客机基础镜像的 `/bin/sh`（`-c 'setsid -f /bin/sleep 30; exec /bin/sleep 30'`），叶子为 `plugins/probe-<guestd_boot_id>`：
 
@@ -194,8 +201,8 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 - 遮蔽方式：在路径上挂载 `tmpfs`（`ro,nosuid,nodev,noexec,mode=0000`，属主 root）。不存在的路径（除 `/Users`、`/Volumes` 外）跳过。宿主新增的其他 VirtioFS 设备须同步加入此表，默认遮蔽。
 - 核验：遮蔽后读取 `/proc/self/mountinfo`，要求所有挂载项都没有 `shared:` 或 `master:` 传播标记，且表中每个存在的遮蔽路径最上层挂载为上述 `tmpfs`。核验失败返回 `mask_failed`。
-- 验收判据统一为：以专属 UID 对遮蔽路径执行 `opendir`、`open` 或访问其下任意子路径都得到 `EACCES`。L2 须在三个时机实测：稳定运行时、共享代次栅栏与同路径绑定对账进行中及完成后、在线导出挂载传输共享期间。
-- 在线导出另有停净要求（§7.5）。遮蔽是纵深防御，停净回执是导出的准入依据。
+- 验收判据统一为：以专属 UID 对遮蔽路径执行 `opendir`、`open` 或访问其下任意子路径都得到 `EACCES`。L2 以真实扩展在两个时机实测：稳定运行时、共享代次栅栏与同路径绑定对账进行中及完成后。
+- 在线导出期间不存在运行中的扩展（§7.5 启动禁令），因此「传输共享已挂载时的遮蔽」由**隔离探针**验证：测试夹具在宿主命名空间挂载一个代替 `__cchouse_transfer__` 的目录，再经同一启动器以专属 UID 启动测试进程，断言 `EACCES`。真实在线导出另行验证全程无扩展实例（§10）。两项互不替代：遮蔽是纵深防御，停净证明与启动禁令是导出的准入依据。
 
 **单向隔离声明**：客机 `claude` 用户具有 `sudo` 权限，因此扩展对 `claude` 用户不保密。本隔离只保证扩展读不到 `claude` 用户的数据与共享项目，前提是客机 root 未被扩展以外的因素攻破。用户文档必须如实写明这一点。
 
@@ -203,32 +210,35 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 - `listen.port` 限 `1024..=65535`，排除 `22` 与 `cch-guestd` 保留端口集。保留端口集为常量（Phase 1 为 `{22}` 加 `cch-guestd` 自身任何 TCP 监听端口，当前无 TCP 监听），新增客机内置 TCP 服务须同步更新本节。
 - 同一账号内启用扩展的 `listen.port` 互不相同。`plugin_sync` 中两个启用项端口冲突时，按 `id` 字典序后者返回 `port_conflict`，不重绑、不抢占。
-- 扩展只能在 `127.0.0.1` 监听。在 `0.0.0.0`、`::` 或其他地址监听视为 `endpoint_unverified`。
+- 扩展不自行监听：端口由 supervisor 绑定在 `127.0.0.1`（§3.7）。扩展专属 UID 持有的任何 TCP `LISTEN` socket（任意地址、任意端口）都视为 `endpoint_unverified`。
 
 ### 3.7 运行实例与端点身份
 
-supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 字节随机数的 32 位小写十六进制）、`guestd_boot_id`、`sync_generation`、`plugin_id`、叶子目录 fd、主进程 pidfd，以及**已核验的监听 socket inode 集合**。
+supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 字节随机数的 32 位小写十六进制）、`guestd_boot_id`、`started_generation`（使该实例启动的同步代次）、`plugin_id`、叶子目录 fd、主进程 pidfd、**supervisor 持有的监听 socket**、连接表与撤销标记。同一扩展的启动、拨号登记、拨号完成、撤销与状态事件都在该扩展的**串行域**（supervisor 内按 `plugin_id` 划分的单一任务队列）中执行。
 
-**监听核验**：读取 `/proc/net/tcp` 与 `/proc/net/tcp6` 中本端口的全部 `LISTEN` 项，要求：至少一项、全部绑定 `127.0.0.1`、每项 inode 都出现在实例叶子 `cgroup.procs` 中某个进程的 `/proc/<pid>/fd`（`socket:[inode]`）里。核验通过后把 inode 集合记入实例。
+**端点归属（supervisor 持有监听，冻结）**：
+
+- 启动前，supervisor 以 root 在自身网络命名空间创建 TCP socket，**不设** `SO_REUSEPORT`，`bind` 到 `127.0.0.1:<listen.port>` 并 `listen`，作为 fd 3 交给扩展（§2.3、§3.3 第 3 步）。supervisor 在实例存续期间一直持有该 socket 的另一个 fd 引用。
+- 内核保证：该 socket 处于 `LISTEN` 期间，任何其他 socket 都不能绑定 `127.0.0.1:<listen.port>` 或通配地址同端口（未设 `SO_REUSEPORT` 时 `bind` 返回 `EADDRINUSE`），且 supervisor 持有引用时该 socket 不会因扩展关闭 fd 3 而释放。因此 supervisor 对 `127.0.0.1:<listen.port>` 的 `connect` 只能排入本实例的监听队列，由扩展通过 fd 3 `accept`，不再依赖 `/proc/net/tcp` 快照比对。
+- 监听 socket 由 supervisor 创建，`/proc/net/tcp` 中其属主 UID 为 root。启动后与每次健康检查时扫描 `/proc/net/tcp` 与 `/proc/net/tcp6`，存在属主为扩展专属 UID 的 `LISTEN` 项即停止实例并报 `endpoint_unverified`。
+- 端口被占用（`bind` 返回 `EADDRINUSE`）时不启动，报 `endpoint_unverified`。
 
 **拨号**（健康检查与 `1028` 转发共用同一例程）：
 
-1. 确认实例仍是该扩展的当前实例，且未进入撤销。
-2. 读取本端口 `LISTEN` 项，inode 集合须等于实例记录。
-3. 非阻塞 `connect` 到 `127.0.0.1:<listen.port>`，限时 2 秒。
-4. 再次读取 `LISTEN` 项，inode 集合仍须等于实例记录，且实例仍为当前、未撤销。
+1. **登记在途**（串行域内）：确认实例仍为当前实例且未撤销，创建非阻塞上游 socket，把它与对应的 `1028` fd（健康检查无此 fd）以 `dialing` 状态登记到实例连接表。之后撤销会关闭这些 fd。
+2. 在串行域外非阻塞 `connect` 到 `127.0.0.1:<listen.port>`，限时 2 秒。
+3. **转正**（串行域内）：确认连接表项仍在、实例仍为当前且未撤销、实例的监听 socket 仍为启动时那一个；全部成立才把表项改为 `established` 并开始转发。否则关闭两端 fd，`1028` 回复 `stale_instance` 或 `endpoint_unverified`。
+4. 任一步失败都从连接表移除并关闭该项的全部 fd。
 
-连接成功期间监听 socket 不能被关闭后又复活为同一 inode，也不允许其他 UID 绑定同一 `127.0.0.1` 端口（`SO_REUSEPORT` 只对同一有效 UID 生效），所以前后两次核验相同即可证明连接排入了本实例的监听队列。任一步失败即关闭已建连接并报 `endpoint_unverified`。
-
-**入册**：拨号成功的上游 fd 与对应的 `1028` fd 在同一步登记到实例的连接表。实例撤销时依次：标记撤销（此后拨号第 1、4 步失败）→ 对连接表中全部 fd 执行 `shutdown(SHUT_RDWR)` 并关闭 → 停止进程树（§3.8）→ 发出 `plugin_state`。新实例在旧实例的连接全部关闭之前不得进入 `running`。
+**撤销与关闭回执**：实例撤销在串行域内依次执行：标记撤销（此后第 1、3 步失败）→ 对连接表中全部 `dialing` 与 `established` 项执行 `shutdown(SHUT_RDWR)` 并关闭 → 停止进程树（§3.8）→ 关闭 supervisor 持有的监听 socket → `rmdir` 叶子 → 发出 `plugin_state`（`state:"stopped"`，附旧 `instance_id`）。该事件即旧实例的**关闭回执**：发出时连接表为空、端口已释放、叶子已删除。新实例只能在关闭回执之后创建新的监听 socket，旧监听队列中未被 `accept` 的连接随旧 socket 关闭而被复位。
 
 ### 3.8 生命周期与健康
 
 - 运行状态：`starting`、`running`、`stopped`、`failed(code)`。`stopping` 只在客机内部使用，不对外报告。
-- `running` 要求：主进程存活、监听核验通过、经拨号例程发出的 `GET <health.path>` 在 2 秒内返回 `2xx`。
+- `running` 要求：主进程存活、扩展专属 UID 无 `LISTEN` socket（§3.7）、经拨号例程发出的 `GET <health.path>` 在 2 秒内返回 `2xx`。
 - 健康检查按 `health.interval_ms` 执行，每次都走拨号例程；连续 3 次失败转 `failed(unhealthy)` 并停止实例。崩溃或不健康后按 1、2、4、8、16 秒退避重启，每次重启生成新的 `instance_id`；5 次后保持 `failed`，直到下一次 `plugin_sync` 改变该项。
-- 停止流程：撤销实例（§3.7）→ 向叶子发 `SIGTERM` → 3 秒后 `cgroup.kill` → 确认 `cgroup.procs` 为空并 `rmdir` 叶子，挂载命名空间随进程退出释放。全程上限 5 秒，超时报告 `failed(stop_timeout)`，叶子留给重试或下次启动清扫。只有叶子已删除才报告 `stopped`。
-- `cch-guestd` 重启即全部实例失效：新进程启动清扫（§3.2）完成前不接受 `ping`。
+- 停止流程：撤销实例（§3.7）→ 向叶子发 `SIGTERM` → 3 秒后 `cgroup.kill` → 确认 `cgroup.procs` 为空 → 关闭监听 socket → `rmdir` 叶子，挂载命名空间随进程退出释放。全程上限 5 秒，超时报告 `failed(stop_timeout)`，叶子留给后续同步重试停止或下次启动清扫。只有叶子已删除才报告 `stopped`。
+- `cch-guestd` 重启即全部实例失效：旧叶子由新进程的扩展清扫（§3.2）在截止时间内回收。`ping` 不等待扩展清扫；清扫有残留时 `plugin_residual: true`，宿主据此不能把旧实例视为已停（§5.1 停净证明），需要停净的操作退回到停机路径。
 
 ## 4. 供应链：官方离线签名索引与安全装载
 
@@ -270,7 +280,11 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 - `plugins/index-state.json`（`0600` 原子写）为 `{"version":1,"serial":N,"payload_sha256":"…","issued_at":"…"}`。读取时拒绝未知字段，要求普通文件、属主为当前用户、权限 `0600`、各字段合法。
 - **比较并提交**：验签和时效检查通过后，在全局扩展库锁（§7.1）内读取高水位、比较、原子写入新值，然后释放锁，再把索引交给界面。接受条件：`serial > 已存 serial`，或 `serial == 已存 serial` 且 `payload_sha256` 相同。否则报 `index_rollback`。
 - 状态文件缺失（`ENOENT`）视为 `serial = 0`。存在但损坏（解析失败、字段非法、类型或权限不符）时报 `index_state_corrupt`：保留原件，拒绝显示官方列表，拒绝官方安装，不自动重置。
-- **列表与安装的边界**：弹窗记住所展示列表的 `(serial, payload_sha256, expires_at)`。用户点「安装」时，在库锁内重新读取高水位，须仍等于该 `(serial, payload_sha256)` 且当前时间未超过 `expires_at`，否则提示「扩展列表已更新」并重新拉取，不安装。
+- **列表与安装的边界（线性化点）**：弹窗记住所展示列表的 `(serial, payload_sha256, expires_at)`。官方安装在**同一次**库锁持有内完成「核对 → 下载 → 校验 → 解包 → 发布 → 登记」（§4.4、§7.2），期间不释放锁；索引比较提交同样需要库锁，因此安装持锁期间高水位不可能被推进。锁内两次核对：
+  1. 取得库锁后立即重新读取高水位，须仍等于该 `(serial, payload_sha256)` 且当前时间未超过 `expires_at`；
+  2. `renameat` 发布之前再次检查当前时间未超过 `expires_at`。这一次检查是安装授权的**线性化点**。
+
+  任一项不成立即中止：提示「扩展列表已更新」或「扩展列表已过期」并重新拉取，丢弃 staging 与校验中的文件，保留 `.part` 供续传，不发布、不改 `library.json`。下载总时限 10 分钟，超时同样中止。安装持锁期间，新的索引拉取在提交阶段等待库锁，界面显示「正在安装…」。
 - 本地 `cch plugin add` 与签名索引无关，不读取、不推进也不覆盖高水位。
 
 ### 4.4 下载与安全解包
@@ -278,9 +292,9 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 **下载**：
 
 - 制品 URL 的重定向至多 3 跳，每一跳都须满足 §4.2 的 URL 约束。下载体超过索引 `size` 立即中止。
-- 下载写入 `plugins/part/<sha256>.part`（`0600`），可断点续传。只有持有库锁的安装任务写该文件。
+- 下载写入 `plugins/part/<sha256>.part`（`0600`），可断点续传。只有持有库锁的安装任务写该文件。下载、校验、解包与发布处于同一次库锁持有内（§4.3）。
 
-**校验到解包**（全程持有库锁）：
+**校验到解包**：
 
 1. 把 `.part` 原子改名为私有名 `plugins/part/<sha256>.verify-<uuid>`，此后没有任何路径会写入它。
 2. 以 `O_RDONLY | O_NOFOLLOW` 打开，`fstat` 须为普通文件、属主为当前用户、`st_nlink == 1`。在**同一个 fd** 上校验长度与 SHA-256，随后 `lseek` 到 0 从同一 fd 解压，期间不再按路径打开。
@@ -303,10 +317,46 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 **清单与树摘要**：
 
 1. 读取顶层 `plugin.json` 并按 §2.2 校验，`entry` 存在且为归档模式 `0755` 的普通文件。官方制品的 `id`、`version` 须与签名索引条目一致；本地 `add` 只按清单自身校验。
-2. 计算**树摘要** `tree_sha256`：对每个条目按原始路径字节序排序，逐项拼接 `<类型 f|d> 0x00 <路径> 0x00 <发布模式八进制> 0x00 <文件长度十进制> 0x00 <文件内容 SHA-256 十六进制或空> 0x0A`，对整个串求 SHA-256。发布模式为文件 `0444`、`entry` `0555`、目录 `0555`。
-3. 按发布模式设置权限，逐文件 `fsync`，以 `renameat` 原子发布为 `plugins/sha256/<sha256>/`，其中 `<sha256>` 为归档摘要。
+2. 计算**树摘要** `tree_sha256`（下方冻结定义）。
+3. 按发布模式设置权限，逐文件 `fsync`，再次检查 `expires_at`（§4.3 线性化点），以 `renameat` 原子发布为 `plugins/sha256/<sha256>/`，其中 `<sha256>` 为归档摘要。
 4. 目标目录已存在时，按同一规则重新计算其树摘要，须等于本次结果，且根目录及所有成员的类型、模式、属主一致，否则拒装并保留原件。
 5. 原子更新 `library.json`，记录 `sha256`（归档摘要）、`tree_sha256`、`entry` 与 `source`。`tree_sha256` 只存于宿主私有的 `library.json`，不写入共享目录。
+
+**树摘要 `tree_sha256` 逐字节定义（冻结，宿主 Swift 与客机 Rust 共用）**：
+
+1. **节点集合**：制品根目录本身**不**入串。每个文件条目、每个显式目录条目，以及每个条目路径的每级真前缀（隐式父目录）各成为一个节点。同一路径的显式目录与隐式目录合并为一个 `d` 节点。空目录只能以显式目录条目出现，同样是一个 `d` 节点。宿主从内存树（§4.4 APFS 防护）计算，客机从本地副本的实际目录树计算，两者节点集合定义相同。
+2. **路径**：相对制品根的原始 UTF-8 字节，组件以单个 `/`（`0x2F`）连接，无前导 `/`、无尾随 `/`、无 `./`。
+3. **排序**：按路径原始字节做无符号逐字节字典序（等价于 `memcmp`，短者为前缀时短者在前）。不按组件分组，不做大小写或 Unicode 折叠。
+4. **记录**：每个节点一条，五个字段以单个 `0x00` 分隔，以单个 `0x0A` 结束：
+   - 类型：ASCII `f`（文件）或 `d`（目录）；
+   - 路径（第 2 条）；
+   - 发布模式：恰 4 位 ASCII 八进制，含前导 `0`。文件为 `0444`，`entry` 为 `0555`，目录为 `0555`；
+   - 长度：文件为内容字节数的 ASCII 十进制，无前导零（空文件为 `0`）；目录恒为 `0`；
+   - 内容摘要：文件为内容 SHA-256 的 64 位小写十六进制；目录为空串（因此目录记录在 `0x00` 之后直接是 `0x0A`）。
+5. `tree_sha256` 为全部记录按序拼接后的字节串的 SHA-256，64 位小写十六进制。空串不会出现（至少含 `plugin.json`）。
+
+**共同测试向量**（PR-1 与 PR-2 的 L0 都须逐字节复现）：
+
+| 路径 | 类型 | 内容（字节，C 转义） | 发布模式 |
+|---|---|---|---|
+| `plugin.json` | 文件 | `{"schema":0}\n`（13 字节） | `0444` |
+| `bin/hello-http` | 文件（`entry`，`bin` 为隐式目录） | `hello-http\n`（11 字节） | `0555` |
+| `share/doc/readme.txt` | 文件（`share`、`share/doc` 为隐式目录） | `hi\n`（3 字节） | `0444` |
+| `share/empty` | 显式空目录 | — | `0555` |
+
+序列化后的记录依次为（`<NUL>` 表示单字节 `0x00`，`<LF>` 表示单字节 `0x0A`，其余为 ASCII 原文）：
+
+```text
+d<NUL>bin<NUL>0555<NUL>0<NUL><LF>
+f<NUL>bin/hello-http<NUL>0555<NUL>11<NUL>8209dd76e1471feef93af098db0edeca7c53cc6d750dddc8ea6e0e1921165135<LF>
+f<NUL>plugin.json<NUL>0444<NUL>13<NUL>2136eb4010fed49f90265460ddc26eb8f61dcba7356ef97f4d7c0bcee9284806<LF>
+d<NUL>share<NUL>0555<NUL>0<NUL><LF>
+d<NUL>share/doc<NUL>0555<NUL>0<NUL><LF>
+f<NUL>share/doc/readme.txt<NUL>0444<NUL>3<NUL>98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4<LF>
+d<NUL>share/empty<NUL>0555<NUL>0<NUL><LF>
+```
+
+总长 344 字节，期望 `tree_sha256 = b700151011400134bc56da6b9c06aa57e5f2008ef65266d8132529fc5ec3fd3b`。该向量只检验摘要算法，不是合法可安装制品（其 `plugin.json` 不满足 §2.2）。
 
 信任链：签名索引的 `sha256` → 宿主对同一 fd 校验归档 → 宿主安全解包得出 `tree_sha256` → `plugin_sync` 下发 → 客机复制后独立重算（§4.6）。本地 `add` 的信任起点是用户提供的包，其余环节相同。
 
@@ -319,12 +369,17 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 ### 4.6 客机本地核验存储（客机侧）
 
-- `cch-guestd` 以 root 挂载 tag `cchplugins` 到 `/mnt/cchplugins`，选项 `ro,nosuid,nodev,noexec`。挂载核验：`mountinfo` 中该挂载点文件系统类型为 `virtiofs`、来源为 `cchplugins`、带 `ro`、`nosuid`、`nodev`、`noexec`。核验失败时 `plugin_host` 不报告。
-- `plugin_sync` 为每个启用项下发 `sha256`、`tree_sha256` 与 `entry`。客机按下列步骤建立本地副本：
-  1. 若 `/var/lib/cch-plugins/.store/<tree_sha256>/` 已存在，且本次 `guestd` 启动后已核验过，直接使用；否则按第 3 步规则重算其树摘要，相符则使用，不符则整体删除后重建。
-  2. 从 `/mnt/cchplugins/<sha256>/` 根 fd 起以 `O_NOFOLLOW` 逐级只读打开，只接受普通文件与目录，规模上限同 §4.4。
-  3. 复制到 `/var/lib/cch-plugins/.store/.tmp-<随机>/`（`root:root 0700`）。按**写入本地后的副本**计算 §4.4 定义的树摘要，模式按发布模式设置，须等于下发的 `tree_sha256`，否则返回 `artifact_mismatch` 并删除临时目录。
-  4. 逐文件 `fsync`，属主保持 root，目录改为 `0555`，以 `renameat` 发布为 `.store/<tree_sha256>/`。
+- `cch-guestd` 以 root 挂载 tag `cchplugins` 到 `/mnt/cchplugins`，选项 `ro,nosuid,nodev,noexec`。挂载核验：`mountinfo` 中该挂载点文件系统类型为 `virtiofs`、来源为 `cchplugins`、带 `ro`、`nosuid`、`nodev`、`noexec`，且为该挂载点最上层挂载。核验通过后记录该行的挂载 ID `verified_mnt_id`。核验失败时 `plugin_host` 不报告。
+- **源目录来源确认**：每次复制都从 `/` 起以 `openat(O_DIRECTORY | O_NOFOLLOW)` 逐级打开 `/mnt/cchplugins` 得到根 fd，要求：
+  - `statx(STATX_MNT_ID)` 的挂载 ID 等于 `verified_mnt_id`；
+  - `fstatfs` 的 `f_type` 为 virtiofs（FUSE 魔数），`f_flags` 同时含 `ST_RDONLY`、`ST_NOSUID`、`ST_NODEV`、`ST_NOEXEC`。
+
+  之后打开的 `<sha256>/` 目录及其下每个文件与目录，`statx` 挂载 ID 都须等于 `verified_mnt_id`（不跨入其他挂载）。任一不符返回 `artifact_mismatch`，不复制。
+- `plugin_sync` 为每个启用项下发 `sha256`、`tree_sha256` 与 `entry`。客机按下列规则取得本地副本：
+  1. **命中已核验副本**：`.store/<tree_sha256>/` 已存在，且**本次 guestd 生命周期内**已由第 3 步或本步核验通过（内存记录），直接使用，不读取 `/mnt/cchplugins`。此时宿主共享目录之后的任何替换都不影响执行内容。
+  2. **本地副本未经本次核验**（guestd 重启后首次使用）：只按**本地副本自身内容**重算树摘要并核对属主与模式，相符则记为已核验并使用；不符则整体删除，转第 3 步冷复制。
+  3. **冷复制**：按上条确认源目录来源后，从 `/mnt/cchplugins/<sha256>/` 根 fd 起以 `O_NOFOLLOW` 逐级只读打开，只接受普通文件与目录，规模上限同 §4.4。复制到 `/var/lib/cch-plugins/.store/.tmp-<随机>/`（`root:root 0700`），模式按发布模式设置，按**写入本地后的副本**计算树摘要。结果须等于下发的 `tree_sha256`，否则返回 `artifact_mismatch`、删除临时目录、**拒绝启动**。冷复制从不因存在同名旧副本而跳过核对。
+  4. 逐文件 `fsync`，属主保持 root，目录改为 `0555`，以 `renameat` 发布为 `.store/<tree_sha256>/` 并记为已核验。
 - 执行文件 fd：从 `.store/<tree_sha256>/` 根 fd 起以 `O_NOFOLLOW` 逐级打开 `entry`（`O_RDONLY | O_CLOEXEC`），`fstat` 须为 root 所有、模式 `0555`、`st_nlink == 1` 的普通文件，ELF 魔数正确。启动器用该 fd `execveat`（§3.3），宿主侧之后的任何变化都不影响已核验副本。
 - 不再被任何启用项引用的 `.store/` 目录在 `plugin_sync` 完成后删除。
 
@@ -350,14 +405,32 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 | 整批失败 | `{id, ok:false, error:"…", code}`，`code` 取 `protocol_error`、`stale_instance`、`stale_generation`、`busy`。客机状态不变 |
 | 整批受理 | `{id, ok:true, guestd_boot_id, sync_generation, forward_ready:bool, results:[{id, state, instance_id?, code?}]}` |
 
-- `results` 覆盖**请求中的全部项以及客机此前已知、本次被移除的全部项**，每个 `id` 恰一条。
-- 客机在所有应停止的项都完成停止流程（§3.8，各自上限 5 秒）后才回复。被停止的项报告 `stopped`（叶子已删除、`1028` 连接已全部关闭），超时报告 `failed` + `stop_timeout`。这就是宿主使用的**停止回执**。
+- **停止账本**：客机为当前 `guestd_boot_id` 维护内存账本，记录本生命周期内收到过的每个扩展 `id` 及其最终状态（`running`、`stopped`、`failed(code)`），上限 1024 项（超出时整批返回 `protocol_error`，宿主退回停机路径）。账本只随 guestd 重启清空，不因某次同步移除该项而遗忘。
+- `results` 覆盖**请求中的全部项 ∪ 账本中的全部项**，每个 `id` 恰一条。因此 ACK 丢失后宿主以新代次重发同一列表时，此前已停止的项仍逐项报告 `stopped`，停止证明可重复取得。
+- 客机在所有应停止的项都完成停止流程（§3.8，各自上限 5 秒）后才回复。被停止或此前已停止的项报告 `stopped`（叶子已删除、连接表为空、监听已关闭），停止超时报告 `failed` + `stop_timeout`；后续每次不启用该项的同步都重试停止其残留叶子。
 - 启用项在回复时可为 `starting`、`running`（附 `instance_id`）或 `failed`（附 `code`）。之后的变化通过事件推送。
+- **未变启用项的代次归属**：新代次中 `id`、`version`、`sha256`、`tree_sha256`、`entry` 均未变且仍启用的项，**不重启**，沿用原实例与原 `instance_id`，在结果中以新代次报告。任一字段变化即停止旧实例（取得关闭回执，§3.7）后再启动新实例。
+- **宿主采纳规则**：宿主按账号记录 `acked_generation`（收到的最大成功响应代次）。同一控制连接上，客机先写出代次 `g` 的响应，再写出任何标注 `g` 的事件。宿主收到代次 `g` 的响应后，以其 `results` 整体替换各项状态与 `instance_id`；之后只采纳 `guestd_boot_id` 为当前值且 `sync_generation ≥ acked_generation` 的事件，旧代次事件丢弃。事件携带新 `instance_id` 时（崩溃退避重启），宿主先按 §5.6 撤销旧实例票据，再记录新 `instance_id`。
 - `forward_ready` 表示 `1028` 监听当前可用（§5.4）。
 
-事件 `plugin_state`：`{event:"plugin_state", guestd_boot_id, sync_generation, id, state, instance_id?, code?}`，每次实例状态变化或 `instance_id` 更换时发送。事件 `plugin_forward`：`{event:"plugin_forward", guestd_boot_id, ready:bool}`。宿主只采用当前实例与当前代次的事件。
+**停止证明**：宿主认定某扩展在某账号已停，只接受下列之一：
+1. 当前 `guestd_boot_id` 下某次成功响应中该项为 `stopped`；
+2. `guestd_boot_id` 已变化，且新实例的 `ping` 报告 `plugin_residual: false`；
+3. `vmState == .stopped`。
 
-`ping` 新增字段 `plugin_sync_generation: uint64`（未接受过为 `0`）。
+`failed(stop_timeout)`、`plugin_residual: true`、无响应或控制通道断开都不构成停止证明。需要停止证明的操作（停用、卸载、在线导出、切换为本机网络）在取不到证明时按各自规则返回失败或退回停机路径。
+
+事件 `plugin_state`：`{event:"plugin_state", guestd_boot_id, sync_generation, id, state, instance_id?, code?}`，每次实例状态变化或 `instance_id` 更换时发送，`sync_generation` 为发送时客机已接受的代次。`stopped` 事件附被停实例的 `instance_id`，作为关闭回执（§3.7）。事件 `plugin_forward`：`{event:"plugin_forward", guestd_boot_id, ready:bool}`。
+
+`ping` 新增字段 `plugin_sync_generation: uint64`（未接受过为 `0`）与 `plugin_residual: bool`（扩展清扫在截止时间内未能回收全部旧叶子时为 `true`，§3.2）。
+
+**宿主下发约束**：每次 `plugin_sync` 都在账号撤销域内、**发送时刻**按当前内存状态计算期望集合，不使用排队时的快照。期望集合只含同时满足下列条件的项：
+- 库项为 `installed`；
+- 账号 `plugins.json` 可读且该项 `enabled:true`；
+- 账号未持有扩展启动禁令（§7.5）；
+- 满足 §5.4 的 L 条件 1–3。
+
+普通对账、控制通道重连、guestd 重启后的重新对账与排队的重试都遵守这一约束。
 
 | 项级 `code` | 含义 |
 |---|---|
@@ -369,7 +442,7 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 | `port_conflict` | 端口与其他启用扩展冲突或落入保留集 |
 | `mask_failed` | 遮蔽或遮蔽核验失败 |
 | `spawn_failed` | 启动器其他步骤失败 |
-| `endpoint_unverified` | 监听核验或拨号核验失败 |
+| `endpoint_unverified` | 监听端口无法绑定、扩展专属 UID 持有 `LISTEN` socket，或拨号转正复核失败 |
 | `unhealthy` | 健康检查连续失败或退避耗尽 |
 | `stop_timeout` | 停止流程超过 5 秒 |
 
@@ -385,7 +458,7 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 ```
 
 - 字段恰为以上五个：`v` 为整数 `1`，`guestd_boot_id` 与 `instance_id` 为 32 位小写十六进制，`sync_generation` 为 ≥ 1 的 uint64，`plugin_id` 满足 §2.2。重复键、未知字段、类型不符、超长、超时均为 `protocol_error`。
-- 客机核对 `guestd_boot_id` 为当前实例、`sync_generation` 等于当前已接受代次、`instance_id` 是该扩展当前处于 `running` 的实例，然后走拨号例程（§3.7），并把 `1028` fd 与上游 fd 一起入册。
+- 客机核对 `guestd_boot_id` 为当前实例、`instance_id` 是该扩展当前处于 `running` 的实例，且 `sync_generation` 满足「该实例的 `started_generation` ≤ `sync_generation` ≤ 当前已接受代次」（宿主填入其 `acked_generation`）。不相关的后续同步不会使已在用的实例失效。然后走拨号例程（§3.7）：`1028` fd 与上游 fd 先以 `dialing` 登记，拨号完成后在串行域内复核再转正。
 - 成功回复 `{"ok":true}\n`，之后双向裸字节拷贝。失败回复 `{"ok":false,"code":"…"}\n` 后关闭，`code` 取 `protocol_error`、`stale_instance`、`stale_generation`、`not_running`、`endpoint_unverified`、`busy`。回复行 ≤ 256 字节，不包含路径、端口或扩展输出。
 - 限额：尚未完成握手的连接全局 ≤ 16 条，超出时直接关闭（不回复）；已转发连接每个扩展 ≤ 32 条、全局 ≤ 256 条，超出回复 `busy`。
 - 取消：宿主任何时刻关闭连接，客机即关闭对应上游 fd 并从连接表移除。任一端 EOF 时半关闭另一端。实例撤销时连接按 §3.7 关闭。
@@ -411,10 +484,10 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 1. 网关已连接，当前 `arming epoch` 已 armed 且未暂停或撤流。
 2. `guestd` Ready，`guestd_boot_id` 与最近 `ping` 一致，`forward_ready == true`。
-3. 扩展有当前代次下 `running` 的实例，宿主已记录其 `instance_id`。
-4. 无暂停导出（§7.5）、换节点或其他持有账号许可的写操作在进行。
+3. 扩展有 `running` 的实例，宿主已按 §5.1 采纳规则记录其 `instance_id`。
+4. 无扩展启动禁令（在线导出，§7.5）、换节点或其他持有账号许可的写操作在进行。
 
-**行为**：L 不成立时关闭 listener（连接被拒绝）。L 成立但 F 不成立时，对每个新请求立即返回 `503 {"error":"unavailable"}` 并关闭连接，不打开 `1028`。两者都成立才转发。
+**行为**：L 不成立时关闭 listener（连接被拒绝）。L 成立但 F 不成立时，对每个新请求（包括已有 keep-alive 连接上的下一个请求）立即返回 `503 {"error":"unavailable"}` 并关闭连接，不打开 `1028`。两者都成立才转发。F 由成立变为不成立时，已有连接按 §5.6 撤流。
 
 ### 5.5 宿主 HTTP/1.1 代理规则
 
@@ -441,12 +514,23 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 **响应规则**（同样使用严格解析器）：
 
-1. 状态行须为 `HTTP/1.1`。`100 Continue` 与其他 `1xx` 丢弃，`101`、任何 `3xx`、带 `Upgrade` 头的响应替换为 `502`。`204` 带响应体替换为 `502`。
-2. framing 与请求规则 2 相同，违反即 `502`。chunked 响应的 trailer 丢弃，不转发。
-3. `Content-Type` 主类型须属于清单 `http.response_types`，否则 `502`。
-4. 剥离 `Connection` 头中列出的全部字段，以及 `Connection`、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`、`Set-Cookie`、`Set-Cookie2`、`Location`、`Content-Location`、`Refresh`、`Access-Control-*`、`Alt-Svc`、`Strict-Transport-Security`、`WWW-Authenticate`。追加 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。
-5. 响应头 ≤ 16 KiB。非 SSE 响应体 ≤ 32 MiB，按块流式转发；有 `Content-Length` 时超限直接 `502`。宿主对客户端重新分帧：上游有合法 `Content-Length` 时沿用，否则使用 chunked。`text/event-stream` 零整段缓存，逐块即收即发。
-6. **中途失败**：响应头已发给客户端后，若上游提前 EOF、长度不符、chunked 非法、超限、超时或撤流，宿主直接关闭客户端连接，不写 chunked 结束块，不拼接错误正文，该连接不再复用。只有响应完整交付后才保持 keep-alive。
+1. 状态行须为 `HTTP/1.1`。`100 Continue` 与其他 `1xx` 丢弃，`101`、任何 `3xx`（含 `304`）、带 `Upgrade` 头的响应**替换**为 `502`。
+2. framing 与请求规则 2 相同，违反即 `502`。
+3. `Content-Type`：有响应体时其主类型须属于清单 `http.response_types`，否则 `502`；无响应体时可缺省，出现时同样须属于白名单。
+4. **逐跳与禁止字段（剥离后其余照常转发，不替换响应）**：先解析上游全部 `Connection` 头的逗号分隔 token，剥离以这些 token 命名的全部字段（大小写不敏感）；再剥离固定集合 `Connection`、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`、`Set-Cookie`、`Set-Cookie2`、`Location`、`Content-Location`、`Refresh`、`Access-Control-*`、`Alt-Svc`、`Strict-Transport-Security`、`WWW-Authenticate`。`Set-Cookie` 与 `Location` 只剥离，不导致 `502`。最后追加 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。
+5. **对客户端的分帧**（宿主重新分帧，表中按序取第一行）：
+
+| 上游响应 | 宿主读取 | 对客户端 |
+|---|---|---|
+| 对 `HEAD` 的响应 | 只读到头部结束，之后的任何字节丢弃并关闭上游 | 若上游恰有一个合法 `Content-Length` 则原值保留，否则不发 `Content-Length`；**从不**发 `Transfer-Encoding`；不写任何正文字节 |
+| `204` | 只读到头部结束 | 上游带 `Transfer-Encoding` 或非 `0` 的 `Content-Length` 即替换为 `502`；否则不发 `Content-Length` 与 `Transfer-Encoding`，不写正文 |
+| 合法 `Content-Length: N` | 恰读 `N` 字节 | `Content-Length: N`，`N` 超过上限直接 `502` |
+| `Transfer-Encoding: chunked` | 按块读取，trailer 段读取后**丢弃** | `Transfer-Encoding: chunked`，以 `0\r\n\r\n` 结束，不写任何 trailer |
+| 两者皆无（以关闭定界） | 读到上游 EOF | `Transfer-Encoding: chunked` |
+
+6. 响应头 ≤ 16 KiB。非 SSE 响应体 ≤ 32 MiB，按块流式转发。`text/event-stream` 零整段缓存，逐块即收即发。
+7. **请求侧对应规则**：请求的 `Connection` 只允许 `keep-alive`/`close`（请求规则 4），转发时按白名单重建，因此不存在需要按列名剥离的请求字段；请求 trailer 非空即 `400`（请求规则 2），上游请求从不携带 trailer。
+8. **中途失败**：响应头已发给客户端后，若上游提前 EOF、长度不符、chunked 非法、超限、超时或撤流，宿主直接关闭客户端连接，不写 chunked 结束块，不拼接错误正文，该连接不再复用。只有响应完整交付后才保持 keep-alive。
 
 **并发与超时**
 
@@ -467,15 +551,33 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 ### 5.6 撤销域与撤流
 
-**准入票据**：每条客户端连接在 accept 时（读请求之前）就在账号撤销域内登记，并取得票据 `(listener_epoch, arming_epoch, guestd_boot_id, sync_generation, instance_id, token_version)`。每个请求开始转发前、`1028` 连接建立后、握手回复到达后，都在撤销域内核对票据仍等于当前值，不等即关闭全部相关 fd，不转发。
+**准入票据**：每条客户端连接在 accept 时（读请求之前）就在账号撤销域内登记，并取得票据 `(listener_epoch, arming_epoch, forward_epoch, guestd_boot_id, instance_id, token_version)`。每个请求开始转发前、`1028` 连接建立后、握手回复到达后，都在撤销域内核对票据仍等于当前值，不等即关闭全部相关 fd，不转发。
+
+- `forward_epoch` 为账号 × 扩展的内存计数，F 的任一条件由成立变为不成立时递增：`forward_ready` 变为 `false`、取得扩展启动禁令或其他账号写许可、宿主对该扩展采纳的实例状态离开 `running`。
+- `sync_generation` 不在票据内：未变启用项跨代次沿用同一实例（§5.1），不相关的同步不打断其连接；实例更换由 `instance_id` 覆盖。
+
+**失效事件与入域**（每个事件都在账号撤销域内推进对应字段，并立即执行撤流动作）：
+
+| 事件 | 推进 | 计时起点 |
+|---|---|---|
+| listener 关闭（L 不成立） | `listener_epoch` | 宿主做出关闭决定 |
+| 网关撤流、暂停、换节点、Xray 退出、换网、静默失联确认 | `arming_epoch` | `NetGate` 撤流触发点 |
+| 控制通道断开、`ping` 显示新 `guestd_boot_id` | `guestd_boot_id`（置为未知） | 宿主读到新 `ping` 或判定断开 |
+| `plugin_forward` 为 `false` 或响应中 `forward_ready:false` | `forward_epoch` | 宿主读到该消息 |
+| 采纳到新 `instance_id`，或实例状态离开 `running` | `instance_id` / `forward_epoch` | 宿主读到该响应或事件 |
+| 启动禁令、其他账号写许可 | `forward_epoch` | 取得禁令或许可 |
+| 停用、卸载、删号 | `listener_epoch` | 进入撤销域 |
+| 令牌重新生成（Phase 1 无入口） | `token_version` | 写入新令牌 |
+
+撤流动作对**全部已登记连接**生效，不区分是否正有数据：空闲 keep-alive 连接、静默的 SSE 流、正在握手或拨号的 `1028` fd 都在同一动作中关闭，不等待下一个请求或下一字节到来才核对票据。
 
 **入册范围**：客户端 fd、正在建立中的 `1028` fd（发起 connect 之前登记）、握手中的连接、keep-alive 空闲连接、SSE 流，以及两个方向的待写缓冲，都属于同一撤销域。任何异步完成回调都先进入撤销域核对票据，因此旧 epoch 的晚到结果无法复活转发。
 
-**撤流触发**：换节点、操作拒绝或回滚、静默失联确认（见 [网络设计](../designs/41-silent-loss.md)）、Xray 退出、宿主换网或失联、暂停、关机、停机、App 退出、`guestd` 重启（`guestd_boot_id` 变化）、实例更换（`instance_id` 变化）、扩展停用、卸载、删号、暂停导出、账号切换为 `host_direct`。
+**撤流触发**：上表全部事件，以及操作拒绝或回滚、静默失联确认（见 [网络设计](../designs/41-silent-loss.md)）、关机、停机、App 退出、账号切换为 `host_direct`。
 
-**撤流动作**：在撤销域内先推进相应 epoch（使所有票据失效），再对已登记的全部 fd 执行 `shutdown(SHUT_RDWR)` 并关闭，丢弃待写缓冲。若 L 也不再成立，同时关闭 listener。从触发点按单调钟计时，到最后一个 fd 关闭须 **≤ 1 秒**。撤流只影响触发账号，另一账号的并发 SSE 不得中断。
+**撤流动作**：在撤销域内先推进相应字段（使所有票据失效），再对已登记的全部 fd 执行 `shutdown(SHUT_RDWR)` 并关闭，丢弃待写缓冲。若 L 也不再成立，同时关闭 listener；L 仍成立时 listener 保留，此后的新请求按 §5.4 得到 `503`。从上表计时起点按单调钟计时，到最后一个 fd 关闭须 **≤ 1 秒**。撤流只影响触发账号（`forward_epoch` 与 `instance_id` 只影响对应扩展），另一账号的并发 SSE 不得中断。
 
-**永不启动扩展的状态**：`host_direct`、`offline`、待绑定代理、备份/恢复的离线临时启动。运行中的账号切换为 `host_direct` 前，必须先撤流并下发空 `plugin_sync`，取得停止回执。
+**永不启动扩展的状态**：`host_direct`、`offline`、待绑定代理、备份/恢复的离线临时启动、持有扩展启动禁令的在线导出窗口。运行中的账号切换为 `host_direct` 前，必须先撤流并下发空 `plugin_sync`，取得停止证明（§5.1）。
 
 ## 6. 数据布局与凭据
 
@@ -533,7 +635,9 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 ```
 
 - `source` 取 `official`、`local`；`state` 取 `installed`、`removing`。`id` 唯一，同一 `id` 只能有一项。`name`、`description` 取自已安装制品的清单。
-- 解析失败或未知 `version` 时保留原件，扩展功能整体不可用（弹窗与卡片显示「扩展库无法读取」），不影响账号其他功能。
+- `removing` 项可带 `pending_accounts: [账号 ID]`（字典序、唯一），记录卸载时 `plugins.json` 无法读取、尚未清理启用项与令牌的账号（§7.4）。`installed` 项不得带该字段。
+- 解析失败或未知 `version` 时保留原件，扩展功能整体不可用，不影响账号其他功能。此时无法构造任何「账号 × 扩展」行，界面使用概览级投影（§8.3）。
+- 宿主内存持有 `library.json` 的当前目录状态，只在库锁内更新，并在落盘成功后立即生效。运行时准入（打开 listener、计算 `plugin_sync` 期望集合）一律在撤销域内读取这份内存状态，确认库项仍为 `installed`，不使用开机或对账开始时读取的快照。
 
 ## 7. 生命周期与事务
 
@@ -546,20 +650,26 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 ### 7.2 安装
 
-- 官方「安装」或 `cch plugin add`：库锁下完成下载、校验、解包与原子发布（§4.4），再原子更新 `library.json`。
-- 已安装同 `id` 时，Phase 1 拒绝并提示先移除（不做原地升级）。本地 `add` 的 `id` 与已安装官方扩展相同也拒绝。
+- 官方「安装」或 `cch plugin add`：在同一次库锁持有内完成核对、下载、校验、解包、原子发布（§4.3、§4.4），再原子更新 `library.json`。
+- 已安装同 `id`（含 `removing`）时，Phase 1 拒绝并提示先移除（不做原地升级）。本地 `add` 的 `id` 与已安装官方扩展相同也拒绝。
 
 ### 7.3 启用与停用
 
 - **启用**：取库锁 → 确认该扩展在 `library.json` 中为 `installed`（`removing` 时返回 `plugin_busy`）→ 取账号许可 → 确认账号允许（§8.3）→ 首次时创建 `plugins.json`（生成实例 UUID）与令牌文件（分配端口）→ 写 `enabled:true` → 释放锁 → 对账（满足 L 时打开 listener 并下发 `plugin_sync`）。库锁覆盖确认到写入的全过程，卸载冻结后不会再有晚到的启用。
-- **停用**：账号许可内先撤流 → 写 `enabled:false` → 下发 `plugin_sync` 并等待停止回执（VM 未运行时跳过）。端口、令牌与客机扩展数据保留。
+- **停用**：账号许可内先撤流 → 写 `enabled:false` → 下发 `plugin_sync` 并取得停止证明（§5.1）。端口、令牌与客机扩展数据保留。返回值与 VM 过渡态的等待边界见 §8.1。
 
 ### 7.4 卸载
 
-1. 取库锁，把 `library.json` 中该项改为 `removing`，冻结新启用。
-2. 按账号 ID 字典序逐个取账号许可：撤流 → 关闭该扩展 listener → VM 运行中则下发不含该项的 `plugin_sync` 并等待停止回执（VM 未运行视为已停）→ 删除该账号的令牌文件 → 从 `plugins.json` 移除该项。
-3. 全部账号完成后删除 `plugins/sha256/<sha256>/`，从 `library.json` 移除该项。
-4. 任一账号未取得停止回执时保留制品与 `removing` 标记，返回失败；下次启动恢复时在对账任何账号之前续做第 2、3 步。续做期间新建的同名账号没有该项启用意图，第 2 步对其为空操作。
+本节是卸载的唯一规则，[账号事务契约](account-txn.md#扩展清理) 只引用本节。
+
+1. 取库锁，把 `library.json` 中该项改为 `removing`（内存与磁盘同时生效，§6.4），冻结新启用。此后撤销域内计算的期望集合不再包含该项；标记之前已经发出的同步由第 2 步的停止同步在同一撤销域内覆盖。
+2. 按账号 ID 字典序逐个取账号许可：撤流 → 关闭该扩展 listener → 取得该项的停止证明（§5.1：VM 运行中则下发不含该项的 `plugin_sync`；VM 为 `.stopped` 直接成立；VM 为 `.starting`/`.stopping` 时等待其到达 `.running` 或 `.stopped` 后再取，上限 30 秒）。然后按该账号 `plugins.json` 的读取结果（§6.3）分别处理：
+   - 不存在：删除该账号该扩展的令牌文件（如有）。
+   - 可读：删除令牌文件，从 `plugins.json` 移除该项。
+   - 无法读取：**不删除令牌、不改写 `plugins.json`**，保留原件，把账号 ID 加入该项的 `pending_accounts`。该账号的扩展本就全部视为停用，停止证明仍须取得。
+3. 全部账号都取得停止证明后删除 `plugins/sha256/<sha256>/`。`pending_accounts` 为空时从 `library.json` 移除该项；非空时保留 `removing` 项，返回部分完成（界面「正在移除」，提示修复扩展设置）。
+4. 任一账号未取得停止证明时保留制品与 `removing` 标记，返回失败。
+5. **续做**：每次启动恢复（在对账任何账号之前），以及任一 `pending_accounts` 中的账号 `plugins.json` 恢复可读之后，都在库锁下续做第 2、3 步。续做时 `pending_accounts` 中的账号若已不存在则直接移出。续做期间新建的同名账号没有该项启用意图，第 2 步对其为空操作。`removing` 项存在期间同 `id` 的安装与启用都返回 `plugin_busy`。
 
 客机数据目录 `/var/lib/cch-plugins/<id>/` 不在卸载时删除（Phase 1 不跨入客机删除用户数据）。
 
@@ -569,7 +679,15 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 - **重置**：重置清空客机盘，客机扩展数据与本地存储随之清空；宿主启用意图、端口与令牌保留，重置完成并开机后重新对账。
 - **换节点**：按既有顺序先撤流（扩展转发随网络代次撤销），新网络代次开放后 F 重新成立。
 - **`CCHBK01`** 保持 `format_version = 1`，不包含扩展制品、库状态、启用意图、端口、令牌与客机扩展数据目录。恢复的账号扩展全部停用。离线临时启动的导出/恢复 VM 不附加 `cchplugins`，不运行扩展。
-- **在线导出的停净回执**：导出协调器在向 `cchshare` 加入 `__cchouse_transfer__` 之前，进入该账号的**暂停导出**状态（F 不成立，请求得到 `503`），撤流，然后下发空 `plugin_sync`，必须取得每个已知扩展的 `stopped` 回执。任一项为 `failed` 或超时即中止导出，并报告「无法暂停扩展」。传输共享从 `cchshare` 移除、对应 `share_fence_commit` 成功之后，才退出暂停导出并按意图重新对账。导出中断或 App 退出时由导出清理负责退出暂停状态。
+- **在线导出的扩展启动禁令**：禁令是账号的内存标志，由导出的账号独占操作许可（`beginOperation(.exportBackup)`）持有，窗口如下：
+  1. 取得导出许可后、做任何传输共享操作之前，设置禁令。F 随之不成立（`forward_epoch` 推进，§5.6），撤流；之后新请求得到 `503`。
+  2. 下发 `plugin_sync`（禁令下期望集合为空，§5.1），取得账本中每个扩展的停止证明。任一项取不到即中止导出，报告「无法暂停扩展」：尚未挂载传输共享，直接清除禁令、释放许可并按意图重新对账。
+  3. 向 `cchshare` 加入 `__cchouse_transfer__`，执行导出。
+  4. 禁令持有期间，普通对账、控制通道重连、guestd 重启后的重新对账、排队的重试一律按空期望集合下发，不会启动任何扩展；listener 保持（L 成立时），新请求得到 `503`。
+  5. 导出清理（`AccountBackupCoordinator.cleanupResources`）移除传输共享，且对应 `share_fence_commit` 成功之后，才清除禁令，再释放许可并按意图重新对账。
+  6. 移除传输共享或提交栅栏失败时，沿用现有退路：清理流程以 `stopForBackup` 停止 VM，禁令保持到 `vmState == .stopped` 后才清除，再释放许可。
+
+  禁令只存于内存，VM 生命周期不超过 App 进程，因此 App 退出或崩溃时 VM 一并停止，无需持久化。
 
 ### 7.6 删除账号与孤儿清扫
 
@@ -615,8 +733,18 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 
 **`on`/`off` 语义**：
 
-- `plugin_on` 写入启用意图。VM 已关机时立即返回 `state:"waiting_vm"`，不自动开机。VM 运行中时最多等待 30 秒，直到投影状态离开 `starting`，返回当时的状态。`port` 始终返回稳定端口，`listening` 表示当前是否满足 L。等待超时返回 `timeout`，意图仍已写入。
-- `plugin_off` 在 VM 运行中时等待停止回执后返回 `stopped`；VM 未运行时写入意图后立即返回 `stopped`。回执为 `failed` 时返回 `busy`，意图仍为停用。
+两者都先写入意图，再按写入时 `AccountRuntime.VMState` 处理。所有等待都按单调钟计时，等待中 VM 状态变化时按新状态所在行继续，总时长仍受同一上限约束：
+
+| `VMState` | `plugin_on` | `plugin_off` |
+|---|---|---|
+| `.stopped` | 立即返回 `state:"waiting_vm"`，不自动开机 | 立即返回 `stopped`（VM 已确认停止即停止证明） |
+| `.starting` | 等待投影离开 `starting`，上限 30 秒，返回当时状态 | 等待 VM 到达 `.running` 并取得停止证明，或到达 `.stopped`，上限 30 秒 |
+| `.running` | 等待投影离开 `starting`，上限 30 秒，返回当时状态 | 撤流后下发 `plugin_sync` 并等待停止证明，上限 10 秒 |
+| `.stopping` | 立即返回 `state:"waiting_vm"` | 等待 VM 到达 `.stopped`，上限 30 秒 |
+
+- `plugin_on` 的 `port` 始终返回稳定端口，`listening` 表示当前是否满足 L。等待超时返回 `timeout`，意图仍已写入。
+- `plugin_off` **只在**取得停止证明（§5.1）或 VM 确认为 `.stopped` 后返回 `stopped`。客机报告 `failed(stop_timeout)` 时返回 `busy`；等待超时返回 `timeout`。两种失败下意图都已为停用，后续同步继续重试停止。
+- 账号操作许可被其他操作持有（含在线导出）时，两者都返回 `busy`，不写意图。
 
 新增错误码：
 
@@ -651,23 +779,25 @@ cch plugin rm <扩展>                   全局卸载
 
 ### 8.3 状态投影
 
-账号 × 扩展的显示状态由下列输入共同决定，**不将网络暂停伪装为用户关闭**：`library.json` 项状态、`plugins.json` 可读性与意图、`config.network`、账号操作门控、`vmState`、本次开机 `pluginDeviceAttached` 及其原因、`guestd` Ready、`plugin_host`、网关 armed 与暂停状态、暂停导出、端口绑定结果、`forward_ready`、实例状态。按序取第一个成立的行，最后一行兜底，保证每种组合都有输出：
+**概览级投影（先于逐行投影）**：`library.json` 无法读取（§6.4）时不构造任何「账号 × 扩展」行。账号卡只显示一行「扩展库无法读取」（红色），不显示开关；「扩展…」弹窗显示同一提示，不显示列表与安装入口；`plugin_list`、`plugin_on`、`plugin_off`、`plugin_add`、`plugin_rm` 均返回 `plugin_settings_unreadable`。没有可构造的行时，任何账号都不打开扩展 listener，也不下发启用项。
+
+账号 × 扩展的显示状态由下列输入共同决定，**不将网络暂停伪装为用户关闭**：`library.json` 项状态、`plugins.json` 可读性与意图、`config.network`、扩展启动禁令（在线导出）、账号操作门控、`vmState`、本次开机 `pluginDeviceAttached` 及其原因、`guestd` Ready、`plugin_host`、网关 armed 与暂停状态、端口绑定结果、`forward_ready`、实例状态。按序取第一个成立的行，最后一行兜底，保证每种组合都有输出。「当前意图」指 `plugins.json` 中该项的 `enabled` 值：
 
 | # | 条件 | `state` | 概览文案 | 「启动」开关 |
 |---|---|---|---|---|
 | 1 | 库项为 `removing` | `removing` | 正在移除… | 当前意图、禁用 |
-| 2 | `plugins.json` 或 `library.json` 无法读取 | `settings_unreadable` | 扩展设置无法读取 | 关、禁用 |
+| 2 | 该账号 `plugins.json` 无法读取 | `settings_unreadable` | 扩展设置无法读取 | 关、禁用 |
 | 3 | 网络为 `offline` 或待绑定代理 | `not_allowed` | 绑定代理后可用 | 关、禁用 |
 | 4 | 网络为 `host_direct` | `not_allowed` | 本机网络不可用 | 关、禁用 |
-| 5 | 账号操作进行中或正在关机 | 沿用上一状态 | 沿用账号操作门控原因 | 当前意图、禁用 |
-| 6 | 意图为停用 | `stopped` | 未启动 | 关 |
-| 7 | VM 已关机 | `waiting_vm` | 开机后启动 | 开 |
-| 8 | VM 开机中 | `starting` | 正在启动… | 开 |
-| 9 | VM 运行中，本次开机以 `offline` 启动后热绑定（无设备） | `restart_required` | 重启后可用 | 开 |
-| 10 | VM 运行中，宿主扩展存储校验失败（无设备） | `store_unavailable` | 扩展存储异常 | 开 |
-| 11 | `guestd` 未 Ready，或尚无已受理的 `plugin_sync` | `starting` | 正在启动… | 开 |
-| 12 | 无 `plugin_host` | `unsupported` | 此账号环境暂不支持 | 开、禁用 |
-| 13 | 暂停导出中 | `paused` | 正在导出备份 | 开 |
+| 5 | 账号持有扩展启动禁令（在线导出，含其独占操作许可的整个窗口） | `paused` | 正在导出备份 | 当前意图、禁用 |
+| 6 | 其他账号操作进行中或正在关机 | 沿用上一状态 | 沿用账号操作门控原因 | 当前意图、禁用 |
+| 7 | 意图为停用 | `stopped` | 未启动 | 关 |
+| 8 | VM 已关机 | `waiting_vm` | 开机后启动 | 开 |
+| 9 | VM 开机中 | `starting` | 正在启动… | 开 |
+| 10 | VM 运行中，本次开机以 `offline` 启动后热绑定（无设备） | `restart_required` | 重启后可用 | 开 |
+| 11 | VM 运行中，宿主扩展存储校验失败（无设备） | `store_unavailable` | 扩展存储异常 | 开 |
+| 12 | `guestd` 未 Ready，或尚无已受理的 `plugin_sync` | `starting` | 正在启动… | 开 |
+| 13 | 无 `plugin_host` | `unsupported` | 此账号环境暂不支持 | 开、禁用 |
 | 14 | 网关暂停 | `paused` | 已暂停联网 | 开 |
 | 15 | 网关尚未 armed | `starting` | 正在连接… | 开 |
 | 16 | 端口被占用 | `port_in_use` | 端口被占用 | 开 |
@@ -680,12 +810,12 @@ cch plugin rm <扩展>                   全局卸载
 
 | 编号 | 内容 |
 |---|---|
-| **INV-GUEST** | 扩展经 `CLONE_INTO_CGROUP` 原子入组，以独立启动器、非 `sudo` 专属 UID、清空的能力集、`no_new_privs`、委派 cgroup 限额与专属 `0700` HOME 运行；在启动时建立的私有挂载命名空间中遮蔽 `/home/claude`、`/mnt/share`、同路径根与全部宿主导出设备；只执行客机本地按树摘要核验的副本；`1028` 绑定 `VMADDR_CID_HOST`、`(guestd_boot_id, sync_generation, plugin_id, instance_id)` 与 supervisor 核验的监听 socket，故障隔离不拖停控制通道；无 `plugin_host` 拒启 |
-| **INV-LISTEN** | 代理仅绑 `127.0.0.1`（全局唯一真实 `bind`）；逐请求严格校验 framing、唯一 `Host`、`Connection`、方法/路径与单一 `Bearer` 令牌（常量时间），拒绝 `Origin`/`Sec-*`/升级；转发前重建请求头并剥离凭据头；响应侧按 `Connection` 动态剥离逐跳字段与 trailer，禁跳转、升级与 `Set-Cookie`，中途失败直接断开，错误不反射敏感信息 |
-| **INV-GATE** | 区分可监听与可转发；准入票据与所有 fd、握手、keep-alive、SSE 和待写缓冲在同一撤销域登记；撤流后 `≤ 1s` 停止新转发并关闭两端 fd，另一账号并发 SSE 不断流；`host_direct`/`offline`/待绑定/离线备份启动永不启扩展；在线导出前须取得停止回执 |
-| **INV-ARTIFACT** | 官方索引须经内置 Ed25519 公钥离线验签，并在库锁内原子比较提交单调 `serial`；归档在同一 fd 上校验 `sha256` 后安全解包（逐组件含隐式父目录的 APFS 别名防护、独占创建、落盘名称复核）并原子发布；客机复制后独立重算树摘要再执行；`cchplugins` 只读 `noexec` 挂载；零安装脚本 |
+| **INV-GUEST** | 扩展经 `CLONE_INTO_CGROUP` 原子入组，以独立启动器、非 `sudo` 专属 UID、清空的能力集、`no_new_privs`、委派 cgroup 限额与专属 `0700` HOME 运行；在启动时建立的私有挂载命名空间中遮蔽 `/home/claude`、`/mnt/share`、同路径根与全部宿主导出设备；只执行客机本地按树摘要核验的副本；监听 socket 由 supervisor 绑定并持有、以 fd 3 交给扩展，拨号前登记在途、完成后在串行域复核转正，撤销发出关闭回执；`1028` 绑定 `VMADDR_CID_HOST` 与 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，故障隔离不拖停控制通道；扩展清扫限时，残留只关闭 `plugin_host`；停止账本使停止证明可重复取得；无 `plugin_host` 拒启 |
+| **INV-LISTEN** | 代理仅绑 `127.0.0.1`（全局唯一真实 `bind`）；逐请求严格校验 framing、唯一 `Host`、`Connection`、方法/路径与单一 `Bearer` 令牌（常量时间），拒绝 `Origin`/`Sec-*`/升级；转发前重建请求头并剥离凭据头；响应侧按 `Connection` 动态剥离逐跳字段、丢弃 trailer、剥离 `Set-Cookie` 与 `Location`，`3xx`/`101`/升级替换为 `502`，`HEAD`/`204` 无正文且不分块，中途失败直接断开，错误不反射敏感信息 |
+| **INV-GATE** | 区分可监听与可转发；准入票据与所有 fd、握手、keep-alive、SSE 和待写缓冲在同一撤销域登记；任一失效事件（含 `forward_ready` 变假与实例更换）入域后 `≤ 1s` 关闭全部登记 fd（含空闲 keep-alive 与静默 SSE），listener 保留时新请求 `503`，另一账号并发 SSE 不断流；`host_direct`/`offline`/待绑定/离线备份启动永不启扩展；在线导出由独占许可持有扩展启动禁令，覆盖撤流到传输共享移除并提交栅栏，失败退回停机 |
+| **INV-ARTIFACT** | 官方索引须经内置 Ed25519 公钥离线验签，并在库锁内原子比较提交单调 `serial`；归档在同一 fd 上校验 `sha256` 后安全解包（逐组件含隐式父目录的 APFS 别名防护、独占创建、落盘名称复核）并原子发布；树摘要按逐字节冻结定义与共同向量计算，客机冷复制前确认源自已核验 `noexec` 挂载、复制后独立重算，不符拒启；安装在同一次库锁内完成核对至发布，发布前复核时效；`cchplugins` 只读 `noexec` 挂载；零安装脚本 |
 | **INV-SECRET** | 令牌按 `secrets/plugins/<account>/<plugin>.json`（`0600`）分层存储并绑定实例 UUID；停用、停机与重置保留端口和令牌；复制走私有剪贴板标记；不进 `config.json`、日志、`argv`、诊断包、vsock 与 `.cchbackup` |
-| **INV-LIFECYCLE** | 删号、卸载、启用、停用与重置按事务提交点有序执行撤流、清理与回滚；加锁顺序固定；兼容同名重建账号、旧版日志与无法读取的设置文件，无法判定归属时保留原件 |
+| **INV-LIFECYCLE** | 删号、卸载、启用、停用与重置按事务提交点有序执行撤流、清理与回滚；加锁顺序固定；运行准入在撤销域内读取库项当前状态；卸载遇无法读取的设置保留原件与令牌并以 `pending_accounts` 续做；`on`/`off` 按 VM 状态有界等待，`off` 只凭停止证明成功 |
 | **INV-OSS** | 开源仓文档、示例与夹具只用 `hello-http`，零第三方私有名称、私有仓库名与本机绝对路径，`scripts/privacy-audit.sh` 零发现 |
 
 ## 10. 验证矩阵（L0–L3）
@@ -699,15 +829,15 @@ cch plugin rm <扩展>                   全局卸载
 
 | 不变量 | L0 | L1 | L2 | L3 | PR |
 |---|---|---|---|---|---|
-| INV-GUEST | 清单封闭字段与禁止字段拒装；端口范围与保留集；用户核验拒绝既有 `sudo` 成员；`plugin_sync` 拒未知字段与旧代次，移除项回执；`1028` 非宿主 CID、坏握手（重复键、类型、超长、超时）、旧实例与旧 `instance_id` 拒绝；预鉴权限额；注入 `1028` 错误后 `1024/1025/1026` 存活；启动器步骤顺序与 fd 保留集 | — | 现行镜像与旧盘：cgroup 布局迁移后会话回收照旧；`plugin_host` 探针（控制器回读、`CLONE_INTO_CGROUP`、能力与 `NoNewPrivs` 读回、脱离后代回收、无挂载泄漏、3 秒时限）；以专属 UID 访问全部遮蔽路径得 `EACCES`，且在共享栅栏/同路径对账期间与在线导出期间复测；扩展监听 `0.0.0.0` 被拒；替换宿主制品后本地副本核验失败；`guestd` 重启回收 | — | PR-1 |
-| INV-LISTEN | RFC 9110/9112 负例（双 framing、多 `Host`、obs-fold、裸 CR、HTTP/1.0、绝对 URI、非法百分号编码、`Connection` 其他 token、请求 trailer）；keep-alive 逐请求鉴权；常量时间比较；请求头白名单与保留头集合；响应 `Connection` 列名剥离、trailer 丢弃、3xx/101/`Set-Cookie`/非白名单类型替换；响应中途 EOF、超限与长度不符断开连接；错误正文固定且不含输入 | 本地回环端到端：`hello-http` 替身 + SSE 逐事件；仅 `127.0.0.1` 可连 | 真机 `lsof` 核验无 `*:` 监听 | 外部客户端复制地址与令牌实测 | PR-3 |
-| INV-GATE | 可监听与可转发逐项置假（含 `pluginDeviceAttached`、暂停导出）；票据在每个异步完成点复核；撤流时全部入册 fd 关闭、待写缓冲丢弃；`host_direct` 切换先取停止回执 | 替身网关事件驱动撤流计时 | 双账号并发 SSE：暂停、换节点、Xray 退出、失联各自 `≤ 1s`（单调钟至最后一个 fd 关闭）且另一账号不断流；暂停期 `503`；`host_direct`、`offline`、离线备份启动不监听；在线导出前停止回执与恢复顺序 | 暂停 / 换节点 / 关机撤流端到端 | PR-3 |
-| INV-ARTIFACT | 篡改签名、非规范 base64url、未知 `key_id`、过期、`serial` 回滚、同 `serial` 异摘要、损坏高水位；列表后高水位推进或过期时拒装；摘要/长度不符；链接、设备、`..`、绝对路径、非白名单 pax 键、特权 mode、非 NFC、完整路径与隐式父目录的大小写/Unicode 别名、文件/目录冲突全拒装；树摘要计算 | 本地签名夹具拉取、校验、解包、原子发布；默认与区分大小写 APFS 卷落盘复核；中断续传；同名目录已存在时复核 | `cchplugins` 挂载选项核验；未装扩展时空共享根 | 官网索引上线后真实 HTTPS 安装 | PR-2、PR-1 |
+| INV-GUEST | 清单封闭字段与禁止字段拒装；端口范围与保留集；用户核验拒绝既有 `sudo` 成员；`plugin_sync` 拒未知字段与旧代次；ACK 丢失后以新代次重发同一列表仍逐项得到 `stopped`（停止账本）；未变启用项跨代次保留 `instance_id`，响应先于同代次事件；拨号在途登记、转正前撤销则关闭两端、关闭回执晚于连接表清空；`1028` 非宿主 CID、坏握手（重复键、类型、超长、超时）、旧实例与旧 `instance_id` 拒绝；预鉴权限额；注入 `1028` 错误后 `1024/1025/1026` 存活；启动器步骤顺序与 fd 保留集（含 fd 3 监听 socket 与 `LISTEN_*`） | — | 现行镜像与旧盘：cgroup 布局迁移后会话回收照旧；注入无法回收的旧扩展叶子时 `ping` 与控制通道照常可用，3 秒后 `plugin_residual: true` 且不报告 `plugin_host`；`plugin_host` 探针（控制器回读、`CLONE_INTO_CGROUP`、能力与 `NoNewPrivs` 读回、脱离后代回收、无挂载泄漏、3 秒时限）；以专属 UID 访问全部遮蔽路径得 `EACCES`，且在共享栅栏/同路径对账期间复测；**隔离探针**在挂载替代传输共享目录时以专属 UID 访问得 `EACCES`；扩展自行 `bind` 任意端口即 `endpoint_unverified`；其他进程无法抢绑已持有端口；**冷复制**时宿主制品被替换返回 `artifact_mismatch` 并拒启，**命中本次已核验副本**时替换宿主制品不影响执行内容，guestd 重启后本地副本按自身内容重算；`guestd` 重启回收 | — | PR-1 |
+| INV-LISTEN | RFC 9110/9112 负例（双 framing、多 `Host`、obs-fold、裸 CR、HTTP/1.0、绝对 URI、非法百分号编码、`Connection` 其他 token、请求 trailer）；keep-alive 逐请求鉴权；常量时间比较；请求头白名单与保留头集合；响应 `Connection` 列名剥离、trailer 丢弃、`Set-Cookie`/`Location` 剥离后其余照常转发、3xx/101/非白名单类型替换为 `502`；`HEAD` 与 `204` 无正文、不发 `Transfer-Encoding`，`204` 带正文或分块替换为 `502`，以关闭定界的响应改为 chunked；响应中途 EOF、超限与长度不符断开连接；错误正文固定且不含输入 | 本地回环端到端：`hello-http` 替身 + SSE 逐事件；仅 `127.0.0.1` 可连 | 真机 `lsof` 核验无 `*:` 监听 | 外部客户端复制地址与令牌实测 | PR-3 |
+| INV-GATE | 可监听与可转发逐项置假（含 `pluginDeviceAttached`、启动禁令）；**listener 保留而 F 不成立时新请求与 keep-alive 后续请求均得 `503`**；`forward_ready` 变假、实例更换、`guestd_boot_id` 变化各自关闭空闲 keep-alive 与静默 SSE；票据在每个异步完成点复核；撤流时全部入册 fd 关闭、待写缓冲丢弃；启动禁令下重连、guestd 重启与排队重试的期望集合均为空；`host_direct` 切换先取停止证明 | 替身网关事件驱动撤流计时 | 双账号并发 SSE：暂停、换节点、Xray 退出、失联各自 `≤ 1s`（单调钟至最后一个 fd 关闭）且另一账号不断流；暂停期 `503`；`forward_ready` 变假后静默 SSE `≤ 1s` 关闭；`host_direct`、`offline`、离线备份启动不监听；**真实在线导出**全程（撤流至传输共享移除并提交栅栏）客机无扩展实例、期间重启 guestd 也不启动扩展，结束后恢复；注入移除失败时退回停机 | 暂停 / 换节点 / 关机撤流端到端 | PR-3 |
+| INV-ARTIFACT | 篡改签名、非规范 base64url、未知 `key_id`、过期、`serial` 回滚、同 `serial` 异摘要、损坏高水位；列表后高水位推进或过期时拒装；摘要/长度不符；链接、设备、`..`、绝对路径、非白名单 pax 键、特权 mode、非 NFC、完整路径与隐式父目录的大小写/Unicode 别名、文件/目录冲突全拒装；树摘要按 §4.4 共同向量逐字节复现（含隐式目录、空目录、嵌套 `entry`）；安装持锁期间索引提交阻塞、发布前过期即中止 | 本地签名夹具拉取、校验、解包、原子发布；默认与区分大小写 APFS 卷落盘复核；中断续传；同名目录已存在时复核 | `cchplugins` 挂载选项核验；未装扩展时空共享根 | 官网索引上线后真实 HTTPS 安装 | PR-2、PR-1 |
 | INV-SECRET | 令牌文件 `0600`/目录 `0700`；停用与重置保留端口和令牌；`ls`、诊断包、日志、`argv` 零令牌；剪贴板私有标记与 60 秒清理；`.cchbackup` 不含令牌 | 真实文件系统权限回放；`privacy-audit` 扫隔离输出 | — | 复制令牌不同步进客机 | PR-3、PR-5 |
-| INV-LIFECYCLE | 删号提交前后崩溃回放、`plugin_instance` 缺失与旧版日志兼容、实例 UUID 不匹配不删、同名重建；`plugins.json` 损坏时保留原件与令牌；卸载冻结、晚到启用被拒、中断续做；加锁顺序无死锁；孤儿清扫各分支 | `AccountCrashTests` 扩展 `SIGKILL` 断点 | 停机/重启保留端口与令牌；重置后重新对账 | 卸载与删号端到端 | PR-3 |
+| INV-LIFECYCLE | 删号提交前后崩溃回放、`plugin_instance` 缺失与旧版日志兼容、实例 UUID 不匹配不删、同名重建；`plugins.json` 损坏时保留原件与令牌；卸载冻结、晚到启用被拒、中断续做；卸载遇无法读取的设置进入 `pending_accounts`、修复后续做；对账快照读取后卸载标记生效则不再下发该项；`on`/`off` 在 `.starting`/`.stopping`/`.stopped`/`.running` 各自的返回与超时；加锁顺序无死锁；孤儿清扫各分支 | `AccountCrashTests` 扩展 `SIGKILL` 断点 | 停机/重启保留端口与令牌；重置后重新对账 | 卸载与删号端到端 | PR-3 |
 | INV-OSS | — | `scripts/privacy-audit.sh` 零发现 | — | — | 每个 PR |
 
-CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵与 L3 快照，矩阵须覆盖 §8.3 全部 20 行。
+CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch p -- …` 回退）、`account_flag`/`env_account` 原值透传与宿主解析各分支、退出码、`ls` 零令牌、`cch claude`/`cch-claude` 零回归。界面（PR-5）按 [UX 规格](../ux/README.md#11-扩展phase-1) 刷新 L2 矩阵与 L3 快照，矩阵须覆盖 §8.3 全部 20 行与「扩展库无法读取」概览级投影。
 
 ## 11. PR 拆分与交接
 
@@ -723,6 +853,6 @@ CLI（PR-4）另须 L0：`plugin`/`p` 账号名兼容（含 `cch plugin`、`cch 
 | PR-5 | `feat/ui-plugins` | T2 | UI、UX 矩阵与快照 |
 | PR-6 | `docs/plugins-guides` | T1 | 用户与开发者指南（仅 `hello-http`）、中英文 README |
 
-**PR-1 与 PR-2 的交接格式**：二者以本文 §4.4 的树摘要算法、§4.5 的共享根布局（`plugins/sha256/<sha256>/`）、§4.6 的挂载选项与本地存储规则、§5.1 的 `plugin_sync` 字段为唯一接口。树摘要算法的同一组测试向量（含 `hello-http` 夹具的期望 `tree_sha256`）须同时出现在 PR-1 的 Rust 测试与 PR-2 的 Swift 测试中，先合入者提交向量，后合入者引用同一份。
+**PR-1 与 PR-2 的交接格式**：二者以本文 §4.4 的树摘要算法、§4.5 的共享根布局（`plugins/sha256/<sha256>/`）、§4.6 的挂载选项与本地存储规则、§5.1 的 `plugin_sync` 字段与停止账本为唯一接口。§4.4 的共同测试向量（期望 `tree_sha256 = b7001510…c3fd3b`）须同时出现在 PR-1 的 Rust 测试与 PR-2 的 Swift 测试中，先合入者以夹具文件提交，后合入者引用同一份。
 
 最后一个 PR 合并后，由另一位按实际合并 SHA 跑完 L2 全套与 L3 端到端（官方索引安装 → `启动` → 复制连接实测 → 暂停/换节点/关机撤流 → 在线导出 → 卸载与删号事务），附真机证据关单。

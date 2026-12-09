@@ -18,7 +18,7 @@
 ├── guest-bin/<hash>/            # 校验后的随 App 客机程序，只读挂载
 ├── plugins/                     # 全局扩展库（见 plugin.md §6）
 │   ├── .lock                    # 全局扩展库锁（flock，0600）
-│   ├── library.json             # 已安装扩展登记，含 tree_sha256 与 installed/removing 状态（0600 原子写）
+│   ├── library.json             # 已安装扩展登记，含 tree_sha256、installed/removing 状态与 pending_accounts（0600 原子写）
 │   ├── index-state.json         # 官方签名索引 serial 高水位（0600 原子写）
 │   ├── sha256/<hash>/           # 已校验只读制品（目录 0555，文件 0444/0555）；sha256/ 根 0755 为 cchplugins 共享源
 │   └── part/                    # 0700：<hash>.part 下载断点、<hash>.verify-<uuid> 校验中归档、<uuid>.staging/ 解包暂存
@@ -73,11 +73,11 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 
 扩展状态不升级 `layout-version`，仍为 `3`。旧版 App 打开含扩展数据的数据根时照常加载账号，忽略 `plugins/`、`accounts/<id>/plugins.json` 与 `secrets/plugins/`，也不会运行扩展。扩展状态不写入 `config.json`，避免旧版 `AccountConfig` 回写丢弃。
 
-- `accounts/<id>/plugins.json` 的 `version` 当前为 `1`，内含不可复用的 `account_instance_uuid` 与各扩展的 `enabled`。文件随账号目录一起移入删除工件；同名重建账号生成新 UUID。读取区分三种结果：`ENOENT` 表示未启用任何扩展；合法 v1 正常使用；未知 `version`、解析失败、权限或类型不符及其他 I/O 错误时，该账号扩展全部停用，保留原件和该账号全部令牌文件，不改写，孤儿清扫跳过该账号。
+- `accounts/<id>/plugins.json` 的 `version` 当前为 `1`，内含不可复用的 `account_instance_uuid` 与各扩展的 `enabled`。文件随账号目录一起移入删除工件；同名重建账号生成新 UUID。读取区分三种结果：`ENOENT` 表示未启用任何扩展；合法 v1 正常使用；未知 `version`、解析失败、权限或类型不符及其他 I/O 错误时，该账号扩展全部停用，保留原件和该账号全部令牌文件，不改写，孤儿清扫跳过该账号；卸载遇到此类账号时同样不删令牌、不改写，只把账号 ID 记入 `library.json` 该项的 `pending_accounts`，待文件可读后续做。`library.json` 本身无法读取时扩展功能整体不可用，保留原件。
 - `secrets/plugins/<account-id>/<plugin-id>.json` 按账号目录、扩展文件两级分层，避免含连字符的 ID 拼接歧义。文件记录 `account_instance_uuid`、稳定 `host_port`、令牌与令牌版本，与 `plugins.json` 实例 UUID 不符的文件视为孤儿，按 [账号事务契约](account-txn.md#扩展清理) 清扫。令牌不进入配置、日志、`argv`、诊断包或备份。
 - `secrets/plugins/` 的端口与令牌在停用、停机、重启、App 升级与重置后保持不变，只在卸载、删号或孤儿清扫时删除。
 - App 启动时确保 `plugins/sha256/` 是属主为当前用户、无符号链接组件的 `0755` 真实目录，未安装扩展时为空目录。构建 VM 时只给本次以 `fixed_node` 开机的账号附加只读 VirtioFS 设备 tag `cchplugins`（独立于 `cchshare`），校验失败则不附加，账号照常开机，扩展显示存储异常。`host_direct`、`offline`、待绑定账号与备份/恢复的离线临时 VM 不附加该设备；运行中从 `offline` 热绑定的账号须重启后才有该设备，运行时按构建时记录的 `pluginDeviceAttached` 判断。
-- 客机以 `ro,nosuid,nodev,noexec` 挂载到 `/mnt/cchplugins`，不直接执行其中文件：先复制到客机本地 `/var/lib/cch-plugins/.store/<tree_sha256>/`（root 所有、只读），按宿主下发的树摘要核验后再执行。
+- 客机以 `ro,nosuid,nodev,noexec` 挂载到 `/mnt/cchplugins`，不直接执行其中文件：复制前以挂载 ID 与 `fstatfs` 标志确认源目录仍来自已核验的 `noexec` 挂载，复制到客机本地 `/var/lib/cch-plugins/.store/<tree_sha256>/`（root 所有、只读），按宿主下发的树摘要核验后再执行；摘要不符拒绝启动。
 - 客机扩展数据位于客机盘 `/var/lib/cch-plugins/<plugin-id>/`（专属用户 `0700`），不在 `/home/claude` 下，重置账号时与本地存储一起随客机盘清空。
 
 完整规则见 [扩展契约](plugin.md)。
@@ -140,7 +140,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
   - Claude Code 数据与会话：`/home/claude/.claude/` 与 `/home/claude/.claude.json`
 - **VirtioFS 共享目录仅放项目源码**：
   - 统一挂载在 `/mnt/share/<folder-name>`（单 VirtioFS `VZMultipleDirectoryShare` tag `cchshare`，在客机 `/etc/fstab` 自动挂载至 `/mnt/share`，绑定到 `/home/claude/share`）。
-  - 扩展制品走独立只读设备 `cchplugins`（`/mnt/cchplugins`，`noexec`），不进入 `cchshare` 及其共享代次和同路径绑定。扩展进程在启动时获得私有传播的挂载命名空间，遮蔽 `/home/claude`、`/mnt/share`（含 `__cchouse_transfer__`）、`/Users`、`/Volumes`、`/mnt/cchbin`、`/mnt/cchclaude`、`/mnt/cchplugins`；之后守护进程命名空间的挂载变化不传播进扩展。在线导出前宿主须取得全部扩展的停止回执。
+  - 扩展制品走独立只读设备 `cchplugins`（`/mnt/cchplugins`，`noexec`），不进入 `cchshare` 及其共享代次和同路径绑定。扩展进程在启动时获得私有传播的挂载命名空间，遮蔽 `/home/claude`、`/mnt/share`（含 `__cchouse_transfer__`）、`/Users`、`/Volumes`、`/mnt/cchbin`、`/mnt/cchclaude`、`/mnt/cchplugins`；之后守护进程命名空间的挂载变化不传播进扩展。在线导出由账号独占许可持有扩展启动禁令，覆盖从撤流到传输共享移除并提交栅栏的整个窗口。
   - 禁止将整个 `$HOME`、`~/.ssh`、`~/.aws` 等敏感目录默认挂载；UI 添加目录时如用户选择家目录或 `~/.ssh` 需弹窗警示。
 
 ## 4. `cch` CLI ↔ 宿主 App 本地控制协议（`run/control.sock`）
