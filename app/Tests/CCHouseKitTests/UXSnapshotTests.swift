@@ -678,6 +678,24 @@ final class UXSnapshotTests: XCTestCase {
         return try renderBitmap(h)
     }
 
+    private func compareMountedSteps(_ name: String, host: NSView, baseline: NSBitmapImageRep) throws {
+        let expected = try rgba(baseline)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while true {
+            // SwiftUI can start a row transition on the first update after a slow layout.
+            // Advance both the run loop and layout until the exact final frame is visible.
+            settle(host)
+            let png = try XCTUnwrap(try renderBitmap(host).representation(using: .png, properties: [:]))
+            let rendered = try XCTUnwrap(NSBitmapImageRep(data: png))
+            if baseline.pixelsWide == rendered.pixelsWide, baseline.pixelsHigh == rendered.pixelsHigh,
+               try rgba(rendered) == expected { return }
+            if ContinuousClock.now >= deadline {
+                try compareShot(name, baseline: baseline, renderedPNG: png)
+                return
+            }
+        }
+    }
+
     /// Issue #202: updating wizard.steps / wizard.phase on a live mounted sheet must refresh all three
     /// StepRows (both on pass and on failure), matching a freshly rendered sheet instead of freezing on
     /// 「检测中… / 等待 / 等待」.
@@ -715,9 +733,7 @@ final class UXSnapshotTests: XCTestCase {
 
             wizard.steps = passedSteps
             wizard.phase = .passed
-            settle(view, seconds: 0.35)
-            let actualPNG = try XCTUnwrap(try renderBitmap(view).representation(using: .png, properties: [:]))
-            try compareShot("issue-202-account-entry-passed", baseline: expectedRep, renderedPNG: actualPNG)
+            try compareMountedSteps("issue-202-account-entry-passed", host: view, baseline: expectedRep)
         }
 
         // 2. NodeSheet (更换节点): .checking -> .failed, before and after the other rows pass.
@@ -752,9 +768,7 @@ final class UXSnapshotTests: XCTestCase {
 
             wizard.steps = failedSteps
             wizard.phase = .failed(failedMsg)
-            settle(view, seconds: 0.35)
-            let actualPNG = try XCTUnwrap(try renderBitmap(view).representation(using: .png, properties: [:]))
-            try compareShot("node-sheet-\(stage)-failed", baseline: expectedRep, renderedPNG: actualPNG)
+            try compareMountedSteps("node-sheet-\(stage)-failed", host: view, baseline: expectedRep)
         }
     }
 
