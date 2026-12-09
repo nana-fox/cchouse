@@ -21,6 +21,7 @@ use super::{
     clipboard_image::Images,
     desktop::{Desktop, Geometry},
     ime::{ImeBridge, ImeState},
+    plugins::{Supervisor, Sync as PluginSync},
     scroll::ScrollDevice,
     state::{self, GuestState},
     user::{GuestUser, Spawn, bounded_output},
@@ -71,6 +72,7 @@ impl Control {
             writer,
             rx,
             self.desktop.events.subscribe(),
+            self.state.plugins.subscribe(),
             self.desktop.ready.subscribe(),
             self.ime.state(),
         );
@@ -79,6 +81,7 @@ impl Control {
             responses,
             &self.claude_status_run,
             &self.claude_status_slots,
+            &self.state.plugins,
             |request| {
                 let control = Arc::clone(&self);
                 async move { control.respond(request).await }
@@ -92,6 +95,7 @@ impl Control {
         responses: mpsc::Sender<io::Result<Vec<u8>>>,
         claude_status_run: &Arc<Semaphore>,
         claude_status_slots: &Arc<Semaphore>,
+        plugins: &Arc<Supervisor>,
         respond: impl Fn(Request) -> Response,
     ) -> io::Result<()> {
         let mut bytes = Vec::new();
@@ -104,6 +108,30 @@ impl Control {
                 .as_str()
                 .ok_or_else(|| invalid("missing request id"))?
                 .to_owned();
+            if message["op"] == "plugin_sync" {
+                let admission = PluginSync::parse(&bytes).and_then(|request| {
+                    let sync_slot = plugins.try_sync()?;
+                    let response_slot =
+                        responses.clone().try_reserve_owned().map_err(|_| "busy")?;
+                    Ok((request, sync_slot, response_slot))
+                });
+                match admission {
+                    Ok((request, sync_slot, response_slot)) => {
+                        tokio::spawn(plugins.clone().reconcile(request, sync_slot, move |reply| {
+                            response_slot.send(line(&reply, MAX_LINE));
+                        }));
+                    }
+                    Err(code) => {
+                        responses
+                            .send(line(&Supervisor::error(&id, code), MAX_LINE))
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed")
+                            })?;
+                    }
+                }
+                continue;
+            }
             let response = match serde_json::from_value::<Request>(message) {
                 Ok(request) if matches!(request.operation, Operation::ClaudeStatus) => {
                     while status_tasks.try_join_next().is_some() {}
@@ -316,6 +344,7 @@ async fn write_output<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut responses: mpsc::Receiver<io::Result<Vec<u8>>>,
     mut events: broadcast::Receiver<Value>,
+    mut plugin_events: broadcast::Receiver<Value>,
     mut ready: watch::Receiver<Option<Geometry>>,
     mut ime_state: watch::Receiver<ImeState>,
 ) -> io::Result<()> {
@@ -349,6 +378,15 @@ async fn write_output<W: AsyncWrite + Unpin>(
             event = events.recv() => match event {
                 Ok(value) => writer.write_all(&line(&value, MAX_LINE)?).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            event = plugin_events.recv() => match event {
+                Ok(value) => writer.write_all(&line(&value, MAX_LINE)?).await?,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Dropping a plugin event can hide an instance revocation.
+                    // Close this subscriber so the host must ping and resync.
+                    return Err(io::Error::other("plugin events lagged"));
+                }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }
@@ -459,7 +497,7 @@ async fn read_auth_command(user: &GuestUser) -> Option<Value> {
 }
 
 fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64, state: &GuestState) -> Value {
-    json!({
+    let mut response = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": option_env!("CCH_GUESTD_BUILD").unwrap_or("dev"),
         "gui_ready": gui_ready,
@@ -468,7 +506,9 @@ fn ping(gui_ready: bool, ime_bridge: bool, uptime_ms: u64, state: &GuestState) -
         "guestd_boot_id": state.boot_id(),
         "cgroup_reap": state.cgroup_reap(),
         "capabilities": state.caps(),
-    })
+    });
+    state.plugins.ping(&mut response);
+    response
 }
 
 async fn read_guest_json(user: &GuestUser, path: &Path) -> Option<Value> {
@@ -514,9 +554,24 @@ mod tests {
                 let (_events, event_rx) = broadcast::channel(1);
                 let (_ready, ready_rx) = watch::channel(None);
                 let (_ime, ime_rx) = watch::channel(ImeState::default());
+                let plugins = Arc::new(Supervisor::new(state::tests::BOOT.into(), None));
                 serve_connection(
-                    Control::requests(BufReader::new(reader), responses, &run, &slots, respond),
-                    write_output(writer, response_rx, event_rx, ready_rx, ime_rx),
+                    Control::requests(
+                        BufReader::new(reader),
+                        responses,
+                        &run,
+                        &slots,
+                        &plugins,
+                        respond,
+                    ),
+                    write_output(
+                        writer,
+                        response_rx,
+                        event_rx,
+                        plugins.subscribe(),
+                        ready_rx,
+                        ime_rx,
+                    ),
                 )
                 .await
             });
@@ -559,6 +614,41 @@ mod tests {
             drop(self.client);
             timeout(RESPONSE_TIMEOUT, self.task).await.unwrap().unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn plugin_sync_uses_strict_decoding_at_the_control_entry_point() {
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            |request| async move { json!({"id": request.id, "ok": true}) },
+        );
+        let request = json!({
+            "id": "sync", "op": "plugin_sync", "guestd_boot_id": state::tests::BOOT,
+            "sync_generation": 1, "plugins": [], "stop_ids": ["hello-http"],
+        });
+        let duplicated = request
+            .to_string()
+            .replace("\"plugins\":", "\"plugins\":[],\"plugins\":");
+        connection
+            .client
+            .write_all(format!("{duplicated}\n").as_bytes())
+            .await
+            .unwrap();
+        let invalid = connection.receive().await;
+        assert_eq!(invalid["code"], "protocol_error");
+        connection.send(request).await;
+        let accepted = connection.receive().await;
+        assert_eq!(accepted["id"], "sync");
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["sync_generation"], 1);
+        assert_eq!(
+            accepted["results"],
+            json!([{"id":"hello-http","state":"absent"}])
+        );
+        connection.send(json!({"id":"ping","op":"ping"})).await;
+        connection.expect_ok("ping").await;
+        connection.finish().await.unwrap();
     }
 
     #[tokio::test]
@@ -868,6 +958,7 @@ mod tests {
         let (writer, reader) = tokio::io::duplex(512);
         let (responses, response_rx) = mpsc::channel(1);
         let (_events, event_rx) = broadcast::channel(1);
+        let (_plugins, plugin_rx) = broadcast::channel(1);
         let (_ready, ready_rx) = watch::channel(None);
         let initial = ImeState {
             available: true,
@@ -884,6 +975,7 @@ mod tests {
             writer,
             response_rx,
             event_rx,
+            plugin_rx,
             ready_rx,
             ime_rx,
         ));
