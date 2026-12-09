@@ -178,7 +178,8 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 4. 探针进程以 `nobody` 运行，`NoNewPrivs: 1`，`CapBnd`/`CapEff`/`CapPrm`/`CapAmb` 全零（读 `/proc/<pid>/status`）。
 5. 脱离会话的 `sleep` 后代也在探针叶子内；`cgroup.kill` 后 `cgroup.procs` 为空并成功 `rmdir`。
 6. 探针前后宿主命名空间的 `/proc/self/mountinfo` 一致，无挂载泄漏。
-7. `/mnt/cchplugins` 挂载核验（§4.6）通过。未附加 `cchplugins` 设备时探针在本项失败，`plugin_host` 不报告。
+7. `/mnt/cchplugins` 挂载核验（§4.6）通过。
+8. 内核支持对 `AF_UNIX` 已连接 socket 读取 `SO_PEERPIDFD`（探针以一对本地 socket 实测）。不支持时 `plugin_host` 不报告。未附加 `cchplugins` 设备时探针在本项失败，`plugin_host` 不报告。
 
 探针总时限 3 秒。超时或失败时只清理探针叶子（`cgroup.kill`、等待清空至多 2 秒、`rmdir`），不触碰 `sessions/` 或其他叶子；残留叶子留给下次启动清扫。探针失败时 `plugin_sync` 对所有启用项返回 `unsupported`，账号的终端、浏览器、共享目录等常规功能不受影响。现行镜像与旧盘的可用性由 L2 实测。
 
@@ -224,7 +225,7 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 **端点归属证明（内核强制，冻结）**：每次拨号 `connect` 成功后、转正之前，supervisor 对已连接的上游 socket 读取 `SO_PEERCRED`。Linux 对 `AF_UNIX` 流 socket 返回对端**监听 socket 执行 `listen()` 时**由内核记录的 `pid`、`uid`、`gid`，扩展无法伪造。须同时满足：
 
 1. `uid` 与 `gid` 等于 `cchp-<id>` 的 UID/GID。该 UID 只由本扩展的启动器授予：进程只能经 `CLONE_INTO_CGROUP` 进入当前实例叶子；旧实例的进程在其关闭回执前已全部清空；guestd 重启遗留的旧叶子未确认清净时不启动任何实例（§3.2）。因此持有该 UID 的进程只能属于当前实例。
-2. `/proc/<pid>/cgroup` 指向当前实例叶子。读取失败（进程已退出）即判失败，不放宽。
+2. 从同一已连接 socket 读取 `SO_PEERPIDFD`，得到内核对该监听进程的 pidfd（固定进程身份，不受 PID 复用影响）。依次：确认 pidfd 指向的进程存活（`pidfd_send_signal(pidfd, 0, NULL, 0)` 成功）；由该 pidfd 的 `fdinfo` 取 PID，读取 `/proc/<pid>/cgroup` 与 `/proc/<pid>/status`，要求叶子为当前实例叶子、实际 UID/GID 等于 `cchp-<id>`；读取后再次确认 pidfd 仍存活，以证明所读的 `/proc` 项属于同一进程。获取 pidfd 失败、进程已退出或任一项不符即判失败，不放宽。转正时（第 3 步）再次确认该 pidfd 存活。
 3. 连接经 supervisor 持有的端点目录 fd 发起（`connect` 路径为 `/proc/self/fd/<dir_fd>/http.sock`），目录为当前实例所建且未被替换（`fstat` 的设备号与 inode 与创建时一致）。
 
 扩展对自身监听 socket 的任何操作（`shutdown`、关闭、重新 `listen`、在同目录换绑）都只能产生同一 UID、同一叶子的新监听者，无法让连接落到其他实例或其他用户；凭据不符一律拒绝。因此不再依赖端口排他性或 `/proc/net/tcp` 快照。
@@ -413,9 +414,9 @@ d<NUL>share/empty<NUL>0555<NUL>0<NUL><LF>
 | 整批失败 | `{id, ok:false, error:"…", code}`，`code` 取 `protocol_error`、`stale_instance`、`stale_generation`、`busy`。客机状态不变 |
 | 整批受理 | `{id, ok:true, guestd_boot_id, sync_generation, forward_ready:bool, plugin_sweep_state, results:[{id, state, instance_id?, code?}]}` |
 
-- **停止账本**：客机为当前 `guestd_boot_id` 维护内存账本，记录本生命周期内收到过的每个扩展 `id` 及其最终状态（`running`、`stopped`、`failed(code)`），上限 1024 项（超出时整批返回 `protocol_error`，宿主退回停机路径）。账本只随 guestd 重启清空，不因某次同步移除该项而遗忘。
+- **停止账本**：客机为当前 `guestd_boot_id` 维护内存账本，只记录本生命周期内**实际进入过启动流程**（含启动失败）或被停止过的扩展 `id` 及其最终状态（`running`、`stopped`、`failed(code)`）。仅出现在 `stop_ids` 中、从未启动过的 `id` **不入账**，每次查询都报告 `absent`，重试结果一致。账本上限 1024 项（超出时整批返回 `protocol_error`，宿主退回停机路径）。账本只随 guestd 重启清空，不因某次同步移除该项而遗忘。
 - `results` 覆盖**请求 `plugins` 中的全部项 ∪ `stop_ids` ∪ 账本中的全部项**，每个 `id` 恰一条。因此 ACK 丢失后宿主以新代次重发同一请求时，此前已停止的项仍逐项报告 `stopped`，停止证明可重复取得。
-- `absent`：该 `id` 本 guestd 生命周期内从未启动过（不在账本中），因此本生命周期内不存在它的任何实例。只有在同一响应的 `plugin_sweep_state == "clean"` 时，`absent` 才能排除上一生命周期遗留的进程。
+- `absent`：该 `id` 本 guestd 生命周期内从未进入启动流程（不在账本中），因此本生命周期内不存在它的任何实例；只被查询不会改变这一结论。只有在同一响应的 `plugin_sweep_state == "clean"` 时，`absent` 才能排除上一生命周期遗留的进程。
 - `results` 中**未出现**的 `id` 不代表任何结论；空账本、空 `results` 都不能证明任何扩展已停，宿主须把目标放进 `stop_ids` 显式取得逐项结果。
 - 客机在所有应停止的项都完成停止流程（§3.8，各自上限 5 秒）后才回复。被停止或此前已停止的项报告 `stopped`（叶子已删除、连接表为空、监听已关闭），停止超时报告 `failed` + `stop_timeout`；后续每次不启用该项的同步都重试停止其残留叶子。
 - 启用项在回复时可为 `starting`、`running`（附 `instance_id`）或 `failed`（附 `code`）。之后的变化通过事件推送。
@@ -560,7 +561,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | 每方向待写缓冲 | 256 KiB，满则停止读取对端 |
 | 慢客户端单次写入停滞 | 15 秒后断开两端 |
 
-**错误响应**：代理自产的错误（含 `503`、`502`、`504`、`4xx`）对非 `HEAD` 请求固定 `Content-Type: application/json`、`Content-Length` 与正文 `{"error":"<code>"}`；对 `HEAD` 请求只发送相同的状态行与 `Content-Type`，不发 `Content-Length`、`Transfer-Encoding` 与正文，然后关闭连接。正文中的 `code` 取 `bad_request`、`unauthorized`、`forbidden`、`not_found`、`method_not_allowed`、`misdirected`、`expectation_failed`、`too_large`、`too_many`、`unavailable`、`bad_gateway`、`timeout`。错误正文、日志与诊断绝不反射令牌、请求路径、查询参数、请求头值或请求体。
+**错误响应**：代理自产的错误（含 `503`、`502`、`504`、`4xx`）对非 `HEAD` 请求固定 `Content-Type: application/json`、`Content-Length` 与正文 `{"error":"<code>"}`；对 `HEAD` 请求发送相同的状态行，并保留该状态在本节规定的全部响应头（如 `Content-Type`、`401` 的 `WWW-Authenticate: Bearer`），只省略 `Content-Length`、`Transfer-Encoding` 与正文，然后关闭连接。正文中的 `code` 取 `bad_request`、`unauthorized`、`forbidden`、`not_found`、`method_not_allowed`、`misdirected`、`expectation_failed`、`too_large`、`too_many`、`unavailable`、`bad_gateway`、`timeout`。错误正文、日志与诊断绝不反射令牌、请求路径、查询参数、请求头值或请求体。
 
 ### 5.6 撤销域与撤流
 
@@ -693,8 +694,8 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 - **换节点**：按既有顺序先撤流（扩展转发随网络代次撤销），新网络代次开放后 F 重新成立。
 - **`CCHBK01`** 保持 `format_version = 1`，不包含扩展制品、库状态、启用意图、端口、令牌与客机扩展数据目录。恢复的账号扩展全部停用。离线临时启动的导出/恢复 VM 不附加 `cchplugins`，不运行扩展。
 - **在线导出的扩展启动禁令**：禁令是账号的内存标志，由导出的账号独占操作许可（`beginOperation(.exportBackup)`）持有，窗口如下：
-  1. 取得导出许可后、做任何传输共享操作之前，设置禁令。从此刻起不会启动任何新实例。F 随之不成立（`forward_epoch` 推进，§5.6），撤流；之后新请求得到 `503`。
-  2. 下发 `plugin_sync`：禁令下期望集合为空，`stop_ids` 为 `library.json` 中的全部 `id`（§5.1）。响应须为 `plugin_sweep_state == "clean"`，且 `results` 每一项都是 `stopped` 或 `absent`。`clean` 保证本生命周期之外没有扩展进程，账本又覆盖本生命周期启动过的全部实例，因此这一响应证明该账号**零实例**。任一条件不满足即中止导出，报告「无法暂停扩展」：尚未挂载传输共享，直接清除禁令、释放许可并按意图重新对账。
+  1. 取得导出许可后、做任何传输共享操作之前，在撤销域内设置禁令，并**取消**尚未发出的对账与排队重试；已经发出但尚未应答的同步不撤回，其效果由第 2 步代次更大的空同步覆盖（客机按代次串行处理，空同步同时停止退避重启中的项）。从此刻起宿主不再发出含启用项的同步，客机也不会因宿主请求启动新实例。F 随之不成立（`forward_epoch` 推进，§5.6），撤流；之后新请求得到 `503`。
+  2. 下发 `plugins: []` 的 `plugin_sync`（不带 `stop_ids`，不受其 256 项上限约束）。响应须为 `plugin_sweep_state == "clean"`，且 `results`（此时即完整账本）每一项都是 `stopped`。`clean` 保证本生命周期之外没有扩展进程，账本覆盖本生命周期进入过启动流程的全部实例，因此这一响应证明该账号**零实例**。任一条件不满足即中止导出，报告「无法暂停扩展」：尚未挂载传输共享，直接清除禁令、释放许可并按意图重新对账。
   3. 向 `cchshare` 加入 `__cchouse_transfer__`，执行导出。
   4. 禁令持有期间，普通对账、控制通道重连、guestd 重启后的重新对账、排队的重试一律按空期望集合下发，不会启动任何扩展；listener 保持（L 成立时），新请求得到 `503`。
   5. 导出清理（`AccountBackupCoordinator.cleanupResources`）移除传输共享，且对应 `share_fence_commit` 成功之后，才清除禁令，再释放许可并按意图重新对账。
@@ -825,7 +826,7 @@ cch plugin rm <扩展>                   全局卸载
 
 | 编号 | 内容 |
 |---|---|
-| **INV-GUEST** | 扩展经 `CLONE_INTO_CGROUP` 原子入组，以独立启动器、非 `sudo` 专属 UID、清空的能力集、`no_new_privs`、委派 cgroup 限额与专属 `0700` HOME 运行；在启动时建立的私有挂载命名空间中遮蔽 `/home/claude`、`/mnt/share`、同路径根与全部宿主导出设备；只执行客机本地按树摘要核验的副本；HTTP 端点为实例专属 `0700` 目录中的 `AF_UNIX` socket，每次拨号以 `SO_PEERCRED`（UID 与当前叶子）由内核证明归属，拨号前登记在途、完成后在串行域复核转正，撤销发出关闭回执；`1028` 绑定 `VMADDR_CID_HOST` 与 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，故障隔离不拖停控制通道；扩展清扫限时，以 `plugin_sweep_state` 报告 `sweeping`/`clean`/`residual`/`unknown`，残留只关闭 `plugin_host`；停止账本使停止证明可重复取得；无 `plugin_host` 拒启 |
+| **INV-GUEST** | 扩展经 `CLONE_INTO_CGROUP` 原子入组，以独立启动器、非 `sudo` 专属 UID、清空的能力集、`no_new_privs`、委派 cgroup 限额与专属 `0700` HOME 运行；在启动时建立的私有挂载命名空间中遮蔽 `/home/claude`、`/mnt/share`、同路径根与全部宿主导出设备；只执行客机本地按树摘要核验的副本；HTTP 端点为实例专属 `0700` 目录中的 `AF_UNIX` socket，每次拨号以 `SO_PEERCRED`（UID/GID）与 `SO_PEERPIDFD`（存活且位于当前叶子）由内核证明归属，拨号前登记在途、完成后在串行域复核转正，撤销发出关闭回执；`1028` 绑定 `VMADDR_CID_HOST` 与 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，故障隔离不拖停控制通道；扩展清扫限时，以 `plugin_sweep_state` 报告 `sweeping`/`clean`/`residual`/`unknown`，残留只关闭 `plugin_host`；停止账本使停止证明可重复取得；无 `plugin_host` 拒启 |
 | **INV-LISTEN** | 代理仅绑 `127.0.0.1`（全局唯一真实 `bind`）；逐请求严格校验 framing、唯一 `Host`、`Connection`、方法/路径与单一 `Bearer` 令牌（常量时间），拒绝 `Origin`/`Sec-*`/升级；转发前重建请求头并剥离凭据头；响应侧按 `Connection` 动态剥离逐跳字段、丢弃 trailer、剥离 `Set-Cookie` 与 `Location`，`3xx`/`101`/升级替换为 `502`，`204` 先于 `HEAD` 判定并拒绝任何 `Content-Length`/`Transfer-Encoding`，`HEAD` 响应与代理自产的 `HEAD` 错误均无正文且不分块，中途失败直接断开，错误不反射敏感信息 |
 | **INV-GATE** | 区分可监听与可转发；准入票据与所有 fd、握手、keep-alive、SSE 和待写缓冲在同一撤销域登记；任一失效事件（含 `forward_ready` 变假与实例更换）入域后 `≤ 1s` 关闭全部登记 fd（含空闲 keep-alive 与静默 SSE，不写 `503`）；L 成立而 F 为假期间的新连接得到 `503`；另一账号并发 SSE 不断流；`host_direct`/`offline`/待绑定/离线备份启动永不启扩展；在线导出由独占许可持有扩展启动禁令：取得许可起不启动新实例，取得 `clean` 下的零实例证明后直至清理完成保证零实例，失败退回停机；停止证明只认 `plugin_sweep_state == "clean"` 下的逐项 `stopped`/`absent` 或 VM 已停 |
 | **INV-ARTIFACT** | 官方索引须经内置 Ed25519 公钥离线验签，并在库锁内原子比较提交单调 `serial`；归档在同一 fd 上校验 `sha256` 后安全解包（逐组件含隐式父目录的 APFS 别名防护、独占创建、落盘名称复核）并原子发布；树摘要按逐字节冻结定义与共同向量计算，客机冷复制前确认源自已核验 `noexec` 挂载、复制后独立重算，不符拒启；安装在同一次库锁内完成核对至发布，发布前复核时效；`cchplugins` 只读 `noexec` 挂载；零安装脚本 |
@@ -844,9 +845,9 @@ cch plugin rm <扩展>                   全局卸载
 
 | 不变量 | L0 | L1 | L2 | L3 | PR |
 |---|---|---|---|---|---|
-| INV-GUEST | 清单封闭字段与禁止字段拒装（含监听地址与端口）；用户核验拒绝既有 `sudo` 成员；`plugin_sync` 拒未知字段与旧代次；ACK 丢失后以新代次重发同一列表仍逐项得到 `stopped`（停止账本）；新 guestd 首次 `ping` 为 `sweeping` 时空同步与空账本都不构成停止证明，`sweeping`/`residual`/`unknown`/缺省字段均判无证明；`stop_ids` 中从未启用的项在 `clean` 下得 `absent`，与启用项重叠即 `protocol_error`；未变启用项跨代次保留 `instance_id`，响应先于同代次事件；拨号在途登记、转正前撤销则关闭两端、关闭回执晚于连接表清空；`1028` 非宿主 CID、坏握手（重复键、类型、超长、超时）、旧实例与旧 `instance_id` 拒绝；预鉴权限额；注入 `1028` 错误后 `1024/1025/1026` 存活；启动器步骤顺序与 fd 保留集；`SO_PEERCRED` 的 UID、GID 或叶子不符、监听进程已退出、端点目录被替换都拒绝转正 | — | 现行镜像与旧盘：cgroup 布局迁移后会话回收照旧；注入无法回收的旧扩展叶子时 `ping` 与控制通道照常可用，首次 `ping` 为 `sweeping`、3 秒后为 `residual` 且不报告 `plugin_host`；`plugin_host` 探针（控制器回读、`CLONE_INTO_CGROUP`、能力与 `NoNewPrivs` 读回、脱离后代回收、无挂载泄漏、3 秒时限）；以专属 UID 访问全部遮蔽路径得 `EACCES`，且在共享栅栏/同路径对账期间复测；**隔离探针**在挂载替代传输共享目录时以专属 UID 访问得 `EACCES`；扩展持有任意 TCP `LISTEN` 即 `endpoint_unverified`；扩展对自身监听 socket `shutdown`、重新 `listen` 或在端点目录换绑后，连接仍只被证明属于当前实例，其他 UID 无法进入或列举 `/run/cch-plugins/`；**冷复制**时宿主制品被替换返回 `artifact_mismatch` 并拒启，**命中本次已核验副本**时替换宿主制品不影响执行内容，guestd 重启后本地副本按自身内容重算；`guestd` 重启回收 | — | PR-1 |
-| INV-LISTEN | RFC 9110/9112 负例（双 framing、多 `Host`、obs-fold、裸 CR、HTTP/1.0、绝对 URI、非法百分号编码、`Connection` 其他 token、请求 trailer）；keep-alive 逐请求鉴权；常量时间比较；请求头白名单与保留头集合；响应 `Connection` 列名剥离、trailer 丢弃、`Set-Cookie`/`Location` 剥离后其余照常转发、3xx/101/非白名单类型替换为 `502`；`204`（含对 `HEAD` 的 `204`）带任何 `Content-Length` 或 `Transfer-Encoding` 仅凭头部即替换为 `502`，合法 `204` 头部后的多余字节不读取、不等待即交付；对 `HEAD` 的其他响应保留合法 `Content-Length`、不发正文与 `Transfer-Encoding`；代理自产错误对 `HEAD` 无正文；以关闭定界的响应改为 chunked；响应中途 EOF、超限与长度不符断开连接；错误正文固定且不含输入 | 本地回环端到端：`hello-http` 替身 + SSE 逐事件；仅 `127.0.0.1` 可连 | 真机 `lsof` 核验无 `*:` 监听 | 外部客户端复制地址与令牌实测 | PR-3 |
-| INV-GATE | 可监听与可转发逐项置假（含 `pluginDeviceAttached`、启动禁令）；**判据一**：F 变假时既有空闲 keep-alive 被关闭且未收到任何字节；**判据二**：listener 保留而 F 为假时新连接得到 `503`；`forward_ready` 变假、实例更换、`guestd_boot_id` 变化各自关闭空闲 keep-alive 与静默 SSE；票据在每个异步完成点复核；撤流时全部入册 fd 关闭、待写缓冲丢弃；启动禁令下重连、guestd 重启与排队重试的期望集合均为空；`host_direct` 切换先取停止证明 | 替身网关事件驱动撤流计时 | 双账号并发 SSE：暂停、换节点、Xray 退出、失联各自 `≤ 1s`（单调钟至最后一个 fd 关闭）且另一账号不断流；暂停期 `503`；`forward_ready` 变假后静默 SSE `≤ 1s` 关闭；`host_direct`、`offline`、离线备份启动不监听；**真实在线导出**全程（撤流至传输共享移除并提交栅栏）客机无扩展实例、期间重启 guestd 也不启动扩展，结束后恢复；注入移除失败时退回停机 | 暂停 / 换节点 / 关机撤流端到端 | PR-3 |
+| INV-GUEST | 清单封闭字段与禁止字段拒装（含监听地址与端口）；用户核验拒绝既有 `sudo` 成员；`plugin_sync` 拒未知字段与旧代次；ACK 丢失后以新代次重发同一列表仍逐项得到 `stopped`（停止账本）；新 guestd 首次 `ping` 为 `sweeping` 时空同步与空账本都不构成停止证明，`sweeping`/`residual`/`unknown`/缺省字段均判无证明；`stop_ids` 中从未启动的项在 `clean` 下得 `absent`，重复查询仍为 `absent` 且不入账，与启用项重叠即 `protocol_error`；在线导出以 `plugins: []` 与完整账本证明零实例，不依赖 `stop_ids`；未变启用项跨代次保留 `instance_id`，响应先于同代次事件；拨号在途登记、转正前撤销则关闭两端、关闭回执晚于连接表清空；`1028` 非宿主 CID、坏握手（重复键、类型、超长、超时）、旧实例与旧 `instance_id` 拒绝；预鉴权限额；注入 `1028` 错误后 `1024/1025/1026` 存活；启动器步骤顺序与 fd 保留集；`SO_PEERCRED` 的 UID/GID 不符、`SO_PEERPIDFD` 获取失败或所指进程已退出（含 PID 已被叶子内另一进程复用）、叶子不符、端点目录被替换都拒绝转正 | — | 现行镜像与旧盘：cgroup 布局迁移后会话回收照旧；注入无法回收的旧扩展叶子时 `ping` 与控制通道照常可用，首次 `ping` 为 `sweeping`、3 秒后为 `residual` 且不报告 `plugin_host`；`plugin_host` 探针（控制器回读、`CLONE_INTO_CGROUP`、能力与 `NoNewPrivs` 读回、脱离后代回收、无挂载泄漏、3 秒时限）；以专属 UID 访问全部遮蔽路径得 `EACCES`，且在共享栅栏/同路径对账期间复测；**隔离探针**在挂载替代传输共享目录时以专属 UID 访问得 `EACCES`；扩展持有任意 TCP `LISTEN` 即 `endpoint_unverified`；扩展对自身监听 socket `shutdown`、重新 `listen` 或在端点目录换绑后，连接仍只被证明属于当前实例，其他普通 UID 无法进入 `0700` 的实例端点目录（父目录 `0711` 可穿越、只禁止列举）；**冷复制**时宿主制品被替换返回 `artifact_mismatch` 并拒启，**命中本次已核验副本**时替换宿主制品不影响执行内容，guestd 重启后本地副本按自身内容重算；`guestd` 重启回收 | — | PR-1 |
+| INV-LISTEN | RFC 9110/9112 负例（双 framing、多 `Host`、obs-fold、裸 CR、HTTP/1.0、绝对 URI、非法百分号编码、`Connection` 其他 token、请求 trailer）；keep-alive 逐请求鉴权；常量时间比较；请求头白名单与保留头集合；响应 `Connection` 列名剥离、trailer 丢弃、`Set-Cookie`/`Location` 剥离后其余照常转发、3xx/101/非白名单类型替换为 `502`；`204`（含对 `HEAD` 的 `204`）带任何 `Content-Length` 或 `Transfer-Encoding` 仅凭头部即替换为 `502`，合法 `204` 头部后的多余字节不读取、不等待即交付；对 `HEAD` 的其他响应保留合法 `Content-Length`、不发正文与 `Transfer-Encoding`；代理自产错误对 `HEAD` 无正文但保留该状态的必带头：缺少或无效令牌的 `HEAD` 得到 `401` 与 `WWW-Authenticate: Bearer`，且零正文字节；以关闭定界的响应改为 chunked；响应中途 EOF、超限与长度不符断开连接；错误正文固定且不含输入 | 本地回环端到端：`hello-http` 替身 + SSE 逐事件；仅 `127.0.0.1` 可连 | 真机 `lsof` 核验无 `*:` 监听 | 外部客户端复制地址与令牌实测 | PR-3 |
+| INV-GATE | 可监听与可转发逐项置假（含 `pluginDeviceAttached`、启动禁令）；**判据一**：F 变假时既有空闲 keep-alive 被关闭且未收到任何字节；**判据二**：listener 保留而 F 为假时新连接得到 `503`；`forward_ready` 变假、实例更换、`guestd_boot_id` 变化各自关闭空闲 keep-alive 与静默 SSE；票据在每个异步完成点复核；撤流时全部入册 fd 关闭、待写缓冲丢弃；启动禁令下重连、guestd 重启与排队重试的期望集合均为空；`host_direct` 切换先取停止证明 | 替身网关事件驱动撤流计时 | 双账号并发 SSE：暂停、换节点、Xray 退出、失联各自 `≤ 1s`（单调钟至最后一个 fd 关闭）且另一账号不断流；暂停期 `503`；`forward_ready` 变假后静默 SSE `≤ 1s` 关闭；`host_direct`、`offline`、离线备份启动不监听；**真实在线导出**从取得零实例证明起至传输共享移除并提交栅栏，客机无扩展实例（撤流到取得证明之间允许实例仍在停止）；许可前已排队的重试被取消、已发同步被空同步覆盖；期间重启 guestd 也不启动扩展，结束后恢复；注入移除失败时退回停机 | 暂停 / 换节点 / 关机撤流端到端 | PR-3 |
 | INV-ARTIFACT | 篡改签名、非规范 base64url、未知 `key_id`、过期、`serial` 回滚、同 `serial` 异摘要、损坏高水位；列表后高水位推进或过期时拒装；摘要/长度不符；链接、设备、`..`、绝对路径、非白名单 pax 键、特权 mode、非 NFC、完整路径与隐式父目录的大小写/Unicode 别名、文件/目录冲突全拒装；树摘要按 §4.4 共同向量逐字节复现（含隐式目录、空目录、嵌套 `entry`）；安装持锁期间索引提交阻塞、发布前过期即中止 | 本地签名夹具拉取、校验、解包、原子发布；默认与区分大小写 APFS 卷落盘复核；中断续传；同名目录已存在时复核 | `cchplugins` 挂载选项核验；未装扩展时空共享根 | 官网索引上线后真实 HTTPS 安装 | PR-2、PR-1 |
 | INV-SECRET | 令牌文件 `0600`/目录 `0700`；停用与重置保留端口和令牌；`ls`、诊断包、日志、`argv` 零令牌；剪贴板私有标记与 60 秒清理；`.cchbackup` 不含令牌 | 真实文件系统权限回放；`privacy-audit` 扫隔离输出 | — | 复制令牌不同步进客机 | PR-3、PR-5 |
 | INV-LIFECYCLE | 删号提交前后崩溃回放、`plugin_instance` 缺失与旧版日志兼容、实例 UUID 不匹配不删、同名重建；`plugins.json` 损坏时保留原件与令牌；卸载冻结、晚到启用被拒、中断续做；卸载遇无法读取的设置进入 `pending_accounts`、修复后续做；运行中账号从未启用过目标扩展时经 `stop_ids` 得到 `absent` 完成卸载，不卡在 `removing`；对账快照读取后卸载标记生效则不再下发该项；`on`/`off` 在 `.starting`/`.stopping`/`.stopped`/`.running` 各自的返回与超时；加锁顺序无死锁；孤儿清扫各分支 | `AccountCrashTests` 扩展 `SIGKILL` 断点 | 停机/重启保留端口与令牌；重置后重新对账 | 卸载与删号端到端 | PR-3 |
