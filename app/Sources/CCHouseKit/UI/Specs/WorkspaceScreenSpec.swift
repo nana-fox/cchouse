@@ -10,9 +10,9 @@ struct WorkspaceScreenSpec: Equatable, Encodable {
     let powerDisabledReason: String?
 
     static func derive(vmState: AccountRuntime.VMState, needsBinding: Bool, lifecycleRefusal: String?,
-                       startupStatus: String? = nil, disconnected: Bool = false) -> Self {
+                       startupStatus: String? = nil, awaitingGuestStartup: Bool = false, disconnected: Bool = false) -> Self {
         let status: (String, String)
-        if let startupStatus { status = (startupStatus, vmState == .starting ? "Starting…" : "Not responding") }
+        if let startupStatus { status = (startupStatus, awaitingGuestStartup || vmState == .starting ? "Starting…" : "Not responding") }
         else if needsBinding { status = ("待绑定代理", "Proxy required") }
         else if disconnected { status = (AccountPhase.pausedDisconnected.label, "Network paused") }
         else {

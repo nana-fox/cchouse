@@ -767,10 +767,18 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertTrue(WorkspaceScreenSpec.usesTwoColumns(width: 580))
         let timeout = WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil, startupStatus: "未响应")
         XCTAssertEqual(timeout.status, "未响应")
+        XCTAssertEqual(timeout.englishStatus, "Not responding")
         XCTAssertFalse(timeout.isRunning)
+        let waiting = WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil,
+                                                startupStatus: "正在启动…", awaitingGuestStartup: true)
+        XCTAssertEqual(waiting.englishStatus, "Starting…")
+        XCTAssertFalse(waiting.isRunning)
         let disconnected = WorkspaceScreenSpec.derive(vmState: .running, needsBinding: false, lifecycleRefusal: nil, disconnected: true)
         XCTAssertEqual(disconnected.status, AccountPhase.pausedDisconnected.label)
-        try assertSheetMatrix("workspace-scheme-a", title: "方案 A 工作区标题与电源门控", rows: rows,
+        try assertSheetMatrix("workspace-scheme-a", title: "方案 A 工作区标题与电源门控", rows: rows + [
+            Row(state: "waiting-for-guest", pending: false, busy: false, screen: waiting),
+            Row(state: "guest-timeout", pending: false, busy: false, screen: timeout)
+        ],
                               headers: ["电源状态", "待绑定", "账号操作中", "状态标签", "电源动作", "禁用原因"]) {
             [$0.state, $0.pending ? "是" : "否", $0.busy ? "是" : "否", $0.screen.status, $0.screen.powerTitle, $0.screen.powerDisabledReason ?? "—"]
         }

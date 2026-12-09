@@ -132,7 +132,7 @@ struct SidebarRow: View {
             .background(.white.opacity(active ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(active ? 0.18 : 0)))
         }.buttonStyle(.plain)
-        .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: rt.workspaceSidebarStatus))
+        .accessibilityLabel(Self.accessibilityLabel(name: rt.config.displayName, status: localizedStatus))
         .accessibilityAddTraits(Self.accessibilityTraits(active: active))
         .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
         .contextMenu {
@@ -146,7 +146,7 @@ struct SidebarRow: View {
 
     private var localizedStatus: String {
         if let startup = rt.startupStatusLabel {
-            return model.words(startup, rt.vmState == .starting ? "Starting…" : "Not responding")
+            return model.words(startup, rt.awaitingGuestStartup ? "Starting…" : "Not responding")
         }
         if rt.showsDisconnect { return model.words(AccountPhase.pausedDisconnected.label, "Network paused") }
         let network: String
@@ -266,7 +266,7 @@ struct WorkspaceHeader: View {
     var body: some View {
         let spec = WorkspaceScreenSpec.derive(vmState: rt.vmState, needsBinding: NodeWizard.needsBinding(rt),
                                              lifecycleRefusal: rt.lifecycleRefusal, startupStatus: rt.startupStatusLabel,
-                                             disconnected: rt.showsDisconnect)
+                                             awaitingGuestStartup: rt.awaitingGuestStartup, disconnected: rt.showsDisconnect)
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 7) {

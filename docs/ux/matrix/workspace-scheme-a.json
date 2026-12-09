@@ -201,5 +201,29 @@
       "status" : "待绑定代理"
     },
     "state" : "stopping"
+  },
+  {
+    "busy" : false,
+    "pending" : false,
+    "screen" : {
+      "englishStatus" : "Starting…",
+      "isRunning" : false,
+      "needsAttention" : true,
+      "powerTitle" : "关机",
+      "status" : "正在启动…"
+    },
+    "state" : "waiting-for-guest"
+  },
+  {
+    "busy" : false,
+    "pending" : false,
+    "screen" : {
+      "englishStatus" : "Not responding",
+      "isRunning" : false,
+      "needsAttention" : true,
+      "powerTitle" : "关机",
+      "status" : "未响应"
+    },
+    "state" : "guest-timeout"
   }
 ]

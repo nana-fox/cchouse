@@ -147,4 +147,63 @@ fi
 (( SECONDS - started < 30 )) || { echo 'RED: gate did not fail fast on runtime preparation failure' >&2; exit 1; }
 grep -qx 'm1-gate: runtime preparation failed: 运行环境暂存目录无效' "$work/prep.err" ||
   { echo 'RED: gate did not report the preparation failure' >&2; exit 1; }
+# Interrupt only the gate parent while the real confirmation wrapper is waiting.
+# The helper and app are local sleepers; no AX permission, VM, download or user data is used.
+for function_name in stop_tls stop_gate_app cleanup_work cleanup confirm_runtime_preparation stop_runtime_confirmation prepare_host_claude; do
+  awk -v name="$function_name" '$0 ~ "^" name "\\(\\) \\{" {copy=1} copy {print} copy && /^}$/ {exit}' \
+    "$ROOT/scripts/m1-gate.sh"
+done > "$work/cancel-functions"
+mkdir -p "$work/cancel-tools" "$work/cancel-app/Contents/MacOS" "$work/cancel-home"
+cat > "$work/cancel-tools/swift" <<'STUB'
+#!/usr/bin/env python3
+import os,time
+from pathlib import Path
+Path(os.environ['CONSENT_READY']).write_text(str(os.getpid()))
+time.sleep(30)
+STUB
+printf '%s\n' '#!/bin/sh' 'exec sleep 600' > "$work/cancel-app/Contents/MacOS/cchouse"
+chmod +x "$work/cancel-tools/swift" "$work/cancel-app/Contents/MacOS/cchouse"
+cat > "$work/cancel-gate" <<'STUB'
+#!/bin/bash
+set -uo pipefail
+. "$CANCEL_FUNCTIONS"
+TLS_PID="" APP_PID="" CONFIRM_PID="" DMG_MOUNT=""
+safe_rm_work() { :; }
+trap cleanup EXIT
+trap 'exit 143' TERM
+prepare_host_claude ""
+STUB
+python3 -I - "$work" "$ROOT" <<'PY'
+import os,signal,subprocess,sys,time
+from pathlib import Path
+work,root=map(Path,sys.argv[1:])
+env=dict(os.environ,ROOT=str(root),WORK=str(work/'cancel-home'),APP=str(work/'cancel-app'),
+         PATH=str(work/'cancel-tools')+':'+os.environ['PATH'],CONSENT_READY=str(work/'consent-ready'),
+         CANCEL_FUNCTIONS=str(work/'cancel-functions'))
+with (work/'cancel.log').open('w') as log:
+    gate=subprocess.Popen(['/bin/bash',str(work/'cancel-gate')],env=env,stdout=log,stderr=log,start_new_session=True)
+    helper=None
+    try:
+        deadline=time.monotonic()+10
+        while not (work/'consent-ready').exists():
+            if gate.poll() is not None or time.monotonic()>deadline: raise AssertionError('confirmation did not start: '+(work/'cancel.log').read_text())
+            time.sleep(.02)
+        helper=int((work/'consent-ready').read_text())
+        gate.send_signal(signal.SIGTERM)
+        try: rc=gate.wait(timeout=3)
+        except subprocess.TimeoutExpired: raise AssertionError('gate postponed TERM while awaiting confirmation') from None
+        assert rc==143,rc
+        try: os.kill(helper,0)
+        except ProcessLookupError: pass
+        else: raise AssertionError('confirmation helper survived gate cancellation')
+    finally:
+        if helper:
+            try: os.killpg(helper,signal.SIGKILL)
+            except ProcessLookupError:
+                try: os.kill(helper,signal.SIGKILL)
+                except ProcessLookupError: pass
+        try: os.killpg(gate.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        gate.wait()
+PY
 printf 'PASS M1 L2 parser, localized output, missing-cache exit, exact version, stubbed cwd probe, read-only mount and preparation fast-fail\n'

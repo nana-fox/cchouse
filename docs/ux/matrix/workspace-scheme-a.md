@@ -20,3 +20,5 @@
 | stopping | 是 | 否 | 待绑定代理 | 关机 | 正在关机… |
 | stopping | 否 | 是 | 正在关机… | 关机 | 正在重置… |
 | stopping | 是 | 是 | 待绑定代理 | 关机 | 正在重置… |
+| waiting-for-guest | 否 | 否 | 正在启动… | 关机 | — |
+| guest-timeout | 否 | 否 | 未响应 | 关机 | — |

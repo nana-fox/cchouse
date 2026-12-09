@@ -349,10 +349,12 @@ struct NodeCard: View {
                         routeToken(rt.mode == .hostDirect ? "Mac" : modeTitle)
                     }.foregroundStyle(Palette.ink2)
                     Text(hint).font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
-                    if rt.mode == .fixedNode, !pending, let probe = rt.config.lastProbe {
+                    if rt.mode == .fixedNode, !pending {
                         HStack(spacing: 6) {
-                            Text(verbatim: probe.ip).font(.system(size: 12, design: .monospaced))
-                            Text(verbatim: "· \(rt.city) · \(probe.latencyMs) ms").font(.system(size: 11.5))
+                            if let probe = rt.config.lastProbe {
+                                Text(verbatim: probe.ip).font(.system(size: 12, design: .monospaced))
+                                Text(verbatim: "· \(rt.city) · \(probe.latencyMs) ms").font(.system(size: 11.5))
+                            }
                             Spacer(minLength: 0)
                             if rt.phase == .online { NodeProbeButton(rt: rt) }
                         }.foregroundStyle(Palette.ink2).padding(.top, 3)
@@ -394,6 +396,7 @@ struct NodeProbeButton: View {
         }
         .buttonStyle(.ccLink)
         .gated(.probe, by: rt.overview)
+        .accessibilityIdentifier("network.probe")
     }
 }
 

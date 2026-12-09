@@ -512,7 +512,13 @@ final class AppModel: ObservableObject {
     }
 
     private func continueFirstUseAfterPreparation() {
-        guard let draft = global.firstEnvironment, draft.confirmed, canCreateAccount, runtimes.isEmpty else { return }
+        guard canCreateAccount, runtimes.isEmpty else { return }
+        guard let draft = global.firstEnvironment, draft.confirmed else {
+            // Older releases could leave a paused download without an environment draft.
+            // Once preparation finishes, collect the user's intent on the guide again.
+            if global.firstEnvironment == nil, firstUseStage == .progress { firstUseStage = .welcome }
+            return
+        }
         if !draft.restore && draft.network == .fixedNode && firstWizard.phase != .passed {
             firstUseStage = .configure
             return
@@ -544,7 +550,7 @@ final class AppModel: ObservableObject {
         startRuntimePreparation()
     }
 
-    private func setupFinished(_ ok: Bool) {
+    func setupFinished(_ ok: Bool) {
         baseInfo = store.baseInfo
         refreshDiskUsage()
         guard ok, !isQuitting else { return }

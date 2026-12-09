@@ -27,6 +27,8 @@
 
 配置 Developer ID `CODESIGN_IDENTITY` 和钥匙串 `NOTARY_PROFILE`，准备版本 `VERSION`、发布说明 `NOTES` 和新的输出目录 `OUT`。两个档位都先通过薄封板 PR 仅把 `app/Resources/Info.plist` 版本号改为 `VERSION` 并合入 `main`；脚本要求 `CFBundleShortVersionString` 等于 `VERSION`，不再在构建时注入版本。开发演练用 `--dry-run`。构建需要当前 Rust 工具链装有 `aarch64-unknown-linux-musl` target 与 `rust-lld`。
 
+`full` smoke 与 L2 的首次运行环境准备需要已登录的 macOS 桌面，并为运行门禁的终端或自动化宿主授予「系统设置 → 隐私与安全性 → 辅助功能」权限。`scripts/confirm-runtime.swift` 仅在本轮隔离测试 App 的 PID 中点击「恢复备份」和准备确认，沿用正式引导的明确确认路径；它不会创建账号。缺少权限、按钮不可用或确认失败时门禁失败并清理测试 App，不生成通过回执。中断门禁也会终止确认助手。`layout-only` 不执行此准备步骤。
+
 两个档位的正式发布都要求干净工作区、候选等于 `origin/main`、同一 SHA 的 GitHub `push` CI 已全量通过，并对工作区、发布说明和 DMG 内 App 各跑一次隐私审计。脚本复用 CI 测试结果，需要再跑本地测试时传 `--run-tests`，`--dry-run` 默认执行测试。宿主与客机 Rust 每次都在私有目录并行全新编译，任一失败立即中止另一个。正式 DMG 须通过 Developer ID 签名与 `-R` 要求校验、Apple 公证、`stapler` 与 `spctl`，并核对 plist 版本、提交、bundle id、`runtime-manifest.json` 与 guestd。
 
 light：

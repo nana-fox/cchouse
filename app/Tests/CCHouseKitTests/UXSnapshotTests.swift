@@ -1111,6 +1111,54 @@ final class UXSnapshotTests: XCTestCase {
                  model: model)
     }
 
+    private func accessibleControl(_ identifier: String, in view: NSView) -> AnyObject? {
+        _ = (NSApp as NSObject).perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                       with: true as NSNumber, with: "AXEnhancedUserInterface")
+        var pending: [AnyObject] = [view]
+        var seen = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+            guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+            if node.accessibilityIdentifier?() == identifier { return node }
+            pending += (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
+        }
+        return nil
+    }
+
+    func testRenderNodeProbeWithoutHistory() throws {
+        var config = fixtureAccount(.fixedNode)
+        config.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                             keychainRef: AccountConfig.keychainRef(for: config.id))
+        let (model, root) = try makeModel(readyBase: true, account: config)
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        XCTAssertNil(runtime.config.lastProbe)
+        let stopped = host(NodeCard(rt: runtime), model: model)
+        XCTAssertNil(accessibleControl("network.probe", in: stopped))
+        runtime.applyUIPreviewState(mode: .fixedNode, claude: nil)
+        let online = host(NodeCard(rt: runtime), model: model)
+        let probe = try XCTUnwrap(accessibleControl("network.probe", in: online), "First probe must be available without history")
+        XCTAssertEqual(probe.isAccessibilityEnabled?(), true)
+        try shot("network-no-probe-history", NodeCard(rt: runtime), model: model, canvas: CGSize(width: 360, height: 180))
+    }
+
+    func testRenderWorkspaceStartingEnglish() throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        defer { runtime.teardown(error: nil) }
+        let instance = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        runtime.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        XCTAssertEqual(runtime.vmState, .running)
+        XCTAssertTrue(runtime.awaitingGuestStartup)
+        let window = firstUseWindow(model)
+        defer { window.orderOut(nil) }
+        let view = try XCTUnwrap(window.contentView)
+        let sidebar = try XCTUnwrap(accessibleControl(SidebarRow.accessibilityIdentifier(runtime.id), in: view))
+        XCTAssertEqual(sidebar.accessibilityLabel?(), runtime.config.displayName + "，Starting…")
+        _ = try location(of: "Starting", in: window)
+        try shot("workspace-starting-english", RootView(), model: model, canvas: CGSize(width: 940, height: 600))
+    }
+
     func testRenderWorkspaceStartupUnconfirmed() throws {
         let (model, root) = try makeModel(account: fixtureAccount())
         defer { dispose(model, root) }
@@ -1261,6 +1309,34 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(model.firstWizard.name, "Design")
         XCTAssertTrue(model.baseSetup.downloadPaused)
         XCTAssertTrue(ComponentDownloader.hasPartials(in: model.store.paths))
+        XCTAssertFalse(model.baseSetup.isWorking)
+    }
+
+    func testFirstUseLegacyInterruptedPreparationCompletes() throws {
+        let (model, root) = try makeModel(pausedDownload: true)
+        defer { dispose(model, root) }
+        XCTAssertNil(model.global.firstEnvironment)
+        XCTAssertEqual(model.firstUseStage, .progress)
+        model.setupFinished(false)
+        XCTAssertEqual(model.firstUseStage, .progress, "Failure keeps the resumable progress page")
+        // Model the preparation commit using verified fixture files, without any network or VM.
+        let (prepared, preparedRoot) = try makeModel(readyBase: true)
+        defer { dispose(prepared, preparedRoot) }
+        let target = model.store.paths, source = prepared.store.paths
+        try FileManager.default.createDirectory(at: target.claudeVersionsDir, withIntermediateDirectories: true)
+        for (from, to) in [(source.baseDisk, target.baseDisk), (source.baseEFI, target.baseEFI),
+                           (source.baseManifest, target.baseManifest), (source.claudeCurrentFile, target.claudeCurrentFile)] {
+            try FileManager.default.copyItem(at: from, to: to)
+        }
+        try FileManager.default.copyItem(at: source.claudeVersionsDir.appendingPathComponent("2.1.1"),
+                                         to: target.claudeVersionsDir.appendingPathComponent("2.1.1"))
+        model.claudeCache.refresh()
+        model.setupFinished(true)
+        XCTAssertEqual(model.firstUseStage, .welcome, "Legacy preparation has no account intent to resume")
+        XCTAssertTrue(model.showsFirstUse)
+        XCTAssertNil(model.sheet)
+        XCTAssertNil(model.global.firstEnvironment)
+        XCTAssertTrue(model.canCreateAccount)
         XCTAssertFalse(model.baseSetup.isWorking)
     }
 

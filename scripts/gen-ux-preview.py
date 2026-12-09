@@ -27,6 +27,8 @@ SHOTS = [
     {"shot": "showcase-overview", "label": "对外截图 · 方案 A 概览", "group": "已有账号", "check": ["使用隔离的演示数据", "与 README 和官网素材保持一致"]},
     {"shot": "showcase-terminal", "label": "对外截图 · 方案 A 终端", "group": "已有账号", "check": ["真实 SwiftTerm 视图和演示转录", "保留方案 A 工作区头部和侧栏"]},
     {"shot": "workspace-scheme-a", "label": "方案 A · 真实环境工作区", "group": "已有账号", "matrix": "workspace-scheme-a", "match": {"state": "stopped", "pending": False, "busy": False}, "check": ["藏蓝侧栏与环境标题", "文字启停按钮及下划线页签", "网页／终端插图入口及 2+1 信息卡片"]},
+    {"shot": "workspace-starting-english", "label": "工作区 · English 启动握手", "group": "已有账号", "matrix": "workspace-scheme-a", "match": {"state": "waiting-for-guest"}, "check": ["虚拟机已运行但仍在等待应答时，侧栏与标题显示 Starting…", "只有实际超时才显示 Not responding"]},
+    {"shot": "network-no-probe-history", "label": "网络 · 首次出口检测", "group": "已有账号", "check": ["独立代理已绑定且在线时，无探测历史也显示检测按钮"]},
     {"shot": "workspace-scheme-a-english", "label": "方案 A · English workspace", "group": "已有账号", "check": ["Environment / My environments", "Start button and separate sign-in explanation"]},
     {"shot": "workspace-scheme-a-terminal", "label": "方案 A · 真实终端页", "group": "已有账号", "check": ["保留侧栏、环境标题与页签", "关机态沿用真实启动入口"]},
     {"shot": "first-use-empty-runtime-ready", "label": "无账号 · 复用环境的产品引导", "group": "主页面", "matrix": "first-use-completion", "match": {"hasAccounts": False, "runtimeReady": True, "hasDraft": False}, "check": ["无账号回到产品引导首页和步骤栏", "说明运行环境已准备好"]},
