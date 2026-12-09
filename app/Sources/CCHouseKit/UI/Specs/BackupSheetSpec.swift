@@ -20,7 +20,7 @@ struct AccountEntrySpec: Encodable {
 }
 
 struct RestoreSheetSpec: Encodable {
-    static let failedNodeNote = "备份节点不可用，恢复后需重新绑定节点。"
+    static let failedNodeNote = "备份中的代理不可用，恢复后需重新绑定。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
@@ -36,15 +36,15 @@ struct RestoreSheetSpec: Encodable {
         case .failed: return .init(primaryTitle: "返回", canGoToNew: true)
         case .createdIncomplete: return .init(primaryTitle: "前往账号")
         case .ready(_, let restoredBrowser):
-            return .init(primaryTitle: pendingNode ? "绑定节点" : "打开", secondaryTitle: pendingNode ? nil : "完成",
+            return .init(primaryTitle: pendingNode ? "绑定代理" : "打开", secondaryTitle: pendingNode ? nil : "完成",
                          browserNote: restoredBrowser ? "Google 等站点可能需要重新确认一次登录。" : nil)
         }
     }
 }
 
 struct ExportSheetSpec: Encodable {
-    /// Issue #176: what a bound fixed-node backup carries, said before the passphrase is chosen.
-    static let nodeSecretNote = "备份包含固定节点连接信息，并使用此口令加密。"
+    /// Issue #176: what a bound proxy backup carries, said before the passphrase is chosen.
+    static let nodeSecretNote = "备份包含代理连接信息，并使用此口令加密。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false

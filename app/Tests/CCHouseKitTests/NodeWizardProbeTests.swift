@@ -88,7 +88,7 @@ final class NodeWizardProbeTests: XCTestCase {
             XCTAssertEqual(failure.step, .dns)
             XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .running])
             rows = NodeCheckReport.states(rows, failedAt: failure.step, label: failure.label)
-            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .failed("经节点的 DNS 检查失败")])
+            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .failed("无法经代理解析域名")])
         }
         XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit", "probe-exit", "probe-exit", "probe-dns"])
     }
@@ -126,7 +126,7 @@ final class NodeWizardProbeTests: XCTestCase {
             XCTFail("Expected the helper to reject the proxy credentials")
         } catch let failure as NodeProbeRunner.Failure {
             XCTAssertEqual(failure.step, .connectivity)
-            XCTAssertEqual(failure.label, "节点认证失败")
+            XCTAssertEqual(failure.label, "代理用户名或密码错误")
         }
 
         XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit"])

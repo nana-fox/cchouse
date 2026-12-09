@@ -27,7 +27,7 @@ extension Command {
                     case "--guest-cwd":
                         args.removeFirst()
                         guard let path = args.first, !path.isEmpty else {
-                            throw ParseError.invalidOption("--guest-cwd 需要客机目录")
+                            throw ParseError.invalidOption("--guest-cwd 需要环境内目录")
                         }
                         guestCwd = path
                     case "--require-cgroup-reap": requiredCaps = [AttachV2.requireCgroupReap]
@@ -71,7 +71,7 @@ extension Command {
             }
             let tty = !isVersionProbe && (forcedTTY ?? envTTY ?? (exec.isEmpty || (stdinIsTTY && stdoutIsTTY)))
             if case .attach = command, exec.isEmpty && !tty {
-                throw ParseError.invalidOption("管道模式需要指定客机命令")
+                throw ParseError.invalidOption("管道模式需要指定要运行的命令")
             }
             if tty && stdinOption != nil {
                 throw ParseError.invalidOption("--stdin 只适用于管道模式")

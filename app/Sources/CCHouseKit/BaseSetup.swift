@@ -262,7 +262,7 @@ final class BaseSetup: ObservableObject {
             try store.ensureLayout()
             try ComponentDownloader.discardPartials(in: store.paths)
             refreshPartials()
-        } catch { state = .failed("无法丢弃下载断点。已校验的组件已保留。", detail: nil) }
+        } catch { state = .failed("无法清除未完成的下载，已下载完成的组件仍保留。", detail: nil) }
     }
 
     private func refreshPartials() {

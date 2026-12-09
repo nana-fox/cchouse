@@ -342,19 +342,20 @@ struct NodeCard: View {
                 networkButton
             }
         } content: {
-            let detailTooltip = [rt.config.proxy?.endpointLabel, probe.map { "\($0.latencyMs)ms" }]
+            let endpointTooltip = pending ? nil : rt.config.proxy?.endpointLabel
+            let detailTooltip = [endpointTooltip, probe.map { "\($0.latencyMs)ms" }]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             if compact {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                        Text(pending ? "待绑定代理" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
                             .font(.system(size: pending ? 18 : 26, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
                             .monospacedDigit()
                             .tracking(pending ? -0.27 : -0.7)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
+                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
                             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
                             .lineLimit(1)
@@ -380,12 +381,12 @@ struct NodeCard: View {
             } else {
                 HStack(alignment: .center, spacing: 24) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定节点" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                        Text(pending ? "待绑定代理" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
                             .font(.system(size: pending ? 18 : 30, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
                             .monospacedDigit()
                             .tracking(pending ? -0.27 : -0.8)
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "两跳" : nil]
+                        Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
                             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
                     }
@@ -415,7 +416,7 @@ private struct RouteHopsIndicator: View {
     var twoHop: Bool
     var active: Bool
 
-    private var stops: [String] { twoHop ? ["宿主", "中继", "出口"] : ["宿主", "出口"] }
+    private var stops: [String] { twoHop ? ["本机", "中转", "出口"] : ["本机", "出口"] }
 
     var body: some View {
         VStack(alignment: .center, spacing: 4) {
@@ -592,9 +593,9 @@ struct FolderRow: View {
 /// 浏览器 and 终端 on a stopped account: the same words above the same 启动.
 enum StoppedPage {
     static let title = "环境已关机"
-    /// A fixed-node account with no node cannot start: the page asks for the node instead.
-    static let pendingTitle = "待绑定节点"
-    static let bindTitle = "绑定节点"
+    /// A proxy account with no proxy bound cannot start: the page asks for the proxy instead.
+    static let pendingTitle = "待绑定代理"
+    static let bindTitle = "绑定代理"
 
     static func title(needsBinding: Bool) -> String { needsBinding ? pendingTitle : title }
     static func button(needsBinding: Bool) -> String { needsBinding ? bindTitle : "启动" }

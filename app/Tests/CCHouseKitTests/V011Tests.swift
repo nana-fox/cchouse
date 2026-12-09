@@ -425,7 +425,7 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         runtime.hostNetworkInvalidated(switched)
         XCTAssertEqual(gate.current, revoked)
         runtime.hostNetworkRecovered()
-        XCTAssertTrue(runtime.lastError?.contains("没有找到该账号的节点信息") == true)
+        XCTAssertTrue(runtime.lastError?.contains("没有找到该账号的代理信息") == true)
         XCTAssertFalse(runtime.netConnected)
     }
 
@@ -573,7 +573,7 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         let replacement = ProxySecret(exit: "socks5://192.0.2.1:1080")
         try runtime.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)
         XCTAssertEqual(try store.secrets.load(runtime.id), replacement)
-        XCTAssertTrue(runtime.lastError?.contains("节点已保存") == true)
+        XCTAssertTrue(runtime.lastError?.contains("代理已保存") == true)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
         runtime.hostNetworkRecovered()
         XCTAssertEqual(runtime.networkRetrySecret(userInitiated: false), replacement)

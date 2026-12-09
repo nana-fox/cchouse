@@ -103,7 +103,7 @@ final class MaintenanceCenter: ObservableObject {
         guard !exporting else { return }
         let panel = NSSavePanel()
         panel.title = "导出诊断包"
-        panel.message = "零凭据、已脱敏：不含节点链接与密钥、真实公网 IP、邮箱和个人路径。可附到 GitHub Issue。"
+        panel.message = "零凭据、已脱敏：不含代理链接与密钥、真实公网 IP、邮箱和个人路径。可附到 GitHub Issue。"
         panel.prompt = "导出"
         panel.allowedContentTypes = [.zip]
         let stamp = DiagnosticsExporter.stamp(Date())

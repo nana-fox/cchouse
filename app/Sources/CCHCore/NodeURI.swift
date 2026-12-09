@@ -23,7 +23,7 @@ public struct NodeSpec: Equatable, Sendable {
     /// Protocols the wizard accepts in this release. Hysteria2 has never been verified against a live
     /// server end to end, so it is refused until a later version (m1-retake-plan.md §2.2 item 4).
     public static let disabledProtocols: [Proto: String] = [
-        .hysteria2: "Hysteria2 尚未经过真机验证，本版本暂不支持（留待后续版本），请换用 VLESS / Trojan / SS / SOCKS5 节点。",
+        .hysteria2: "Hysteria2 尚未经过真机验证，本版本暂不支持（留待后续版本），请换用 VLESS / Trojan / SS / SOCKS5 代理。",
     ]
 
     /// Why this node can't be used in this release, if it can't.
@@ -58,14 +58,18 @@ public struct NodeSpec: Equatable, Sendable {
 }
 
 public enum NodeParseError: Error, Equatable, CustomStringConvertible {
-    case empty, unsupportedScheme(String), missingHost, badPort, malformed(String)
+    case empty, unsupportedScheme(String), missingHost, badPort, malformed(String), subscriptionOrWebpage, multipleLinks
     public var description: String {
         switch self {
-        case .empty: return "请粘贴节点链接"
+        case .empty: return "请粘贴代理链接"
         case .unsupportedScheme(let s): return "不支持的协议：\(s)"
         case .missingHost: return "缺少服务器地址"
         case .badPort: return "端口无效"
         case .malformed(let m): return "链接格式错误：\(m)"
+        case .subscriptionOrWebpage:
+            return "这是订阅或网页地址，不能直接使用。请在代理软件里复制单条代理链接（vless://、trojan://、ss://、socks5://）。"
+        case .multipleLinks:
+            return "一次只能粘贴一条代理链接"
         }
     }
 }
@@ -74,11 +78,16 @@ public enum NodeURI {
     public static func parse(_ raw: String) -> Result<NodeSpec, NodeParseError> {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return .failure(.empty) }
-        guard let schemeEnd = text.range(of: "://") else { return .failure(.malformed("缺少 ://")) }
-        let scheme = text[..<schemeEnd.lowerBound].lowercased()
+        if Self.containsMultipleLinesOrLinks(text) { return .failure(.multipleLinks) }
+        guard let schemeEnd = text.range(of: "://") else {
+            return .failure(.malformed("缺少协议头（如 socks5://、vless://）"))
+        }
+        let rawScheme = text[..<schemeEnd.lowerBound]
+        guard Self.isValidScheme(rawScheme) else { return .failure(.malformed("无法识别的链接")) }
+        let scheme = rawScheme.lowercased()
         switch scheme {
         case "socks5", "socks", "socks5h": return generic(text, .socks5, defaultPort: 1080)
-        case "http", "https": return generic(text, .http, defaultPort: scheme == "https" ? 443 : 80)
+        case "http", "https": return httpProxy(text, defaultPort: scheme == "https" ? 443 : 80)
         case "vless": return generic(text, .vless, defaultPort: 443)
         case "trojan": return generic(text, .trojan, defaultPort: 443)
         case "hysteria2", "hy2": return generic(text, .hysteria2, defaultPort: 443)
@@ -88,25 +97,58 @@ public enum NodeURI {
         }
     }
 
+    static func containsMultipleLinesOrLinks(_ text: String) -> Bool {
+        if text.contains(where: { $0 == "\n" || $0 == "\r" }) { return true }
+        return text.split(whereSeparator: \.isWhitespace).filter { $0.contains("://") }.count > 1
+    }
+
+    /// RFC 3986 scheme syntax (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`), bounded so arbitrary input
+    /// before a later `://` can never be echoed back as a scheme name.
+    static func isValidScheme(_ s: Substring) -> Bool {
+        guard let first = s.first, s.count <= 24, first.isASCII, first.isLetter else { return false }
+        return s.dropFirst().allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == ".")
+        }
+    }
+
     /// The design's one-line preview under the link field.
     public static func preview(_ raw: String) -> String {
         switch parse(raw) {
         case .success(let n): return n.preview
-        case .failure: return "请粘贴有效的节点链接"
+        case .failure: return "请粘贴有效的代理链接"
         }
+    }
+
+    /// HTTP/HTTPS proxy links must look like a proxy endpoint (root/empty path, no arbitrary query parameters,
+    /// and an explicit port or username), rejecting airport subscription URLs and ordinary webpages (#207).
+    private static func httpProxy(_ text: String, defaultPort: Int) -> Result<NodeSpec, NodeParseError> {
+        guard let range = text.range(of: "://") else { return .failure(.malformed("缺少协议头")) }
+        guard let comps = URLComponents(string: "x://" + text[range.upperBound...]) else {
+            return .failure(.malformed("无法解析"))
+        }
+        guard let host = comps.host, !host.isEmpty else { return .failure(.missingHost) }
+        let pathAllowed = comps.path.isEmpty || comps.path == "/"
+        let queryItems = comps.queryItems ?? []
+        let queryAllowed = (comps.percentEncodedQuery == nil || !queryItems.isEmpty)
+            && queryItems.allSatisfy { $0.name == "dial_ip" }
+        let hasProxyAuthority = comps.port != nil || !(comps.percentEncodedUser ?? "").isEmpty
+        guard pathAllowed, queryAllowed, hasProxyAuthority else {
+            return .failure(.subscriptionOrWebpage)
+        }
+        return generic(text, .http, defaultPort: defaultPort)
     }
 
     private static func generic(_ text: String, _ proto: NodeSpec.Proto, defaultPort: Int) -> Result<NodeSpec, NodeParseError> {
         // URLComponents rejects some schemes' userinfo; normalize scheme to a placeholder.
-        guard let range = text.range(of: "://") else { return .failure(.malformed("缺少 ://")) }
+        guard let range = text.range(of: "://") else { return .failure(.malformed("缺少协议头")) }
         guard let comps = URLComponents(string: "x://" + text[range.upperBound...]) else { return .failure(.malformed("无法解析")) }
         guard let host = comps.host, !host.isEmpty else { return .failure(.missingHost) }
         let port = comps.port ?? defaultPort
         guard (1...65535).contains(port) else { return .failure(.badPort) }
         var params: [String: String] = [:]
         for item in comps.queryItems ?? [] { params[item.name] = item.value ?? "" }
-        let user = comps.user.flatMap { $0.removingPercentEncoding ?? $0 }
-        let pass = comps.password.flatMap { $0.removingPercentEncoding ?? $0 }
+        let user = comps.percentEncodedUser.flatMap { $0.removingPercentEncoding ?? $0 }
+        let pass = comps.percentEncodedPassword.flatMap { $0.removingPercentEncoding ?? $0 }
         if [.vless, .trojan, .hysteria2].contains(proto), (user ?? "").isEmpty {
             return .failure(.malformed("缺少 UUID/密码"))
         }
@@ -225,6 +267,207 @@ public enum IPv4 {
             !p.isEmpty && p.count <= 3 && p.allSatisfy(\.isASCII) && p.allSatisfy(\.isNumber)
                 && (Int(p).map { $0 <= 255 } ?? false) && !(p.count > 1 && p.first == "0")
         }
+    }
+}
+
+/// Classifies raw user input in proxy fields: valid link, bare residential-proxy shorthand that can be
+/// rewritten into `socks5://` or `http://`, or a plain-language error without echoing credentials (#207).
+public enum NodeInput {
+    public enum Tone: Equatable, Sendable {
+        case neutral, valid, warning, error
+    }
+
+    public struct Conversion: Equatable, Sendable {
+        public let hint: String
+        public let socks5: String
+        public let http: String
+
+        public init(hint: String, socks5: String, http: String) {
+            self.hint = hint
+            self.socks5 = socks5
+            self.http = http
+        }
+    }
+
+    public enum Classification: Equatable, Sendable {
+        case empty
+        case valid(NodeSpec)
+        case unsupported(String)
+        case convert(Conversion)
+        case invalid(String)
+
+        public var tone: Tone {
+            switch self {
+            case .empty: return .neutral
+            case .valid: return .valid
+            case .unsupported, .convert: return .warning
+            case .invalid: return .error
+            }
+        }
+
+        public var blockingMessage: String? {
+            switch self {
+            case .empty: return NodeParseError.empty.description
+            case .valid: return nil
+            case .unsupported(let reason): return reason
+            case .convert(let conversion): return "\(conversion.hint)，请选择协议填入"
+            case .invalid(let reason): return reason
+            }
+        }
+    }
+
+    private static let subscriptionImportSchemes: Set<String> = [
+        "clash", "clash-verge", "clashx", "stash", "shadowrocket", "sing-box",
+        "hiddify", "sub", "quantumult-x", "surge", "loon", "v2rayng",
+    ]
+
+    private static let unsupportedProxyLabels: [String: String] = [
+        "ssr": "ShadowsocksR（ssr://）",
+        "tuic": "TUIC",
+        "hysteria": "Hysteria v1",
+        "wireguard": "WireGuard",
+        "wg": "WireGuard",
+        "anytls": "AnyTLS",
+        "naive": "NaiveProxy",
+        "naive+https": "NaiveProxy",
+        "naive+quic": "NaiveProxy",
+    ]
+
+    private static let unreservedUserInfo: CharacterSet = {
+        var cs = CharacterSet()
+        cs.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return cs
+    }()
+
+    public static func classify(_ raw: String) -> Classification {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return .empty }
+        if NodeURI.containsMultipleLinesOrLinks(text) {
+            return .invalid(NodeParseError.multipleLinks.description)
+        }
+        if let schemeEnd = text.range(of: "://") {
+            let rawScheme = text[..<schemeEnd.lowerBound]
+            guard NodeURI.isValidScheme(rawScheme) else {
+                return .invalid(NodeParseError.malformed("无法识别的链接").description)
+            }
+            let scheme = rawScheme.lowercased()
+            if subscriptionImportSchemes.contains(scheme) {
+                return .invalid("这是代理软件的订阅导入链接。请在代理软件里复制单条代理链接。")
+            }
+            if let label = unsupportedProxyLabels[scheme] {
+                return .invalid("暂不支持 \(label) 代理，请换用 vless://、trojan://、ss:// 或 socks5://。")
+            }
+            switch NodeURI.parse(text) {
+            case .success(let spec):
+                if let reason = spec.unsupportedReason { return .unsupported(reason) }
+                return .valid(spec)
+            case .failure(let err):
+                return .invalid(err.description)
+            }
+        }
+
+        if let conversion = detectBareProxy(text) {
+            return .convert(conversion)
+        }
+        if isBase64SubscriptionPayload(text) {
+            return .invalid("这是订阅内容，请只复制其中一条代理链接。")
+        }
+        switch NodeURI.parse(text) {
+        case .success(let spec):
+            if let reason = spec.unsupportedReason { return .unsupported(reason) }
+            return .valid(spec)
+        case .failure(let err):
+            return .invalid(err.description)
+        }
+    }
+
+    private static func detectBareProxy(_ text: String) -> Conversion? {
+        guard !text.contains(where: \.isWhitespace),
+              !text.contains("["), !text.contains("]") else { return nil }
+
+        let parts = text.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+        if parts.count == 4 {
+            let host = String(parts[0])
+            let user = String(parts[2])
+            let pass = String(parts[3])
+            if isConvertibleHost(host), let port = parsePort(parts[1]),
+               !user.isEmpty, !pass.isEmpty {
+                let auth = "\(encodeUserInfo(user)):\(encodeUserInfo(pass))@"
+                let hostLabel = IPv4.isLiteral(host) ? "IP" : "地址"
+                return Conversion(
+                    hint: "识别到 \(hostLabel):端口:用户名:密码 格式",
+                    socks5: "socks5://\(auth)\(host):\(port)",
+                    http: "http://\(auth)\(host):\(port)"
+                )
+            }
+        }
+
+        if let at = text.lastIndex(of: "@") {
+            let userinfo = text[..<at]
+            let endpoint = text[text.index(after: at)...]
+            if let uColon = userinfo.firstIndex(of: ":") {
+                let user = String(userinfo[..<uColon])
+                let pass = String(userinfo[userinfo.index(after: uColon)...])
+                let epParts = endpoint.split(separator: ":", omittingEmptySubsequences: false)
+                if !user.isEmpty, !pass.isEmpty, epParts.count == 2 {
+                    let host = String(epParts[0])
+                    if isConvertibleHost(host), let port = parsePort(epParts[1]) {
+                        let auth = "\(encodeUserInfo(user)):\(encodeUserInfo(pass))@"
+                        let hostLabel = IPv4.isLiteral(host) ? "IP" : "地址"
+                        return Conversion(
+                            hint: "识别到 用户名:密码@\(hostLabel):端口 格式",
+                            socks5: "socks5://\(auth)\(host):\(port)",
+                            http: "http://\(auth)\(host):\(port)"
+                        )
+                    }
+                }
+            }
+        }
+
+        if parts.count == 2 {
+            let host = String(parts[0])
+            guard isConvertibleHost(host), let port = parsePort(parts[1]) else { return nil }
+            let hostLabel = IPv4.isLiteral(host) ? "IP" : "地址"
+            return Conversion(
+                hint: "识别到 \(hostLabel):端口 格式",
+                socks5: "socks5://\(host):\(port)",
+                http: "http://\(host):\(port)"
+            )
+        }
+        return nil
+    }
+
+    private static func parsePort(_ s: Substring) -> Int? {
+        guard !s.isEmpty, s.count <= 5, s.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let port = Int(s), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
+    private static func isConvertibleHost(_ host: String) -> Bool {
+        IPv4.isLiteral(host) || isDottedDomain(host)
+    }
+
+    private static func isDottedDomain(_ s: String) -> Bool {
+        guard s.count <= 253 else { return false }
+        let labels = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, let tld = labels.last, tld.count >= 2,
+              tld.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+        return labels.allSatisfy { label in
+            !label.isEmpty && label.count <= 63
+                && label.first != "-" && label.last != "-"
+                && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+    }
+
+    private static func encodeUserInfo(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: unreservedUserInfo) ?? s
+    }
+
+    private static func isBase64SubscriptionPayload(_ text: String) -> Bool {
+        guard text.count >= 16, !text.contains(where: \.isWhitespace),
+              let data = Base64.decodeLenient(text),
+              let decoded = String(data: data, encoding: .utf8) else { return false }
+        return decoded.contains("://")
     }
 }
 

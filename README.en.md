@@ -27,21 +27,21 @@ Quit cchouse with `⌘Q` before replacing the App or running the one-line instal
 ## Why cchouse?
 
 1. **One account, one clean room.** Every account gets its own isolated Linux environment, its own built-in browser, and its own terminal. Switching accounts never mixes cookies, logins, or history.
-2. **Zero IP leaks when using a fixed node.** Bind an account to a fixed residential or proxy node and all traffic stays locked inside it. An explicit disconnect, proxy process exit, or node switch tears down flows within one second. A silent upstream stall can take up to about 23 seconds for the health check to cut connectivity. Traffic never falls back to your Mac’s direct connection.
-3. **100% local & portable.** Everything runs on your Mac with zero cloud tracking. Export an encrypted backup anytime (fixed-node credentials are automatically encrypted with it) and restore on another Mac via **+** or `⌘⇧R`.
+2. **Zero IP leaks when using a dedicated proxy.** Bind an account to its own residential or proxy link and all traffic stays locked inside it. An explicit disconnect, proxy process exit, or proxy switch tears down flows within one second. A silent upstream stall can take up to about 23 seconds for the health check to cut connectivity. Traffic never falls back to your Mac’s direct connection.
+3. **100% local & portable.** Everything runs on your Mac with zero cloud tracking. Export an encrypted backup anytime (proxy credentials are automatically encrypted with it) and restore on another Mac via **+** or `⌘⇧R`.
 
 ---
 
 ## Get Started in 3 Steps
 
 ### Step 1 — Prepare the runtime environment (one-time)
-On first launch, **Preparing cchouse** automatically downloads and verifies the locked components, then provisions the system disk offline. Claude Code is prepared in parallel. Each account clones the shared system disk and uses the host’s read-only cache for Claude Code. Wait for setup to finish before adding an account. If a download is interrupted, retry from the same screen.
+On first launch, **Preparing cchouse** automatically downloads and verifies the locked components while showing a compact 3-slide quick guide (also accessible anytime via **Help → cchouse Guide**), then provisions the system disk offline. Claude Code is prepared in parallel. Each account clones the shared system disk and uses the host’s read-only cache for Claude Code. If a download is interrupted, resume from the same screen.
 
 ### Step 2 — Create or restore an account
-Click **+** at the bottom of the sidebar (you can create a new account or switch with `⌘⇧R` to restore from an encrypted backup), name your account (English or Chinese), and pick how it connects:
-- **Have a proxy link?** Choose **Bind Fixed Node (Safer)** — paste your `socks5://`, `vless://`, `trojan://`, `ss://`, or two-hop chain link and let cchouse verify connectivity and exit location. Exporting a fixed-node backup automatically packs its encrypted node credentials too.
-- **No proxy node yet?** Choose **Local Network** to try everything right away, and bind a **Fixed Node** anytime later.
-- **Need an air-gapped workspace?** Choose **Offline** — the VM NIC stays attached to a paused isolated gateway that blocks all outbound traffic and DNS resolution.
+Click **+ New Account** at the bottom of the sidebar (or **Restore from Backup…** / `⌘⇧R`), name your account (English or Chinese), and pick how it connects:
+- **Have a proxy link?** Choose **Dedicated Proxy** (default) — paste a single `socks5://`, `http://`, `vless://`, `trojan://`, or `ss://` proxy link (or common residential `IP:port:user:pass` shorthand for one-click conversion; note that provider `https://` subscription URLs must first be copied as a single proxy link from your proxy client; optional relay hops live under **Advanced: Connect via Relay**) and let cchouse verify connectivity and fixed exit IP. Exporting a backup automatically packs its encrypted proxy credentials too.
+- **No proxy yet?** Choose **Local Network** to use this Mac’s connection right away (multiple accounts share the same IP), and bind a proxy anytime later.
+- **Need an air-gapped workspace?** Choose **Offline** — no network connectivity until you bind a proxy later.
 
 ### Step 3 — Sign in to Claude & start coding
 1. Open the **Terminal** tab and run `claude` (starts Claude Code from the host’s read-only cache and opens the isolated browser for OAuth sign-in). If only the built-in browser is signed in so far, Overview automatically shows that browser session state until CLI sign-in completes. If the host cache is missing, open **Preferences (`⌘,`)** and click **Download** in the **Claude Code** row.

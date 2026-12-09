@@ -9,12 +9,12 @@
 | preview-no-secret | 恢复 | 返回 | 0 | — | — | — | — |
 | preview-checking | 恢复 | 返回 | 0 | SOCKS5 · 192.0.2.10:1080 · 检测中… | — | — | — |
 | preview-ok | 恢复 | 返回 | 0 | SOCKS5 · 192.0.2.10:1080 · Boston · 148ms | — | — | — |
-| preview-failed | 恢复 | 返回 | 0 | SOCKS5 · 192.0.2.10:1080 · 检测失败：节点认证失败 | — | 恢复后重绑 | — |
+| preview-failed | 恢复 | 返回 | 0 | SOCKS5 · 192.0.2.10:1080 · 检测失败：代理用户名或密码错误 | — | 恢复后重绑 | — |
 | preview-duplicate | 恢复 | 返回 | 0 | SOCKS5 · 192.0.2.10:1080 · Boston · 148ms | 与「已有账号」IP 相同 | — | — |
 | restoring | — | — | 1 | — | — | — | — |
 | failed-inspect | 返回 | — | 0 | — | — | — | — |
 | failed-before-create | 返回 | — | 0 | — | — | — | — |
 | failed-after-create | 前往账号 | — | 0 | — | — | — | — |
-| done-pending | 绑定节点 | — | 0 | — | — | — | Google 等站点可能需要重新确认一次登录。 |
+| done-pending | 绑定代理 | — | 0 | — | — | — | Google 等站点可能需要重新确认一次登录。 |
 | done-browser | 打开 | 完成 | 0 | — | — | — | Google 等站点可能需要重新确认一次登录。 |
 | done-claude-only | 打开 | 完成 | 0 | — | — | — | — |
