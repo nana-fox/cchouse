@@ -76,6 +76,16 @@ public enum NodeParseError: Error, Equatable, CustomStringConvertible {
 
 public enum NodeURI {
     public static func parse(_ raw: String) -> Result<NodeSpec, NodeParseError> {
+        parse(raw, strictHTTP: true)
+    }
+
+    /// Parses an already-stored proxy credential (for example from an older `.cchbackup` archive) without
+    /// rejecting legacy portless/unauthenticated `http://` links that `cch-nethelper` accepts.
+    public static func parseStored(_ raw: String) -> Result<NodeSpec, NodeParseError> {
+        parse(raw, strictHTTP: false)
+    }
+
+    private static func parse(_ raw: String, strictHTTP: Bool) -> Result<NodeSpec, NodeParseError> {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return .failure(.empty) }
         if Self.containsMultipleLinesOrLinks(text) { return .failure(.multipleLinks) }
@@ -87,7 +97,9 @@ public enum NodeURI {
         let scheme = rawScheme.lowercased()
         switch scheme {
         case "socks5", "socks", "socks5h": return generic(text, .socks5, defaultPort: 1080)
-        case "http", "https": return httpProxy(text, defaultPort: scheme == "https" ? 443 : 80)
+        case "http", "https":
+            let defaultPort = scheme == "https" ? 443 : 80
+            return strictHTTP ? httpProxy(text, defaultPort: defaultPort) : generic(text, .http, defaultPort: defaultPort)
         case "vless": return generic(text, .vless, defaultPort: 443)
         case "trojan": return generic(text, .trojan, defaultPort: 443)
         case "hysteria2", "hy2": return generic(text, .hysteria2, defaultPort: 443)
@@ -119,8 +131,12 @@ public enum NodeURI {
         }
     }
 
-    /// HTTP/HTTPS proxy links must look like a proxy endpoint (root/empty path, no arbitrary query parameters,
-    /// and an explicit port or username), rejecting airport subscription URLs and ordinary webpages (#207).
+    private static let allowedHTTPProxyQueryKeys: Set<String> = [
+        "dial_ip", "sni", "serverName", "fp", "alpn", "security",
+    ]
+
+    /// HTTP/HTTPS proxy links must look like a proxy endpoint (root/empty path, only nethelper TLS/dial query
+    /// parameters, and an explicit port or username), rejecting airport subscription URLs and webpages (#207).
     private static func httpProxy(_ text: String, defaultPort: Int) -> Result<NodeSpec, NodeParseError> {
         guard let range = text.range(of: "://") else { return .failure(.malformed("缺少协议头")) }
         guard let comps = URLComponents(string: "x://" + text[range.upperBound...]) else {
@@ -130,7 +146,7 @@ public enum NodeURI {
         let pathAllowed = comps.path.isEmpty || comps.path == "/"
         let queryItems = comps.queryItems ?? []
         let queryAllowed = (comps.percentEncodedQuery == nil || !queryItems.isEmpty)
-            && queryItems.allSatisfy { $0.name == "dial_ip" }
+            && queryItems.allSatisfy { allowedHTTPProxyQueryKeys.contains($0.name) }
         let hasProxyAuthority = comps.port != nil || !(comps.percentEncodedUser ?? "").isEmpty
         guard pathAllowed, queryAllowed, hasProxyAuthority else {
             return .failure(.subscriptionOrWebpage)

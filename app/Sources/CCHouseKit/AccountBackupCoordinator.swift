@@ -126,7 +126,7 @@ enum AccountBackupCoordinator {
         var hasProxySecret: Bool { fixedNodeSecret != nil }
 
         var endpointPreview: String? {
-            guard let fixedNodeSecret, let node = try? NodeURI.parse(fixedNodeSecret.exit).get() else { return nil }
+            guard let fixedNodeSecret, let node = try? NodeURI.parseStored(fixedNodeSecret.exit).get() else { return nil }
             // Decoded hosts (such as VMess's JSON address) may contain arbitrary text.
             var ipv6 = in6_addr()
             guard node.host.range(of: #"\A[\p{L}\p{M}\p{N}._-]+\z"#, options: .regularExpression) != nil ||
@@ -492,7 +492,7 @@ enum AccountBackupCoordinator {
     }
 
     private static func parseBackupNode(_ uri: String) throws -> NodeSpec {
-        guard let node = try? NodeURI.parse(uri).get() else {
+        guard let node = try? NodeURI.parseStored(uri).get() else {
             throw BackupError.corruptSecret("代理链接格式无效")
         }
         if let unsupported = node.unsupportedReason {

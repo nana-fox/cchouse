@@ -143,10 +143,19 @@ final class NodeURITests: XCTestCase {
             "https://u:p@proxy.example.com",
             "https://proxy.example.com:443/",
             "http://proxy.example.com:8080?dial_ip=192.0.2.1",
+            "https://u:p@proxy.example.com:8443?sni=proxy.example.com&fp=chrome",
             "http://proxy.example.com:8080#office",
         ] {
             XCTAssertNoThrow(try NodeURI.parse(accepted).get(), "expected valid HTTP proxy: \(accepted)")
         }
+
+        // Legacy stored backup secrets (`http://<ip>` on default port 80) continue to parse via `parseStored`.
+        XCTAssertEqual(try NodeURI.parseStored("http://198.51.100.7").get().port, 80)
+        if case .success = NodeURI.parse("http://198.51.100.7") {
+            XCTFail("interactive parse must still reject portless unauthenticated http://<ip>")
+        }
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的代理信息（文件）"), "node_missing")
+        XCTAssertEqual(DiagnosticFields.errorCode("没有找到该账号的节点信息（文件）"), "node_missing")
     }
 
     func testParseErrorsNeverEchoCredentials() {
