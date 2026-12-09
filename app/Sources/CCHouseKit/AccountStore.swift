@@ -10,6 +10,7 @@ final class AccountStore {
     private var recovering: [AccountID: UUID] = [:]
     private var writesOpen = true
     let paths: CCHPaths
+    @MainActor var pluginLibrary: PluginLibrary?
     // A verified base swap must not interleave with inspecting and cloning the installed image.
     let baseLock = NSLock()
     private var verifiedLocalBase: LocalBaseSnapshot? // protected by baseLock
@@ -480,7 +481,7 @@ final class AccountStore {
 
     private func beginJournal(_ kind: AccountTxn.Kind, id: AccountID, owner: AccountTxn.Permit?,
                               before: AccountConfig?, target: AccountConfig?, hadEFI: Bool? = nil,
-                              credential: UUID? = nil) throws -> AccountTxn.Journal {
+                              credential: UUID? = nil, pluginInstance: UUID? = nil) throws -> AccountTxn.Journal {
         try ensureLayout()
         try requireOwner(id, owner, kind: kind)
         guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
@@ -488,7 +489,8 @@ final class AccountStore {
         let nonce = owner?.id ?? UUID()
         let credential = kind == .bind || (target?.network == .fixedNode && target?.proxy?.isPendingBinding != true && kind == .create) ? nonce : credential
         let record = AccountTxn.Journal(account: id, id: nonce, kind: kind, before: try before?.encoded(),
-                                        target: try target?.encoded(), artifacts: .init(hadEFI: hadEFI, credential: credential))
+                                        target: try target?.encoded(), artifacts: .init(hadEFI: hadEFI, credential: credential,
+                                                                                       pluginInstance: pluginInstance))
         let fm = FileManager.default
         try requirePrivateDirectory(paths.accountsDir, allowGroupAndOther: true)
         if try isDefinitelyAbsent(transactionsDir) {
@@ -1234,15 +1236,18 @@ final class AccountStore {
     }
 
     func recoverInterruptedTransactions() -> Recovery {
-        accountLock.withLock { recoverAtLaunch() }
+        guard DataLayout.check(paths.root) == nil else { return Recovery() }
+        let lease = try? PluginArtifactStore(paths: paths).tryLibraryLock()
+        defer { withExtendedLifetime(lease) {} }
+        return accountLock.withLock { recoverAtLaunch(pluginLockHeld: lease != nil) }
     }
 
-    private func recoverAtLaunch() -> Recovery {
+    private func recoverAtLaunch(pluginLockHeld: Bool) -> Recovery {
         var out = Recovery()
         guard writesOpen, DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path) else { return out }
         let aliases = caseAliases(in: names)
-        recoverTransactions(aliases: aliases, report: &out)
+        recoverTransactions(aliases: aliases, pluginLockHeld: pluginLockHeld, report: &out)
         // Re-enumerate after replay: published and removed account directories may have changed.
         let currentNames = (try? FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)) ?? names
         recoverAccountDirectories(currentNames, aliases: aliases, failures: &out.cleanupFailures)
@@ -1258,7 +1263,7 @@ final class AccountStore {
         return out
     }
 
-    private func recoverTransactions(aliases: [AccountID: [AccountAlias]], report: inout Recovery) {
+    private func recoverTransactions(aliases: [AccountID: [AccountAlias]], pluginLockHeld: Bool, report: inout Recovery) {
         let names: [String]
         do {
             if try isDefinitelyAbsent(transactionsDir) { return }
@@ -1273,6 +1278,7 @@ final class AccountStore {
                     let record = try journal(id)
                     kind = record.kind
                     guard aliases[id] == nil else { throw StoreError.transactionPending(id) }
+                    guard record.artifacts.pluginInstance == nil || pluginLockHeld else { throw PluginStoreError.pluginBusy }
                     _ = try settleRecorded(record)
                     switch record.kind {
                     case .bind: report.bindingRecovered.append(id)
@@ -1294,6 +1300,7 @@ final class AccountStore {
             } else if let operation = deletionOperation(name) {
                 do {
                     let record = try deletionRecord(operation)
+                    guard record.artifacts.pluginInstance == nil || pluginLockHeld else { throw PluginStoreError.pluginBusy }
                     guard owners[record.account] == nil, !legacyPending(record.account),
                           !transactionPending(record.account) else { continue }
                     _ = try settleDelete(record)
@@ -1331,7 +1338,7 @@ final class AccountStore {
         case .reset: return try settleReset(record)
         case .create: return try settleCreate(record)
         case .delete: return try settleDelete(record)
-        case .restart, .exportBackup, .restore: throw StoreError.transactionPending(record.account)
+        case .restart, .exportBackup, .restore, .configurePlugin: throw StoreError.transactionPending(record.account)
         }
     }
 
@@ -1454,14 +1461,24 @@ final class AccountStore {
         return (try? requirePrivateDirectory(directory, allowGroupAndOther: true)) != nil
     }
 
-    func delete(_ id: AccountID, owner: AccountTxn.Permit? = nil) throws {
+    func delete(_ id: AccountID, owner: AccountTxn.Permit? = nil, libraryLease: PluginArtifactStore.LibraryLease? = nil) throws {
+        try ensureLayout()
+        let lease = try libraryLease ?? PluginArtifactStore(paths: paths).tryLibraryLock()
+        defer { withExtendedLifetime(lease) {} }
         try accountLock.withLock {
             try requireOwner(id, owner, kind: .delete)
             try ensureLayout()
             let current = try load(id)
+            let pluginInstance: UUID?
+            switch AccountPluginSettings.read(id, in: paths) {
+            case .available(let config): pluginInstance = config.accountInstanceUUID
+            case .missing: pluginInstance = nil
+            case .unreadable: throw PluginControlError.settingsUnreadable
+            }
             let credential = try secrets.credentialID(id, assigningIfMissing: true)
             if credential != nil { diskCheckpoint("delete.credentialIdentity") }
-            let record = try beginJournal(.delete, id: id, owner: owner, before: current, target: nil, credential: credential)
+            let record = try beginJournal(.delete, id: id, owner: owner, before: current, target: nil,
+                                          credential: credential, pluginInstance: pluginInstance)
             diskCheckpoint("delete.intent")
             let stage = deletionDirectory(record.id).appendingPathComponent("removed-account", isDirectory: true)
             do { try renameExclusively(paths.accountDir(id), to: stage) }
@@ -1504,6 +1521,18 @@ final class AccountStore {
                 diskCheckpoint("delete.secret")
             } else { unresolvedSecret = true }
         } else { diskCheckpoint("delete.secret") }
+        if let instance = record.artifacts.pluginInstance {
+            guard aliases[id] == nil else { throw StoreError.transactionPending(id) }
+            switch AccountPluginSettings.read(id, in: paths) {
+            case .missing:
+                try PluginSecrets(paths: paths).sweep(id) { $0.accountInstanceUUID == instance }
+            case .available(let settings) where settings.accountInstanceUUID != instance:
+                try PluginSecrets(paths: paths).sweep(id) { $0.accountInstanceUUID == instance }
+            case .available, .unreadable:
+                throw StoreError.transactionPending(id)
+            }
+            diskCheckpoint("delete.pluginSecrets")
+        }
         try requireWritesOpen()
         if try !isDefinitelyAbsent(stage) { try FileManager.default.removeItem(at: stage) }
         diskCheckpoint("delete.directory")
@@ -1511,5 +1540,47 @@ final class AccountStore {
         if unresolvedSecret { throw StoreError.transactionPending(id) }
         try retireTxn(record)
         return nil
+    }
+
+    func pluginAccountIDs() throws -> [AccountID] {
+        try accountLock.withLock {
+            let names = try FileManager.default.contentsOfDirectory(atPath: paths.accountsDir.path)
+            return Set(names.compactMap(AccountID.init)).union(caseAliases(in: names).keys).sorted()
+        }
+    }
+
+    /// Also used for accounts with no runtime (including accounts blocked by config recovery).
+    /// Caller holds the library lock and has either a runtime permit or confirmed no live VM.
+    func cleanUninstalledPlugin(_ plugin: String, account id: AccountID, owner: AccountTxn.Permit?) throws -> Bool {
+        try accountLock.withLock {
+            try requireOwner(id, owner, kind: .configurePlugin)
+            guard try accountAliases()[id] == nil else { return false }
+            let secrets = PluginSecrets(paths: paths)
+            switch AccountPluginSettings.read(id, in: paths) {
+            case .unreadable: return false
+            case .missing: try secrets.uninstall(id, plugin: plugin)
+            case .available(var settings):
+                try secrets.uninstall(id, plugin: plugin)
+                if settings.plugins.removeValue(forKey: plugin) != nil { try settings.write(id, in: paths) }
+            }
+            return true
+        }
+    }
+
+    func sweepOrphanPluginCredentials() throws {
+        try accountLock.withLock {
+            try requireWritesOpen()
+            let secrets = PluginSecrets(paths: paths)
+            let aliases = try accountAliases()
+            let outstanding = Set(try deletionRecords().map(\.account))
+            for id in try secrets.accountIDs() where aliases[id] == nil && owners[id] == nil {
+                if try isDefinitelyAbsent(paths.accountDir(id)), outstanding.contains(id) { continue }
+                switch AccountPluginSettings.read(id, in: paths) {
+                case .unreadable: continue
+                case .missing: try secrets.sweep(id) { _ in true }
+                case .available(let settings): try secrets.sweep(id) { $0.accountInstanceUUID != settings.accountInstanceUUID }
+                }
+            }
+        }
     }
 }

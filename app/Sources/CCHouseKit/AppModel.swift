@@ -112,6 +112,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
 
     let store: AccountStore
+    lazy var plugins = PluginManager(model: self)
     /// Exclusive per-data-root lock, held for the life of the process (released by the kernel on exit).
     private let instanceLock: InstanceLock
     private var control: ControlServer?
@@ -242,10 +243,13 @@ final class AppModel: ObservableObject {
         XraySupervisor.reapOrphans(runDir: paths.runDir)
         BaseSetup.cleanStaging(in: paths)
         store.cleanBackupStaging()
-        return store.recoverInterruptedTransactions()
+        var recovery = store.recoverInterruptedTransactions()
+        PluginManager.recoverAtLaunch(store: store, failures: &recovery.cleanupFailures)
+        return recovery
     }
 
     private func startRuntimeServices(paths: CCHPaths) {
+        plugins.startRemovalRecovery()
         let server = ControlServer(path: paths.controlSocket, model: self)
         do { try server.start(); control = server } catch { NSLog("cchouse: control.sock: \(error)") }
         clipboardTimer = mainTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.clipboardTick() }
@@ -706,13 +710,24 @@ final class AppModel: ObservableObject {
 
     func delete(_ rt: AccountRuntime) {
         guard lifecycleAllowed(rt) else { return }
+        let lease: PluginArtifactStore.LibraryLease
+        do {
+            try store.ensureLayout()
+            lease = try PluginArtifactStore(paths: store.paths).tryLibraryLock()
+            if AccountPluginSettings.read(rt.id, in: store.paths) == .unreadable {
+                throw PluginControlError.settingsUnreadable
+            }
+        } catch {
+            dialog = .error("删除失败：\(PluginManager.errorMessage(error))")
+            return
+        }
         let name = rt.config.displayName
         rt.runStoppedOperation(.delete, onFailure: { [weak self] error in
             self?.dialog = .error("删除失败：\(error.localizedDescription)")
         }) { [weak self, weak rt] owner in
             guard let self, let rt else { return }
             var cleanupError: AccountStore.StoreError?
-            do { try self.store.delete(rt.id, owner: owner) }
+            do { try self.store.delete(rt.id, owner: owner, libraryLease: lease) }
             catch let error as AccountStore.StoreError {
                 guard case .deleteCleanup = error else { throw error }
                 cleanupError = error
@@ -951,12 +966,12 @@ final class AppModel: ObservableObject {
 
     private func hostClipboardText(from pasteboard: NSPasteboard, changeCount: Int) -> String? {
         guard let types = pasteboard.types else { return nil }
-        let marker = BackupPassphraseClipboard.marker
+        let markers = BackupPassphraseClipboard.privateMarkers
         let text: String?
-        if types.contains(marker) {
+        if !markers.isDisjoint(with: types) {
             // The board-wide string would concatenate marked and unmarked items.
             guard let items = pasteboard.pasteboardItems else { return nil }
-            text = items.filter { !$0.types.contains(marker) }
+            text = items.filter { markers.isDisjoint(with: $0.types) }
                 .compactMap { $0.string(forType: .string) }
                 .joined(separator: "\n")
         } else {
@@ -1001,7 +1016,7 @@ final class AppModel: ObservableObject {
             oauthPending = rt.id
             setTab(.browser, byUser: false)
             watchOAuth(rt)
-        case .guiReady, .imeState, .unknown:
+        case .guiReady, .imeState, .pluginForward, .pluginState, .unknown:
             break
         }
     }
@@ -1109,6 +1124,8 @@ final class AppModel: ObservableObject {
         guard !isQuitting else { return }
         store.closeAccountWrites()
         isQuitting = true
+        runtimes.forEach { $0.plugins.proxy.closeAll() }
+        plugins.cancelRecovery()
         baseSetup.stop()
         claudeCache.cancel()
         netWatcher.stop()

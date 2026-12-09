@@ -142,6 +142,102 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(AccountPluginSettings.read(account, in: paths), .unreadable)
     }
 
+    @MainActor
+    func testStoppedAccountPreservesCredentialAndResumesUninstallAfterSettingsRepair() async throws {
+        let paths = try paths()
+        let accountStore = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try accountStore.prepareDirectories()
+        let id = try XCTUnwrap(AccountID(Self.pluginID))
+        let config = try seedFixedAccount(id, in: accountStore)
+        let (archive, _) = try makeArchive(in: paths)
+        let model = try AppModel(paths: paths, secrets: accountStore.secrets)
+        defer { model.plugins.cancelRecovery(); model.shutdownControl() }
+        let entry = try await model.plugins.addLocal(archive.path)
+        let selected = PluginAccountSelection(accountFlag: id.rawValue)
+        let first = try await model.plugins.enable(entry.id, selection: selected)
+        XCTAssertEqual(first.state, .waitingVM)
+        XCTAssertFalse(first.listening)
+        let credentials = PluginSecrets(paths: paths)
+        let initial = try XCTUnwrap(credentials.load(id, plugin: entry.id))
+        XCTAssertEqual(first.port, initial.hostPort)
+        let secretPath = try XCTUnwrap(paths.pluginSecret(id, pluginID: entry.id))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: secretPath.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: secretPath.deletingLastPathComponent().path)[.posixPermissions] as? Int, 0o700)
+
+        let listed = try JSONEncoder().encode(model.plugins.list())
+        XCTAssertFalse(listed.contains(Data(initial.token.utf8)))
+        XCTAssertFalse(listed.contains(Data("\"port\"".utf8)))
+        let disabled = try await model.plugins.disable(entry.id, selection: selected)
+        XCTAssertEqual(disabled, id)
+        let second = try await model.plugins.enable(entry.id, selection: selected)
+        XCTAssertEqual(second.port, first.port)
+        XCTAssertTrue(try credentials.load(id, plugin: entry.id) == initial)
+
+        let settingsPath = paths.accountPluginsFile(id)
+        let settings = try Data(contentsOf: settingsPath)
+        let broken = Data("{".utf8)
+        try FileOps.writeAtomically(broken, to: settingsPath, mode: 0o600)
+        XCTAssertThrowsError(try model.store.delete(id)) {
+            XCTAssertEqual($0 as? PluginControlError, .settingsUnreadable)
+        }
+        XCTAssertEqual(try model.store.load(id), config)
+        let partial = try await model.plugins.remove(entry.id)
+        XCTAssertFalse(partial)
+        XCTAssertEqual(model.plugins.library?.plugins.first?.pendingAccounts, [id])
+        XCTAssertEqual(try Data(contentsOf: settingsPath), broken)
+        XCTAssertTrue(try credentials.load(id, plugin: entry.id) == initial)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(entry.sha256)).path))
+
+        try FileOps.writeAtomically(settings, to: settingsPath, mode: 0o600)
+        var failures: [Error] = []
+        PluginManager.recoverAtLaunch(store: model.store, failures: &failures)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(model.plugins.library?.plugins.count, 0)
+        XCTAssertNil(try credentials.load(id, plugin: entry.id))
+        guard case .available(let repaired) = AccountPluginSettings.read(id, in: paths) else {
+            return XCTFail("Uninstall discarded account settings")
+        }
+        XCTAssertNil(repaired.plugins[entry.id])
+    }
+
+    func testDeleteReplayDoesNotRemoveRecreatedAccountCredential() throws {
+        let paths = try paths()
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        let id = try XCTUnwrap(AccountID(Self.pluginID))
+        _ = try seedFixedAccount(id, in: store)
+        let credentials = PluginSecrets(paths: paths)
+        let prior = AccountPluginSettings()
+        try prior.write(id, in: paths)
+        _ = try credentials.create(id, plugin: Self.pluginID, instance: prior.accountInstanceUUID)
+        let accountCredentials = paths.pluginSecretsDir.appendingPathComponent(id.rawValue, isDirectory: true)
+        store.diskCheckpoint = { point in
+            if point == "delete.hide" { _ = chmod(accountCredentials.path, 0o755) }
+        }
+        XCTAssertThrowsError(try store.delete(id)) {
+            guard case AccountStore.StoreError.deleteCleanup = $0 else { return XCTFail("Delete did not commit") }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.accountDir(id).path))
+        XCTAssertEqual(chmod(accountCredentials.path, 0o700), 0)
+        store.diskCheckpoint = { _ in }
+        let recreated = try seedFixedAccount(id, in: store)
+        let fresh = AccountPluginSettings()
+        try fresh.write(id, in: paths)
+        let current = try credentials.create(id, plugin: Self.pluginID, instance: fresh.accountInstanceUUID)
+        XCTAssertNotEqual(fresh.accountInstanceUUID, prior.accountInstanceUUID)
+        XCTAssertTrue(store.recoverInterruptedTransactions().cleanupFailures.isEmpty)
+        XCTAssertEqual(try store.load(id), recreated)
+        XCTAssertTrue(try credentials.load(id, plugin: Self.pluginID) == current)
+    }
+
+    private func seedFixedAccount(_ id: AccountID, in store: AccountStore) throws -> AccountConfig {
+        try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: false)
+        return try store.save(AccountConfig(id: id, displayName: "Hello HTTP", macAddress: "02:11:22:33:44:55",
+                                           cpus: 2, memoryMiB: 2048, network: .fixedNode,
+                                           proxy: .init(mode: "single", proto: "socks5", endpointLabel: "hello-http",
+                                                        keychainRef: AccountConfig.keychainRef(for: id)), machineIdB64: "AAAA"))
+    }
+
     func testOfficialDownloadResumeAndAtomicPublish() async throws {
         let paths = try paths()
         let (archiveURL, archive) = try makeArchive(in: paths)

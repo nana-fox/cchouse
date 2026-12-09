@@ -56,6 +56,22 @@ final class BackupPassphraseClipboardTests: XCTestCase {
         try assertClipboardPush([backup], sends: nil)
     }
 
+    func testPluginMarkerSkipsClipboardSetAndUsesPrivateExpiry() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let marker = BackupPassphraseClipboard.pluginMarker
+        let credential = try PluginCredential(instance: UUID(), plugin: "hello-http", port: 49_321)
+        var expire: (@MainActor () -> Void)?
+        XCTAssertTrue(BackupPassphraseClipboard.copy(credential.token, to: pasteboard, marker: marker) { delay, action in
+            XCTAssertEqual(delay, 60)
+            expire = action
+        })
+        XCTAssertTrue(pasteboard.types?.contains(marker) == true)
+        try assertClipboardPush([makeItem(credential.token, marker: marker)], sends: nil)
+        try XCTUnwrap(expire)()
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
+
     func testConcealedPasswordStillSendsClipboardSet() throws {
         let password = "fixture password manager text"
         try assertClipboardPush([makeItem(password, marker: concealedMarker)], sends: password)

@@ -126,10 +126,16 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
 
     let version: Int
     let accountInstanceUUID: UUID
-    let plugins: [String: Intent]
+    var plugins: [String: Intent]
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case version, accountInstanceUUID = "account_instance_uuid", plugins
+    }
+
+    init() {
+        version = 1
+        accountInstanceUUID = UUID()
+        plugins = [:]
     }
 
     init(from decoder: Decoder) throws {
@@ -152,5 +158,16 @@ struct AccountPluginSettings: Codable, Equatable, Sendable {
             else { return .missing }
             return .available(try PluginJSON.decode(Self.self, from: data, limit: PluginLibrary.maxBytes))
         } catch { return .unreadable }
+    }
+
+    func write(_ account: AccountID, in paths: CCHPaths) throws {
+        guard let root = try PluginDirectory.openTrustedRoot(paths.root),
+              let accounts = try root.openDirectory(paths.accountsDir.lastPathComponent),
+              let directory = try accounts.openDirectory(account.rawValue) else {
+            throw PluginControlError.writeFailed
+        }
+        let encoded = try JSONEncoder().encode(self)
+        guard encoded.count <= PluginLibrary.maxBytes else { throw PluginControlError.writeFailed }
+        try directory.writePrivate(encoded, to: paths.accountPluginsFile(account).lastPathComponent)
     }
 }

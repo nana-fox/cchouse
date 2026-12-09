@@ -4,7 +4,7 @@ import Foundation
 /// A permit spans asynchronous VM work. The journal spans app instances and contains no credentials.
 enum AccountTxn {
     enum Kind: String, Codable {
-        case create, delete, bind, reset, restart, exportBackup, restore
+        case create, delete, bind, reset, restart, exportBackup, restore, configurePlugin
 
         var status: String {
             switch self {
@@ -15,6 +15,7 @@ enum AccountTxn {
             case .restart: return "正在重启账号环境"
             case .exportBackup: return "正在导出备份…"
             case .restore: return "正在恢复登录态…"
+            case .configurePlugin: return "正在更新扩展…"
             }
         }
     }
@@ -70,9 +71,11 @@ enum AccountTxn {
         struct Artifacts: Codable {
             let hadEFI: Bool?
             let credential: UUID?
+            var pluginInstance: UUID? = nil
 
             enum CodingKeys: String, CodingKey {
                 case hadEFI = "had_efi", credential
+                case pluginInstance = "plugin_instance"
             }
         }
 

@@ -159,9 +159,9 @@ public enum PluginRules {
         return components
     }
 
-    public static func validHTTPPath(_ value: String) -> Bool {
+    public static func validHTTPPath(_ value: String, maxBytes: Int = 128) -> Bool {
         let bytes = Array(value.utf8)
-        guard bytes.count <= 128, bytes.first == 47, !value.contains("//"),
+        guard bytes.count <= maxBytes, bytes.first == 47, !value.contains("//"),
               !value.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return false }
         let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/".utf8)
         var index = 0

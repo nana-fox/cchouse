@@ -7,6 +7,7 @@ enum VsockPort {
     static let control: UInt32 = 1024
     static let pty: UInt32 = 1025
     static let ssh: UInt32 = 1026
+    static let plugin: UInt32 = 1028
 }
 
 /// Opens vsock connections to `cch-guestd`. Must be used on the VM's queue (main).
@@ -165,6 +166,13 @@ final class GuestChannel {
 
     struct GuestError: Error, CustomStringConvertible {
         let message: String
+        let code: String?
+
+        init(message: String, code: String? = nil) {
+            self.message = message
+            self.code = code
+        }
+
         var description: String { message }
     }
 
@@ -226,7 +234,8 @@ final class GuestChannel {
         switch GuestProtocol.decode(line: line) {
         case .response(let id, let ok, let body)?:
             guard let cb = pending.removeValue(forKey: id) else { return }
-            cb(ok ? .success(body) : .failure(GuestError(message: body["error"]?.string ?? "guest error")))
+            cb(ok ? .success(body) : .failure(GuestError(message: body["error"]?.string ?? "guest error",
+                                                         code: body["code"]?.string)))
         case .event(let e)?:
             onEvent?(e)
         case nil:
@@ -270,6 +279,11 @@ final class GuestChannel {
 
     /// Sends a request; completion on main. Fails fast when not connected or over limits.
     func send(_ req: GuestProtocol.Request, timeout: TimeInterval = 10, completion: ((Result<Body, Error>) -> Void)? = nil) {
+        send(req, timeout: timeout, admit: nil, completion: completion)
+    }
+
+    func send(_ req: GuestProtocol.Request, timeout: TimeInterval, admit: (@Sendable () -> Bool)?,
+              completion: ((Result<Body, Error>) -> Void)? = nil) {
         let cb = completion ?? { _ in }
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
         let interaction: Bool
@@ -278,7 +292,7 @@ final class GuestChannel {
              .clipboardImageBegin, .clipboardImageChunk, .clipboardImageCommit:
             interaction = true
         case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit, .syncBinds, .clipboardImageClear,
-             .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume:
+             .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume, .pluginSync:
             interaction = false
         }
         guard !interaction || interactionsAllowed else {
@@ -292,7 +306,7 @@ final class GuestChannel {
         guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return }
         pending[id] = cb
         let gen = w.generation
-        w.write(line, interaction: interaction) { [weak self] in
+        w.write(line, interaction: interaction, admit: admit) { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.pending.removeValue(forKey: id)?(.failure(GuestError(message: "写入失败")))
