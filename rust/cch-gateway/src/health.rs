@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
     io::ErrorKind,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::SocketAddrV4,
     pin::Pin,
     task::Poll,
     time::Duration,
@@ -18,15 +18,11 @@ use tokio::{
 
 use crate::{
     activity::{Activity, Pending},
-    config::{DNS, ProxyConfig},
+    config::{PORT_53_CANDIDATES, ProxyConfig, TCP_DNS_RESOLVERS},
     dns, socks5,
 };
 
-const CANDIDATES: [SocketAddrV4; 3] = [
-    DNS,
-    SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
-    SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53),
-];
+const ADMISSION_HEAD_START: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
     pub(crate) connect: Duration,
@@ -253,28 +249,67 @@ pub(crate) struct Health {
 
 impl Health {
     pub(crate) async fn admit(proxy: &ProxyConfig, timing: Timing) -> Option<Self> {
-        let deadline = Instant::now() + timing.connect + timing.cold_query;
-        let mut candidates =
-            CANDIDATES.map(|target| Some(Box::pin(cold_query(proxy, target, timing, deadline))));
+        let start = Instant::now();
+        let budget = timing.connect + timing.cold_query;
+        let deadline = start + budget;
+        let head_start = start + ADMISSION_HEAD_START.min(budget / 3);
+        let mut attempts = TCP_DNS_RESOLVERS
+            .map(|target| Some(Box::pin(cold_query(proxy, target, timing, deadline))));
         let mut paths = [None, None];
+        let mut prefer_port_53 = true;
         for path in &mut paths {
-            while let Some((index, connection)) = next_finished(&mut candidates).await {
+            loop {
+                // Give :53 the first look, without cancelling a slow viable path
+                // or requiring the :443 candidates to wait out the entire window.
+                let finished = if prefer_port_53 {
+                    match timeout_at(
+                        head_start,
+                        next_finished(&mut attempts[..PORT_53_CANDIDATES]),
+                    )
+                    .await
+                    {
+                        Ok(Some(finished)) => Some(finished),
+                        _ => {
+                            prefer_port_53 = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    next_finished(&mut attempts).await
+                };
+                let Some((index, connection)) = finished else {
+                    break;
+                };
                 if let Some(connection) = connection {
                     *path = Some(Path {
-                        target: CANDIDATES[index],
+                        target: TCP_DNS_RESOLVERS[index],
                         connection: Some(connection),
                     });
                     break;
                 }
             }
         }
-        paths[0].as_ref()?;
+        let primary = paths[0].as_ref()?;
+        if primary.target.port() == 443
+            && paths[1]
+                .as_ref()
+                .is_some_and(|path| path.target.port() == 53)
+        {
+            paths.swap(0, 1);
+        }
         Some(Self {
             paths,
             next_round: Instant::now(),
             last_verified: Instant::now(),
             timing,
         })
+    }
+
+    pub(crate) fn primary_resolver_index(&self) -> Option<usize> {
+        let target = self.paths[0].as_ref()?.target;
+        TCP_DNS_RESOLVERS
+            .iter()
+            .position(|&resolver| resolver == target)
     }
 
     pub(crate) fn mark_verified(&mut self, at: Instant) {
@@ -408,8 +443,8 @@ async fn cold_query(
     }
 }
 
-async fn next_finished<F: Future, const N: usize>(
-    attempts: &mut [Option<Pin<Box<F>>>; N],
+async fn next_finished<F: Future>(
+    attempts: &mut [Option<Pin<Box<F>>>],
 ) -> Option<(usize, F::Output)> {
     poll_fn(|cx| {
         for (index, attempt) in attempts.iter_mut().enumerate() {

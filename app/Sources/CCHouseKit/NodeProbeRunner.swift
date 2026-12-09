@@ -27,7 +27,7 @@ struct NodeProbeRunner: Sendable {
         let cleanupQueue = DispatchQueue(label: "cchouse.node-probe.cleanup", qos: .userInitiated)
         let cleanup: @Sendable () -> Void = {
             xray.stop()
-            try? FileManager.default.removeItem(at: logURL)
+            _ = unlink(logURL.path)
         }
         defer { cleanupQueue.sync(execute: cleanup) }
 
@@ -66,7 +66,9 @@ struct NodeProbeRunner: Sendable {
                 try probe.dnsCheck(helper: helper)
                 try Task.checkCancellation()
                 await onStep(step, .ok("正常"))
-                return last
+                var summary = last
+                summary.latencyMs = max(first.latencyMs, second.latencyMs, last.latencyMs)
+                return summary
             } onCancel: {
                 cleanupQueue.async(execute: cleanup)
             }

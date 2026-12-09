@@ -53,6 +53,50 @@ final class NodeWizardProbeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRunnerReturnsWorstLatencyAndKeepsTheFirstProbeInTheConnectivityRow() async throws {
+        for samples in [[2700, 100, 200], [100, 2700, 200], [100, 200, 2700]] {
+            let (helper, calls) = try makeHelper(replies: samples.map(String.init) + ["ok"])
+            let root = helper.deletingLastPathComponent()
+            defer { try? FileManager.default.removeItem(at: root) }
+            var rows: [NodeCheckState] = [.running, .waiting, .waiting]
+            let result = try await NodeProbeRunner(pidfileOwner: "wizard").run(
+                secret: .init(exit: "socks5://192.0.2.10:1080"), runDir: root, helper: helper,
+                startUpstream: startFixtureUpstream,
+                onStep: { step, state in rows[step.rawValue] = state }
+            )
+            XCTAssertEqual(result.latencyMs, 2700)
+            XCTAssertEqual(rows, [.ok("\(samples[0])ms"), .ok("8.8.8.8"), .ok("正常")])
+            XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit", "probe-exit", "probe-exit", "probe-dns"])
+        }
+    }
+
+    @MainActor
+    func testRunnerFailureRefreshesOnlyTheDNSRow() async throws {
+        let (helper, calls) = try makeHelper(replies: ["2700", "100", "200", "dns_probe_failed"])
+        let root = helper.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var rows: [NodeCheckState] = [.running, .waiting, .waiting]
+        do {
+            _ = try await NodeProbeRunner(pidfileOwner: "wizard").run(
+                secret: .init(exit: "socks5://192.0.2.10:1080"), runDir: root, helper: helper,
+                startUpstream: startFixtureUpstream,
+                onStep: { step, state in rows[step.rawValue] = state }
+            )
+            XCTFail("Expected guest TCP DNS failure")
+        } catch let failure as NodeProbeRunner.Failure {
+            XCTAssertEqual(failure.step, .dns)
+            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .running])
+            rows = NodeCheckReport.states(rows, failedAt: failure.step, label: failure.label)
+            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .failed("经节点的 DNS 检查失败")])
+        }
+        XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit", "probe-exit", "probe-exit", "probe-dns"])
+    }
+
+    private func startFixtureUpstream(_: ProxySecret, _: XraySupervisor) -> UpstreamEndpoint {
+        .init(ipv4: endpoint.ipv4, port: endpoint.port)
+    }
+
     func testRunnerStopsChildAndRemovesRunFilesWhenProbeFails() async throws {
         let (helper, calls) = try makeHelper(replies: ["proxy_auth_failed"])
         let root = helper.deletingLastPathComponent()
@@ -137,9 +181,13 @@ final class NodeWizardProbeTests: XCTestCase {
         let helper = root.appendingPathComponent("nethelper")
         let calls = root.appendingPathComponent("calls")
         let responses = replies.enumerated().map { index, reply in
-            reply == "ok"
-                ? "\(index + 1)) printf '%s' '{\"ip\":\"203.0.113.42\"}'; exit 0 ;;"
-                : "\(index + 1)) printf '%s' '{\"error_code\":\"\(reply)\"}' >&2; exit 1 ;;"
+            if reply == "ok" {
+                return "\(index + 1)) printf '%s' '{\"ip\":\"203.0.113.42\"}'; exit 0 ;;"
+            }
+            if let latency = Int(reply) {
+                return "\(index + 1)) printf '%s' '{\"ip\":\"8.8.8.8\",\"latency_ms\":\(latency)}'; exit 0 ;;"
+            }
+            return "\(index + 1)) printf '%s' '{\"error_code\":\"\(reply)\"}' >&2; exit 1 ;;"
         }.joined(separator: "\n")
         let script = """
         #!/bin/sh

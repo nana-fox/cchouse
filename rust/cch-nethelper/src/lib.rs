@@ -35,7 +35,9 @@ pub enum Error {
     TlsHandshake,
     #[error("代理拒绝认证，请检查节点的认证信息。")]
     ProxyAuth,
-    #[error("经代理访问客机 DNS 服务器失败，请确认出口允许 TCP 53 并能返回有效 DNS 应答。")]
+    #[error(
+        "经节点的客机 TCP DNS（TCP 53 / 443）检查失败，请确认节点允许访问解析器并能返回有效 DNS 应答。"
+    )]
     DnsProbe,
     #[error("出口或 DNS 返回了保留地址 {0}，请检查本机代理的 Fake-IP、DNS 劫持或内网解析设置。")]
     DnsHijackFakeIp(std::net::IpAddr),

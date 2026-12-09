@@ -39,7 +39,10 @@ SECRET = re.compile(
 PLACEHOLDER = re.compile(rb"(?i)^(?:test|dummy|example|sample|fixture|synthetic|fake|placeholder|not[-_]?secret|redacted|x{8,})")
 IPV4 = re.compile(rb"(?<![A-Za-z0-9_.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![A-Za-z0-9_]|\.[A-Za-z0-9])")
 # Stable, explicit ranges instead of ipaddress.is_private, whose classification varies by Python version.
-PUBLIC_RESOLVERS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112"}
+PUBLIC_RESOLVERS = {
+    "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+    "208.67.222.222", "208.67.220.220",
+}
 DOCUMENTATION_NETWORKS = tuple(map(ipaddress.IPv4Network, ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")))
 NONPUBLIC_NETWORKS = DOCUMENTATION_NETWORKS + tuple(ipaddress.IPv4Network(net) for net in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",

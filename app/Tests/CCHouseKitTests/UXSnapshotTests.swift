@@ -317,8 +317,8 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(src.contains("丢弃断点"))
     }
 
-    /// 新建账号: no preview box, no cch line, no mode notes, no footer slogans, no timer; two warnings only.
-    func testSourceLintNodeSheetKeepsOnlyTheTwoWarnings() throws {
+    /// 新建账号 uses only the feedback specified by the wizard.
+    func testSourceLintNodeSheetUsesSpecWarnings() throws {
         let src = try source("UI/NodeSheet.swift")
         let sheet = try XCTUnwrap(src.components(separatedBy: "struct NodeSheet: View").last?
             .components(separatedBy: "struct WizardProgressBar").first)
@@ -327,6 +327,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertFalse(sheet.contains(gone), gone)
         }
         XCTAssertTrue(sheet.contains("wizard.spec.warning"), "升级 / 更换 warnings come from NodeSheetSpec")
+        XCTAssertTrue(sheet.contains("wizard.spec.latencyNote"), "the passed-state latency warning comes from NodeSheetSpec")
         XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连通", "出口 IP", "DNS"])
     }
 
@@ -674,11 +675,14 @@ final class UXSnapshotTests: XCTestCase {
             try compareShot("issue-202-account-entry-passed", baseline: expectedRep, renderedPNG: actualPNG)
         }
 
-        // 2. NodeSheet (更换节点): .checking -> .failed
-        do {
+        // 2. NodeSheet (更换节点): .checking -> .failed, before and after the other rows pass.
+        let failures: [(String, [NodeWizard.StepState], [NodeWizard.StepState], String)] = [
+            ("connectivity", [.running, .waiting, .waiting], [.failed("连接失败"), .notRun, .notRun], "「连通」未通过：连接失败"),
+            ("dns", [.ok("148ms"), .ok("Boston"), .running],
+             [.ok("148ms"), .ok("Boston"), .failed("经节点的 DNS 检查失败")], "「DNS」未通过：经节点的 DNS 检查失败"),
+        ]
+        for (stage, checkingSteps, failedSteps, failedMsg) in failures {
             let rt = try XCTUnwrap(model.runtimes.first)
-            let failedSteps: [NodeWizard.StepState] = [.failed("连接失败"), .notRun, .notRun]
-            let failedMsg = "「连通」未通过：连接失败"
             let expectedWizard = NodeWizard(model: model, kind: .replace(rt), prefill: "socks5://192.0.2.10:1080")
             expectedWizard.phase = .failed(failedMsg)
             expectedWizard.steps = failedSteps
@@ -688,7 +692,7 @@ final class UXSnapshotTests: XCTestCase {
 
             let wizard = NodeWizard(model: model, kind: .replace(rt), prefill: "socks5://192.0.2.10:1080")
             wizard.phase = .checking
-            wizard.steps = [.running, .waiting, .waiting]
+            wizard.steps = checkingSteps
             let view = host(NodeSheet(wizard: wizard), model: model)
             let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
                                   styleMask: .borderless, backing: .buffered, defer: false)
@@ -705,7 +709,7 @@ final class UXSnapshotTests: XCTestCase {
             wizard.phase = .failed(failedMsg)
             settle(view, seconds: 0.35)
             let actualPNG = try XCTUnwrap(try renderBitmap(view).representation(using: .png, properties: [:]))
-            try compareShot("issue-202-node-sheet-failed", baseline: expectedRep, renderedPNG: actualPNG)
+            try compareShot("node-sheet-\(stage)-failed", baseline: expectedRep, renderedPNG: actualPNG)
         }
     }
 
@@ -1109,6 +1113,11 @@ final class UXSnapshotTests: XCTestCase {
         let passedSteps: [NodeWizard.StepState] = [.ok("148ms"), .ok("Boston"), .ok("正常")]
         passed.steps = passedSteps
         try shot("node-passed", AccountEntrySheet(wizard: passed, restoreFlow: RestoreFlow(model: ready)), model: ready)
+        let slow = NodeWizard(model: ready, kind: .new, prefill: "socks5://192.0.2.10:1080",
+                              result: .init(ip: "203.0.113.42", location: "Boston", isp: "", latencyMs: 2500))
+        slow.phase = .passed
+        slow.steps = passedSteps
+        try shot("node-passed-high-latency", AccountEntrySheet(wizard: slow, restoreFlow: RestoreFlow(model: ready)), model: ready)
         for (name, mode) in [("node-bind-hostdirect", NetworkMode.hostDirect), ("node-bind-offline", .offline)] {
             let config = fixtureAccount(mode)
             let account = AccountRuntime(config: config, store: AccountStore(paths: CCHPaths(root: readyRoot)))
