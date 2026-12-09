@@ -83,6 +83,7 @@ final class ControlServer {
 
     private var live: [UUID: LiveSession] = [:]
     private var requests: Set<Int32> = []
+    private var pluginWork: [Int32: Task<Void, Never>] = [:]
     private var drained: (() -> Void)?
     private var pendingHandshakes: [Int32: PendingHandshake] = [:]
     private var closingReplies = 0
@@ -216,6 +217,7 @@ final class ControlServer {
 
     private func finish(_ fd: Int32, _ data: Data) {
         guard requests.remove(fd) != nil else { return }
+        pluginWork.removeValue(forKey: fd)?.cancel()
         if let work = imagePasteWork.removeValue(forKey: fd) {
             work.watch.cancel()
             work.task.cancel()
@@ -258,6 +260,17 @@ final class ControlServer {
             return
         }
         requests.insert(fd)
+        switch req {
+        case .pluginList, .pluginOn, .pluginOff, .pluginAdd, .pluginRemove:
+            pluginWork[fd] = Task { [weak self, weak model] in
+                guard let self, let model else { return }
+                let result = await self.pluginResponse(req, model: model)
+                self.pluginWork[fd] = nil
+                self.finish(fd, result)
+            }
+            return
+        default: break
+        }
         if case .list = req {
             finish(fd, ControlResponse.list(model.runtimes.map { AccountSummary(id: $0.id.rawValue, displayName: $0.config.displayName, state: $0.phase) }))
             return
@@ -347,8 +360,44 @@ final class ControlServer {
             } catch {
                 finish(fd, ControlResponse.error("设为默认账号失败：\(error)", code: "state_write_failed"))
             }
-        case .list, .getDefault, .pasteClipboardImage:
+        case .list, .getDefault, .pasteClipboardImage, .pluginList, .pluginOn, .pluginOff, .pluginAdd, .pluginRemove:
             break
+        }
+    }
+
+    private func pluginResponse(_ request: ControlRequest, model: AppModel) async -> Data {
+        do {
+            switch request {
+            case .pluginList:
+                let rows = try model.plugins.list()
+                let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rows))
+                return ControlResponse.ok(["plugins": encoded])
+            case .pluginOn(let id, let selection):
+                let result = try await model.plugins.enable(id, selection: selection)
+                return ControlResponse.ok(["account": result.account.rawValue, "plugin": result.plugin,
+                                           "state": result.state.rawValue, "host": "127.0.0.1",
+                                           "port": result.port, "listening": result.listening])
+            case .pluginOff(let id, let selection):
+                let account = try await model.plugins.disable(id, selection: selection)
+                return ControlResponse.ok(["account": account.rawValue, "plugin": id, "state": PluginPhase.stopped.rawValue])
+            case .pluginAdd(let path):
+                let entry = try await model.plugins.addLocal(path)
+                return ControlResponse.ok(["plugin": entry.id, "version": entry.version, "sha256": entry.sha256])
+            case .pluginRemove(let id):
+                let pending = try await model.plugins.remove(id)
+                return ControlResponse.pluginRemoved(id, pendingAccounts: pending)
+            default:
+                return ControlResponse.error("无效的扩展请求", code: "bad_request")
+            }
+        } catch {
+            let code = PluginManager.errorCode(error)
+            let extra: [String: Any]
+            if code == .accountAmbiguous {
+                extra = ["extra": ["accounts": (try? model.store.pluginAccountIDs().map(\.rawValue)) ?? []]]
+            } else {
+                extra = [:]
+            }
+            return ControlResponse.error(PluginManager.errorMessage(error), code: code.rawValue, extra: extra)
         }
     }
 

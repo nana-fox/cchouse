@@ -135,9 +135,14 @@ final class DiagnosticsExportTests: XCTestCase {
             sharedFolders: [.init(id: "f1", hostPath: "/Users/example/secret-project", guestMount: "/home/claude/share/secret-project")],
             machineIdB64: "AAAA", baseVersion: "13.20261130.0800")
         try store.save(config)
+        let settings = AccountPluginSettings()
+        try settings.write(id, in: store.paths)
+        let pluginCredential = try PluginSecrets(paths: store.paths).create(id, plugin: "hello-http",
+                                                                           instance: settings.accountInstanceUUID)
         try Data("2026-12-01T00:00:00Z xray: 连接上游失败\n2026-12-01T00:00:01Z xray: 已退出 (status 23)\n2026-12-01T00:00:02Z xray: \(password)\nleaked \(link) \(password)\n".utf8)
             .write(to: store.paths.logsDir(id).appendingPathComponent("xray.log"))
-        try Data("console \(link) \(password) \(email)\n".utf8).write(to: store.paths.logsDir(id).appendingPathComponent("console.log"))
+        try Data("console \(link) \(password) \(email) \(pluginCredential.token)\n".utf8)
+            .write(to: store.paths.logsDir(id).appendingPathComponent("console.log"))
 
         var exporter = DiagnosticsExporter(
             paths: store.paths,
@@ -166,6 +171,7 @@ final class DiagnosticsExportTests: XCTestCase {
             blob.append(try Data(contentsOf: f))
         }
         let text = String(decoding: blob, as: UTF8.self)
+        XCTAssertFalse(text.contains(pluginCredential.token), "diagnostics leaked a plugin credential")
         XCTAssertTrue(names.contains("cchouse-diagnostics/summary.json"), "\(names)")
         XCTAssertTrue(names.contains("cchouse-diagnostics/accounts.json"))
         XCTAssertTrue(names.contains("cchouse-diagnostics/base-manifest.json"))

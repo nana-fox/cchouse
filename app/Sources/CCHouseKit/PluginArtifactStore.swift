@@ -121,32 +121,39 @@ struct PluginArtifactStore: Sendable {
     }
 
     func addLocal(_ url: URL) async throws -> PluginLibrary.Entry {
-        guard url.isFileURL, url.path.hasPrefix("/") else { throw PluginStoreError.pluginInvalid }
-        return try await withLibraryLock { directory in
-            var library = try readLibrary(in: directory)
-            let part = try directory.ensureDirectory(paths.pluginPartDir.lastPathComponent, mode: 0o700)
-            let verified = "local.verify-\(UUID().uuidString)"
-            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard fd >= 0 else { throw PluginStoreError.pluginInvalid }
-            let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            let info = try PluginFiles.verifyRegular(source)
-            guard (1...Int64(PluginIndex.maxArchiveBytes)).contains(info.st_size) else {
-                throw PluginStoreError.pluginInvalid
-            }
+        try await withLibraryLock { directory in try addLocal(url, in: directory) }
+    }
 
-            let copy = try part.createFile(verified)
-            defer { unlinkat(part.fd, verified, 0) }
-            try Self.copyLocalArchive(source, into: copy, size: Int(info.st_size))
-            try copy.close()
-            guard let archive = try part.openRegular(verified, mode: 0o600) else {
-                throw PluginStoreError.storeUnavailable
-            }
-            let candidate = try stage(archive, in: part, expected: nil)
-            defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
-            try requireNewID(candidate.tree.manifest.id, in: library)
-            return try publish(candidate, part: part, directory: directory, source: .local,
-                               library: &library, authorization: {})
+    func addLocal(_ url: URL, lease: LibraryLease) async throws -> PluginLibrary.Entry {
+        defer { withExtendedLifetime(lease) {} }
+        return try addLocal(url, in: lease.directory)
+    }
+
+    private func addLocal(_ url: URL, in directory: PluginDirectory) throws -> PluginLibrary.Entry {
+        guard url.isFileURL, url.path.hasPrefix("/") else { throw PluginStoreError.pluginInvalid }
+        var library = try readLibrary(in: directory)
+        let part = try directory.ensureDirectory(paths.pluginPartDir.lastPathComponent, mode: 0o700)
+        let verified = "local.verify-\(UUID().uuidString)"
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw PluginStoreError.pluginInvalid }
+        let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let info = try PluginFiles.verifyRegular(source)
+        guard (1...Int64(PluginIndex.maxArchiveBytes)).contains(info.st_size) else {
+            throw PluginStoreError.pluginInvalid
         }
+
+        let copy = try part.createFile(verified)
+        defer { unlinkat(part.fd, verified, 0) }
+        try Self.copyLocalArchive(source, into: copy, size: Int(info.st_size))
+        try copy.close()
+        guard let archive = try part.openRegular(verified, mode: 0o600) else {
+            throw PluginStoreError.storeUnavailable
+        }
+        let candidate = try stage(archive, in: part, expected: nil)
+        defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
+        try requireNewID(candidate.tree.manifest.id, in: library)
+        return try publish(candidate, part: part, directory: directory, source: .local,
+                           library: &library, authorization: {})
     }
 
     func library() async throws -> PluginLibrary {
@@ -167,7 +174,7 @@ struct PluginArtifactStore: Sendable {
         }
     }
 
-    private func readLibrary(in directory: PluginDirectory) throws -> PluginLibrary {
+    func readLibrary(in directory: PluginDirectory) throws -> PluginLibrary {
         do {
             guard let data = try directory.readPrivate(paths.pluginLibraryFile.lastPathComponent,
                                                        limit: PluginLibrary.maxBytes)
@@ -176,7 +183,7 @@ struct PluginArtifactStore: Sendable {
         } catch { throw PluginStoreError.settingsUnreadable }
     }
 
-    private func writeLibrary(_ library: PluginLibrary, in directory: PluginDirectory) throws {
+    func writeLibrary(_ library: PluginLibrary, in directory: PluginDirectory) throws {
         let data = try JSONEncoder().encode(library)
         guard data.count <= PluginLibrary.maxBytes else { throw PluginStoreError.storeUnavailable }
         try directory.writePrivate(data, to: paths.pluginLibraryFile.lastPathComponent)
@@ -200,7 +207,19 @@ struct PluginArtifactStore: Sendable {
         }
     }
 
-    private func withLibraryLock<T>(_ body: (PluginDirectory) async throws -> T) async throws -> T {
+    final class LibraryLease {
+        let directory: PluginDirectory
+        private let lock: FileHandle
+
+        init(directory: PluginDirectory, lock: FileHandle) {
+            self.directory = directory
+            self.lock = lock
+        }
+
+        deinit { flock(lock.fileDescriptor, LOCK_UN) }
+    }
+
+    func tryLibraryLock() throws -> LibraryLease {
         let directory = try Self.preparePlugins(in: paths)
         let name = paths.pluginLibraryLock.lastPathComponent
         let fd = openat(directory.fd, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -210,18 +229,47 @@ struct PluginArtifactStore: Sendable {
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             if errno == EINTR { continue }
             guard errno == EWOULDBLOCK else { throw PluginStoreError.storeUnavailable }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
-        defer {
-            flock(fd, LOCK_UN)
-            withExtendedLifetime(lock) {}
+            throw PluginStoreError.pluginBusy
         }
         var current = stat()
         guard fstatat(directory.fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
               current.st_dev == info.st_dev, current.st_ino == info.st_ino
         else { throw PluginStoreError.storeUnavailable }
-        try Task.checkCancellation()
-        return try await body(directory)
+        return LibraryLease(directory: directory, lock: lock)
+    }
+
+    private func withLibraryLock<T>(_ body: (PluginDirectory) async throws -> T) async throws -> T {
+        while true {
+            try Task.checkCancellation()
+            let lease: LibraryLease
+            do { lease = try tryLibraryLock() }
+            catch PluginStoreError.pluginBusy {
+                try await Task.sleep(nanoseconds: 20_000_000)
+                continue
+            }
+            defer { withExtendedLifetime(lease) {} }
+            return try await body(lease.directory)
+        }
+    }
+
+    static func manifest(for entry: PluginLibrary.Entry, in paths: CCHPaths) throws -> PluginManifest {
+        guard let share = try openShare(in: paths), let artifact = try share.openDirectory(entry.sha256, mode: 0o555),
+              let file = try artifact.openRegular("plugin.json", mode: 0o444) else {
+            throw PluginStoreError.pluginInvalid
+        }
+        let info = try PluginFiles.stat(file.fileDescriptor)
+        guard (1...Int64(PluginManifest.maxBytes)).contains(info.st_size) else { throw PluginStoreError.pluginInvalid }
+        let manifest = try PluginManifest.decode(PluginFiles.readExactly(file, count: Int(info.st_size)))
+        guard manifest.id == entry.id, manifest.version == entry.version, manifest.entry.utf8.elementsEqual(entry.entry.utf8)
+        else { throw PluginStoreError.pluginInvalid }
+        return manifest
+    }
+
+    func discardArtifact(_ entry: PluginLibrary.Entry, in directory: PluginDirectory) throws {
+        guard let share = try directory.openDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        else { return }
+        try PluginArtifactTree.discardStaging(entry.sha256, in: share)
+        guard fsync(share.fd) == 0 else { throw PluginStoreError.storeUnavailable }
     }
 
     private func download(_ entry: PluginIndex.Entry, directory: PluginDirectory, name: String) async throws {

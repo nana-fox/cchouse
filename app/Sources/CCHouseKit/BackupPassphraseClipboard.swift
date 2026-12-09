@@ -2,12 +2,15 @@ import AppKit
 
 enum BackupPassphraseClipboard {
     static let marker = NSPasteboard.PasteboardType("com.cchouse.backup-passphrase")
+    static let pluginMarker = NSPasteboard.PasteboardType("com.cchouse.plugin-token")
+    static let privateMarkers: Set<NSPasteboard.PasteboardType> = [marker, pluginMarker]
     private static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
     typealias Schedule = (TimeInterval, @escaping @MainActor () -> Void) -> Void
 
     @MainActor
-    static func copy(_ passphrase: String, to pasteboard: NSPasteboard, clearAfter: TimeInterval = 60,
+    static func copy(_ passphrase: String, to pasteboard: NSPasteboard, marker: NSPasteboard.PasteboardType = marker,
+                     clearAfter: TimeInterval = 60,
                      schedule: Schedule = { delay, action in
                          DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
                      }) -> Bool {

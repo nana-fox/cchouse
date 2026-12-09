@@ -21,6 +21,7 @@ protocol BackupAccountHost: AnyObject {
     func refreshRestoreMarkers()
     func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws
     func stopForBackup(owner: AccountTxn.Permit) async
+    func provePluginsQuiescentForExport(owner: AccountTxn.Permit) async throws
     func ensureGuestBuild() async throws -> String?
     func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease
@@ -322,6 +323,8 @@ enum AccountBackupCoordinator {
 
                 try Task.checkCancellation()
 
+                if !wasStopped { try await host.provePluginsQuiescentForExport(owner: permit) }
+                try Task.checkCancellation()
                 onProgress(.init(stage: .extractingState))
                 shareAttached = true
                 try await host.attachTransferShare(createdStaging, readOnly: false)
@@ -330,7 +333,11 @@ enum AccountBackupCoordinator {
                     LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
-                try await host.attachTransferShare(nil, readOnly: false)
+                do { try await host.attachTransferShare(nil, readOnly: false) }
+                catch {
+                    bootStarted = true // Release the export permit only after this VM has stopped.
+                    throw error
+                }
                 shareAttached = false
 
                 switch exitCode {
@@ -789,6 +796,17 @@ enum AccountBackupCoordinator {
 }
 
 extension AccountRuntime: BackupAccountHost {
+    func provePluginsQuiescentForExport(owner: AccountTxn.Permit) async throws {
+        guard ownsPluginStopPermit(owner), owner.kind == .exportBackup, !pluginAdmissionClosed else {
+            throw AccountBackupCoordinator.BackupError.guestFailed("无法暂停扩展")
+        }
+        // The guest host probe cannot succeed without the boot-pinned device. This is
+        // independent of guestd's version or ability to inspect its cgroup.
+        guard pluginDeviceAttached else { return }
+        do { try await plugins.proveStopped(nil, owner: owner, timeout: .seconds(10)) }
+        catch { throw AccountBackupCoordinator.BackupError.guestFailed("无法暂停扩展") }
+    }
+
     func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             start(bootText: bootText, owner: owner, bootNetworkOverride: bootNetworkOverride) { result in

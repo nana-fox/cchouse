@@ -39,6 +39,11 @@ public enum ControlRequest: Equatable, Sendable {
     /// `cch claude` / `cch use`: read or change the persisted default account (state.json).
     case getDefault
     case setDefault(AccountID)
+    case pluginList
+    case pluginOn(String, PluginAccountSelection)
+    case pluginOff(String, PluginAccountSelection)
+    case pluginAdd(path: String)
+    case pluginRemove(String)
 
     /// guest_clipboard_set is a probe, not a transfer channel.
     public static let maxProbeClipboardBytes = 4096
@@ -56,12 +61,17 @@ public enum ControlRequest: Equatable, Sendable {
         case .guestClipboardWait: return "guest_clipboard_wait"
         case .getDefault: return "get_default"
         case .setDefault: return "set_default"
+        case .pluginList: return "plugin_list"
+        case .pluginOn: return "plugin_on"
+        case .pluginOff: return "plugin_off"
+        case .pluginAdd: return "plugin_add"
+        case .pluginRemove: return "plugin_rm"
         }
     }
 
     public var account: AccountID? {
         switch self {
-        case .list, .getDefault: return nil
+        case .list, .getDefault, .pluginList, .pluginOn, .pluginOff, .pluginAdd, .pluginRemove: return nil
         case .start(let a), .stop(let a), .sshProxy(let a), .setDefault(let a): return a
         case .attach(let a, _, _, _, _, _): return a
         case .attachV2(let a, _), .pasteClipboardImage(let a, _): return a
@@ -98,6 +108,15 @@ public enum ControlRequest: Equatable, Sendable {
         if case .pasteClipboardImage(_, let token) = self { obj["paste_token"] = token }
         if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
         if case .guestClipboardWait(_, let ms) = self { obj["timeout_ms"] = ms }
+        switch self {
+        case .pluginOn(let plugin, let selection), .pluginOff(let plugin, let selection):
+            obj["plugin"] = plugin
+            obj["account_flag"] = selection.accountFlag
+            obj["env_account"] = selection.envAccount
+        case .pluginRemove(let plugin): obj["plugin"] = plugin
+        case .pluginAdd(let path): obj["path"] = path
+        default: break
+        }
         var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
         data.append(0x0A)
         return data
@@ -121,6 +140,9 @@ public enum ControlRequest: Equatable, Sendable {
         }
         if cmd == "list" { return .success(.list) }
         if cmd == "get_default" { return .success(.getDefault) }
+        if ["plugin_list", "plugin_on", "plugin_off", "plugin_add", "plugin_rm"].contains(cmd) {
+            return parsePlugin(cmd, obj: obj, line: line)
+        }
         guard let raw = obj["account"] as? String, let id = AccountID(raw) else { return .failure(.badAccount) }
         switch cmd {
         case "start": return .success(.start(id))
@@ -160,6 +182,31 @@ public enum ControlRequest: Equatable, Sendable {
             return .success(.guestClipboardWait(id, timeoutMs: ms))
         default:
             return .failure(.unknownCommand(cmd))
+        }
+    }
+
+    private static func parsePlugin(_ cmd: String, obj: [String: Any], line: Data) -> Result<Self, ParseError> {
+        let invalid: Result<Self, ParseError> = .failure(.badArgs("invalid plugin request"))
+        guard (try? PluginJSON.rejectDuplicateKeys(line, allowNull: true)) != nil else { return invalid }
+        switch cmd {
+        case "plugin_list":
+            return obj.count == 1 ? .success(.pluginList) : invalid
+        case "plugin_add":
+            guard obj.count == 2, let path = obj["path"] as? String, path.hasPrefix("/"),
+                  !path.utf8.contains(0), path.utf8.count < 4096 else { return invalid }
+            return .success(.pluginAdd(path: path))
+        default:
+            guard let id = obj["plugin"] as? String, AccountID.isValid(id) else { return invalid }
+            if cmd == "plugin_rm" { return obj.count == 2 ? .success(.pluginRemove(id)) : invalid }
+            guard Set(obj.keys).isSubset(of: ["cmd", "plugin", "account_flag", "env_account"]) else { return invalid }
+            for key in ["account_flag", "env_account"] {
+                if let value = obj[key], !(value is NSNull) {
+                    guard let raw = value as? String, AccountID.isValid(raw) else { return invalid }
+                }
+            }
+            let selection = PluginAccountSelection(accountFlag: obj["account_flag"] as? String,
+                                                    envAccount: obj["env_account"] as? String)
+            return .success(cmd == "plugin_on" ? .pluginOn(id, selection) : .pluginOff(id, selection))
         }
     }
 
@@ -263,6 +310,16 @@ public enum ControlResponse {
         return ok(["accounts": arr])
     }
 
+    /// plugin_rm completes immediately unless a nonempty pending_accounts list names accounts
+    /// whose settings prevented cleanup. That partial success leaves the item in removing.
+    public static func pluginRemoved(_ id: String, pendingAccounts: [AccountID]) -> Data {
+        var fields: [String: Any] = ["plugin": id]
+        if !pendingAccounts.isEmpty {
+            fields["pending_accounts"] = Set(pendingAccounts).sorted().map(\.rawValue)
+        }
+        return ok(fields)
+    }
+
     private static func encode(_ obj: [String: Any]) -> Data {
         var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{\"ok\":false}".utf8)
         data.append(0x0A)
@@ -292,6 +349,16 @@ public enum ControlResponse {
         public var cgroupReap: Bool?
         public var pasteToken: String?
         public var disposition: String?
+        public var plugins: [PluginSummary]?
+        public var plugin: String?
+        public var pluginState: PluginPhase?
+        public var host: String?
+        public var port: UInt16?
+        public var listening: Bool?
+        public var version: String?
+        public var sha256: String?
+        public var ambiguousAccounts: [String]?
+        public var pendingAccounts: [AccountID]?
     }
 
     public static func parse(_ line: Data) -> Parsed? {
@@ -302,6 +369,15 @@ public enum ControlResponse {
                 accounts.append(AccountSummary(id: id, displayName: a["display_name"] as? String ?? id, state: st))
             }
         }
+        let pluginList = obj["plugins"].flatMap { try? JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed) }
+            .flatMap { try? JSONDecoder().decode([PluginSummary].self, from: $0) }
+        let extra = obj["extra"] as? [String: Any]
+        let pending = (obj["pending_accounts"] as? [String]).flatMap { names -> [AccountID]? in
+            let accounts = names.compactMap(AccountID.init)
+            guard !accounts.isEmpty, accounts.count == names.count, accounts == Set(accounts).sorted() else { return nil }
+            return accounts
+        }
+        guard obj["pending_accounts"] == nil || pending != nil else { return nil }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
                       state: (obj["state"] as? String).flatMap(AccountPhase.init(rawValue:)),
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
@@ -311,6 +387,12 @@ public enum ControlResponse {
                       mode: obj["mode"] as? String, caps: obj["caps"] as? [String],
                       cgroupReap: (obj["cgroup_reap"] as? NSNumber).flatMap {
                           CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
-                      }, pasteToken: obj["paste_token"] as? String, disposition: obj["disposition"] as? String)
+                      }, pasteToken: obj["paste_token"] as? String, disposition: obj["disposition"] as? String,
+                      plugins: pluginList, plugin: obj["plugin"] as? String,
+                      pluginState: (obj["state"] as? String).flatMap(PluginPhase.init(rawValue:)),
+                      host: obj["host"] as? String, port: (obj["port"] as? Int).flatMap(UInt16.init(exactly:)),
+                      listening: obj["listening"] as? Bool, version: obj["version"] as? String,
+                      sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String],
+                      pendingAccounts: pending)
     }
 }

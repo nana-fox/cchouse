@@ -1,0 +1,400 @@
+import AppKit
+import CCHCore
+import Foundation
+
+/// Guest state belongs to one control attachment; sent generations survive reconnects to the same
+/// guestd. All control requests are constructed from current intent on the same actor as permits.
+@MainActor
+final class AccountPlugins {
+    private weak var runtime: AccountRuntime?
+    private let gate: NetGate
+    let proxy: PluginLoopbackProxy
+    private var settings: AccountPluginSettings.ReadResult = .missing
+    private var peer: GuestPluginProtocol.Peer?
+    private var generationBoot: String?
+    private var sent: UInt64 = 0
+    private var snapshot: GuestPluginProtocol.Snapshot?
+    private var attachment = UUID()
+    private var probeDeadline: ContinuousClock.Instant?
+    private var reconcileTask: Task<Void, Never>?
+    private let commands = PluginCommandGeneration()
+    private var portFailures: Set<String> = []
+    private var artifactFailures: Set<String> = []
+    private var credentials: [String: PluginCredential] = [:]
+    private var lastPhase: [String: PluginPhase] = [:]
+    private var admittedItems: Set<String> = []
+    // Set before queuing any enabled item. A disconnect or guestd restart never erases it.
+    private var mayHaveStarted = false
+
+    init(runtime: AccountRuntime, gate: NetGate) {
+        self.runtime = runtime
+        self.gate = gate
+        let proxy = PluginLoopbackProxy { [weak runtime] complete in
+            guard let vm = runtime?.vm else { complete(nil); return }
+            Vsock.connect(vm, port: VsockPort.plugin) { result in
+                guard case .success(let connection) = result else { complete(nil); return }
+                complete(.init(connection.fileDescriptor, release: { _ in connection.close() }))
+            }
+        }
+        self.proxy = proxy
+        gate.onRevocation { [weak proxy] in proxy?.setNetwork(nil) }
+    }
+
+    var startupBanned: Bool { runtime?.operation?.kind == .exportBackup }
+    var supportsGuest: Bool? {
+        guard let peer else { return nil }
+        return peer.host || probeDeadline == nil ? peer.host : nil
+    }
+
+    private var canStart: Bool {
+        guard let runtime else { return false }
+        return runtime.vmState == .running && runtime.mode == .fixedNode && runtime.bootedMode == .fixedNode
+            && runtime.config.proxy?.isPendingBinding != true && runtime.activeBootNetworkOverride == nil
+            && runtime.pluginDeviceAttached && !runtime.pluginAdmissionClosed
+            && runtime.operation?.kind != .delete && runtime.operation?.kind != .reset
+    }
+
+    private var library: PluginLibrary? { runtime?.store.pluginLibrary }
+
+    private var eligible: [PluginLibrary.Entry] {
+        guard canStart, case .available(let config) = settings, let library else { return [] }
+        return library.plugins.filter { $0.state == .installed && config.plugins[$0.id]?.enabled == true }
+            .sorted { $0.id < $1.id }
+    }
+
+    func configurationChanged() {
+        cancelUnsent()
+        refreshListeners()
+        queueReconcile()
+    }
+
+    func permissionChanged() {
+        if !canStart { proxy.closeAll() }
+        refreshForwarding()
+        if startupBanned {
+            cancelUnsent()
+        } else {
+            configurationChanged()
+        }
+    }
+
+    func beginVM() {
+        disconnected()
+        generationBoot = nil
+        sent = 0
+        mayHaveStarted = false
+    }
+
+    func pluginEditBegan() {
+        cancelUnsent()
+        refreshForwarding()
+    }
+
+    func refreshListeners() {
+        guard let runtime else { return }
+        settings = AccountPluginSettings.read(runtime.id, in: runtime.paths)
+        let secrets = PluginSecrets(paths: runtime.paths)
+        var routes: [String: PluginLoopbackProxy.Route] = [:]
+        credentials.removeAll()
+        if case .available(let config) = settings, let library {
+            for entry in library.plugins where config.plugins[entry.id] != nil {
+                if let secret = try? secrets.load(runtime.id, plugin: entry.id),
+                   secret.accountInstanceUUID == config.accountInstanceUUID {
+                    credentials[entry.id] = secret
+                }
+            }
+        }
+        let ports = eligible.isEmpty ? [:] : (try? secrets.portCounts())
+        var conflicts = Set<String>()
+        artifactFailures.removeAll()
+        for entry in eligible {
+            guard let secret = credentials[entry.id], let ports else { continue }
+            guard ports[secret.hostPort] == 1 else { conflicts.insert(entry.id); continue }
+            guard let policy = try? PluginArtifactStore.manifest(for: entry, in: runtime.paths).http else {
+                artifactFailures.insert(entry.id)
+                continue
+            }
+            routes[entry.id] = .init(credential: secret, policy: policy)
+        }
+        portFailures = conflicts.union(proxy.updateListeners(routes))
+        refreshForwarding()
+        runtime.objectWillChange.send()
+    }
+
+    /// The acknowledged generation may change without replacing an instance or cutting its streams.
+    private func refreshForwarding() {
+        guard let runtime, canStart, runtime.operation == nil, !startupBanned,
+              peer?.host == true, let snapshot, snapshot.bootID == peer?.bootID, snapshot.ready else {
+            proxy.setGuests([:])
+            return
+        }
+        var guests: [String: PluginLoopbackProxy.GuestRoute] = [:]
+        for entry in eligible where entry.id != runtime.pluginBeingEdited && admittedItems.contains(entry.id) {
+            guard let status = snapshot.results[entry.id], status.state == .running, let instance = status.instanceID
+            else { continue }
+            guests[entry.id] = .init(bootID: snapshot.bootID, instanceID: instance, generation: snapshot.generation)
+        }
+        proxy.setGuests(guests)
+    }
+
+    func networkChanged(generation: Int?) {
+        guard let generation else { proxy.setNetwork(nil); return }
+        let proxy = self.proxy
+        gate.publish(ifCurrent: generation) { proxy.setNetwork(generation) }
+    }
+
+    func disconnected() {
+        attachment = UUID()
+        peer = nil
+        snapshot = nil
+        probeDeadline = nil
+        admittedItems = []
+        cancelUnsent()
+        proxy.setGuests([:])
+        runtime?.objectWillChange.send()
+    }
+
+    func receivePing(_ body: GuestChannel.Body, scheduleReconcile: Bool = true) {
+        guard let next = GuestPluginProtocol.Peer(body) else { disconnected(); return }
+        if peer?.bootID != next.bootID { disconnected() }
+        if generationBoot != next.bootID {
+            generationBoot = next.bootID
+            sent = 0
+            probeDeadline = .now.advanced(by: .seconds(6))
+        }
+        if next.host || next.sweep == .unknown || next.sweep == .residual
+            || probeDeadline.map({ .now >= $0 }) == true {
+            probeDeadline = nil
+        }
+        peer = next
+        sent = max(sent, next.generation)
+        refreshForwarding()
+        if scheduleReconcile { queueReconcile() }
+    }
+
+    func receive(_ event: GuestProtocol.Event) {
+        guard let current = snapshot else { return }
+        switch event {
+        case .pluginForward(let boot, let ready) where boot == current.bootID:
+            snapshot?.ready = ready
+        case .pluginState(let boot, let generation, let status)
+            where boot == current.bootID && generation >= current.generation:
+            snapshot?.results[status.id] = status
+        default: return
+        }
+        refreshForwarding()
+        runtime?.objectWillChange.send()
+    }
+
+    private func cancelUnsent() {
+        commands.invalidate()
+        reconcileTask?.cancel()
+        reconcileTask = nil
+    }
+
+    private func queueReconcile(after delay: Duration = .zero) {
+        guard reconcileTask == nil, canStart, peer?.supportsSync == true,
+              !eligible.isEmpty || sent > 0 || startupBanned else { return }
+        let revision = commands.current
+        reconcileTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !Task.isCancelled, self.commands.current == revision else { return }
+            let retry = await self.reconcile()
+            guard self.commands.current == revision else { return }
+            self.reconcileTask = nil
+            if let retry { self.queueReconcile(after: retry) }
+        }
+    }
+
+    private func reconcile() async -> Duration? {
+        guard canStart, let runtime else { return nil }
+        let revision = commands.current
+        if peer?.host != true, probeDeadline.map({ .now < $0 }) == true, !startupBanned {
+            if let body = try? await runtime.guest.sendAsync(.ping, timeout: 1), commands.current == revision {
+                receivePing(body)
+            }
+            return .milliseconds(200)
+        }
+        do {
+            let response = try await sync(stop: nil, empty: startupBanned, timeout: 10)
+            return response.results.values.contains(where: { $0.code == "stop_timeout" }) ? .seconds(1) : nil
+        } catch {
+            guard commands.current == revision else { return nil }
+            if let guestError = error as? GuestChannel.GuestError,
+               guestError.code == "stale_generation" || guestError.code == "stale_instance" {
+                snapshot = nil
+                refreshForwarding()
+                try? await reping(deadline: .now.advanced(by: .seconds(2)), scheduleReconcile: true)
+            }
+            return .milliseconds(500)
+        }
+    }
+
+    private func sync(stop: String?, empty: Bool, timeout: TimeInterval) async throws -> GuestPluginProtocol.Snapshot {
+        guard let runtime, runtime.vmState == .running, !runtime.pluginAdmissionClosed,
+              let peer, runtime.guest.isConnected, sent < UInt64.max else { throw PluginControlError.busy }
+        // Settings can have been repaired or become unreadable since the last queued reconciliation.
+        if settings != AccountPluginSettings.read(runtime.id, in: runtime.paths) { refreshListeners() }
+        let expected = empty || startupBanned || peer.host == false ? [] : eligible.filter {
+            $0.id != stop && $0.id != runtime.pluginBeingEdited
+        }
+        let items = expected.map {
+            GuestPluginProtocol.Item(id: $0.id, version: $0.version, sha256: $0.sha256,
+                                     treeSHA256: $0.treeSHA256, entry: $0.entry, enabled: true)
+        }
+        if !items.isEmpty { mayHaveStarted = true }
+        sent += 1
+        let command = GuestPluginProtocol.Sync(bootID: peer.bootID, generation: sent, items: items, stopIDs: stop.map { [$0] } ?? [])
+        let connection = attachment
+        let authorization = commands.current
+        let commands = self.commands
+        return try await withCheckedThrowingContinuation { continuation in
+            runtime.guest.send(.pluginSync(command), timeout: timeout, admit: { commands.current == authorization }) { [weak self] result in
+                guard let self, self.attachment == connection, self.peer?.bootID == peer.bootID else {
+                    continuation.resume(throwing: PluginControlError.busy)
+                    return
+                }
+                switch result {
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                case .success(let body):
+                    guard let reply = command.response(body) else {
+                        self.snapshot = nil
+                        self.refreshForwarding()
+                        continuation.resume(throwing: PluginControlError.busy)
+                        return
+                    }
+                    if reply.generation > (self.snapshot?.generation ?? 0) {
+                        self.snapshot = reply
+                        self.admittedItems = Set(items.map(\.id))
+                        self.refreshForwarding()
+                        self.runtime?.objectWillChange.send()
+                    }
+                    continuation.resume(returning: reply)
+                }
+            }
+        }
+    }
+
+    func proveStopped(_ plugin: String?, owner: AccountTxn.Permit, timeout: Duration) async throws {
+        cancelUnsent()
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while let runtime, runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed, .now < deadline {
+            try Task.checkCancellation()
+            if runtime.vmState == .stopped { return }
+            if runtime.vmState == .running, runtime.guest.isConnected {
+                if peer == nil { try await reping(deadline: deadline) }
+                // With a device present, capability absence alone is insufficient after a
+                // guestd restart. A VM which never received any enabled item cannot hold an
+                // instance, even on a legacy guest that cannot prove a clean cgroup sweep.
+                if owner.kind == .exportBackup, runtime.pluginDeviceAttached, supportsGuest == false, !mayHaveStarted {
+                    guard runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed else {
+                        throw PluginControlError.busy
+                    }
+                    return
+                }
+                if peer != nil {
+                    guard peer?.supportsSync == true else { throw PluginControlError.busy }
+                    do {
+                        let proof = try await sync(stop: plugin, empty: plugin == nil, timeout: seconds(until: deadline))
+                        guard runtime.ownsPluginStopPermit(owner), !runtime.pluginAdmissionClosed, .now <= deadline,
+                              proof.bootID == peer?.bootID else { throw PluginControlError.busy }
+                        if plugin.map(proof.provesStopped) ?? proof.provesEmpty { return }
+                        if proof.sweep == .residual || proof.sweep == .unknown
+                            || proof.results.values.contains(where: { $0.code == "stop_timeout" }) {
+                            throw PluginControlError.busy
+                        }
+                    } catch let error as GuestChannel.GuestError {
+                        if error.code == "stale_generation" || error.code == "stale_instance" {
+                            try await reping(deadline: deadline)
+                        } else if error.code != nil && error.code != "busy" {
+                            throw PluginControlError.busy
+                        }
+                    }
+                }
+            }
+            try await ContinuousClock().sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))))
+        }
+        if runtime?.ownsPluginStopPermit(owner) == true, runtime?.vmState == .stopped { return }
+        throw PluginControlError.timeout
+    }
+
+    private func reping(deadline: ContinuousClock.Instant, scheduleReconcile: Bool = false) async throws {
+        guard let runtime, .now < deadline else { return }
+        let connection = attachment
+        if let body = try? await runtime.guest.sendAsync(.ping, timeout: min(1, seconds(until: deadline))),
+           attachment == connection, runtime.guest.isConnected {
+            receivePing(body, scheduleReconcile: scheduleReconcile)
+        }
+    }
+
+    private func seconds(until deadline: ContinuousClock.Instant) -> TimeInterval {
+        let duration = ContinuousClock.now.duration(to: deadline).components
+        return max(0.001, Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
+    }
+
+    struct Projection: Equatable {
+        let phase: PluginPhase
+        let enabled: Bool
+        let toggleAllowed: Bool
+        let port: UInt16?
+        let listening: Bool
+        let failureCode: String?
+    }
+
+    func projection(_ entry: PluginLibrary.Entry) -> Projection {
+        let intended: Bool
+        if case .available(let config) = settings { intended = config.plugins[entry.id]?.enabled == true }
+        else { intended = false }
+        let phase: PluginPhase
+        let enabled: Bool
+        let toggleAllowed: Bool
+        let status = snapshot?.results[entry.id]
+        if entry.state == .removing {
+            (phase, enabled, toggleAllowed) = (.removing, intended, false)
+        } else if settings == .unreadable {
+            (phase, enabled, toggleAllowed) = (.settingsUnreadable, false, false)
+        } else if let runtime, runtime.mode == .fixedNode, runtime.config.proxy?.isPendingBinding != true {
+            enabled = intended
+            if startupBanned { (phase, toggleAllowed) = (.paused, false) }
+            else if runtime.operation != nil || runtime.pluginBeingEdited == entry.id
+                || runtime.vmState == .stopping || runtime.pluginAdmissionClosed {
+                (phase, toggleAllowed) = (lastPhase[entry.id] ?? (intended ? .waitingVM : .stopped), false)
+            } else if !intended { (phase, toggleAllowed) = (.stopped, true) }
+            else if runtime.vmState == .stopped { (phase, toggleAllowed) = (.waitingVM, true) }
+            else if runtime.vmState == .starting { (phase, toggleAllowed) = (.starting, true) }
+            else if !runtime.pluginDeviceAttached {
+                (phase, toggleAllowed) = (runtime.pluginStoreUnavailable ? .storeUnavailable : .restartRequired, true)
+            } else if peer == nil || supportsGuest == nil { (phase, toggleAllowed) = (.starting, true) }
+            else if supportsGuest == false { (phase, toggleAllowed) = (.unsupported, false) }
+            else if snapshot == nil { (phase, toggleAllowed) = (.starting, true) }
+            else if !runtime.netConnected {
+                (phase, toggleAllowed) = (runtime.pluginNetworkPaused ? .paused : .starting, true)
+            } else if portFailures.contains(entry.id) { (phase, toggleAllowed) = (.portInUse, true) }
+            else if status?.state == .failed || credentials[entry.id] == nil || artifactFailures.contains(entry.id) {
+                (phase, toggleAllowed) = (.failed, true)
+            } else if snapshot?.ready != true { (phase, toggleAllowed) = (.unavailable, true) }
+            else if proxy.forwarding(entry.id) { (phase, toggleAllowed) = (.running, true) }
+            else { (phase, toggleAllowed) = (.starting, true) }
+        } else {
+            (phase, enabled, toggleAllowed) = (.notAllowed, false, false)
+        }
+        lastPhase[entry.id] = phase
+        return Projection(phase: phase, enabled: enabled, toggleAllowed: toggleAllowed, port: credentials[entry.id]?.hostPort,
+                          listening: proxy.listening(entry.id), failureCode: status?.code)
+    }
+
+    func copyToken(for entry: PluginLibrary.Entry, to pasteboard: NSPasteboard = .general) -> Bool {
+        guard projection(entry).phase == .running, let token = credentials[entry.id]?.token else { return false }
+        return BackupPassphraseClipboard.copy(token, to: pasteboard, marker: BackupPassphraseClipboard.pluginMarker)
+    }
+}
+
+/// Invalidates control frames that are queued behind an earlier write on vsock 1024.
+private final class PluginCommandGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    var current: UInt64 { lock.withLock { generation } }
+    func invalidate() { lock.withLock { generation &+= 1 } }
+}

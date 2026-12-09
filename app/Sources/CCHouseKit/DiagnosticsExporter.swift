@@ -4,7 +4,7 @@ import Foundation
 
 /// 「导出诊断包」: a local .zip a user can attach to an issue. Built only from an allow-list of
 /// non-secret fields plus category-only logs, then every text file is passed through `Redactor`.
-/// Never read: `secrets/`, proxy links, `endpoint_label` (host:port), guest console output, exit IPs,
+/// Never read: `secrets/` (including plugin tokens), proxy links, `endpoint_label` (host:port), guest console output, exit IPs,
 /// e-mail addresses, display names, shared-folder paths. Free text is never copied: errors become
 /// `DiagnosticFields.errorCode` categories, the plan a known tier, routes carry no addresses.
 struct DiagnosticsExporter {
@@ -69,7 +69,7 @@ struct DiagnosticsExporter {
         try write("README.txt", """
         cchouse 诊断包（本地生成，零遥测，不会自动上传）
         包含：App 版本、macOS/机型/架构、显示缩放、运行环境 manifest 摘要、各账号非敏感状态、Xray 固定类别日志、路由摘要、磁盘占用。
-        不包含：secrets/ 节点密钥、节点链接与 host:port、任何 IP 地址（含网关）、邮箱、账号显示名、共享文件夹路径、错误原文（仅类别码）、账号环境控制台输出。
+        不包含：secrets/ 节点密钥和扩展令牌、节点链接与 host:port、任何 IP 地址（含网关）、邮箱、账号显示名、共享文件夹路径、错误原文（仅类别码）、账号环境控制台输出。
         磁盘占用按 APFS 克隆统计：各账号与运行环境共享数据块，实际总占用远小于各项之和。
         账号以 account-1、account-2… 编号。
 

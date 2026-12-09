@@ -5,13 +5,18 @@ public enum PluginJSON {
     public enum Invalid: Error { case document }
 
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data, limit: Int) throws -> T {
-        guard data.count <= limit, !data.starts(with: [0xef, 0xbb, 0xbf]),
+        guard data.count <= limit else { throw Invalid.document }
+        try rejectDuplicateKeys(data)
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    static func rejectDuplicateKeys(_ data: Data, allowNull: Bool = false) throws {
+        guard !data.starts(with: [0xef, 0xbb, 0xbf]),
               String(data: data, encoding: .utf8) != nil else { throw Invalid.document }
-        var scanner = Scanner(bytes: Array(data))
+        var scanner = Scanner(bytes: Array(data), allowNull: allowNull)
         try scanner.value(depth: 0)
         scanner.skipWhitespace()
         guard scanner.offset == data.count else { throw Invalid.document }
-        return try JSONDecoder().decode(type, from: data)
     }
 
     /// Check all keys, including those that the typed keyed container won't expose.
@@ -32,6 +37,7 @@ public enum PluginJSON {
 
     private struct Scanner {
         let bytes: [UInt8]
+        let allowNull: Bool
         var offset = 0
 
         private var next: UInt8 { offset < bytes.count ? bytes[offset] : 0 }
@@ -55,6 +61,7 @@ public enum PluginJSON {
             case 34: _ = try string()
             case 116: try literal("true")
             case 102: try literal("false")
+            case 110 where allowNull: try literal("null")
             case 45, 48...57: try integer()
             default: throw Invalid.document
             }

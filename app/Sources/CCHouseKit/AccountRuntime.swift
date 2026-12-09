@@ -35,8 +35,21 @@ final class HostRevocationHandle: @unchecked Sendable {
     private var revokedGeneration: Int?
     private var hostEpoch: UInt64 = 0
     private var hostPathUsable = true
+    // Both accesses are on gatewayQueue, ordered with setProxy and pause.
+    private var gatewayArming: (vm: UUID, epoch: UInt64, generation: Int)?
 
     init(netGate: NetGate) { self.netGate = netGate }
+
+    func recordGatewayArming(vm: UUID, epoch: UInt64, generation: Int) {
+        dispatchPrecondition(condition: .onQueue(gatewayQueue))
+        gatewayArming = (vm, epoch, generation)
+    }
+
+    func gatewayPaused(vm: UUID, epoch: UInt64) {
+        dispatchPrecondition(condition: .onQueue(gatewayQueue))
+        guard let arming = gatewayArming, arming.vm == vm, arming.epoch == epoch else { return }
+        netGate.revokeForwarding(ifCurrent: arming.generation)
+    }
 
     var currentHostEpoch: UInt64 { lock.withLock { hostEpoch } }
 
@@ -185,7 +198,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             if !clipboardSyncEnabled { onImagePasteRevoked?() }
         }
     }
-    @Published private(set) var vmState: VMState = .stopped { didSet { publishHostRevocation() } }
+    @Published private(set) var vmState: VMState = .stopped {
+        didSet {
+            publishHostRevocation()
+            if oldValue != vmState { plugins.configurationChanged() }
+        }
+    }
     @Published private(set) var netConnected = false
     @Published private(set) var retryCount = 0
     @Published private(set) var reconnecting = false
@@ -264,7 +282,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var isTwoHop: Bool { config.proxy?.mode == "two_hop" }
 
     let paths: CCHPaths
-    private let store: AccountStore
+    let store: AccountStore
     let legacyClipboardDisabled: Bool
     @Published private var clipboardDisabledInSession = false
     var clipboardSyncEnabled: Bool { config.clipboardSync && !legacyClipboardDisabled && !clipboardDisabledInSession }
@@ -299,6 +317,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var holdForUser = false
     /// Which gateway callbacks belong to the current upstream (see GatewayArming).
     private var arming = GatewayArming()
+    private var armedGeneration: Int?
+    private var pluginShareRoot: PluginArtifactStore.ShareRoot?
+    private(set) var pluginStoreUnavailable = false
+    var pluginDeviceAttached: Bool { pluginShareRoot != nil }
+    var pluginAdmissionClosed: Bool { admissionClosed }
+    var pluginNetworkPaused: Bool { pendingHostPath != nil || holdForUser || reconnectBackoff.attempts > 0 }
+    lazy var plugins = AccountPlugins(runtime: self, gate: netGate)
     let guest: GuestChannel
     lazy var terminal = TerminalSession(runtime: self)
 
@@ -335,12 +360,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             if case .clipboardChanged(let t) = e { self.flushClipboardWaiters(t) }
             if case .imeState(let state) = e { self.applyIMEState(state) }
+            self.plugins.receive(e)
             self.onGuestEvent?(self, e)
         }
         guest.onDisconnected = { [weak self] in
             // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.pingEpoch = UUID()
+            self.plugins.disconnected()
             self.shareFence.disconnected()
             self.applyIMEState(.inactive)
         }
@@ -375,6 +402,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func confirmGuestPing(for instance: UUID, body: GuestChannel.Body) {
         guard acceptsReadyVM(instance) else { return }
         guestBuild = body["build"]?.string
+        plugins.receivePing(body)
         let peer = ShareFenceCoordinator.Peer(body)
         if let prior = lastGuestdBootID, peer.bootID != prior {
             onExternalSessionsRevoked?()
@@ -425,7 +453,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func beginStartAttempt(instance: UUID = UUID(), mode: NetworkMode, bootLabel: String?,
                            networkOverride: NetworkMode? = nil,
+                           pluginShare: PluginArtifactStore.ShareRoot? = nil, pluginStoreUnavailable: Bool = false,
                            completion: ((Result<Void, Error>) -> Void)?) -> UUID {
+        pluginShareRoot = pluginShare
+        self.pluginStoreUnavailable = pluginStoreUnavailable
+        plugins.beginVM()
         readyVM = instance
         if let completion { startWaiters[instance, default: []].append(completion) }
         bootedMode = mode
@@ -494,6 +526,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             completion?(.failure(RuntimeError("请等待账号环境停止")))
             return
         }
+        if pluginEdit != nil {
+            completion?(.failure(RuntimeError(AccountTxn.Kind.configurePlugin.status)))
+            return
+        }
         lastError = nil
         do {
             config = try store.load(id)
@@ -516,8 +552,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             // fixed_node and offline: the paused gateway is the only NIC (offline simply never arms it).
             let instance = UUID()
-            let gw: Gateway? = mode == .hostDirect ? nil : try Gateway { [weak self] state, epoch in
-                MainActor.assumeIsolated { self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
+            let revocation = hostRevocation
+            let gw: Gateway? = mode == .hostDirect ? nil : try Gateway(callbackQueue: gatewayQueue) { [weak self] state, epoch in
+                if state == .pausedDisconnected { revocation.gatewayPaused(vm: instance, epoch: epoch) }
+                DispatchQueue.main.async { [weak self] in self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
             }
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
@@ -530,7 +568,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             gateway = gw
             vm = machine
             let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel,
-                                            networkOverride: bootNetworkOverride, completion: completion)
+                                            networkOverride: bootNetworkOverride, pluginShare: built.pluginShareRoot,
+                                            pluginStoreUnavailable: built.pluginDeviceUnavailableReason != nil,
+                                            completion: completion)
             if let secret { connectNetwork(secret: secret, userInitiated: false) }
             machine.start { [weak self] r in
                 // In particular a host_direct VM can finish starting after a fixed_node upgrade
@@ -572,10 +612,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
               completion: (() -> Void)? = nil) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         if force {
+            plugins.networkChanged(generation: nil)
             cancelActiveOperation()
             if let operation { finishOperation(operation) }
+            if let pluginEdit { finishPluginEdit(pluginEdit.permit) }
             isBindingFixedNode = false
-        } else if owner != operation {
+        } else if owner != operation || pluginEdit != nil {
             return false
         }
         onExternalSessionsRevoked?()
@@ -583,6 +625,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         var next = vmState
         guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
         if let completion { stopWaiters.append(completion) }
+        plugins.proxy.closeAll()
         vmState = next
         shareFence.stopped()
         // Close admission, then wait for the ordered pause to revoke any command already admitted.
@@ -643,13 +686,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     typealias OperationPermit = AccountTxn.Permit
 
     @Published private(set) var operation: OperationPermit?
+    private var pluginEdit: (id: String, permit: OperationPermit)?
+    var pluginBeingEdited: String? { pluginEdit?.id }
     private var admissionClosed = false { didSet { publishHostRevocation() } }
 
     func closeAdmission() {
         admissionClosed = true
+        plugins.configurationChanged()
         onExternalSessionsRevoked?()
         cancelActiveOperation()
         if let operation { finishOperation(operation) }
+        if let pluginEdit { finishPluginEdit(pluginEdit.permit) }
         netGate.close()
         pauseNetwork()
         guest.setInteractionsAllowed(false)
@@ -671,9 +718,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var isResetting: Bool { operation?.kind == .reset }
 
     func beginOperation(_ kind: OperationKind) -> OperationPermit? {
-        guard lifecycleRefusal == nil else { return nil }
+        guard kind != .configurePlugin, lifecycleRefusal == nil else { return nil }
         guard let permit = store.reserve(kind, for: id) else { return nil }
         operation = permit
+        plugins.permissionChanged()
         // A live gateway binding changes network admission only. NAT must stop below.
         if kind != .bind || vmState != .running || bootedMode == .hostDirect {
             onExternalSessionsRevoked?()
@@ -681,11 +729,36 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return permit
     }
 
+    /// Share the store's write exclusion with lifecycle operations, while gating only the edited
+    /// extension. An extension edit leaves VM, terminal, browser and SSH admission alone.
+    func beginPluginEdit(_ id: String) -> OperationPermit? {
+        guard !admissionClosed, let permit = store.reserve(.configurePlugin, for: self.id) else { return nil }
+        pluginEdit = (id, permit)
+        plugins.pluginEditBegan()
+        return permit
+    }
+
+    func finishPluginEdit(_ permit: OperationPermit) {
+        guard pluginEdit?.permit == permit else { return }
+        store.release(permit)
+        pluginEdit = nil
+        plugins.configurationChanged()
+    }
+
+    func ownsPluginStopPermit(_ permit: OperationPermit) -> Bool {
+        switch permit.kind {
+        case .configurePlugin: return pluginEdit?.permit == permit
+        case .exportBackup: return operation == permit
+        default: return false
+        }
+    }
+
     func finishOperation(_ permit: OperationPermit) {
         guard operation == permit else { return }
         operationCancel = nil
         store.release(permit)
         operation = nil
+        plugins.permissionChanged()
     }
 
     func requireStopped(_ permit: OperationPermit) throws {
@@ -726,7 +799,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         switch store.state(of: id, owner: owner) {
         case .absent: return "账号不存在"
         case .idle: return owner == nil ? nil : "账号操作已取消"
-        case .operating(let permit): return owner == permit ? nil : permit.kind.status
+        case .operating(let permit):
+            return owner == permit || (owner == nil && pluginEdit?.permit == permit) ? nil : permit.kind.status
         case .recovering: return "正在恢复账号环境"
         case .blocked(.bind): return "代理绑定尚未恢复，请重启 cchouse"
         case .blocked(.reset): return "正在恢复账号环境，请重启 cchouse"
@@ -759,6 +833,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Releases VM, gateway (after the VM — it owns the guest fd) and Xray.
     func teardown(error: String?) {
+        plugins.proxy.closeAll()
+        plugins.disconnected()
         onExternalSessionsRevoked?()
         shareFence.stopped()
         lastGuestdBootID = nil
@@ -771,6 +847,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         netGate.close()
         bindingRetry = nil
         vm = nil
+        pluginShareRoot = nil
+        pluginStoreUnavailable = false
         folderPins = [:]
         unconfirmedBirths.removeAll()
         applyIMEState(.inactive)
@@ -894,6 +972,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func gatewayDidArm(_ epoch: UInt64, generation: Int) {
         guard netGeneration == generation, netGate.acceptsTraffic, pendingHostPath == nil else { return }
         if arming.armedEpoch != epoch { cancelReconnectStability() }
+        armedGeneration = generation
         handle(self.arming.armed(epoch))
     }
 
@@ -905,11 +984,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         case .ignore: return
         case .connected:
             if !netConnected { netConnected = true }
+            plugins.networkChanged(generation: armedGeneration)
             reconnecting = false
             lastError = nil
             startReconnectStabilityCheck()
         case .failed:
             guard vmState == .running || vmState == .starting else { return }
+            plugins.networkChanged(generation: nil)
             netConnected = false
             lastError = Self.gatewayProbeFailure
             scheduleReconnect(reason: Self.gatewayProbeFailure)
@@ -957,6 +1038,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     /// Immediately revokes all guest flows. Never routes elsewhere.
     private func pauseNetwork(waitForGateway: Bool = true, pauseGateway: Bool = true) {
+        plugins.networkChanged(generation: nil)
+        armedGeneration = nil
         arming.reset()
         cancelReconnectStability()
         netConnected = false
@@ -984,16 +1067,18 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let revocation = hostRevocation
         let commands = gatewayQueue
         let x = xray
+        let vmID = readyVM
         let helper = Helpers.nethelper
         reconnecting = true
         if userInitiated { acceptIPChange = true; holdForUser = false }
         let expectedIP = config.lastProbe?.ip
         x.onUnexpectedExit = { [weak self] code in
+            guard let revoked = gate.advance(ifCurrent: gen) else { return }
             commands.async { [weak self] in
-                do { try gate.admit(gen) } catch { return }
+                do { try gate.admit(revoked) } catch { return }
                 gw.pause()
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.netGeneration == gen else { return }
+                    guard let self, self.netGeneration == revoked else { return }
                     self.netConnected = false
                     self.scheduleReconnect(reason: "xray 退出（\(code)）")
                 }
@@ -1035,6 +1120,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                             // finishes before the corresponding pause. The gate lock never spans FFI.
                             try revocation.admit(gen, hostEpoch: admittedEpoch)
                             let epoch = try gw.setProxy(ipv4: ep.ipv4, port: ep.port, user: ep.user, pass: ep.pass)
+                            if let vmID { revocation.recordGatewayArming(vm: vmID, epoch: epoch, generation: gen) }
                             DispatchQueue.main.async {
                                 // Waits for the gateway's first probe: `.connected` clears the error, a
                                 // PAUSED for this epoch (even one that already arrived) schedules the retry.

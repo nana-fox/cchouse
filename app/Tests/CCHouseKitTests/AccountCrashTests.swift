@@ -14,7 +14,8 @@ final class AccountCrashTests: XCTestCase {
     private func expectedBoundaries(_ operation: Operation) -> Set<String> {
         switch operation {
         case .create, .createOffline: return ["create.intent", "create.directory", "create.config", "create.prepared", "create.publish"]
-        case .delete, .deleteOffline: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.directory"]
+        case .delete: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.pluginSecrets", "delete.directory"]
+        case .deleteOffline: return ["delete.intent", "delete.hide", "delete.cleanupReady", "delete.secret", "delete.directory"]
         case .replace, .bind, .bindOffline:
             return ["node.intent", "node.secret", "node.prepared", "node.ready", "node.promoted", "node.lock", "node.config", "node.cleanup"]
         case .reset, .resetWithoutEFI:
@@ -169,8 +170,11 @@ final class AccountCrashTests: XCTestCase {
             try withExtendedLifetime(InstanceLock.acquire(store.paths.runDir.appendingPathComponent("app.lock"))) {
                 try store.ensureLayout()
                 try recover(store, expected: expected)
+                try verifyPluginCredential(store, operation: operation, expected: expected)
                 firstReplay = steps
-                try recover(makeStore(root), expected: expected)
+                let restarted = makeStore(root)
+                try recover(restarted, expected: expected)
+                try verifyPluginCredential(restarted, operation: operation, expected: expected)
             }
             try firstReplay.joined(separator: "\n").write(
                 to: root.appendingPathComponent("recovery-checkpoints"), atomically: true, encoding: .utf8)
@@ -238,6 +242,12 @@ final class AccountCrashTests: XCTestCase {
         default: try create(store, mode: .fixedNode)
         }
         try Data(contentsOf: store.paths.configFile(id)).write(to: root.appendingPathComponent("fixture-original.json"))
+        if operation == .delete {
+            var settings = AccountPluginSettings()
+            settings.plugins["hello-http"] = .init(enabled: true)
+            try settings.write(id, in: store.paths)
+            _ = try PluginSecrets(paths: store.paths).create(id, plugin: "hello-http", instance: settings.accountInstanceUUID)
+        }
         try installMedia(store, version: "13.20261130.0800")
         if operation == .resetWithoutEFI {
             try FileManager.default.removeItem(at: store.paths.efi(id))
@@ -350,7 +360,7 @@ final class AccountCrashTests: XCTestCase {
         let names = try fm.contentsOfDirectory(atPath: store.paths.accountsDir.path)
         let secretsDirectory = FileSecretStore(root: store.paths.root).directory
         let secretNames = fm.fileExists(atPath: secretsDirectory.path)
-            ? try fm.contentsOfDirectory(atPath: secretsDirectory.path) : []
+            ? try fm.contentsOfDirectory(atPath: secretsDirectory.path).filter { $0 != "plugins" } : []
         try requireEqual(names, expected.present ? [id.rawValue] : [], "I1/I5 account visibility and no orphan directories")
         guard expected.present else {
             try require(secretNames.isEmpty, "I5 absent account may not own a secret")
@@ -385,5 +395,18 @@ final class AccountCrashTests: XCTestCase {
         }
         try requireEqual(secretNames, secret == nil ? [] : ["\(id.rawValue).json"], "I5 no orphan secrets")
         try require(!fm.fileExists(atPath: account.appendingPathComponent("recovery").path), "I5 recovery backups removed")
+    }
+
+    private func verifyPluginCredential(_ store: AccountStore, operation: Operation, expected: ExpectedState) throws {
+        guard operation == .delete else { return }
+        let credential = try PluginSecrets(paths: store.paths).load(id, plugin: "hello-http")
+        if expected.present {
+            guard case .available(let config) = AccountPluginSettings.read(id, in: store.paths) else {
+                throw Failure(message: "delete rollback lost extension intent")
+            }
+            try require(credential?.accountInstanceUUID == config.accountInstanceUUID, "delete rollback lost credential")
+        } else {
+            try require(credential == nil, "committed delete left credential")
+        }
     }
 }

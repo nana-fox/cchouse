@@ -112,6 +112,7 @@ public enum GuestProtocol {
 
     public enum Request: Equatable, Sendable {
         case ping
+        case pluginSync(GuestPluginProtocol.Sync)
         case clipboardSet(String)
         case pasteText(String)
         case openURL(String)
@@ -148,6 +149,7 @@ public enum GuestProtocol {
         public var op: String {
             switch self {
             case .ping: return "ping"
+            case .pluginSync: return "plugin_sync"
             case .clipboardSet: return "clipboard_set"
             case .pasteText: return "paste_text"
             case .openURL: return "open_url"
@@ -174,6 +176,7 @@ public enum GuestProtocol {
         /// Size and scheme limits enforced host-side before sending.
         public func validate() -> String? {
             switch self {
+            case .pluginSync(let sync): return sync.valid ? nil : "invalid plugin_sync"
             case .clipboardSet(let t) where !GuestProtocol.clipboardLineFits(t): return "剪贴板编码后超过 1 MiB"
             case .pasteText(let t) where t.utf8.count > GuestProtocol.pasteMax: return "输入超过 64 KiB"
             case .openURL(let u) where !URLPolicy.isWebURL(u): return "只允许 http/https 链接"
@@ -242,6 +245,12 @@ public enum GuestProtocol {
         public func line(id: String) throws -> Data {
             var obj: [String: Any] = ["id": id, "op": op]
             switch self {
+            case .pluginSync(let sync):
+                guard sync.valid else { throw PluginJSON.Invalid.document }
+                obj["guestd_boot_id"] = sync.bootID
+                obj["sync_generation"] = sync.generation
+                obj["plugins"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(sync.items))
+                if !sync.stopIDs.isEmpty { obj["stop_ids"] = sync.stopIDs }
             case .clipboardSet(let t), .pasteText(let t): obj["text"] = t
             case .openURL(let u): obj["url"] = u
             case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
@@ -292,6 +301,8 @@ public enum GuestProtocol {
         case clipboardChanged(String)
         case oauthURL(String)
         case imeState(GuestIMEState)
+        case pluginState(bootID: String, generation: UInt64, status: GuestPluginProtocol.Status)
+        case pluginForward(bootID: String, ready: Bool)
         case unknown(String)
     }
 
@@ -302,6 +313,14 @@ public enum GuestProtocol {
 
     public static func decode(line: Data) -> Message? {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+        // plugin_state has an id for the plugin, unlike the request ID on a response.
+        if let event = obj["event"] as? String, event == "plugin_state" || event == "plugin_forward" {
+            guard obj["ok"] == nil, (try? PluginJSON.rejectDuplicateKeys(line)) != nil else { return nil }
+            return GuestPluginProtocol.decodeEvent(event, fields: obj.mapValues(SendableJSON.init)).map(Message.event)
+        }
+        if obj["plugin_sweep_state"] != nil || obj["sync_generation"] != nil {
+            guard (try? PluginJSON.rejectDuplicateKeys(line)) != nil else { return nil }
+        }
         if let id = obj["id"] as? String {
             let body = obj.mapValues(SendableJSON.init)
             return .response(id: id, ok: body["ok"]?.bool == true, body: body)

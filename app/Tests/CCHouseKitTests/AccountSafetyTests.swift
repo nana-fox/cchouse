@@ -677,17 +677,25 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertEqual(runtime.startupStatusLabel, "正在启动…")
         XCTAssertNotNil(runtime.bootText)
 
-        async let start = Self.control(.start(id), socket: store.paths.controlSocket.path)
+        // Swift 6.2 can misorder async-let teardown for indirect async results. Keep this
+        // real control-socket request concurrent without stack-allocating a child result.
+        let account = id
+        let socket = store.paths.controlSocket.path
+        let start = Task { try await Self.control(.start(account), socket: socket) }
+        defer { start.cancel() }
         for _ in 0..<100 {
             if runtime.pendingStartCount == 2 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertEqual(runtime.pendingStartCount, 2, "The real control request should wait for guestd")
         XCTAssertTrue(completions.isEmpty)
+        let pluginList = try await Self.control(.pluginList, socket: socket)
+        XCTAssertTrue(pluginList.ok)
+        XCTAssertEqual(pluginList.plugins, [])
         let expire = try XCTUnwrap(deadline)
         expire()
 
-        let reply = try await start
+        let reply = try await start.value
         XCTAssertFalse(reply.ok)
         XCTAssertEqual(reply.code, "start_failed")
         let message = try XCTUnwrap(reply.error)

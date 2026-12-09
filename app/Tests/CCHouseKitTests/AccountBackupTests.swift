@@ -159,6 +159,9 @@ final class AccountBackupTests: XCTestCase {
         var resumeTokens: [String] = []
         var resumeError: Error?
         var onResume: (() -> Void)?
+        var pluginProofError: Error?
+        var detachError: Error?
+        var exportSteps: [String] = []
         var execHandler: ([String], URL?) async throws -> Int32 = { _, _ in 0 }
         private(set) var currentShareDir: URL?
 
@@ -177,6 +180,7 @@ final class AccountBackupTests: XCTestCase {
 
         func finishOperation(_ permit: AccountTxn.Permit) {
             if currentPermit == permit {
+                exportSteps.append("release")
                 currentPermit = nil
                 cancelHandler = nil
             }
@@ -194,6 +198,8 @@ final class AccountBackupTests: XCTestCase {
         }
 
         func stopForBackup(owner: AccountTxn.Permit) async {
+            XCTAssertEqual(currentPermit, owner)
+            exportSteps.append("stop")
             stopCount += 1
             vmState = .stopped
         }
@@ -203,8 +209,18 @@ final class AccountBackupTests: XCTestCase {
         }
 
         func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws {
+            exportSteps.append(dir == nil ? "detach" : "attach")
+            if dir == nil, let detachError { throw detachError }
             currentShareDir = dir
             attachedShares.append((dir, readOnly))
+        }
+
+        func provePluginsQuiescentForExport(owner: AccountTxn.Permit) async throws {
+            XCTAssertEqual(currentPermit, owner)
+            XCTAssertEqual(owner.kind, .exportBackup)
+            XCTAssertNil(currentShareDir)
+            exportSteps.append("prove")
+            if let pluginProofError { throw pluginProofError }
         }
 
         func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
@@ -220,6 +236,44 @@ final class AccountBackupTests: XCTestCase {
         func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
             try await execHandler(cmd, currentShareDir)
         }
+    }
+
+    @MainActor
+    func testOnlineExportOnlyMountsAfterPluginProofAndStopsBeforeReleasingFailedDetach() async throws {
+        let config = try store.create(id: AccountID("hello-http")!, displayName: "Hello HTTP", tier: .light,
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let host = FakeBackupHost(config: config, vmState: .running)
+        let destination = root.appendingPathComponent("hello-http.cchbackup")
+        host.pluginProofError = PluginControlError.busy
+        do {
+            try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: "fixture passphrase",
+                                                              includeProxySecret: false, destinationURL: destination,
+                                                              expectedGuestBuild: "deadbeef")
+            XCTFail("Export accepted without a stop proof")
+        } catch {
+            XCTAssertEqual(error as? PluginControlError, .busy)
+        }
+        XCTAssertEqual(host.exportSteps, ["prove", "release"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+
+        host.exportSteps.removeAll()
+        host.pluginProofError = nil
+        host.detachError = PluginControlError.busy
+        host.execHandler = { _, directory in
+            let directory = try XCTUnwrap(directory)
+            try Data("hello-http".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+            return 0
+        }
+        do {
+            try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: "fixture passphrase",
+                                                              includeProxySecret: false, destinationURL: destination,
+                                                              expectedGuestBuild: "deadbeef")
+            XCTFail("Export completed without detaching")
+        } catch {
+            XCTAssertEqual(error as? PluginControlError, .busy)
+        }
+        XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "detach", "stop", "release"])
+        XCTAssertEqual(host.vmState, .stopped)
     }
 
     @MainActor
