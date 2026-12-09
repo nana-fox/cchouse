@@ -8,6 +8,7 @@ mod desktop;
 mod gitconfig;
 mod ime;
 mod open2;
+mod plugins;
 mod pty;
 mod scroll;
 mod share;
@@ -36,7 +37,7 @@ const BUSY_DEADLINE: Duration = Duration::from_secs(1);
 
 pub fn run() -> io::Result<()> {
     let user = Arc::new(GuestUser::load()?);
-    // Probe cgroup delegation before the runtime starts; the probe briefly blocks.
+    // The existing session cgroup self-test precedes session admission.
     let state = Arc::new(GuestState::new(user.home.clone())?);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -44,6 +45,7 @@ pub fn run() -> io::Result<()> {
         .block_on(async {
             let share_user = Arc::clone(&user);
             tokio::spawn(async move { share::mount_on_start(&share_user).await });
+            state.plugins.start(user.home.clone());
             let control_listen = listen(CONTROL_PORT)?;
             let pty_listen = listen(PTY_PORT)?;
             let ssh_listen = listen(SSH_PORT)?;

@@ -41,18 +41,27 @@ pub(crate) struct Cgroups {
 impl Cgroups {
     /// Manages session leaves only when systemd delegated this process's cgroup and a probe
     /// leaf can be created, joined, killed, and removed. Leftover leaves are reaped first.
+    #[cfg(test)]
     pub(crate) fn detect() -> Option<Self> {
-        let base = own_cgroup().ok()?;
-        if !delegated(&base) {
-            try_enable_service_delegation(&base);
-            if !delegated(&base) {
-                return None;
-            }
-        }
-        let cgroups = Self { base };
-        cgroups.sweep().ok()?;
-        cgroups.self_test().ok()?;
-        Some(cgroups)
+        Self::layout().0
+    }
+
+    /// Session support and the candidate plugin subtree have independent admission checks.
+    pub(crate) fn layout() -> (Option<Self>, Option<PathBuf>) {
+        let Some(base) = delegated_root() else {
+            return (None, None);
+        };
+        let sessions = (|| {
+            Self { base: base.clone() }.sweep()?;
+            let sessions = Self {
+                base: subgroup(&base, "sessions")?,
+            };
+            sessions.sweep()?;
+            sessions.self_test()?;
+            Ok::<_, io::Error>(sessions)
+        })()
+        .ok();
+        (sessions, Some(base))
     }
 
     /// Creates a new, empty leaf and opens its `cgroup.procs` for a child to join.
@@ -81,7 +90,35 @@ impl Cgroups {
             }
         }
     }
+}
 
+fn delegated_root() -> Option<PathBuf> {
+    let base = own_cgroup().ok()?;
+    if !delegated(&base) {
+        try_enable_service_delegation(&base);
+        if !delegated(&base) {
+            return None;
+        }
+    }
+    let daemon = subgroup(&base, "daemon").ok()?;
+    // Write our own PID before starting the session self-test or plugin work. When
+    // testing inside a scope, moving only ourselves preserves unrelated processes.
+    fs::write(daemon.join("cgroup.procs"), b"0").ok()?;
+    Some(base)
+}
+
+pub(super) fn subgroup(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = parent.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    open_dir(libc::AT_FDCWD, &CString::new(path.as_os_str().as_bytes())?)?;
+    Ok(path)
+}
+
+impl Cgroups {
     fn sweep(&self) -> io::Result<()> {
         for entry in fs::read_dir(&self.base)? {
             let entry = entry?;

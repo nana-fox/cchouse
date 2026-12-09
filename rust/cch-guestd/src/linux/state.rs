@@ -24,6 +24,7 @@ use super::{
     binds::{self, VerifiedBind},
     cgroup::Cgroups,
     gitconfig,
+    plugins::Supervisor,
     share::open_dir,
 };
 use crate::protocol::{
@@ -37,6 +38,7 @@ pub(crate) const SHARE_RETRY: Duration = Duration::from_secs(2);
 pub(crate) struct GuestState {
     boot_id: String,
     pub(crate) cgroups: Option<Cgroups>,
+    pub(super) plugins: Arc<Supervisor>,
     fence: Arc<RwLock<Fence>>,
     share_root: PathBuf,
     git_guest_home: Option<PathBuf>,
@@ -80,12 +82,9 @@ impl Fence {
 
 impl GuestState {
     pub(crate) fn new(guest_home: PathBuf) -> io::Result<Self> {
-        let mut state = Self::with(
-            boot_id()?,
-            Cgroups::detect(),
-            PathBuf::from(SHARE_ROOT),
-            true,
-        );
+        let (cgroups, plugin_base) = Cgroups::layout();
+        let mut state = Self::with(boot_id()?, cgroups, PathBuf::from(SHARE_ROOT), true);
+        state.plugins = Arc::new(Supervisor::new(state.boot_id.clone(), plugin_base));
         sync_gitconfig(Some(&guest_home), &Fence::default());
         state.git_guest_home = Some(guest_home);
         Ok(state)
@@ -98,6 +97,7 @@ impl GuestState {
         drop_caches: bool,
     ) -> Self {
         Self {
+            plugins: Arc::new(Supervisor::new(boot_id.clone(), None)),
             boot_id,
             cgroups,
             fence: Arc::new(RwLock::new(Fence::default())),
@@ -455,7 +455,7 @@ pub(crate) async fn drop_caches() -> io::Result<()> {
 }
 
 /// A random 128-bit identity for this daemon process, as lowercase hex.
-fn boot_id() -> io::Result<String> {
+pub(super) fn boot_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {

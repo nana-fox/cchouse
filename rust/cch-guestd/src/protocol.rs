@@ -10,6 +10,7 @@ use url::Url;
 pub const CONTROL_PORT: u32 = 1024;
 pub const PTY_PORT: u32 = 1025;
 pub const SSH_PORT: u32 = 1026;
+pub const PLUGIN_PORT: u32 = 1028;
 pub const OPEN_URL_SOCKET: &str = "/run/cch-guestd/open-url.sock";
 pub const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;

@@ -36,7 +36,7 @@ pub(super) fn open_dir(at: libc::c_int, path: &CStr) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn mount_id(fd: &OwnedFd) -> io::Result<u64> {
+pub(super) fn mount_id(fd: &impl AsRawFd) -> io::Result<u64> {
     // SAFETY: zero is a valid initial value for this kernel output struct.
     let mut stat: libc::statx = unsafe { std::mem::zeroed() };
     // SAFETY: AT_EMPTY_PATH asks statx to inspect the open descriptor.

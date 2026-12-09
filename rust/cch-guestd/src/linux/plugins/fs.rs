@@ -1,0 +1,226 @@
+use std::{
+    ffi::{CStr, CString},
+    fs::File,
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
+    },
+    path::{Component, Path, PathBuf},
+};
+
+use super::super::share::mount_id;
+use super::super::share::open_dir;
+
+pub(super) fn invalid() -> io::Error {
+    io::Error::other("unverified plugin filesystem")
+}
+
+pub(super) fn checked(value: libc::c_int) -> io::Result<()> {
+    if value < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn owned(fd: RawFd) -> io::Result<OwnedFd> {
+    checked(fd)?;
+    // SAFETY: the caller passes the return value of an fd-creating syscall.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(super) fn path(dir: &impl AsRawFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+pub(super) fn open_absolute(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let mut dir = open_dir(libc::AT_FDCWD, c"/")?;
+    for component in path.components().skip(1) {
+        let Component::Normal(name) = component else {
+            return Err(invalid());
+        };
+        dir = open_dir(dir.as_raw_fd(), &CString::new(name.as_bytes())?)?;
+    }
+    Ok(dir.into())
+}
+
+pub(super) fn directory(dir: &File, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.gid() != gid || meta.mode() & 0o7777 != mode {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Existing directories are checked without modifying them. Only a just-created
+/// directory may have its ownership or permissions set.
+pub(super) fn ensure_dir(
+    parent: &File,
+    name: &CStr,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    exclusive: bool,
+) -> io::Result<File> {
+    let parent = parent.as_raw_fd();
+    // SAFETY: parent is an open directory and name is one NUL-terminated component.
+    let created = match checked(unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) }) {
+        Ok(()) => true,
+        Err(error) if !exclusive && error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let result = (|| {
+        let dir = File::from(open_dir(parent, name)?);
+        if created {
+            checked(unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) })?;
+            dir.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        directory(&dir, uid, gid, mode)?;
+        Ok(dir)
+    })();
+    if created && result.is_err() {
+        unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) };
+    }
+    result
+}
+
+pub(super) fn root_owned_path(path: &Path) -> io::Result<File> {
+    let mut dir = open_absolute(Path::new("/"))?;
+    for component in path.components().skip(1) {
+        let Component::Normal(component) = component else {
+            return Err(invalid());
+        };
+        dir = open_dir(dir.as_raw_fd(), &CString::new(component.as_bytes())?)?.into();
+        let stat = dir.metadata()?;
+        if stat.uid() != 0 || stat.gid() != 0 || stat.mode() & 0o022 != 0 {
+            return Err(invalid());
+        }
+    }
+    Ok(dir)
+}
+
+pub(super) fn open_node(parent: &File, name: &CStr) -> io::Result<File> {
+    // O_PATH inspects a device, symlink or FIFO without opening it for I/O.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    Ok(owned(fd)?.into())
+}
+
+pub(super) fn remove_tree(parent: &File, name: &CStr, mount: u64) -> io::Result<()> {
+    remove_tree_until(
+        parent,
+        name,
+        mount,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
+pub(super) fn remove_tree_until(
+    parent: &File,
+    name: &CStr,
+    mount: u64,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    remove_bounded(parent, name, mount, deadline, 0)
+}
+
+fn remove_bounded(
+    parent: &File,
+    name: &CStr,
+    mount: u64,
+    deadline: std::time::Instant,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > 128 || std::time::Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let node = match open_node(parent, name) {
+        Ok(node) => node,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if mount_id(&node)? != mount {
+        return Err(invalid());
+    }
+    let stat = node.metadata()?;
+    let flags = if stat.is_dir() {
+        if stat.uid() == unsafe { libc::geteuid() } && stat.mode() & 0o200 == 0 {
+            // Staging trees can already have their published 0555 mode when
+            // verification fails. Make the pinned directory removable by its owner.
+            File::open(path(&node))?.set_permissions(std::fs::Permissions::from_mode(
+                (stat.mode() & 0o7777) | 0o200,
+            ))?;
+        }
+        for item in std::fs::read_dir(path(&node))? {
+            let name = CString::new(item?.file_name().as_bytes())?;
+            remove_bounded(&node, &name, mount, deadline, depth + 1)?;
+        }
+        libc::AT_REMOVEDIR
+    } else {
+        0
+    };
+    checked(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) })
+}
+
+pub(super) struct Mount<'a> {
+    pub id: &'a [u8],
+    pub target: &'a [u8],
+    pub flags: &'a [u8],
+    pub fs: &'a [u8],
+    pub source: &'a [u8],
+    pub propagates: bool,
+}
+
+impl<'a> Mount<'a> {
+    pub fn parse(line: &'a [u8]) -> Option<Self> {
+        let mut fields = line.split(|&byte| byte == b' ');
+        let id = fields.next()?;
+        let target = fields.nth(3)?;
+        let flags = fields.next()?;
+        let mut propagates = false;
+        loop {
+            let optional = fields.next()?;
+            if optional == b"-" {
+                break;
+            }
+            propagates |= optional.starts_with(b"shared:") || optional.starts_with(b"master:");
+        }
+        Some(Self {
+            id,
+            target,
+            flags,
+            fs: fields.next()?,
+            source: fields.next()?,
+            propagates,
+        })
+    }
+
+    pub fn hardened(&self) -> bool {
+        [b"ro".as_slice(), b"nosuid", b"nodev", b"noexec"]
+            .iter()
+            .all(|flag| {
+                self.flags
+                    .split(|&byte| byte == b',')
+                    .any(|value| &value == flag)
+            })
+    }
+}
+
+pub(super) fn mounts(bytes: &[u8]) -> impl Iterator<Item = Option<Mount<'_>>> {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(Mount::parse)
+}
