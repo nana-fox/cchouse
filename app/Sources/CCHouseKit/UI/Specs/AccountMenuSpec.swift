@@ -6,7 +6,7 @@ struct MoreMenuSpec: Encodable, Equatable {
     /// Fixed: the menu never jumps wider when 复制命令 appears.
     static let width: CGFloat = 248
 
-    enum Action: String, Encodable { case copyCommand, setDefault, restart, exportBackup, reset, delete }
+    enum Action: String, Encodable { case copyCommand, setDefault, restart, exportBackup, reset, extensions, delete }
 
     struct Item: Encodable, Equatable {
         let action: Action
@@ -49,6 +49,8 @@ struct MoreMenuSpec: Encodable, Equatable {
         account.append(Item(action: .exportBackup, title: "导出备份…", disabledReason: exportReason))
         account.append(Item(action: .reset, title: "重置…", disabledReason: resetReason))
         groups.append(account)
+        // The global 扩展 sheet, its own group just above the red 删除… (docs/ux/README.md §11.1).
+        groups.append([Item(action: .extensions, title: ExtensionsEntrySpec.title)])
         groups.append([Item(action: .delete, title: "删除…", disabledReason: lifecycleRefusal, danger: true)])
 
         var entries: [Entry] = (operationStatus ?? lifecycleRefusal).map { [.status($0)] } ?? []

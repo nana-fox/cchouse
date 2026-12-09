@@ -289,6 +289,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         app.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: ",").target = self
+        app.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 cchouse", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(.separator())
@@ -354,6 +355,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func checkUpdates() { showMainWindow(); model.sheet = .preferences; model.maintenance.checkForUpdates() }
     @objc private func exportDiagnostics() { showMainWindow(); model.exportDiagnostics() }
     @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
+    @objc private func extensions() {
+        guard model.canOpenExtensions else { return }
+        showMainWindow()
+        model.showExtensions()
+    }
     @objc private func newAccount() { showMainWindow(); model.newAccount() }
     @objc private func selectTab(_ sender: NSMenuItem) {
         guard let tab = (sender.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return }
@@ -376,6 +382,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
             return model?.canCreateAccount ?? false
+        }
+        if item.action == #selector(extensions) {
+            return model?.canOpenExtensions == true
         }
         if item.action == #selector(selectTab(_:)) {
             guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }
@@ -412,7 +421,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         button.attributedTitle = s
     }
 
-    /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 退出. Never offers a direct-network bypass.
+    /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 扩展…, 退出. Never offers a direct-network bypass.
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         if model.runtimes.isEmpty {
@@ -439,6 +448,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         menu.addItem(.separator())
         menu.addItem(withTitle: "打开 cchouse", action: #selector(showMain), keyEquivalent: "").target = self
         menu.addItem(withTitle: "偏好设置…", action: #selector(preferences), keyEquivalent: "").target = self
+        menu.addItem(withTitle: ExtensionsEntrySpec.title, action: #selector(extensions), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 cchouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }

@@ -23,6 +23,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -52,6 +58,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -100,6 +112,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -136,6 +154,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -177,6 +201,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -213,6 +243,12 @@
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -268,6 +304,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -314,6 +356,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -347,6 +395,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -376,6 +430,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -424,6 +484,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -460,6 +526,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -501,6 +573,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -537,6 +615,12 @@
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -592,6 +676,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -638,6 +728,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -670,6 +766,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -698,6 +800,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -745,6 +853,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -780,6 +894,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -821,6 +941,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -857,6 +983,12 @@
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -912,6 +1044,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -958,6 +1096,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -992,6 +1136,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -1022,6 +1172,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -1071,6 +1227,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "title" : "删除…"
@@ -1108,6 +1270,12 @@
           "action" : "reset",
           "danger" : false,
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -1149,6 +1317,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -1185,6 +1359,12 @@
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {
@@ -1240,6 +1420,12 @@
         },
         "—",
         {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
+        },
+        "—",
+        {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
@@ -1283,6 +1469,12 @@
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
           "title" : "重置…"
+        },
+        "—",
+        {
+          "action" : "extensions",
+          "danger" : false,
+          "title" : "扩展…"
         },
         "—",
         {

@@ -1,0 +1,324 @@
+[
+  {
+    "content" : "hidden",
+    "id" : "no-extensions"
+  },
+  {
+    "content" : "unreadable",
+    "id" : "library-unreadable"
+  },
+  {
+    "content" : "rows",
+    "id" : "1-removing",
+    "spec" : {
+      "red" : false,
+      "row" : 1,
+      "state" : "removing",
+      "text" : "正在移除…",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "2-settings-unreadable",
+    "spec" : {
+      "red" : true,
+      "row" : 2,
+      "state" : "settings_unreadable",
+      "text" : "扩展设置无法读取",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "3-offline-or-pending",
+    "spec" : {
+      "red" : false,
+      "row" : 3,
+      "state" : "not_allowed",
+      "text" : "绑定代理后可用",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "4-host-direct",
+    "spec" : {
+      "red" : false,
+      "row" : 4,
+      "state" : "not_allowed",
+      "text" : "本机网络不可用",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "5-exporting",
+    "spec" : {
+      "red" : false,
+      "row" : 5,
+      "state" : "paused",
+      "text" : "正在导出备份",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "6-operation",
+    "spec" : {
+      "red" : false,
+      "row" : 6,
+      "state" : "running",
+      "text" : "正在重启账号环境",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "7-stopped",
+    "spec" : {
+      "red" : false,
+      "row" : 7,
+      "state" : "stopped",
+      "text" : "未启动",
+      "toggleEnabled" : true,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "8-vm-stopped",
+    "spec" : {
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "9-vm-starting",
+    "spec" : {
+      "red" : false,
+      "row" : 9,
+      "state" : "starting",
+      "text" : "正在启动…",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "10-restart-required",
+    "spec" : {
+      "red" : false,
+      "row" : 10,
+      "state" : "restart_required",
+      "text" : "重启后可用",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "11-store-unavailable",
+    "spec" : {
+      "red" : true,
+      "row" : 11,
+      "state" : "store_unavailable",
+      "text" : "扩展存储异常",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "12-guest-not-ready",
+    "spec" : {
+      "red" : false,
+      "row" : 12,
+      "state" : "starting",
+      "text" : "正在启动…",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "13-unsupported",
+    "spec" : {
+      "help" : "重启或重置账号环境后再试",
+      "red" : false,
+      "row" : 13,
+      "state" : "unsupported",
+      "text" : "此账号环境暂不支持",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "14-network-paused",
+    "spec" : {
+      "red" : false,
+      "row" : 14,
+      "state" : "paused",
+      "text" : "已暂停联网",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "15-connecting",
+    "spec" : {
+      "red" : false,
+      "row" : 15,
+      "state" : "starting",
+      "text" : "正在连接…",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "16-port-in-use",
+    "spec" : {
+      "red" : true,
+      "row" : 16,
+      "state" : "port_in_use",
+      "text" : "端口被占用",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "17-failed",
+    "spec" : {
+      "help" : "扩展文件校验失败",
+      "red" : true,
+      "row" : 17,
+      "state" : "failed",
+      "text" : "启动失败",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "18-unavailable",
+    "spec" : {
+      "red" : false,
+      "row" : 18,
+      "state" : "unavailable",
+      "text" : "暂不可用",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "19-running",
+    "spec" : {
+      "address" : "127.0.0.1:43125",
+      "red" : false,
+      "row" : 19,
+      "state" : "running",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "20-other",
+    "spec" : {
+      "red" : false,
+      "row" : 20,
+      "state" : "starting",
+      "text" : "正在启动…",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "live-fixed-stopped",
+    "spec" : {
+      "red" : false,
+      "row" : 7,
+      "state" : "stopped",
+      "text" : "未启动",
+      "toggleEnabled" : true,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "live-fixed-exporting",
+    "spec" : {
+      "red" : false,
+      "row" : 5,
+      "state" : "paused",
+      "text" : "正在导出备份",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "live-fixed-restarting",
+    "spec" : {
+      "red" : false,
+      "row" : 6,
+      "state" : "paused",
+      "text" : "正在重启账号环境",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "live-offline",
+    "spec" : {
+      "red" : false,
+      "row" : 3,
+      "state" : "not_allowed",
+      "text" : "绑定代理后可用",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "live-pending",
+    "spec" : {
+      "red" : false,
+      "row" : 3,
+      "state" : "not_allowed",
+      "text" : "绑定代理后可用",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "live-host-direct",
+    "spec" : {
+      "red" : false,
+      "row" : 4,
+      "state" : "not_allowed",
+      "text" : "本机网络不可用",
+      "toggleEnabled" : false,
+      "toggleOn" : false
+    }
+  }
+]
