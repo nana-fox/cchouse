@@ -236,7 +236,9 @@ impl Supervisor {
             inner.generation = request.sync_generation;
             inner.pending_events = Some(Vec::new());
             for (id, slot) in &mut inner.ledger {
-                if desired.get(id) == slot.desired.as_ref() {
+                if desired.get(id) == slot.desired.as_ref()
+                    && slot.status != Status::Failed(STOP_TIMEOUT)
+                {
                     continue;
                 }
                 if let Some(instance) = &slot.instance {
@@ -458,9 +460,9 @@ impl Supervisor {
             })
             .await
             .map_err(io::Error::other)??;
-            let parent_mounts = std::fs::read("/proc/self/mountinfo")?;
             let nobody = Identity::probe()?;
             let socket_id = boot_id()?;
+            let mask_source = isolation::probe_source(&socket_id);
             let endpoint = Endpoint::create(&socket_id, nobody.uid, nobody.gid)?;
             let group = match Group::create(&platform.plugins, &format!("probe-{}", self.boot)) {
                 Ok(group) => group,
@@ -497,6 +499,7 @@ impl Supervisor {
                         .ok_or_else(fs::invalid)?,
                     identity: &nobody,
                     masks: &platform.masks,
+                    mask_source: &mask_source,
                 },
             )?;
             let child = active.child.get_or_init(|| child);
@@ -521,6 +524,7 @@ impl Supervisor {
                 }
                 sleep(Duration::from_millis(10)).await;
             }
+            isolation::verify_probe_namespace(child.pid, &mask_source)?;
             active
                 .stop(
                     Duration::ZERO,
@@ -528,9 +532,7 @@ impl Supervisor {
                 )
                 .await?;
             instance = None;
-            if std::fs::read("/proc/self/mountinfo")? != parent_mounts {
-                return Err(fs::invalid());
-            }
+            isolation::verify_no_probe_mounts(&mask_source)?;
             Ok(platform)
         })
         .await;
@@ -679,6 +681,7 @@ impl Supervisor {
                     .ok_or("spawn_failed")?,
                 identity: &identity,
                 masks: &platform.masks,
+                mask_source: c"tmpfs",
             },
         )
         .map_err(|_| "spawn_failed")?;

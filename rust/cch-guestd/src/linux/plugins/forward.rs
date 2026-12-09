@@ -5,7 +5,7 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, OwnedFd, RawFd},
-        unix::fs::MetadataExt,
+        unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -34,6 +34,7 @@ const PER_PLUGIN: usize = 32;
 const HELLO_MAX: usize = 1024;
 const DIAL: Duration = Duration::from_secs(2);
 const BIND_RETRY: Duration = Duration::from_secs(5);
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const ENDPOINT: &str = "endpoint_unverified";
 const STALE: &str = "stale_instance";
 // Linux asm-generic/socket.h, supported starting with 6.5. Always probe support.
@@ -48,6 +49,7 @@ pub(super) struct Endpoint {
     pub uid: u32,
     pub gid: u32,
     links: Mutex<Links>,
+    cleanup: Mutex<()>,
     drained: Notify,
 }
 
@@ -85,6 +87,7 @@ impl Endpoint {
             uid,
             gid,
             links: Mutex::default(),
+            cleanup: Mutex::default(),
             drained: Notify::new(),
         }))
     }
@@ -109,17 +112,46 @@ impl Endpoint {
     }
 
     pub fn remove(&self, deadline: std::time::Instant) -> io::Result<()> {
-        match safe::open_node(&self.parent, &self.name) {
+        // A canceled spawn_blocking cleanup may still be unwinding when the
+        // next generation tries to retire this instance.
+        let _cleanup = self.cleanup.lock().unwrap();
+        let dir = match safe::open_node(&self.parent, &self.name) {
             Ok(actual) => {
                 let meta = actual.metadata()?;
                 if (meta.dev(), meta.ino()) != (self.device, self.inode) {
                     return Err(safe::invalid());
                 }
+                actual
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
+        };
+        safe::remove_open_tree(
+            &self.parent,
+            &self.name,
+            dir,
+            mount_id(&self.parent)?,
+            deadline,
+        )
+    }
+
+    fn open_socket(&self) -> Result<File, &'static str> {
+        let socket = safe::open_node(&self.dir, c"http.sock").map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                "unhealthy"
+            } else {
+                ENDPOINT
+            }
+        })?;
+        let stat = socket.metadata().map_err(|_| ENDPOINT)?;
+        if !stat.file_type().is_socket()
+            || stat.uid() != self.uid
+            || mount_id(&socket).map_err(|_| ENDPOINT)?
+                != mount_id(&self.dir).map_err(|_| ENDPOINT)?
+        {
+            return Err(ENDPOINT);
         }
-        safe::remove_tree_until(&self.parent, &self.name, mount_id(&self.parent)?, deadline)
+        Ok(socket)
     }
 
     pub fn revoke(&self) {
@@ -131,6 +163,16 @@ impl Endpoint {
     pub fn close_forwarding(&self) {
         let links = self.links.lock().unwrap();
         Self::close_links(links.sockets.values().filter(|link| link.host.is_some()));
+    }
+
+    #[cfg(test)]
+    pub fn forwarding_established(&self) -> bool {
+        self.links
+            .lock()
+            .unwrap()
+            .sockets
+            .values()
+            .any(|link| link.host.is_some() && link.established)
     }
 
     fn close_links<'a>(links: impl Iterator<Item = &'a Link>) {
@@ -240,7 +282,8 @@ impl<H: AsyncRead + AsRawFd> Channel<H> {
     async fn connect(&mut self, instance: &Instance) -> Result<(), &'static str> {
         let host = self.host_fd();
         let stream = self.socket.as_ref().unwrap();
-        let path = safe::path(&self.endpoint.dir).join("http.sock");
+        let endpoint = self.endpoint.open_socket()?;
+        let path = safe::path(&endpoint);
         let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         address.sun_family = libc::AF_UNIX as libc::sa_family_t;
         let bytes = path.as_os_str().as_encoded_bytes();
@@ -416,15 +459,30 @@ async fn listen_loop<L>(
         match bind() {
             Ok(mut listener) => {
                 plugins.forward_ready(true);
-                while let Ok(accepted) = listener.next().await {
-                    let Some(stream) = accepted else { continue };
+                loop {
+                    let stream = match listener.next().await {
+                        Ok(Some(stream)) => stream,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            eprintln!("cch-guestd: plugin listener accept failed");
+                            if matches!(
+                                error.raw_os_error(),
+                                Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
+                            ) {
+                                break;
+                            }
+                            // Resource pressure on accept does not invalidate
+                            // the listener or already registered connections.
+                            sleep(ACCEPT_RETRY).await;
+                            continue;
+                        }
+                    };
                     let Ok(permit) = handshakes.clone().try_acquire_owned() else {
                         continue;
                     };
                     let plugins = plugins.clone();
                     tokio::spawn(async move { serve(&plugins, stream, permit).await });
                 }
-                eprintln!("cch-guestd: plugin listener accept failed");
             }
             Err(_) => eprintln!("cch-guestd: plugin listener bind failed"),
         }
@@ -458,7 +516,6 @@ pub(super) async fn serve<H: AsyncRead + AsyncWrite + Unpin + AsRawFd>(
             return;
         }
     };
-    drop(handshake_slot);
     let mut canceled = channel.canceled.clone();
     let host_fd = channel.host_fd();
     tokio::select! {
@@ -473,7 +530,9 @@ pub(super) async fn serve<H: AsyncRead + AsyncWrite + Unpin + AsRawFd>(
             }
             let host = channel.host.as_mut().unwrap();
             let socket = channel.socket.as_mut().unwrap();
-            if matches!(timeout(DIAL, host.write_all(b"{\"ok\":true}\n")).await, Ok(Ok(()))) {
+            let ack = timeout(DIAL, host.write_all(b"{\"ok\":true}\n")).await;
+            drop(handshake_slot);
+            if matches!(ack, Ok(Ok(()))) {
                 let _ = copy_bidirectional(host, socket).await;
             }
         } => {}
@@ -607,7 +666,7 @@ mod tests {
     impl Listener for Faulty {
         type Stream = UnixStream;
         async fn next(&mut self) -> io::Result<Option<Self::Stream>> {
-            Err(io::Error::other("injected accept error"))
+            Err(io::Error::from_raw_os_error(libc::EBADF))
         }
     }
 
@@ -618,6 +677,76 @@ mod tests {
         async fn next(&mut self) -> io::Result<Option<UnixStream>> {
             self.0.accept().await.map(|(stream, _)| Some(stream))
         }
+    }
+
+    #[tokio::test]
+    async fn accept_resource_pressure_keeps_the_bound_listener_ready() {
+        struct ResourcePressure(UnixListener, bool);
+
+        impl Listener for ResourcePressure {
+            type Stream = UnixStream;
+            async fn next(&mut self) -> io::Result<Option<Self::Stream>> {
+                if std::mem::take(&mut self.1) {
+                    return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                }
+                self.0.accept().await.map(|(stream, _)| Some(stream))
+            }
+        }
+
+        let plugins = Arc::new(Supervisor::new(BOOT.into(), None));
+        let mut events = plugins.subscribe();
+        let root = Scratch::new("hello-http-accept");
+        let path = root.0.join("plugin.sock");
+        let mut listener = Some(ResourcePressure(UnixListener::bind(&path).unwrap(), true));
+        let server = tokio::spawn(async move {
+            listen_loop(
+                &plugins,
+                || listener.take().ok_or_else(safe::invalid),
+                BIND_RETRY,
+            )
+            .await;
+        });
+        timeout(Duration::from_secs(2), async {
+            assert_eq!(events.recv().await.unwrap()["ready"], true);
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            client.write_all(b"{}\n").await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"{\"ok\":false,\"code\":\"protocol_error\"}\n");
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn endpoint_cleanup_retries_deep_trees_without_following_symlinks() {
+        let root = Scratch::new("hello-http-cleanup");
+        let other = Scratch::new("hello-http-outside");
+        let endpoint = test_endpoint(&root);
+        let top = root.0.join("hello-http");
+        let tail = top.join("nested/".repeat(160));
+        fs::create_dir_all(&tail).unwrap();
+        fs::write(tail.join("marker"), b"hello-http\n").unwrap();
+        std::os::unix::fs::symlink(&other.0, top.join("http.sock")).unwrap();
+        assert_eq!(endpoint.open_socket().unwrap_err(), ENDPOINT);
+        assert_eq!(
+            endpoint
+                .remove(std::time::Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(tail.exists());
+        endpoint
+            .remove(std::time::Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(!top.exists());
+        assert!(other.0.exists());
     }
 
     #[tokio::test]

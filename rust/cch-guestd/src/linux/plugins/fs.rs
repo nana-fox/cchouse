@@ -10,6 +10,7 @@ use std::{
         },
     },
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use super::super::share::mount_id;
@@ -119,43 +120,39 @@ pub(super) fn open_node(parent: &File, name: &CStr) -> io::Result<File> {
 }
 
 pub(super) fn remove_tree(parent: &File, name: &CStr, mount: u64) -> io::Result<()> {
-    remove_tree_until(
-        parent,
-        name,
-        mount,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
-    )
-}
-
-pub(super) fn remove_tree_until(
-    parent: &File,
-    name: &CStr,
-    mount: u64,
-    deadline: std::time::Instant,
-) -> io::Result<()> {
-    remove_bounded(parent, name, mount, deadline, 0)
-}
-
-fn remove_bounded(
-    parent: &File,
-    name: &CStr,
-    mount: u64,
-    deadline: std::time::Instant,
-    depth: usize,
-) -> io::Result<()> {
-    if depth > 128 || std::time::Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
     let node = match open_node(parent, name) {
         Ok(node) => node,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if mount_id(&node)? != mount {
-        return Err(invalid());
+    remove_open_tree(
+        parent,
+        name,
+        node,
+        mount,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
+
+/// Traverses a tree whose writers have stopped. Use a stack of relative names
+/// and reopen ".." from the pinned directory when ascending, so an arbitrary
+/// depth costs neither call stack nor one open descriptor per level.
+pub(super) fn remove_open_tree(
+    parent: &File,
+    name: &CStr,
+    mut node: File,
+    mount: u64,
+    deadline: Instant,
+) -> io::Result<()> {
+    same_mount(&node, mount)?;
+    if !node.metadata()?.is_dir() {
+        return unlink(parent, name, 0);
     }
-    let stat = node.metadata()?;
-    let flags = if stat.is_dir() {
+
+    let mut names = vec![name.to_owned()];
+    'walk: loop {
+        before_deadline(deadline)?;
+        let stat = node.metadata()?;
         if stat.uid() == unsafe { libc::geteuid() } && stat.mode() & 0o200 == 0 {
             // Staging trees can already have their published 0555 mode when
             // verification fails. Make the pinned directory removable by its owner.
@@ -164,13 +161,44 @@ fn remove_bounded(
             ))?;
         }
         for item in std::fs::read_dir(path(&node))? {
+            before_deadline(deadline)?;
             let name = CString::new(item?.file_name().as_bytes())?;
-            remove_bounded(&node, &name, mount, deadline, depth + 1)?;
+            let child = open_node(&node, &name)?;
+            same_mount(&child, mount)?;
+            if child.metadata()?.is_dir() {
+                names.push(name);
+                node = child;
+                continue 'walk;
+            }
+            unlink(&node, &name, 0)?;
         }
-        libc::AT_REMOVEDIR
-    } else {
-        0
-    };
+        before_deadline(deadline)?;
+        let name = names.pop().expect("open directory has a name");
+        if names.is_empty() {
+            return unlink(parent, &name, libc::AT_REMOVEDIR);
+        }
+        let parent = open_node(&node, c"..")?;
+        same_mount(&parent, mount)?;
+        unlink(&parent, &name, libc::AT_REMOVEDIR)?;
+        node = parent;
+    }
+}
+
+fn before_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn same_mount(node: &File, mount: u64) -> io::Result<()> {
+    if mount_id(node)? != mount {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn unlink(parent: &File, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     checked(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) })
 }
 

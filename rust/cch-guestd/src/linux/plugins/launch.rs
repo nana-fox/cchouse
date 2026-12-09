@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::{self, File},
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
@@ -51,6 +51,7 @@ pub(super) struct Program<'a> {
     pub socket: &'a str,
     pub identity: &'a Identity,
     pub masks: &'a [CString],
+    pub mask_source: &'a CStr,
 }
 
 pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, Startup)> {
@@ -98,7 +99,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         ..Default::default()
     };
     // SAFETY: without CLONE_VM or CLONE_FILES this has fork semantics. In the
-    // child, every path below uses raw syscalls and exits or execs without unwinding.
+    // child, every path below uses async-signal-safe calls and exits or execs without unwinding.
     let pid = unsafe {
         libc::syscall(
             libc::SYS_clone3,
@@ -108,7 +109,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
     } as i32;
     if pid == 0 {
         let status = status_write.as_raw_fd();
-        if !isolation::apply(program.masks, &mut buffer) {
+        if !isolation::apply(program.masks, program.mask_source, &mut buffer) {
             fail(status, MASK_ERROR);
         }
         let exec = program.executable.as_raw_fd();
@@ -119,6 +120,7 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
                 && libc::dup2(log_write.as_raw_fd(), 1) == 1
                 && libc::dup2(log_write.as_raw_fd(), 2) == 2
         } && close_other_fds(exec, status)
+            && reset_sigpipe()
             && drop_privileges(uid, gid, cap_last);
         if !ok {
             fail(status, SPAWN_ERROR);
@@ -151,6 +153,21 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         },
         Startup(status_read),
     ))
+}
+
+fn reset_sigpipe() -> bool {
+    // The Rust daemon ignores SIGPIPE. execveat preserves an ignored disposition.
+    // sigaction, sigemptyset, sigaddset and sigprocmask are async-signal-safe.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        let mut unblocked: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask) == 0
+            && libc::sigaction(libc::SIGPIPE, &action, ptr::null_mut()) == 0
+            && libc::sigemptyset(&mut unblocked) == 0
+            && libc::sigaddset(&mut unblocked, libc::SIGPIPE) == 0
+            && libc::sigprocmask(libc::SIG_UNBLOCK, &unblocked, ptr::null_mut()) == 0
+    }
 }
 
 fn pointers(strings: &[CString]) -> Vec<*const libc::c_char> {

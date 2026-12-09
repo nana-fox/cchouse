@@ -465,7 +465,7 @@ mod tests {
 
     fn fixture() -> (Scratch, Spec) {
         let vector: Vector = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/plugin-tree-sha256.json"
+            "../../../../../app/Tests/Fixtures/plugin-tree-sha256.json"
         ))
         .unwrap();
         let root = Scratch::new("hello-http");

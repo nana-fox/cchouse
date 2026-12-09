@@ -153,6 +153,39 @@ async fn an_unchanged_enabled_item_keeps_its_instance_across_generations() {
 }
 
 #[tokio::test]
+async fn reenable_with_the_same_spec_retries_a_stop_timeout() {
+    let plugins = Arc::new(Supervisor::new(BOOT.into(), None));
+    seeded(&plugins, Status::Failed(STOP_TIMEOUT));
+    plugins.availability.send_modify(|state| {
+        state.sweep = SweepState::Clean;
+        state.platform = Some(Arc::new(Platform {
+            plugins: PathBuf::new(),
+            mount: 0,
+            masks: Vec::new(),
+        }));
+    });
+    let mut events = plugins.subscribe();
+    // Simulate the previous cleanup having already retired the kernel
+    // resources, but timing out before the supervisor could publish the stop.
+    let reply = reconcile(&plugins, sync(2, vec![spec()], vec![])).await;
+    assert_eq!(events.try_recv().unwrap()["state"], "stopped");
+    assert_eq!(events.try_recv().unwrap()["state"], "starting");
+    assert_eq!(
+        reply["results"],
+        json!([{"id":"hello-http","state":"starting"}])
+    );
+    let mut inner = plugins.inner.lock().unwrap();
+    inner
+        .ledger
+        .get_mut("hello-http")
+        .unwrap()
+        .worker
+        .take()
+        .unwrap()
+        .abort();
+}
+
+#[tokio::test]
 async fn pending_sweep_leaves_ping_available_and_residual_disables_plugins() {
     let plugins = Arc::new(Supervisor::new(BOOT.into(), Some("/unavailable".into())));
     let waiting = tokio::spawn({
@@ -208,6 +241,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     assert_eq!((identity.uid, identity.gid), (again.uid, again.gid));
     let group = Group::create(&plugins, "hello-http").unwrap();
     let id = boot_id().unwrap();
+    let mask_source = isolation::probe_source(&id);
     let endpoint = Endpoint::create(&id, identity.uid, identity.gid).unwrap();
     let instance = Arc::new(Instance {
         id,
@@ -230,6 +264,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
             args: &args,
             home: &home,
             masks: &masks,
+            mask_source: &mask_source,
             socket: instance.endpoint.socket_path().to_str().unwrap(),
             identity: &identity,
         },
@@ -255,6 +290,22 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     .unwrap();
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.pid)).unwrap();
     assert!(probe_status(&status, identity.uid, identity.gid));
+    // Model a legitimate bind anchor update at a path the child masked.
+    fs::checked(unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            c"/Users".as_ptr(),
+            c"tmpfs".as_ptr(),
+            0,
+            std::ptr::null(),
+        )
+    })
+    .unwrap();
+    assert_ne!(
+        std::fs::read("/proc/self/mountinfo").unwrap(),
+        parent_mounts
+    );
+    isolation::verify_probe_namespace(child.pid, &mask_source).unwrap();
     assert!(forward::healthy(&instance, "/healthz").await.unwrap());
     let supervisor = Supervisor::new(BOOT.into(), None);
     seeded(&supervisor, Status::Running);
@@ -265,7 +316,21 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     }
     supervisor.forward_ready(true);
     let (client, guest) = tokio::net::UnixStream::pair().unwrap();
-    let handshake = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let permits = Arc::new(Semaphore::new(1));
+    let handshake = permits.clone().acquire_owned().await.unwrap();
+    // Block the outgoing handshake ACK until the client drains this byte
+    // stream. The permit must still be held after the upstream is connected.
+    let mut blocked = 0;
+    let filler = [0; 16384];
+    guest.writable().await.unwrap();
+    loop {
+        match guest.try_write(&filler) {
+            Ok(count) => blocked += count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("could not fill test socket: {error}"),
+        }
+    }
+    assert!(blocked > 0);
     let ticket = json!({
         "v": 1, "plugin_id": "hello-http", "guestd_boot_id": BOOT,
         "sync_generation": 1, "instance_id": instance.id,
@@ -278,9 +343,15 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
                 .write_all(format!("{ticket}\n").as_bytes())
                 .await
                 .unwrap();
+            while !instance.endpoint.forwarding_established() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(permits.available_permits(), 0);
+            stream.read_exact(&mut vec![0; blocked]).await.unwrap();
             let mut reply = String::new();
             stream.read_line(&mut reply).await.unwrap();
             assert_eq!(reply, "{\"ok\":true}\n");
+            assert_eq!(permits.available_permits(), 1);
             stream
                 .write_all(b"GET /healthz HTTP/1.1\r\n\r\n")
                 .await
@@ -294,14 +365,46 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        std::fs::read("/proc/self/mountinfo").unwrap(),
-        parent_mounts
-    );
     instance.stop(Duration::ZERO, PROBE_CLEANUP).await.unwrap();
+    isolation::verify_no_probe_mounts(&mask_source).unwrap();
     assert!(!instance.group.path.exists());
     assert!(!instance.endpoint.socket_path().parent().unwrap().exists());
     assert!(!child.alive());
+
+    let leaf = Group::create(&plugins, "hello-http-sigpipe").unwrap();
+    leaf.limits(&wire::Resources::default()).unwrap();
+    let (pipe_child, pipe_startup) = launch::start(
+        &leaf,
+        Program {
+            id: "hello-http",
+            executable: &File::open("/bin/sh").unwrap(),
+            args: &["-c".into(), "kill -s PIPE \"$$\"; exit 42".into()],
+            home: &home,
+            socket: "/unused",
+            identity: &identity,
+            masks: &masks,
+            mask_source: c"tmpfs",
+        },
+    )
+    .unwrap();
+    pipe_startup.confirm().await.unwrap();
+    timeout(Duration::from_secs(2), pipe_child.exited())
+        .await
+        .unwrap();
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    fs::checked(unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pipe_child.pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    })
+    .unwrap();
+    assert_eq!(info.si_code, libc::CLD_KILLED);
+    assert_eq!(unsafe { info.si_status() }, libc::SIGPIPE);
+    pipe_child.reap().unwrap();
+    leaf.remove().unwrap();
 }
 
 #[test]

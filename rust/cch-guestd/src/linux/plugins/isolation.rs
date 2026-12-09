@@ -1,8 +1,8 @@
 use std::{
     ffi::{CStr, CString},
-    fs::File,
+    fs::{self, File},
     io::{self, Read},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     ptr,
 };
@@ -49,7 +49,7 @@ pub(super) fn prepare(home: &Path) -> io::Result<Vec<CString>> {
 
 /// Between clone3 and execveat only raw syscalls and caller-owned buffers are
 /// used. This avoids inherited allocator/libc locks in the multithreaded daemon.
-pub(super) fn apply(paths: &[CString], buffer: &mut [u8]) -> bool {
+pub(super) fn apply(paths: &[CString], source: &CStr, buffer: &mut [u8]) -> bool {
     let private = unsafe {
         libc::unshare(libc::CLONE_NEWNS) == 0
             && libc::mount(
@@ -60,16 +60,46 @@ pub(super) fn apply(paths: &[CString], buffer: &mut [u8]) -> bool {
                 ptr::null(),
             ) == 0
     };
-    if !private || !paths.iter().all(|path| mask(path)) {
+    if !private || !paths.iter().all(|path| mask(path, source)) {
         return false;
     }
     let Some(table) = read_mountinfo(buffer) else {
         return false;
     };
-    verify_table(paths, table) && paths.iter().all(|path| verify_mask(path, table))
+    verify_table(paths, table) && paths.iter().all(|path| verify_mask(path, source, table))
 }
 
-fn mask(path: &CStr) -> bool {
+pub(super) fn probe_source(instance_id: &str) -> CString {
+    // Identify only this probe's mounts. The daemon may legitimately mount a
+    // share or change a bind anchor, including at a path the probe masks.
+    CString::new(format!("cch-plugin-mask-{instance_id}")).expect("hex instance ID")
+}
+
+pub(super) fn verify_probe_namespace(pid: i32, source: &CStr) -> io::Result<()> {
+    let daemon = fs::metadata("/proc/self/ns/mnt")?;
+    let probe = fs::metadata(format!("/proc/{pid}/ns/mnt"))?;
+    if (daemon.dev(), daemon.ino()) == (probe.dev(), probe.ino()) {
+        return Err(safe::invalid());
+    }
+    verify_no_probe_mounts(source)
+}
+
+pub(super) fn verify_no_probe_mounts(source: &CStr) -> io::Result<()> {
+    let table = fs::read("/proc/self/mountinfo")?;
+    if !no_probe_mounts(&table, source) {
+        return Err(safe::invalid());
+    }
+    Ok(())
+}
+
+fn no_probe_mounts(table: &[u8], source: &CStr) -> bool {
+    !table.is_empty()
+        && safe::mounts(table).all(|entry| {
+            entry.is_some_and(|entry| entry.fs != b"tmpfs" || entry.source != source.to_bytes())
+        })
+}
+
+fn mask(path: &CStr, source: &CStr) -> bool {
     let Some(fd) = mask_target(path) else {
         return false;
     };
@@ -78,7 +108,7 @@ fn mask(path: &CStr) -> bool {
     let path = proc_fd(fd, &mut target);
     let result = unsafe {
         libc::mount(
-            c"tmpfs".as_ptr(),
+            source.as_ptr(),
             path,
             c"tmpfs".as_ptr(),
             FLAGS,
@@ -166,7 +196,7 @@ fn read_mountinfo(buffer: &mut [u8]) -> Option<&[u8]> {
     result
 }
 
-fn verify_mask(path: &CStr, table: &[u8]) -> bool {
+fn verify_mask(path: &CStr, source: &CStr, table: &[u8]) -> bool {
     let Some(fd) = mask_target(path) else {
         return false;
     };
@@ -192,6 +222,7 @@ fn verify_mask(path: &CStr, table: &[u8]) -> bool {
         && safe::mounts(table).flatten().any(|entry| {
             entry.id == decimal(stat.stx_mnt_id, &mut digits)
                 && entry.fs == b"tmpfs"
+                && entry.source == source.to_bytes()
                 && entry.hardened()
         })
 }
@@ -244,6 +275,19 @@ mod tests {
     use super::*;
     use crate::linux::state::tests::Scratch;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn probe_leak_check_ignores_share_and_bind_mount_updates_at_masked_paths() {
+        let source = probe_source("01010101010101010101010101010101");
+        let updated = b"10 9 0:44 / /mnt/share ro,nosuid,nodev - virtiofs cchshare ro\n\
+                        20 9 0:45 / /Users ro,nosuid,nodev,noexec - tmpfs tmpfs ro\n";
+        assert!(no_probe_mounts(updated, &source));
+        let mut leaked = updated.to_vec();
+        leaked.extend_from_slice(b"21 9 0:46 / /Users ro,nosuid,nodev,noexec - tmpfs ");
+        leaked.extend_from_slice(source.to_bytes());
+        leaked.extend_from_slice(b" ro\n");
+        assert!(!no_probe_mounts(&leaked, &source));
+    }
 
     #[test]
     fn mount_table_requires_private_propagation_and_covers_all_exports() {
