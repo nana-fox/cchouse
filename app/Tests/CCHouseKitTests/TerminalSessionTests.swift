@@ -427,7 +427,7 @@ final class TerminalSessionTests: XCTestCase {
         }
     }
 
-    private func makeModel() throws -> (AppModel, AccountRuntime, URL) {
+    private func makeModel(network: NetworkMode = .offline) throws -> (AppModel, AccountRuntime, URL) {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch17-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
@@ -436,7 +436,7 @@ final class TerminalSessionTests: XCTestCase {
         let id = AccountID("cc01")!
         try FileManager.default.createDirectory(at: paths.accountDir(id), withIntermediateDirectories: true)
         try store.save(AccountConfig(id: id, displayName: "测试号", macAddress: "02:11:22:33:44:55",
-                                     cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                     cpus: 2, memoryMiB: 2048, network: network, proxy: nil,
                                      createdAt: Date(), machineIdB64: "AAAA"))
         let model = try AppModel(paths: paths)
         model.tab = .overview
@@ -479,13 +479,34 @@ final class TerminalSessionTests: XCTestCase {
         window.contentView = host
         defer { window.contentView = nil; window.close() }
         host.frame = bounds
+        try verifyLoginShot(name, host: host)
+    }
+
+    /// Writes (CCH_UPDATE_SHOTS=1) or checks the L3 shot of a host already on screen.
+    private func verifyLoginShot(_ name: String, host: NSView) throws {
+        let bounds = host.bounds
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: bounds))
         host.cacheDisplay(in: bounds, to: rep)
+        // The live terminal paints its canvas on its backing layer, which cacheDisplay leaves transparent:
+        // composite the capture over that canvas color, as the window does on screen.
+        let captured = rep
+        let canvas = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: captured.pixelsWide,
+                                                    pixelsHigh: captured.pixelsHigh, bitsPerSample: 8, samplesPerPixel: 4,
+                                                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                                    bytesPerRow: 0, bitsPerPixel: 0))
+        canvas.size = captured.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
+        TerminalSession.background.setFill()
+        NSRect(origin: .zero, size: canvas.size).fill()
+        captured.draw(in: NSRect(origin: .zero, size: canvas.size), from: .zero, operation: .sourceOver,
+                      fraction: 1, respectFlipped: false, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
         let path = Self.uxDir.appendingPathComponent("shots/\(name).png")
         if ProcessInfo.processInfo.environment["CCH_UPDATE_SHOTS"] == "1" {
-            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            let png = try XCTUnwrap(canvas.representation(using: .png, properties: [:]))
             try png.write(to: path, options: .atomic)
         } else {
             let saved = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: path)))
@@ -493,28 +514,80 @@ final class TerminalSessionTests: XCTestCase {
         }
     }
 
+    /// #233: a running account whose first login fell back to an idle shell. 概览「登录」 must not type
+    /// into that session (#17); it switches to the terminal, focuses its input and says how to retry.
     func testLoginInTerminalDoesNotInjectIntoLiveSession() throws {
-        let (model, rt, root) = try makeModel()
+        let (model, rt, root) = try makeModel(network: .hostDirect)
         defer { dispose(model, rt, root) }
+        rt.applyUIPreviewState(mode: .hostDirect, claude: ClaudeStatus(loggedIn: false))
+        model.tab = .overview
         let main = FakePTY()
         main.attach(rt.terminal)
-        let waiting = "Foreground task waiting for input"
-        main.serve(.data(Data(waiting.utf8)))
-        XCTAssertTrue(spin { rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains(waiting) } })
+        let prompt = "cc01:~$ "
+        main.serve(.data(Data("claude\r\nAPI Error: 403\r\n\(prompt)".utf8)))
+        XCTAssertTrue(spin { rt.terminal.view.terminalStateSnapshot().visibleRows.contains { $0.text.contains(prompt) } })
+        XCTAssertTrue(rt.terminal.isLive)
+        XCTAssertEqual(rt.vmState, .running)
 
-        model.loginInTerminal(rt)
+        // The real workspace: 概览 first, then whatever tab the login action selects.
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let bounds = CGRect(x: 0, y: 0, width: 720, height: 420)
+        let host = NSHostingView(rootView: WorkspaceView(rt: rt)
+            .overlay(alignment: .top) { ToastView() }
+            .environmentObject(model))
+        let window = NSWindow(contentRect: bounds.offsetBy(dx: -10_000, dy: -10_000),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        host.frame = bounds
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertNil(rt.terminal.view.window, "概览 does not show the terminal")
+
+        XCTAssertTrue(try pressButton("登录", in: host), "概览「登录」")
+        XCTAssertTrue(spin { model.visibleTab == .terminal && window.firstResponder === rt.terminal.view },
+                      "the terminal input is not focused after 登录")
+        // A repeat login while 终端 is already on screen (e.g. from the new-account sheet) does not
+        // remount the terminal, so the action itself must take the focus back from wherever it went.
+        XCTAssertTrue(window.makeFirstResponder(nil))
         model.loginInTerminal(rt)
         flushWrites(rt.terminal)
         main.drain()
-        XCTAssertEqual(main.frames.map(\.kind), [.open])
+        XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
         XCTAssertTrue(main.typed.isEmpty, "loginInTerminal injected input into live terminal: \(main.typed)")
         XCTAssertTrue(rt.terminal.isLive, "the open terminal is kept as it is")
         XCTAssertNil(rt.terminal.pendingInput)
         XCTAssertEqual(model.selectedID, rt.id)
-        XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("如有任务在运行，请先结束，再输入 claude 登录", model: model,
-                             matrixRow: "点击「登录」，主会话已连接（含空闲 shell）")
-        try verifyLoginShot("terminal-login-active", model: model, runtime: rt)
+        XCTAssertTrue(spin { window.firstResponder === rt.terminal.view })
+        try assertLoginToast("请在终端输入 claude 登录；如有任务在运行，请先结束", model: model,
+                             matrixRow: "点击「登录」，主会话已连接（空闲 shell 或正在执行任务）")
+        try verifyLoginShot("terminal-login-active", host: host)
+
+        // Typing the retry by hand is what reaches the shell.
+        rt.terminal.send(source: rt.terminal.view, data: ArraySlice("claude\r".utf8))
+        flushWrites(rt.terminal)
+        main.drain()
+        XCTAssertEqual(main.typed, ["claude\r"])
+    }
+
+    /// Presses a SwiftUI button found by its accessibility label, as an assistive client would.
+    private func pressButton(_ label: String, in host: NSView) throws -> Bool {
+        var found: [AnyObject] = []
+        func visit(_ node: AnyObject, depth: Int) {
+            guard depth < 40 else { return }
+            if node.accessibilityRole?() == .button, (node.accessibilityLabel?() ?? node.accessibilityTitle?()) == label {
+                found.append(node)
+            }
+            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+        }
+        visit(host, depth: 0)
+        XCTAssertEqual(found.count, 1, "expected exactly one \(label) button")
+        let button = try XCTUnwrap(found.first, label)
+        return button.accessibilityPerformPress?() ?? false
     }
 
     func testLoginInTerminalDoesNotQueueIntoConnectingSession() throws {
@@ -526,7 +599,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(rt.terminal.connecting)
         XCTAssertNil(rt.terminal.pendingInput)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("如有任务在运行，请先结束，再输入 claude 登录", model: model,
+        try assertLoginToast("请在终端输入 claude 登录；如有任务在运行，请先结束", model: model,
                              matrixRow: "点击「登录」，主会话正在连接")
         let main = FakePTY()
         main.attach(rt.terminal)
@@ -575,7 +648,7 @@ final class TerminalSessionTests: XCTestCase {
         flushWrites(rt.terminal)
         main.drain()
         XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
-        XCTAssertEqual(model.toast?.message, "如有任务在运行，请先结束，再输入 claude 登录")
+        XCTAssertEqual(model.toast?.message, "请在终端输入 claude 登录；如有任务在运行，请先结束")
 
         // The fake peer plays the old process and the shell. These DATA frames come from the user.
         rt.terminal.send(source: rt.terminal.view, data: [3])

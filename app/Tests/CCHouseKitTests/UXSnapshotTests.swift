@@ -253,6 +253,45 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1, "⌘N on an open sheet asks for nothing")
         XCTAssertEqual(fresh.newAccountHelp, "运行环境未就绪，完成准备后可新建")
         XCTAssertEqual(ready.newAccountHelp, "新建账号（⌘N）")
+        XCTAssertEqual(fresh.restoreBackupHelp, "运行环境未就绪，完成准备后可恢复")
+        XCTAssertEqual(ready.restoreBackupHelp, "从备份恢复账号（⇧⌘R）")
+    }
+
+    /// Issue #234: each welcome button's accessibility help names its own action and shortcut.
+    func testWelcomeButtonsHelpNamesTheirOwnAction() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        // SwiftUI builds its accessibility tree only once an assistive client asks for one.
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+        let view = host(WelcomeView(), model: model)
+        let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 720, height: 640),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil; window.close() }
+        view.frame = CGRect(x: 0, y: 0, width: 720, height: 640)
+        settle(view, seconds: 0.3)
+
+        var helps: [String: String] = [:]
+        func visit(_ node: AnyObject, depth: Int) {
+            guard depth < 40 else { return }
+            if node.accessibilityRole?() == .button, let label = node.accessibilityLabel?() ?? node.accessibilityTitle?() {
+                helps[label] = node.accessibilityHelp?() ?? ""
+            }
+            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+        }
+        visit(view, depth: 0)
+        XCTAssertEqual(helps[OnboardingSpec.restoreTitle], "从备份恢复账号（⇧⌘R）")
+        XCTAssertEqual(helps[OnboardingSpec.newAccountTitle], "新建账号（⌘N）")
+
+        // Each button opens the page its help names; ⌘N alone stays bound to 新建账号.
+        model.restoreBackup()
+        guard case .accountEntry(.restore, _)? = model.sheet else { return XCTFail("恢复 must open the restore page") }
+        model.sheet = nil
+        model.newAccount()
+        guard case .accountEntry(.new, _)? = model.sheet else { return XCTFail("⌘N must open the new-account page") }
     }
 
     func testRestoreShortcutSwitchesTheOpenNewAccountPage() throws {

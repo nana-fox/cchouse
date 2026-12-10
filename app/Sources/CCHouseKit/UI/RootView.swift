@@ -640,7 +640,7 @@ struct WelcomeView: View {
                 }
                 .buttonStyle(.cc)
                 .disabled(!model.canCreateAccount)
-                .help(model.newAccountHelp)
+                .help(model.restoreBackupHelp)
 
                 Spacer()
 
