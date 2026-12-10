@@ -684,8 +684,9 @@ final class AppModel: ObservableObject {
             showToast("「\(name)」\(reason.label)，终端仍在原目录")
             return false
         }
-        rt.terminal.changeDirectory(projectGuestPath(folder, in: rt)) { [weak self] entered in
-            if !entered { self?.showToast("无法进入「\(name)」，终端仍在原目录") }
+        guard rt.terminal.changeDirectory(projectGuestPath(folder, in: rt)) else {
+            showToast("无法进入「\(name)」，终端仍在原目录")
+            return false
         }
         return true
     }

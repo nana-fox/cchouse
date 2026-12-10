@@ -123,7 +123,7 @@ final class TerminalSessionTests: XCTestCase {
         let frames = waitFrames(3)
         XCTAssertEqual(frames.map(\.kind), [.data, .resize, .data])
         XCTAssertEqual(frames.first?.payload, Data("ls\r".utf8))
-        XCTAssertEqual(frames.last?.payload, Data("cd '/mnt/share/it'\\''s'; printf '\\033]7;%s\\007' \"$PWD\"\r".utf8))
+        XCTAssertEqual(frames.last?.payload, Data("cd '/mnt/share/it'\\''s'\r".utf8))
     }
 
     /// 「在终端中登录」: `claude` typed before the session is up is sent right after the open frame,

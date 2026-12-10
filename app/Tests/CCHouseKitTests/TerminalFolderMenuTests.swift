@@ -117,44 +117,63 @@ final class TerminalFolderMenuTests: XCTestCase {
         XCTAssertNil(model.terminalProjects(in: rt)[1].unavailable)
     }
 
-    /// #235: the label follows the shell, not the click. A `cd` the guest refuses keeps the previous
-    /// directory and says so; a confirmed one moves the label.
-    func testLabelMovesOnlyWhenTheShellConfirmsTheDirectory() throws {
-        let rt = try prepare([("kept", "kept"), ("moved", "moved")])
-        let (kept, moved) = (rt.config.sharedFolders[0], rt.config.sharedFolders[1])
+    /// A usable project types a plain `cd` into the live shell and moves the label.
+    func testPickingAProjectTypesAPlainCd() throws {
+        let rt = try prepare([("kept", "kept")])
+        let kept = rt.config.sharedFolders[0]
+        rt.setMountedSharesForTests(["kept"])
         let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
         _ = pty.frames(1) // open
 
-        XCTAssertTrue(model.openTerminalProject(moved, in: rt))
-        let cd = try XCTUnwrap(pty.frames(1).first)
-        XCTAssertEqual(String(decoding: cd.payload, as: UTF8.self),
-                       "cd '\(moved.guestMount)'; printf '\\033]7;%s\\007' \"$PWD\"\r")
-        XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot, "nothing confirmed yet")
-
-        pty.reportCwd(rt.config.shareRoot) // `cd` failed in the guest: still in ~/share
-        XCTAssertTrue(spin { self.model.toast != nil })
-        XCTAssertEqual(model.toast?.message, "无法进入「moved」，终端仍在原目录")
-        XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
-
         XCTAssertTrue(model.openTerminalProject(kept, in: rt))
-        _ = pty.frames(1)
-        pty.reportCwd(kept.guestMount)
-        XCTAssertTrue(spin { rt.terminal.cwd == kept.guestMount })
-
-        // A directory report nobody asked for (any guest program can print one) moves nothing.
-        pty.reportCwd(moved.guestMount)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(pty.frames(1).first?.payload, Data("cd '\(kept.guestMount)'\r".utf8))
         XCTAssertEqual(rt.terminal.cwd, kept.guestMount)
     }
 
-    @discardableResult
-    private func spin(_ timeout: TimeInterval = 3, until cond: () -> Bool) -> Bool {
-        let end = Date().addingTimeInterval(timeout)
-        while Date() < end {
-            if cond() { return true }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    /// #235: moved away while the guest runs: the click re-checks, types nothing, keeps the label, says why.
+    func testProjectMovedWhileRunningIsRefusedAtTheClickWithoutTyping() throws {
+        let rt = try prepare([("kept", "kept"), ("moved", "moved")])
+        let moved = rt.config.sharedFolders[1]
+        rt.setMountedSharesForTests(["kept", "moved"])
+        let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
+        _ = pty.frames(1) // open
+        XCTAssertNil(model.terminalProjects(in: rt)[1].unavailable, "usable when the menu opened")
+
+        try FileManager.default.removeItem(atPath: moved.hostPath)
+        XCTAssertFalse(model.openTerminalProject(moved, in: rt))
+        XCTAssertEqual(model.toast?.message, "「moved」已不存在，终端仍在原目录")
+        XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
+        XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "nothing reaches the shell")
+    }
+
+    /// A NUL or line break in the path would end the `cd` line and run the rest: refused, nothing typed.
+    func testPathWithControlCharactersIsRefusedWithoutTyping() throws {
+        let rt = try prepare([("odd", "odd\nrm -rf x")])
+        let odd = rt.config.sharedFolders[0]
+        rt.setMountedSharesForTests([odd.shareName])
+        let pty = try PTYPeer(rt.terminal, cwd: rt.config.shareRoot)
+        _ = pty.frames(1) // open
+
+        XCTAssertFalse(model.openTerminalProject(odd, in: rt))
+        XCTAssertEqual(model.toast?.message, "无法进入「odd」，终端仍在原目录")
+        for path in ["/home/claude/share/a\rb", "/home/claude/share/a\u{0}b"] {
+            XCTAssertFalse(rt.terminal.changeDirectory(path))
         }
-        return cond()
+        XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
+        XCTAssertTrue(pty.frames(1, timeout: 0.3).isEmpty, "nothing reaches the shell")
+    }
+
+    /// #235: a reconnect whose directory is no longer mounted asks the guest for ~/share in the OPEN frame.
+    func testReconnectOpensTheShareRootWhenTheProjectIsNotMounted() throws {
+        let rt = try prepare([("kept", "kept"), ("moved", "moved")])
+        let moved = rt.config.sharedFolders[1]
+        rt.setMountedSharesForTests(["kept"])
+        let pty = try PTYPeer(rt.terminal, cwd: moved.guestMount)
+        let open = try XCTUnwrap(pty.frames(1).first)
+        XCTAssertEqual(open.kind, .open)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: open.payload) as? [String: Any])
+        XCTAssertEqual(fields["cwd"] as? String, rt.config.shareRoot)
+        XCTAssertEqual(rt.terminal.cwd, rt.config.shareRoot)
     }
 
     /// Plays the guest PTY server on a socketpair adopted by the terminal session.
@@ -173,22 +192,16 @@ final class TerminalFolderMenuTests: XCTestCase {
             session.adopt(fd: fd, owner: nil, release: { Darwin.close(fd) }, cwd: cwd)
         }
 
-        func frames(_ count: Int) -> [PTYFrame] {
+        func frames(_ count: Int, timeout: TimeInterval = 3) -> [PTYFrame] {
             var got: [PTYFrame] = []
             var buf = [UInt8](repeating: 0, count: 64 * 1024)
-            let end = Date().addingTimeInterval(3)
+            let end = Date().addingTimeInterval(timeout)
             while got.count < count && Date() < end {
                 let n = read(peer, &buf, buf.count)
                 if n > 0 { got += (try? decoder.feed(Data(buf[0..<n]))) ?? []; continue }
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
             return got
-        }
-
-        /// What the shell prints after the menu's `cd`: OSC 7 with its working directory.
-        func reportCwd(_ path: String) {
-            let d = PTYFrame(.data, Data("\u{1b}]7;\(path)\u{07}".utf8)).encoded()
-            _ = d.withUnsafeBytes { write(peer, $0.baseAddress!, d.count) }
         }
 
         deinit { Darwin.close(peer) }

@@ -45,8 +45,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     private var attempt = 0
     private var decoder = PTYFrameDecoder()
     private var size = (cols: 120, rows: 36)
-    /// The picker's `cd` awaiting the shell's directory report.
-    private var pendingCwd: (path: String, confirmed: ((Bool) -> Void)?)?
     /// Typed into the next session once it opens. Internal for tests.
     private(set) var pendingInput: Data?
     #if DEBUG
@@ -92,8 +90,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
                 self.view.feed(text: "\r\n\u{1b}[31m无法连接终端服务：\(e.localizedDescription)\u{1b}[0m\r\n")
             case .success(let conn):
                 guard runtime.lifecycleRefusal == nil, runtime.vm === vm else { conn.close(); return }
-                let cwd = self.availableCwd(cwd, in: runtime)
-                self.cwd = cwd
                 self.adopt(fd: conn.fileDescriptor, owner: conn, release: { conn.close() }, cwd: cwd)
             }
         }
@@ -111,7 +107,11 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     }
 
     /// Takes over a connected PTY stream (`fd` belongs to `owner`; `release` closes it). Internal for tests.
+    /// A directory that became unusable while connecting opens `~/share` instead (checked again here).
     func adopt(fd: Int32, owner: AnyObject?, release: @escaping () -> Void, cwd: String?) {
+        let requested = cwd
+        let cwd = runtime.map { availableCwd(requested, in: $0) } ?? requested
+        if cwd != requested { self.cwd = cwd }
         link?.tearDown() // never two live connections
         generation += 1
         let gen = generation
@@ -166,7 +166,6 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         link = nil
         l.tearDown()
         isLive = false
-        pendingCwd = nil
         let tail = code.map { "进程已退出（\($0)）" } ?? "会话已结束"
         view.feed(text: "\r\n\u{1b}[2m[\(tail)，按回车重新连接]\u{1b}[0m\r\n")
     }
@@ -179,24 +178,22 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         isLive = false
         connecting = false
         pendingInput = nil
-        pendingCwd = nil
     }
 
-    /// Directory picker: change the live shell's directory (or open there). In a live shell the label
-    /// moves only once the shell reports (OSC 7) that it is in `guestPath`; `confirmed` gets the outcome.
-    func changeDirectory(_ guestPath: String, confirmed: ((Bool) -> Void)? = nil) {
-        pendingCwd = nil
-        if !isLive {
-            cwd = guestPath == "~" ? nil : guestPath
-            return ensureOpen(cwd: cwd)
+    /// Directory picker: change the live shell's directory (or open there). A path with NUL or a line
+    /// break is refused (nothing is typed): it would end the `cd` line and run the rest as a command.
+    @discardableResult
+    func changeDirectory(_ guestPath: String) -> Bool {
+        guard !guestPath.unicodeScalars.contains(where: { ["\0", "\r", "\n"].contains($0) }) else { return false }
+        let home = guestPath == "~"
+        cwd = home ? nil : guestPath
+        if isLive {
+            let quoted = "'" + guestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            write(.data(Data((home ? "cd\r" : "cd \(quoted)\r").utf8)))
+        } else {
+            ensureOpen(cwd: cwd)
         }
-        if guestPath == "~" {
-            cwd = nil
-            return write(.data(Data("cd\r".utf8)))
-        }
-        pendingCwd = (guestPath, confirmed)
-        let quoted = "'" + guestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        write(.data(Data("cd \(quoted); printf '\\033]7;%s\\007' \"$PWD\"\r".utf8)))
+        return true
     }
 
     /// Only through the live link's own writer: after close nothing reaches the (possibly reused) fd.
@@ -228,14 +225,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
-    /// Only the report the directory picker asked for counts; anything else a guest program prints is ignored.
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
-        guard let pending = pendingCwd else { return }
-        pendingCwd = nil
-        let ok = directory == pending.path
-        if ok { cwd = pending.path }
-        pending.confirmed?(ok)
-    }
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
