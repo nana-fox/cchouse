@@ -624,6 +624,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugins/part/` | `0700` | 下载断点 `<sha256>.part`、校验中的 `<sha256>.verify-<uuid>`、解包暂存 `<uuid>.staging/` |
 | `accounts/<account-id>/plugins.json` | `0600` 原子写 | 启用意图（§6.3） |
 | `secrets/plugins/<account-id>/<plugin-id>.json` | 目录 `0700`、文件 `0600` 原子写 | 稳定端口与令牌（§6.2） |
+| `secrets/host-activation/state.json` | 目录 `0700`、文件 `0600` 原子写 | 宿主激活的原配置快照与已应用值指纹（§8.4） |
 
 ### 6.2 令牌文件
 
@@ -845,10 +846,10 @@ cch plugin rm <扩展>                   全局卸载
 
 - `cch plugin use <id> [-a <account>]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
 - 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
-- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示用户先移除对应配置。改写时保留其他 JSON 键值与既有权限，重新输出为带缩进、按键名排序且以换行结尾的多行 JSON。新文件为 `0600`。已有文件的权限仍控制其中令牌的可读范围。
+- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示用户先移除对应配置。当前数据根没有激活记录且设置已指向 `127.0.0.1` 或 `[::1]` 的 HTTP 回环地址时，拒绝覆盖。激活和还原改写时保留其他 JSON 键值，去除组和其他用户的权限，并重新输出为带缩进、按键名排序且以换行结尾的多行 JSON。新文件为 `0600`。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键，成功时只提示键名。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
-- `$CCHOUSE_HOME/plugins/host-activation.json` 是全局激活记录，由独立 `flock` 保护，按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。
-- 设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态，后提交目标，以便处理两个文件写入之间的进程中断。
+- `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。
+- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态，后提交目标，以便处理两个文件写入之间的进程中断。
 - `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。逐键对比当前值与 `applied`，相同则还原原值或删除原先不存在的键。已被外部改写的键保留并报告键名。用户删除的地址和令牌保持缺失。若 API Key 仍处于 cchouse 主动移除后的缺失状态，则恢复快照中的原值。完成后移除激活记录并保留设置文件。
 - 「使用中」要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。还原遇到不安全的宿主文件时留待用户修复后运行 `unuse`，扩展撤流照常进行。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
 
@@ -860,7 +861,7 @@ cch plugin rm <扩展>                   全局卸载
 | **INV-LISTEN** | 代理仅绑 `127.0.0.1`（全局唯一真实 `bind`）；逐请求严格校验 framing、唯一 `Host`、`Connection`、方法/路径与单一 `Bearer` 令牌（常量时间），拒绝 `Origin`/`Sec-*`/升级；转发前重建请求头并剥离凭据头；响应侧按 `Connection` 动态剥离逐跳字段、丢弃 trailer、剥离 `Set-Cookie` 与 `Location`，`3xx`/`101`/升级替换为 `502`，`204` 先于 `HEAD` 判定并拒绝任何 `Content-Length`/`Transfer-Encoding`，`HEAD` 响应与代理自产的 `HEAD` 错误均无正文且不分块，中途失败直接断开，错误不反射敏感信息 |
 | **INV-GATE** | 区分可监听与可转发；准入票据与所有 fd、握手、keep-alive、SSE 和待写缓冲在同一撤销域登记；任一失效事件（含 `forward_ready` 变假与实例更换）入域后 `≤ 1s` 关闭全部登记 fd（含空闲 keep-alive 与静默 SSE，不写 `503`）；L 成立而 F 为假期间的新连接得到 `503`；另一账号并发 SSE 不断流；`host_direct`/`offline`/待绑定/离线备份启动永不启扩展；在线导出由独占许可持有扩展启动禁令：取得许可起不启动新实例，取得 `clean` 下的零实例证明后直至清理完成保证零实例，失败退回停机；停止证明只认 `plugin_sweep_state == "clean"` 下的逐项 `stopped`/`absent` 或 VM 已停 |
 | **INV-ARTIFACT** | 官方索引须经内置 Ed25519 公钥离线验签，并在库锁内原子比较提交单调 `serial`；归档在同一 fd 上校验 `sha256` 后安全解包（逐组件含隐式父目录的 APFS 别名防护、独占创建、落盘名称复核）并原子发布；树摘要按逐字节冻结定义与共同向量计算，客机冷复制前确认源自已核验 `noexec` 挂载、复制后独立重算，不符拒启；安装在同一次库锁内完成核对至发布，发布前复核时效；`cchplugins` 只读 `noexec` 挂载；零安装脚本 |
-| **INV-SECRET** | 令牌按 `secrets/plugins/<account>/<plugin>.json`（`0600`）分层存储并绑定实例 UUID；停用、停机与重置保留端口和令牌；复制走私有剪贴板标记；宿主使用仅按 §8.4 写入 Claude Code 设置，激活记录只保存应用值的指纹；不进 `config.json`、日志、`argv`、诊断包、vsock 与 `.cchbackup` |
+| **INV-SECRET** | 令牌按 `secrets/plugins/<account>/<plugin>.json`（`0600`）分层存储并绑定实例 UUID；停用、停机与重置保留端口和令牌；复制走私有剪贴板标记；宿主使用仅按 §8.4 写入 Claude Code 设置，`secrets/host-activation/state.json` 在 `0700` 目录内以 `0600` 保存用于还原的原值（可能含原凭据）和已应用值的指纹；凭据与激活记录不进 `config.json`、日志、`argv`、诊断包、vsock 与 `.cchbackup` |
 | **INV-LIFECYCLE** | 删号、卸载、启用、停用与重置按事务提交点有序执行撤流、清理与回滚；加锁顺序固定；运行准入在撤销域内读取库项当前状态；卸载遇无法读取的设置保留原件与令牌并以 `pending_accounts` 续做；`on`/`off` 按 VM 状态有界等待，`off` 只凭停止证明成功 |
 | **INV-OSS** | 开源仓文档、示例与夹具只用 `hello-http`，零第三方私有名称、私有仓库名与本机绝对路径，`scripts/privacy-audit.sh` 零发现 |
 

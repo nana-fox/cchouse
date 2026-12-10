@@ -23,6 +23,8 @@ final class PluginHostActivationTests: XCTestCase {
             XCTAssertEqual(Set(document.keys), ["env"])
             XCTAssertEqual(document["env"] as? [String: String], [base: firstEndpoint.baseURL, auth: firstEndpoint.token])
             XCTAssertEqual(try mode(fixture.settings), 0o600)
+            XCTAssertEqual(try mode(fixture.paths.secretsDir), 0o700)
+            XCTAssertEqual(try mode(fixture.paths.pluginHostActivationDir), 0o700)
             XCTAssertEqual(try mode(fixture.paths.pluginHostActivationFile), 0o600)
             let bytes = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
             XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("cchp_"))
@@ -50,14 +52,18 @@ final class PluginHostActivationTests: XCTestCase {
             let original: [String: Any] = ["env": [base: "original-host", auth: "original-token", api: "original-key", "KEEP": "1"],
                                            "other": ["number": 0.125, "enabled": true, "null": NSNull()]]
             try fixture.writeSettings(original)
-            XCTAssertEqual(chmod(fixture.settings.path, 0o640), 0)
+            XCTAssertEqual(chmod(fixture.settings.path, 0o644), 0)
             let activation = fixture.activation
             try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try mode(fixture.settings), 0o600)
             let activated = try String(contentsOf: fixture.settings, encoding: .utf8)
             XCTAssertTrue(activated.hasPrefix("{\n "))
             XCTAssertTrue(activated.hasSuffix("\n}\n"))
             XCTAssertNil(try fixture.readSettingsEnv()[api])
             let beforeSwitch = try fixture.readState()
+            let previous = try XCTUnwrap(beforeSwitch["previous"] as? [String: [String: Any]])
+            XCTAssertEqual(previous[auth]?["value"] as? String, "original-token")
+            XCTAssertEqual(previous[api]?["value"] as? String, "original-key")
             try activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
             let afterSwitch = try fixture.readState()
             XCTAssertEqual(beforeSwitch["previous"] as? NSDictionary, afterSwitch["previous"] as? NSDictionary)
@@ -65,12 +71,72 @@ final class PluginHostActivationTests: XCTestCase {
             XCTAssertEqual(try fixture.readSettingsEnv()[auth] as? String, secondEndpoint.token)
             XCTAssertEqual(try activation.active(lookup: endpoint(for:)), second)
             XCTAssertNil(try activation.unuse { $0 == first })
+            // An editor can change the mode again while the activation is in use.
+            XCTAssertEqual(chmod(fixture.settings.path, 0o644), 0)
             XCTAssertEqual(try activation.unuse()?.keptKeys, [])
             let restored = try String(contentsOf: fixture.settings, encoding: .utf8)
             XCTAssertTrue(restored.hasPrefix("{\n "))
             XCTAssertTrue(restored.hasSuffix("\n}\n"))
             XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
-            XCTAssertEqual(try mode(fixture.settings), 0o640)
+            XCTAssertEqual(try mode(fixture.settings), 0o600)
+        }
+    }
+
+    func testAnotherDataRootCannotReplaceAnActiveHostEndpoint() throws {
+        try withFixture { fixture in
+            let other = Fixture(paths: CCHPaths(root: fixture.paths.root.deletingLastPathComponent()
+                .appendingPathComponent("other-data")), home: fixture.home)
+            try DataLayout.prepare(other.paths.root)
+            let original = ["env": [base: "original-host", auth: "original-token"]]
+            try fixture.writeSettings(original)
+            try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            let firstState = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+
+            try assertRefused(other, reason: .conflict(base))
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), firstState)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
+        }
+    }
+
+    func testIPv6LoopbackWithoutActivationRecordIsRefused() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "http://[::1]:41002", auth: "existing-token"]])
+            try assertRefused(fixture, reason: .conflict(base))
+        }
+    }
+
+    func testDefaultHomeIsRefusedUnderXCTest() throws {
+        try withFixture { fixture in
+            // The unmarked data root also prevents the old implementation from reaching the real HOME.
+            let paths = CCHPaths(root: fixture.paths.root.appendingPathComponent("unmarked"))
+            let activation = PluginHostActivation(paths: paths)
+            XCTAssertThrowsError(try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .unsafeSettings)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.root.path))
+        }
+    }
+
+    func testUseAndRestoreHoldTheSharedSettingsDirectoryLock() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host"]])
+            let directory = fixture.settings.deletingLastPathComponent()
+            let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            defer { close(fd) }
+            var comparisons = 0
+            let activation = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                comparisons += 1
+                let result = flock(fd, LOCK_EX | LOCK_NB)
+                let error = errno
+                if result == 0 { flock(fd, LOCK_UN) }
+                XCTAssertEqual(result, -1)
+                XCTAssertEqual(error, EWOULDBLOCK)
+            }
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(comparisons, 2)
         }
     }
 

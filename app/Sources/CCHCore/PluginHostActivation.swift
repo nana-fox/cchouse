@@ -73,21 +73,26 @@ public struct PluginHostActivation {
     private static let lockName = ".host-activation.lock"
     private let paths: CCHPaths
     private let settingsURL: URL
+    private let settingsAccessAllowed: Bool
     private let beforeCompare: () throws -> Void
 
     public init(paths: CCHPaths, home: URL? = nil) {
+        let settingsAccessAllowed = home != nil || !SecretStorePolicy.isUnderTest
         let environmentHome = ProcessInfo.processInfo.environment["HOME"].flatMap { path in
             path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
         }
         self.init(paths: paths, home: home ?? environmentHome ?? FileManager.default.homeDirectoryForCurrentUser,
-                  beforeCompare: {})
+                  settingsAccessAllowed: settingsAccessAllowed, beforeCompare: {})
     }
 
     // The test seam exercises changes made by editors that don't hold the activation lock.
-    init(paths: CCHPaths, home: URL, beforeCompare: @escaping () throws -> Void) {
+    init(paths: CCHPaths, home: URL, settingsAccessAllowed: Bool = true, beforeCompare: @escaping () throws -> Void) {
         self.paths = paths
+        self.settingsAccessAllowed = settingsAccessAllowed
         self.beforeCompare = beforeCompare
-        settingsURL = home.resolvingSymlinksInPath().appendingPathComponent(".claude/settings.json")
+        settingsURL = settingsAccessAllowed
+            ? home.resolvingSymlinksInPath().appendingPathComponent(".claude/settings.json")
+            : home.appendingPathComponent(".claude/settings.json")
     }
 
     public func active(lookup: (Reference) -> Endpoint?) throws -> Reference? {
@@ -101,6 +106,8 @@ public struct PluginHostActivation {
         guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
         try withLock(create: true) { state in
             guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
+            // Competing data roots each have their own state lock but share this directory.
+            try Self.lockExclusive(settings.fd)
             var old = try readRecord(state)
             if let record = old, try !record.target.matches(lookup) {
                 let (document, env) = try Self.settings(settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit))
@@ -114,6 +121,11 @@ public struct PluginHostActivation {
                 catch Failure.changed where attempt == 0 { continue }
                 var (document, env) = try Self.settings(current)
                 try Self.requireCompatible(document, env: env)
+                if old == nil, let baseURL = env[Key.baseURL.rawValue] as? String,
+                   let address = URLComponents(string: baseURL), address.scheme?.lowercased() == "http",
+                   address.host == "127.0.0.1" || address.host == "[::1]" {
+                    throw Failure.conflict(Key.baseURL.rawValue)
+                }
                 let previous = old?.previous ?? env.filter { Key(rawValue: $0.key) != nil }
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
@@ -124,7 +136,7 @@ public struct PluginHostActivation {
                 })
                 let record = Record(target: Target(reference: reference, applied: applied), previous: previous)
                 let data = try Self.encodeSettings(document)
-                let temp = try settings.stage(data, mode: current?.mode ?? 0o600)
+                let temp = try settings.stage(data, mode: (current?.mode ?? 0o600) & ~0o077)
                 defer { settings.discard(temp) }
 
                 // Publish the recovery information before settings can contain the new token.
@@ -165,7 +177,9 @@ public struct PluginHostActivation {
     private func unuse(matching matches: (Target) throws -> Bool) throws -> Restoration? {
         try withLock(create: false) { state in
             guard let state, let record = try readRecord(state), try matches(record.target) else { return nil }
-            return try restore(record, settings: settingsDirectory(create: false), state: state)
+            let settings = try settingsDirectory(create: false)
+            if let settings { try Self.lockExclusive(settings.fd) }
+            return try restore(record, settings: settings, state: state)
         }
     }
 
@@ -199,7 +213,7 @@ public struct PluginHostActivation {
                 }
             }
             if changed { document["env"] = env }
-            let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode) : nil
+            let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode & ~0o077) : nil
             defer { if let temp { settings.discard(temp) } }
             try beforeCompare()
             do { try verify(current, in: settings) }
@@ -335,6 +349,10 @@ public struct PluginHostActivation {
     }
 
     private func withLock<T>(create: Bool, _ operation: (Directory?) throws -> T) throws -> T {
+        guard settingsAccessAllowed else {
+            if create { throw Failure.unsafeSettings }
+            return try operation(nil)
+        }
         if let refusal = DataLayout.check(paths.root) { throw refusal }
         if create, !FileManager.default.fileExists(atPath: DataLayout.marker(in: paths.root).path) {
             throw DataLayout.Refusal.unmarked(root: paths.root.path)
@@ -343,7 +361,9 @@ public struct PluginHostActivation {
             if create { throw Failure.io }
             return try operation(nil)
         }
-        guard let directory = try root.child(paths.pluginsDir.lastPathComponent, create: create, privateDirectory: true)
+        guard let secrets = try root.child(paths.secretsDir.lastPathComponent, create: create, privateDirectory: true),
+              let directory = try secrets.child(paths.pluginHostActivationDir.lastPathComponent, create: create,
+                                                privateDirectory: true)
         else { return try operation(nil) }
         let lock = openat(directory.fd, Self.lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw Failure.invalidState }
@@ -351,14 +371,18 @@ public struct PluginHostActivation {
         var info = stat()
         guard fstat(lock, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
               info.st_mode & 0o7777 == 0o600, info.st_nlink == 1 else { throw Failure.invalidState }
-        while flock(lock, LOCK_EX) != 0 {
-            guard errno == EINTR else { throw Failure.io }
-        }
+        try Self.lockExclusive(lock)
         var current = stat()
         guard fstatat(directory.fd, Self.lockName, &current, AT_SYMLINK_NOFOLLOW) == 0,
-              Identity(current) == Identity(info), directory.isInPlace(paths.pluginsDir.path)
+              Identity(current) == Identity(info), directory.isInPlace(paths.pluginHostActivationDir.path)
         else { throw Failure.invalidState }
         return try operation(directory)
+    }
+
+    private static func lockExclusive(_ fd: Int32) throws {
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw Failure.io }
+        }
     }
 
     private func settingsDirectory(create: Bool) throws -> Directory? {

@@ -34,6 +34,7 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             XCTAssertNotNil(try activation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) })
 
             let secrets = PluginSecrets(paths: store.paths)
+            XCTAssertEqual(try secrets.accountIDs(), [account])
             try secrets.uninstall(account, plugin: plugin)
             let replacement = try secrets.create(account, plugin: plugin, instance: instance)
             XCTAssertEqual(replacement.tokenVersion, credential.tokenVersion)

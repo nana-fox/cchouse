@@ -76,6 +76,10 @@ final class PluginManifestTests: XCTestCase {
         XCTAssertEqual(paths.accountPluginsFile(account).lastPathComponent, "plugins.json")
         XCTAssertTrue(try XCTUnwrap(paths.pluginSecret(account, pluginID: "hello-http")).path
             .hasSuffix("/secrets/plugins/hello-http/hello-http.json"))
+        let hostActivation = paths.pluginHostActivationFile
+        XCTAssertEqual(hostActivation.path, paths.root.appendingPathComponent("secrets/host-activation/state.json").path)
+        let sameName = try XCTUnwrap(AccountID("host-activation"))
+        XCTAssertNotEqual(hostActivation, FileSecretStore(root: paths.root).file(sameName))
         XCTAssertNil(paths.pluginSecret(account, pluginID: "../hello-http"))
         XCTAssertNil(paths.pluginArtifact("../hello-http"))
     }
