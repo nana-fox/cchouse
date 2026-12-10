@@ -1027,6 +1027,148 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
+    @MainActor func testDesktopAppRowMatrix() throws {
+        typealias Facts = DesktopAppRowSpec.Facts
+        struct Row: Encodable {
+            let id: String
+            let spec: DesktopAppRowSpec
+        }
+        let states: [(String, Facts, DesktopAppRowSpec.Open, DesktopAppRowSpec.Exit)] = [
+            ("removing", .init(removing: true, knownActive: true, canExit: true), .disabled, .available),
+            ("exiting", .init(knownActive: true, work: .exiting), .disabled, .progress),
+            ("exit-failed", .init(knownActive: true, canExit: true, failure: .exit), .disabled, .available),
+            ("stop-unknown", .init(knownActive: true, failure: .stopUnverified), .disabled, .disabled),
+            ("installing", .init(work: .installing), .progress, .hidden),
+            ("upgrading", .init(installed: true, work: .upgrading), .progress, .hidden),
+            ("install-failed", .init(failure: .install), .firstInstall, .hidden),
+            ("upgrade-failed", .init(installed: true, failure: .upgrade, update: true), .chooseUpdate, .hidden),
+            ("library-unreadable", .init(knownActive: true, canExit: true, libraryUnreadable: true), .disabled, .available),
+            ("record-unreadable", .init(knownActive: true, recordUnreadable: true), .disabled, .disabled),
+            ("revoked", .init(installed: true, knownActive: true, canExit: true, revoked: true, update: true), .disabled, .available),
+            ("revoked-replacement", .init(installed: true, revoked: true, update: true), .chooseUpdate, .hidden),
+            ("export", .init(knownActive: true, canExit: true, operation: "正在导出备份"), .disabled, .available),
+            ("shutdown", .init(operation: "正在关机…"), .disabled, .hidden),
+            ("reset", .init(operation: "正在重置…"), .disabled, .hidden),
+            ("restart", .init(knownActive: true, canExit: true, restartRequired: true), .disabled, .available),
+            ("memory", .init(knownActive: true, canExit: true, memoryRequired: true), .disabled, .available),
+            ("offline", .init(knownActive: true, canExit: true, network: "联网后可用", update: true), .disabled, .available),
+            ("not-bound", .init(network: "绑定代理后可用"), .disabled, .hidden),
+            ("connecting", .init(network: "正在连接…"), .disabled, .hidden),
+            ("network-paused", .init(knownActive: true, canExit: true, network: AccountPhase.pausedDisconnected.label), .disabled, .available),
+            ("legacy", .init(environment: "此账号环境暂不支持"), .disabled, .hidden),
+            ("keyring", .init(environment: "钥匙环不可用"), .disabled, .hidden),
+            ("resource-unverified", .init(environment: "应用暂不可用"), .disabled, .hidden),
+            ("control-disconnected", .init(knownActive: true, waiting: "正在连接…"), .disabled, .disabled),
+            ("checking-capability", .init(waiting: "正在准备…"), .disabled, .hidden),
+            ("space-first-install", .init(failure: .space(2_100_000_000)), .disabled, .hidden),
+            ("space-upgrade-running", .init(installed: true, knownActive: true, canExit: true,
+                                           failure: .space(3_200_000_000), update: true), .current, .available),
+            ("opening", .init(work: .opening), .progress, .hidden),
+            ("opening-instance", .init(knownActive: true, canExit: true, work: .opening), .progress, .available),
+            ("open-failed", .init(installed: true, failure: .open), .current, .hidden),
+            ("delisted-installed", .init(installed: true, authorization: "已下架"), .current, .hidden),
+            ("expired-cache", .init(authorization: "应用列表已过期"), .disabled, .hidden),
+            ("unknown-authorization", .init(authorization: "暂时无法验证应用列表"), .disabled, .hidden),
+            ("window", .init(installed: true, knownActive: true, hasWindow: true, canExit: true), .current, .available),
+            ("window-update", .init(installed: true, knownActive: true, hasWindow: true, canExit: true, update: true), .current, .available),
+            ("windowless-update", .init(installed: true, knownActive: true, canExit: true, update: true), .current, .available),
+            ("update", .init(installed: true, update: true), .chooseUpdate, .hidden),
+            ("shutdown-open", .init(installed: true, stopped: true), .current, .hidden),
+            ("cached", .init(), .firstInstall, .hidden),
+            ("reinstall", .init(reinstall: true), .firstInstall, .hidden),
+            ("not-running", .init(installed: true), .current, .hidden)
+        ]
+        let rows = states.map { id, facts, open, exit in
+            let spec = DesktopAppRowSpec.derive(facts)
+            XCTAssertEqual(spec.open, open, id)
+            XCTAssertEqual(spec.exit, exit, id)
+            return Row(id: id, spec: spec)
+        }
+        try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
+                              headers: ["条件", "状态", "打开", "退出", "红字"]) { row in
+            [row.id, row.spec.text, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+        }
+    }
+
+    @MainActor func testDesktopExtensionGroupsMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let application: [ExtensionsSheetSpec.Row]
+            let service: [ExtensionsSheetSpec.Row]
+            let applicationStatus: String?
+            let serviceStatus: String?
+            let applicationRetry: Bool
+            let serviceRetry: Bool
+        }
+        let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
+                                               version: "1.0.0", description: nil, installable: true)
+        let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP",
+                                                   version: "0.1.0", description: nil, installable: true)
+        let cached = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
+                                                       description: nil, local: false, removing: false)
+        typealias Listing = ExtensionsSheetSpec.Listing
+        let cases: [(String, Listing, Listing)] = [
+            ("service-failed", .loaded([app]), .failed("无法连接")),
+            ("application-failed", .failed("无法连接"), .loaded([service])),
+            ("service-loading", .loaded([app]), .loading),
+            ("application-loading", .loading, .loaded([service])),
+            ("both-loaded", .loaded([app]), .loaded([service]))
+        ]
+        let rows = cases.map { id, applications, services in
+            let a = DesktopExtensionsCatalog.spec(listing: applications, library: [cached])
+            let s = ExtensionsSheetSpec.derive(listing: services, library: [])
+            XCTAssertEqual(a.rows.first?.action, .remove, id)
+            XCTAssertEqual(a.retry, id == "application-failed", id)
+            XCTAssertEqual(s.retry, id == "service-failed", id)
+            return Row(id: id, application: a.rows, service: s.rows, applicationStatus: a.status,
+                       serviceStatus: s.status, applicationRetry: a.retry, serviceRetry: s.retry)
+        }
+        let progress = DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
+                                                     progress: .init(receivedBytes: 47_200_000, totalBytes: 121_000_000))
+        XCTAssertEqual(progress.rows.first?.action, .installing("47.2 / 121.0 MB"))
+        XCTAssertTrue(DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: nil).libraryUnreadable)
+        try assertSheetMatrix("desktop-extension-groups", title: "扩展 · 应用与服务", rows: rows,
+                              headers: ["条件", "应用行", "应用状态", "应用重试", "服务行", "服务状态", "服务重试"]) { row in
+            [row.id, row.application.map(\.name).joined(separator: "、"), row.applicationStatus ?? "—", bit(row.applicationRetry),
+             row.service.map(\.name).joined(separator: "、"), row.serviceStatus ?? "—", bit(row.serviceRetry)]
+        }
+    }
+
+    @MainActor func testDesktopWorkspaceMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let tabs: [String]
+            let visible: String
+            let hostCommandFour: Bool
+        }
+        let cases: [(String, Bool, String?)] = [
+            ("none", false, nil), ("cached", false, nil), ("installed", true, nil), ("other-account", false, nil),
+            ("last-removed", false, nil), ("restored", false, nil), ("reset", true, "正在重置…")
+        ]
+        let rows = cases.map { id, installed, refusal in
+            let tabs = AppModel.workspaceTabs(hasInstalledApplication: installed)
+            let host = GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: tabs)
+            XCTAssertEqual(host, installed, id)
+            let selected = AppModel.visibleTab(.application, lifecycleRefusal: refusal, tabs: tabs)
+            XCTAssertEqual(selected, installed && refusal == nil ? .application : .overview, id)
+            return Row(id: id, tabs: tabs.map(\.title), visible: selected.title, hostCommandFour: host)
+        }
+        try assertSheetMatrix("desktop-workspace", title: "应用工作区 · 可见项与快捷键", rows: rows,
+                              headers: ["条件", "页签", "可见页", "宿主 ⌘4"]) { row in
+            [row.id, row.tabs.joined(separator: "／"), row.visible, bit(row.hostCommandFour)]
+        }
+        XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: true,
+                                                 hasControl: true, stopUnverified: false), "请先退出应用，再导出备份。")
+        XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: false,
+                                                 hasControl: false, stopUnverified: true), "关机后导出备份")
+        XCTAssertNil(DesktopAppUX.exportRefusal(runningVM: false, installed: true, active: false, canExit: false,
+                                              hasControl: false, stopUnverified: false))
+        let request = DesktopFocusRequest()
+        XCTAssertTrue(request.isCurrent)
+        request.cancel()
+        XCTAssertFalse(request.isCurrent)
+    }
+
     private func assertSheetMatrix<Row: Encodable>(
         _ name: String, title: String, rows: [Row], headers: [String], values: (Row) -> [String]
     ) throws {

@@ -1,0 +1,74 @@
+[
+  {
+    "hostCommandFour" : false,
+    "id" : "none",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端"
+    ],
+    "visible" : "概览"
+  },
+  {
+    "hostCommandFour" : false,
+    "id" : "cached",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端"
+    ],
+    "visible" : "概览"
+  },
+  {
+    "hostCommandFour" : true,
+    "id" : "installed",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端",
+      "应用"
+    ],
+    "visible" : "应用"
+  },
+  {
+    "hostCommandFour" : false,
+    "id" : "other-account",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端"
+    ],
+    "visible" : "概览"
+  },
+  {
+    "hostCommandFour" : false,
+    "id" : "last-removed",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端"
+    ],
+    "visible" : "概览"
+  },
+  {
+    "hostCommandFour" : false,
+    "id" : "restored",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端"
+    ],
+    "visible" : "概览"
+  },
+  {
+    "hostCommandFour" : true,
+    "id" : "reset",
+    "tabs" : [
+      "概览",
+      "浏览器",
+      "终端",
+      "应用"
+    ],
+    "visible" : "概览"
+  }
+]

@@ -12,6 +12,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private(set) var window: NSWindow?
     private var statusItem: NSStatusItem?
     private var statusMenu = NSMenu()
+    private var workspaceMenu: NSMenu?
     private var cancellables: Set<AnyCancellable> = []
     private var quitting = false
     private var quitDrained = false
@@ -225,6 +226,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             hosting.sceneBridgingOptions = [.toolbars, .title]
         }
         w.contentViewController = hosting
+        if let frame = model.global.windowFrame { w.setFrame(from: frame) } else { w.center() }
         #if DEBUG
         if AppModel.isSafeUIPreviewRoot(model.store.paths.root, environment: ProcessInfo.processInfo.environment) {
             switch ProcessInfo.processInfo.environment["CCH_PREVIEW_APPEARANCE"] {
@@ -232,10 +234,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             case "light": w.appearance = NSAppearance(named: .aqua)
             default: break
             }
+            let width = ProcessInfo.processInfo.environment["CCH_PREVIEW_NARROW"] == "1" ? 940 : 1180
+            w.setContentSize(NSSize(width: width, height: 760))
+            w.center()
+        } else {
+            w.setFrameAutosaveName("cchouse.main")
         }
-        #endif
-        if let frame = model.global.windowFrame { w.setFrame(from: frame) } else { w.center() }
+        #else
         w.setFrameAutosaveName("cchouse.main")
+        #endif
         window = w
     }
 
@@ -246,10 +253,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // A menu action can present its own sheet immediately after showing the window.
         DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
         #if DEBUG
-        if model.isUIPreviewMode && ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] == "1" {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak w] in
+        if model.isUIPreviewMode, let menu = ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self, weak w] in
                 guard let w else { return }
-                Self.openPreviewMoreMenu(in: w)
+                if menu == "1" {
+                    Self.openPreviewMoreMenu(in: w)
+                } else if menu == "workspace", let content = w.contentView {
+                    let y = content.isFlipped ? 34 : content.bounds.maxY - 34
+                    self?.workspaceMenu?.popUp(positioning: nil, at: NSPoint(x: 260, y: y), in: content)
+                }
             }
         }
         #endif
@@ -310,14 +322,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         editItem.submenu = edit
         main.addItem(editItem)
 
-        // 视图: the workspace tabs, ⌘1 概览 / ⌘2 浏览器 / ⌘3 终端.
+        // 视图 uses the same workspace items as the segmented picker and guest keyboard.
         let viewItem = NSMenuItem()
         let view = NSMenu(title: "视图")
-        for tab in AppModel.Tab.allCases {
-            let item = view.addItem(withTitle: tab.title, action: #selector(selectTab(_:)), keyEquivalent: tab.keyEquivalent)
-            item.target = self
-            item.representedObject = tab.rawValue
-        }
+        view.delegate = self
+        workspaceMenu = view
+        updateWorkspaceMenu()
         viewItem.submenu = view
         main.addItem(viewItem)
 
@@ -362,7 +372,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
     @objc private func newAccount() { showMainWindow(); model.newAccount() }
     @objc private func selectTab(_ sender: NSMenuItem) {
-        guard let tab = (sender.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return }
+        guard let tab = (sender.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)),
+              model.canSelectWorkspaceTab(tab) else { return }
         showMainWindow()
         model.setTab(tab)
     }
@@ -388,16 +399,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         if item.action == #selector(selectTab(_:)) {
             guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }
-            let visible = AppModel.visibleTab(model.tab, lifecycleRefusal: model.selected?.lifecycleRefusal)
-            item.state = model.selected != nil && visible == tab ? .on : .off
-            return AppModel.canSelectTab(tab, hasAccount: model.selected != nil,
-                                         lifecycleRefusal: model.selected?.lifecycleRefusal, sheetOpen: model.sheet != nil)
+            item.state = model.selected != nil && model.visibleTab == tab ? .on : .off
+            return model.canSelectWorkspaceTab(tab)
         }
         return true
     }
     @objc private func showMain() { showMainWindow() }
 
     // MARK: menu bar extra
+
+    func updateWorkspaceMenu() {
+        guard let model, let menu = workspaceMenu else { return }
+        let tabs = model.visibleTabs
+        guard menu.items.compactMap({ $0.representedObject as? String }) != tabs.map(\.rawValue) else { return }
+        menu.removeAllItems()
+        for tab in tabs {
+            let item = menu.addItem(withTitle: tab.title, action: #selector(selectTab(_:)), keyEquivalent: tab.keyEquivalent)
+            item.target = self
+            item.representedObject = tab.rawValue
+        }
+    }
 
     private func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -423,6 +444,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 扩展…, 退出. Never offers a direct-network bypass.
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === workspaceMenu { updateWorkspaceMenu(); return }
         menu.removeAllItems()
         if model.runtimes.isEmpty {
             let none = NSMenuItem(title: "暂无账号", action: nil, keyEquivalent: "")

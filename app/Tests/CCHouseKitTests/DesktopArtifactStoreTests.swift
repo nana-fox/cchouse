@@ -74,7 +74,10 @@ final class DesktopArtifactStoreTests: XCTestCase {
             XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
             return (206, ["Content-Range": "bytes 5-8/9"], Data(Self.artifact.dropFirst(5)))
         }
-        try await store.cache(selected)
+        let progress = ProgressSamples()
+        try await store.cache(selected) { progress.add($0) }
+        XCTAssertEqual(progress.values.first, .init(receivedBytes: 0, totalBytes: selected.downloadBytes))
+        XCTAssertEqual(progress.values.last, .init(receivedBytes: selected.downloadBytes, totalBytes: selected.downloadBytes))
         let published = store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: published.path)[.posixPermissions] as? Int, 0o555)
         XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
@@ -96,6 +99,21 @@ final class DesktopArtifactStoreTests: XCTestCase {
         _ = try store.beginRemoval()
         XCTAssertThrowsError(try store.finishRemoval())
         withExtendedLifetime(lease) {}
+    }
+
+    func testHostCapacityFailureCarriesRequiredBytesAndVolume() throws {
+        let store = try makeStore()
+        let required = UInt64.max
+        XCTAssertThrowsError(try DesktopArtifactStore.requireDiskSpace(store.paths.root, bytes: required, volume: .cache)) {
+            XCTAssertEqual($0 as? DesktopArtifactStore.InsufficientSpace, .init(requiredBytes: required, volume: .cache))
+        }
+    }
+
+    private final class ProgressSamples: @unchecked Sendable {
+        private let lock = NSLock()
+        private var samples: [DesktopArtifactStore.DownloadProgress] = []
+        var values: [DesktopArtifactStore.DownloadProgress] { lock.withLock { samples } }
+        func add(_ sample: DesktopArtifactStore.DownloadProgress) { lock.withLock { samples.append(sample) } }
     }
 
     func testAdvanceDuringDownloadRefusesPublicationAndLeavesResumableBytes() async throws {

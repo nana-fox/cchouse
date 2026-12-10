@@ -277,7 +277,17 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testTabShortcutsAndPowerGate() {
-        XCTAssertEqual(AppModel.Tab.allCases.map(\.shortcutLabel), ["⌘1", "⌘2", "⌘3"])
+        let standard = AppModel.workspaceTabs(hasInstalledApplication: false)
+        let installed = AppModel.workspaceTabs(hasInstalledApplication: true)
+        XCTAssertEqual(standard.map(\.shortcutLabel), ["⌘1", "⌘2", "⌘3"])
+        XCTAssertEqual(installed.map(\.shortcutLabel), ["⌘1", "⌘2", "⌘3", "⌘4"])
+        XCTAssertEqual(installed.map(\.title), ["概览", "浏览器", "终端", "应用"])
+        XCTAssertFalse(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: standard))
+        XCTAssertTrue(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: installed))
+        XCTAssertFalse(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command, .option], tabs: installed))
+        XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: nil, tabs: installed), .application)
+        XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: nil, tabs: standard), .overview)
+        XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: "正在重置…", tabs: installed), .overview)
         XCTAssertTrue(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: "正在重置账号环境", sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: "正在重置账号环境", sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.terminal, hasAccount: false, lifecycleRefusal: nil, sheetOpen: false))
@@ -1360,6 +1370,186 @@ final class UXSnapshotTests: XCTestCase {
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
     }
 
+    @MainActor func testDesktopOAuthRespectsModalCLIAndAccountOperationGates() throws {
+        let account = fixtureAccount(.hostDirect)
+        let (model, root) = try makeModel(account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.runtime(account.id))
+        model.selectedID = rt.id
+        rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        model.desktopPreview = .init(account: rt.id, installed: true, window: true)
+        let receive = try XCTUnwrap(rt.desktopApps.onOAuth)
+
+        model.tab = .application
+        model.sheet = .extensions
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .application, "A sheet also guards the switch to Browser")
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+        model.sheet = nil
+
+        model.tab = .application
+        model.noteUserGesture(rt)
+        model.dialog = .error("示例")
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .application)
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+        model.dialog = nil
+
+        model.tab = .browser
+        model.noteUserGesture(rt)
+        model.oauthPending = rt.id
+        receive(.appActivated)
+        XCTAssertEqual(model.tab, .browser, "The CLI OAuth flow retains its Browser workspace")
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+        model.oauthPending = nil
+
+        model.tab = .application
+        model.noteUserGesture(rt)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .application)
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id), "A refused event must not change clipboard state")
+        rt.finishOperation(permit)
+
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+        receive(.appActivated)
+        XCTAssertEqual(model.tab, .application)
+    }
+
+    @MainActor func testDesktopFirstInstallCanRetryAfterAccountStartFails() async throws {
+        let account = fixtureAccount(.hostDirect)
+        let (model, root) = try makeModel(account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.runtime(account.id))
+        rt.preparationBlocksStart = { true }
+        let digest = String(repeating: "a", count: 64)
+        let app = try JSONDecoder().decode(DesktopAppIndex.Entry.self, from: Data("""
+        {"id":"claude-desktop","name":"Claude Desktop","version":"1.0.0","min_app_version":"0.1.0",
+         "variants":[{"base_disk_id":"\(digest)","architecture":"arm64","manifest_sha256":"\(digest)",
+         "manifest_size":1,"artifacts":[{"sha256":"\(digest)","size":1,
+         "url":"https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/example.deb"}]}]}
+        """.utf8))
+        let selection = DesktopArtifactStore.Selection(
+            app: app, variant: try XCTUnwrap(app.variants.first),
+            authorization: .init(appVersion: app.version, manifestDigest: digest, indexSerial: 1,
+                                 indexDigest: digest, expiresAt: "2099-01-01T00:00:00Z")
+        )
+        let key = ObjectIdentifier(rt)
+        model.openDesktop(rt, replacing: selection)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.desktopActions[key]?.work != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let failure = try XCTUnwrap(model.desktopActions[key]?.failure)
+        XCTAssertEqual(failure, .install)
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(failure: failure, stopped: true)).open, .firstInstall)
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(failure: .open)).open, .disabled)
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
+    @MainActor func testDesktopTabFollowsTheSelectedDiskRegistration() throws {
+        let account = fixtureAccount(.hostDirect)
+        let (model, root) = try makeModel(account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.runtime(account.id))
+        let directory = rt.paths.accountDir(rt.id)
+        let disk = rt.paths.disk(rt.id)
+        try Data(count: 4096).write(to: disk)
+        model.selectedID = rt.id
+        XCTAssertEqual(model.visibleTabs, AppModel.Tab.standard)
+        var registration = try DesktopAppRegistration.admitDevice(in: directory, root: root, disk: DesktopDiskIdentity(disk: disk))
+        registration.apps = [.init(version: "1.0.0", digest: String(repeating: "a", count: 64))]
+        try registration.write(in: directory, root: root)
+        model.setTab(.application)
+        XCTAssertEqual(model.visibleTab, .application)
+        XCTAssertEqual(rt.vmState, .stopped, "Selecting the app workspace must not boot the VM")
+        model.sheet = .extensions
+        XCTAssertFalse(model.canSelectWorkspaceTab(.application))
+        XCTAssertTrue(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: model.visibleTabs))
+        model.sheet = nil
+        model.selectedID = nil
+        XCTAssertEqual(model.visibleTab, .overview)
+        model.selectedID = rt.id
+        model.setTab(.application)
+        try Data(count: 8192).write(to: disk, options: .atomic)
+        XCTAssertTrue(rt.desktopApps.presentation.recordUnreadable)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "应用状态无法读取")
+        XCTAssertEqual(model.visibleTab, .overview)
+        XCTAssertFalse(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: model.visibleTabs))
+    }
+
+    @MainActor func testCommandFourKeepsKeyPairsAcrossDesktopAvailabilityChanges() throws {
+        let account = fixtureAccount(.hostDirect)
+        let (model, root) = try makeModel(account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.runtime(account.id))
+        model.selectedID = rt.id
+        let view = rt.displayView()
+        view.inputRuntimeOverride = rt
+        defer { view.inputRuntimeOverride = nil }
+        var hid: [NSEvent.EventType] = []
+        view.hidEventSink = { if $0.keyCode == 21 { hid.append($0.type) } }
+        func key(_ type: NSEvent.EventType, repeating: Bool = false) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: .command, timestamp: 0,
+                             windowNumber: 0, context: nil, characters: "4", charactersIgnoringModifiers: "4",
+                             isARepeat: repeating, keyCode: 21)!
+        }
+        view.keyDown(with: key(.keyDown))
+        model.desktopPreview = .init(account: rt.id, installed: true, window: false)
+        model.sheet = .extensions
+        view.keyDown(with: key(.keyDown, repeating: true))
+        view.keyUp(with: key(.keyUp))
+        XCTAssertEqual(hid, [.keyDown, .keyDown, .keyUp])
+
+        hid.removeAll()
+        view.keyDown(with: key(.keyDown)) // Fourth tab visible, but its command is blocked by the sheet.
+        view.keyDown(with: key(.keyDown, repeating: true))
+        model.desktopPreview = nil
+        view.invalidateShortcutRouting()
+        view.keyUp(with: key(.keyUp))
+        XCTAssertTrue(hid.isEmpty)
+        model.sheet = nil
+        view.keyDown(with: key(.keyDown))
+        view.invalidateShortcutRouting()
+        view.keyUp(with: key(.keyUp))
+        XCTAssertEqual(hid, [.keyDown, .keyUp])
+    }
+
+    @MainActor func testRenderDesktopAppShots() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected ?? model.runtimes.first)
+        model.selectedID = rt.id
+        let size = CGSize(width: 720, height: 700)
+        let unchanged = try shot("desktop-overview-none", OverviewView(rt: rt), model: model, canvas: size)
+        model.desktopPreview = .init(account: try XCTUnwrap(AccountID("other")), installed: true, window: true)
+        let otherAccount = try shot("desktop-overview-none", OverviewView(rt: rt), model: model, canvas: size)
+        XCTAssertEqual(unchanged, otherAccount, "Another account's installation leaves this account's empty overview pixel-identical")
+        model.desktopPreview = nil
+        var library = PluginLibrary()
+        library.plugins = [try ExtensionsUXFixture.entry()]
+        model.store.pluginLibrary = library
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : ""
+            let sheet = DesktopUXPreview.sheet(applicationFailure: dark)
+            try shot("desktop-extension-groups" + suffix,
+                     ExtensionsSheet(catalog: model.extensionsCatalog, preview: sheet.services, applicationPreview: sheet.applications),
+                     model: model, dark: dark)
+            model.desktopPreview = .init(account: rt.id, installed: true, window: !dark)
+            let size = CGSize(width: dark ? 759 : 760, height: 820)
+            try shot("desktop-overview" + suffix, OverviewView(rt: rt), model: model, canvas: size, dark: dark)
+            try shot("desktop-card-narrow" + suffix,
+                     ExtensionsCard(rt: rt, preview: Self.runningCard, application: model.desktopRow(for: rt))
+                        .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
+                     model: model, dark: dark)
+            try shot("desktop-workspace-stopped" + suffix, DesktopAppWorkspace(rt: rt), model: model,
+                     canvas: CGSize(width: 600, height: 475), dark: dark)
+            model.desktopPreview = nil
+        }
+    }
+
     static let extensionsSheetFixture = ExtensionsSheetSpec.derive(
         listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展",
                                 installable: true)]),
@@ -1499,8 +1689,9 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// Renders at the display's backing scale in the light (aqua) or dark (darkAqua) appearance.
+    @discardableResult
     private func shot<V: View>(_ name: String, _ view: V, model: AppModel, canvas: CGSize? = nil,
-                               comparePixels: Bool = false, dark: Bool = false) throws {
+                               comparePixels: Bool = false, dark: Bool = false) throws -> Data {
         let host = host(view, model: model, dark: dark)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let size = canvas ?? host.fittingSize
@@ -1558,6 +1749,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertGreaterThan(saved.pixelsWide, 0, name)
             XCTAssertGreaterThan(saved.pixelsHigh, 0, name)
         }
+        return png
     }
 
     private func rendererID(scale: CGFloat) throws -> String {

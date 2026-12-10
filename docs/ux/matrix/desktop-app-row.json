@@ -1,0 +1,385 @@
+[
+  {
+    "id" : "removing",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在移除…"
+    }
+  },
+  {
+    "id" : "exiting",
+    "spec" : {
+      "exit" : "progress",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在退出…"
+    }
+  },
+  {
+    "id" : "exit-failed",
+    "spec" : {
+      "exit" : "available",
+      "help" : "可重试退出，或关闭账号环境。",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "退出失败"
+    }
+  },
+  {
+    "id" : "stop-unknown",
+    "spec" : {
+      "exit" : "disabled",
+      "help" : "确认连接后重试，或关闭账号环境。",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "无法确认已退出 · 退出暂不可用"
+    }
+  },
+  {
+    "id" : "installing",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在装入…"
+    }
+  },
+  {
+    "id" : "upgrading",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在更新…"
+    }
+  },
+  {
+    "id" : "install-failed",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "firstInstall",
+      "red" : true,
+      "text" : "装入失败"
+    }
+  },
+  {
+    "id" : "upgrade-failed",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "chooseUpdate",
+      "red" : true,
+      "text" : "更新失败"
+    }
+  },
+  {
+    "id" : "library-unreadable",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "应用库无法读取"
+    }
+  },
+  {
+    "id" : "record-unreadable",
+    "spec" : {
+      "exit" : "disabled",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "应用状态无法读取 · 退出暂不可用"
+    }
+  },
+  {
+    "id" : "revoked",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "此版本已停用"
+    }
+  },
+  {
+    "id" : "revoked-replacement",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "chooseUpdate",
+      "red" : false,
+      "text" : "此版本已停用"
+    }
+  },
+  {
+    "id" : "export",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在导出备份"
+    }
+  },
+  {
+    "id" : "shutdown",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在关机…"
+    }
+  },
+  {
+    "id" : "reset",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在重置…"
+    }
+  },
+  {
+    "id" : "restart",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "重启后可用"
+    }
+  },
+  {
+    "id" : "memory",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "标准档可用（6 GiB）"
+    }
+  },
+  {
+    "id" : "offline",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "联网后可用"
+    }
+  },
+  {
+    "id" : "not-bound",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "绑定代理后可用"
+    }
+  },
+  {
+    "id" : "connecting",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在连接…"
+    }
+  },
+  {
+    "id" : "network-paused",
+    "spec" : {
+      "exit" : "available",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "已暂停联网"
+    }
+  },
+  {
+    "id" : "legacy",
+    "spec" : {
+      "exit" : "hidden",
+      "help" : "可尝试重启。旧环境可先备份再重置。",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "此账号环境暂不支持"
+    }
+  },
+  {
+    "id" : "keyring",
+    "spec" : {
+      "exit" : "hidden",
+      "help" : "可尝试重启。旧环境可先备份再重置。",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "钥匙环不可用"
+    }
+  },
+  {
+    "id" : "resource-unverified",
+    "spec" : {
+      "exit" : "hidden",
+      "help" : "可尝试重启。旧环境可先备份再重置。",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "应用暂不可用"
+    }
+  },
+  {
+    "id" : "control-disconnected",
+    "spec" : {
+      "exit" : "disabled",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在连接… · 退出暂不可用"
+    }
+  },
+  {
+    "id" : "checking-capability",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在准备…"
+    }
+  },
+  {
+    "id" : "space-first-install",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : true,
+      "text" : "空间不足（需 2.1 GB）"
+    }
+  },
+  {
+    "id" : "space-upgrade-running",
+    "spec" : {
+      "exit" : "available",
+      "open" : "current",
+      "red" : true,
+      "text" : "空间不足（需 3.2 GB）"
+    }
+  },
+  {
+    "id" : "opening",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在打开…"
+    }
+  },
+  {
+    "id" : "opening-instance",
+    "spec" : {
+      "exit" : "available",
+      "open" : "progress",
+      "red" : false,
+      "text" : "正在打开…"
+    }
+  },
+  {
+    "id" : "open-failed",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "current",
+      "red" : true,
+      "text" : "打开失败"
+    }
+  },
+  {
+    "id" : "delisted-installed",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "current",
+      "red" : false,
+      "text" : "已下架"
+    }
+  },
+  {
+    "id" : "expired-cache",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "应用列表已过期"
+    }
+  },
+  {
+    "id" : "unknown-authorization",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "暂时无法验证应用列表"
+    }
+  },
+  {
+    "id" : "window",
+    "spec" : {
+      "exit" : "available",
+      "open" : "current",
+      "red" : false,
+      "text" : "运行中"
+    }
+  },
+  {
+    "id" : "window-update",
+    "spec" : {
+      "exit" : "available",
+      "open" : "current",
+      "red" : false,
+      "text" : "运行中 · 有可用更新"
+    }
+  },
+  {
+    "id" : "windowless-update",
+    "spec" : {
+      "exit" : "available",
+      "open" : "current",
+      "red" : false,
+      "text" : "窗口已关闭 · 有可用更新"
+    }
+  },
+  {
+    "id" : "update",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "chooseUpdate",
+      "red" : false,
+      "text" : "有可用更新"
+    }
+  },
+  {
+    "id" : "shutdown-open",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "current",
+      "red" : false,
+      "text" : "环境已关机"
+    }
+  },
+  {
+    "id" : "cached",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "firstInstall",
+      "red" : false,
+      "text" : "首次打开时装入账号"
+    }
+  },
+  {
+    "id" : "reinstall",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "firstInstall",
+      "red" : false,
+      "text" : "首次打开时重新装入"
+    }
+  },
+  {
+    "id" : "not-running",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "current",
+      "red" : false,
+      "text" : "未运行"
+    }
+  }
+]

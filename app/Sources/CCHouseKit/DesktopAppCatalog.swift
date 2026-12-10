@@ -7,6 +7,7 @@ import Foundation
 @MainActor
 final class DesktopAppCatalog: ObservableObject {
     @Published private(set) var index: DesktopAppIndex?
+    private(set) var indexReadError: DesktopAppError?
     @Published private(set) var library: DesktopAppLibrary?
     @Published private(set) var refreshing = false
     private(set) var revocations: [DesktopRevocation]?
@@ -28,7 +29,13 @@ final class DesktopAppCatalog: ObservableObject {
     }
 
     func reload() {
-        index = try? artifacts.acceptedIndex()
+        do {
+            index = try artifacts.acceptedIndex()
+            indexReadError = nil
+        } catch {
+            indexReadError = error as? DesktopAppError
+            index = nil
+        }
         revocations = try? artifacts.readRevocations()
         if let revocations { lastVerifiedRevocations = revocations }
         library = try? artifacts.library()
@@ -93,9 +100,10 @@ final class DesktopAppCatalog: ObservableObject {
     }
 
     func cache(_ selection: DesktopArtifactStore.Selection, replacing previous: String? = nil,
-               on accountDisk: URL? = nil) async throws {
+               on accountDisk: URL? = nil,
+               progress: (@Sendable (DesktopArtifactStore.DownloadProgress) -> Void)? = nil) async throws {
         defer { reload(); notifyAccounts() }
-        try await artifacts.cache(selection, replacing: previous, on: accountDisk)
+        try await artifacts.cache(selection, replacing: previous, on: accountDisk, progress: progress)
     }
 
     func remove(using runtimes: [AccountRuntime]) async throws {

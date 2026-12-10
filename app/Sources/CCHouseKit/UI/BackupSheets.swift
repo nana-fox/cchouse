@@ -63,7 +63,18 @@ struct ExportBackupSheet: View {
     private var canStartExport: Bool {
         normalizedPassphrase.count >= BackupContainer.minPassphraseLength
             && normalizedPassphrase == normalizedConfirm
-            && spec.refusal == nil
+            && refusal == nil
+    }
+
+    private var refusal: String? {
+        let application = model.desktopPresentation(for: rt)
+        return spec.refusal ?? DesktopAppUX.exportRefusal(
+            runningVM: rt.vmState == .running, installed: application.installed != nil,
+            active: application.knownActiveVersion != nil, canExit: application.canExit,
+            hasControl: application.hasControl,
+            stopUnverified: rt.desktopAppProjection.installed?.code == .stopUnverified ||
+                model.desktopActions[ObjectIdentifier(rt)]?.failure == .stopUnverified
+        )
     }
 
     var body: some View {
@@ -94,7 +105,7 @@ struct ExportBackupSheet: View {
                 NoteBox(tone: .neutral, text: nodeNote)
             }
 
-            if let refusal = spec.refusal {
+            if let refusal {
                 NoteBox(tone: .amber, text: refusal)
             }
 
@@ -285,6 +296,7 @@ struct RestoreBackupSheet {
                     if let note = spec.browserNote {
                         Text(note).font(.system(size: 12)).foregroundStyle(Palette.ink2)
                     }
+                    Text(DesktopAppUX.restoreNote).font(.system(size: 12)).foregroundStyle(Palette.ink2)
                 }
                 Spacer()
             }
@@ -422,6 +434,7 @@ struct RestoreBackupSheet {
     }
 
     private func finish(_ id: AccountID) {
+        model.markDesktopReinstall(id)
         model.selectedID = id
         model.tab = .overview
         model.sheet = nil

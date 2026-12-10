@@ -37,8 +37,9 @@ struct OverviewView: View {
                     ClaudeCard(rt: rt, compact: false, preview: claudePreview)
                 }
                 FoldersCard(rt: rt)
-                if ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: extensionsPreview) {
-                    ExtensionsCard(rt: rt, preview: extensionsPreview)
+                let application = model.desktopRow(for: rt)
+                if application != nil || ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: extensionsPreview) {
+                    ExtensionsCard(rt: rt, preview: extensionsPreview, application: application)
                 }
             }
             .frame(maxWidth: twoColumn ? 860 : 700)
@@ -653,6 +654,8 @@ struct BrowserView: View {
                     .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Palette.canvas)
+            } else if case .app = rt.desktopAppProjection.focus {
+                BootOverlay(text: "正在准备…")
             } else {
                 GuestDisplayRepresentable(rt: rt)
             }

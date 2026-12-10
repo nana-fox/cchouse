@@ -1,0 +1,78 @@
+import CCHCore
+import SwiftUI
+
+struct DesktopOpenPrompt {
+    let runtime: AccountRuntime
+    let name: String
+    let selection: DesktopArtifactStore.Selection
+    let kind: DesktopAppRowSpec.Open
+    let allowCurrent: Bool
+
+    var title: String {
+        kind == .firstInstall ? "打开「\(name)」？" : "更新「\(name)」？"
+    }
+}
+
+struct DesktopAppAction {
+    var work: DesktopAppRowSpec.Work?
+    var failure: DesktopAppRowSpec.Failure?
+}
+
+/// Checked again by the guest write queue when a focus request is about to leave the host.
+final class DesktopFocusRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCurrent: Bool { lock.withLock { !cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
+}
+
+struct DesktopAppWorkspace: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            let projection = rt.desktopAppProjection
+            if rt.vmState == .running, projection.installed?.hasWindow == true,
+               case .app = projection.focus {
+                GuestDisplayRepresentable(rt: rt)
+                if model.imeVisible { IMEBar().padding(.bottom, 70) }
+            } else if let row = model.desktopRow(for: rt) {
+                VStack(spacing: 14) {
+                    if rt.vmState == .stopped {
+                        Image(systemName: "power.circle")
+                            .font(.system(size: 32, weight: .light)).foregroundStyle(Palette.ink3)
+                            .accessibilityHidden(true)
+                    }
+                    Text(rt.vmState == .stopped ? StoppedPage.title : row.name)
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.ink)
+                    if rt.vmState != .stopped {
+                        Text(row.spec.text).font(.system(size: 12))
+                            .foregroundStyle(row.spec.red ? Palette.red : Palette.ink2)
+                    }
+                    DesktopAppOpenButton(name: row.name, spec: row.spec) { model.requestDesktopOpen(rt) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Palette.canvas)
+    }
+}
+
+struct DesktopAppOpenButton: View {
+    let name: String
+    let spec: DesktopAppRowSpec
+    let action: () -> Void
+
+    var body: some View {
+        if spec.open == .progress {
+            ProgressView().controlSize(.small).accessibilityLabel("正在打开 \(name)")
+        } else {
+            Button("打开", action: action).buttonStyle(.cc)
+                .disabled(spec.open == .disabled)
+                .accessibilityLabel("打开 \(name)")
+                .help(spec.open == .disabled ? spec.help ?? spec.text : "")
+        }
+    }
+}

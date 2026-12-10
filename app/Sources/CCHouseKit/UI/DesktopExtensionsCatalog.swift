@@ -1,0 +1,136 @@
+import CCHCore
+import Foundation
+import SwiftUI
+
+/// The application group has its own request and notice lifecycle. The signed catalog
+/// and package mutations remain owned by the desktop backend.
+@MainActor
+final class DesktopExtensionsCatalog: ObservableObject {
+    @Published private(set) var listing: ExtensionsSheetSpec.Listing = .loading
+    @Published private(set) var progress: DesktopArtifactStore.DownloadProgress?
+    @Published private(set) var removing = false
+    @Published private(set) var notice: String?
+    private unowned let model: AppModel
+    private var loadTask: Task<Void, Never>?
+    private var selection: DesktopArtifactStore.Selection?
+    private var download: UUID?
+    private var reloadAfterDownload = false
+    private var catalog: DesktopAppCatalog { model.store.desktopCatalog }
+
+    init(model: AppModel) { self.model = model }
+
+    func load() {
+        guard case .extensions? = model.sheet, loadTask == nil else { return }
+        guard download == nil else { reloadAfterDownload = true; return }
+        selection = nil
+        catalog.reload()
+        listing = .loading
+        guard catalog.library != nil else { return }
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let index = try await catalog.refresh()
+                guard !Task.isCancelled else { return }
+                let disk = [model.baseInfo?.diskID, model.selected?.config.baseDiskID,
+                            index.apps.first?.variants.first?.baseDiskID].compactMap { $0 }
+                selection = disk.lazy.compactMap { id in
+                    try? self.catalog.artifacts.selection(index: index, baseDiskID: id, hostVersion: ExtensionsCatalog.appVersion)
+                }.first
+                listing = .loaded(index.apps.map { app in
+                    .init(id: app.id, name: app.name, version: app.version, description: app.description,
+                          installable: self.selection != nil)
+                })
+            } catch {
+                guard !Task.isCancelled else { return }
+                listing = .failed(DesktopAppUX.listingError(error))
+            }
+            loadTask = nil
+        }
+    }
+
+    func cancelLoad() {
+        loadTask?.cancel()
+        loadTask = nil
+        reloadAfterDownload = false
+    }
+
+    func retry() {
+        notice = nil
+        load()
+    }
+
+    func install() {
+        guard let selection, download == nil, !removing else { return }
+        let token = UUID()
+        download = token
+        notice = nil
+        progress = .init(receivedBytes: 0, totalBytes: selection.downloadBytes)
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                download = nil
+                progress = nil
+                if reloadAfterDownload {
+                    reloadAfterDownload = false
+                    load()
+                }
+            }
+            do {
+                try await catalog.cache(selection) { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.download == token else { return }
+                        self.progress = progress
+                    }
+                }
+            } catch {
+                switch error as? DesktopAppError {
+                case .authorizationChanged:
+                    load()
+                    notice = "应用列表已更新"
+                case .expired:
+                    load()
+                    notice = "应用列表已过期"
+                default:
+                    notice = "安装失败：\(DesktopAppUX.actionError(error))"
+                }
+            }
+        }
+    }
+
+    func remove() {
+        guard !removing, download == nil else { return }
+        removing = true
+        notice = nil
+        Task { [weak self] in
+            guard let self else { return }
+            defer { removing = false }
+            do { try await catalog.remove(using: model.runtimes) }
+            catch { notice = "移除失败：\(DesktopAppUX.actionError(error))" }
+        }
+    }
+
+    var spec: ExtensionsSheetSpec {
+        let library = catalog.library.map { library in
+            library.entries.compactMap { entry -> ExtensionsSheetSpec.InstalledItem? in
+                guard let bundle = entry.bundles.max(by: {
+                    guard let left = DebianVersion($0.version), let right = DebianVersion($1.version) else { return false }
+                    return left < right
+                }) else { return nil }
+                return .init(id: entry.id, name: entry.name, version: bundle.version, description: entry.description,
+                             local: false, removing: entry.state == .removing || removing)
+            }
+        }
+        return Self.spec(listing: listing, library: library, progress: progress)
+    }
+
+    static func spec(listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]?,
+                     progress: DesktopArtifactStore.DownloadProgress? = nil) -> ExtensionsSheetSpec {
+        guard let library else {
+            return .init(status: "应用库无法读取", statusIsError: true, retry: false, libraryUnreadable: true, rows: [])
+        }
+        let installing = progress.map {
+            [DesktopGuest.appID: ExtensionsSheetSpec.progress(received: Int64($0.receivedBytes), total: Int64($0.totalBytes))]
+        } ?? [:]
+        return .derive(listing: listing, library: library, installing: installing)
+    }
+}

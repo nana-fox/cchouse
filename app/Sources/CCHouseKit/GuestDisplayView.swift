@@ -11,14 +11,20 @@ final class GuestDisplayView: VZVirtualMachineView {
     weak var runtime: AccountRuntime?
     /// Main-menu items kept from the guest, each with exactly its buildMainMenu() modifier mask: 退出 / 设置 / 隐藏 /
     /// 最小化 and 视图 ⌘1/⌘2/⌘3. Any other chord on these keys (⌥⌘1, ⌥⌘,, ⌃⌘Q…) has no menu item and reaches the guest.
-    private static let hostKeys: Set<String> = ["q", ",", "h", "m", "1", "2", "3"]
+    private static let hostKeys: Set<String> = ["q", ",", "h", "m"]
 
     /// Whether a ⌘ key equivalent belongs to the host menu instead of the guest browser.
-    static func isHostShortcut(key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
+    static func isHostShortcut(key: String, modifiers: NSEvent.ModifierFlags,
+                               tabs: [AppModel.Tab] = AppModel.Tab.standard) -> Bool {
         let mods = modifiers.intersection([.command, .shift, .option, .control])
         let key = key.lowercased()
-        if hostKeys.contains(key) && mods == .command { return true }
+        if mods == .command, hostKeys.contains(key) || tabs.contains(where: { $0.keyEquivalent == key }) { return true }
         return key == "r" && mods == [.command, .shift] // 从备份恢复账号…
+    }
+
+    private var workspaceTabs: [AppModel.Tab] {
+        guard let model = AppModel.shared, model.selected === runtime else { return AppModel.Tab.standard }
+        return model.visibleTabs
     }
 
     init(runtime: AccountRuntime) {
@@ -69,7 +75,14 @@ final class GuestDisplayView: VZVirtualMachineView {
 
     private var inputRuntime: AccountRuntime? {
         if let inputRuntimeOverride { return inputRuntimeOverride }
-        guard window != nil, let runtime, runtime.lifecycleRefusal == nil, runtime.vmState == .running,
+        guard let runtime = attachedRuntime, runtime.lifecycleRefusal == nil else { return nil }
+        if let model = AppModel.shared, model.selected !== runtime { return nil }
+        return runtime
+    }
+
+    private var attachedRuntime: AccountRuntime? {
+        if let inputRuntimeOverride { return inputRuntimeOverride }
+        guard window != nil, let runtime, runtime.vmState == .running,
               let virtualMachine, runtime.vm === virtualMachine else { return nil }
         return runtime
     }
@@ -78,8 +91,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     /// inherit a scheduled wheel batch or a delayed shortcut from the previous attachment.
     func setGuestMachine(_ machine: VZVirtualMachine?) {
         guard virtualMachine !== machine else { return }
-        discardQueuedInput()
-        discardComposition()
+        invalidateShortcutRouting()
         virtualMachine = machine
     }
 
@@ -92,6 +104,12 @@ final class GuestDisplayView: VZVirtualMachineView {
         pressedHIDKeyCodes.removeAll()
         heldHIDKeys.removeAll()
         hostKeyCodes.removeAll()
+    }
+
+    func invalidateShortcutRouting() {
+        releaseHeldKeys()
+        discardQueuedInput()
+        discardComposition()
     }
 
     // Real input in this view is the user gesture that re-enables host→guest clipboard sync after a
@@ -204,8 +222,13 @@ final class GuestDisplayView: VZVirtualMachineView {
     /// Swallowed even when the item is disabled (open sheet, no runtime yet); their keyUp stays off the guest too.
     private func routeHostShortcut(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown,
-              Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) else { return false }
+              Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags,
+                                  tabs: workspaceTabs) else { return false }
         claimHostKey(event)
+        if event.charactersIgnoringModifiers == AppModel.Tab.application.keyEquivalent {
+            guard AppModel.shared?.canSelectWorkspaceTab(.application) == true else { return true }
+            AppDelegate.shared?.updateWorkspaceMenu()
+        }
         _ = NSApp.mainMenu?.performKeyEquivalent(with: event)
         return true
     }
@@ -374,7 +397,7 @@ final class GuestDisplayView: VZVirtualMachineView {
     private func releaseHeldKeys() {
         let held = heldHIDKeys.values
         heldHIDKeys.removeAll()
-        guard inputRuntime != nil else { return }
+        guard attachedRuntime != nil else { return }
         for e in held {
             guard let up = NSEvent.keyEvent(with: .keyUp, location: e.locationInWindow, modifierFlags: [],
                                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: e.windowNumber,
@@ -506,7 +529,9 @@ final class GuestDisplayView: VZVirtualMachineView {
             keyDown(with: event)
             return true
         }
-        if Self.isHostShortcut(key: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags) {
+        let key = event.charactersIgnoringModifiers ?? ""
+        if Self.isHostShortcut(key: key, modifiers: event.modifierFlags, tabs: workspaceTabs) {
+            if key == AppModel.Tab.application.keyEquivalent { return routeHostShortcut(event) }
             claimHostKey(event)
             return false // the main menu: Quit / Preferences / Hide / Minimize / 视图 tabs / 恢复账号
         }

@@ -9,6 +9,7 @@ struct ExtensionsCard: View {
     @ObservedObject var rt: AccountRuntime
     /// Snapshot tests pin the rows instead of projecting a live VM.
     var preview: Preview?
+    var application: (name: String, spec: DesktopAppRowSpec)?
     @State private var contentWidth: CGFloat = 640
 
     enum Preview {
@@ -39,6 +40,11 @@ struct ExtensionsCard: View {
                     }
                 case .hidden:
                     EmptyView()
+                }
+                if let application {
+                    if content != .hidden { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
+                    DesktopExtensionRow(rt: rt, name: application.name, spec: application.spec,
+                                        wrap: contentWidth < ExtensionsCardSpec.wrapWidth)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -75,6 +81,46 @@ struct ExtensionsCard: View {
                      vmStarting: rt.vmState == .starting, guestReady: guestReady,
                      connecting: guestReady && !rt.netConnected && !rt.pluginNetworkPaused,
                      port: projection.port, failureCode: projection.failureCode)
+    }
+}
+
+private struct DesktopExtensionRow: View {
+    @EnvironmentObject var model: AppModel
+    let rt: AccountRuntime
+    let name: String
+    let spec: DesktopAppRowSpec
+    let wrap: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            let layout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                              : AnyLayout(HStackLayout(spacing: 12))
+            layout {
+                Text(name).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(spec.text).font(.system(size: 12)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(spec.help ?? "")
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                DesktopAppOpenButton(name: name, spec: spec) { model.requestDesktopOpen(rt) }
+                switch spec.exit {
+                case .hidden:
+                    EmptyView()
+                case .progress:
+                    ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
+                case .available, .disabled:
+                    Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLink)
+                        .disabled(spec.exit == .disabled)
+                        .accessibilityLabel("退出 \(name)")
+                        .help(spec.exit == .disabled ? "暂不可用。确认连接后重试，或关闭账号环境。" : "")
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.vertical, 9)
+        .accessibilityElement(children: .contain)
     }
 }
 

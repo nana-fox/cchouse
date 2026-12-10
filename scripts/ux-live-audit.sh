@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Captures an 8-screen real-window visual audit pack from cchouse-dev.app in a fresh private temp home.
+# Captures real-window visual audit screens from cchouse-dev.app in a fresh private temp home.
 # Self-contained synthetic seeding: never reads ~/Library/Application Support/cchouse or kills unrelated
 # dev sessions. Enforces exact HEAD SHA match (even with --no-build) and fails closed on any missing shot.
 # Usage: bash scripts/ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build]
@@ -35,6 +35,17 @@ expected=(
   06-stopped-browser.png
   07-stopped-terminal.png
   08-main-dark.png
+  09-extensions-groups-light.png
+  10-extensions-independent-failure-dark.png
+  11-extensions-card-cached-light.png
+  12-extensions-card-installed-narrow-dark.png
+  13-application-workspace-narrow-light.png
+  14-extensions-other-account-dark.png
+  15-workspace-view-menu.png
+  desktop-tabs-standard.png
+  desktop-tabs-standard-dark.png
+  desktop-tabs-installed.png
+  desktop-tabs-installed-dark.png
 )
 
 if [ "$NO_BUILD" -eq 0 ]; then
@@ -235,11 +246,13 @@ PY
 
 wait_and_capture() {
   local out_file="$1"
-  local capture_mode="$2" # main | sheet | menu
+  local capture_mode="$2" # main | sheet | menu | workspace-menu
   local appearance="$3"   # light | dark | auto
   local acct="${4:-}"
   local tab="${5:-}"
   local sheet="${6:-}"
+  local desktop="${7:-}" # cached | installed (windowless) | window
+  local narrow="${8:-0}"
 
   kill_tracked_app
 
@@ -247,6 +260,8 @@ wait_and_capture() {
     env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE
     "CCHOUSE_HOME=$HOME_DIR"
     "CCH_UI_PREVIEW=1"
+    "CCH_PREVIEW_DESKTOP=$desktop"
+    "CCH_PREVIEW_NARROW=$narrow"
   )
   if [ "$appearance" != "auto" ]; then
     launch_env+=("CCH_PREVIEW_APPEARANCE=$appearance")
@@ -262,6 +277,8 @@ wait_and_capture() {
   fi
   if [ "$capture_mode" = "menu" ]; then
     launch_env+=("CCH_PREVIEW_MENU=1")
+  elif [ "$capture_mode" = "workspace-menu" ]; then
+    launch_env+=("CCH_PREVIEW_MENU=workspace")
   fi
 
   "${launch_env[@]}" "$BIN" >/dev/null 2>&1 &
@@ -273,7 +290,7 @@ wait_and_capture() {
     exit 1
   fi
 
-  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" <<'SWIFT'
+  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" "$narrow" <<'SWIFT'
 import Cocoa
 import Quartz
 
@@ -329,6 +346,11 @@ guard let mainWin = win else {
     fputs("ux-live-audit: main window not found for \(outFile)\n", stderr)
     exit(1)
 }
+let expectedWidth: CGFloat = CommandLine.arguments[4] == "1" ? 940 : 1180
+if abs(mainWin.bounds.width - expectedWidth) > 1 {
+    fputs("ux-live-audit: expected a \(expectedWidth)pt window, got \(mainWin.bounds.width)pt for \(outFile)\n", stderr)
+    exit(1)
+}
 
 func runCapture(_ args: [String]) {
     let p = Process()
@@ -363,7 +385,7 @@ if mode == "main" {
         exit(1)
     }
     runCapture(["-l", "\(s)", outFile])
-} else if mode == "menu" {
+} else if mode == "menu" || mode == "workspace-menu" {
     var menuWid: Int?
     for _ in 0..<25 {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -423,6 +445,38 @@ wait_and_capture "$STAGE_DIR/07-stopped-terminal.png" main light work-jp termina
 
 # 8. Dark mode main (cc01, 2+1 equal-height Bento grid)
 wait_and_capture "$STAGE_DIR/08-main-dark.png" main dark cc01 overview
+
+# #217 / #223: captures the actual host window using render-only application state.
+wait_and_capture "$STAGE_DIR/09-extensions-groups-light.png" sheet light cc01 overview extensions window
+wait_and_capture "$STAGE_DIR/10-extensions-independent-failure-dark.png" sheet dark cc01 overview extensions cached 1
+wait_and_capture "$STAGE_DIR/11-extensions-card-cached-light.png" main light cc01 overview "" cached
+wait_and_capture "$STAGE_DIR/12-extensions-card-installed-narrow-dark.png" main dark cc01 overview "" installed 1
+wait_and_capture "$STAGE_DIR/13-application-workspace-narrow-light.png" main light cc01 application "" installed 1
+wait_and_capture "$STAGE_DIR/14-extensions-other-account-dark.png" main dark local overview "" installed
+wait_and_capture "$STAGE_DIR/15-workspace-view-menu.png" workspace-menu light cc01 application "" installed
+
+# The segmented Picker is drawn by the native window compositor. Crop the actual
+# toolbar for L3 rather than asking the offscreen SwiftUI renderer to draw it.
+swift - "$STAGE_DIR" <<'SWIFT'
+import Cocoa
+let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let pairs = [
+    ("01-main-light.png", "desktop-tabs-standard.png"),
+    ("08-main-dark.png", "desktop-tabs-standard-dark.png"),
+    ("13-application-workspace-narrow-light.png", "desktop-tabs-installed.png"),
+    ("12-extensions-card-installed-narrow-dark.png", "desktop-tabs-installed-dark.png"),
+]
+for (source, destination) in pairs {
+    guard let image = NSImage(contentsOf: directory.appendingPathComponent(source)),
+          let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
+    let scale = Double(cg.width) / image.size.width
+    let margin = Int(55 * scale)
+    guard let strip = cg.cropping(to: CGRect(x: margin, y: Int(35 * scale),
+                                              width: cg.width - margin * 2, height: Int(60 * scale))),
+          let data = NSBitmapImageRep(cgImage: strip).representation(using: .png, properties: [:]) else { exit(1) }
+    try data.write(to: directory.appendingPathComponent(destination))
+}
+SWIFT
 
 for f in "${expected[@]}"; do
   [ -s "$STAGE_DIR/$f" ] || { echo "ux-live-audit: missing or empty $STAGE_DIR/$f" >&2; exit 1; }

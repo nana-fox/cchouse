@@ -12,6 +12,7 @@ final class ExtensionsCatalog: ObservableObject {
     @Published private(set) var removing: Set<String> = []
     /// 扩展列表已更新 / 已过期 or an install / removal failure, until the next action.
     @Published private(set) var notice: String?
+    let applications: DesktopExtensionsCatalog
 
     private unowned let model: AppModel
     private var index: PluginIndex?
@@ -19,11 +20,14 @@ final class ExtensionsCatalog: ObservableObject {
     /// A list read waits for running installs: both need the library lock.
     private var reloadAfterInstall = false
 
-    init(model: AppModel) { self.model = model }
+    init(model: AppModel) {
+        self.model = model
+        applications = DesktopExtensionsCatalog(model: model)
+    }
 
     private var artifacts: PluginArtifactStore { PluginArtifactStore(paths: model.store.paths) }
 
-    private static var appVersion: String {
+    static var appVersion: String {
         let version = MaintenanceCenter.appVersion
         guard AppDelegate.isDevBuild(), version.hasSuffix("-dev") else { return version }
         return String(version.dropLast("-dev".count))
@@ -60,6 +64,7 @@ final class ExtensionsCatalog: ObservableObject {
     }
 
     func cancelLoad() {
+        applications.cancelLoad()
         loadTask?.cancel()
         loadTask = nil
         reloadAfterInstall = false
@@ -156,9 +161,23 @@ final class ExtensionsCatalog: ObservableObject {
 struct ExtensionsSheet: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var catalog: ExtensionsCatalog
+    @ObservedObject private var applications: DesktopExtensionsCatalog
     /// Offscreen snapshots pin the list instead of reading the index.
     var preview: ExtensionsSheetSpec?
-    @State private var confirmRemoval: ExtensionsSheetSpec.Row?
+    var applicationPreview: ExtensionsSheetSpec?
+    @State private var confirmRemoval: Removal?
+
+    struct Removal {
+        let row: ExtensionsSheetSpec.Row
+        let application: Bool
+    }
+
+    init(catalog: ExtensionsCatalog, preview: ExtensionsSheetSpec? = nil, applicationPreview: ExtensionsSheetSpec? = nil) {
+        self.catalog = catalog
+        applications = catalog.applications
+        self.preview = preview
+        self.applicationPreview = applicationPreview
+    }
 
     private var spec: ExtensionsSheetSpec {
         preview ?? .derive(listing: catalog.listing,
@@ -167,53 +186,76 @@ struct ExtensionsSheet: View {
     }
 
     var body: some View {
-        let spec = spec
         CCSheet(ExtensionsSheetSpec.title, bodySpacing: 12, onClose: { model.sheet = nil }) {
-            Text(ExtensionsSheetSpec.note)
-                .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-            if let status = spec.status {
-                HStack(spacing: 8) {
-                    if !spec.statusIsError { ProgressView().controlSize(.small) }
-                    Text(status)
-                        .font(.system(size: 12))
-                        .foregroundStyle(spec.statusIsError ? Palette.red : Palette.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    if spec.retry {
-                        Button(ExtensionsSheetSpec.retry) { catalog.retry() }.buttonStyle(.ccLink)
-                    }
-                }
+            VStack(alignment: .leading, spacing: 0) {
+                group("应用", note: DesktopAppUX.downloadNote,
+                      spec: applicationPreview ?? (preview == nil ? applications.spec : .derive(listing: .loaded([]), library: [])),
+                      notice: applicationPreview == nil && preview == nil ? applications.notice : nil, application: true)
+                Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+                group("服务", note: ExtensionsSheetSpec.note, spec: spec,
+                      notice: preview == nil ? catalog.notice : nil, application: false)
             }
-            if !spec.libraryUnreadable, preview == nil, let notice = catalog.notice {
-                Text(notice).font(.system(size: 12)).foregroundStyle(Palette.amber)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !spec.rows.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(spec.rows.enumerated()), id: \.element.id) { index, row in
-                        if index > 0 {
-                            Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
-                        }
-                        ExtensionsSheetRow(row: row, install: { catalog.install(row.id) },
-                                           remove: { confirmRemoval = row })
-                    }
-                }
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.controlSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
-            }
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.controlSurface))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
         } footer: {
             Spacer()
             Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
         }
-        .onAppear { if preview == nil { catalog.load() } }
-        .alert(confirmRemoval.map { ExtensionsSheetSpec.removeTitle($0.name) } ?? "",
+        .onAppear {
+            guard preview == nil else { return }
+            catalog.load()
+            if applicationPreview == nil { applications.load() }
+        }
+        .alert(confirmRemoval.map { ExtensionsSheetSpec.removeTitle($0.row.name) } ?? "",
                isPresented: Binding(get: { confirmRemoval != nil }, set: { if !$0 { confirmRemoval = nil } }),
-               presenting: confirmRemoval) { row in
+               presenting: confirmRemoval) { removal in
             Button("取消", role: .cancel) {}
-            Button("移除", role: .destructive) { catalog.remove(row.id) }
-        } message: { _ in
-            Text(ExtensionsSheetSpec.removeMessage)
+            Button("移除", role: .destructive) {
+                if removal.application { applications.remove() }
+                else { catalog.remove(removal.row.id) }
+            }
+        } message: { removal in
+            Text(removal.application ? DesktopAppUX.removeNote : ExtensionsSheetSpec.removeMessage)
+        }
+    }
+
+    private func group(_ title: String, note: String, spec: ExtensionsSheetSpec,
+                       notice: String?, application: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text(note)
+                .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+                if let status = spec.status {
+                    HStack(spacing: 8) {
+                        if !spec.statusIsError { ProgressView().controlSize(.small) }
+                        Text(status)
+                            .font(.system(size: 12))
+                            .foregroundStyle(spec.statusIsError ? Palette.red : Palette.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if spec.retry {
+                            Button(ExtensionsSheetSpec.retry) {
+                                if application { applications.retry() } else { catalog.retry() }
+                            }.buttonStyle(.ccLink)
+                            .accessibilityLabel("重试读取\(title)列表")
+                        }
+                    }
+                }
+                if !spec.libraryUnreadable, let notice {
+                    Text(notice).font(.system(size: 12)).foregroundStyle(Palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            ForEach(spec.rows, id: \.id) { row in
+                Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+                ExtensionsSheetRow(row: row, install: {
+                    if application { applications.install() } else { catalog.install(row.id) }
+                }, remove: { confirmRemoval = .init(row: row, application: application) })
+            }
         }
     }
 }

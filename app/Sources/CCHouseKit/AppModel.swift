@@ -9,10 +9,17 @@ final class AppModel: ObservableObject {
     static weak var shared: AppModel?
 
     enum Tab: String, CaseIterable, Identifiable {
-        case overview, browser, terminal
+        case overview, browser, terminal, application
+        static let standard: [Self] = [.overview, .browser, .terminal]
         var id: String { rawValue }
-        var title: String { self == .overview ? "概览" : (self == .browser ? "浏览器" : "终端") }
-        /// ⌘1 / ⌘2 / ⌘3 (视图 menu).
+        var title: String {
+            switch self {
+            case .overview: "概览"
+            case .browser: "浏览器"
+            case .terminal: "终端"
+            case .application: "应用"
+            }
+        }
         var keyEquivalent: String { String((Self.allCases.firstIndex(of: self) ?? 0) + 1) }
         var shortcutLabel: String { "⌘" + keyEquivalent }
     }
@@ -31,6 +38,7 @@ final class AppModel: ObservableObject {
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
         case error(String)
         case recoveryError(String)
+        case desktopOpen(DesktopOpenPrompt)
 
         var id: String {
             switch self {
@@ -40,6 +48,7 @@ final class AppModel: ObservableObject {
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
             case .error(let m): return "error-\(m)"
             case .recoveryError: return "recovery-error"
+            case .desktopOpen: return "desktop-open"
             }
         }
     }
@@ -72,8 +81,13 @@ final class AppModel: ObservableObject {
         didSet { hostRevocations.replace(runtimes.map(\.hostRevocation)) }
     }
     private let hostRevocations = HostRevocationRegistry()
-    @Published var selectedID: AccountID? { didSet { if oldValue != selectedID { selectionChanged() } } }
-    @Published var tab: Tab = .overview
+    @Published var selectedID: AccountID? {
+        willSet { if newValue != selectedID { selected?.vmView?.invalidateShortcutRouting() } }
+        didSet { if oldValue != selectedID { selectionChanged() } }
+    }
+    @Published var tab: Tab = .overview {
+        didSet { if oldValue != tab { desktopFocusRequest?.cancel() } }
+    }
     @Published var oauthPending: AccountID?
     /// Accounts whose host→guest clipboard is suspended after a programmatic focus (UI hint).
     @Published private(set) var clipboardPaused: Set<AccountID> = []
@@ -84,6 +98,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var accountEntryRestoreRequest = 0
     @Published var toast: Toast?
     @Published var dialog: Dialog?
+    @Published var desktopActions: [ObjectIdentifier: DesktopAppAction] = [:]
+    @Published private var desktopCapacity: [ObjectIdentifier: DesktopArtifactStore.InsufficientSpace] = [:]
+    @Published private var desktopReinstallAccounts: Set<AccountID> = []
     @Published var sheet: Sheet? {
         didSet {
             if case .extensions? = oldValue, sheet?.id != Sheet.extensions.id {
@@ -136,6 +153,10 @@ final class AppModel: ObservableObject {
     private var quitWaiters: [() -> Void] = []
     private var quitFinished = false
     private var bag: [AccountID: AnyCancellable] = [:]
+    private var desktopCatalogSink: AnyCancellable?
+    private var desktopFocusRequest: DesktopFocusRequest?
+    private var desktopLaunchNavigation: UUID?
+    private var lastWorkspaceTabs = Tab.standard
     private var toastTimer: Timer?
     private var clipboardTimer: Timer?
     private var clipboard = ClipboardBridge()
@@ -248,6 +269,7 @@ final class AppModel: ObservableObject {
         #endif
         maintenanceSink = maintenance.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         claudeSink = claudeCache.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        desktopCatalogSink = store.desktopCatalog.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         claudeCache.refresh()
         #if DEBUG
         applyUIPreviewStateIfRequested()
@@ -282,6 +304,8 @@ final class AppModel: ObservableObject {
     static let uiPreviewMarkerContent = "cch-ui-preview-fixture"
 
     private(set) var isUIPreviewMode = false
+    @Published var desktopPreview: DesktopUXPreview?
+    var extensionSheetPreview: (services: ExtensionsSheetSpec, applications: ExtensionsSheetSpec)?
 
     static func isSafeUIPreviewRoot(_ root: URL, environment: [String: String], devBuild: Bool = AppDelegate.isDevBuild()) -> Bool {
         guard environment["CCH_UI_PREVIEW"] == "1", devBuild else { return false }
@@ -365,6 +389,14 @@ final class AppModel: ObservableObject {
         if let acct = env["CCH_PREVIEW_ACCOUNT"].flatMap(AccountID.init), let rt = runtime(acct) {
             selectedID = rt.id
         }
+        if let variant = env["CCH_PREVIEW_DESKTOP"], ["cached", "installed", "window"].contains(variant),
+           let id = AccountID("cc01"), let rt = runtime(id) {
+            desktopPreview = DesktopUXPreview(account: rt.id, installed: variant != "cached", window: variant == "window")
+            var library = PluginLibrary()
+            if let service = try? DesktopUXPreview.service() { library.plugins = [service] }
+            store.pluginLibrary = library
+            extensionSheetPreview = DesktopUXPreview.sheet(applicationFailure: variant == "cached")
+        }
         if let tabRaw = env["CCH_PREVIEW_TAB"], let targetTab = Tab(rawValue: tabRaw) {
             tab = targetTab
         }
@@ -376,6 +408,8 @@ final class AppModel: ObservableObject {
                 sheet = .preferences
             case "guide":
                 sheet = .guide
+            case "extensions":
+                sheet = .extensions
             default:
                 break
             }
@@ -402,14 +436,35 @@ final class AppModel: ObservableObject {
     private func wire(_ rt: AccountRuntime) {
         rt.preparationBlocksStart = { [weak self] in self?.baseSetup?.isWorking == true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
-        bag[rt.id] = rt.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.anyChange.send() }
+        rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
+            guard let self, let rt, self.selected === rt, self.visibleTabs.contains(.application),
+                  self.sheet == nil, self.dialog == nil, self.oauthPending != rt.id,
+                  rt.lifecycleRefusal == nil, rt.vmState != .stopping,
+                  self.tab == .browser || self.tab == .application else { return }
+            if stage == .browserOpened { self.desktopLaunchNavigation = nil }
+            self.programmaticFocus(rt)
+            self.setTab(stage == .browserOpened ? .browser : .application, byUser: false, focusGuest: false)
+        }
+        rt.desktopApps.onFocus = { [weak self, weak rt] focus in
+            guard let self, let rt, self.selected === rt else { return }
+            self.followDesktopFocus(focus, in: rt)
+        }
+        bag[rt.id] = rt.objectWillChange.sink { [weak self, weak rt] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.selected === rt { self.reconcileWorkspaceTabs() }
+                self.anyChange.send()
+            }
         }
     }
 
     private func selectionChanged() {
+        desktopFocusRequest?.cancel()
+        desktopLaunchNavigation = nil
         imeVisible = false
         if tab != .overview, selected?.lifecycleRefusal != nil { tab = .overview }
+        reconcileWorkspaceTabs()
+        if let rt = selected { focusDesktopWorkspace(visibleTab, in: rt) }
         global.selectedAccount = selectedID
         #if DEBUG
         if !isUIPreviewMode { store.saveState(global) }
@@ -573,25 +628,99 @@ final class AppModel: ObservableObject {
 
     // MARK: tabs & power
 
+    var visibleTabs: [Tab] {
+        Self.workspaceTabs(hasInstalledApplication: selected.map { desktopPresentation(for: $0).installed != nil } ?? false)
+    }
+
+    nonisolated static func workspaceTabs(hasInstalledApplication: Bool) -> [Tab] {
+        hasInstalledApplication ? Tab.allCases : Tab.standard
+    }
+
+    var visibleTab: Tab {
+        Self.visibleTab(tab, lifecycleRefusal: selected?.lifecycleRefusal, tabs: visibleTabs)
+    }
+
+    func canSelectWorkspaceTab(_ tab: Tab) -> Bool {
+        guard visibleTabs.contains(tab), !isQuitting else { return false }
+        if tab == .application, selected?.vmState == .stopping || dialog != nil { return false }
+        return Self.canSelectTab(tab, hasAccount: selected != nil, lifecycleRefusal: selected?.lifecycleRefusal,
+                                 sheetOpen: sheet != nil)
+    }
+
+    private func reconcileWorkspaceTabs() {
+        let tabs = visibleTabs
+        if tabs != lastWorkspaceTabs {
+            selected?.vmView?.invalidateShortcutRouting()
+            lastWorkspaceTabs = tabs
+        }
+        if !tabs.contains(tab) || (tab == .application && (selected?.isResetting == true || selected?.vmState == .stopping)) {
+            tab = .overview
+        }
+        if selected?.lifecycleRefusal != nil { desktopFocusRequest?.cancel() }
+        AppDelegate.shared?.updateWorkspaceMenu()
+    }
+
     /// Browser/terminal on a stopped account boots it first (design: 正在启动 …).
     /// `byUser: false` for app-initiated switches (they must not count as a clipboard gesture).
-    func setTab(_ t: Tab, byUser: Bool = true) {
-        guard !isQuitting else { return }
+    func setTab(_ t: Tab, byUser: Bool = true, focusGuest: Bool = true) {
+        guard !isQuitting, visibleTabs.contains(t) else { return }
+        if t == .application, !canSelectWorkspaceTab(t) { return }
         if t != .overview, let rt = selected, !lifecycleAllowed(rt) { return }
+        if byUser { desktopLaunchNavigation = nil }
         tab = t
         imeVisible = false
         guard let rt = selected else { return }
         if byUser { noteUserGesture(rt) }
         // A pending fixed node would only be refused: its page asks for the node instead (绑定节点).
-        if t != .overview, rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) { rt.start() }
+        if t == .browser || t == .terminal {
+            if rt.vmState == .stopped, rt.lifecycleRefusal == nil, !NodeWizard.needsBinding(rt) { rt.start() }
+        }
         if t == .terminal, rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? Self.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
-        if t == .browser, let v = rt.vmView { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
+        if t == .browser, let v = rt.vmView {
+            DispatchQueue.main.async { [weak self] in
+                guard self?.selected === rt, self?.visibleTab == .browser else { return }
+                v.window?.makeFirstResponder(v)
+            }
+        }
+        if focusGuest { focusDesktopWorkspace(t, in: rt) }
+    }
+
+    private func focusDesktopWorkspace(_ target: Tab, in rt: AccountRuntime) {
+        desktopFocusRequest?.cancel()
+        guard (target == .browser || target == .application), rt.vmState == .running,
+              rt.desktopAppProjection.guest != nil else { return }
+        let request = DesktopFocusRequest()
+        desktopFocusRequest = request
+        Task { [weak self, weak rt] in
+            guard let self, let rt, selected === rt, visibleTab == target else { return }
+            defer {
+                request.cancel()
+                if desktopFocusRequest === request { desktopFocusRequest = nil }
+            }
+            let current: @Sendable () -> Bool = { request.isCurrent }
+            if target == .browser { try? await rt.desktopApps.activateBrowser(while: current) }
+            else { try? await rt.desktopApps.focusApp(while: current) }
+        }
+    }
+
+    private func followDesktopFocus(_ focus: DesktopGuest.Focus, in rt: AccountRuntime) {
+        guard desktopFocusRequest == nil, visibleTabs.contains(.application), sheet == nil, oauthPending != rt.id,
+              rt.lifecycleRefusal == nil, tab == .application || tab == .browser else { return }
+        let target: Tab
+        switch focus {
+        case .browser: target = .browser
+        case .app: target = .application
+        case .none: return
+        }
+        guard target != tab else { return }
+        programmaticFocus(rt)
+        setTab(target, byUser: false, focusGuest: false)
     }
 
     /// 视图 ⌘1–⌘3: needs a selected account and no open sheet; 浏览器 / 终端 also need an account that admits work.
     /// The tab actually on screen: an account operation pins the workspace to 概览.
-    nonisolated static func visibleTab(_ tab: Tab, lifecycleRefusal: String?) -> Tab {
-        lifecycleRefusal == nil ? tab : .overview
+    nonisolated static func visibleTab(_ tab: Tab, lifecycleRefusal: String?, tabs: [Tab] = Tab.standard) -> Tab {
+        lifecycleRefusal == nil && tabs.contains(tab) ? tab : .overview
     }
 
     nonisolated static func canSelectTab(_ tab: Tab, hasAccount: Bool, lifecycleRefusal: String?, sheetOpen: Bool) -> Bool {
@@ -604,6 +733,241 @@ final class AppModel: ObservableObject {
         guard let refusal = rt.lifecycleRefusal else { return true }
         showToast(refusal)
         return false
+    }
+
+    // MARK: desktop apps
+
+    func desktopPresentation(for rt: AccountRuntime) -> AccountDesktopApps.Presentation {
+        #if DEBUG
+        if let fixture = desktopPreview, fixture.account == rt.id { return fixture.presentation }
+        #endif
+        return rt.desktopApps.presentation
+    }
+
+    private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
+        let catalog = store.desktopCatalog
+        guard let index = catalog.index, Date() < index.expires, let disk = rt.config.baseDiskID,
+              let selection = try? catalog.artifacts.selection(index: index, baseDiskID: disk, hostVersion: ExtensionsCatalog.appVersion),
+              catalog.revocations?.contains(where: { $0.matches(id: selection.app.id, version: selection.app.version) }) == false
+        else { return nil }
+        return selection
+    }
+
+    func desktopRow(for rt: AccountRuntime) -> (name: String, spec: DesktopAppRowSpec)? {
+        #if DEBUG
+        if let fixture = desktopPreview, fixture.account == rt.id { return (DesktopAppUX.name, fixture.row) }
+        #endif
+        let catalog = store.desktopCatalog
+        let cached = catalog.library?.entries.first
+        let presentation = desktopPresentation(for: rt)
+        let projection = rt.desktopAppProjection
+        let installed = presentation.installed
+        let guest = projection.guest
+        let entry = guest?.entry
+        let recordUnreadable = presentation.recordUnreadable || entry?.install == .unknown
+        guard cached != nil || installed != nil || presentation.knownActiveVersion != nil ||
+              presentation.pending != nil || recordUnreadable
+        else { return nil }
+        let selection = desktopSelection(for: rt)
+        let active = presentation.knownActiveVersion != nil
+        let accountKey = ObjectIdentifier(rt)
+        let action = desktopActions[accountKey]
+        let version = installed?.version ?? presentation.knownActiveVersion
+        let update = version.flatMap(DebianVersion.init).flatMap { version in
+            selection.flatMap { DebianVersion($0.app.version) }.map { version < $0 }
+        } ?? false
+        let pending = presentation.pending
+        var facts = DesktopAppRowSpec.Facts()
+        facts.installed = installed != nil
+        facts.knownActive = active
+        facts.hasWindow = entry?.hasWindow == true
+        facts.canExit = presentation.canExit
+        facts.removing = cached?.state == .removing || pending == .uninstall
+        facts.work = action?.work
+        facts.failure = action?.failure
+        if facts.work == nil, facts.failure == nil, let space = desktopCapacity[accountKey] {
+            facts.failure = .space(space.requiredBytes)
+        }
+        if entry?.run == .stopping { facts.work = .exiting }
+        if facts.work == nil, entry?.run == .starting { facts.work = .opening }
+        if facts.failure == nil, entry?.code == .stopUnverified { facts.failure = .stopUnverified }
+        if facts.failure == nil, entry?.run == .failed { facts.failure = active ? .exit : .open }
+        if pending == .install || pending == .upgrade {
+            let upgrading = pending == .upgrade
+            if projection.job?.state == .failed || projection.job?.state == .unknown || entry?.install == .incomplete {
+                if facts.failure == nil { facts.failure = upgrading ? .upgrade : .install }
+            } else if presentation.hasControl {
+                facts.work = upgrading ? .upgrading : .installing
+            }
+        }
+        facts.libraryUnreadable = catalog.library == nil || catalog.revocations == nil
+        facts.recordUnreadable = recordUnreadable
+        facts.revoked = version.map { version in
+            catalog.lastVerifiedRevocations.contains { $0.matches(id: DesktopGuest.appID, version: version) }
+        } ?? false
+        if rt.operation?.kind == .exportBackup { facts.operation = "正在导出备份" }
+        else if rt.operation?.kind != .desktopApps { facts.operation = rt.lifecycleRefusal }
+        if rt.vmState == .stopping { facts.operation = "正在关机…" }
+        facts.restartRequired = projection.admission == .restartRequired
+        facts.memoryRequired = rt.config.memoryMiB < 6144 || projection.admission == .memoryRequired
+        if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
+        if NodeWizard.needsBinding(rt) { facts.network = "绑定代理后可用" }
+        else if rt.mode == .offline { facts.network = "联网后可用" }
+        else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
+        else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
+        if guest?.session == .legacy || presentation.legacy { facts.environment = "此账号环境暂不支持" }
+        else if guest?.session == .keyringUnavailable { facts.environment = "钥匙环不可用" }
+        else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
+            facts.environment = "应用暂不可用"
+        } else if guest?.resource == .insufficientMemory { facts.memoryRequired = true }
+        if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
+        else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
+                action?.work == nil { facts.waiting = "正在准备…" }
+        if selection == nil, !active {
+            if catalog.indexReadError == .expired || catalog.index.map({ Date() >= $0.expires }) == true {
+                facts.authorization = "应用列表已过期"
+            } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
+            else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
+            else if installed == nil { facts.authorization = "此账号环境暂不支持" }
+        }
+        facts.update = update
+        facts.stopped = rt.vmState == .stopped
+        facts.reinstall = desktopReinstallAccounts.contains(rt.id)
+        return (cached?.name ?? catalog.index?.apps.first?.name ?? DesktopAppUX.name, .derive(facts))
+    }
+
+    func requestDesktopOpen(_ rt: AccountRuntime) {
+        guard selected === rt, sheet == nil, dialog == nil, !isQuitting,
+              let row = desktopRow(for: rt) else { return }
+        switch row.spec.open {
+        case .disabled, .progress: break
+        case .current: openDesktop(rt, replacing: nil)
+        case .firstInstall, .chooseUpdate:
+            guard let selection = desktopSelection(for: rt) else { return }
+            let version = desktopPresentation(for: rt).installed?.version
+            let allowCurrent = version.map { version in
+                store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
+            } ?? false
+            dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
+                                        kind: row.spec.open, allowCurrent: allowCurrent))
+        }
+    }
+
+    func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
+        let rt = prompt.runtime
+        guard selected === rt, sheet == nil, !isQuitting,
+              desktopRow(for: rt)?.spec.open == prompt.kind else { return }
+        if install {
+            guard desktopSelection(for: rt) == prompt.selection else { showToast("应用列表已更新"); return }
+            openDesktop(rt, replacing: prompt.selection)
+        } else {
+            guard let version = desktopPresentation(for: rt).installed?.version,
+                  store.desktopCatalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == false
+            else { return }
+            openDesktop(rt, replacing: nil)
+        }
+    }
+
+    func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?) {
+        guard rt.lifecycleRefusal == nil else { return }
+        let key = ObjectIdentifier(rt)
+        guard desktopActions[key]?.work == nil else { return }
+        let wasInstalled = desktopPresentation(for: rt).installed != nil
+        let navigation = UUID()
+        desktopLaunchNavigation = navigation
+        desktopActions[key] = .init(work: .opening)
+        Task { [weak self, weak rt] in
+            guard let self, let rt else { return }
+            var packageFailure: DesktopAppRowSpec.Failure? = selection.map { _ in wasInstalled ? .upgrade : .install }
+            do {
+                if rt.vmState == .stopped {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        rt.start { continuation.resume(with: $0) }
+                    }
+                }
+                let vm = rt.readyVM
+                let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+                while rt.readyVM == vm, rt.vmState == .running, rt.lifecycleRefusal == nil,
+                      ContinuousClock.now < deadline {
+                    let projection = rt.desktopAppProjection
+                    if projection.admission == .available || projection.admission == .revoked ||
+                        projection.admission == .memoryRequired || projection.admission == .restartRequired ||
+                        rt.desktopApps.presentation.legacy || projection.guest?.session == .keyringUnavailable {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+                guard vm != nil, rt.readyVM == vm, rt.vmState == .running, rt.lifecycleRefusal == nil,
+                      desktopActions[key]?.work == .opening
+                else { throw DesktopGuest.Code.notAllowed }
+                if let selection {
+                    desktopActions[key] = .init(work: wasInstalled ? .upgrading : .installing)
+                    try await rt.desktopApps.install(selection)
+                    packageFailure = nil
+                    desktopCapacity[key] = nil
+                    desktopReinstallAccounts.remove(rt.id)
+                    desktopActions[key] = .init(work: .opening)
+                }
+                if rt.desktopAppProjection.installed?.hasWindow == true {
+                    do { try await rt.desktopApps.activateApp() }
+                    catch DesktopGuest.Code.noWindow { try await rt.desktopApps.open() }
+                } else { try await rt.desktopApps.open() }
+                guard desktopActions[key]?.work == .opening else { return }
+                desktopActions[key] = nil
+                if selected === rt, desktopLaunchNavigation == navigation, oauthPending != rt.id,
+                   visibleTabs.contains(.application) {
+                    programmaticFocus(rt)
+                    setTab(.application, byUser: false, focusGuest: false)
+                }
+            } catch {
+                guard desktopActions[key]?.work != .exiting else { return }
+                if let space = error as? DesktopArtifactStore.InsufficientSpace {
+                    desktopCapacity[key] = space
+                    desktopActions[key] = nil
+                    return
+                }
+                desktopActions[key] = .init(failure: packageFailure ?? .open)
+            }
+        }
+    }
+
+    func exitDesktop(_ rt: AccountRuntime) {
+        guard selected === rt, desktopRow(for: rt)?.spec.exit == .available else { return }
+        let key = ObjectIdentifier(rt)
+        desktopActions[key] = .init(work: .exiting)
+        Task { [weak self, weak rt] in
+            guard let self, let rt else { return }
+            do {
+                try await rt.desktopApps.exit()
+                desktopActions[key] = nil
+            } catch {
+                let unknown = (error as? DesktopGuest.Code) == .stopUnverified ||
+                    (error as? DesktopAppError) == .stopUnverified || !rt.desktopApps.presentation.hasControl
+                desktopActions[key] = .init(failure: unknown ? .stopUnverified : .exit)
+            }
+        }
+    }
+
+    func markDesktopReinstall(_ id: AccountID) {
+        desktopReinstallAccounts.insert(id)
+    }
+
+    func capacityWarning(for rt: AccountRuntime) -> DesktopArtifactStore.InsufficientSpace? {
+        desktopCapacity[ObjectIdentifier(rt)]
+    }
+
+    func recheckDesktopCapacity(_ rt: AccountRuntime, warning: DesktopArtifactStore.InsufficientSpace) async {
+        let key = ObjectIdentifier(rt)
+        while !Task.isCancelled, selected === rt, desktopCapacity[key] == warning {
+            do {
+                try await rt.desktopApps.recheckCapacity(warning)
+                guard !Task.isCancelled, desktopCapacity[key] == warning else { return }
+                desktopCapacity[key] = nil
+                return
+            } catch {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
     }
 
     func powerToggle(_ rt: AccountRuntime) {
@@ -756,6 +1120,9 @@ final class AppModel: ObservableObject {
             rt.finishOperation(owner)
             self.runtimes.removeAll { $0.id == rt.id }
             self.bag[rt.id] = nil
+            self.desktopActions[ObjectIdentifier(rt)] = nil
+            self.desktopCapacity[ObjectIdentifier(rt)] = nil
+            self.desktopReinstallAccounts.remove(rt.id)
             if self.selectedID == rt.id { self.selectedID = self.runtimes.first?.id }
             self.normalizeDefault()
             self.tab = .overview
@@ -766,6 +1133,7 @@ final class AppModel: ObservableObject {
 
     func reset(_ rt: AccountRuntime) {
         guard lifecycleAllowed(rt), baseAvailable, !baseSetup.isWorking else { return }
+        let hadDesktopApp = desktopPresentation(for: rt).installed != nil
         let reportFailure: (Error) -> Void = { [weak self] error in
             self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
         }
@@ -780,6 +1148,9 @@ final class AppModel: ObservableObject {
                     return
                 }
                 guard !self.isQuitting, rt.operation == owner else { return }
+                if hadDesktopApp { self.markDesktopReinstall(rt.id) }
+                self.desktopActions[ObjectIdentifier(rt)] = nil
+                self.desktopCapacity[ObjectIdentifier(rt)] = nil
                 self.tab = .overview
                 rt.start(owner: owner) { [weak self = self, weak rt = rt] result in
                     guard let rt, rt.operation == owner else { return }
@@ -966,7 +1337,17 @@ final class AppModel: ObservableObject {
                                 appActive: NSApp.isActive,
                                 windowKey: AppDelegate.shared?.window?.isKeyWindow ?? false,
                                 isSelectedAccount: selectedID == rt.id,
-                                browserVisible: tab == .browser)
+                                browserVisible: guestDisplayVisible(for: rt))
+    }
+
+    private func guestDisplayVisible(for rt: AccountRuntime) -> Bool {
+        if visibleTab == .browser {
+            if case .app = rt.desktopAppProjection.focus { return false }
+            return true
+        }
+        if visibleTab == .application, rt.desktopAppProjection.installed?.hasWindow == true,
+           case .app = rt.desktopAppProjection.focus { return true }
+        return false
     }
 
     /// Host → guest when the pasteboard changed since the last push. Completion always runs.
@@ -1035,7 +1416,7 @@ final class AppModel: ObservableObject {
     }
 
     private func clipboardTick() {
-        guard NSApp.isActive, tab == .browser, let rt = selected, rt.vmState == .running else { return }
+        guard NSApp.isActive, let rt = selected, rt.vmState == .running, guestDisplayVisible(for: rt) else { return }
         pushHostClipboard(to: rt, completion: nil)
     }
 
@@ -1129,7 +1510,7 @@ final class AppModel: ObservableObject {
     // MARK: IME bar (⌘⇧I)
 
     func toggleIME() {
-        guard tab == .browser, selected?.vmState == .running else { return }
+        guard visibleTab == .browser || visibleTab == .application, selected?.vmState == .running else { return }
         if imeVisible {
             closeIME()
         } else {
@@ -1139,7 +1520,7 @@ final class AppModel: ObservableObject {
 
     func closeIME() {
         imeVisible = false
-        if tab == .browser, let v = selected?.vmView {
+        if (visibleTab == .browser || visibleTab == .application), let v = selected?.vmView {
             v.window?.makeFirstResponder(v)
         }
     }
@@ -1148,7 +1529,8 @@ final class AppModel: ObservableObject {
         guard let rt = selected, rt.lifecycleRefusal == nil, !text.isEmpty else { return }
         imeVisible = false
         rt.guest.send(.pasteText(text)) { [weak self] r in
-            guard let self, self.selected === rt, self.tab == .browser, rt.lifecycleRefusal == nil else { return }
+            guard let self, self.selected === rt, self.visibleTab == .browser || self.visibleTab == .application,
+                  rt.lifecycleRefusal == nil else { return }
             if case .failure(let e) = r { self.showToast("输入失败：\(e)") }
             if let v = rt.vmView { v.window?.makeFirstResponder(v) }
         }
