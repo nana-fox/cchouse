@@ -146,6 +146,8 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public var baseVersion: String?
     /// Hash of the immutable source image recorded when this disk was cloned.
     public var baseDiskSHA256: String?
+    /// Signed runtime disk identity recorded when a new account disk is cloned.
+    public var baseDiskID: String?
     /// Assigned by the account store. Old configs start at generation zero.
     public var generation: UInt64 = 0
 
@@ -157,7 +159,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public init(id: AccountID, displayName: String, macAddress: String, cpus: Int, memoryMiB: Int,
                 network: NetworkMode = .fixedNode, proxy: Proxy?, lastProbe: Probe? = nil, sharedFolders: [SharedFolder] = [],
                 clipboardSync: Bool = true, samePath: Bool = false, createdAt: Date = Date(), machineIdB64: String,
-                baseVersion: String? = nil, baseDiskSHA256: String? = nil) {
+                baseVersion: String? = nil, baseDiskSHA256: String? = nil, baseDiskID: String? = nil) {
         self.id = id; self.displayName = displayName; self.macAddress = macAddress; self.cpus = cpus
         self.memoryMiB = memoryMiB; self.network = network; self.proxy = proxy; self.lastProbe = lastProbe
         self.sharedFolders = sharedFolders; self.clipboardSync = clipboardSync
@@ -165,6 +167,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         self.createdAt = createdAt; self.machineIdB64 = machineIdB64
         self.baseVersion = baseVersion
         self.baseDiskSHA256 = baseDiskSHA256
+        self.baseDiskID = baseDiskID
         self.sharedFolders = sharedFolders.map { $0.rooted(at: shareRoot) }
     }
 
@@ -173,7 +176,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         case network, proxy, lastProbe = "last_probe", sharedFolders = "shared_folders", clipboardSync = "clipboard_sync"
         case samePath = "same_path"
         case createdAt = "created_at", machineIdB64 = "machine_id_b64"
-        case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", generation
+        case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", baseDiskID = "base_disk_id", generation
     }
 
     public init(from decoder: Decoder) throws {
@@ -199,6 +202,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         // Unknown capability names (a newer app wrote them) are ignored, never fatal.
         baseVersion = try? c.decodeIfPresent(String.self, forKey: .baseVersion)
         baseDiskSHA256 = try? c.decodeIfPresent(String.self, forKey: .baseDiskSHA256)
+        baseDiskID = try? c.decodeIfPresent(String.self, forKey: .baseDiskID)
         generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
         let root = shareRoot
         sharedFolders = sharedFolders.map { $0.rooted(at: root) }
@@ -223,6 +227,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encode(machineIdB64, forKey: .machineIdB64)
         try c.encodeIfPresent(baseVersion, forKey: .baseVersion)
         try c.encodeIfPresent(baseDiskSHA256, forKey: .baseDiskSHA256)
+        try c.encodeIfPresent(baseDiskID, forKey: .baseDiskID)
         if generation != 0 { try c.encode(generation, forKey: .generation) }
     }
 

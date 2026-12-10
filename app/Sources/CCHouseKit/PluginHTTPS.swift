@@ -1,3 +1,4 @@
+import CCHCore
 import Foundation
 
 struct PluginHTTPS: Sendable {
@@ -34,7 +35,17 @@ struct PluginHTTPS: Sendable {
         _ = try await fetch(url: entry.url, limit: entry.size, file: file, offset: offset)
     }
 
-    private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int) async throws -> Data {
+    func desktop(url: URL, limit: Int, file: FileHandle? = nil, offset: Int = 0,
+                 deadline: ContinuousClock.Instant) async throws -> Data {
+        let duration = ContinuousClock.now.duration(to: deadline).components
+        let remaining = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+        guard remaining > 0 else { throw DesktopAppError.expired }
+        return try await fetch(url: url, limit: limit, file: file, offset: offset,
+                               desktop: true, timeout: remaining)
+    }
+
+    private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int,
+                       desktop: Bool = false, timeout: TimeInterval = 10 * 60) async throws -> Data {
         guard Self.validURL(url.absoluteString) != nil else { throw PluginStoreError.invalidDownload }
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -43,15 +54,17 @@ struct PluginHTTPS: Sendable {
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForResource = 10 * 60
+        config.timeoutIntervalForResource = timeout
+        if desktop { config.timeoutIntervalForRequest = timeout }
         if let testProtocol { config.protocolClasses = [testProtocol] }
 
         let transfer = TransferState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let delegate = Download(limit: limit, file: file, offset: offset, completion: continuation)
+                let delegate = Download(limit: limit, file: file, offset: offset, desktopURL: desktop ? url : nil,
+                                        completion: continuation)
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-                let task = session.dataTask(with: Download.request(url, offset: offset))
+                let task = session.dataTask(with: Download.request(url, offset: offset, desktop: desktop))
                 transfer.start(task)
             }
         } onCancel: {
@@ -84,6 +97,7 @@ struct PluginHTTPS: Sendable {
         private let limit: Int
         private let file: FileHandle?
         private let offset: Int
+        private let desktopURL: URL?
         private let completion: CheckedContinuation<Data, Error>
         private var received = 0
         private var hops = 0
@@ -91,17 +105,18 @@ struct PluginHTTPS: Sendable {
         private var bytes = Data()
         private var failure: Error?
 
-        init(limit: Int, file: FileHandle?, offset: Int, completion: CheckedContinuation<Data, Error>) {
+        init(limit: Int, file: FileHandle?, offset: Int, desktopURL: URL?, completion: CheckedContinuation<Data, Error>) {
             self.limit = limit
             self.file = file
             self.offset = offset
+            self.desktopURL = desktopURL
             self.completion = completion
         }
 
-        static func request(_ url: URL, offset: Int) -> URLRequest {
+        static func request(_ url: URL, offset: Int, desktop: Bool = false) -> URLRequest {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
             request.httpShouldHandleCookies = false
-            request.setValue("cchouse", forHTTPHeaderField: "User-Agent")
+            request.setValue(desktop ? "" : "cchouse", forHTTPHeaderField: "User-Agent")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
             return request
@@ -109,7 +124,7 @@ struct PluginHTTPS: Sendable {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            guard file != nil, hops < 3, let url = request.url, PluginHTTPS.validURL(url.absoluteString) != nil,
+            guard desktopURL == nil, file != nil, hops < 3, let url = request.url, PluginHTTPS.validURL(url.absoluteString) != nil,
                   let location = response.value(forHTTPHeaderField: "Location"),
                   let rawLocation = URLComponents(string: location),
                   rawLocation.string == location,
@@ -135,7 +150,8 @@ struct PluginHTTPS: Sendable {
             do {
                 guard failure == nil, let http = response as? HTTPURLResponse,
                       let url = http.url, PluginHTTPS.validURL(url.absoluteString) != nil,
-                      file != nil || url.absoluteString == PluginIndex.officialURL.absoluteString,
+                      desktopURL.map({ url.absoluteString == $0.absoluteString })
+                          ?? (file != nil || url.absoluteString == PluginIndex.officialURL.absoluteString),
                       (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
                 else { throw PluginStoreError.invalidDownload }
 

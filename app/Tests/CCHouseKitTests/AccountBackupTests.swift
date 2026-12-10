@@ -160,6 +160,11 @@ final class AccountBackupTests: XCTestCase {
         var resumeError: Error?
         var onResume: (() -> Void)?
         var pluginProofError: Error?
+        var desktopProofError: Error?
+        var desktopInvalidAtCheck: Int?
+        var desktopChecks = 0
+        var desktopFrozen = false
+        var desktopReleased = false
         var detachError: Error?
         var exportSteps: [String] = []
         var execHandler: ([String], URL?) async throws -> Int32 = { _, _ in 0 }
@@ -223,6 +228,27 @@ final class AccountBackupTests: XCTestCase {
             if let pluginProofError { throw pluginProofError }
         }
 
+        func freezeDesktopForExport(owner: AccountTxn.Permit) async throws {
+            XCTAssertEqual(currentPermit, owner)
+            XCTAssertNil(currentShareDir)
+            if let desktopProofError { throw desktopProofError }
+            desktopFrozen = true
+        }
+
+        func revalidateDesktopForExport(owner: AccountTxn.Permit) async throws {
+            XCTAssertEqual(currentPermit, owner)
+            XCTAssertTrue(desktopFrozen)
+            desktopChecks += 1
+            if desktopChecks == desktopInvalidAtCheck { throw AccountBackupCoordinator.BackupError.desktopNotQuiescent }
+        }
+
+        func releaseDesktopForExport(owner: AccountTxn.Permit) async throws {
+            XCTAssertEqual(currentPermit, owner)
+            XCTAssertNil(currentShareDir)
+            desktopFrozen = false
+            desktopReleased = true
+        }
+
         func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
             pauseLease
         }
@@ -235,6 +261,47 @@ final class AccountBackupTests: XCTestCase {
 
         func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
             try await execHandler(cmd, currentShareDir)
+        }
+    }
+
+    @MainActor
+    func testOnlineExportRequiresDesktopFreezeThroughArchivePublication() async throws {
+        let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture", tier: .light,
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("fixture.cchbackup")
+        for invalidation in [0, 1, 2, 3, 4] {
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.desktopProofError = invalidation == 0 ? AccountBackupCoordinator.BackupError.desktopNotQuiescent : nil
+            host.desktopInvalidAtCheck = invalidation
+            host.execHandler = { _, directory in
+                XCTAssertTrue(host.desktopFrozen)
+                XCTAssertEqual(host.desktopChecks, 1)
+                let directory = try XCTUnwrap(directory)
+                try Data("fixture".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+                return 0
+            }
+            if invalidation == 3 { try Data("existing".utf8).write(to: destination) }
+            do {
+                try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: "fixture passphrase",
+                                                                  includeProxySecret: false, destinationURL: destination)
+                XCTAssertEqual(invalidation, 4)
+                XCTAssertEqual(host.desktopChecks, 3)
+                XCTAssertEqual(try Data(contentsOf: destination).prefix(7), Data("CCHBK01".utf8))
+            } catch {
+                XCTAssertLessThan(invalidation, 4)
+                XCTAssertEqual(error as? AccountBackupCoordinator.BackupError, .desktopNotQuiescent)
+                if invalidation < 2 { XCTAssertFalse(host.attachedShares.contains { $0.url != nil }) }
+                if invalidation == 3 {
+                    XCTAssertEqual(try Data(contentsOf: destination), Data("existing".utf8))
+                } else {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+                }
+            }
+            XCTAssertTrue(host.desktopReleased)
+            XCTAssertNil(host.currentPermit)
+            XCTAssertNil(host.currentShareDir)
+            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path)
+                .contains { $0.hasPrefix(".cch-backup-") })
         }
     }
 

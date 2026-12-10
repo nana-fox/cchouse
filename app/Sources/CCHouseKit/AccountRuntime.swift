@@ -195,16 +195,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var config: AccountConfig {
         didSet {
             publishHostRevocation()
+            if oldValue.memoryMiB != config.memoryMiB || oldValue.network != config.network || oldValue.proxy != config.proxy {
+                desktopApps.permissionChanged()
+            }
             if !clipboardSyncEnabled { onImagePasteRevoked?() }
         }
     }
     @Published private(set) var vmState: VMState = .stopped {
         didSet {
             publishHostRevocation()
-            if oldValue != vmState { plugins.configurationChanged() }
+            if oldValue != vmState {
+                plugins.configurationChanged()
+                desktopApps.permissionChanged()
+            }
         }
     }
-    @Published private(set) var netConnected = false
+    @Published private(set) var netConnected = false {
+        didSet { if netConnected != oldValue { desktopApps.permissionChanged() } }
+    }
     @Published private(set) var retryCount = 0
     @Published private(set) var reconnecting = false
     @Published var bootText: String?
@@ -249,7 +257,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published private(set) var claudeStatusError: String?
     /// The network mode the live VM was built with (nil while stopped). Differs from `config.network`
     /// only between saving a host_direct → fixed_node upgrade and the restart.
-    @Published private(set) var bootedMode: NetworkMode? { didSet { publishHostRevocation() } }
+    @Published private(set) var bootedMode: NetworkMode? {
+        didSet {
+            publishHostRevocation()
+            if oldValue != bootedMode { desktopApps.permissionChanged() }
+        }
+    }
 
     /// Whether this guestd accepts `scroll` (uinput hi-res wheel); `.fallback` maps to wheel lines.
     enum ScrollSupport { case unknown, uinput, fallback }
@@ -324,6 +337,23 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     var pluginAdmissionClosed: Bool { admissionClosed }
     var pluginNetworkPaused: Bool { pendingHostPath != nil || holdForUser || reconnectBackoff.attempts > 0 }
     lazy var plugins = AccountPlugins(runtime: self, gate: netGate)
+    lazy var desktopApps = AccountDesktopApps(runtime: self)
+    @Published var desktopAppProjection = DesktopAppProjection()
+    private var desktopMaintenance = false
+
+    var desktopNetworkReady: Bool {
+        guard vmState == .running, !admissionClosed, !desktopMaintenance,
+              activeBootNetworkOverride == nil, !pluginNetworkPaused else { return false }
+        return (mode == .hostDirect && bootedMode == .hostDirect) ||
+            (mode == .fixedNode && bootedMode == .fixedNode && netConnected && config.proxy?.isPendingBinding == false)
+    }
+
+    func desktopNetworkTicket() -> @Sendable () -> Bool {
+        if bootedMode == .hostDirect { return { true } }
+        let gate = netGate
+        let generation = armedGeneration
+        return { generation.map(gate.forwardingIsCurrent) == true }
+    }
     let guest: GuestChannel
     lazy var terminal = TerminalSession(runtime: self)
 
@@ -345,6 +375,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.restorePending = store.isRestorePending(config.id)
         self.restoredFolderNames = store.restoredFolderNames(config.id)
         super.init()
+        store.desktopCatalog.attach(self)
     }
 
     func refreshRestoreMarkers() {
@@ -363,11 +394,19 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self.plugins.receive(e)
             self.onGuestEvent?(self, e)
         }
+        guest.onDesktopEvent = { [weak self] event in
+            guard let self, self.acceptsReadyVM(readyVM) else { return }
+            self.desktopApps.receive(event)
+        }
         guest.onDisconnected = { [weak self] in
             // The IBus bridge state belonged to that connection: back to HID until the next guestd reports.
             guard let self, self.acceptsReadyVM(readyVM) else { return }
             self.pingEpoch = UUID()
             self.plugins.disconnected()
+            self.desktopApps.disconnected()
+            if self.operation?.kind == .exportBackup, self.activeBootNetworkOverride == nil {
+                self.cancelActiveOperation()
+            }
             self.shareFence.disconnected()
             self.applyIMEState(.inactive)
         }
@@ -403,6 +442,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard acceptsReadyVM(instance) else { return }
         guestBuild = body["build"]?.string
         plugins.receivePing(body)
+        desktopApps.receivePing(body, vm: instance)
         let peer = ShareFenceCoordinator.Peer(body)
         if let prior = lastGuestdBootID, peer.bootID != prior {
             onExternalSessionsRevoked?()
@@ -502,8 +542,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                owner: OperationPermit? = nil, bootNetworkOverride: NetworkMode? = nil,
+               desktopMaintenance: Bool = false,
                completion: ((Result<Void, Error>) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
+        if desktopMaintenance, owner?.kind != .desktopApps || owner != operation || bootNetworkOverride != .offline {
+            completion?(.failure(DesktopAppError.busy))
+            return
+        }
         if preparationBlocksStart() {
             completion?(.failure(RuntimeError("正在准备运行环境，请等待完成")))
             return
@@ -553,20 +598,40 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             // fixed_node and offline: the paused gateway is the only NIC (offline simply never arms it).
             let instance = UUID()
             let revocation = hostRevocation
-            let gw: Gateway? = mode == .hostDirect ? nil : try Gateway(callbackQueue: gatewayQueue) { [weak self] state, epoch in
+            let gw: Gateway? = mode == .hostDirect || desktopMaintenance ? nil : try Gateway(callbackQueue: gatewayQueue) { [weak self] state, epoch in
                 if state == .pausedDisconnected { revocation.gatewayPaused(vm: instance, epoch: epoch) }
                 DispatchQueue.main.async { [weak self] in self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
+            }
+            let directory = paths.accountDir(id)
+            let media = try? DesktopDiskIdentity(disk: paths.disk(id))
+            var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
+            var desktopPermit: OperationPermit?
+            if !desktopMaintenance, bootNetworkOverride == nil, config.baseDiskID.map(PluginRules.validDigest) == true,
+               VMFactory.attachesDesktop(config: config, mode: mode), let media,
+               (try? DesktopArtifactStore.prepareShare(in: paths)) != nil {
+                desktopPermit = owner ?? store.reserve(.desktopApps, for: id)
+                if desktopPermit != nil {
+                    registration = try? DesktopAppRegistration.admitDevice(in: directory, root: paths.root, disk: media)
+                }
+            }
+            defer {
+                if let desktopPermit, desktopPermit != owner { store.release(desktopPermit) }
             }
             let built = try VMFactory.make(.init(config: config, paths: paths, network: mode, gatewayFD: gw?.guestFD,
                                                  displayPixels: displayPixels ?? DisplayMetrics.initialPixels(screen: vmView?.window?.screen),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
-                                                 guestBinDir: guestBinDir))
+                                                 guestBinDir: guestBinDir,
+                                                 desktopDeviceAuthorized: desktopPermit != nil && registration?.neverAdmitted == false,
+                                                 desktopMaintenance: desktopMaintenance))
             noteFolderRejections(built.rejected)
             folderPins = built.namedPins
             let machine = VZVirtualMachine(configuration: built.config)
             machine.delegate = self
             gateway = gw
             vm = machine
+            self.desktopMaintenance = desktopMaintenance
+            desktopApps.beginVM(instance, disk: built.desktopDisk == media ? media : nil, registration: registration,
+                                share: built.desktopShareRoot, metadata: built.desktopMetadata, memoryMiB: built.desktopMemoryMiB)
             let readyVM = beginStartAttempt(instance: instance, mode: mode, bootLabel: bootLabel,
                                             networkOverride: bootNetworkOverride, pluginShare: built.pluginShareRoot,
                                             pluginStoreUnavailable: built.pluginDeviceUnavailableReason != nil,
@@ -584,7 +649,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     guard let self else { return }
                     let timeout: GuestStartupTimeout = owner?.kind == .bind ? .boundFixedNode : .ordinary
                     self.didStartMachine(for: readyVM, timeout: timeout) {
-                        self.recheckMountedFolders() // VZ has opened the paths now: confirm they were still ours
+                        if !desktopMaintenance { self.recheckMountedFolders() }
                         self.guest.attach(to: machine)
                         self.startTimers()
                     }
@@ -693,6 +758,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func closeAdmission() {
         admissionClosed = true
         plugins.configurationChanged()
+        desktopApps.permissionChanged()
         onExternalSessionsRevoked?()
         cancelActiveOperation()
         if let operation { finishOperation(operation) }
@@ -703,6 +769,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         terminal.close()
         applyIMEState(.inactive)
         vmView?.setGuestMachine(nil)
+    }
+
+    func startDesktopMaintenance(owner: OperationPermit) async throws {
+        try requireStopped(owner)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            start(bootText: "正在离线卸载桌面应用…", owner: owner, bootNetworkOverride: .offline,
+                  desktopMaintenance: true) { continuation.resume(with: $0) }
+        }
     }
 
     func registerOperationCancel(_ cancel: (() -> Void)?) {
@@ -722,8 +796,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard let permit = store.reserve(kind, for: id) else { return nil }
         operation = permit
         plugins.permissionChanged()
+        desktopApps.permissionChanged()
         // A live gateway binding changes network admission only. NAT must stop below.
-        if kind != .bind || vmState != .running || bootedMode == .hostDirect {
+        if kind != .desktopApps && (kind != .bind || vmState != .running || bootedMode == .hostDirect) {
             onExternalSessionsRevoked?()
         }
         return permit
@@ -759,6 +834,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         store.release(permit)
         operation = nil
         plugins.permissionChanged()
+        desktopApps.permissionChanged()
     }
 
     func requireStopped(_ permit: OperationPermit) throws {
@@ -835,6 +911,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func teardown(error: String?) {
         plugins.proxy.closeAll()
         plugins.disconnected()
+        desktopApps.endVM()
+        desktopMaintenance = false
         onExternalSessionsRevoked?()
         shareFence.stopped()
         lastGuestdBootID = nil
@@ -1531,6 +1609,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws {
+        if dir != nil, !readOnly, let operation, operation.kind == .exportBackup,
+           activeBootNetworkOverride == nil, !desktopApps.backupProofStillBound(operation) {
+            throw DesktopAppError.stopUnverified
+        }
         transferShare = dir.map { ($0, readOnly) }
         guard vmState == .running else {
             if dir == nil { return }
@@ -1546,6 +1628,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard vmState == .running, let dev = vm?.directorySharingDevices.lazy.compactMap({ $0 as? VZVirtioFileSystemDevice })
             .first(where: { $0.tag == VMFactory.shareTag }) else { return nil }
         if replace {
+            if transferShare?.readOnly == false, let operation, operation.kind == .exportBackup,
+               activeBootNetworkOverride == nil, !desktopApps.backupProofStillBound(operation) { return nil }
             let extra = transferShare.map {
                 [AccountBackupCoordinator.transferShareName: VZSharedDirectory(url: $0.url, readOnly: $0.readOnly)]
             } ?? [:]

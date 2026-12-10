@@ -147,12 +147,14 @@ final class GuestChannel {
     private var splitter = LineSplitter()
     private var nextID = 1
     private var pending: [String: (Result<Body, Error>) -> Void] = [:]
+    private var desktopResponses: [String: DesktopGuest.Request] = [:]
     private weak var vm: VZVirtualMachine?
     private var attachment = UUID()
     private var closed = false
     private(set) var interactionsAllowed = true
 
     var onEvent: ((GuestProtocol.Event) -> Void)?
+    var onDesktopEvent: ((DesktopGuest.Event) -> Void)?
     var onConnected: (() -> Void)?
     /// A live connection went away (guestd EOF, reconnect, close): whatever it reported is stale now.
     var onDisconnected: (() -> Void)?
@@ -174,6 +176,35 @@ final class GuestChannel {
         }
 
         var description: String { message }
+    }
+
+    enum DesktopRequestFailure: Error, Equatable {
+        case notSent
+        case rejected(DesktopGuest.Code)
+    }
+
+    /// Once the serial writer has admitted the frame, a missing response is ambiguous.
+    /// A timeout can still cancel a queued frame, before reporting it as not sent.
+    private final class DesktopDelivery: @unchecked Sendable {
+        private enum State { case queued, committed, cancelled }
+        private let lock = NSLock()
+        private var state = State.queued
+
+        func commit() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .committed
+                return true
+            }
+        }
+
+        func cancelBeforeCommit() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .cancelled
+                return true
+            }
+        }
     }
 
     /// Starts (re)connecting; called on main once the VM is running.
@@ -233,11 +264,21 @@ final class GuestChannel {
     func handle(_ line: Data) {
         switch GuestProtocol.decode(line: line) {
         case .response(let id, let ok, let body)?:
+            if let request = desktopResponses[id] {
+                guard GuestProtocol.desktopLineIsStrict(line) else { return }
+                if !ok {
+                    guard let code = try? request.failure(body) else { return }
+                    pending.removeValue(forKey: id)?(.failure(code))
+                    return
+                }
+            }
             guard let cb = pending.removeValue(forKey: id) else { return }
             cb(ok ? .success(body) : .failure(GuestError(message: body["error"]?.string ?? "guest error",
                                                          code: body["code"]?.string)))
         case .event(let e)?:
             onEvent?(e)
+        case .desktopEvent(let event)?:
+            onDesktopEvent?(event)
         case nil:
             break
         }
@@ -267,6 +308,15 @@ final class GuestChannel {
         dropConnection()
     }
 
+    /// Drop any unacknowledged desktop policy with its connection. A new peer starts
+    /// closed and must complete its own handshake before application requests resume.
+    func reconnect() {
+        guard !closed, vm != nil else { return }
+        attachment = UUID()
+        dropConnection()
+        dial(for: attachment)
+    }
+
     func setInteractionsAllowed(_ allowed: Bool) {
         if !allowed { writer?.cancelQueuedInteractions() }
         interactionsAllowed = allowed
@@ -288,6 +338,7 @@ final class GuestChannel {
         if let problem = req.validate() { cb(.failure(GuestError(message: problem))); return }
         let interaction: Bool
         switch req {
+        case .desktop(let request): interaction = request.interaction
         case .clipboardSet, .pasteText, .openURL, .scroll, .imePreedit, .imeCommit, .imeReset,
              .clipboardImageBegin, .clipboardImageChunk, .clipboardImageCommit:
             interaction = true
@@ -304,7 +355,15 @@ final class GuestChannel {
         guard let line = try? req.line(id: id) else { cb(.failure(GuestError(message: "encode"))); return }
         // Last line of defense: never hand guestd a line it would drop (vsock 1024 NDJSON limit).
         guard line.count <= GuestProtocol.maxLine else { cb(.failure(GuestError(message: "请求编码后过大，未发送"))); return }
-        pending[id] = cb
+        if case .desktop(let request) = req {
+            desktopResponses[id] = request
+            pending[id] = { [weak self] result in
+                self?.desktopResponses.removeValue(forKey: id)
+                cb(result)
+            }
+        } else {
+            pending[id] = cb
+        }
         let gen = w.generation
         w.write(line, interaction: interaction, admit: admit) { [weak self] in
             DispatchQueue.main.async { [weak self] in
@@ -323,5 +382,29 @@ final class GuestChannel {
                 continuation.resume(with: result)
             }
         }
+    }
+
+    func desktop(_ request: DesktopGuest.Request, timeout: TimeInterval = 10,
+                 admit: (@Sendable () -> Bool)? = nil) async throws -> DesktopGuest.Reply {
+        let delivery = DesktopDelivery()
+        let body: Body = try await withCheckedThrowingContinuation { continuation in
+            send(.desktop(request), timeout: timeout, admit: {
+                admit?() != false && delivery.commit()
+            }) { result in
+                switch result {
+                case .success(let body):
+                    continuation.resume(returning: body)
+                case .failure(let code as DesktopGuest.Code):
+                    continuation.resume(throwing: DesktopRequestFailure.rejected(code))
+                case .failure(let error):
+                    if delivery.cancelBeforeCommit() {
+                        continuation.resume(throwing: DesktopRequestFailure.notSent)
+                    } else {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+        return try request.reply(body)
     }
 }

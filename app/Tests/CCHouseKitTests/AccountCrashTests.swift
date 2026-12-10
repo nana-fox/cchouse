@@ -319,6 +319,7 @@ final class AccountCrashTests: XCTestCase {
         if resetCommitted {
             before.baseVersion = newVersion
             before.baseDiskSHA256 = digest(Data(("disk-" + newVersion).utf8))
+            before.baseDiskID = digest(Data(newVersion.utf8))
             before.generation += 1
         }
 
@@ -376,6 +377,17 @@ final class AccountCrashTests: XCTestCase {
         if let original = expected.config { try requireEqual(config, original, "I2 expected phase configuration") }
         try requireEqual(config.baseVersion, expected.version, "I2 expected disk generation")
         try requireEqual(config.baseDiskSHA256, digest(Data(("disk-" + expected.version).utf8)), "I2 base disk digest")
+        try requireEqual(config.baseDiskID, digest(Data(expected.version.utf8)), "I2 desktop base identity")
+        let desktop = try DesktopAppRegistration.read(in: account)
+        try require(desktop?.neverAdmitted == true, "I2 untouched desktop admission")
+        // Replay fixtures hard-link the media to preserve its identity across process deaths.
+        // Runtime will refuse an app lease on such media, but registration must name this inode.
+        var desktopDisk = stat()
+        try require(lstat(store.paths.disk(id).path, &desktopDisk) == 0, "I2 stat desktop disk")
+        try requireEqual(desktop?.disk.device, desktopDisk.st_dev, "I2 desktop disk device")
+        try requireEqual(desktop?.disk.inode, desktopDisk.st_ino, "I2 desktop disk inode")
+        try requireEqual(desktop?.disk.birthSeconds, Int64(desktopDisk.st_birthtimespec.tv_sec), "I2 desktop disk birth time")
+        try requireEqual(desktop?.disk.birthNanoseconds, desktopDisk.st_birthtimespec.tv_nsec, "I2 desktop disk birth time ns")
         try requireEqual(try Data(contentsOf: store.paths.disk(id)), Data(("disk-" + expected.version).utf8), "I2 disk bytes")
         if expected.hasEFI {
             try requireEqual(try Data(contentsOf: store.paths.efi(id)), Data(("efi-" + expected.version).utf8), "I2 EFI bytes")

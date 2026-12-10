@@ -66,6 +66,10 @@ public final class NetGate: @unchecked Sendable {
     public var current: Int { lock.withLock { generation } }
     public var acceptsTraffic: Bool { lock.withLock { isOpen } }
 
+    public func forwardingIsCurrent(_ expected: Int) -> Bool {
+        lock.withLock { isOpen && publicationAllowed && generation == expected }
+    }
+
     public func admit(_ generation: Int) throws {
         try lock.withLock {
             guard isOpen, generation == self.generation else { throw Revoked(generation: generation) }

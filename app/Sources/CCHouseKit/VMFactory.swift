@@ -7,6 +7,8 @@ enum VMFactory {
     static let shareTag = "cchshare"
     static let claudeCacheTag = "cchclaude"
     static let pluginTag = "cchplugins"
+    static let desktopTag = "cchapps"
+    static let desktopMetadataTag = "cchappmeta"
     /// Read-only, empty virtiofs share present *only* in `host_direct`: the guest image's
     /// `cch-netmode` unit sees this tag and switches the NIC from the static gateway address to DHCP.
     static let natMarkerTag = "cchnat"
@@ -23,6 +25,8 @@ enum VMFactory {
         var displayPixels: CGSize
         var consoleLog: URL
         var guestBinDir: URL? = nil
+        var desktopDeviceAuthorized = false
+        var desktopMaintenance = false
     }
 
     struct IsolationError: Error, CustomStringConvertible {
@@ -43,6 +47,10 @@ enum VMFactory {
         var namedPins: [String: PinnedFolder]
         var pluginShareRoot: PluginArtifactStore.ShareRoot?
         var pluginDeviceUnavailableReason: PluginDeviceUnavailableReason?
+        var desktopShareRoot: DesktopArtifactStore.ShareRoot?
+        var desktopMetadata: DesktopAppMetadataShare?
+        var desktopDisk: DesktopDiskIdentity?
+        var desktopMemoryMiB: UInt64 { config.memorySize / (1024 * 1024) }
         var pluginDeviceAttached: Bool { pluginShareRoot != nil }
 
         @discardableResult
@@ -54,6 +62,20 @@ enum VMFactory {
             pluginShareRoot = nil
             pluginDeviceUnavailableReason = .storeUnavailable
             VMFactory.logPluginStoreUnavailable()
+            return true
+        }
+
+        @discardableResult
+        mutating func dropDesktopShareIfMoved(in paths: CCHPaths, disk: URL) -> Bool {
+            guard let root = desktopShareRoot,
+                  !root.isStillInPlace(in: paths) || desktopMetadata?.isStillInPlace() != true ||
+                    (try? DesktopDiskIdentity(disk: disk)) != desktopDisk else { return false }
+            config.directorySharingDevices.removeAll {
+                guard let tag = ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag else { return false }
+                return tag == VMFactory.desktopTag || tag == VMFactory.desktopMetadataTag
+            }
+            desktopShareRoot = nil
+            desktopMetadata = nil
             return true
         }
     }
@@ -72,15 +94,20 @@ enum VMFactory {
 
     static func make(_ i: Inputs) throws -> Built {
         var built = try buildConfiguration(i)
+        let disk = i.paths.disk(i.config.id)
         built.dropPluginShareIfMoved(in: i.paths)
+        built.dropDesktopShareIfMoved(in: i.paths, disk: disk)
         do {
             try built.config.validate()
         } catch {
-            guard built.dropPluginShareIfMoved(in: i.paths) else { throw error }
+            let pluginMoved = built.dropPluginShareIfMoved(in: i.paths)
+            let desktopMoved = built.dropDesktopShareIfMoved(in: i.paths, disk: disk)
+            guard pluginMoved || desktopMoved else { throw error }
             try built.config.validate()
         }
         built.dropPluginShareIfMoved(in: i.paths)
-        try assertIsolation(built.config, mode: i.network)
+        built.dropDesktopShareIfMoved(in: i.paths, disk: disk)
+        try assertIsolation(built.config, mode: i.network, desktopMaintenance: i.desktopMaintenance)
         return built
     }
 
@@ -97,6 +124,7 @@ enum VMFactory {
         }
         try requireRegularFile(diskURL, label: "的系统盘")
         try requireRegularFile(efiURL, label: "的 EFI 文件")
+        let desktopDisk = try? DesktopDiskIdentity(disk: diskURL)
 
         let c = VZVirtualMachineConfiguration()
         c.cpuCount = max(VZVirtualMachineConfiguration.minimumAllowedCPUCount,
@@ -122,16 +150,23 @@ enum VMFactory {
         // Network: exactly one NIC. fixed_node / offline: bound to the gateway socketpair — no NAT, no
         // bridge, no fallback. host_direct (explicit user choice, 未隔离 IP): one VZNAT NIC, nothing else.
         let nic = VZVirtioNetworkDeviceConfiguration()
-        switch (i.network, i.gatewayFD) {
-        case (.fixedNode, let fd?), (.offline, let fd?):
-            nic.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
-        case (.hostDirect, nil):
-            nic.attachment = VZNATNetworkDeviceAttachment()
-        default:
-            throw IsolationError(description: "网络隔离校验失败：\(i.network.rawValue) 模式网卡参数不匹配")
+        if i.desktopMaintenance {
+            guard i.network == .offline, i.gatewayFD == nil else {
+                throw IsolationError(description: "桌面应用维护环境不得附加网卡")
+            }
+            c.networkDevices = []
+        } else {
+            switch (i.network, i.gatewayFD) {
+            case (.fixedNode, let fd?), (.offline, let fd?):
+                nic.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
+            case (.hostDirect, nil):
+                nic.attachment = VZNATNetworkDeviceAttachment()
+            default:
+                throw IsolationError(description: "网络隔离校验失败：\(i.network.rawValue) 模式网卡参数不匹配")
+            }
+            if let mac = VZMACAddress(string: i.config.macAddress) { nic.macAddress = mac }
+            c.networkDevices = [nic]
         }
-        if let mac = VZMACAddress(string: i.config.macAddress) { nic.macAddress = mac }
-        c.networkDevices = [nic]
 
         let gpu = VZVirtioGraphicsDeviceConfiguration()
         gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: Int(i.displayPixels.width),
@@ -146,12 +181,14 @@ enum VMFactory {
 
         // Shared project folders: one virtiofs tag, one directory per folder under /mnt/share.
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: shareTag)
-        let folders = share(for: i.config.sharedFolders, dataRoot: i.paths.root.path)
+        let folders = share(for: i.desktopMaintenance ? [] : i.config.sharedFolders, dataRoot: i.paths.root.path)
         fs.share = folders.share
-        try ClaudeCacheStorage.prepareShare(in: i.paths)
-        let claude = VZVirtioFileSystemDeviceConfiguration(tag: claudeCacheTag)
-        claude.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: i.paths.claudeCacheDir, readOnly: true))
-        c.directorySharingDevices = [fs, claude]
+        if !i.desktopMaintenance {
+            try ClaudeCacheStorage.prepareShare(in: i.paths)
+            let claude = VZVirtioFileSystemDeviceConfiguration(tag: claudeCacheTag)
+            claude.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: i.paths.claudeCacheDir, readOnly: true))
+            c.directorySharingDevices = [fs, claude]
+        }
         if let guestBinDir = i.guestBinDir {
             let guestBin = VZVirtioFileSystemDeviceConfiguration(tag: "cchbin")
             guestBin.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: guestBinDir, readOnly: true))
@@ -159,7 +196,8 @@ enum VMFactory {
         }
         var pluginRoot: PluginArtifactStore.ShareRoot?
         var pluginDeviceUnavailableReason: PluginDeviceUnavailableReason?
-        if i.config.network == .fixedNode, i.network == .fixedNode, i.config.proxy?.isPendingBinding == false {
+        if !i.desktopMaintenance, i.config.network == .fixedNode, i.network == .fixedNode,
+           i.config.proxy?.isPendingBinding == false {
             do {
                 let root = try PluginArtifactStore.prepareShare(in: i.paths)
                 let plugins = VZVirtioFileSystemDeviceConfiguration(tag: pluginTag)
@@ -171,6 +209,22 @@ enum VMFactory {
                 pluginDeviceUnavailableReason = .storeUnavailable
                 logPluginStoreUnavailable()
             }
+        }
+        var desktopShare: DesktopArtifactStore.ShareRoot?
+        var desktopMetadata: DesktopAppMetadataShare?
+        if i.desktopDeviceAuthorized, !i.desktopMaintenance, desktopDisk != nil,
+           attachesDesktop(config: i.config, mode: i.network),
+           let diskID = i.config.baseDiskID,
+           let root = try? DesktopArtifactStore.prepareShare(in: i.paths),
+           let metadata = try? DesktopAppMetadataShare(paths: i.paths, diskID: diskID), metadata.isStillInPlace() {
+            let desktop = VZVirtioFileSystemDeviceConfiguration(tag: desktopTag)
+            desktop.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: root.url, readOnly: true))
+            c.directorySharingDevices.append(desktop)
+            let meta = VZVirtioFileSystemDeviceConfiguration(tag: desktopMetadataTag)
+            meta.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: metadata.url, readOnly: true))
+            c.directorySharingDevices.append(meta)
+            desktopShare = root
+            desktopMetadata = metadata
         }
         if i.network == .hostDirect {
             let marker = i.paths.accountDir(id).appendingPathComponent(natMarkerDirectoryName, isDirectory: true)
@@ -191,20 +245,32 @@ enum VMFactory {
         // Deliberately no SPICE agent / clipboard port (M0: SPICE always syncs the system pasteboard).
 
         return Built(config: c, rejected: folders.rejected, namedPins: folders.namedPins,
-                     pluginShareRoot: pluginRoot, pluginDeviceUnavailableReason: pluginDeviceUnavailableReason)
+                     pluginShareRoot: pluginRoot, pluginDeviceUnavailableReason: pluginDeviceUnavailableReason,
+                     desktopShareRoot: desktopShare, desktopMetadata: desktopMetadata, desktopDisk: desktopDisk)
+    }
+
+    static func attachesDesktop(config: AccountConfig, mode: NetworkMode) -> Bool {
+        guard config.network == mode else { return false }
+        return mode == .hostDirect || (mode == .fixedNode && config.proxy?.isPendingBinding == false)
     }
 
     /// Defense in depth: exactly one NIC, no console devices. `fixed_node` / `offline` must have the
     /// gateway file-handle NIC and no NAT anywhere; only the explicit `host_direct` branch may carry one
     /// VZNAT NIC.
-    static func assertIsolation(_ c: VZVirtualMachineConfiguration, mode: NetworkMode = .fixedNode) throws {
+    static func assertIsolation(_ c: VZVirtualMachineConfiguration, mode: NetworkMode = .fixedNode,
+                                desktopMaintenance: Bool = false) throws {
         let nics = c.networkDevices.map(\.attachment)
         let ok: Bool
-        switch mode {
-        case .fixedNode, .offline:
+        switch (mode, desktopMaintenance) {
+        case (.offline, true):
+            let tags = c.directorySharingDevices.compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }
+            ok = nics.isEmpty && tags.allSatisfy { $0 == "cchbin" }
+        case (_, true):
+            ok = false
+        case (.fixedNode, false), (.offline, false):
             ok = nics.count == 1 && nics[0] is VZFileHandleNetworkDeviceAttachment && !nics.contains { $0 is VZNATNetworkDeviceAttachment }
                 && !c.directorySharingDevices.contains { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == natMarkerTag }
-        case .hostDirect:
+        case (.hostDirect, false):
             ok = nics.count == 1 && nics[0] is VZNATNetworkDeviceAttachment
         }
         guard ok, c.consoleDevices.isEmpty else {

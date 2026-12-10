@@ -21,7 +21,7 @@ final class PluginDirectory {
         return try openRoot(URL(fileURLWithPath: canonical, isDirectory: true), prepare: false)
     }
 
-    static func openRoot(_ url: URL, prepare: Bool) throws -> PluginDirectory? {
+    static func openRoot(_ url: URL, prepare: Bool, verifyOwners: Bool = false) throws -> PluginDirectory? {
         guard url.isFileURL, url.path.hasPrefix("/") else { throw PluginStoreError.storeUnavailable }
         func walk() throws -> PluginDirectory? {
             let fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -43,6 +43,12 @@ final class PluginDirectory {
             }
             for component in components {
                 guard let next = try directory.openDirectory(component) else { return nil }
+                if verifyOwners {
+                    let info = try PluginFiles.stat(next.fd)
+                    let systemSticky = info.st_uid == 0 && info.st_mode & S_ISVTX != 0
+                    guard (info.st_uid == 0 || info.st_uid == geteuid()),
+                          systemSticky || info.st_mode & 0o022 == 0 else { throw PluginStoreError.storeUnavailable }
+                }
                 directory = next
             }
             return directory

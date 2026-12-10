@@ -54,6 +54,12 @@ public struct CCHPaths: Sendable, Equatable {
     public var downloadsSHA256Dir: URL { downloadsDir.appendingPathComponent("sha256", isDirectory: true) }
     public var downloadsPartDir: URL { downloadsDir.appendingPathComponent("part", isDirectory: true) }
     public var guestBinDir: URL { root.appendingPathComponent("guest-bin", isDirectory: true) }
+    public var appsDir: URL { root.appendingPathComponent("apps", isDirectory: true) }
+    public var appSHA256Dir: URL { appsDir.appendingPathComponent("sha256", isDirectory: true) }
+    public var appPartDir: URL { appsDir.appendingPathComponent("part", isDirectory: true) }
+    public var appIndexFile: URL { appsDir.appendingPathComponent("index.json") }
+    public var appIndexStateFile: URL { appsDir.appendingPathComponent("index-state.json") }
+    public var appLibraryFile: URL { appsDir.appendingPathComponent("library.json") }
     public var pluginsDir: URL { root.appendingPathComponent("plugins", isDirectory: true) }
     public var pluginSHA256Dir: URL { pluginsDir.appendingPathComponent("sha256", isDirectory: true) }
     public var pluginPartDir: URL { pluginsDir.appendingPathComponent("part", isDirectory: true) }
@@ -87,6 +93,10 @@ public struct CCHPaths: Sendable, Equatable {
     public func accountDir(_ id: AccountID) -> URL { accountsDir.appendingPathComponent(id.rawValue, isDirectory: true) }
     public func configFile(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("config.json") }
     public func accountPluginsFile(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("plugins.json") }
+    public static let accountDesktopAppsName = "desktop-apps.json"
+    public func accountDesktopAppsFile(_ id: AccountID) -> URL {
+        accountDir(id).appendingPathComponent(Self.accountDesktopAppsName)
+    }
     public func disk(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("disk.raw") }
     public func efi(_ id: AccountID) -> URL { accountDir(id).appendingPathComponent("efi.nvram") }
     /// Irreversible one-way lock (M2a): present once the account has ever been `fixed_node`.
@@ -111,6 +121,15 @@ public struct CCHPaths: Sendable, Equatable {
 public enum DataLayout {
     public static let markerName = "layout-version"
     public static let currentVersion = "3"
+
+    /// Optional Layout 3 domains may open their own subdirectories only once the root has
+    /// an accepted marker. A missing root remains available for normal layout initialization.
+    public static func requirePrepared(_ root: URL) throws {
+        if let refusal = check(root) { throw refusal }
+        var metadata = stat()
+        guard lstat(marker(in: root).path, &metadata) == 0,
+              metadata.st_mode & S_IFMT == S_IFREG else { throw Refusal.unmarked(root: root.path) }
+    }
     /// Finder litter that doesn't make a directory "used".
     static let ignorable: Set<String> = [".DS_Store", ".localized"]
 
