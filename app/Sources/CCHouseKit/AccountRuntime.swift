@@ -230,7 +230,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     /// Shared folders refused at the last boot / hot-mount (folder id → reason); need re-authorization.
     @Published private(set) var folderIssues: [String: String] = [:]
     /// Open fds of the folders currently shared with the VM (see VMFactory.share).
-    private var folderPins: [String: PinnedFolder] = [:]
+    private var folderPins: [String: PinnedFolder] = [:] {
+        didSet { mountedShares = Set(folderPins.keys) }
+    }
+    /// Share names this boot actually mounted (nil while stopped). A folder missing at boot is skipped
+    /// and stays unmounted even if its Mac path comes back mid-run.
+    @Published private(set) var mountedShares: Set<String>?
     private var unconfirmedBirths: [String: [ShareBirth: FolderIdentity]] = [:]
     private var lastGuestdBootID: String?
     private var pingEpoch = UUID()
@@ -928,6 +933,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pluginShareRoot = nil
         pluginStoreUnavailable = false
         folderPins = [:]
+        mountedShares = nil
         unconfirmedBirths.removeAll()
         applyIMEState(.inactive)
         vmView?.setGuestMachine(nil)
@@ -1576,6 +1582,44 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard config.samePath, vmState == .running else { return nil }
         if let peer = shareFence.peer, !peer.supportsSamePath { return "账号环境不支持 Mac 同路径映射" }
         return shareFence.committed?.samePathErrors[name]
+    }
+
+    /// Why a shared folder can't be entered right now, worded as its overview row; nil when usable.
+    enum FolderUnavailable: Equatable {
+        case missing
+        case needsReauthorization(String)
+        case samePathPending(String?)
+        case notMounted
+
+        var label: String {
+            switch self {
+            case .missing: "已不存在"
+            case .needsReauthorization: "需重新授权"
+            case .samePathPending: "同路径未就绪"
+            case .notMounted: "未就绪"
+            }
+        }
+
+        var detail: String? {
+            switch self {
+            case .missing: nil
+            case .notMounted: "本次启动时文件夹不在原位置，重启账号环境后可用"
+            case .needsReauthorization(let reason): reason
+            case .samePathPending(let reason): reason
+            }
+        }
+    }
+
+    #if DEBUG
+    func setMountedSharesForTests(_ names: Set<String>?) { mountedShares = names }
+    #endif
+
+    func folderUnavailable(_ folder: AccountConfig.SharedFolder) -> FolderUnavailable? {
+        if !FileManager.default.fileExists(atPath: folder.hostPath) { return .missing }
+        if let issue = folderIssues[folder.id] { return .needsReauthorization(issue) }
+        if let mountedShares, !mountedShares.contains(folder.shareName) { return .notMounted }
+        if config.samePath, !isSamePathMounted(folder.shareName) { return .samePathPending(samePathError(for: folder.shareName)) }
+        return nil
     }
 
     /// Adds the directory the user approved (`snap`, captured when the prompt was shown). It is

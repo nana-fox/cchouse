@@ -90,21 +90,28 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
                 self.view.feed(text: "\r\n\u{1b}[31m无法连接终端服务：\(e.localizedDescription)\u{1b}[0m\r\n")
             case .success(let conn):
                 guard runtime.lifecycleRefusal == nil, runtime.vm === vm else { conn.close(); return }
-                let cwd = self.availableCwd(cwd, in: runtime)
-                self.cwd = cwd
                 self.adopt(fd: conn.fileDescriptor, owner: conn, release: { conn.close() }, cwd: cwd)
             }
         }
     }
 
-    private func availableCwd(_ cwd: String?, in runtime: AccountRuntime) -> String? {
-        guard let cwd, let folder = runtime.config.sharedFolders.first(where: { $0.hostPath == cwd }),
-              !runtime.isSamePathMounted(folder.shareName) else { return cwd }
-        return runtime.config.shareRoot
+    /// A project directory that is gone or not mounted opens the share root instead. Internal for tests.
+    func availableCwd(_ cwd: String?, in runtime: AccountRuntime) -> String? {
+        guard let cwd, let folder = runtime.config.sharedFolders.first(where: { $0.hostPath == cwd || $0.guestMount == cwd })
+        else { return cwd }
+        switch runtime.folderUnavailable(folder) {
+        case .missing?, .needsReauthorization?, .notMounted?: return runtime.config.shareRoot
+        case .samePathPending?, nil:
+            return folder.hostPath == cwd && !runtime.isSamePathMounted(folder.shareName) ? runtime.config.shareRoot : cwd
+        }
     }
 
     /// Takes over a connected PTY stream (`fd` belongs to `owner`; `release` closes it). Internal for tests.
+    /// A directory that became unusable while connecting opens `~/share` instead (checked again here).
     func adopt(fd: Int32, owner: AnyObject?, release: @escaping () -> Void, cwd: String?) {
+        let requested = cwd
+        let cwd = runtime.map { availableCwd(requested, in: $0) } ?? requested
+        if cwd != requested { self.cwd = cwd }
         link?.tearDown() // never two live connections
         generation += 1
         let gen = generation
@@ -173,8 +180,11 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         pendingInput = nil
     }
 
-    /// Directory picker: change the live shell's directory (or open there).
-    func changeDirectory(_ guestPath: String) {
+    /// Directory picker: change the live shell's directory (or open there). A path with NUL or a line
+    /// break is refused (nothing is typed): it would end the `cd` line and run the rest as a command.
+    @discardableResult
+    func changeDirectory(_ guestPath: String) -> Bool {
+        guard !guestPath.unicodeScalars.contains(where: { ["\0", "\r", "\n"].contains($0) }) else { return false }
         let home = guestPath == "~"
         cwd = home ? nil : guestPath
         if isLive {
@@ -183,6 +193,7 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         } else {
             ensureOpen(cwd: cwd)
         }
+        return true
     }
 
     /// Only through the live link's own writer: after close nothing reaches the (possibly reused) fd.
