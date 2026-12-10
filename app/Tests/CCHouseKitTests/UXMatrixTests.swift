@@ -770,10 +770,31 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertNotNil(byRow[17]?.help)
         for n in [2, 11, 16, 17] { XCTAssertEqual(byRow[n]?.red, true, "row \(n) is red") }
         XCTAssertEqual(byRow[19]?.address, "127.0.0.1:43125")
-        XCTAssertNil(byRow[19]?.text)
-        XCTAssertEqual(specs.filter { $0.address != nil }.map(\.row), [19], "only a running row shows connection info")
-        XCTAssertEqual(PluginRowSpec.tokenMask, "cchp_••••••••")
+        XCTAssertEqual(byRow[19]?.text, "运行中")
+        XCTAssertEqual(specs.filter { $0.address != nil }.map(\.row), [19], "only a running row can copy the address")
+        XCTAssertEqual(byRow[19]?.menu, [.copyAddress, .copyToken])
+        XCTAssertEqual(byRow[19]?.hostAction, .unavailable, "an ineligible extension still offers copy actions while running")
         XCTAssertEqual(ExtensionsCardSpec.wrapWidth, 480)
+
+        let hostCases: [(String, F, String, PluginRowSpec.HostAction, [PluginRowSpec.MenuItem])] = [
+            ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true),
+             "未启动", .unavailable, []),
+            ("host-use-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true),
+             "开机后启动", .use, []),
+            ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostActive: true),
+             "开机后启动", .active, [.stopUse]),
+            ("host-use-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostEligible: true),
+             "运行中", .use, [.copyAddress, .copyToken]),
+            ("host-active-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostActive: true),
+             "运行中", .active, [.copyAddress, .copyToken, .stopUse]),
+        ]
+        for (id, facts, text, action, menu) in hostCases {
+            let spec = PluginRowSpec.derive(facts)
+            XCTAssertEqual(spec.text, text, id)
+            XCTAssertEqual(spec.hostAction, action, id)
+            XCTAssertEqual(spec.menu, menu, id)
+            rows.append(Row(id: id, content: .rows, spec: spec))
+        }
 
         // The live projection, from a real account runtime.
         let root = URL(fileURLWithPath: "/tmp/cch-ext-\(UUID().uuidString.prefix(8))")
@@ -820,14 +841,15 @@ final class UXMatrixTests: XCTestCase {
         rows += liveRows.map { Row(id: $0.0, content: .rows, spec: $0.1) }
 
         try assertSheetMatrix("extensions-card", title: "概览 · 扩展卡片", rows: rows,
-                              headers: ["状态", "卡片", "契约行", "中间区", "标红", "悬停", "启动开关"]) { row in
+                              headers: ["状态", "卡片", "契约行", "中间区", "标红", "悬停", "运行开关", "使用动作", "更多操作"]) { row in
             guard let spec = row.spec else {
                 return [row.id, row.content.rawValue, "—",
-                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—"]
+                        row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—", "—", "—"]
             }
-            let middle = spec.address.map { "\($0) · \(PluginRowSpec.tokenMask)" } ?? spec.text ?? "—"
             let toggle = (spec.toggleOn ? "开" : "关") + (spec.toggleEnabled ? "" : "、禁用")
-            return [row.id, row.content.rawValue, "\(spec.row)", middle, bit(spec.red), spec.help ?? "—", toggle]
+            let menu = spec.menu.map(\.rawValue).joined(separator: "、")
+            return [row.id, row.content.rawValue, "\(spec.row)", spec.text, bit(spec.red), spec.help ?? "—",
+                    toggle, spec.hostAction.rawValue, menu.isEmpty ? "—" : menu]
         }
     }
 

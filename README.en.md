@@ -81,7 +81,7 @@ Enable **Mac Same-Path** in the account’s Project Folders card to use matching
 
 ### Extensions
 
-Open **Extensions…** to install or update an official service extension, then turn on **Start** in a Dedicated Proxy account’s Overview. Once it’s ready, copy its local address and token into your client.
+Open **Extensions…** to install or update an official service extension, then turn on its switch in a Dedicated Proxy account’s Overview. For compatible extensions, click **使用** (Use) to connect Claude Code on your Mac. While the extension is running, you can copy its local address and token from the **···** menu for manual setup.
 See the [user guide](docs/plugins-user-guide.md) and [developer guide](docs/plugins-dev-guide.md) (both in Chinese).
 
 ---
