@@ -53,6 +53,9 @@ final class PluginHostActivationTests: XCTestCase {
             XCTAssertEqual(chmod(fixture.settings.path, 0o640), 0)
             let activation = fixture.activation
             try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let activated = try String(contentsOf: fixture.settings, encoding: .utf8)
+            XCTAssertTrue(activated.hasPrefix("{\n "))
+            XCTAssertTrue(activated.hasSuffix("\n}\n"))
             XCTAssertNil(try fixture.readSettingsEnv()[api])
             let beforeSwitch = try fixture.readState()
             try activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
@@ -63,6 +66,9 @@ final class PluginHostActivationTests: XCTestCase {
             XCTAssertEqual(try activation.active(lookup: endpoint(for:)), second)
             XCTAssertNil(try activation.unuse { $0 == first })
             XCTAssertEqual(try activation.unuse()?.keptKeys, [])
+            let restored = try String(contentsOf: fixture.settings, encoding: .utf8)
+            XCTAssertTrue(restored.hasPrefix("{\n "))
+            XCTAssertTrue(restored.hasSuffix("\n}\n"))
             XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
             XCTAssertEqual(try mode(fixture.settings), 0o640)
         }

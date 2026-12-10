@@ -845,7 +845,7 @@ cch plugin rm <扩展>                   全局卸载
 
 - `cch plugin use <id> [-a <account>]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
 - 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
-- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示用户先移除对应配置。保留其他 JSON 键值与既有权限，缩进和键顺序可能改变。新文件为 `0600`。已有文件的权限仍控制其中令牌的可读范围。
+- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示用户先移除对应配置。改写时保留其他 JSON 键值与既有权限，重新输出为带缩进、按键名排序且以换行结尾的多行 JSON。新文件为 `0600`。已有文件的权限仍控制其中令牌的可读范围。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键，成功时只提示键名。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
 - `$CCHOUSE_HOME/plugins/host-activation.json` 是全局激活记录，由独立 `flock` 保护，按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。
 - 设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态，后提交目标，以便处理两个文件写入之间的进程中断。

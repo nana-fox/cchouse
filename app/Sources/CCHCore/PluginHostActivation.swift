@@ -421,7 +421,7 @@ public struct PluginHostActivation {
     }
 
     private static func encodeSettings(_ document: [String: Any]) throws -> Data {
-        var data = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys, .withoutEscapingSlashes])
+        var data = try JSONSerialization.data(withJSONObject: document, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         data.append(0x0a)
         guard data.count <= settingsLimit else { throw Failure.unsafeSettings }
         return data
