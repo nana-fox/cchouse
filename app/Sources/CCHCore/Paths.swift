@@ -60,6 +60,7 @@ public struct CCHPaths: Sendable, Equatable {
     public var pluginIndexStateFile: URL { pluginsDir.appendingPathComponent("index-state.json") }
     public var pluginLibraryFile: URL { pluginsDir.appendingPathComponent("library.json") }
     public var pluginLibraryLock: URL { pluginsDir.appendingPathComponent(".lock") }
+    public var pluginHostActivationFile: URL { pluginsDir.appendingPathComponent("host-activation.json") }
     public var pluginSecretsDir: URL { root.appendingPathComponent("secrets/plugins", isDirectory: true) }
 
     public func pluginArtifact(_ sha256: String) -> URL? {

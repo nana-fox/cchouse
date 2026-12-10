@@ -172,8 +172,22 @@ case .plugin(let plugin):
     do {
         let request = try plugin.request(cwd: FileManager.default.currentDirectoryPath,
                                          envAccount: invocation.accountOverride?.rawValue)
-        let response = try connect().request(request)
+        let connection: ControlConnection
+        if plugin == .unuse {
+            do { connection = try connectIfRunning() }
+            catch ClientError.notRunning where expectedPeer == nil {
+                let result = try PluginHostActivation(paths: CCHPaths.resolve(environment: environment)).unuse()
+                print(PluginCommand.unuseOutput(keptKeys: result?.keptKeys ?? []))
+                exit(0)
+            }
+        } else {
+            connection = connect()
+        }
+        let response = try connection.request(request)
         print(try plugin.render(response))
+        if case .use = plugin, let warning = PluginCommand.shellWarning(environment: environment) {
+            CLIOutput.diagnostic(warning)
+        }
         exit(0)
     } catch let error as Command.ParseError {
         fail("\(error)\n\n\(Command.usage)", code: 2)

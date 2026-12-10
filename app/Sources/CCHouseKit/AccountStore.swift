@@ -10,6 +10,7 @@ final class AccountStore {
     private var recovering: [AccountID: UUID] = [:]
     private var writesOpen = true
     let paths: CCHPaths
+    let hostActivation: PluginHostActivation
     @MainActor var pluginLibrary: PluginLibrary?
     // A verified base swap must not interleave with inspecting and cloning the installed image.
     let baseLock = NSLock()
@@ -65,9 +66,10 @@ final class AccountStore {
     /// Called on *every* refused write (AppModel shows it to the user); the write itself is blocked.
     var onLayoutRefusal: ((DataLayout.Refusal) -> Void)?
 
-    init(paths: CCHPaths, secrets: SecretStore? = nil,
+    init(paths: CCHPaths, secrets: SecretStore? = nil, hostActivation: PluginHostActivation? = nil,
          convenienceRunLink: @escaping () -> URL = { CCHPaths.convenienceRunLink }) {
         self.paths = paths
+        self.hostActivation = hostActivation ?? PluginHostActivation(paths: paths)
         self.convenienceRunLink = convenienceRunLink
         self.secrets = secrets ?? SecretStorePolicy.make(root: paths.root)
     }
@@ -1532,6 +1534,13 @@ final class AccountStore {
                 throw StoreError.transactionPending(id)
             }
             diskCheckpoint("delete.pluginSecrets")
+        }
+        if aliases[id] == nil, try isDefinitelyAbsent(paths.accountDir(id)) {
+            _ = HostPluginActivation.automaticRestore {
+                try hostActivation.unuse {
+                    $0.account == id && (record.artifacts.pluginInstance == nil || $0.accountInstanceUUID == record.artifacts.pluginInstance)
+                }
+            }
         }
         try requireWritesOpen()
         if try !isDefinitelyAbsent(stage) { try FileManager.default.removeItem(at: stage) }

@@ -42,6 +42,8 @@ public enum ControlRequest: Equatable, Sendable {
     case pluginList
     case pluginOn(String, PluginAccountSelection)
     case pluginOff(String, PluginAccountSelection)
+    case pluginUse(String, PluginAccountSelection)
+    case pluginUnuse
     case pluginAdd(path: String)
     case pluginRemove(String)
 
@@ -64,6 +66,8 @@ public enum ControlRequest: Equatable, Sendable {
         case .pluginList: return "plugin_list"
         case .pluginOn: return "plugin_on"
         case .pluginOff: return "plugin_off"
+        case .pluginUse: return "plugin_use"
+        case .pluginUnuse: return "plugin_unuse"
         case .pluginAdd: return "plugin_add"
         case .pluginRemove: return "plugin_rm"
         }
@@ -71,7 +75,7 @@ public enum ControlRequest: Equatable, Sendable {
 
     public var account: AccountID? {
         switch self {
-        case .list, .getDefault, .pluginList, .pluginOn, .pluginOff, .pluginAdd, .pluginRemove: return nil
+        case .list, .getDefault, .pluginList, .pluginOn, .pluginOff, .pluginUse, .pluginUnuse, .pluginAdd, .pluginRemove: return nil
         case .start(let a), .stop(let a), .sshProxy(let a), .setDefault(let a): return a
         case .attach(let a, _, _, _, _, _): return a
         case .attachV2(let a, _), .pasteClipboardImage(let a, _): return a
@@ -109,7 +113,7 @@ public enum ControlRequest: Equatable, Sendable {
         if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
         if case .guestClipboardWait(_, let ms) = self { obj["timeout_ms"] = ms }
         switch self {
-        case .pluginOn(let plugin, let selection), .pluginOff(let plugin, let selection):
+        case .pluginOn(let plugin, let selection), .pluginOff(let plugin, let selection), .pluginUse(let plugin, let selection):
             obj["plugin"] = plugin
             obj["account_flag"] = selection.accountFlag
             obj["env_account"] = selection.envAccount
@@ -140,7 +144,7 @@ public enum ControlRequest: Equatable, Sendable {
         }
         if cmd == "list" { return .success(.list) }
         if cmd == "get_default" { return .success(.getDefault) }
-        if ["plugin_list", "plugin_on", "plugin_off", "plugin_add", "plugin_rm"].contains(cmd) {
+        if ["plugin_list", "plugin_on", "plugin_off", "plugin_use", "plugin_unuse", "plugin_add", "plugin_rm"].contains(cmd) {
             return parsePlugin(cmd, obj: obj, line: line)
         }
         guard let raw = obj["account"] as? String, let id = AccountID(raw) else { return .failure(.badAccount) }
@@ -191,6 +195,8 @@ public enum ControlRequest: Equatable, Sendable {
         switch cmd {
         case "plugin_list":
             return obj.count == 1 ? .success(.pluginList) : invalid
+        case "plugin_unuse":
+            return obj.count == 1 ? .success(.pluginUnuse) : invalid
         case "plugin_add":
             guard obj.count == 2, let path = obj["path"] as? String, path.hasPrefix("/"),
                   !path.utf8.contains(0), path.utf8.count < 4096 else { return invalid }
@@ -206,7 +212,11 @@ public enum ControlRequest: Equatable, Sendable {
             }
             let selection = PluginAccountSelection(accountFlag: obj["account_flag"] as? String,
                                                     envAccount: obj["env_account"] as? String)
-            return .success(cmd == "plugin_on" ? .pluginOn(id, selection) : .pluginOff(id, selection))
+            switch cmd {
+            case "plugin_on": return .success(.pluginOn(id, selection))
+            case "plugin_use": return .success(.pluginUse(id, selection))
+            default: return .success(.pluginOff(id, selection))
+            }
         }
     }
 
@@ -359,6 +369,8 @@ public enum ControlResponse {
         public var sha256: String?
         public var ambiguousAccounts: [String]?
         public var pendingAccounts: [AccountID]?
+        public var waitingForVM: Bool?
+        public var keptHostKeys: [String]?
     }
 
     public static func parse(_ line: Data) -> Parsed? {
@@ -377,7 +389,11 @@ public enum ControlResponse {
             guard !accounts.isEmpty, accounts.count == names.count, accounts == Set(accounts).sorted() else { return nil }
             return accounts
         }
-        guard obj["pending_accounts"] == nil || pending != nil else { return nil }
+        let kept = (obj["kept_keys"] as? [String]).flatMap { names -> [String]? in
+            guard Set(names).count == names.count, names.allSatisfy({ PluginHostActivation.Key(rawValue: $0) != nil }) else { return nil }
+            return names
+        }
+        guard obj["pending_accounts"] == nil || pending != nil, obj["kept_keys"] == nil || kept != nil else { return nil }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
                       state: (obj["state"] as? String).flatMap(AccountPhase.init(rawValue:)),
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
@@ -393,6 +409,7 @@ public enum ControlResponse {
                       host: obj["host"] as? String, port: (obj["port"] as? Int).flatMap(UInt16.init(exactly:)),
                       listening: obj["listening"] as? Bool, version: obj["version"] as? String,
                       sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String],
-                      pendingAccounts: pending)
+                      pendingAccounts: pending, waitingForVM: obj["waiting_for_vm"].flatMap { SendableJSON($0).bool },
+                      keptHostKeys: kept)
     }
 }

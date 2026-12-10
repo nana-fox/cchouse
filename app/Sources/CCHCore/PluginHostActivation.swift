@@ -1,0 +1,577 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Shared by the App and the CLI so restoration still works with no control socket.
+public struct PluginHostActivation {
+    public struct Reference: Equatable {
+        public let account: AccountID
+        public let accountInstanceUUID: UUID
+        public let pluginID: String
+        public let tokenVersion: UInt64
+
+        public init(account: AccountID, accountInstanceUUID: UUID, pluginID: String, tokenVersion: UInt64) {
+            self.account = account
+            self.accountInstanceUUID = accountInstanceUUID
+            self.pluginID = pluginID
+            self.tokenVersion = tokenVersion
+        }
+    }
+
+    public enum Key: CaseIterable, RawRepresentable {
+        case baseURL, authToken, apiKey
+
+        public init?(rawValue: String) {
+            guard let key = Self.allCases.first(where: { $0.rawValue == rawValue }) else { return nil }
+            self = key
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .baseURL: return "ANTHROPIC_BASE_URL"
+            case .authToken: return "ANTHROPIC_AUTH_TOKEN"
+            case .apiKey: return "ANTHROPIC_API_KEY"
+            }
+        }
+    }
+
+    public struct Restoration {
+        public let keptKeys: [String]
+    }
+
+    public struct Endpoint {
+        let port: UInt16
+        let token: String
+
+        public init(port: UInt16, token: String) {
+            self.port = port
+            self.token = token
+        }
+
+        var baseURL: String { "http://127.0.0.1:\(port)" }
+    }
+
+    public enum Failure: Error, Equatable, CustomStringConvertible {
+        case unsafeSettings, invalidState, changed, io
+        case conflict(String)
+
+        public var description: String {
+            switch self {
+            case .unsafeSettings: return "无法安全改写 ~/.claude/settings.json，请检查文件类型、属主、大小和 JSON 格式"
+            case .invalidState: return "无法安全读取宿主扩展激活记录"
+            case .changed: return "~/.claude/settings.json 正在被其他程序修改，请重试"
+            case .io: return "无法保存或还原宿主扩展设置"
+            case .conflict(let name): return "请先移除 \(name)"
+            }
+        }
+    }
+
+    private static let settingsLimit = 1024 * 1024
+    // Escaping old values can expand the serialized snapshot beyond the settings file limit.
+    private static let stateLimit = 8 * settingsLimit
+    private static let absentDigest = digest(Data())
+    private static let lockName = ".host-activation.lock"
+    private let paths: CCHPaths
+    private let settingsURL: URL
+    private let beforeCompare: () throws -> Void
+
+    public init(paths: CCHPaths, home: URL? = nil) {
+        let environmentHome = ProcessInfo.processInfo.environment["HOME"].flatMap { path in
+            path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
+        }
+        self.init(paths: paths, home: home ?? environmentHome ?? FileManager.default.homeDirectoryForCurrentUser,
+                  beforeCompare: {})
+    }
+
+    // The test seam exercises changes made by editors that don't hold the activation lock.
+    init(paths: CCHPaths, home: URL, beforeCompare: @escaping () throws -> Void) {
+        self.paths = paths
+        self.beforeCompare = beforeCompare
+        settingsURL = home.resolvingSymlinksInPath().appendingPathComponent(".claude/settings.json")
+    }
+
+    public func active(lookup: (Reference) -> Endpoint?) throws -> Reference? {
+        try withLock(create: false) { directory in
+            guard let record = try readRecord(directory), try record.target.matches(lookup) else { return nil }
+            return record.target.reference
+        }
+    }
+
+    public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?) throws {
+        guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
+        try withLock(create: true) { state in
+            guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
+            var old = try readRecord(state)
+            if let record = old, try !record.target.matches(lookup) {
+                let (document, env) = try Self.settings(settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit))
+                try Self.requireCompatible(document, env: env)
+                _ = try restore(record, settings: settings, state: state)
+                old = nil
+            }
+            for attempt in 0...1 {
+                let current: Snapshot?
+                do { current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) }
+                catch Failure.changed where attempt == 0 { continue }
+                var (document, env) = try Self.settings(current)
+                try Self.requireCompatible(document, env: env)
+                let previous = old?.previous ?? env.filter { Key(rawValue: $0.key) != nil }
+                env[Key.baseURL.rawValue] = endpoint.baseURL
+                env[Key.authToken.rawValue] = endpoint.token
+                env.removeValue(forKey: Key.apiKey.rawValue)
+                document["env"] = env
+                let applied = try Dictionary(uniqueKeysWithValues: Key.allCases.map { key in
+                    (key.rawValue, try Self.digestValue(env[key.rawValue]))
+                })
+                let record = Record(target: Target(reference: reference, applied: applied), previous: previous)
+                let data = try Self.encodeSettings(document)
+                let temp = try settings.stage(data, mode: current?.mode ?? 0o600)
+                defer { settings.discard(temp) }
+
+                // Publish the recovery information before settings can contain the new token.
+                // The staged inode identifies the rename even if an editor then changes the file in place.
+                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old?.target))
+                var renamed = false
+                do {
+                    try beforeCompare()
+                    try verify(current, in: settings)
+                    try settings.publish(temp, as: settingsURL.lastPathComponent, exclusively: current == nil)
+                    renamed = true
+                    try settings.sync()
+                } catch {
+                    if !renamed {
+                        if let old { try writeRecord(old, in: state) }
+                        else { try clearRecord(state) }
+                        if case Failure.changed = error, attempt == 0 { continue }
+                    }
+                    throw error
+                }
+                try writeRecord(record, in: state)
+                return
+            }
+        }
+    }
+
+    /// Predicate and restore run under the same lock, so a concurrent use cannot change the target between them.
+    @discardableResult
+    public func unuse(if matches: (Reference) -> Bool = { _ in true }) throws -> Restoration? {
+        try unuse(matching: { matches($0.reference) })
+    }
+
+    @discardableResult
+    public func unuseInvalid(lookup: (Reference) -> Endpoint?) throws -> Restoration? {
+        try unuse(matching: { try !$0.matches(lookup) })
+    }
+
+    private func unuse(matching matches: (Target) throws -> Bool) throws -> Restoration? {
+        try withLock(create: false) { state in
+            guard let state, let record = try readRecord(state), try matches(record.target) else { return nil }
+            return try restore(record, settings: settingsDirectory(create: false), state: state)
+        }
+    }
+
+    private func restore(_ record: Record, settings: Directory?, state: Directory) throws -> Restoration {
+        let name = settingsURL.lastPathComponent
+        for attempt in 0...1 {
+            let snapshot: Snapshot?
+            do { snapshot = try settings?.read(name, limit: Self.settingsLimit) }
+            catch Failure.changed where attempt == 0 { continue }
+            guard let settings, let current = snapshot else {
+                try clearRecord(state)
+                return Restoration(keptKeys: [])
+            }
+            var (document, env) = try Self.settings(current)
+            var kept: [String] = []
+            var changed = false
+            for key in Key.allCases {
+                let name = key.rawValue
+                let currentValue = env[name]
+                // An absent API key is the value we applied by removing it. An absent URL or
+                // bearer token is a user's later deletion and is left alone.
+                if currentValue == nil, key != .apiKey { continue }
+                if try Self.digestValue(currentValue) == record.target.applied[name] {
+                    let previous = record.previous[name]
+                    if try Self.digestValue(previous) != Self.digestValue(currentValue) {
+                        env[name] = previous
+                        changed = true
+                    }
+                } else if currentValue != nil {
+                    kept.append(name)
+                }
+            }
+            if changed { document["env"] = env }
+            let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode) : nil
+            defer { if let temp { settings.discard(temp) } }
+            try beforeCompare()
+            do { try verify(current, in: settings) }
+            catch Failure.changed where attempt == 0 { continue }
+            if let temp { try settings.publish(temp, as: name) }
+            try settings.sync()
+            try clearRecord(state)
+            return Restoration(keptKeys: kept)
+        }
+        throw Failure.changed
+    }
+
+    private struct Target {
+        let reference: Reference
+        let applied: [String: String]
+
+        var fields: [String: Any] {
+            ["account": reference.account.rawValue, "account_instance_uuid": reference.accountInstanceUUID.uuidString,
+             "plugin_id": reference.pluginID, "token_version": reference.tokenVersion, "applied": applied]
+        }
+
+        init(reference: Reference, applied: [String: String]) {
+            self.reference = reference
+            self.applied = applied
+        }
+
+        init(_ fields: [String: Any]) throws {
+            guard let account = (fields["account"] as? String).flatMap(AccountID.init),
+                  let instance = (fields["account_instance_uuid"] as? String).flatMap(UUID.init(uuidString:)),
+                  let plugin = fields["plugin_id"] as? String, AccountID.isValid(plugin),
+                  let tokenVersion = fields["token_version"].flatMap({ SendableJSON($0).uint64 }), tokenVersion > 0,
+                  let applied = fields["applied"] as? [String: String],
+                  Set(applied.keys) == Set(Key.allCases.map(\.rawValue)),
+                  applied.values.allSatisfy({ $0.hasPrefix("sha256:") && PluginRules.validDigest(String($0.dropFirst(7))) }),
+                  applied[Key.apiKey.rawValue] == absentDigest else { throw Failure.invalidState }
+            self.init(reference: Reference(account: account, accountInstanceUUID: instance, pluginID: plugin,
+                                           tokenVersion: tokenVersion), applied: applied)
+        }
+
+        func matches(_ lookup: (Reference) -> Endpoint?) throws -> Bool {
+            guard let endpoint = lookup(reference) else { return false }
+            return try digestValue(endpoint.baseURL) == applied[Key.baseURL.rawValue]
+                && digestValue(endpoint.token) == applied[Key.authToken.rawValue]
+        }
+    }
+
+    private struct Record {
+        let target: Target
+        let previous: [String: Any]
+    }
+
+    private struct Pending {
+        let file: Identity
+        let fallback: Target?
+
+        var fields: [String: Any] {
+            var fields: [String: Any] = ["device": file.device, "inode": file.inode]
+            fields["fallback"] = fallback?.fields
+            return fields
+        }
+    }
+
+    private func readRecord(_ directory: Directory?) throws -> Record? {
+        guard let directory else { return nil }
+        let file: Snapshot?
+        do {
+            file = try directory.read(paths.pluginHostActivationFile.lastPathComponent, limit: Self.stateLimit,
+                                      privateFile: true)
+        } catch { throw Failure.invalidState }
+        guard let file else { return nil }
+        guard let fields = try? Self.object(file.data),
+              fields["version"].flatMap({ SendableJSON($0).uint64 }) == 1,
+              fields["settings_path"] as? String == settingsURL.path,
+              let saved = fields["previous"] as? [String: [String: Any]],
+              Set(saved.keys) == Set(Key.allCases.map(\.rawValue)) else { throw Failure.invalidState }
+        let target = try Target(fields)
+        var previous: [String: Any] = [:]
+        for (key, entry) in saved {
+            guard let present = entry["present"].flatMap({ SendableJSON($0).bool }),
+                  present == (entry["value"] != nil) else { throw Failure.invalidState }
+            previous[key] = entry["value"]
+        }
+        let record = Record(target: target, previous: previous)
+        guard let raw = fields["pending"] else { return record }
+        guard let fields = raw as? [String: Any], let device = fields["device"] as? Int32,
+              let inode = fields["inode"] as? UInt64 else { throw Failure.invalidState }
+        let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
+        let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+        let (_, env) = try Self.settings(current)
+        let installed = try [Key.baseURL, .authToken].contains { key in
+            let name = key.rawValue
+            return try target.applied[name] != fallback?.applied[name] && Self.digestValue(env[name]) == target.applied[name]
+        }
+        if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
+            try writeRecord(record, in: directory)
+            return record
+        }
+        if let fallback {
+            let prior = Record(target: fallback, previous: previous)
+            try writeRecord(prior, in: directory)
+            return prior
+        }
+        try clearRecord(directory)
+        return nil
+    }
+
+    private func writeRecord(_ record: Record, in directory: Directory, pending: Pending? = nil) throws {
+        var fields = record.target.fields
+        fields["version"] = 1
+        fields["settings_path"] = settingsURL.path
+        fields["previous"] = Dictionary(uniqueKeysWithValues: Key.allCases.map { key -> (String, [String: Any]) in
+            let name = key.rawValue
+            if let value = record.previous[name] { return (name, ["present": true, "value": value]) }
+            return (name, ["present": false])
+        })
+        fields["pending"] = pending?.fields
+        let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+        guard data.count <= Self.stateLimit else { throw Failure.invalidState }
+        let temp = try directory.stage(data, mode: 0o600)
+        defer { directory.discard(temp) }
+        try directory.publish(temp, as: paths.pluginHostActivationFile.lastPathComponent)
+        try directory.sync()
+    }
+
+    private func clearRecord(_ directory: Directory) throws {
+        guard unlinkat(directory.fd, paths.pluginHostActivationFile.lastPathComponent, 0) == 0 else { throw Failure.io }
+        try directory.sync()
+    }
+
+    private func verify(_ snapshot: Snapshot?, in directory: Directory) throws {
+        guard try directory.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)?.fingerprint == snapshot?.fingerprint,
+              directory.isInPlace(settingsURL.deletingLastPathComponent().path) else { throw Failure.changed }
+    }
+
+    private func withLock<T>(create: Bool, _ operation: (Directory?) throws -> T) throws -> T {
+        if let refusal = DataLayout.check(paths.root) { throw refusal }
+        if create, !FileManager.default.fileExists(atPath: DataLayout.marker(in: paths.root).path) {
+            throw DataLayout.Refusal.unmarked(root: paths.root.path)
+        }
+        guard let root = try Directory.open(paths.root.path) else {
+            if create { throw Failure.io }
+            return try operation(nil)
+        }
+        guard let directory = try root.child(paths.pluginsDir.lastPathComponent, create: create, privateDirectory: true)
+        else { return try operation(nil) }
+        let lock = openat(directory.fd, Self.lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw Failure.invalidState }
+        defer { close(lock) }
+        var info = stat()
+        guard fstat(lock, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o7777 == 0o600, info.st_nlink == 1 else { throw Failure.invalidState }
+        while flock(lock, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw Failure.io }
+        }
+        var current = stat()
+        guard fstatat(directory.fd, Self.lockName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              Identity(current) == Identity(info), directory.isInPlace(paths.pluginsDir.path)
+        else { throw Failure.invalidState }
+        return try operation(directory)
+    }
+
+    private func settingsDirectory(create: Bool) throws -> Directory? {
+        let parent = settingsURL.deletingLastPathComponent()
+        guard let home = try Directory.open(parent.deletingLastPathComponent().path) else { throw Failure.unsafeSettings }
+        do { return try home.child(parent.lastPathComponent, create: create, privateDirectory: false) }
+        catch { throw Failure.unsafeSettings }
+    }
+
+    private static func settings(_ snapshot: Snapshot?) throws -> ([String: Any], [String: Any]) {
+        guard let snapshot else { return ([:], [:]) }
+        guard let document = try? object(snapshot.data) else { throw Failure.unsafeSettings }
+        guard let raw = document["env"] else { return (document, [:]) }
+        guard let env = raw as? [String: Any] else { throw Failure.unsafeSettings }
+        return (document, env)
+    }
+
+    private static func object(_ data: Data) throws -> [String: Any] {
+        // Foundation accepts trailing commas. Reject those and comments without rejecting
+        // valid numbers, nulls or unrelated nested settings.
+        guard String(data: data, encoding: .utf8) != nil else { throw Failure.unsafeSettings }
+        var quoted = false
+        var escaped = false
+        var comma = false
+        for byte in data {
+            if quoted {
+                if escaped { escaped = false }
+                else if byte == 92 { escaped = true }
+                else if byte == 34 { quoted = false }
+                continue
+            }
+            switch byte {
+            case 9, 10, 13, 32: continue
+            case 34: quoted = true
+            case 47: throw Failure.unsafeSettings
+            case 93, 125: if comma { throw Failure.unsafeSettings }
+            default: break
+            }
+            comma = byte == 44
+        }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.unsafeSettings }
+        return result
+    }
+
+    private static func truthy(_ value: Any?) -> Bool {
+        switch value {
+        case let string as String:
+            return !["", "0", "false", "no", "off"].contains(string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        case let number as NSNumber: return number.doubleValue != 0
+        case nil, is NSNull: return false
+        default: return true
+        }
+    }
+
+    private static func requireCompatible(_ document: [String: Any], env: [String: Any]) throws {
+        if document["apiKeyHelper"] != nil { throw Failure.conflict("apiKeyHelper") }
+        for name in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] where truthy(env[name]) {
+            throw Failure.conflict(name)
+        }
+    }
+
+    private static func encodeSettings(_ document: [String: Any]) throws -> Data {
+        var data = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys, .withoutEscapingSlashes])
+        data.append(0x0a)
+        guard data.count <= settingsLimit else { throw Failure.unsafeSettings }
+        return data
+    }
+
+    private static func digestValue(_ value: Any?) throws -> String {
+        guard let value else { return absentDigest }
+        return digest(try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys]))
+    }
+
+    private static func digest(_ data: Data) -> String {
+        "sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private struct Identity: Equatable {
+        let device: Int32
+        let inode: UInt64
+
+        init(device: Int32, inode: UInt64) {
+            self.device = device
+            self.inode = inode
+        }
+
+        init(_ info: stat) { self.init(device: info.st_dev, inode: info.st_ino) }
+    }
+
+    private struct Snapshot {
+        struct Fingerprint: Equatable {
+            let identity: Identity
+            let size: off_t
+            let mode: mode_t
+            let digest: String
+        }
+
+        let data: Data
+        let fingerprint: Fingerprint
+        var mode: mode_t { fingerprint.mode }
+    }
+
+    private final class Directory {
+        struct Staged {
+            let name: String
+            let identity: Identity
+        }
+
+        let fd: Int32
+        private init(_ fd: Int32) { self.fd = fd }
+        deinit { close(fd) }
+
+        static func open(_ path: String) throws -> Directory? {
+            try checked(openat(AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), privateDirectory: false)
+        }
+
+        func child(_ name: String, create: Bool, privateDirectory: Bool) throws -> Directory? {
+            if create {
+                if mkdirat(fd, name, 0o700) == 0 { try sync() }
+                else if errno != EEXIST { throw Failure.io }
+            }
+            return try Self.checked(openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
+                                    privateDirectory: privateDirectory)
+        }
+
+        private static func checked(_ fd: Int32, privateDirectory: Bool) throws -> Directory? {
+            if fd < 0, errno == ENOENT { return nil }
+            guard fd >= 0 else { throw Failure.io }
+            let directory = Directory(fd)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_uid == getuid(),
+                  !privateDirectory || info.st_mode & 0o7777 == 0o700 else { throw Failure.io }
+            return directory
+        }
+
+        func isInPlace(_ path: String) -> Bool {
+            var found = stat()
+            var opened = stat()
+            return lstat(path, &found) == 0 && fstat(fd, &opened) == 0 && Identity(found) == Identity(opened)
+        }
+
+        func read(_ name: String, limit: Int, privateFile: Bool = false) throws -> Snapshot? {
+            var observed = stat()
+            guard fstatat(fd, name, &observed, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { return nil }
+                throw Failure.unsafeSettings
+            }
+            func valid(_ info: stat) -> Bool {
+                info.st_mode & S_IFMT == S_IFREG && info.st_uid == getuid() && (0...Int64(limit)).contains(info.st_size)
+                    && (!privateFile || (info.st_mode & 0o7777 == 0o600 && info.st_nlink == 1))
+            }
+            guard valid(observed) else { throw Failure.unsafeSettings }
+            let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard file >= 0 else {
+                if errno == ENOENT { throw Failure.changed }
+                throw Failure.unsafeSettings
+            }
+            defer { close(file) }
+            var opened = stat()
+            guard fstat(file, &opened) == 0, valid(opened) else { throw Failure.unsafeSettings }
+            guard Identity(observed) == Identity(opened) else { throw Failure.changed }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            while true {
+                let count = Darwin.read(file, &buffer, min(buffer.count, limit + 1 - data.count))
+                if count < 0 && errno == EINTR { continue }
+                guard count >= 0 else { throw Failure.unsafeSettings }
+                if count == 0 { break }
+                data.append(contentsOf: buffer.prefix(count))
+                guard data.count <= limit else { throw Failure.unsafeSettings }
+            }
+            guard data.count == opened.st_size else { throw Failure.changed }
+            return Snapshot(data: data, fingerprint: .init(identity: Identity(opened), size: opened.st_size,
+                                                              mode: opened.st_mode & 0o7777, digest: digest(data)))
+        }
+
+        func stage(_ data: Data, mode: mode_t) throws -> Staged {
+            let name = ".host-activation-\(UUID().uuidString).tmp"
+            let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard file >= 0 else { throw Failure.io }
+            do {
+                defer { close(file) }
+                try data.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress else { return }
+                    var written = 0
+                    while written < bytes.count {
+                        let count = write(file, base + written, bytes.count - written)
+                        if count < 0 && errno == EINTR { continue }
+                        guard count > 0 else { throw Failure.io }
+                        written += count
+                    }
+                }
+                var info = stat()
+                guard fchmod(file, mode) == 0, fsync(file) == 0, fstat(file, &info) == 0 else { throw Failure.io }
+                return Staged(name: name, identity: Identity(info))
+            } catch {
+                unlinkat(fd, name, 0)
+                throw error
+            }
+        }
+
+        func discard(_ temp: Staged) { unlinkat(fd, temp.name, 0) }
+
+        func publish(_ temp: Staged, as name: String, exclusively: Bool = false) throws {
+            let result = exclusively
+                ? renameatx_np(fd, temp.name, fd, name, UInt32(RENAME_EXCL))
+                : renameat(fd, temp.name, fd, name)
+            if exclusively, result != 0, errno == EEXIST { throw Failure.changed }
+            guard result == 0 else { throw Failure.io }
+        }
+
+        func sync() throws {
+            guard fsync(fd) == 0 else { throw Failure.io }
+        }
+    }
+}

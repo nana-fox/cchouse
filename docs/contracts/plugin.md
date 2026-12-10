@@ -2,7 +2,7 @@
 
 本契约冻结 Issue #217 v2 的 Phase 1 范围：**客机扩展底座 + 宿主回环代理 + 概览 `启动` 开关与就地复制连接信息**。PR-1 至 PR-6 按本文编码与验收，偏离须先改本文并经跨模型复审与作者批准。
 
-Phase 1 不修改宿主机 `~/.claude/settings.json`，不提供无端口 CLI 扩展、浏览器面板扩展或自定义插件源。持久化「本机使用」（`cch plugin use` / `restore`）另立 Phase 2。文档、示例和夹具只使用扩展名 `hello-http`（见 [INV-OSS](#9-硬不变量)）。
+Phase 1 的回环代理可供客户端手动连接。Phase 2 增加宿主 Claude Code 的持久化使用与还原（`cch plugin use` / `unuse`，见 §8.4）。文档、示例和夹具只使用扩展名 `hello-http`（见 [INV-OSS](#9-硬不变量)）。
 
 相关契约：[vsock 协议](guest-vsock.md) · [存储布局](storage-layout.md) · [账号事务](account-txn.md) · [备份容器](backup-container.md) · [UX 规格](../ux/README.md#11-扩展phase-1)。
 
@@ -746,9 +746,11 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 
 | `cmd` | 参数 | 成功返回 |
 |---|---|---|
-| `plugin_list` | 无 | `{plugins:[{id, name, version, source, state:"installed"\|"removing", accounts:[{account, enabled, state}]}]}`，**不含**端口与令牌 |
+| `plugin_list` | 无 | `{plugins:[{id, name, version, source, state:"installed"\|"removing", accounts:[{account, enabled, state, active:bool}]}]}`，**不含**端口与令牌 |
 | `plugin_on` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state, host:"127.0.0.1", port, listening:bool}`，不含令牌 |
 | `plugin_off` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state:"stopped"}` |
+| `plugin_use` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, waiting_for_vm:bool}` |
+| `plugin_unuse` | 无 | `{kept_keys:[…]}`，只列保留的手动修改键名 |
 | `plugin_add` | `path`（本机绝对路径，由宿主以 `O_NOFOLLOW` 打开） | `{plugin, version, sha256}` |
 | `plugin_rm` | `plugin` | `{plugin, pending_accounts?}` |
 
@@ -785,6 +787,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_busy` | 扩展正在安装或卸载，或另一操作持有库锁 |
 | `plugin_unsupported` | 账号环境不支持扩展（无 `plugin_host`） |
 | `plugin_not_allowed` | 账号网络模式不是独立代理，或处于待绑定 |
+| `plugin_host_interface_unavailable` | 清单的 HTTP 策略不提供 Claude Code 接口 |
 | `plugin_settings_unreadable` | 该账号 `plugins.json` 或 `library.json` 无法读取 |
 | `port_in_use` | 稳定端口被占用 |
 | `account_ambiguous` | 多账号且未指定、无默认账号 |
@@ -797,15 +800,17 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 cch plugin ls                         列出已安装扩展与各账号状态（不输出令牌）
 cch plugin on <扩展> [-a <账号>]       在账号启用扩展，输出 127.0.0.1:<端口>
 cch plugin off <扩展> [-a <账号>]      停用
+cch plugin use <扩展> [-a <账号>]      为宿主 Claude Code 配置扩展
+cch plugin unuse                      还原宿主 Claude Code 设置，支持 App 退出后执行
 cch plugin add <本地包>                本地开发安装（.tar.gz），不冒充官方
 cch plugin rm <扩展>                   全局卸载
 ```
 
 - 别名 `cch p`。CLI 不访问签名索引，也没有 `--remote` 选项。
-- **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`add`、`rm` 之一时才走扩展子命令。其余情况保持现行回退：`cch plugin`、`cch p`、`cch plugin -- …`、`cch p -- …` 仍是对名为 `plugin`/`p` 的账号执行 `attach`；`cch plugin <其他词>` 保持现行的参数错误。`cch attach plugin`、`cch attach p -- …`、`cch claude`、`cch-claude` 不变。
-- `-a` 只能出现在 `on`/`off` 的扩展参数之后，须带值。
+- **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`use`、`unuse`、`add`、`rm` 之一时才走扩展子命令。其余情况保持现行回退：`cch plugin`、`cch p`、`cch plugin -- …`、`cch p -- …` 仍是对名为 `plugin`/`p` 的账号执行 `attach`；`cch plugin <其他词>` 保持现行的参数错误。`cch attach plugin`、`cch attach p -- …`、`cch claude`、`cch-claude` 不变。
+- `-a` 只能出现在 `on`、`off`、`use` 的扩展参数之后，须带值。
 - **退出码**：成功 `0`；参数错误 `2`（未知动词后的多余参数、缺少扩展名、`-a` 缺值或账号 ID 语法非法、`CCH_ACCOUNT` 语法非法、`add` 路径为空）；宿主返回 `account_ambiguous` 也为 `2`，并列出账号清单；其余宿主错误与连接失败为 `1`。
-- 令牌明文 Phase 1 只能在 App 界面复制，CLI 没有打印令牌的命令。
+- 手动配置时从 App 界面复制令牌。CLI 输出和控制协议只传递状态或键名。
 
 ### 8.3 状态投影
 
@@ -836,6 +841,17 @@ cch plugin rm <扩展>                   全局卸载
 | 19 | 实例 `running` 且 L、F 均成立 | `running` | `127.0.0.1:<端口>` + 令牌（遮盖） | 开 |
 | 20 | 其他（含实例 `starting`、尚未收到当前代次结果） | `starting` | 正在启动… | 开 |
 
+### 8.4 宿主 Claude Code 激活
+
+- `cch plugin use <id> [-a <account>]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
+- 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
+- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示用户先移除对应配置。保留其他 JSON 键值与既有权限，缩进和键顺序可能改变。新文件为 `0600`。已有文件的权限仍控制其中令牌的可读范围。
+- 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键，成功时只提示键名。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
+- `$CCHOUSE_HOME/plugins/host-activation.json` 是全局激活记录，由独立 `flock` 保护，按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。
+- 设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态，后提交目标，以便处理两个文件写入之间的进程中断。
+- `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。逐键对比当前值与 `applied`，相同则还原原值或删除原先不存在的键。已被外部改写的键保留并报告键名。用户删除的地址和令牌保持缺失。若 API Key 仍处于 cchouse 主动移除后的缺失状态，则恢复快照中的原值。完成后移除激活记录并保留设置文件。
+- 「使用中」要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。还原遇到不安全的宿主文件时留待用户修复后运行 `unuse`，扩展撤流照常进行。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
+
 ## 9. 硬不变量
 
 | 编号 | 内容 |
@@ -844,7 +860,7 @@ cch plugin rm <扩展>                   全局卸载
 | **INV-LISTEN** | 代理仅绑 `127.0.0.1`（全局唯一真实 `bind`）；逐请求严格校验 framing、唯一 `Host`、`Connection`、方法/路径与单一 `Bearer` 令牌（常量时间），拒绝 `Origin`/`Sec-*`/升级；转发前重建请求头并剥离凭据头；响应侧按 `Connection` 动态剥离逐跳字段、丢弃 trailer、剥离 `Set-Cookie` 与 `Location`，`3xx`/`101`/升级替换为 `502`，`204` 先于 `HEAD` 判定并拒绝任何 `Content-Length`/`Transfer-Encoding`，`HEAD` 响应与代理自产的 `HEAD` 错误均无正文且不分块，中途失败直接断开，错误不反射敏感信息 |
 | **INV-GATE** | 区分可监听与可转发；准入票据与所有 fd、握手、keep-alive、SSE 和待写缓冲在同一撤销域登记；任一失效事件（含 `forward_ready` 变假与实例更换）入域后 `≤ 1s` 关闭全部登记 fd（含空闲 keep-alive 与静默 SSE，不写 `503`）；L 成立而 F 为假期间的新连接得到 `503`；另一账号并发 SSE 不断流；`host_direct`/`offline`/待绑定/离线备份启动永不启扩展；在线导出由独占许可持有扩展启动禁令：取得许可起不启动新实例，取得 `clean` 下的零实例证明后直至清理完成保证零实例，失败退回停机；停止证明只认 `plugin_sweep_state == "clean"` 下的逐项 `stopped`/`absent` 或 VM 已停 |
 | **INV-ARTIFACT** | 官方索引须经内置 Ed25519 公钥离线验签，并在库锁内原子比较提交单调 `serial`；归档在同一 fd 上校验 `sha256` 后安全解包（逐组件含隐式父目录的 APFS 别名防护、独占创建、落盘名称复核）并原子发布；树摘要按逐字节冻结定义与共同向量计算，客机冷复制前确认源自已核验 `noexec` 挂载、复制后独立重算，不符拒启；安装在同一次库锁内完成核对至发布，发布前复核时效；`cchplugins` 只读 `noexec` 挂载；零安装脚本 |
-| **INV-SECRET** | 令牌按 `secrets/plugins/<account>/<plugin>.json`（`0600`）分层存储并绑定实例 UUID；停用、停机与重置保留端口和令牌；复制走私有剪贴板标记；不进 `config.json`、日志、`argv`、诊断包、vsock 与 `.cchbackup` |
+| **INV-SECRET** | 令牌按 `secrets/plugins/<account>/<plugin>.json`（`0600`）分层存储并绑定实例 UUID；停用、停机与重置保留端口和令牌；复制走私有剪贴板标记；宿主使用仅按 §8.4 写入 Claude Code 设置，激活记录只保存应用值的指纹；不进 `config.json`、日志、`argv`、诊断包、vsock 与 `.cchbackup` |
 | **INV-LIFECYCLE** | 删号、卸载、启用、停用与重置按事务提交点有序执行撤流、清理与回滚；加锁顺序固定；运行准入在撤销域内读取库项当前状态；卸载遇无法读取的设置保留原件与令牌并以 `pending_accounts` 续做；`on`/`off` 按 VM 状态有界等待，`off` 只凭停止证明成功 |
 | **INV-OSS** | 开源仓文档、示例与夹具只用 `hello-http`，零第三方私有名称、私有仓库名与本机绝对路径，`scripts/privacy-audit.sh` 零发现 |
 
