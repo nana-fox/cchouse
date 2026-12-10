@@ -679,11 +679,14 @@ final class AppModel: ObservableObject {
     /// Re-checked at the click: a folder that became unusable since the menu opened keeps the current directory.
     @discardableResult
     func openTerminalProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> Bool {
+        let name = (folder.hostPath as NSString).lastPathComponent
         if let reason = rt.folderUnavailable(folder) {
-            showToast("「\((folder.hostPath as NSString).lastPathComponent)」\(reason.label)，终端仍在原目录")
+            showToast("「\(name)」\(reason.label)，终端仍在原目录")
             return false
         }
-        rt.terminal.changeDirectory(projectGuestPath(folder, in: rt))
+        rt.terminal.changeDirectory(projectGuestPath(folder, in: rt)) { [weak self] entered in
+            if !entered { self?.showToast("无法进入「\(name)」，终端仍在原目录") }
+        }
         return true
     }
 

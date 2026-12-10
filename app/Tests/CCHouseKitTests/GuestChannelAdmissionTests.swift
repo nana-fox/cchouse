@@ -31,7 +31,7 @@ final class GuestChannelAdmissionTests: XCTestCase {
         var frames: [PTYFrame] = []
         while frames.count < 2 { frames += try decoder.feed(peer.receive(upTo: 4096, by: deadline)) }
         XCTAssertEqual(frames.map(\.kind), [.open, .data])
-        XCTAssertEqual(frames.last?.payload, Data("cd 'hello-http'\r".utf8))
+        XCTAssertEqual(frames.last?.payload, Data("cd 'hello-http'; printf '\\033]7;%s\\007' \"$PWD\"\r".utf8))
         rt.finishPluginEdit(permit)
         XCTAssertTrue(terminal.isLive)
         XCTAssertEqual(externalRevocations, 0)
