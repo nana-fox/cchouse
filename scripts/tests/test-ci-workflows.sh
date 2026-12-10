@@ -15,58 +15,91 @@ require_check(daily.fetch('permissions') == {'contents' => 'read', 'actions' => 
               'workflow must keep least-privilege read permissions for contents and actions')
 daily_jobs = daily.fetch('jobs')
 require_check(daily_jobs.transform_values { |job| job.values_at('name', 'runs-on') } == {
+                'preflight' => ['Preflight & privacy', 'ubuntu-latest'],
                 'scripts' => ['Privacy and shell checks', 'macos-15'],
                 'native' => ['Rust, App and CLI', 'macos-15'],
                 'guestd-linux' => ['Linux guest daemon', 'ubuntu-latest'],
               }, 'required check names or runners changed')
-require_check(daily_jobs.values.none? { |job| job.key?('if') }, 'required check gated at job level')
+preflight = daily_jobs.fetch('preflight')
+require_check(!preflight.key?('if') && !preflight.key?('needs') && preflight['timeout-minutes'] == 5,
+              'preflight must start unconditionally with a five-minute timeout')
+# Each exact job condition defines which scopes can request its runner.
+{
+  'scripts' => %w[docs version-bump swift],
+  'native' => %w[docs version-bump scripts],
+  'guestd-linux' => %w[docs version-bump scripts swift],
+}.each do |job_id, excluded_scopes|
+  job = daily_jobs.fetch(job_id)
+  condition = excluded_scopes.map { |kind| "needs.preflight.outputs.kind != '#{kind}'" }.join(' && ')
+  require_check(job['needs'] == 'preflight' && job['if'] == condition,
+                "#{job_id} must require successful preflight and skip #{excluded_scopes.join(', ')}")
+end
+require_check(daily_jobs.values.none? { |job| job.key?('permissions') },
+              'jobs must inherit the workflow read-only permissions')
 concurrency = daily.fetch('concurrency')
 require_check(concurrency.fetch('group').include?('|| github.run_id') &&
               concurrency.fetch('cancel-in-progress').include?("github.event_name == 'pull_request'"),
               'a later push could cancel a main CI run')
 daily_steps = daily_jobs.values.flat_map { |job| job.fetch('steps') }
 daily_commands = daily_steps.map { |step| step['run'] }.compact.join("\n")
-require_check(daily_commands.include?('scripts/privacy-audit.sh') && daily_commands.include?('scripts/run-shell-tests.py') && daily_commands.include?('scripts/tests/test-*.sh'), 'missing fast scripts/privacy layer')
-audit = daily_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
-require_check(audit && !audit.key?('if'), 'docs or version bumps bypass worktree privacy audit')
-scope = daily_steps.select { |step| step['id'] == 'scope' }
-require_check(scope.length == daily_jobs.length && scope.all? { |step| !step.key?('if') && step.fetch('run').include?('scripts/ci-scope.py') },
-              'scope must run scripts/ci-scope.py on both PRs and main pushes')
-validate_plist = daily_steps.find { |step| step['name'] == 'Validate Info.plist' }
+require_check(daily_steps.all? { |step| !step['uses'].to_s.start_with?('actions/') || step['uses'].match?(/@[0-9a-f]{40}\z/) },
+              'actions must remain pinned to commit SHAs')
+preflight_steps = preflight.fetch('steps')
+checkout = preflight_steps.first
+require_check(checkout['uses'].to_s.start_with?('actions/checkout@') && !checkout.key?('if') &&
+              checkout.dig('with', 'fetch-depth') == 0 && checkout.dig('with', 'persist-credentials') == false,
+              'preflight must check out full history without persisting credentials')
+audit = preflight_steps.find { |step| step['run'] == 'scripts/privacy-audit.sh' }
+require_check(audit && !audit.key?('if') && !audit.key?('continue-on-error'),
+              'every PR and main push must pass the worktree privacy audit')
+scope = preflight_steps.find { |step| step['id'] == 'scope' }
+require_check(scope && !scope.key?('if') && preflight_steps.index(audit) < preflight_steps.index(scope) &&
+              scope.fetch('run').include?('scripts/ci-scope.py') &&
+              preflight.dig('outputs', 'kind') == '${{ steps.scope.outputs.kind }}' &&
+              daily_steps.count { |step| step['id'] == 'scope' } == 1,
+              'scope must run once after the privacy audit and export kind to downstream jobs')
+tier = preflight_steps.find { |step| step['name'] == 'Print release tier for the PR candidate' }
+require_check(tier && tier['if'] == "github.event_name == 'pull_request'" &&
+              tier.fetch('run').include?('scripts/release-tier.sh --head "$PR_HEAD"'),
+              'preflight must report release tier for every PR')
+validate_plist = preflight_steps.find { |step| step['name'] == 'Validate Info.plist' }
 require_check(validate_plist && validate_plist['if'] == "steps.scope.outputs.kind == 'version-bump'" &&
-              validate_plist['run'] == '/usr/bin/plutil -lint app/Resources/Info.plist',
-              'version-bump Info.plist lint check is missing')
-full = daily_steps.find { |step| step['run'] == 'bash scripts/ci-native.sh test' }
-require_check(full && full['if'] == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts' && steps.scope.outputs.kind != 'swift'",
-              'main pushes do not always reach full native tests')
-native_setup_if = "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'"
+              validate_plist.fetch('run').start_with?('python3 -I '),
+              'version-bump Info.plist validation must run with isolated Python on Ubuntu')
+native_steps = daily_jobs.fetch('native').fetch('steps')
+full = native_steps.find { |step| step['name'] == 'Build and test from the checked-in lockfiles' }
+require_check(full && full['if'] == "needs.preflight.outputs.kind != 'swift'" && full['run'] == 'bash scripts/ci-native.sh test',
+              'full scope must run locked native tests')
 [
   'Select toolchains and fingerprint their build identities',
   'Cache Rust dependencies and workspace artifacts',
   'Cache App SwiftPM',
   'Cache CLI SwiftPM',
 ].each do |step_name|
-  step = daily_steps.find { |item| item['name'] == step_name }
-  require_check(step && step['if'] == native_setup_if, "#{step_name} must skip docs, version-bump, and scripts")
+  step = native_steps.find { |item| item['name'] == step_name }
+  require_check(step && !step.key?('if'), "#{step_name} must run on both native scopes")
 end
 linux_steps = daily_jobs.fetch('guestd-linux').fetch('steps')
 linux_test = linux_steps.find { |step| step['name'] == 'Test Linux guestd with systemd cgroup delegation' }
-require_check(linux_test && linux_test['if'] == native_setup_if &&
+require_check(linux_test && !linux_test.key?('if') &&
               linux_test.fetch('run').include?('--property=Delegate=yes') &&
               linux_test.fetch('run').include?('CCH_TEST_DELEGATED_CGROUP=1') &&
               linux_test.fetch('run').include?('test --manifest-path rust/Cargo.toml -p cch-guestd --locked'),
               'Linux guestd must run locked tests in a delegated cgroup outside fast scopes')
 linux_lint = linux_steps.find { |step| step['name'] == 'Lint Linux guestd and its tests' }
-require_check(linux_lint && linux_lint['if'] == native_setup_if &&
+require_check(linux_lint && !linux_lint.key?('if') &&
               linux_lint.fetch('run').include?('clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings'),
               'Linux guestd must run locked Clippy on all targets outside fast scopes')
-swift = daily_steps.find { |step| step['if'] == "steps.scope.outputs.kind == 'swift'" }.fetch('run')
-require_check(swift.include?('cargo build') && swift.include?('--exclude cch-guestd') &&
-              swift.include?('--features tokio/process') &&
-              swift.include?('with-case-sensitive-apfs.sh') && !swift.match?(/cargo (clippy|test)/),
+swift = native_steps.find { |step| step['name'] == 'Build the host Rust libraries and run Swift tests' }
+require_check(swift && swift['if'] == "needs.preflight.outputs.kind == 'swift'" &&
+              swift.fetch('run').include?('cargo build') && swift['run'].include?('--exclude cch-guestd') &&
+              swift['run'].include?('--features tokio/process') &&
+              swift['run'].include?('with-case-sensitive-apfs.sh') && !swift['run'].match?(/cargo (clippy|test)/),
               'Swift-only checks must build host Rust and run only Swift tests')
-shell_tests = daily_steps.find { |step| step['name'] == 'Run shell tests' }
-require_check(shell_tests.fetch('if') == "steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'", 'docs or version bumps needlessly run shell tests')
+shell_tests = daily_jobs.fetch('scripts').fetch('steps').find { |step| step['name'] == 'Run shell tests' }
+require_check(shell_tests && !shell_tests.key?('if') &&
+              shell_tests.fetch('run').include?('scripts/run-shell-tests.py scripts/tests/test-*.sh guest-image/tests/test-*.sh'),
+              'scripts and full scopes must run the full shell test suite')
 require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('Swatinem/rust-cache@') }, 'Rust cache is missing')
 %w[app cli].each do |package|
   require_check(daily_steps.any? { |step| step['uses'].to_s.start_with?('actions/cache@') && step.dig('with', 'path') == "#{package}/.build" }, "#{package}/.build has no cache")
@@ -74,8 +107,6 @@ end
 app_cache = daily_steps.find { |step| step.dig('with', 'path') == 'app/.build' }.fetch('with')
 require_check(app_cache.fetch('restore-keys').include?('rust/Cargo.lock'),
               'App prefix restore could reuse a test bundle linked against different Rust inputs')
-require_check(daily_commands.include?('scripts/ci-native.sh test'), 'locked native test entry point is missing')
-require_check(daily_commands.include?('guest-image/tests/test-*.sh'), 'guest image fixtures are missing from push CI')
 require_check(!daily_commands.include?('soak-disk.sh'), 'the real VM disk soak reached push CI')
 require_check(!daily_commands.match?(/verify-release-base|build-dmg|build-app/), 'heavy release work reached the push workflow')
 require_check(scheduled.fetch('on').keys.sort == %w[schedule workflow_dispatch], 'weekly/manual triggers are missing')
@@ -230,7 +261,7 @@ Dir.mktmpdir do |repo|
         require_check(status.success? && actual == "kind=#{expected}", "wrong scope for #{label}: got #{actual.inspect}, expected kind=#{expected}")
       end
 
-      scope_script = scope.first.fetch('run')
+      scope_script = scope.fetch('run')
       {
         "docs/中文\n名称.md" => 'docs', 'docs/screenshots/product.png' => 'docs',
         'docs/releases/README.md' => 'scripts', 'README.en.md' => 'scripts',
@@ -290,6 +321,26 @@ Dir.mktmpdir do |repo|
       git('checkout', '--quiet', '--detach', origin)
       ver_head = write_plist('0.1.13', '14')
       check_scope(repo, scope_script, base_env.merge('EVENT_NAME' => 'pull_request', 'PR_BASE' => origin, 'PR_HEAD' => ver_head), 'version-bump', 'PR version-bump')
+      plist_script = validate_plist.fetch('run')
+      plist_path = 'app/Resources/Info.plist'
+      valid_plist = File.read(plist_path)
+      {
+        'valid' => valid_plist,
+        'valid prerelease' => valid_plist.sub('0.1.13', '0.1.13-rc.1'),
+        'wrong bundle identifier' => valid_plist.sub('com.cchouse.app', 'com.example.other'),
+        'missing version' => valid_plist.sub(%r{<key>CFBundleVersion</key>\s*<string>14</string>}, ''),
+        'duplicate version' => valid_plist.sub('</dict>', '<key>CFBundleVersion</key><string>14</string></dict>'),
+        'invalid short version' => valid_plist.sub('0.1.13', '0.1'),
+        'invalid build string' => valid_plist.sub('<string>14</string>', '<string>01</string>'),
+        'build number has wrong type' => valid_plist.sub('<string>14</string>', '<integer>14</integer>'),
+        'unknown plist element' => valid_plist.sub('</dict>', '<unknown/></dict>'),
+        'malformed XML' => valid_plist.sub('</dict>', ''),
+      }.each do |label, content|
+        File.write(plist_path, content)
+        details, status = Open3.capture2e(base_env, 'bash', '-e', '-c', plist_script)
+        require_check(status.success? == label.start_with?('valid'), "plist validation for #{label}: #{details}")
+      end
+      File.write(plist_path, valid_plist)
 
       git('checkout', '--quiet', '--detach', origin)
       write_plist('0.1.13', '14')

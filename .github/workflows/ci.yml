@@ -15,21 +15,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  scripts:
-    name: Privacy and shell checks
-    runs-on: macos-15
-    # Recovery and interruption fixtures exercise the full release script.
-    timeout-minutes: 10
+  preflight:
+    name: Preflight & privacy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.scope.outputs.kind }}
     steps:
-      - &checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: Audit the worktree
         run: scripts/privacy-audit.sh
-      - &test_scope
-        name: Determine test scope
+      - name: Determine test scope
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -51,9 +50,21 @@ jobs:
           printf '%s\n' "$tier" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Validate Info.plist
         if: steps.scope.outputs.kind == 'version-bump'
-        run: /usr/bin/plutil -lint app/Resources/Info.plist
+        run: python3 -I "${GITHUB_WORKSPACE:-$PWD}/scripts/ci-scope.py" --validate-plist
+
+  scripts:
+    name: Privacy and shell checks
+    runs-on: macos-15
+    needs: preflight
+    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'swift'
+    # Recovery and interruption fixtures exercise the full release script.
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Run shell tests
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump'
         env:
           CCH_HOSTILE: '1'
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -66,6 +77,8 @@ jobs:
   native:
     name: Rust, App and CLI
     runs-on: macos-15
+    needs: preflight
+    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'scripts'
     timeout-minutes: 20
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -74,12 +87,10 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - *checkout
-      - *test_scope
       - name: Select toolchains and fingerprint their build identities
         id: toolchain
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         env:
-          PR_SCOPE: ${{ steps.scope.outputs.kind }}
+          PR_SCOPE: ${{ needs.preflight.outputs.kind }}
         run: |
           test "$(uname -m)" = arm64
           test -x "$DEVELOPER_DIR/usr/bin/xcodebuild"
@@ -95,7 +106,6 @@ jobs:
           fingerprint="$( { xcodebuild -version; swift --version; sw_vers -buildVersion; rustc -Vv; } | shasum -a 256 )"
           echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
       - name: Cache Rust dependencies and workspace artifacts
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
         with:
           workspaces: rust -> target
@@ -103,7 +113,6 @@ jobs:
           cache-workspace-crates: 'true'
       - name: Cache App SwiftPM
         id: app-cache
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: app/.build
@@ -112,20 +121,19 @@ jobs:
           restore-keys: swift-app-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'rust/Cargo.toml', 'rust/*/Cargo.toml', 'rust/Cargo.lock', 'rust/*/src/**', 'rust/*/build.rs', 'rust/*/include/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}-
       - name: Cache CLI SwiftPM
         id: cli-cache
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: cli/.build
           key: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-${{ hashFiles('app/Sources/CCHCore/**', 'cli/Sources/**', 'cli/Tests/**', 'scripts/ci-native.sh', '.github/workflows/ci.yml') }}
           restore-keys: swift-cli-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'cli/Package.swift', 'cli/Package.resolved') }}-
       - name: Build and test from the checked-in lockfiles
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts' && steps.scope.outputs.kind != 'swift'
+        if: needs.preflight.outputs.kind != 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
         run: bash scripts/ci-native.sh test
       - name: Build the host Rust libraries and run Swift tests
-        if: steps.scope.outputs.kind == 'swift'
+        if: needs.preflight.outputs.kind == 'swift'
         env:
           CCH_APP_CACHE_HIT: ${{ steps.app-cache.outputs.cache-hit }}
           CCH_CLI_CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
@@ -157,17 +165,16 @@ jobs:
   guestd-linux:
     name: Linux guest daemon
     runs-on: ubuntu-latest
+    needs: preflight
+    if: needs.preflight.outputs.kind != 'docs' && needs.preflight.outputs.kind != 'version-bump' && needs.preflight.outputs.kind != 'scripts' && needs.preflight.outputs.kind != 'swift'
     timeout-minutes: 15
     env:
       RUSTFLAGS: -D warnings
     steps:
       - *checkout
-      - *test_scope
       - name: Select the Rust toolchain
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy
       - name: Test Linux guestd with systemd cgroup delegation
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         run: |
           # Browser probe fixtures invoke the sqlite3 CLI. x11rb needs no system X11 libraries.
           if ! command -v sqlite3 >/dev/null; then
@@ -181,5 +188,4 @@ jobs:
             CCH_TEST_DELEGATED_CGROUP=1 \
             cargo +1.93.1 test --manifest-path rust/Cargo.toml -p cch-guestd --locked
       - name: Lint Linux guestd and its tests
-        if: steps.scope.outputs.kind != 'docs' && steps.scope.outputs.kind != 'version-bump' && steps.scope.outputs.kind != 'scripts'
         run: cargo +1.93.1 clippy --manifest-path rust/Cargo.toml -p cch-guestd --all-targets --locked -- -D warnings
