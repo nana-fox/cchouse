@@ -426,7 +426,8 @@ final class AccountDesktopApps {
         while let remaining = Self.remaining(until: deadline) {
             let current = try await status(nil, timeout: min(remaining, 2))
             if let entry = current.state.entry, entry.run == .stopped { return }
-            try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))), clock: .continuous)
+            let nextCheck = ContinuousClock.now.advanced(by: .milliseconds(150))
+            try await Task.sleep(until: min(deadline, nextCheck), clock: .continuous)
         }
         throw DesktopGuest.Code.stopUnverified
     }
@@ -730,7 +731,8 @@ final class AccountDesktopApps {
                 case .accepted, .running, .unknown: break
                 }
             }
-            try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(500))), clock: .continuous)
+            let nextCheck = ContinuousClock.now.advanced(by: .milliseconds(500))
+            try await Task.sleep(until: min(deadline, nextCheck), clock: .continuous)
         }
         throw DesktopAppError.packageFailed
     }
