@@ -1370,6 +1370,85 @@ final class UXSnapshotTests: XCTestCase {
         try shot("overview-pending", OverviewView(rt: pendingRuntime), model: pendingModel, canvas: Self.pageCanvas)
     }
 
+    @MainActor func testDesktopOAuthRespectsModalCLIAndAccountOperationGates() throws {
+        let account = fixtureAccount(.hostDirect)
+        let (model, root) = try makeModel(account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.runtime(account.id))
+        model.selectedID = rt.id
+        rt.applyUIPreviewState(mode: .hostDirect, claude: nil)
+        model.desktopPreview = .init(account: rt.id, installed: true, window: true)
+        let receive = try XCTUnwrap(rt.desktopApps.onOAuth)
+
+        model.tab = .application
+        model.sheet = .extensions
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .application, "A sheet also guards the switch to Browser")
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+        model.sheet = nil
+
+        model.tab = .application
+        model.noteUserGesture(rt)
+        model.dialog = .error("示例")
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .application)
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+        model.dialog = nil
+
+        model.tab = .browser
+        model.noteUserGesture(rt)
+        model.oauthPending = rt.id
+        receive(.appActivated)
+        XCTAssertEqual(model.tab, .browser, "The CLI OAuth flow retains its Browser workspace")
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id))
+        model.oauthPending = nil
+
+        model.tab = .application
+        model.noteUserGesture(rt)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .application)
+        XCTAssertFalse(model.clipboardPaused.contains(rt.id), "A refused event must not change clipboard state")
+        rt.finishOperation(permit)
+
+        receive(.browserOpened)
+        XCTAssertEqual(model.tab, .browser)
+        XCTAssertTrue(model.clipboardPaused.contains(rt.id))
+        receive(.appActivated)
+        XCTAssertEqual(model.tab, .application)
+    }
+
+    @MainActor func testDesktopFirstInstallCanRetryAfterAccountStartFails() async throws {
+        let account = fixtureAccount(.hostDirect)
+        let (model, root) = try makeModel(account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.runtime(account.id))
+        rt.preparationBlocksStart = { true }
+        let digest = String(repeating: "a", count: 64)
+        let app = try JSONDecoder().decode(DesktopAppIndex.Entry.self, from: Data("""
+        {"id":"claude-desktop","name":"Claude Desktop","version":"1.0.0","min_app_version":"0.1.0",
+         "variants":[{"base_disk_id":"\(digest)","architecture":"arm64","manifest_sha256":"\(digest)",
+         "manifest_size":1,"artifacts":[{"sha256":"\(digest)","size":1,
+         "url":"https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/example.deb"}]}]}
+        """.utf8))
+        let selection = DesktopArtifactStore.Selection(
+            app: app, variant: try XCTUnwrap(app.variants.first),
+            authorization: .init(appVersion: app.version, manifestDigest: digest, indexSerial: 1,
+                                 indexDigest: digest, expiresAt: "2099-01-01T00:00:00Z")
+        )
+        let key = ObjectIdentifier(rt)
+        model.openDesktop(rt, replacing: selection)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.desktopActions[key]?.work != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let failure = try XCTUnwrap(model.desktopActions[key]?.failure)
+        XCTAssertEqual(failure, .install)
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(failure: failure, stopped: true)).open, .firstInstall)
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(failure: .open)).open, .disabled)
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
     @MainActor func testDesktopTabFollowsTheSelectedDiskRegistration() throws {
         let account = fixtureAccount(.hostDirect)
         let (model, root) = try makeModel(account: account)
@@ -1396,6 +1475,7 @@ final class UXSnapshotTests: XCTestCase {
         model.setTab(.application)
         try Data(count: 8192).write(to: disk, options: .atomic)
         XCTAssertTrue(rt.desktopApps.presentation.recordUnreadable)
+        XCTAssertEqual(model.desktopRow(for: rt)?.spec.text, "应用状态无法读取")
         XCTAssertEqual(model.visibleTab, .overview)
         XCTAssertFalse(GuestDisplayView.isHostShortcut(key: "4", modifiers: [.command], tabs: model.visibleTabs))
     }

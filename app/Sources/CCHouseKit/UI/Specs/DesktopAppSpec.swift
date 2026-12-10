@@ -72,7 +72,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         if f.work == .opening { return row("正在打开…", .progress) }
         if f.failure == .install { return row("装入失败", f.authorization == nil ? .firstInstall : .disabled, red: true) }
         if f.failure == .upgrade { return row("更新失败", f.update && !f.knownActive ? .chooseUpdate : .disabled, red: true) }
-        if f.failure == .open { return row("打开失败", .current, red: true) }
+        if f.failure == .open { return row("打开失败", f.installed ? .current : .disabled, red: true) }
         if let authorization = f.authorization { return row(authorization, f.installed ? .current : .disabled) }
         if f.knownActive {
             let status = f.hasWindow ? "运行中" : "窗口已关闭"

@@ -117,7 +117,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
                     return left < right
                 }) else { return nil }
                 return .init(id: entry.id, name: entry.name, version: bundle.version, description: entry.description,
-                             local: false, removing: removing)
+                             local: false, removing: entry.state == .removing || removing)
             }
         }
         return Self.spec(listing: listing, library: library, progress: progress)

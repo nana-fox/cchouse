@@ -438,6 +438,8 @@ final class AppModel: ObservableObject {
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
             guard let self, let rt, self.selected === rt, self.visibleTabs.contains(.application),
+                  self.sheet == nil, self.dialog == nil, self.oauthPending != rt.id,
+                  rt.lifecycleRefusal == nil, rt.vmState != .stopping,
                   self.tab == .browser || self.tab == .application else { return }
             if stage == .browserOpened { self.desktopLaunchNavigation = nil }
             self.programmaticFocus(rt)
@@ -760,7 +762,11 @@ final class AppModel: ObservableObject {
         let presentation = desktopPresentation(for: rt)
         let projection = rt.desktopAppProjection
         let installed = presentation.installed
-        guard cached != nil || installed != nil || presentation.knownActiveVersion != nil || presentation.pending != nil
+        let guest = projection.guest
+        let entry = guest?.entry
+        let recordUnreadable = presentation.recordUnreadable || entry?.install == .unknown
+        guard cached != nil || installed != nil || presentation.knownActiveVersion != nil ||
+              presentation.pending != nil || recordUnreadable
         else { return nil }
         let selection = desktopSelection(for: rt)
         let active = presentation.knownActiveVersion != nil
@@ -770,8 +776,6 @@ final class AppModel: ObservableObject {
         let update = version.flatMap(DebianVersion.init).flatMap { version in
             selection.flatMap { DebianVersion($0.app.version) }.map { version < $0 }
         } ?? false
-        let guest = projection.guest
-        let entry = guest?.entry
         let pending = presentation.pending
         var facts = DesktopAppRowSpec.Facts()
         facts.installed = installed != nil
@@ -797,7 +801,7 @@ final class AppModel: ObservableObject {
             }
         }
         facts.libraryUnreadable = catalog.library == nil || catalog.revocations == nil
-        facts.recordUnreadable = presentation.recordUnreadable || entry?.install == .unknown
+        facts.recordUnreadable = recordUnreadable
         facts.revoked = version.map { version in
             catalog.lastVerifiedRevocations.contains { $0.matches(id: DesktopGuest.appID, version: version) }
         } ?? false
@@ -864,7 +868,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?) {
+    func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?) {
         guard rt.lifecycleRefusal == nil else { return }
         let key = ObjectIdentifier(rt)
         guard desktopActions[key]?.work == nil else { return }
@@ -874,6 +878,7 @@ final class AppModel: ObservableObject {
         desktopActions[key] = .init(work: .opening)
         Task { [weak self, weak rt] in
             guard let self, let rt else { return }
+            var packageFailure: DesktopAppRowSpec.Failure? = selection.map { _ in wasInstalled ? .upgrade : .install }
             do {
                 if rt.vmState == .stopped {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -898,6 +903,7 @@ final class AppModel: ObservableObject {
                 if let selection {
                     desktopActions[key] = .init(work: wasInstalled ? .upgrading : .installing)
                     try await rt.desktopApps.install(selection)
+                    packageFailure = nil
                     desktopCapacity[key] = nil
                     desktopReinstallAccounts.remove(rt.id)
                     desktopActions[key] = .init(work: .opening)
@@ -915,16 +921,12 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 guard desktopActions[key]?.work != .exiting else { return }
-                let failure: DesktopAppRowSpec.Failure
                 if let space = error as? DesktopArtifactStore.InsufficientSpace {
                     desktopCapacity[key] = space
                     desktopActions[key] = nil
                     return
                 }
-                else if desktopActions[key]?.work == .upgrading { failure = .upgrade }
-                else if desktopActions[key]?.work == .installing { failure = .install }
-                else { failure = .open }
-                desktopActions[key] = .init(failure: failure)
+                desktopActions[key] = .init(failure: packageFailure ?? .open)
             }
         }
     }
