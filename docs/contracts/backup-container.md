@@ -63,6 +63,16 @@ Chromium 暂停租约覆盖客机导出或恢复阶段。导出对非空 SQLite 
 - **扩展不入备份**：v1 不包含扩展制品、扩展库状态、启用意图（`plugins.json`）、稳定端口、令牌（`secrets/plugins/`）与客机扩展数据目录（`/var/lib/cch-plugins/`），不为此新增 TLV 标签或 manifest 键。恢复出的账号扩展全部为停用，需在目标机重新安装并启动。离线临时启动的导出/恢复 VM 不附加 `cchplugins`、不运行扩展。在线导出时，导出的账号独占操作许可同时持有该账号的**扩展启动禁令**：取得许可后、把 `__cchouse_transfer__` 加入 `cchshare` 之前设置禁令并撤流（扩展代理返回 `503`），取消许可前尚未发出的对账与排队重试，下发 `plugins: []`（不带 `stop_ids`）的 `plugin_sync`，响应须为 `plugin_sweep_state == "clean"` 且完整停止账本每项为 `stopped`（零实例证明），否则中止导出。从取得许可起不启动新实例，从取得零实例证明起至清理完成保证零实例。禁令持有期间普通对账、控制通道重连、guestd 重启后的对账与排队重试都只下发空期望集合，不启动任何扩展。传输共享从 `cchshare` 移除且对应 `share_fence_commit` 成功后才清除禁令并恢复扩展；移除或提交失败时沿用 `AccountBackupCoordinator.cleanupResources` 的 `stopForBackup` 停机退路，VM 确认停止后才清除禁令。因此导出挂载期间不存在扩展实例；扩展进程的私有挂载命名空间另外遮蔽 `/mnt/share`，作为纵深防御，由隔离探针单独验证。见 [扩展契约 §3.5、§7.5](plugin.md#75-停机重置换节点与备份)。
 - 备份口令不持久化。复制时写入 `org.nspasteboard.TransientType` 和 `com.cchouse.backup-passphrase`，同步至客机时跳过带私有标记的剪贴板条目。默认 60 秒到期后仅清理仍持有原标记且 `changeCount` 等于写入时记录值的剪贴板。
 
+## 托管桌面应用与在线导出
+
+- `CCHBK01` 格式 v1 的头部、manifest、TLV、密钥派生和加密分块零改动。桌面应用制品、登记、启动意图、应用专属资料（含 Electron profile、Cookie、keyring 及应用登录态）均在 v1 白名单之外。现有 Claude Code 白名单仅携带 CLI 逻辑态，Chromium 仍使用 basic 存储并执行 v11 门禁。
+- 在线导出在 `AccountBackupCoordinator` 取得账号独占许可时，在宿主封闭新的托管启动、窗口二次激活、MIME/深链与包作业，取消尚未发出的排队操作。等待已开始的 dpkg/apt 作业结束，向客机下发 `desktop_quiesce(purpose:"backup")`，客机冻结对应入口后确认全部受管应用 service/scope 和可脱离后代为空。以同一 VM、guestd boot ID、控制连接及导出操作的 `desktop_quiesced` 或等价查询回执证明停净。应用证明与上节服务零实例证明均通过后才允许挂载可写 `__cchouse_transfer__`。
+- 应用（含可识别的非托管实例）仍运行、包作业未收口、任一回执缺失或无法证明停净时，不挂传输共享。提示先退出或沿用已有停机导出路径。能够使用桌面控制协议的客机均须取得本次 `desktop_quiesce` 回执，普通状态查询即便显示 `absent` 也不证明已冻结。
+- 旧客机省略回执须同时满足两项正向证据。其一是与账号实例和当前磁盘代次匹配的有效宿主登记显示 `never_admitted:true`，自已验证黄金盘创建起持久保留。其二是本次 VM 确认从未附加应用设备，且当前握手身份与已知不具备托管应用入口的客机构建匹配。新控制连接重验 VM 与 boot ID。登记缺失（包括已有盘的 `ENOENT`）、损坏、来源不明、磁盘代次无法验证或仅有空应用列表时，这条退路不成立。 [磁盘代次登记](storage-layout.md#桌面应用与布局兼容)
+- 禁令覆盖恢复控制连接、guestd 重启、传输共享挂载与提取，直到共享移除且相应 `share_fence_commit` 成功。新 guestd 默认禁启，旧 boot ID 的回执作废。意外断线期间不继续打开共享。清理失败按 `stopForBackup` 退回停机，确认 VM 停止后才释放禁令。临时离线导出/恢复 VM 不附加 `cchapps`，不自动启动应用。
+- 若导出窗口内检查发现非托管实例或失去停净证据，停止提取并清理共享，归档不发布。连续禁启覆盖受控入口，客机任意命令执行的账号内信任边界与复核时点见[桌面应用契约 §5](desktop-app.md#5-cgroup停止和导出)。
+- 恢复创建新的账号磁盘代次，无桌面应用装入记录。恢复结果页可显示「扩展与桌面应用需在恢复后重新启用或登录」。参见[桌面应用契约 §5](desktop-app.md#5-cgroup停止和导出)。
+
 ## 版本演进
 
 头部和 manifest 均使用 `format_version = 1`。添加不影响安全判定的可选 manifest JSON 键时继续使用 v1，旧读取端忽略未知 JSON 键。增加 TLV 标签或更换 KDF、AEAD 或分块契约时发布 v2，并在新读取端保留 v1 读取能力。v2 头部需保留旧端可解码的版本字段及头部结构，让 v1 读取端用 `unsupportedVersion` 提示升级。

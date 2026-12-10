@@ -153,7 +153,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 
 子进程依次执行，任一步失败都把一个错误码写入状态管道后 `_exit`，目标程序不会执行：
 
-1. 新建挂载命名空间，递归设为私有传播，按 §3.5 完成遮蔽并读取 `/proc/self/mountinfo` 核验。
+1. 新建挂载命名空间，递归设为私有传播，按 §3.5 完成遮蔽、安装过滤后的 procfs，并读取 `/proc/self/mountinfo` 核验。
 2. `fchdir` 到数据目录 fd。
 3. 关闭 fd：保留 0（`/dev/null`）、1 和 2（supervisor 的有界日志管道）、状态管道写端和执行文件 fd，其余全部关闭。保留的两个 fd 都带 `O_CLOEXEC`，`execveat` 成功时自动关闭。
 4. 仍为 root 时，用 `PR_CAPBSET_DROP` 逐项清空 bounding set，清空 ambient 集，并确认 `PR_SET_KEEPCAPS` 为 0。
@@ -180,6 +180,7 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 6. 探针前后宿主命名空间的 `/proc/self/mountinfo` 一致，无挂载泄漏。
 7. `/mnt/cchplugins` 挂载核验（§4.6）通过。
 8. 内核支持对 `AF_UNIX` 已连接 socket 读取 `SO_PEERPIDFD`（探针以一对本地 socket 实测）。不支持时 `plugin_host` 不报告。未附加 `cchplugins` 设备时探针在本项失败，`plugin_host` 不报告。
+9. 以降权探针读取 root 持有的、已知存活的 `claude` 合成进程 PID，断言 PID 目录不可枚举、`cmdline` 打开失败且自身 `/proc/self` 可读。核验 §3.5 的会话 socket 边界。进程与会话入口探测不通过时不报告 `plugin_host`，真实实例也不执行。
 
 探针总时限 3 秒。超时或失败时只清理探针叶子（`cgroup.kill`、等待清空至多 2 秒、`rmdir`），不触碰 `sessions/` 或其他叶子；残留叶子留给下次启动清扫。探针失败时 `plugin_sync` 对所有启用项返回 `unsupported`，账号的终端、浏览器、共享目录等常规功能不受影响。现行镜像与旧盘的可用性由 L2 实测。
 
@@ -195,15 +196,22 @@ cgroup v2 不允许启用了 domain 控制器的非根组内直接驻留进程�
 | `/mnt/cchbin` | `cchbin` | 遮蔽 |
 | `/mnt/cchclaude` | `cchclaude` | 遮蔽 |
 | `/mnt/cchplugins` | `cchplugins` | 遮蔽（扩展从客机本地存储执行，§4.6） |
+| `/mnt/cchapps`、`/var/lib/cch-desktop` | 账号 VM 专用应用制品与 root 核验工作区 | 遮蔽，即使该 VM 无设备也遮蔽现有目录 |
+| `/run/user` | 用户运行根，含统一 X 会话的 D-Bus、IBus/IME、Secret Service、portal 与托管应用激活入口 | 遮蔽整个根，覆盖晚创建的 UID 目录。不存在时 supervisor 先以 `root:root 0755` 创建 |
 | `/run/cch-guestd`、IME 私有 socket 目录、`/tmp/.X11-unix` | 客机运行时 | 遮蔽 |
+| `/proc` | 客机 PID 命名空间 | 在扩展私有挂载命名空间新挂 `procfs`，`hidepid=invisible,nosuid,nodev,noexec`，无豁免 GID |
 | `/var/lib/cch-plugins/.store/<tree_sha256>/` | 客机本地核验副本 | 只读可见 |
 | `/var/lib/cch-plugins/<id>/` | 扩展数据目录 | 专属用户可读写 |
 | `/run/cch-plugins/<instance_id>/` | 实例端点目录（§3.6） | 本实例专属用户可读写；父目录 `0711` 不可列举 |
 | 其他系统路径 | 客机盘 | 按普通文件权限 |
 
-- 遮蔽方式：在路径上挂载 `tmpfs`（`ro,nosuid,nodev,noexec,mode=0000`，属主 root）。不存在的路径（除 `/Users`、`/Volumes` 外）跳过。宿主新增的其他 VirtioFS 设备须同步加入此表，默认遮蔽。
+- 遮蔽方式：在路径上挂载 `tmpfs`（`ro,nosuid,nodev,noexec,mode=0000`，属主 root）。不存在的路径（除 `/Users`、`/Volumes`、`/run/user` 外）跳过。宿主新增的其他 VirtioFS 设备须同步加入此表，默认遮蔽。
 - 核验：遮蔽后读取 `/proc/self/mountinfo`，要求所有挂载项都没有 `shared:` 或 `master:` 传播标记，且表中每个存在的遮蔽路径最上层挂载为上述 `tmpfs`。核验失败返回 `mask_failed`。
+- procfs 使用新挂载实例，禁止改动客机原 `/proc`。复核过滤和挂载标志，遮蔽任何可访问的未过滤 procfs 别名，关闭继承的旧 procfs fd。以真实服务 UID 确认其他 UID 的进程目录不枚举、不能由已知 PID 读取其 `cmdline`（`ENOENT` 或 `EACCES`），并用合成回调验证最初 MIME 处理器和厂商入口两个窗口。路径遮蔽的 `EACCES` 判据继续适用于 tmpfs 项。 [Linux procfs 挂载选项](https://docs.kernel.org/filesystems/proc.html)
 - 验收判据统一为：以专属 UID 对遮蔽路径执行 `opendir`、`open` 或访问其下任意子路径都得到 `EACCES`。L2 以真实扩展在两个时机实测：稳定运行时、共享代次栅栏与同路径绑定对账进行中及完成后。
+- 统一会话和 `cchapps` 上线时，真实服务探针同时断言 `/mnt/cchapps`、应用工作区、用户 `bus` 和会话 socket 拒绝访问，覆盖 guestd 重启前后、新旧底包及设备挂载或共享变化。新会话根下晚到的 socket 不传播进扩展命名空间。详见[桌面应用契约](desktop-app.md)。
+- 服务仍共享账号网络命名空间，挂载遮蔽对抽象 `AF_UNIX` 地址无效。统一会话的 D-Bus、IBus、portal、keyring 及应用控制入口仅可用受遮蔽的路径型 socket，禁止发布 `unix:abstract=`、`unix:tmpdir=` 或含抽象回退的地址。新会话关闭 Xorg 抽象 `local` 监听，保留路径型 X11 和 Xauthority。旧会话可有既有 Xorg 抽象监听，必须启用 Xauthority cookie 认证且无 `xhost` 放行规则。旧盘的应用准入按桌面契约探测。 [统一会话约束](desktop-app.md#4-统一-x-会话钥匙环与窗口)
+- 在真实服务探针中枚举 `/proc/net/unix` 的 `@` 条目并按客机会话进程/套接字归属核对。新会话所列入口不得有抽象监听，负例由真实服务 UID 尝试连接。旧 Xorg 即使能建立抽象 socket 连接，无 cookie 的 X11 协议握手必须拒绝。未知的会话抽象监听或可访问的会话入口视为隔离失败。
 - 在线导出期间不存在运行中的扩展（§7.5 启动禁令），因此「传输共享已挂载时的遮蔽」由**隔离探针**验证：测试夹具在宿主命名空间挂载一个代替 `__cchouse_transfer__` 的目录，再经同一启动器以专属 UID 启动测试进程，断言 `EACCES`。真实在线导出另行验证全程无扩展实例（§10）。两项互不替代：遮蔽是纵深防御，停净证明与启动禁令是导出的准入依据。
 
 **单向隔离声明**：客机 `claude` 用户具有 `sudo` 权限，因此扩展对 `claude` 用户不保密。本隔离只保证扩展读不到 `claude` 用户的数据与共享项目，前提是客机 root 未被扩展以外的因素攻破。用户文档必须如实写明这一点。
@@ -254,6 +262,7 @@ supervisor 为每次成功启动生成运行实例记录：`instance_id`（16 �
 - 唯一官方索引地址为 `https://cchouse.app/plugins/index.json`。App 只在用户打开「扩展」弹窗时按需拉取（CLI 不访问索引），走宿主网络，`URLSession` 使用 ephemeral 配置，无 Cookie、无缓存、无后台轮询、无遥测、不附加任何查询参数或标识头。索引请求**不跟随重定向**，非 `200` 即失败。
 - 界面文案明示「下载经本机网络，运行时经账号代理」。
 - 官网上线该静态 JSON 与离线签署流程是正式发布的前置依赖。L1 先用仓库内本地签名夹具验证：测试私钥只在测试目录生成，公钥由测试注入，不进入发布构建。上线后补真实 HTTPS 实测。
+- v1 索引永久封闭。以后新增格式或制品种类，使用独立索引路径、签名域串和高水位。桌面应用索引与本节独立，见[桌面应用契约 §2](desktop-app.md#2-离线供应链)。
 
 ### 4.2 签名信封与受签 payload
 
