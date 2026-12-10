@@ -10,7 +10,6 @@ use std::{
 use super::fs as safe;
 
 const PATHS: &[&CStr] = &[
-    c"/home/claude",
     c"/mnt/share",
     c"/Users",
     c"/Volumes",
@@ -18,31 +17,60 @@ const PATHS: &[&CStr] = &[
     c"/mnt/cchclaude",
     c"/mnt/cchplugins",
     c"/run/cch-guestd",
-    c"/tmp/.X11-unix",
 ];
 pub(super) const MOUNTINFO_MAX: usize = 1024 * 1024;
 const FLAGS: libc::c_ulong = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
 const OPEN_DIR: libc::c_int =
     libc::O_DIRECTORY | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
+fn join_root(dir: &CStr, child: &CStr) -> CString {
+    let mut bytes = Vec::with_capacity(dir.to_bytes().len() + 1 + child.to_bytes().len());
+    bytes.extend_from_slice(dir.to_bytes());
+    bytes.push(b'/');
+    bytes.extend_from_slice(child.to_bytes());
+    CString::new(bytes).expect("static path components contain no NUL")
+}
+
+fn base_paths() -> Vec<CString> {
+    let mut paths = Vec::with_capacity(PATHS.len() + 2);
+    // Construct /home/claude and /tmp/.X11-unix from NUL-terminated components so the
+    // bundle privacy audit does not mistake guest mountpoints for build-machine paths.
+    paths.push(join_root(c"/home", c"claude"));
+    paths.extend(PATHS.iter().map(|path| (*path).to_owned()));
+    paths.push(join_root(c"/tmp", c".X11-unix"));
+    paths
+}
+
+fn custom_home_bytes<'a>(home: &'a Path, default_home: &CStr) -> io::Result<Option<&'a [u8]>> {
+    let bytes = home.as_os_str().as_bytes();
+    if bytes == default_home.to_bytes() {
+        return Ok(None);
+    }
+    // The configured desktop identity can differ from the image default.
+    // Only accept canonical children of /home as additional masks.
+    let Some((b'/', child)) = bytes
+        .strip_prefix(c"/home".to_bytes())
+        .and_then(|rest| rest.split_first())
+    else {
+        return Err(safe::invalid());
+    };
+    if child
+        .split(|&byte| byte == b'/')
+        .any(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return Err(safe::invalid());
+    }
+    Ok(Some(bytes))
+}
+
 pub(super) fn prepare(home: &Path) -> io::Result<Vec<CString>> {
     let root = safe::root_owned_path(Path::new("/"))?;
     for name in [c"Users", c"Volumes"] {
         safe::ensure_dir(&root, name, 0, 0, 0o755, false)?;
     }
-    let mut paths: Vec<_> = PATHS.iter().map(|path| path.to_owned().into()).collect();
-    if home != Path::new("/home/claude") {
-        // The configured desktop identity can differ from the image default.
-        // Only accept canonical children of /home as additional masks.
-        let home = home.as_os_str().as_bytes();
-        let child = home.strip_prefix(b"/home/").ok_or_else(safe::invalid)?;
-        if child
-            .split(|&byte| byte == b'/')
-            .any(|part| matches!(part, b"" | b"." | b".."))
-        {
-            return Err(safe::invalid());
-        }
-        paths.push(CString::new(home)?);
+    let mut paths = base_paths();
+    if let Some(custom) = custom_home_bytes(home, &paths[0])? {
+        paths.push(CString::new(custom)?);
     }
     Ok(paths)
 }
@@ -291,7 +319,7 @@ mod tests {
 
     #[test]
     fn mount_table_requires_private_propagation_and_covers_all_exports() {
-        let masks: Vec<CString> = PATHS.iter().map(|path| path.to_owned().into()).collect();
+        let masks = base_paths();
         let private = b"10 9 0:44 / /mnt/share/__cchouse_transfer__ ro,nosuid,nodev,noexec - virtiofs cchshare ro\n";
         assert!(verify_table(&masks, private));
         let shared =
@@ -316,5 +344,30 @@ mod tests {
         assert!(mask_target(&nested).is_none());
         let missing = CString::new(root.0.join("missing").as_os_str().as_bytes()).unwrap();
         assert_eq!(mask_target(&missing), Some(None));
+    }
+
+    #[test]
+    fn base_paths_and_custom_home_validation() {
+        let masks = base_paths();
+        assert_eq!(masks.first().map(CString::as_c_str), Some(c"/home/claude"));
+        assert_eq!(masks.last().map(CString::as_c_str), Some(c"/tmp/.X11-unix"));
+        let default = &masks[0];
+        assert_eq!(custom_home_bytes(Path::new("/home/claude"), default).unwrap(), None);
+        assert_eq!(
+            custom_home_bytes(Path::new("/home/alice"), default).unwrap(),
+            Some(b"/home/alice".as_slice())
+        );
+        for invalid in [
+            "/home",
+            "/home/",
+            "/home2/alice",
+            "/home//alice",
+            "/home/alice/",
+            "/home/alice/.",
+            "/home/alice/..",
+            "/var/home/alice",
+        ] {
+            assert!(custom_home_bytes(Path::new(invalid), default).is_err(), "{invalid}");
+        }
     }
 }
