@@ -79,7 +79,7 @@ install -m 0755 -d /usr/local/lib/cchouse/desktop-bin
 ln -s /usr/local/bin/cch-desktop-client /usr/local/lib/cchouse/desktop-bin/xdg-open
 install -m 0644 "$F/cch-desktop-shutdown.service" /etc/systemd/system/cch-desktop-shutdown.service
 install -Dm0644 "$F/cch-desktop-memory.conf" /etc/systemd/user/app.slice.d/90-cch-desktop.conf
-install -Dm0644 "$F/cch-logind.conf" /etc/systemd/logind.conf.d/90-cch-desktop.conf
+install -Dm0644 "$F/cch-logind.conf" /etc/systemd/logind.conf.d/zz-cch-desktop.conf
 for unit in getty@tty1.service ssh.service cch-ssh-hostkeys.service cch-desktop-shutdown.service; do
   install -Dm0644 "$F/cch-normal-boot.conf" "/etc/systemd/system/$unit.d/90-cch-normal.conf"
 done
@@ -88,6 +88,7 @@ for unit in gnome-keyring-daemon xdg-desktop-portal xdg-desktop-portal-gtk xdg-d
 done
 install -Dm0644 "$F/cch-desktop.desktop" /usr/local/share/applications/cch-desktop.desktop
 install -m 0644 "$F/cch-desktop-mimeapps.list" /etc/xdg/mimeapps.list
+install -d -o root -g root -m 0755 /etc/xdg/autostart
 install -Dm0644 "$F/cch-desktop-portals.conf" /etc/xdg/xdg-desktop-portal/openbox-portals.conf
 if [ ! -e /usr/sbin/policy-rc.d ] && [ ! -L /usr/sbin/policy-rc.d ]; then
   install -m 0755 "$F/cch-policy-rc-placeholder" /usr/sbin/policy-rc.d
@@ -109,6 +110,9 @@ step user-files
 H=/home/claude
 # Parents first and owned by claude: `install -D` would create them as root (breaks Chromium's profile + the installer).
 install -o claude -g claude -m 0755 -d $H/.config $H/.config/openbox
+# Electron registers its generic default in mimeapps.list. XDG looks up the
+# Openbox defaults in this same directory first.
+install -o claude -g claude -m 0644 "$F/cch-desktop-mimeapps.list" "$H/.config/openbox-mimeapps.list"
 install -o claude -g claude -m 0700 -d $H/.claude
 install -o claude -g claude -m 0644 "$F/openbox-rc.xml" $H/.config/openbox/rc.xml
 install -o claude -g claude -m 0644 "$F/openbox-autostart" $H/.config/openbox/autostart

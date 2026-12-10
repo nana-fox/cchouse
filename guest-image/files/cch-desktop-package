@@ -19,6 +19,7 @@ ENTRY = Path("/usr/bin/claude-desktop")
 DIVERSION = Path("/usr/bin/claude-desktop.cch-real")
 KEYRING = Path("/usr/share/keyrings/claude-desktop-archive-keyring.asc")
 OPTOUT = Path("/etc/default/claude-desktop")
+AUTOSTART = Path("/etc/xdg/autostart")
 WRAPPER = b"#!/bin/sh\nexec /usr/local/bin/cch-desktop-client launch \"$@\"\n"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8",
        "DEBIAN_FRONTEND": "noninteractive"}
@@ -131,7 +132,7 @@ def baseline(plan, recovering):
     return (restore(record["apt"]), record["settings"], record["sources"]), restore(record["units"])
 
 
-def verify_apt(before, after, keyring):
+def verify_apt(before, after, keyring, *, removed_keyring=None):
     prior, *prior_effective = before
     current, *effective = after
     if prior_effective != effective:
@@ -141,10 +142,43 @@ def verify_apt(before, after, keyring):
         if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022
                 or digest(KEYRING) != keyring):
             raise Unverified()
-        prior.pop(KEYRING, None)
-        current.pop(KEYRING, None)
+    if keyring is not None or (
+        removed_keyring is not None and current.get(KEYRING) is None
+        and matches_keyring(prior.get(KEYRING), removed_keyring)
+    ):
+        prior = {path: info for path, info in prior.items() if path != KEYRING}
+        current = {path: info for path, info in current.items() if path != KEYRING}
     if prior != current:
         raise Unverified()
+
+
+def matches_keyring(info, sha):
+    return (info is not None and len(info) == 4 and stat.S_ISREG(info[0])
+            and info[0] & 0o022 == 0 and info[1:3] == (0, 0) and info[3] == sha)
+
+
+def uninstall_keyring(plan):
+    if (sha := plan.get("old_keyring_sha256")) is not None:
+        return sha
+    # Older installs recorded the manifest identity in installed.json and
+    # kept the verified manifest in the root-owned transaction plan.
+    root = Path(plan["work"])
+    try:
+        old = json.loads(trusted_file(root / "installed.json", 512 * 1024))
+    except FileNotFoundError:
+        return None
+    if old["version"] != plan["old_version"]:
+        raise Unverified()
+    if (sha := old.get("keyring_sha256")) is not None:
+        return sha
+    for path in (root / "jobs").glob("*.plan"):
+        previous = json.loads(trusted_file(path, 300_000))
+        commit = previous["commit"]
+        if (previous["manifest"] is not None and commit
+                and commit["version"] == old["version"]
+                and commit["manifest_sha256"] == old["manifest_sha256"]):
+            return previous["manifest"]["keyring_sha256"]
+    return None
 
 
 def listing(package):
@@ -156,8 +190,10 @@ def verify_units(before, after, planned_names):
     for item in before.keys() | after.keys():
         if before.get(item) == after.get(item):
             continue
+        if item == AUTOSTART and before.get(item) is None and after.get(item) == (stat.S_IFDIR | 0o755, 0, 0):
+            continue
         owner = SESSION_UNITS.get(item.name) if item.parent == Path("/usr/lib/systemd/user") else None
-        if item.parent == Path("/etc/xdg/autostart") and item.name in SESSION_AUTOSTART:
+        if item.parent == AUTOSTART and item.name in SESSION_AUTOSTART:
             owner = "gnome-keyring"
         if (item in before or owner not in planned_names or item not in listing(owner)
                 or not stat.S_ISREG(item.lstat().st_mode)):
@@ -240,7 +276,8 @@ def verify_plan(output, additions, removals):
     for line in output.splitlines():
         if line.startswith(("Inst ", "Conf ")):
             match = re.fullmatch(
-                r"(Inst|Conf) ([^:\s]+)(?::([^\s]+))?(?: \[[^]]+\])? \((\S+).* \[([^]]+)\]\)", line)
+                r"(Inst|Conf) ([^:\s]+)(?::([^\s]+))?(?: \[[^]]+\])? "
+                r"\((\S+)[^()]* \[([^]]+)\]\)(?: \[[a-zA-Z0-9+.: _-]*\])?", line)
             if not match:
                 raise Unverified()
             verb, name, token_arch, version, arch = match.groups()
@@ -631,11 +668,23 @@ def main():
         if recovering:
             verify_recovery(plan)
         apt_before, units_before = baseline(plan, recovering)
+        manifest = plan.get("manifest")
+        removed_keyring = None if manifest else uninstall_keyring(plan)
+        if removed_keyring is not None:
+            if not re.fullmatch(r"[a-f0-9]{64}", removed_keyring):
+                raise Unverified()
+            prior = apt_before[0].get(KEYRING)
+            if prior is not None and not matches_keyring(prior, removed_keyring):
+                raise Unverified()
+            if recovering:
+                live = snapshot((KEYRING,))[KEYRING]
+                if live is not None and not matches_keyring(live, removed_keyring):
+                    raise Unverified()
         result = command(["/usr/bin/unshare", "--net", "--mount", "--propagation", "private",
                           "--", sys.argv[0], "--isolated-recovery" if recovering else "--isolated"],
                          input=payload, capture=True)
-        manifest = plan.get("manifest")
-        verify_apt(apt_before, apt_state(), manifest["keyring_sha256"] if manifest else None)
+        verify_apt(apt_before, apt_state(), manifest["keyring_sha256"] if manifest else None,
+                   removed_keyring=removed_keyring)
         verify_units(units_before, snapshot(UNIT_ROOTS),
                      {p["name"] for p in manifest["packages"]} if manifest else set())
         if job is None:
@@ -645,6 +694,7 @@ def main():
             installed = plan["commit"]
             if installed is not None:
                 installed.update(payload)
+                installed["keyring_sha256"] = manifest["keyring_sha256"]
             result_path = root / "jobs" / (job + ".result")
             atomic(result_path, json.dumps({"installed": installed}).encode(), 0o600)
 

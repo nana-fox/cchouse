@@ -4,18 +4,52 @@
 import os
 import socket
 import subprocess
+import sys
+import time
 from pathlib import Path
-
-from gi.repository import Gio, GLib
 
 LOGIND = "org.freedesktop.login1"
 PATH = "/org/freedesktop/login1"
 MANAGER = LOGIND + ".Manager"
 DIRECTORY = Path("/run/cch-desktop-shutdown")
 READY = DIRECTORY / "ready"
+SHUTDOWN_DELAY = 8
+
+
+def wait_for_clear(path, deadline):
+    expected = b"clear\n"
+
+    def within_budget(control):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        control.settimeout(remaining)
+
+    while time.monotonic() < deadline:
+        try:
+            with socket.socket(socket.AF_UNIX) as control:
+                within_budget(control)
+                control.connect(path)
+                within_budget(control)
+                control.sendall(b"stop\n")
+                receipt = b""
+                while expected.startswith(receipt):
+                    within_budget(control)
+                    chunk = control.recv(len(expected) + 1 - len(receipt))
+                    if not chunk:
+                        if receipt == expected:
+                            return True
+                        break
+                    receipt += chunk
+        except OSError:
+            pass
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    return False
 
 
 def main():
+    from gi.repository import Gio, GLib
+
     if sorted(os.listdir("/sys/class/net")) == ["lo"] and not any(
         p.read_text().strip() == "0x0001" for p in Path("/sys/bus/virtio/devices").glob("*/device")
     ):
@@ -43,15 +77,12 @@ def main():
     def shutdown(_connection, _sender, _path, _interface, _member, parameters, *_):
         if not parameters.unpack()[0]:
             return
+        deadline = time.monotonic() + SHUTDOWN_DELAY
         gate()
-        try:
-            with socket.socket(socket.AF_UNIX) as control:
-                control.settimeout(7.5)
-                control.connect("/run/cch-guestd/desktop/shutdown.sock")
-                control.sendall(b"stop\n")
-                control.recv(16)
-        except OSError:
-            pass
+        if wait_for_clear("/run/cch-guestd/desktop/shutdown.sock", deadline):
+            print("Desktop shutdown verified (clear)", file=sys.stderr, flush=True)
+        else:
+            print("Desktop shutdown unverified at logind delay deadline", file=sys.stderr, flush=True)
         loop.quit()
 
     def setting(key):
@@ -104,7 +135,7 @@ def main():
             GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 1500, None, None)
         fd = descriptors.get(result.unpack()[0])
         os.set_inheritable(fd, False)
-        if setting("PreparingForShutdown") or setting("InhibitDelayMaxUSec") != 8_000_000:
+        if setting("PreparingForShutdown") or setting("InhibitDelayMaxUSec") != SHUTDOWN_DELAY * 1_000_000:
             raise RuntimeError("logind unavailable")
         temp = DIRECTORY / ".ready"
         temp.write_text(f"{os.getpid()}\n")

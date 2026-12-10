@@ -18,6 +18,7 @@ seed = Path(__file__).resolve().parents[1] / "files"
 subprocess.run(["install", str(seed / "cch-desktop-package"), helper], check=True)
 subprocess.run(["install", str(seed / "cch-policy-rc-placeholder"), "/usr/sbin/policy-rc.d"], check=True)
 key = b"cchouse synthetic keyring bytes\n"
+keyring = Path("/usr/share/keyrings/claude-desktop-archive-keyring.asc")
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path("/var/lib/cch-desktop")
@@ -66,7 +67,8 @@ with tempfile.TemporaryDirectory() as temp:
                 (meta / "preinst").chmod(0o755)
             (meta / "postrm").write_text("#!/bin/sh\nset -eu\n"
                 "if [ \"$1\" = remove ] && [ ! -e /var/lib/cch-fixture-removed ]; then\n"
-                "  touch /var/lib/cch-fixture-removed; kill -KILL \"$PPID\"; exit 1\nfi\n")
+                "  touch /var/lib/cch-fixture-removed; kill -KILL \"$PPID\"; exit 1\nfi\n"
+                "if [ \"$1\" = remove ]; then rm -f /usr/share/keyrings/claude-desktop-archive-keyring.asc; fi\n")
             (meta / "postrm").chmod(0o755)
         bundle = root / "fixture.deb"
         subprocess.run(["dpkg-deb", "--build", source, bundle], check=True, stdout=subprocess.DEVNULL)
@@ -115,7 +117,9 @@ with tempfile.TemporaryDirectory() as temp:
     app = deb("claude-desktop", "1.0", "arm64", "Depends: cch-fixture-common (>= 1.0)\n")
     manifest = {"packages": [app, dependency], "base_packages": [],
                 "keyring_sha256": hashlib.sha256(key).hexdigest()}
-    assert len(perform("1", manifest)["identities"]) == 2
+    installed = perform("1", manifest)
+    assert len(installed["identities"]) == 2
+    assert installed["keyring_sha256"] == manifest["keyring_sha256"]
     app = deb("claude-desktop", "1.1", "arm64", "Depends: cch-fixture-common (>= 1.0)\n", fail_once=True)
     manifest["packages"] = [app]
     manifest["base_packages"] = [dependency]
@@ -123,6 +127,11 @@ with tempfile.TemporaryDirectory() as temp:
         perform("2", manifest, "1.0")
     except subprocess.CalledProcessError:
         assert (root / "jobs" / ("2" * 32 + ".writing")).is_file()
+        listing = subprocess.check_output(["dpkg-query", "-L", "claude-desktop"], env={"LC_ALL": "C"})
+        assert b"locally diverted to: /usr/bin/claude-desktop.cch-real\n" in listing
+        assert subprocess.check_output(
+            ["dpkg-divert", "--list", "/usr/bin/claude-desktop"], env={"LC_ALL": "C"}
+        ) == b"local diversion of /usr/bin/claude-desktop to /usr/bin/claude-desktop.cch-real\n"
     else:
         raise AssertionError("expected an interrupted package configuration")
     staged_manifest = root / "staging" / ("2" * 32) / "manifest.json"
@@ -143,8 +152,14 @@ with tempfile.TemporaryDirectory() as temp:
         assert (root / "jobs" / ("3" * 32 + ".writing")).is_file()
     else:
         raise AssertionError("expected an interrupted package unpack")
-    assert len(recover("3")["identities"]) == 2
+    installed = recover("3")
+    assert len(installed["identities"]) == 2
 
+    # A legacy record can still recover the digest from the verified install plan.
+    installed.pop("keyring_sha256")
+    legacy = root / "installed.json"
+    legacy.write_text(json.dumps(installed))
+    legacy.chmod(0o600)
     try:
         perform("4", old="1.2")
     except subprocess.CalledProcessError:
@@ -152,6 +167,7 @@ with tempfile.TemporaryDirectory() as temp:
     else:
         raise AssertionError("expected an interrupted package removal")
     assert recover("4") is None
+    assert not keyring.exists()
     (root / "jobs" / ("4" * 32 + ".result")).unlink()
     assert recover("4") is None
     assert not Path("/usr/bin/claude-desktop").exists()
