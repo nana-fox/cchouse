@@ -126,8 +126,10 @@ struct PluginIndex: Sendable {
         }
     }
 
-    // Public keys are provisioned with the official offline signer. An empty set fails closed.
-    static let officialKeys: [Curve25519.Signing.PublicKey] = []
+    // Public keys provisioned for the official offline signer.
+    static let officialKeys: [Curve25519.Signing.PublicKey] = [
+        try! .init(rawRepresentation: Data(base64Encoded: "/Ls+qJ7lGrylIhjcUIt1j0f3LP0toRwQytE8i/CIcwg=")!),
+    ]
 
     static func verify(_ data: Data, keys: [Curve25519.Signing.PublicKey], now: Date) throws -> Self {
         let envelope: Envelope
