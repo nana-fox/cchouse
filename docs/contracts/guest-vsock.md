@@ -6,7 +6,7 @@
 
 | vsock 端口 | 方向（连接发起方） | 用途 |
 |---|---|---|
-| `1024` | 宿主 → 客机 | **控制长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新与共享代次栅栏、Claude 状态查询） |
+| `1024` | 宿主 → 客机 | **控制长连接**（就绪、剪贴板、`⌘⇧I` 粘贴、原生 IME、OAuth URL 通知、VirtioFS 缓存刷新与共享代次栅栏、Claude 状态查询、桌面应用控制） |
 | `1025` | 宿主 → 客机 | **终端会话**（`OPEN` 交互式 PTY，`OPEN2` 严格 PTY 或独立 stdin/stdout/stderr 管道） |
 | `1026` | 宿主 → 客机 | **SSH TCP 透明转发**（`cch ssh-proxy <账号>` 透传至客机 `127.0.0.1:22`） |
 | `1028` | 宿主 → 客机 | **扩展转发**（每个 HTTP 请求一条连接，首行握手绑定 `(guestd_boot_id, sync_generation, plugin_id, instance_id)`，随后裸字节转发至运行实例在专属目录中监听的 `AF_UNIX` socket，归属由 `SO_PEERCRED` 证明）。见 [扩展契约 §5](plugin.md#5-vsock-协议与宿主回环代理) |
@@ -80,6 +80,56 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 > 约定：`cch-open-url <url>` 通过客机本地 Unix socket `/run/cch-guestd/open-url.sock` 通知 `cch-guestd`；`cch-guestd` 一方面在客机 Chromium 打开该 URL，另一方面向宿主推送 `oauth_url` 事件，宿主自动切到「浏览器」标签页。
 
 在 IBus 报告普通可编辑上下文聚焦时 `active: true`。桥每次收到普通可编辑焦点进入回调或从密码用途切回普通输入时分配一个递增的 `generation`。当 `!available || !active || password` 时，`generation` 为 0。IBus 输入用途为 `8` 或 `9` 的聚焦上下文报告 `password: true`、`active: false`。客机依赖输入客户端上报的 IBus 用途。Chromium 的 X11/GTK 路径通过简单输入上下文处理密码框，忽略私有 IBus 的提交，且不发送密码用途。光标矩形以 X11 左上角为原点，单位为物理像素。客户端尚未送出坐标时报告四个零。桥断开后 `available`、`active`、`password` 全部重置为 `false`，世代和矩形字段全部为零。
+
+### 2.5 桌面应用控制
+
+桌面应用原语走 `1024`，只接受对端 CID 为 `VMADDR_CID_HOST` 的连接。`ping.capabilities` 可独立宣告 `desktop_control_v1`（认识本节协议，提供核对、停止和停净），`desktop_apps_v1`（当前客机探针确认设备、统一会话和有效 cgroup 限额），`desktop_oauth_v1`（支持独立 OAuth 导航事件）。无应用就绪能力时，仍支持核对和退出。宿主单独核对 VM 实际设备、账号档位、网络与许可。`plugin_host` 与此无联动。
+
+#### 握手、代次与报文边界
+
+- `desktop_hello` 请求 `{guestd_boot_id,client_session_id,events:[string]}`。宿主在新控制连接生成随机 `client_session_id`，仅请求双方支持的事件。响应回显这两个字段及选中的 `events`、`session_generation`（X 会话的正 uint64，未就绪为 0）。未握手的宿主不接收桌面事件，旧 guestd 不收到桌面请求。桌面事件名为 `desktop_state`、`desktop_focus`、`desktop_job`、`desktop_quiesced`、`desktop_oauth`，最后一项须同时宣告 `desktop_oauth_v1`。
+- 以下请求、成功响应和事件均携带 `guestd_boot_id,client_session_id,session_generation`，前两字段必须与本连接握手匹配。新会话以 `desktop_state` 发布新代次，宿主也可通过新握手或 `desktop_status` 取当前代次。会话相关的启动、焦点和 OAuth 使用非零的当前代次。查询、停止、停净或离线卸载可在 0 代次运行，但旧停止证明不能跨会话重建继续使用。宿主还须在本地绑定账号实例、磁盘代次、当前 VM UUID 和发送时的账号许可。
+- ID（`client_session_id`、`instance_id`、`job_id`、`lease_id`、`focus_id`）为 16 随机字节的 32 位小写十六进制。应用目标的 `app_id` 首发只允许 `claude-desktop`，版本和摘要按[应用契约 §2](desktop-app.md#2-离线供应链)。每条桌面帧 ≤64 KiB，列表元素唯一，严格类型校验，拒绝未知请求字段和 `null`。不接受任意 UID、路径、argv、URL 或挂载目标。错误响应 `{id,ok:false,code}`，可带当前代次供重同步，绝不回显输入值。
+- 连接中断、guestd 重启或 X 会话重建即关闭新启动和二次激活准入，且旧连接事件无效。重连不取消已接收的 dpkg 作业，也不释放仍持有的停净租约。guestd 重启后租约回执失效且默认禁启，重做冻结与实况核验后才能给出新证明。宿主还须在传输窗口结束前维持禁启，重连后照常启动的路径也受该禁令约束。
+
+#### 请求原语
+
+| `op` | 额外字段 | 语义及成功响应的额外字段 |
+|---|---|---|
+| `desktop_status` | 可选 `job_id` 或 `lease_id`（最多一个） | 返回 `{device,session,resource,entries,focus,policy_generation,job?,quiescence?}`，以原 ID 查作业或重新验证当前停净。同一台 VM 读状态不启动程序 |
+| `desktop_policy` | `policy_generation:uint64, allow_launch:bool, allow_install:bool, revoked:[{app_id,app_version}]` | 账号许可、已实配内存、网络状态和已接受的撤回版本生效。代次为该连接内递增正整数，响应回显代次。处理新代次后旧代排队激活失效。策略许可不能覆盖冻结、客机探针或撤回。连接首次握手后代次为 0，两项许可均为 `false` |
+| `desktop_launch` | `app_id,policy_generation` | 只启动经 dpkg 和客机安装账本核验的已装版本。返回 `instance_id` 与 `state`（`starting` 或 `running`），进程、子窗和真实活动窗口以状态事件为准。同账号同 app 折叠并发，已有无窗实例按正常入口唤回 |
+| `desktop_exit` | `app_id,instance_id` | 仅停止指定实例。重复退出可查询同一状态。接受后返回 `state:"stopping"` 或已核验的 `state:"stopped"`，实际完成以状态或停净回执为准 |
+| `desktop_activate` | `focus_id,target`，`target` 为 `browser` 或 `app`，后者另需 `app_id,instance_id,policy_generation` | 只激活已识别窗口，不隐式启动应用。返回 `{focus_id,focus}`，以 EWMH 实际焦点为准，可报 `no_window`。浏览器激活不依赖应用运行许可 |
+| `desktop_quiesce` | `lease_id,purpose`（`backup` 或 `package`） | 在同一控制序列先关闭此账号全部托管启动、二次激活和深链，再撤销排队激活，等待在途作业并查进程树。返回 `quiescence`，至多等 10 秒。请求不替用户强制退出正在运行的应用。`busy`/`unknown` 仍保持禁令 |
+| `desktop_package` | `job_id,lease_id,kind,app_id`，`kind` 为 `install/upgrade/uninstall`。前两种另需 `policy_generation,app_version,manifest_sha256,index_serial:uint64,index_payload_sha256,expires_at` | `lease_id` 须为当前连接的 `package` 且最近重新验证为 `clear`。首装和升级须有当前策略的 `allow_install`，还核对设备、配额、兼容身份及有效期，拒绝策略中已撤回的版本。接受后返回 `job`，写盘完成由作业状态确认。`uninstall` 只允许当前已登记包，无下载字段。同一 `job_id` 的动作、应用与目标制品一致时返回已有作业，不同时拒绝。新连接按 `desktop_status` 查旧作业 |
+| `desktop_release` | `lease_id` | 仅释放同一冻结操作，回显 `lease_id`。备份由宿主确认共享已移除且栅栏提交后才请求。包作业须无未收口状态。对已释放的本代租约幂等。断线中持有的冻结可在新连接以同一 `lease_id` 重发 `quiesce` 取得新回执，再显式释放 |
+
+- `device` 为 `ready/missing/unverified`，`session` 为 `ready/legacy/starting/keyring_unavailable/unverified`，`resource` 为 `ready/insufficient_memory/unverified`。首发 `entries` 最多一项，字段 `app_id,install_state,run_state,has_window`，可选 `app_version,manifest_sha256,instance_id,code`。`install_state` 为 `absent/installed/incomplete/unknown`，仅已核验的 `installed` 返回版本与摘要。`run_state` 为 `stopped/starting/running/stopping/failed/unknown`，有活动实例返回 `instance_id`。应用状态、窗存在与焦点独立。
+- `focus` 为 `{target:"none"|"browser"|"app"}`，`app` 附 `app_id,instance_id`，无需把 XID 或标题送宿主。
+- `job` 为 `{job_id,app_id,kind,state,code?}`，`state` 为 `accepted/running/succeeded/failed/unknown`。作业只在持久记录、dpkg、APT 断言与最终状态一致时报告成功，ACK 丢失依原 ID 查询。
+- `quiescence` 为 `{lease_id,purpose,state}`，`state` 为 `clear/busy/unknown`。`clear` 证明托管启动门仍关闭、全部该账号受托管进程为空、包管理作业已收口。宿主只为本次操作使用此证明。包请求进入执行前在锁下再复核，导出只在此证明和服务证明均有效时开放共享。
+- 失败码为 `unsupported`、`invalid_request`、`stale_instance`、`stale_generation`、`not_allowed`、`busy`、`no_window`、`needs_restart`、`resource_unverified`、`insufficient_space`、`artifact_unverified`、`authorization_expired`、`package_failed`、`stop_unverified`、`keyring_unavailable`。错误正文由宿主投影，不附应用输出或包管理器日志。
+
+#### 客机事件
+
+| `event` | 握手代次以外的字段 | 意义 |
+|---|---|---|
+| `desktop_state` | `policy_generation,device,session,resource,entries` | 与状态查询同型，公布能力探针和实例变化 |
+| `desktop_focus` | `focus,focus_id?` | 活动窗口已改变。宿主请求引起的事件附该 `focus_id`，本地变化无此字段 |
+| `desktop_job` | `job` | 与查询同型的作业状态，旧连接的迟到结果须重查 |
+| `desktop_quiesced` | `quiescence` | 与冻结请求同型，可作为相同 lease、用途与代次的停止回执 |
+| `desktop_oauth` | `app_id,instance_id,stage`，`stage` 为 `browser_opened` 或 `app_activated` | 已在客机完成相应动作，可同步同账号的工作区选择。帧无 `claude://`、授权码、state 值、完整登录 URL 或用户数据 |
+
+同一控制连接上，由请求引起的事件在其应答写出后发送。宿主忽略非当前连接/会话/账号/VM/实例与过时代次的事件。焦点事件仅确认或更新实际选择，不反向再发同一次激活。OAuth 导航只用于当前前台账号且无弹窗或操作冻结时，独立于 CLI `oauth_url`，不调用 `watchOAuth`、不触发宿主外部客户端，不获得剪贴板权限。
+
+共同 wire 向量（各行带 LF）。首个会话协商 OAuth 事件。新连接改变 `client_session_id` 后，第二行作为旧事件必须丢弃。删去 OAuth 协商或追加任何 URL 字段的第二行同样不进入 UI。第三行只在同 VM 的导出操作持有匹配租约且回执仍有效时提供应用停净证明，服务仍须独立证明。替换 boot ID、租约 ID，或把 `clear` 改为 `busy` 时，宿主不得挂载可写共享。
+
+```json
+{"id":"1","op":"desktop_hello","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","events":["desktop_state","desktop_oauth"]}
+{"event":"desktop_oauth","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"app_id":"claude-desktop","instance_id":"33333333333333333333333333333333","stage":"browser_opened"}
+{"id":"19","ok":true,"guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"quiescence":{"lease_id":"44444444444444444444444444444444","purpose":"backup","state":"clear"}}
+```
 
 ## 3. 端口 `1025`：终端会话协议
 

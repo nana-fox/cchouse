@@ -22,6 +22,13 @@
 │   ├── index-state.json         # 官方签名索引 serial 高水位（0600 原子写）
 │   ├── sha256/<hash>/           # 已校验只读制品（目录 0555，文件 0444/0555）；sha256/ 根 0755 为 cchplugins 共享源
 │   └── part/                    # 0700：<hash>.part 下载断点、<hash>.verify-<uuid> 校验中归档、<uuid>.staging/ 解包暂存
+├── apps/                        # 独立的桌面应用库（见 desktop-app.md）
+│   ├── .lock                    # 独立库锁（flock，0600）
+│   ├── index.json               # 最后接受的签名信封，0600 原子写
+│   ├── index-state.json         # serial、payload_sha256、时效关联字段与撤回账本，0600 原子写
+│   ├── library.json             # 账号外制品登记与移除状态，0600 原子写
+│   ├── sha256/<manifest_sha256>/ # 目录 0555，文件 0444。只向 cchapps 导出 sha256/ 根（0755）
+│   └── part/                    # 0700，下载、复核及同卷发布前暂存
 ├── claude-bin/
 │   ├── current                  # 当前验证通过的版本
 │   ├── versions/<version>/      # claude、manifest.json
@@ -37,6 +44,7 @@
 │   └── <account-id>/
 │       ├── config.json          # 账号元数据（见 §2）
 │       ├── plugins.json         # 扩展启用意图与账号实例 UUID（0600，独立版本化）
+│       ├── desktop-apps.json    # 本账号盘代次的应用登记及未决作业，0600，独立版本化
 │       ├── disk.raw             # 独立 12 GiB 稀疏客机盘
 │       ├── efi.nvram            # 独立 EFI 变量盘
 │       ├── logs/                # gateway.log、xray.log、console.log
@@ -81,6 +89,13 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 - 客机扩展数据位于客机盘 `/var/lib/cch-plugins/<plugin-id>/`（专属用户 `0700`），不在 `/home/claude` 下，重置账号时与本地存储一起随客机盘清空。
 
 完整规则见 [扩展契约](plugin.md)。
+
+### 桌面应用与布局兼容
+
+- 保留 `layout-version = 3`。桌面应用的库、缓存、签名信封、高水位及账号登记均有独立路径，旧 App 忽略这些宿主文件，既有 `config.json`、代理凭据和服务库读写照常。旧 App 不附加 `cchapps` 或握手，客机托管入口默认禁止启动。
+- `apps/library.json` 包含 `version:1` 与 `entries`。每项含 `id`、`name`、可选 `description`、`state`（`cached` 或 `removing`）、`bundles:[{app_version,base_disk_id,manifest_sha256}]`，`removing` 可含待续做的 `pending_accounts` 账号 ID 列表。账号登记为 `{version:1,account_instance_uuid,disk_generation,apps:[{id,app_version,manifest_sha256}],pending_job?}`，其中 `disk_generation` 为本次账号盘身份的 UUID，重置或恢复时更换，`pending_job` 仅存 `{job_id,kind,id}`。账号实例 UUID 在同名重建时不可复用，账号软重启保持身份。客机 dpkg 状态和作业账本是装入的事实来源，宿主文件用于对账及 UI 投影。
+- 新账号缺少登记（`ENOENT`）可从空状态建立。未知版本、解析、权限或类型错误保留原件，相关变更失败，原有桌面应用可受控退出，其他账号/应用域照常。宿主读回时核对账号、磁盘代次与本次 VM 绑定。删号随账号目录退役，重置和恢复不继承旧盘的应用登记，缓存可以保留。全局清理按当前登记和活跃租约判断可回收范围。
+- 只读设备 `cchapps` 与账号共享、服务制品和底包制备设备各自独立。轮换版本只新增不可变摘要目录，发布前 staging 与断点不外露。规则见[桌面应用契约](desktop-app.md)。
 
 ### 备份暂存与恢复标记
 
@@ -141,6 +156,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 - **VirtioFS 共享目录仅放项目源码**：
   - 统一挂载在 `/mnt/share/<folder-name>`（单 VirtioFS `VZMultipleDirectoryShare` tag `cchshare`，在客机 `/etc/fstab` 自动挂载至 `/mnt/share`，绑定到 `/home/claude/share`）。
   - 扩展制品走独立只读设备 `cchplugins`（`/mnt/cchplugins`，`noexec`），不进入 `cchshare` 及其共享代次和同路径绑定。扩展进程在启动时获得私有传播的挂载命名空间，遮蔽 `/home/claude`、`/mnt/share`（含 `__cchouse_transfer__`）、`/Users`、`/Volumes`、`/mnt/cchbin`、`/mnt/cchclaude`、`/mnt/cchplugins`；之后守护进程命名空间的挂载变化不传播进扩展。在线导出由账号独占许可持有扩展启动禁令，覆盖从撤流到传输共享移除并提交栅栏的整个窗口。
+  - 桌面应用制品走账号 VM 的独立只读设备 `cchapps`，客机挂载到 `/mnt/cchapps`（`ro,nosuid,nodev,noexec`）。验证挂载后以 fd 复制到客机 ext4 的 root 私有 `/var/lib/cch-desktop/staging/<job_id>/`，摘要复核后离线装包。已安装的程序、Desktop profile、钥匙环与 dpkg 状态留在该账号客机 ext4。服务对应用制品、root 工作区与统一会话运行目录按[遮蔽表](plugin.md#35-挂载遮蔽与单向隔离)拒读。
   - 禁止将整个 `$HOME`、`~/.ssh`、`~/.aws` 等敏感目录默认挂载；UI 添加目录时如用户选择家目录或 `~/.ssh` 需弹窗警示。
 
 ## 4. `cch` CLI ↔ 宿主 App 本地控制协议（`run/control.sock`）
