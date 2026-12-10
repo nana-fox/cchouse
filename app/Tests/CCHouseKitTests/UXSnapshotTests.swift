@@ -1625,9 +1625,32 @@ final class UXSnapshotTests: XCTestCase {
             try shot("extensions-sheet" + (dark ? "-dark" : ""),
                      ExtensionsSheet(catalog: empty.extensionsCatalog, preview: listed), model: empty, dark: dark)
         }
-        let failed = ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: [
-            .init(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: "示例 HTTP 扩展", local: false, removing: false),
-        ])
+        // An installed service keeps its artifact icon when the official index is unavailable.
+        let installed = try ExtensionsUXFixture.entry()
+        let paths = empty.store.paths
+        let artifact = try XCTUnwrap(paths.pluginArtifact(installed.sha256))
+        let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
+            .ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
+            .ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        _ = try directory.ensureDirectory(installed.sha256, mode: 0o700)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
+        let sampleIcon = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
+            NSColor(srgbRed: 0.18, green: 0.35, blue: 0.51, alpha: 1).setFill()
+            rect.fill()
+            (">_" as NSString).draw(at: NSPoint(x: 8, y: 12), withAttributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 24, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ])
+            return true
+        }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(sampleIcon.tiffRepresentation)))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try FileOps.writeAtomically(png, to: artifact.appendingPathComponent("icon.png"), mode: 0o444)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: artifact.path)
+        var installedLibrary = PluginLibrary()
+        installedLibrary.plugins = [installed]
+        empty.store.pluginLibrary = installedLibrary
+        let failed = ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: ExtensionsCatalog.installedItems(installedLibrary))
         try shot("extensions-sheet-failed", ExtensionsSheet(catalog: empty.extensionsCatalog, preview: failed), model: empty)
         try shot("extensions-sheet-unreadable",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: nil)), model: empty)
