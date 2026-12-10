@@ -1,0 +1,109 @@
+[
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "id" : "service-failed",
+    "service" : [
+
+    ],
+    "serviceRetry" : true,
+    "serviceStatus" : "无法连接"
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : true,
+    "applicationStatus" : "无法连接",
+    "id" : "application-failed",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "id" : "service-loading",
+    "service" : [
+
+    ],
+    "serviceRetry" : false,
+    "serviceStatus" : "正在读取扩展列表…"
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatus" : "正在读取扩展列表…",
+    "id" : "application-loading",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "id" : "both-loaded",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  }
+]

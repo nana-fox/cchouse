@@ -25,6 +25,24 @@ struct DesktopArtifactStore: Sendable {
         let app: DesktopAppIndex.Entry
         let variant: DesktopAppIndex.Variant
         let authorization: DesktopGuest.Authorization
+
+        var downloadBytes: UInt64 { variant.artifacts.reduce(variant.manifestSize) { $0 + $1.size } }
+    }
+
+    struct DownloadProgress: Equatable, Sendable {
+        let receivedBytes: UInt64
+        let totalBytes: UInt64
+
+        init(receivedBytes: UInt64, totalBytes: UInt64) {
+            self.receivedBytes = min(receivedBytes, totalBytes)
+            self.totalBytes = totalBytes
+        }
+    }
+
+    struct InsufficientSpace: Error, Equatable {
+        enum Volume: Equatable { case cache, account, guest(inodes: UInt64) }
+        let requiredBytes: UInt64
+        let volume: Volume
     }
 
     /// Keep a shared flock on the immutable directory until the guest's last read settles.
@@ -260,7 +278,10 @@ struct DesktopArtifactStore: Sendable {
         return library
     }
 
-    func cache(_ selection: Selection, replacing previousDigest: String? = nil, on accountDisk: URL? = nil) async throws {
+    func cache(_ selection: Selection, replacing previousDigest: String? = nil, on accountDisk: URL? = nil,
+               progress: (@Sendable (DownloadProgress) -> Void)? = nil) async throws {
+        let total = selection.downloadBytes
+        progress?(.init(receivedBytes: 0, totalBytes: total))
         let deadline = ContinuousClock.now.advanced(by: .seconds(15 * 60))
         let prepared = try locked { apps -> (part: PluginDirectory?, previous: BundleLease?, cached: BundleLease?) in
             let library = try requireCurrent(selection, in: apps)
@@ -274,6 +295,7 @@ struct DesktopArtifactStore: Sendable {
             guard try Self.verifyTree(cached.directory, selection: selection, deadline: deadline)
             else { throw DesktopAppError.invalidArtifact }
             _ = try locked { try requireCurrent(selection, in: $0) }
+            progress?(.init(receivedBytes: total, totalBytes: total))
             return
         }
         guard let part = prepared.part else { throw DesktopAppError.unavailable }
@@ -318,9 +340,19 @@ struct DesktopArtifactStore: Sendable {
                 try Self.requireDiskSpace(accountDisk, bytes: budget.hostGrowth)
             }
         }
-        try Self.requireSpace(at: staging.fd, bytes: missing)
+        try Self.requireSpace(at: staging.fd, bytes: missing, volume: .cache)
+        var received = UInt64(manifest.count)
         for artifact in variant.artifacts {
-            try await download(artifact, in: staging, deadline: deadline)
+            let previous = received
+            let report: (@Sendable (UInt64) -> Void)?
+            if let progress {
+                report = { bytes in progress(.init(receivedBytes: previous + bytes, totalBytes: total)) }
+            } else {
+                report = nil
+            }
+            try await download(artifact, in: staging, deadline: deadline, progress: report)
+            received += artifact.size
+            progress?(.init(receivedBytes: received, totalBytes: total))
         }
         try staging.writePrivate(manifest, to: "manifest.json")
         try Task.checkCancellation()
@@ -399,7 +431,7 @@ struct DesktopArtifactStore: Sendable {
     }
 
     private func download(_ artifact: DesktopAppIndex.Artifact, in staging: PluginDirectory,
-                          deadline: ContinuousClock.Instant) async throws {
+                          deadline: ContinuousClock.Instant, progress: (@Sendable (UInt64) -> Void)?) async throws {
         let name = artifact.sha256 + ".deb"
         let file = try staging.openRegular(name, flags: O_RDWR, mode: 0o600) ?? staging.createFile(name)
         let size = try PluginFiles.stat(file.fileDescriptor).st_size
@@ -410,6 +442,17 @@ struct DesktopArtifactStore: Sendable {
         } else {
             offset = size < artifact.size ? Int(size) : 0
         }
+        let meter = progress.map { report in
+            Task.detached {
+                while !Task.isCancelled {
+                    if let size = try? PluginFiles.stat(file.fileDescriptor).st_size {
+                        report(min(artifact.size, UInt64(max(0, size))))
+                    }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+        }
+        defer { meter?.cancel() }
         var attemptedResume = offset > 0
         do {
             _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, offset: offset,
@@ -430,6 +473,8 @@ struct DesktopArtifactStore: Sendable {
             throw DesktopAppError.invalidArtifact
         }
         try file.synchronize()
+        meter?.cancel()
+        await meter?.value
     }
 
     static func verify(file: FileHandle, digest: String, size: UInt64, deadline: ContinuousClock.Instant) throws -> Bool {
@@ -492,18 +537,19 @@ struct DesktopArtifactStore: Sendable {
         return BundleLease(directory: directory, manifest: manifest)
     }
 
-    static func requireDiskSpace(_ disk: URL, bytes: UInt64) throws {
+    static func requireDiskSpace(_ disk: URL, bytes: UInt64, volume: InsufficientSpace.Volume = .account) throws {
         let fd = open(disk.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw DesktopAppError.insufficientSpace }
         defer { close(fd) }
-        try requireSpace(at: fd, bytes: bytes)
+        try requireSpace(at: fd, bytes: bytes, volume: volume)
     }
 
-    private static func requireSpace(at fd: Int32, bytes: UInt64) throws {
+    private static func requireSpace(at fd: Int32, bytes: UInt64, volume: InsufficientSpace.Volume) throws {
         var fs = statfs()
         guard fstatfs(fd, &fs) == 0 else { throw DesktopAppError.insufficientSpace }
         let type = withUnsafeBytes(of: &fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         let (available, overflow) = fs.f_bavail.multipliedReportingOverflow(by: UInt64(fs.f_bsize))
-        guard type == "apfs", !overflow, available >= bytes else { throw DesktopAppError.insufficientSpace }
+        guard type == "apfs", !overflow else { throw DesktopAppError.insufficientSpace }
+        guard available >= bytes else { throw InsufficientSpace(requiredBytes: bytes, volume: volume) }
     }
 }

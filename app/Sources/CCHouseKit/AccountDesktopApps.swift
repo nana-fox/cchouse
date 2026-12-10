@@ -66,9 +66,44 @@ final class AccountDesktopApps {
     private var packageRevoked = false
     private var knownActiveVersion: String?
     private var knownInstance: String?
+    private var focusRequest: (id: String, current: @Sendable () -> Bool)?
+    var onFocus: ((DesktopGuest.Focus) -> Void)?
     var onOAuth: ((DesktopGuest.OAuthStage) -> Void)?
 
     init(runtime: AccountRuntime) { self.runtime = runtime }
+
+    struct Presentation: Equatable {
+        var installed: DesktopAppRegistration.Installed?
+        var pending: DesktopGuest.Kind?
+        var recordUnreadable = false
+        var knownActiveVersion: String?
+        var canExit = false
+        var hasControl = false
+        var legacy = false
+    }
+
+    /// The persisted record is bound to the current disk, including while the VM is off.
+    /// Losing the control socket does not prove that the previous instance stopped.
+    var presentation: Presentation {
+        var result = Presentation(knownActiveVersion: knownActiveVersion)
+        guard let runtime else { return result }
+        result.hasControl = context != nil && binding?.vm == runtime.readyVM && runtime.guest.isConnected
+        result.canExit = result.hasControl && knownInstance != nil
+        result.legacy = runtime.guest.isConnected && (
+            peer?.capabilities.contains(DesktopGuest.controlCapability) == false ||
+            runtime.guestBuild.map { Self.knownLegacyGuestBuilds.contains($0) } == true
+        )
+        do {
+            if let record = try DesktopAppRegistration.read(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root) {
+                guard try DesktopDiskIdentity(disk: runtime.paths.disk(runtime.id)) == record.disk else {
+                    throw DesktopAppError.corruptState
+                }
+                result.pending = record.pending?.kind
+                if state?.entry?.install != .absent { result.installed = record.apps.first }
+            }
+        } catch { result.recordUnreadable = true }
+        return result
+    }
 
     func beginVM(_ vm: UUID, disk: DesktopDiskIdentity?, registration: DesktopAppRegistration?,
                  share: DesktopArtifactStore.ShareRoot?, metadata: DesktopAppMetadataShare?, memoryMiB: UInt64) {
@@ -105,6 +140,7 @@ final class AccountDesktopApps {
         acknowledgedPolicy = nil
         state = nil
         focus = .none
+        focusRequest = nil
         helloTask?.cancel()
         helloTask = nil
         updateTask?.cancel()
@@ -152,6 +188,7 @@ final class AccountDesktopApps {
             if event.context != context {
                 self.context = event.context
                 focus = .none
+                focusRequest = nil
                 gate.invalidate()
                 permissionChanged()
             }
@@ -166,9 +203,15 @@ final class AccountDesktopApps {
                     self.receivePing(ping, vm: vm)
                 }
             }
-        case .focus(let focus, _):
+        case .focus(let focus, let id):
+            if let id {
+                guard focusRequest?.id == id, focusRequest?.current() == true else { return }
+            }
             if case .app(let instance) = focus, instance != state?.entry?.instance { return }
             self.focus = focus
+            publish()
+            if id == nil { onFocus?(focus) }
+            return
         case .job(let job):
             guard job.id == self.job?.id || job.id == expectedPackage?.jobID else { return }
             self.job = job
@@ -187,12 +230,12 @@ final class AccountDesktopApps {
         let wasReady = self.state?.device == .ready && self.state?.session == .ready && self.state?.resource == .ready
         let previousVersion = self.state?.entry?.version
         self.state = state
-        if let entry = state.entry, let version = entry.version, let instance = entry.instance {
-            knownActiveVersion = version
-            knownInstance = instance
-        } else if state.entry?.run == .stopped || state.entry?.install == .absent {
+        if state.entry?.run == .stopped || state.entry?.install == .absent {
             knownActiveVersion = nil
             knownInstance = nil
+        } else if let entry = state.entry, let version = entry.version, let instance = entry.instance {
+            knownActiveVersion = version
+            knownInstance = instance
         }
         if case .app(let instance) = focus, instance != state.entry?.instance { focus = .none }
         let ready = state.device == .ready && state.session == .ready && state.resource == .ready
@@ -427,7 +470,10 @@ final class AccountDesktopApps {
 
     func exit() async throws {
         let current = try await status(nil)
-        guard let instance = current.state.entry?.instance else { return }
+        guard let instance = current.state.entry?.instance else {
+            if knownInstance != nil { throw DesktopGuest.Code.stopUnverified }
+            return
+        }
         try await stopInstance(instance)
     }
 
@@ -443,21 +489,47 @@ final class AccountDesktopApps {
         throw DesktopGuest.Code.stopUnverified
     }
 
-    func activateBrowser() async throws {
-        guard backupLeaseID == nil else { throw DesktopAppError.busy }
-        _ = try await send(.activate(focus: DesktopGuest.newID(), .browser), admit: gate.ticket())
-    }
-
     func activateApp() async throws {
         guard let catalog, let vm = binding?.vm else { throw DesktopGuest.Code.notAllowed }
         await catalog.refreshBeforeOpen()
         guard binding?.vm == vm else { throw DesktopGuest.Code.staleGeneration }
         _ = try await status(nil)
-        guard admission == .available, let instance = state?.entry?.instance else { throw DesktopGuest.Code.notAllowed }
-        try await syncPolicy()
-        guard let policy = acknowledgedPolicy, admission == .available else { throw DesktopGuest.Code.notAllowed }
-        _ = try await send(.activate(focus: DesktopGuest.newID(), .app(instance: instance, policy: policy)),
-                           admit: launchTicket())
+        try await focusApp()
+    }
+
+    /// A workspace switch focuses an existing window using the current policy.
+    /// Only an explicit Open should check the signed index over the network.
+    func activateBrowser(while current: @escaping @Sendable () -> Bool = { true }) async throws {
+        let ticket = gate.ticket()
+        guard current(), backupLeaseID == nil else { throw DesktopAppError.busy }
+        try await applyFocus(.browser, while: { current() && ticket() })
+    }
+
+    func focusApp(while current: @escaping @Sendable () -> Bool = { true }) async throws {
+        await updateTask?.value
+        guard current(), let entry = state?.entry, entry.hasWindow else { throw DesktopGuest.Code.noWindow }
+        guard let instance = entry.instance, admission == .available,
+              let acknowledgedPolicy, acknowledgedPolicy == policy else { throw DesktopGuest.Code.notAllowed }
+        let record = try registration()
+        guard record.pending == nil, !record.neverAdmitted, let installed = record.apps.first,
+              installed.version == entry.version, installed.digest == entry.manifest
+        else { throw DesktopAppError.corruptState }
+        let ticket = launchTicket()
+        try await applyFocus(.app(instance: instance, policy: acknowledgedPolicy), while: { current() && ticket() })
+    }
+
+    private func applyFocus(_ target: DesktopGuest.Activation, while current: @escaping @Sendable () -> Bool) async throws {
+        let id = DesktopGuest.newID()
+        focusRequest = (id, current)
+        defer { if focusRequest?.id == id { focusRequest = nil } }
+        let reply = try await send(.activate(focus: id, target), admit: current)
+        guard focusRequest?.id == id, current(), case .focus(let echoedID, let confirmed) = reply.payload,
+              echoedID == id else { throw DesktopGuest.Code.staleGeneration }
+        if case .app(let instance) = confirmed, instance != state?.entry?.instance {
+            throw DesktopGuest.Code.staleInstance
+        }
+        focus = confirmed
+        publish()
     }
 
     // MARK: Online backup
@@ -570,7 +642,11 @@ final class AccountDesktopApps {
             return (permit, lease, budget)
         }
         defer { runtime.finishOperation(admitted.0) }
-        try await executePackage(kind, permit: admitted.0, selection: selection, artifact: admitted.1, budget: admitted.2)
+        do {
+            try await executePackage(kind, permit: admitted.0, selection: selection, artifact: admitted.1, budget: admitted.2)
+        } catch DesktopGuest.Code.insufficientSpace {
+            throw DesktopArtifactStore.InsufficientSpace(requiredBytes: budget.guestBytes, volume: .guest(inodes: budget.guestInodes))
+        }
     }
 
     func reconcile() async throws {
@@ -821,6 +897,23 @@ final class AccountDesktopApps {
     }
 
     private func checkGuestSpace(_ budget: DesktopSpaceBudget) async throws {
+        try await checkGuestSpace(bytes: budget.guestBytes, inodes: budget.guestInodes)
+    }
+
+    func recheckCapacity(_ space: DesktopArtifactStore.InsufficientSpace) async throws {
+        guard let runtime else { throw DesktopAppError.unavailable }
+        switch space.volume {
+        case .cache:
+            try DesktopArtifactStore.requireDiskSpace(runtime.paths.root, bytes: space.requiredBytes, volume: .cache)
+        case .account:
+            try DesktopArtifactStore.requireDiskSpace(runtime.paths.disk(runtime.id), bytes: space.requiredBytes)
+        case .guest(let inodes):
+            guard runtime.vmState == .running, runtime.operation == nil else { throw DesktopAppError.busy }
+            try await checkGuestSpace(bytes: space.requiredBytes, inodes: inodes)
+        }
+    }
+
+    private func checkGuestSpace(bytes: UInt64, inodes: UInt64) async throws {
         guard let runtime else { throw DesktopAppError.insufficientSpace }
         let script = """
         import os, sys
@@ -832,7 +925,7 @@ final class AccountDesktopApps {
                  space.f_favail >= int(sys.argv[2]) else 1)
         """
         guard try await runtime.execGuest(["/usr/bin/python3", "-I", "-c", script,
-                                           String(budget.guestBytes), String(budget.guestInodes)], timeout: 5) == 0
-        else { throw DesktopAppError.insufficientSpace }
+                                           String(bytes), String(inodes)], timeout: 5) == 0
+        else { throw DesktopArtifactStore.InsufficientSpace(requiredBytes: bytes, volume: .guest(inodes: inodes)) }
     }
 }

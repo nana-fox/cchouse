@@ -24,7 +24,13 @@ struct RootView: View {
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
             case .guide: GuideSheet()
-            case .extensions: ExtensionsSheet(catalog: model.extensionsCatalog)
+            case .extensions:
+                #if DEBUG
+                ExtensionsSheet(catalog: model.extensionsCatalog, preview: model.extensionSheetPreview?.services,
+                                applicationPreview: model.extensionSheetPreview?.applications)
+                #else
+                ExtensionsSheet(catalog: model.extensionsCatalog)
+                #endif
             }
         }
         .modifier(DialogsModifier())
@@ -189,11 +195,12 @@ struct WorkspaceView: View {
                 EmptyView()
             }
             ZStack {
-                let visibleTab = AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal)
+                let visibleTab = model.visibleTab
                 switch visibleTab {
                 case .overview: OverviewView(rt: rt)
                 case .browser: BrowserView(rt: rt)
                 case .terminal: TerminalTabView(rt: rt)
+                case .application: DesktopAppWorkspace(rt: rt)
                 }
                 if let text = rt.workspaceBootOverlay(for: visibleTab) {
                     BootOverlay(text: text)
@@ -204,23 +211,22 @@ struct WorkspaceView: View {
         .navigationTitle(rt.config.displayName)
         .navigationSubtitle(rt.workspaceToolbarStatus)
         .toolbar { workspaceToolbar }
+        .task(id: model.capacityWarning(for: rt)) {
+            if let warning = model.capacityWarning(for: rt) {
+                await model.recheckDesktopCapacity(rt, warning: warning)
+            }
+        }
     }
 
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            Picker("", selection: Binding(
-                get: { AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal) },
+            WorkspaceTabPicker(tabs: model.visibleTabs, selection: Binding(
+                get: { model.visibleTab },
                 set: { tab in
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
                 }
-            )) {
-                ForEach(AppModel.Tab.allCases) { tab in
-                    Text(tab.title).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            ))
             .disabled(rt.lifecycleRefusal != nil)
         }
 
@@ -266,6 +272,19 @@ struct WorkspaceView: View {
     }
 }
 
+struct WorkspaceTabPicker: View {
+    let tabs: [AppModel.Tab]
+    @Binding var selection: AppModel.Tab
+
+    var body: some View {
+        Picker("", selection: $selection) {
+            ForEach(tabs) { tab in Text(tab.title).tag(tab) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+}
+
 struct ToolbarView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
@@ -286,7 +305,7 @@ struct ToolbarView: View {
             Spacer(minLength: 0)
             LiquidGlassSegmentedControl(selection: Binding(get: { AppModel.visibleTab(model.tab, lifecycleRefusal: rt.lifecycleRefusal) }, set: { tab in
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { model.setTab(tab) }
-            }))
+            }), tabs: AppModel.Tab.standard)
             .disabled(rt.lifecycleRefusal != nil)
             Spacer(minLength: 0)
 
@@ -318,12 +337,13 @@ struct ToolbarView: View {
 /// Liquid Glass capsule segmented control for the workspace tabs.
 struct LiquidGlassSegmentedControl: View {
     @Binding var selection: AppModel.Tab
+    var tabs: [AppModel.Tab] = AppModel.Tab.standard
     @Namespace private var tabNS
     @State private var hovered: AppModel.Tab?
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(AppModel.Tab.allCases) { tab in
+            ForEach(tabs) { tab in
                 let active = selection == tab
                 Button {
                     selection = tab

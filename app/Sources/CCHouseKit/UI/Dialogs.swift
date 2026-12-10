@@ -26,6 +26,16 @@ struct DialogsModifier: ViewModifier {
             case .recoveryError:
                 Button("在访达中显示") { model.revealRecoveryAccounts() }
                 Button("好", role: .cancel) {}
+            case .desktopOpen(let prompt):
+                Button("取消", role: .cancel) {}
+                if prompt.kind == .chooseUpdate {
+                    if prompt.allowCurrent {
+                        Button("打开当前版本") { model.acceptDesktopOpen(prompt, install: false) }
+                    }
+                    Button("更新并打开") { model.acceptDesktopOpen(prompt, install: true) }
+                } else {
+                    Button("打开") { model.acceptDesktopOpen(prompt, install: true) }
+                }
             }
         } message: { d in
             switch d {
@@ -34,6 +44,8 @@ struct DialogsModifier: ViewModifier {
             case .delete: Text(Self.deleteMessage)
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m), .recoveryError(let m): Text(m)
+            case .desktopOpen(let prompt):
+                if prompt.kind == .firstInstall { Text(DesktopAppUX.permissionNote) }
             }
         }
     }
@@ -58,6 +70,7 @@ struct DialogsModifier: ViewModifier {
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return Self.errorTitle
         case .recoveryError?: return "需要恢复账号"
+        case .desktopOpen(let prompt)?: return prompt.title
         case nil: return ""
         }
     }
