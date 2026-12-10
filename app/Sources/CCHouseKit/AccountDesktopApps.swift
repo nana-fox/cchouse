@@ -480,9 +480,8 @@ final class AccountDesktopApps {
                             context: reply.context, lease: token, clear: result.state == .clear)
             guard result.state == .clear else { throw DesktopAppError.stopUnverified }
         } else {
-            let current = try registration()
-            guard current.neverAdmitted, binding.share == nil,
-                  Self.knownLegacyGuestBuilds.contains(peer.build ?? "") else { throw DesktopAppError.stopUnverified }
+            // Without desktop control and without the app share, this boot cannot run a managed app.
+            guard binding.share == nil else { throw DesktopAppError.stopUnverified }
             backup = Freeze(permit: permit, vm: binding.vm, connection: epoch, boot: peer.boot,
                             context: nil, lease: nil, clear: true)
             backupLeaseID = token
@@ -496,7 +495,11 @@ final class AccountDesktopApps {
         guard let backup, let runtime, backup.permit == permit, runtime.operation == permit,
               runtime.guest.isConnected, runtime.readyVM == backup.vm, binding?.vm == backup.vm,
               connection == backup.connection, peer?.boot == backup.boot, context == backup.context else { return false }
-        return backup.clear && (try? registration(allowHistorical: backup.lease != nil)) != nil
+        guard backup.clear else { return false }
+        guard backup.lease != nil else {
+            return binding?.share == nil && peer?.capabilities.contains(DesktopGuest.controlCapability) == false
+        }
+        return (try? registration(allowHistorical: true)) != nil
     }
 
     func revalidateBackup(_ permit: AccountTxn.Permit) async throws {
@@ -506,8 +509,6 @@ final class AccountDesktopApps {
             guard observed.quiescence?.purpose == .backup, observed.quiescence?.lease == lease,
                   observed.quiescence?.state == .clear, backupProofStillBound(permit)
             else { throw DesktopAppError.stopUnverified }
-        } else {
-            guard try registration().neverAdmitted else { throw DesktopAppError.stopUnverified }
         }
     }
 
