@@ -771,7 +771,7 @@ final class AccountStore {
                                        attributes: [.posixPermissions: 0o700])
                 diskCheckpoint("create.logs")
                 try cloneDisks(in: dir, operation: "create")
-                try DesktopAppRegistration.recordFreshClone(in: dir)
+                try DesktopAppRegistration.recordFreshClone(in: dir, root: paths.root)
                 if network == .fixedNode {
                     if let secret {
                         try secrets.stageReplacement(secret, for: id, transaction: record.id)
@@ -1166,8 +1166,9 @@ final class AccountStore {
         // cannot authorize Desktop or an online export against the replacement disk.
         let accountDirectory = paths.accountDir(id)
         do {
-            let previous = try DesktopAppRegistration.read(in: accountDirectory)
-            try DesktopAppRegistration.recordFreshClone(in: accountDirectory, accountInstance: previous?.accountInstance ?? UUID())
+            let previous = try DesktopAppRegistration.read(in: accountDirectory, root: paths.root)
+            try DesktopAppRegistration.recordFreshClone(in: accountDirectory, root: paths.root,
+                                                        accountInstance: previous?.accountInstance ?? UUID())
         } catch {
             // Desktop registration is an optional domain. The reset journal still settles its media.
         }

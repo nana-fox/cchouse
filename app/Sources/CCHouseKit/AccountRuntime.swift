@@ -604,13 +604,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             let directory = paths.accountDir(id)
             let media = try? DesktopDiskIdentity(disk: paths.disk(id))
-            var registration = try? DesktopAppRegistration.read(in: directory)
+            var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
             var desktopPermit: OperationPermit?
             if !desktopMaintenance, bootNetworkOverride == nil, config.baseDiskID.map(PluginRules.validDigest) == true,
-               VMFactory.attachesDesktop(config: config, mode: mode), let media {
+               VMFactory.attachesDesktop(config: config, mode: mode), let media,
+               (try? DesktopArtifactStore.prepareShare(in: paths)) != nil {
                 desktopPermit = owner ?? store.reserve(.desktopApps, for: id)
                 if desktopPermit != nil {
-                    registration = try? DesktopAppRegistration.admitDevice(in: directory, disk: media)
+                    registration = try? DesktopAppRegistration.admitDevice(in: directory, root: paths.root, disk: media)
                 }
             }
             defer {

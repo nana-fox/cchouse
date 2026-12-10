@@ -141,6 +141,24 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(try DesktopAppRegistration.read(in: directory), admitted)
     }
 
+    func testRegistrationResolvesOnlyTheConfiguredRootAlias() throws {
+        let parent = try makeStore().paths.root
+        let actual = parent.appendingPathComponent("actual", isDirectory: true)
+        let alias = parent.appendingPathComponent("alias", isDirectory: true)
+        let paths = CCHPaths(root: alias)
+        let id = AccountID("fixture")!
+        let directory = actual.appendingPathComponent("accounts/fixture")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: actual)
+        try Data(count: 4096).write(to: paths.disk(id))
+        try DesktopAppRegistration.recordFreshClone(in: paths.accountDir(id), root: paths.root)
+        let record = try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)
+        XCTAssertEqual(record, try DesktopAppRegistration.read(in: directory))
+        let linked = paths.accountsDir.appendingPathComponent("linked")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: directory)
+        XCTAssertThrowsError(try DesktopAppRegistration.read(in: linked, root: paths.root))
+    }
+
     private func makeStore() throws -> DesktopArtifactStore {
         let paths = CCHPaths(root: FileManager.default.temporaryDirectory
             .appendingPathComponent("cch-desktop-test-" + UUID().uuidString))

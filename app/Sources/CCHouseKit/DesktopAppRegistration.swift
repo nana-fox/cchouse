@@ -119,27 +119,45 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
         else { throw DesktopAppError.corruptState }
     }
 
-    static func read(in directory: URL) throws -> Self? {
-        guard let fd = try PluginDirectory.openRoot(directory, prepare: false) else { throw DesktopAppError.corruptState }
+    private static func openDirectory(_ directory: URL, root: URL?) throws -> PluginDirectory {
+        guard let root else {
+            guard let actual = try PluginDirectory.openRoot(directory, prepare: false) else { throw DesktopAppError.corruptState }
+            return actual
+        }
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        guard directory.path.hasPrefix(prefix), var actual = try PluginDirectory.openTrustedRoot(root)
+        else { throw DesktopAppError.corruptState }
+        // The configured data root may be an alias. Everything below it is opened
+        // directory-relative without following links.
+        for component in directory.path.dropFirst(prefix.count).split(separator: "/") {
+            guard component != ".", component != "..",
+                  let next = try actual.openDirectory(String(component)) else { throw DesktopAppError.corruptState }
+            actual = next
+        }
+        return actual
+    }
+
+    static func read(in directory: URL, root: URL? = nil) throws -> Self? {
+        let fd = try openDirectory(directory, root: root)
         guard let bytes = try fd.readPrivate(CCHPaths.accountDesktopAppsName, limit: 32_768) else { return nil }
         return try PluginJSON.decode(Self.self, from: bytes, limit: 32_768)
     }
 
-    func write(in directory: URL) throws {
-        guard let fd = try PluginDirectory.openRoot(directory, prepare: false) else { throw DesktopAppError.corruptState }
+    func write(in directory: URL, root: URL? = nil) throws {
+        let fd = try Self.openDirectory(directory, root: root)
         try fd.writePrivate(JSONEncoder().encode(self), to: CCHPaths.accountDesktopAppsName)
     }
 
-    static func recordFreshClone(in directory: URL, accountInstance: UUID = UUID()) throws {
+    static func recordFreshClone(in directory: URL, root: URL? = nil, accountInstance: UUID = UUID()) throws {
         let identity = try DesktopDiskIdentity(disk: directory.appendingPathComponent("disk.raw"))
-        try Self(disk: identity, neverAdmitted: true, accountInstance: accountInstance).write(in: directory)
+        try Self(disk: identity, neverAdmitted: true, accountInstance: accountInstance).write(in: directory, root: root)
     }
 
-    static func admitDevice(in directory: URL, disk: DesktopDiskIdentity) throws -> Self {
-        var record = try read(in: directory) ?? Self(disk: disk, neverAdmitted: false)
+    static func admitDevice(in directory: URL, root: URL? = nil, disk: DesktopDiskIdentity) throws -> Self {
+        var record = try read(in: directory, root: root) ?? Self(disk: disk, neverAdmitted: false)
         guard record.disk == disk else { throw DesktopAppError.corruptState }
         record.neverAdmitted = false
-        try record.write(in: directory)
+        try record.write(in: directory, root: root)
         return record
     }
 

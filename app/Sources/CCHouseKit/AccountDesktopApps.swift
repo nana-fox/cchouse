@@ -331,7 +331,8 @@ final class AccountDesktopApps {
               try DesktopDiskIdentity(disk: runtime.paths.disk(runtime.id)) == disk
         else { throw DesktopAppError.corruptState }
         let directory = runtime.paths.accountDir(runtime.id)
-        if let record = try DesktopAppRegistration.read(in: directory), record.disk == disk {
+        let record = try DesktopAppRegistration.read(in: directory, root: runtime.paths.root)
+        if let record, record.disk == disk {
             if let bound = binding.registration {
                 guard bound.matches(record) else { throw DesktopAppError.corruptState }
             } else if !allowHistorical {
@@ -339,7 +340,7 @@ final class AccountDesktopApps {
             }
             return record
         }
-        guard allowHistorical, try DesktopAppRegistration.read(in: directory) == nil else {
+        guard allowHistorical, record == nil else {
             throw DesktopAppError.corruptState
         }
         return DesktopAppRegistration(disk: disk, neverAdmitted: false)
@@ -594,7 +595,7 @@ final class AccountDesktopApps {
                     guard runtime.operation == permit else { throw DesktopAppError.busy }
                     var record = try registration(allowHistorical: true)
                     record.apps = []
-                    try record.write(in: runtime.paths.accountDir(runtime.id))
+                    try record.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
                 case .incomplete, .unknown: throw DesktopAppError.packageFailed
                 }
             }
@@ -647,7 +648,7 @@ final class AccountDesktopApps {
             let ticket = kind == .uninstall ? gate.ticket() : launchTicket()
             record.neverAdmitted = false
             record.pending = .init(jobID: id, kind: kind)
-            try record.write(in: runtime.paths.accountDir(runtime.id))
+            try record.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
             dispatchingPackage = true
             let deadline = ContinuousClock.now.advanced(by: .seconds(10 * 60))
             let expiry = selection.flatMap { DesktopAppRules.date($0.authorization.expiresAt) }
@@ -666,7 +667,7 @@ final class AccountDesktopApps {
                     throw DesktopAppError.busy
                 }
                 record.pending = nil
-                try record.write(in: runtime.paths.accountDir(runtime.id))
+                try record.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
                 dispatchingPackage = false
                 throw denial
             } catch {
@@ -722,7 +723,7 @@ final class AccountDesktopApps {
                     guard runtime.operation == owner, binding?.vm == vm,
                           try registration(allowHistorical: true).matches(next) else { throw DesktopAppError.busy }
                     next.pending = nil
-                    try next.write(in: runtime.paths.accountDir(runtime.id))
+                    try next.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
                     dispatchingPackage = false
                     if job.state == .failed { throw DesktopAppError.packageFailed }
                     return
