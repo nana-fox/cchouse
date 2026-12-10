@@ -58,22 +58,32 @@ final class DesktopWireTests: XCTestCase {
     }
 
     func testFullRevocationFrameRejectsEquivalentDuplicatesAndOversizedLists() throws {
-        var items = (1000..<1256).map {
-            DesktopRevocation(id: DesktopGuest.appID, version: "1+" + String(repeating: "a", count: 122) + String($0))
+        func revocation(_ ordinal: Int) -> DesktopRevocation {
+            let version = "1" + String(format: "%03d", ordinal) + String(repeating: "a", count: 124)
+            return DesktopRevocation(id: DesktopGuest.appID, version: version)
         }
+        var items = (0..<256).map(revocation)
         let max = DesktopAppRules.maxInteger
         let widest = DesktopGuest.Context(boot: context.boot, client: context.client, generation: max)
-        let id = String(repeating: "a", count: 128)
+        let id = String(repeating: "x", count: 128)
         func line(_ items: [DesktopRevocation]) throws -> Data {
             try DesktopGuest.Request.command(widest, .policy(generation: max, allowLaunch: false, allowInstall: false,
                                                               revoked: items)).line(id: id)
         }
         XCTAssertEqual(items.first?.version.utf8.count, 128)
         let frame = try line(items)
-        XCTAssertLessThanOrEqual(frame.count, DesktopGuest.maxPolicyFrame)
+        XCTAssertEqual(frame.count, 44_685)
         XCTAssertEqual(frame.last, 10)
         XCTAssertFalse(String(decoding: frame, as: UTF8.self).contains("\\u"))
-        items.append(.init(id: DesktopGuest.appID, version: "2.0"))
+        // Verify the canonical contract vector independently of the host's sorted key order.
+        let revoked = items.map {
+            #"{"app_id":"\#($0.id)","app_version":"\#($0.version)"}"#
+        }.joined(separator: ",")
+        let vector = #"{"id":"\#(id)","op":"desktop_policy","guestd_boot_id":"\#(context.boot)","client_session_id":"\#(context.client)","session_generation":\#(max),"policy_generation":\#(max),"allow_launch":false,"allow_install":false,"revoked":[\#(revoked)]}"#
+        XCTAssertEqual(DesktopAppRules.digest(bytes(vector)), "20e1c498e3fb836c30b8ee2c2a9b91ac0ce6cc7a10baef8fd67f788e19895629")
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: frame) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: bytes(vector)) as? NSDictionary)
+        items.append(revocation(256))
         XCTAssertThrowsError(try line(items))
         XCTAssertThrowsError(try line([.init(id: DesktopGuest.appID, version: "1:2.0"),
                                        .init(id: DesktopGuest.appID, version: "01:2.00-0")]))

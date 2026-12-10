@@ -1,0 +1,302 @@
+import CCHCore
+import Darwin
+import Foundation
+import XCTest
+@testable import CCHouseKit
+
+@MainActor
+final class DesktopPackageRecoveryTests: XCTestCase {
+    func testMissingJobClearsDurablePendingAndReleasesGuestLease() async throws {
+        let fixture = try Fixture(pending: true)
+        defer { fixture.close() }
+        let pending = try XCTUnwrap(fixture.record().pending)
+        let service = fixture.serve { guest in
+            try await guest.handshake()
+            let query = try await guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, pending.jobID)
+            try await guest.reply(query, ["ok": false, "code": "invalid_request"])
+            let lease = pending.jobID
+            try await guest.proveMissing(lease: lease)
+            let release = try await guest.request("desktop_release")
+            XCTAssertEqual(release["lease_id"]?.string, lease)
+            try await guest.reply(release, ["lease_id": lease])
+            let status = try await guest.request("desktop_status")
+            XCTAssertNil(status["job_id"])
+            try await guest.reply(status, guest.snapshot())
+        }
+        let remove = Task { try await fixture.runtime.desktopApps.uninstall() }
+        defer { remove.cancel(); service.cancel() }
+        try await service.value
+        try await remove.value
+        XCTAssertNil(try fixture.record().pending)
+        XCTAssertTrue(try fixture.record().apps.isEmpty)
+        XCTAssertNil(fixture.runtime.operation)
+    }
+
+    func testInvalidatedPackageTicketClearsPendingWithoutDispatch() async throws {
+        let fixture = try Fixture(installed: true)
+        defer { fixture.close() }
+        let writer = fixture.writer
+        let unblock = DispatchSemaphore(value: 0)
+        let service = fixture.serve { guest in
+            let lease = try await guest.prepareUninstall()
+            let proof = try await guest.request("desktop_status")
+            XCTAssertEqual(proof["lease_id"]?.string, lease)
+            writer.afterPendingWrites { _ = unblock.wait(timeout: .now() + 3) }
+            try await guest.reply(proof, guest.snapshot(installed: true, quiescence: guest.clear(lease)))
+            // The next frame is cleanup. Seeing desktop_package here would prove the invalid ticket was used.
+            let freeze = try await guest.request("desktop_quiesce")
+            XCTAssertEqual(freeze["lease_id"]?.string, lease)
+            try await guest.reply(freeze, ["quiescence": guest.clear(lease)])
+            let release = try await guest.request("desktop_release")
+            XCTAssertEqual(release["lease_id"]?.string, lease)
+            try await guest.reply(release, ["lease_id": lease])
+        }
+        let remove = Task { try await fixture.runtime.desktopApps.uninstall() }
+        defer { unblock.signal(); remove.cancel(); service.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while try fixture.record().pending == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(try fixture.record().pending)
+        fixture.runtime.desktopApps.permissionChanged()
+        unblock.signal()
+        try await service.value
+        do {
+            try await remove.value
+            XCTFail("Unloading was cancelled before dispatch")
+        } catch { XCTAssertEqual(error as? DesktopGuest.Code, .notAllowed) }
+        XCTAssertNil(try fixture.record().pending)
+        XCTAssertEqual(try fixture.record().apps.count, 1)
+    }
+
+    func testGuestRefusalOutsidePriorWhitelistChecksDiskAndReleasesLease() async throws {
+        let fixture = try Fixture(installed: true)
+        defer { fixture.close() }
+        let service = fixture.serve { guest in
+            let lease = try await guest.prepareUninstall()
+            let proof = try await guest.request("desktop_status")
+            try await guest.reply(proof, guest.snapshot(installed: true, quiescence: guest.clear(lease)))
+            let submit = try await guest.request("desktop_package")
+            let job = try XCTUnwrap(submit["job_id"]?.string)
+            try await guest.reply(submit, ["ok": false, "code": "keyring_unavailable"])
+            let query = try await guest.request("desktop_status")
+            XCTAssertEqual(query["job_id"]?.string, job)
+            try await guest.reply(query, ["ok": false, "code": "invalid_request"])
+            try await guest.proveMissing(lease: lease, installed: true)
+            let release = try await guest.request("desktop_release")
+            try await guest.reply(release, ["lease_id": lease])
+        }
+        let remove = Task { try await fixture.runtime.desktopApps.uninstall() }
+        defer { remove.cancel(); service.cancel() }
+        try await service.value
+        do {
+            try await remove.value
+            XCTFail("A refused job cannot report success")
+        } catch { XCTAssertEqual(error as? DesktopGuest.Code, .keyringUnavailable) }
+        XCTAssertNil(try fixture.record().pending)
+        XCTAssertEqual(try fixture.record().apps.count, 1)
+    }
+
+    func testMissingJobKeepsPendingWhenDpkgStateCannotBeVerified() async throws {
+        let fixture = try Fixture(pending: true)
+        defer { fixture.close() }
+        let original = try fixture.record()
+        let lease = try XCTUnwrap(original.pending?.jobID)
+        let service = fixture.serve { guest in
+            try await guest.handshake()
+            let query = try await guest.request("desktop_status")
+            try await guest.reply(query, ["ok": false, "code": "invalid_request"])
+            try await guest.proveMissing(lease: lease, incomplete: true)
+            // Finishing the operation refreshes policy. A lease release before it would
+            // arrive as a different operation on this same ordered stream.
+            _ = try await guest.request("desktop_policy")
+        }
+        let remove = Task { try await fixture.runtime.desktopApps.uninstall() }
+        defer { remove.cancel(); service.cancel() }
+        try await service.value
+        do {
+            try await remove.value
+            XCTFail("A missing journal entry does not prove dpkg is settled")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .packageFailed) }
+        XCTAssertEqual(try fixture.record(), original)
+    }
+
+    func testExpiredQueuedDesktopFrameCannotReachGuest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let unblock = DispatchSemaphore(value: 0)
+        fixture.writer.afterPendingWrites { _ = unblock.wait(timeout: .now() + 2) }
+        do {
+            _ = try await fixture.channel.desktop(.hello(boot: DesktopGuest.newID(), client: DesktopGuest.newID(), events: []),
+                                                  timeout: 0.02)
+            XCTFail("The write queue is still blocked")
+        } catch {
+            // The request deadline expires before it reaches the write queue.
+        }
+        unblock.signal()
+        await withCheckedContinuation { continuation in
+            fixture.channel.afterPendingWrites { continuation.resume() }
+        }
+        let ready = try fixture.peer.withFD { fd in
+            var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            return poll(&item, 1, 0)
+        }
+        XCTAssertEqual(ready, 0, "The timed-out desktop frame must never reach the guest")
+    }
+
+    @MainActor
+    private struct Fixture {
+        let root: URL
+        let runtime: AccountRuntime
+        let writer: SerialFDWriter
+        let channel: GuestChannel
+        let peer: PluginSocket
+        let fd: Int32
+        let boot = DesktopGuest.newID()
+
+        init(pending: Bool = false, installed: Bool = false) throws {
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-desktop-job-\(UUID())")
+            let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
+            try store.prepareDirectories()
+            let id = try XCTUnwrap(AccountID("fixture"))
+            let config = AccountConfig(id: id, displayName: "Fixture", macAddress: "02:00:00:00:00:01",
+                                       cpus: 2, memoryMiB: 6144, network: .offline, proxy: nil, machineIdB64: "")
+            let directory = store.paths.accountDir(id)
+            let configOnDisk = try store.save(config)
+            let diskURL = store.paths.disk(id)
+            try Data(count: 4096).write(to: diskURL)
+            let disk = try DesktopDiskIdentity(disk: diskURL)
+            var registration = DesktopAppRegistration(disk: disk, neverAdmitted: false)
+            if pending {
+                registration.pending = .init(jobID: DesktopGuest.newID(), kind: .install)
+            }
+            if pending || installed {
+                registration.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
+            }
+            try registration.write(in: directory)
+            var fds: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
+            fd = fds[0]
+            writer = SerialFDWriter(fd: fd, generation: 1)
+            channel = GuestChannel(writer: writer)
+            peer = try PluginSocket(fds[1])
+            runtime = AccountRuntime(config: configOnDisk, store: store, guest: channel)
+            let vm = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+            runtime.desktopApps.beginVM(vm, disk: disk, registration: registration, share: nil, metadata: nil, memoryMiB: 6144)
+            runtime.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        }
+
+        func record() throws -> DesktopAppRegistration {
+            try XCTUnwrap(DesktopAppRegistration.read(in: runtime.paths.accountDir(runtime.id)))
+        }
+
+        func serve(_ body: @escaping @Sendable (Guest) async throws -> Void) -> Task<Void, Error> {
+            runtime.desktopApps.receivePing([
+                "guestd_boot_id": .string(boot), "capabilities": .array([.string(DesktopGuest.controlCapability)])
+            ], vm: runtime.readyVM!)
+            let guest = Guest(peer: peer, channel: channel, boot: boot)
+            return Task.detached { try await body(guest) }
+        }
+
+        func close() {
+            runtime.teardown(error: nil)
+            Darwin.close(fd)
+            peer.close()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private actor Guest {
+        let reader: PluginSocketReader
+        let channel: GuestChannel
+        let boot: String
+
+        init(peer: PluginSocket, channel: GuestChannel, boot: String) {
+            reader = PluginSocketReader(peer)
+            self.channel = channel
+            self.boot = boot
+        }
+
+        func handshake(installed: Bool = false) async throws {
+            let hello = try await request("desktop_hello")
+            try await reply(hello, ["events": []])
+            let status = try await request("desktop_status")
+            XCTAssertNil(status["job_id"])
+            try await reply(status, snapshot(installed: installed))
+        }
+
+        func prepareUninstall() async throws -> String {
+            try await handshake(installed: true)
+            let status = try await request("desktop_status")
+            try await reply(status, snapshot(installed: true))
+            let freeze = try await request("desktop_quiesce")
+            let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+            try await reply(freeze, ["quiescence": clear(lease)])
+            return lease
+        }
+
+        func proveMissing(lease: String, installed: Bool = false, incomplete: Bool = false) async throws {
+            let refreshed = try await request("desktop_status")
+            XCTAssertNil(refreshed["job_id"])
+            try await reply(refreshed, snapshot(installed: installed))
+            let freeze = try await request("desktop_quiesce")
+            XCTAssertEqual(freeze["lease_id"]?.string, lease)
+            try await reply(freeze, ["quiescence": clear(lease)])
+            let proof = try await request("desktop_status")
+            XCTAssertEqual(proof["lease_id"]?.string, lease)
+            try await reply(proof, snapshot(installed: installed, incomplete: incomplete, quiescence: clear(lease)))
+        }
+
+        func request(_ op: String) async throws -> [String: SendableJSON] {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while true {
+                let bytes = try reader.line(limit: DesktopGuest.maxFrame, by: deadline, exact: true)
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                let actual = object["op"] as? String
+                let request = object.mapValues(SendableJSON.init)
+                if actual == "desktop_policy" {
+                    try await reply(request, ["policy_generation": try XCTUnwrap(request["policy_generation"]?.uint64)])
+                    if op == actual { return request }
+                    continue
+                }
+                guard actual == op else {
+                    XCTFail("Expected \(op), received \(actual ?? "no operation")")
+                    throw DesktopGuest.Code.invalidRequest
+                }
+                return request
+            }
+        }
+
+        func reply(_ request: [String: SendableJSON], _ payload: [String: Any]) async throws {
+            var fields: [String: Any] = [
+                "id": try XCTUnwrap(request["id"]?.string), "ok": true, "guestd_boot_id": boot,
+                "client_session_id": try XCTUnwrap(request["client_session_id"]?.string), "session_generation": 1
+            ]
+            fields.merge(payload) { _, value in value }
+            let bytes = try JSONSerialization.data(withJSONObject: fields)
+            await channel.handle(bytes)
+        }
+
+        nonisolated func clear(_ lease: String) -> [String: String] {
+            ["lease_id": lease, "purpose": "package", "state": "clear"]
+        }
+
+        nonisolated func snapshot(installed: Bool = false, incomplete: Bool = false,
+                                  quiescence: [String: String]? = nil) -> [String: Any] {
+            var entry: [String: Any] = ["app_id": DesktopGuest.appID, "run_state": "stopped", "has_window": false]
+            entry["install_state"] = incomplete ? "incomplete" : (installed ? "installed" : "absent")
+            if installed && !incomplete {
+                entry["app_version"] = "1.0"
+                entry["manifest_sha256"] = String(repeating: "a", count: 64)
+            }
+            var result: [String: Any] = [
+                "device": "missing", "session": "legacy", "resource": "unverified",
+                "policy_generation": 0, "focus": ["target": "none"],
+                "entries": [entry]
+            ]
+            if let quiescence { result["quiescence"] = quiescence }
+            return result
+        }
+    }
+}

@@ -63,7 +63,6 @@ final class AccountDesktopApps {
     private var backupLeaseID: String?
     private var packageLease: (id: String, artifact: DesktopArtifactStore.BundleLease?)?
     private var expectedPackage: (jobID: String, authorization: DesktopGuest.Authorization)?
-    private var dispatchingPackage = false
     private var packageRevoked = false
     private var knownActiveVersion: String?
     private var knownInstance: String?
@@ -85,7 +84,6 @@ final class AccountDesktopApps {
         backupLeaseID = nil
         packageLease = nil
         expectedPackage = nil
-        dispatchingPackage = false
         packageRevoked = false
         knownActiveVersion = nil
         knownInstance = nil
@@ -312,11 +310,24 @@ final class AccountDesktopApps {
     private func send(_ command: DesktopGuest.Command, timeout: TimeInterval = 10,
                       admit: (@Sendable () -> Bool)? = nil) async throws -> DesktopGuest.Reply {
         guard let runtime, let context, let binding, runtime.readyVM == binding.vm, runtime.guest.isConnected
-        else { throw DesktopGuest.Code.unsupported }
+        else {
+            if case .package = command { throw GuestChannel.DesktopRequestFailure.notSent }
+            throw DesktopGuest.Code.unsupported
+        }
         let epoch = connection
         let reply: DesktopGuest.Reply
         do {
             reply = try await runtime.guest.desktop(.command(context, command), timeout: timeout, admit: admit)
+        } catch let failure as GuestChannel.DesktopRequestFailure {
+            if case .rejected = failure {
+                guard epoch == connection, binding.vm == self.binding?.vm, binding.vm == runtime.readyVM,
+                      self.context == context else { throw DesktopGuest.Code.staleGeneration }
+            }
+            switch (command, failure) {
+            case (.package, _), (.status(.job), _): throw failure
+            case (_, .rejected(let code)): throw code
+            case (_, .notSent): throw DesktopGuest.Code.stopUnverified
+            }
         } catch let error as GuestChannel.GuestError {
             if let code = error.code.flatMap(DesktopGuest.Code.init(rawValue:)) { throw code }
             throw DesktopGuest.Code.stopUnverified
@@ -524,6 +535,10 @@ final class AccountDesktopApps {
         guard let runtime, let catalog, let vm = binding?.vm,
               runtime.config.baseDiskID == selection.variant.baseDiskID, runtime.operation == nil
         else { throw DesktopAppError.unavailable }
+        if packageLease != nil || (try? registration())?.pending != nil {
+            try await reconcile()
+            guard binding?.vm == vm, runtime.operation == nil else { throw DesktopAppError.busy }
+        }
         if peer?.capabilities.contains(DesktopGuest.appsCapability) == false {
             receivePing(try await runtime.guest.sendAsync(.ping, timeout: 3), vm: vm)
         }
@@ -566,7 +581,7 @@ final class AccountDesktopApps {
 
     private func reconcileAfterReconnect() {
         guard recoveryTask == nil, runtime?.operation == nil,
-              (try? registration())?.pending != nil else { return }
+              packageLease != nil || (try? registration())?.pending != nil else { return }
         recoveryTask = Task { [weak self] in
             guard let self else { return }
             defer { self.recoveryTask = nil }
@@ -611,14 +626,18 @@ final class AccountDesktopApps {
                                 selection: DesktopArtifactStore.Selection?, artifact: DesktopArtifactStore.BundleLease?,
                                 budget: DesktopSpaceBudget?) async throws {
         guard let runtime, let vm = binding?.vm, runtime.operation == permit else { throw DesktopAppError.busy }
-        let lease = DesktopGuest.newID()
         let id = DesktopGuest.newID()
-        packageLease = (lease, artifact)
+        // The v1 record persists only job_id. Use the same token for the freeze so
+        // recovery can rebind it even when the in-memory lease was lost.
+        let lease = id
+        packageLease = (id, artifact)
         expectedPackage = selection.map { (id, $0.authorization) }
         packageRevoked = false
-        dispatchingPackage = false
         gate.invalidate()
         defer { publish() }
+        let command: DesktopGuest.Package
+        let record: DesktopAppRegistration
+        let ticket: @Sendable () -> Bool
         do {
             await updateTask?.value
             let frozen = try await send(.quiesce(lease: lease, .package), timeout: 10.5)
@@ -632,9 +651,8 @@ final class AccountDesktopApps {
             let proof = try await status(.lease(lease))
             guard proof.quiescence?.purpose == .package, proof.quiescence?.state == .clear,
                   binding?.vm == vm, runtime.operation == permit else { throw DesktopAppError.stopUnverified }
-            var record = try registration(allowHistorical: kind == .uninstall)
-            guard record.pending == nil else { throw DesktopAppError.busy }
-            let command: DesktopGuest.Package
+            var fresh = try registration(allowHistorical: kind == .uninstall)
+            guard fresh.pending == nil else { throw DesktopAppError.busy }
             if let selection {
                 try await syncPolicy(installOwner: permit)
                 guard let generation = acknowledgedPolicy, !packageRevoked, deviceAdmission == .available,
@@ -646,40 +664,42 @@ final class AccountDesktopApps {
                 command = .uninstall
             }
             guard binding?.vm == vm, runtime.operation == permit else { throw DesktopAppError.busy }
-            let ticket = kind == .uninstall ? gate.ticket() : launchTicket()
-            record.neverAdmitted = false
-            record.pending = .init(jobID: id, kind: kind)
-            try record.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
-            dispatchingPackage = true
-            let deadline = ContinuousClock.now.advanced(by: .seconds(10 * 60))
-            let expiry = selection.flatMap { DesktopAppRules.date($0.authorization.expiresAt) }
-            // A lost ACK is reconciled by job ID, never by issuing a different operation.
-            do {
-                _ = try await send(.package(job: id, lease: lease, command), timeout: 10, admit: {
-                    ticket() && (expiry.map { Date() < $0 } ?? true)
-                })
-            } catch let denial as DesktopGuest.Code where [
-                .invalidRequest, .authorizationExpired, .notAllowed, .busy, .resourceUnverified,
-                .insufficientSpace, .artifactUnverified, .needsRestart
-            ].contains(denial) {
-                // Guest definitively rejected before starting a package operation.
-                guard runtime.operation == permit, binding?.vm == vm,
-                      try registration(allowHistorical: kind == .uninstall).matches(record) else {
-                    throw DesktopAppError.busy
-                }
-                record.pending = nil
-                try record.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
-                dispatchingPackage = false
-                throw denial
-            } catch {
-                // The socket may have closed after the guest persisted this job.
-            }
-            try await reconcilePending(owner: permit, deadline: deadline)
+            ticket = kind == .uninstall ? gate.ticket() : launchTicket()
+            fresh.neverAdmitted = false
+            fresh.pending = .init(jobID: id, kind: kind)
+            try fresh.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
+            record = fresh
         } catch {
-            if !dispatchingPackage {
+            // No package request has reached the writer yet.
+            if runtime.operation == permit, binding?.vm == vm {
                 try? await releasePackageLease()
             }
             throw error
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10 * 60))
+        let expiry = selection.flatMap { DesktopAppRules.date($0.authorization.expiresAt) }
+        let refusal: DesktopGuest.Code?
+        do {
+            _ = try await send(.package(job: id, lease: lease, command), timeout: 10, admit: {
+                ticket() && (expiry.map { Date() < $0 } ?? true)
+            })
+            refusal = nil
+        } catch GuestChannel.DesktopRequestFailure.notSent {
+            try await finishPackage(record, owner: permit, vm: vm)
+            throw expiry.map({ Date() >= $0 }) == true ? DesktopGuest.Code.authorizationExpired : DesktopGuest.Code.notAllowed
+        } catch GuestChannel.DesktopRequestFailure.rejected(let code) {
+            // A refusal can arrive after a failed journal fsync. Check the original ID
+            // before deciding that the guest has no work to settle.
+            refusal = code
+        } catch {
+            // A missing or malformed ACK says nothing about the guest's journal.
+            refusal = nil
+        }
+        let succeeded = try await reconcilePending(owner: permit, deadline: deadline)
+        guard succeeded else {
+            if let refusal { throw refusal }
+            throw DesktopAppError.packageFailed
         }
     }
 
@@ -689,45 +709,49 @@ final class AccountDesktopApps {
         return value > 0 ? value : nil
     }
 
+    /// Returns true only for a journaled job with a verified successful result.
+    @discardableResult
     private func reconcilePending(owner: AccountTxn.Permit,
-                                  deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(10 * 60))) async throws {
+                                  deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(10 * 60))) async throws -> Bool {
         guard let runtime, runtime.operation == owner, let vm = binding?.vm else { throw DesktopAppError.busy }
         let record = try registration(allowHistorical: true)
         guard let pending = record.pending else {
             if packageLease != nil { try await releasePackageLease() }
-            return
+            return false
         }
         while let remaining = Self.remaining(until: deadline) {
             try Task.checkCancellation()
             guard binding?.vm == vm, runtime.operation == owner else { throw DesktopAppError.busy }
-            if let observed = try? await status(.job(pending.jobID), timeout: min(remaining, 2)),
-               let job = observed.job, job.kind == pending.kind {
+            let observed: DesktopGuest.Status?
+            do {
+                observed = try await status(.job(pending.jobID), timeout: min(remaining, 2))
+            } catch GuestChannel.DesktopRequestFailure.rejected(.invalidRequest) {
+                try await settleMissingJob(record, jobID: pending.jobID, owner: owner, vm: vm)
+                return false
+            } catch {
+                observed = nil
+            }
+            if let observed, let job = observed.job, job.kind == pending.kind {
                 switch job.state {
                 case .succeeded, .failed:
-                    var next = try registration(allowHistorical: true)
-                    guard next.pending == pending else { throw DesktopAppError.corruptState }
                     let entry = observed.state.entry
+                    let apps: [DesktopAppRegistration.Installed]
                     if let entry, entry.install == .installed, let version = entry.version, let digest = entry.manifest {
                         if job.state == .succeeded, pending.kind == .uninstall { throw DesktopAppError.packageFailed }
                         if job.state == .succeeded, let expected = expectedPackage?.authorization,
                            expected.appVersion != version || expected.manifestDigest != digest {
                             throw DesktopAppError.packageFailed
                         }
-                        next.apps = [.init(version: version, digest: digest)]
+                        apps = [.init(version: version, digest: digest)]
                     } else if (entry == nil || entry?.install == .absent),
                               job.state == .failed || pending.kind == .uninstall {
-                        next.apps = []
+                        apps = []
                     } else {
                         throw DesktopAppError.packageFailed
                     }
-                    try await releasePackageLease()
-                    guard runtime.operation == owner, binding?.vm == vm,
-                          try registration(allowHistorical: true).matches(next) else { throw DesktopAppError.busy }
-                    next.pending = nil
-                    try next.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
-                    dispatchingPackage = false
+                    try await finishPackage(record, owner: owner, vm: vm, apps: apps)
                     if job.state == .failed { throw DesktopAppError.packageFailed }
-                    return
+                    return true
                 case .accepted, .running, .unknown: break
                 }
             }
@@ -737,10 +761,58 @@ final class AccountDesktopApps {
         throw DesktopAppError.packageFailed
     }
 
-    private func releasePackageLease() async throws {
+    private func settleMissingJob(_ record: DesktopAppRegistration, jobID: String,
+                                  owner: AccountTxn.Permit, vm: UUID) async throws {
+        // A missing journal entry alone cannot establish that dpkg is settled. Refresh the
+        // session, then ask for both a package freeze and an authoritative installed state.
+        _ = try await status(nil, timeout: 2)
+        _ = try packageRegistration(record, owner: owner, vm: vm)
+        if packageLease == nil { packageLease = (jobID, nil) }
+        let lease = packageLease?.id ?? jobID
+        let epoch = connection
+        let frozen = try await send(.quiesce(lease: lease, .package), timeout: 10.5)
+        guard case .quiescence(let firstProof) = frozen.payload, firstProof.state == .clear else {
+            throw DesktopAppError.stopUnverified
+        }
+        let actual = try await status(.lease(lease), timeout: 2)
+        guard connection == epoch, context == frozen.context, actual.quiescence?.purpose == .package,
+              actual.quiescence?.state == .clear else { throw DesktopAppError.stopUnverified }
+
+        let apps: [DesktopAppRegistration.Installed]
+        if let entry = actual.state.entry, entry.install == .installed,
+           let version = entry.version, let digest = entry.manifest {
+            apps = [.init(version: version, digest: digest)]
+        } else if actual.state.entry == nil || actual.state.entry?.install == .absent {
+            apps = []
+        } else {
+            throw DesktopAppError.packageFailed
+        }
+        try await finishPackage(record, owner: owner, vm: vm, apps: apps, renewLease: false)
+    }
+
+    private func packageRegistration(_ record: DesktopAppRegistration, owner: AccountTxn.Permit,
+                                     vm: UUID) throws -> DesktopAppRegistration {
+        guard runtime?.operation == owner, binding?.vm == vm else { throw DesktopAppError.busy }
+        let current = try registration(allowHistorical: true)
+        guard current.matches(record), current.pending == record.pending else { throw DesktopAppError.corruptState }
+        return current
+    }
+
+    private func finishPackage(_ record: DesktopAppRegistration, owner: AccountTxn.Permit, vm: UUID,
+                               apps: [DesktopAppRegistration.Installed]? = nil, renewLease: Bool = true) async throws {
+        guard let runtime else { throw DesktopAppError.busy }
+        _ = try packageRegistration(record, owner: owner, vm: vm)
+        try await releasePackageLease(renew: renewLease)
+        var current = try packageRegistration(record, owner: owner, vm: vm)
+        if let apps { current.apps = apps }
+        current.pending = nil
+        try current.write(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root)
+    }
+
+    private func releasePackageLease(renew: Bool = true) async throws {
         if let packageLease {
             // Re-establish the same freeze when an ACK or the control connection was lost.
-            _ = try await send(.quiesce(lease: packageLease.id, .package), timeout: 10.5)
+            if renew { _ = try await send(.quiesce(lease: packageLease.id, .package), timeout: 10.5) }
             _ = try await send(.release(lease: packageLease.id))
         }
         packageLease = nil

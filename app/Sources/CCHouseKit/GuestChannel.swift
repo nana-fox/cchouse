@@ -178,6 +178,35 @@ final class GuestChannel {
         var description: String { message }
     }
 
+    enum DesktopRequestFailure: Error, Equatable {
+        case notSent
+        case rejected(DesktopGuest.Code)
+    }
+
+    /// Once the serial writer has admitted the frame, a missing response is ambiguous.
+    /// A timeout can still cancel a queued frame, before reporting it as not sent.
+    private final class DesktopDelivery: @unchecked Sendable {
+        private enum State { case queued, committed, cancelled }
+        private let lock = NSLock()
+        private var state = State.queued
+
+        func commit() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .committed
+                return true
+            }
+        }
+
+        func cancelBeforeCommit() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .cancelled
+                return true
+            }
+        }
+    }
+
     /// Starts (re)connecting; called on main once the VM is running.
     func attach(to vm: VZVirtualMachine) {
         self.vm = vm
@@ -357,9 +386,23 @@ final class GuestChannel {
 
     func desktop(_ request: DesktopGuest.Request, timeout: TimeInterval = 10,
                  admit: (@Sendable () -> Bool)? = nil) async throws -> DesktopGuest.Reply {
+        let delivery = DesktopDelivery()
         let body: Body = try await withCheckedThrowingContinuation { continuation in
-            send(.desktop(request), timeout: timeout, admit: admit) { result in
-                continuation.resume(with: result)
+            send(.desktop(request), timeout: timeout, admit: {
+                admit?() != false && delivery.commit()
+            }) { result in
+                switch result {
+                case .success(let body):
+                    continuation.resume(returning: body)
+                case .failure(let code as DesktopGuest.Code):
+                    continuation.resume(throwing: DesktopRequestFailure.rejected(code))
+                case .failure(let error):
+                    if delivery.cancelBeforeCommit() {
+                        continuation.resume(throwing: DesktopRequestFailure.notSent)
+                    } else {
+                        continuation.resume(throwing: error)
+                    }
+                }
             }
         }
         return try request.reply(body)
