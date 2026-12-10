@@ -1,0 +1,194 @@
+import CCHCore
+import CryptoKit
+import Darwin
+import Foundation
+import XCTest
+@testable import CCHouseKit
+
+final class DesktopArtifactStoreTests: XCTestCase {
+    private static let now = DesktopAppRules.date("2026-12-10T12:00:00Z")!
+    private static let base = String(repeating: "a", count: 64)
+    private static let manifestDigest = "fd2ee2569423d316e913871ad7b1d56e0a6914813d9196d0209332ef43c99c81"
+    private static let pkg = "97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"
+    private static let manifest = Data(#"{"version":1,"app_id":"claude-desktop","app_version":"1:2.0~rc1-1","base_disk_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","architecture":"arm64","packages":[{"name":"claude-desktop","version":"1:2.0~rc1-1","architecture":"arm64","size":9,"sha256":"97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"}],"base_packages":[],"ext4_peak_bytes":1073741824,"ext4_peak_inodes":4096,"apfs_growth_bytes":1200000000,"keyring_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.utf8)
+    private static let artifact = Data("test deb\n".utf8)
+    private static let url = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/example.deb"
+    private let signer = Curve25519.Signing.PrivateKey()
+    private var roots: [URL] = []
+
+    override func tearDown() {
+        for root in roots {
+            let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey])
+            while let child = entries?.nextObject() as? URL {
+                if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    _ = chmod(child.path, 0o700)
+                }
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+        Origin.set(nil)
+    }
+
+    func testHighWaterAndRevocationsSurviveExpiryAndFailedReads() throws {
+        let store = try makeStore()
+        let first = try signed(serial: 1, revoked: ["1:1.00-0"])
+        let second = try signed(serial: 2, revoked: ["01:1.0", "1:1.1"])
+        _ = try store.accept(first)
+        _ = try store.accept(second)
+        _ = try store.accept(second)
+        XCTAssertThrowsError(try store.accept(first)) { XCTAssertEqual($0 as? DesktopAppError, .rollback) }
+        XCTAssertThrowsError(try store.accept(signed(serial: 2, revoked: ["1:1.0", "1:1.1"]))) {
+            XCTAssertEqual($0 as? DesktopAppError, .rollback)
+        }
+        XCTAssertThrowsError(try store.accept(signed(serial: 3, revoked: ["1:1.1"]))) {
+            XCTAssertEqual($0 as? DesktopAppError, .rollback)
+        }
+        XCTAssertThrowsError(try store.accept(signed(serial: 3, revoked: ["01:1.0", "1:1.00"])))
+        var expired = store
+        expired.now = { Self.now.addingTimeInterval(86_400) }
+        XCTAssertThrowsError(try expired.acceptedIndex())
+        XCTAssertEqual(try expired.readRevocations().map(\.version), ["01:1.0", "1:1.1"])
+        let state = store.paths.appIndexStateFile
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: state.path)[.posixPermissions] as? Int, 0o600)
+        try FileManager.default.removeItem(at: state)
+        XCTAssertThrowsError(try store.accept(first))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: state.path))
+        let malformed = Data(#"{"version":0}"#.utf8)
+        try FileOps.writeAtomically(malformed, to: state, mode: 0o600)
+        XCTAssertThrowsError(try store.accept(second))
+        XCTAssertEqual(try Data(contentsOf: state), malformed)
+    }
+
+    func testResumeImmutablePublishAndIndependentAccountAdmission() async throws {
+        let store = try makeStore()
+        let accepted = try store.accept(signed(serial: 1, apps: true))
+        let selected = try store.selection(index: accepted, baseDiskID: Self.base, hostVersion: "0.1.21")
+        XCTAssertThrowsError(try DesktopAppManifest.verify(Self.manifest + Data([10]), app: selected.app, variant: selected.variant))
+        let part = store.paths.appPartDir.appendingPathComponent(Self.manifestDigest, isDirectory: true)
+        try FileManager.default.createDirectory(at: part, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileOps.writeAtomically(Self.artifact.prefix(5), to: part.appendingPathComponent(Self.pkg + ".deb"), mode: 0o600)
+        Origin.set { request in
+            if request.url?.lastPathComponent == Self.manifestDigest + ".json" { return (200, [:], Self.manifest) }
+            XCTAssertEqual(request.url?.absoluteString, Self.url)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=5-")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            return (206, ["Content-Range": "bytes 5-8/9"], Data(Self.artifact.dropFirst(5)))
+        }
+        try await store.cache(selected)
+        let published = store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: published.path)[.posixPermissions] as? Int, 0o555)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+        let pack = published.appendingPathComponent(Self.pkg + ".deb")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: pack.path)[.posixPermissions] as? Int, 0o444)
+        XCTAssertEqual(try Data(contentsOf: pack), Self.artifact)
+        let disk = store.paths.root.appendingPathComponent("fixture.raw")
+        try Data(count: 4096).write(to: disk)
+        let lease = try store.admit(selected, previousDigest: nil, disk: disk) { lease, budget in
+            XCTAssertEqual(budget.guestBytes, DesktopSpaceBudget.minimumBytes)
+            XCTAssertEqual(budget.guestInodes, DesktopSpaceBudget.minimumInodes)
+            XCTAssertEqual(lease.manifest.baseDiskID, Self.base)
+            return lease
+        }
+        _ = try store.accept(signed(serial: 2, revoked: ["01:2.00~rc1-1"]))
+        XCTAssertThrowsError(try store.admit(selected, previousDigest: nil, disk: disk) { _, _ in
+            XCTFail("Stale selection acquired an account permit")
+        })
+        _ = try store.beginRemoval()
+        XCTAssertThrowsError(try store.finishRemoval())
+        withExtendedLifetime(lease) {}
+    }
+
+    func testAdvanceDuringDownloadRefusesPublicationAndLeavesResumableBytes() async throws {
+        let store = try makeStore()
+        let accepted = try store.accept(signed(serial: 1, apps: true))
+        let selected = try store.selection(index: accepted, baseDiskID: Self.base, hostVersion: "0.1.21")
+        let updated = try signed(serial: 2, revoked: ["1:2.0~rc1-1"])
+        Origin.set { request in
+            if request.url?.lastPathComponent == Self.manifestDigest + ".json" {
+                XCTAssertEqual(try store.accept(updated).serial, 2)
+                return (200, [:], Self.manifest)
+            }
+            return (200, [:], Self.artifact)
+        }
+        do {
+            try await store.cache(selected)
+            XCTFail("Stale artifact published")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .authorizationChanged) }
+        XCTAssertTrue(try store.library().entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.appSHA256Dir.appendingPathComponent(Self.manifestDigest).path))
+        let staged = store.paths.appPartDir.appendingPathComponent(Self.manifestDigest).appendingPathComponent(Self.pkg + ".deb")
+        XCTAssertEqual(try Data(contentsOf: staged), Self.artifact)
+    }
+
+    func testReplacementDiskCannotReuseRegistrationOrLegacyProof() throws {
+        let paths = try makeStore().paths
+        let account = AccountID("fixture")!
+        let directory = paths.accountDir(account)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let disk = paths.disk(account)
+        try Data(count: 4096).write(to: disk)
+        XCTAssertNil(try DesktopAppRegistration.read(in: directory))
+        try DesktopAppRegistration.recordFreshClone(in: directory)
+        let first = try XCTUnwrap(DesktopAppRegistration.read(in: directory))
+        XCTAssertTrue(first.neverAdmitted)
+        let admitted = try DesktopAppRegistration.admitDevice(in: directory, disk: first.disk)
+        XCTAssertFalse(admitted.neverAdmitted)
+        XCTAssertTrue(first.matches(admitted))
+        try Data(count: 4096).write(to: disk, options: .atomic)
+        let changed = try DesktopDiskIdentity(disk: disk)
+        XCTAssertNotEqual(changed, admitted.disk)
+        XCTAssertThrowsError(try DesktopAppRegistration.admitDevice(in: directory, disk: changed))
+        XCTAssertEqual(try DesktopAppRegistration.read(in: directory), admitted)
+    }
+
+    private func makeStore() throws -> DesktopArtifactStore {
+        let paths = CCHPaths(root: FileManager.default.temporaryDirectory
+            .appendingPathComponent("cch-desktop-test-" + UUID().uuidString))
+        try DataLayout.prepare(paths.root)
+        roots.append(paths.root)
+        return .init(paths: paths, https: PluginHTTPS(testProtocol: Origin.self),
+                     keys: [signer.publicKey], now: { Self.now })
+    }
+
+    private func signed(serial: Int, revoked: [String] = [], apps: Bool = false) throws -> Data {
+        let app: [String: Any] = [
+            "id": DesktopGuest.appID, "name": "Desktop", "version": "1:2.0~rc1-1", "min_app_version": "0.1.21",
+            "variants": [["base_disk_id": Self.base, "architecture": "arm64", "manifest_sha256": Self.manifestDigest,
+                          "manifest_size": Self.manifest.count,
+                          "artifacts": [["sha256": Self.pkg, "size": Self.artifact.count, "url": Self.url]]]]
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "format": "cchouse-desktop-app-index", "version": 1, "serial": serial,
+            "issued_at": "2026-12-10T00:00:00Z", "expires_at": "2026-12-11T00:00:00Z",
+            "apps": apps ? [app] : [], "revoked": revoked.map { ["id": DesktopGuest.appID, "version": $0] }
+        ], options: .sortedKeys)
+        let signature = try signer.signature(for: Data("cchouse-desktop-app-index-v1\0".utf8) + payload)
+        return try JSONSerialization.data(withJSONObject: [
+            "payload": DesktopAppRules.base64URL(payload),
+            "signatures": [["key_id": DesktopAppRules.keyID(signer.publicKey), "sig": DesktopAppRules.base64URL(signature)]]
+        ])
+    }
+
+    private final class Origin: URLProtocol, @unchecked Sendable {
+        typealias Handler = (URLRequest) throws -> (Int, [String: String], Data)
+        private static let lock = NSLock()
+        private static var handle: Handler?
+        static func set(_ handler: Handler?) { lock.withLock { handle = handler } }
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            do {
+                let handler = try XCTUnwrap(Self.lock.withLock { Self.handle })
+                let (status, supplied, bytes) = try handler(request)
+                var headers = supplied
+                headers["Content-Length"] = String(bytes.count)
+                let response = try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: status,
+                                                             httpVersion: "HTTP/1.1", headerFields: headers))
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: bytes)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self, didFailWithError: error) }
+        }
+    }
+}

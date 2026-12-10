@@ -22,6 +22,9 @@ protocol BackupAccountHost: AnyObject {
     func ensureRunningForBackup(owner: AccountTxn.Permit, bootNetworkOverride: NetworkMode?, bootText: String?) async throws
     func stopForBackup(owner: AccountTxn.Permit) async
     func provePluginsQuiescentForExport(owner: AccountTxn.Permit) async throws
+    func freezeDesktopForExport(owner: AccountTxn.Permit) async throws
+    func revalidateDesktopForExport(owner: AccountTxn.Permit) async throws
+    func releaseDesktopForExport(owner: AccountTxn.Permit) async throws
     func ensureGuestBuild() async throws -> String?
     func attachTransferShare(_ dir: URL?, readOnly: Bool) async throws
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease
@@ -157,6 +160,7 @@ enum AccountBackupCoordinator {
         case passphraseTooShort
         case busy(String)
         case staleGuestService
+        case desktopNotQuiescent
         case leaseInvalidated
         case chromiumDowngrade(sourceMajor: Int, targetMajor: Int)
         case invalidAccountID
@@ -174,6 +178,8 @@ enum AccountBackupCoordinator {
                 return reason
             case .staleGuestService:
                 return "账号环境内的服务版本已过期，请先重启该账号后再导出备份。"
+            case .desktopNotQuiescent:
+                return "无法确认桌面应用已退出并暂停启动。请先退出桌面应用，或关机后导出备份。"
             case .leaseInvalidated:
                 return "内置浏览器暂停已超时或账号环境中途重启，导出已中止，未生成备份文件。"
             case .chromiumDowngrade(let sourceMajor, let targetMajor):
@@ -248,6 +254,9 @@ enum AccountBackupCoordinator {
             var activeLeaseToken: String?
             var bootStarted = false
             var shareAttached = false
+            var desktopFreezeRequested = false
+            let sealedURL = destinationURL.deletingLastPathComponent()
+                .appendingPathComponent(".cch-backup-\(opID.uuidString).tmp")
 
             @MainActor func cleanupResources() async {
                 if shareAttached {
@@ -259,6 +268,10 @@ enum AccountBackupCoordinator {
                     activeLeaseToken = nil
                     try? await host.chromiumResume(leaseToken: token)
                 }
+                if desktopFreezeRequested && !bootStarted {
+                    do { try await host.releaseDesktopForExport(owner: permit) }
+                    catch { bootStarted = true }
+                }
                 if bootStarted {
                     await host.stopForBackup(owner: permit)
                     bootStarted = false
@@ -267,6 +280,7 @@ enum AccountBackupCoordinator {
                     try? FileManager.default.removeItem(at: dir)
                     stagingDir = nil
                 }
+                try? FileManager.default.removeItem(at: sealedURL)
                 host.finishOperation(permit)
             }
 
@@ -312,9 +326,15 @@ enum AccountBackupCoordinator {
 
                 if let expectedGuestBuild {
                     let actualBuild = try await host.ensureGuestBuild()
-                    guard actualBuild == expectedGuestBuild else {
+                    let knownLegacy = !wasStopped && AccountDesktopApps.knownLegacyGuestBuilds.contains(actualBuild ?? "")
+                    guard actualBuild == expectedGuestBuild || knownLegacy else {
                         throw BackupError.staleGuestService
                     }
+                }
+
+                if !wasStopped {
+                    desktopFreezeRequested = true
+                    try await host.freezeDesktopForExport(owner: permit)
                 }
 
                 onProgress(.init(stage: .quiescingBrowser))
@@ -323,7 +343,10 @@ enum AccountBackupCoordinator {
 
                 try Task.checkCancellation()
 
-                if !wasStopped { try await host.provePluginsQuiescentForExport(owner: permit) }
+                if !wasStopped {
+                    try await host.provePluginsQuiescentForExport(owner: permit)
+                    try await host.revalidateDesktopForExport(owner: permit)
+                }
                 try Task.checkCancellation()
                 onProgress(.init(stage: .extractingState))
                 shareAttached = true
@@ -333,6 +356,7 @@ enum AccountBackupCoordinator {
                     LogicalStateScripts.backup(dir: guestTransferDir, includeBrowser: true),
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
+                if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
                 do { try await host.attachTransferShare(nil, readOnly: false) }
                 catch {
                     bootStarted = true // Release the export permit only after this VM has stopped.
@@ -410,7 +434,7 @@ enum AccountBackupCoordinator {
                         claudeArchiveURL: claudeURL,
                         browserArchiveURL: browserURL,
                         passphrase: passphrase,
-                        to: destinationURL,
+                        to: sealedURL,
                         isCancelled: { Task.isCancelled },
                         onProgress: { done, total in
                             Task { @MainActor in
@@ -423,6 +447,11 @@ enum AccountBackupCoordinator {
                     try await sealTask.value
                 } onCancel: {
                     sealTask.cancel()
+                }
+                if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
+                try Task.checkCancellation()
+                guard rename(sealedURL.path, destinationURL.path) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
 
                 await cleanupResources()
@@ -796,6 +825,21 @@ enum AccountBackupCoordinator {
 }
 
 extension AccountRuntime: BackupAccountHost {
+    func freezeDesktopForExport(owner: AccountTxn.Permit) async throws {
+        do { try await desktopApps.freezeForBackup(owner) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw AccountBackupCoordinator.BackupError.desktopNotQuiescent }
+    }
+
+    func revalidateDesktopForExport(owner: AccountTxn.Permit) async throws {
+        do { try await desktopApps.revalidateBackup(owner) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw AccountBackupCoordinator.BackupError.desktopNotQuiescent }
+    }
+
+    func releaseDesktopForExport(owner: AccountTxn.Permit) async throws {
+        try await desktopApps.releaseBackup(owner)
+    }
     func provePluginsQuiescentForExport(owner: AccountTxn.Permit) async throws {
         guard ownsPluginStopPermit(owner), owner.kind == .exportBackup, !pluginAdmissionClosed else {
             throw AccountBackupCoordinator.BackupError.guestFailed("无法暂停扩展")

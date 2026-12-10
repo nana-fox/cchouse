@@ -11,6 +11,7 @@ final class AccountStore {
     private var writesOpen = true
     let paths: CCHPaths
     @MainActor var pluginLibrary: PluginLibrary?
+    @MainActor lazy var desktopCatalog = DesktopAppCatalog(paths: paths)
     // A verified base swap must not interleave with inspecting and cloning the installed image.
     let baseLock = NSLock()
     private var verifiedLocalBase: LocalBaseSnapshot? // protected by baseLock
@@ -355,6 +356,7 @@ final class AccountStore {
             }
             if current.network != .fixedNode, config.network == .fixedNode { throw StoreError.bindingRequired }
             guard current.generation == config.generation else { throw StoreError.staleConfig(id) }
+            guard current.baseDiskID == config.baseDiskID else { throw StoreError.staleConfig(id) }
             if try current.encoded() == config.encoded() { return current }
             next = try nextGeneration(config)
         }
@@ -758,7 +760,7 @@ final class AccountStore {
                 lastProbe: (network == .fixedNode && secret != nil) ? probe : nil, sharedFolders: [],
                 clipboardSync: clipboardSync, samePath: samePath, createdAt: Date(),
                 machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString(),
-                baseVersion: base.version, baseDiskSHA256: base.disk.sha256)
+                baseVersion: base.version, baseDiskSHA256: base.disk.sha256, baseDiskID: base.diskID)
             var record = try beginJournal(.create, id: id, owner: nil, before: nil, target: config)
             diskCheckpoint("create.intent")
             let dir = transactionDirectory(id).appendingPathComponent("new-account", isDirectory: true)
@@ -769,6 +771,7 @@ final class AccountStore {
                                        attributes: [.posixPermissions: 0o700])
                 diskCheckpoint("create.logs")
                 try cloneDisks(in: dir, operation: "create")
+                try DesktopAppRegistration.recordFreshClone(in: dir)
                 if network == .fixedNode {
                     if let secret {
                         try secrets.stageReplacement(secret, for: id, transaction: record.id)
@@ -969,6 +972,7 @@ final class AccountStore {
         var target = try nextGeneration(config)
         target.baseVersion = base.version
         target.baseDiskSHA256 = base.disk.sha256
+        target.baseDiskID = base.diskID
         target.sharedFolders = target.sharedFolders.map { $0.rooted(at: target.shareRoot) }
         return target
     }
@@ -1158,6 +1162,15 @@ final class AccountStore {
         try checkpoint(.afterDisk)
         try replaceWithClone(directory.appendingPathComponent("efi.nvram"), at: paths.efi(id), journal: directory)
         diskCheckpoint("reset.installEFI")
+        // A pre-existing malformed registration remains intact. Its old disk identity
+        // cannot authorize Desktop or an online export against the replacement disk.
+        let accountDirectory = paths.accountDir(id)
+        do {
+            let previous = try DesktopAppRegistration.read(in: accountDirectory)
+            try DesktopAppRegistration.recordFreshClone(in: accountDirectory, accountInstance: previous?.accountInstance ?? UUID())
+        } catch {
+            // Desktop registration is an optional domain. The reset journal still settles its media.
+        }
         return try finishMedia(record, config: target, committed: true)
     }
 
@@ -1338,7 +1351,7 @@ final class AccountStore {
         case .reset: return try settleReset(record)
         case .create: return try settleCreate(record)
         case .delete: return try settleDelete(record)
-        case .restart, .exportBackup, .restore, .configurePlugin: throw StoreError.transactionPending(record.account)
+        case .restart, .exportBackup, .restore, .configurePlugin, .desktopApps: throw StoreError.transactionPending(record.account)
         }
     }
 

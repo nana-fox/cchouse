@@ -1,0 +1,509 @@
+import CCHCore
+import CryptoKit
+import Darwin
+import Foundation
+
+/// All preference and index mutations use the desktop lock. Downloads use a per-bundle
+/// lock in part/ so a new index can be accepted while a bundle is in flight.
+struct DesktopArtifactStore: Sendable {
+    let paths: CCHPaths
+    var https = PluginHTTPS()
+    var keys = DesktopAppIndex.productionKeys
+    var now: @Sendable () -> Date = { Date() }
+
+    struct ShareRoot {
+        let url: URL
+        fileprivate let directory: PluginDirectory
+
+        func isStillInPlace(in paths: CCHPaths) -> Bool {
+            guard let current = try? DesktopArtifactStore.openShare(in: paths) else { return false }
+            return directory.matches(current)
+        }
+    }
+
+    struct Selection: Equatable, Sendable {
+        let app: DesktopAppIndex.Entry
+        let variant: DesktopAppIndex.Variant
+        let authorization: DesktopGuest.Authorization
+    }
+
+    /// Keep a shared flock on the immutable directory until the guest's last read settles.
+    final class BundleLease {
+        fileprivate let directory: PluginDirectory
+        let manifest: DesktopAppManifest
+
+        fileprivate init(directory: PluginDirectory, manifest: DesktopAppManifest) {
+            self.directory = directory
+            self.manifest = manifest
+        }
+    }
+
+    static func prepareShare(in paths: CCHPaths) throws -> ShareRoot {
+        let apps = try openApps(in: paths, create: true)
+        let root = try apps.ensureDirectory("sha256", mode: 0o755)
+        let url = try root.kernelURL()
+        let share = ShareRoot(url: url, directory: root)
+        guard share.isStillInPlace(in: paths) else { throw DesktopAppError.unavailable }
+        return share
+    }
+
+    private static func openApps(in paths: CCHPaths, create: Bool) throws -> PluginDirectory {
+        try DataLayout.requirePrepared(paths.root)
+        guard let root = try PluginDirectory.openRoot(paths.root, prepare: false, verifyOwners: true) else {
+            throw DesktopAppError.unavailable
+        }
+        let info = try PluginFiles.stat(root.fd)
+        guard info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { throw DesktopAppError.unavailable }
+        if create { return try root.ensureDirectory("apps", mode: 0o700) }
+        guard let apps = try root.openDirectory("apps", mode: 0o700) else { throw DesktopAppError.unavailable }
+        return apps
+    }
+
+    private static func openShare(in paths: CCHPaths) throws -> PluginDirectory? {
+        try openApps(in: paths, create: false).openDirectory("sha256", mode: 0o755)
+    }
+
+    private func locked<T>(_ body: (PluginDirectory) throws -> T) throws -> T {
+        let apps = try Self.openApps(in: paths, create: true)
+        let fd = openat(apps.fd, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw DesktopAppError.unavailable }
+        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        _ = try PluginFiles.verifyRegular(lock, mode: 0o600)
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw DesktopAppError.busy }
+        return try withExtendedLifetime(lock) { try body(apps) }
+    }
+
+    func fetchIndex(deadline: ContinuousClock.Instant) async throws -> DesktopAppIndex {
+        let data = try await https.desktop(url: DesktopAppIndex.officialURL, limit: DesktopAppIndex.maxBytes,
+                                           deadline: deadline)
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+        return try accept(data)
+    }
+
+    func accept(_ envelope: Data) throws -> DesktopAppIndex {
+        let index = try DesktopAppIndex.verify(envelope, keys: keys, now: now())
+        return try locked { apps in
+            guard now() < index.expires else { throw DesktopAppError.expired }
+            let previous = try indexState(in: apps)
+            let accepted = try DesktopIndexState(accepting: index, after: previous)
+            if accepted != previous {
+                try apps.writePrivate(JSONEncoder().encode(accepted), to: "index-state.json")
+            }
+            try apps.writePrivate(envelope, to: "index.json")
+            return index
+        }
+    }
+
+    func acceptedIndex() throws -> DesktopAppIndex { try locked { try acceptedIndex(in: $0) } }
+
+    func readRevocations() throws -> [DesktopRevocation] {
+        try locked { try indexState(in: $0)?.revoked ?? [] }
+    }
+
+    func library() throws -> DesktopAppLibrary { try locked { try readLibrary(in: $0) } }
+
+    func cachedBudget(_ selection: Selection, previousDigest: String?) throws -> DesktopSpaceBudget {
+        try locked { apps in
+            let library = try requireCurrent(selection, in: apps)
+            let descriptor = DesktopAppLibrary.Bundle(app: selection.app, variant: selection.variant)
+            guard library.entries.first?.bundles.contains(descriptor) == true else { throw DesktopAppError.unavailable }
+            let next = try bundle(descriptor.digest, in: apps, matching: selection)
+            let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
+            return try DesktopSpaceBudget(new: next.manifest, coexisting: previous?.manifest)
+        }
+    }
+
+    func beginRemoval() throws -> [AccountID] {
+        try locked { apps in
+            var library = try readLibrary(in: apps)
+            guard var entry = library.entries.first else { return [] }
+            let accounts = try accountDirectories().compactMap { AccountID($0.lastPathComponent) }.sorted {
+                $0.rawValue < $1.rawValue
+            }
+            entry.state = .removing
+            // A new removal sweeps all extant media, including disks without host registration.
+            if entry.pendingAccounts == nil { entry.pendingAccounts = accounts }
+            library.entries = [entry]
+            try save(library, in: apps)
+            return entry.pendingAccounts ?? []
+        }
+    }
+
+    func settledRemoval(_ account: AccountID) throws {
+        try locked { apps in
+            var library = try readLibrary(in: apps)
+            guard library.entries.first?.state == .removing else { throw DesktopAppError.busy }
+            library.entries[0].pendingAccounts?.removeAll { $0 == account }
+            try save(library, in: apps)
+        }
+    }
+
+    func finishRemoval() throws {
+        try locked { apps in
+            let library = try readLibrary(in: apps)
+            guard let entry = library.entries.first, entry.state == .removing, entry.pendingAccounts == []
+            else { throw DesktopAppError.busy }
+            let protected = try referencedBundles()
+            guard protected != nil else { throw DesktopAppError.busy }
+            let root = try apps.ensureDirectory("sha256", mode: 0o755)
+            let directories = try entry.bundles.compactMap { bundle -> (String, PluginDirectory)? in
+                guard protected?.contains(bundle.digest) == false else { throw DesktopAppError.busy }
+                guard let directory = try root.openDirectory(bundle.digest, mode: 0o555) else { return nil }
+                guard flock(directory.fd, LOCK_EX | LOCK_NB) == 0 else { throw DesktopAppError.busy }
+                return (bundle.digest, directory)
+            }
+            for (name, directory) in directories { try Self.remove(name, directory: directory, from: root) }
+            try save(.init(), in: apps)
+        }
+    }
+
+    func sweepOrphans() throws {
+        try locked { apps in
+            let library = try readLibrary(in: apps)
+            guard var protected = try referencedBundles() else { return }
+            protected.formUnion(library.entries.flatMap { $0.bundles.map(\.digest) })
+            guard let root = try apps.openDirectory("sha256", mode: 0o755) else { return }
+            for bytes in try root.names(limit: 65_536) {
+                let name = String(decoding: bytes, as: UTF8.self)
+                guard PluginRules.validDigest(name), !protected.contains(name),
+                      let directory = try root.openDirectory(name),
+                      flock(directory.fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+                let info = try PluginFiles.stat(directory.fd)
+                guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777) else { continue }
+                try Self.remove(name, directory: directory, from: root)
+            }
+        }
+    }
+
+    private func referencedBundles() throws -> Set<String>? {
+        var protected: Set<String> = []
+        for account in try accountDirectories() {
+            guard let registration = try DesktopAppRegistration.read(in: account) else { return nil }
+            guard registration.pending == nil else { return nil }
+            protected.formUnion(registration.apps.map(\.digest))
+        }
+        return protected
+    }
+
+    private static func remove(_ name: String, directory: PluginDirectory, from root: PluginDirectory) throws {
+        let names = try directory.names(limit: 257).map { String(decoding: $0, as: UTF8.self) }
+        guard names.allSatisfy({ $0 == "manifest.json" || ($0.hasSuffix(".deb") && PluginRules.validDigest(String($0.dropLast(4)))) }),
+              fchmod(directory.fd, 0o700) == 0 else { throw DesktopAppError.invalidArtifact }
+        defer { _ = fchmod(directory.fd, 0o555) }
+        for file in names {
+            guard unlinkat(directory.fd, file, 0) == 0 else { throw DesktopAppError.unavailable }
+        }
+        guard unlinkat(root.fd, name, AT_REMOVEDIR) == 0, fsync(root.fd) == 0 else { throw DesktopAppError.unavailable }
+    }
+
+    private func indexState(in apps: PluginDirectory) throws -> DesktopIndexState? {
+        if let bytes = try apps.readPrivate("index-state.json", limit: DesktopAppIndex.maxBytes) {
+            return try PluginJSON.decode(DesktopIndexState.self, from: bytes, limit: DesktopAppIndex.maxBytes)
+        }
+        if try apps.openRegular("index.json", mode: 0o600) != nil { throw DesktopAppError.corruptState }
+        for account in try accountDirectories() {
+            if let record = try DesktopAppRegistration.read(in: account),
+               !record.apps.isEmpty || record.pending != nil { throw DesktopAppError.corruptState }
+        }
+        return nil
+    }
+
+    private func acceptedIndex(in apps: PluginDirectory) throws -> DesktopAppIndex {
+        guard let state = try indexState(in: apps),
+              let data = try apps.readPrivate("index.json", limit: DesktopAppIndex.maxBytes)
+        else { throw DesktopAppError.unavailable }
+        let index = try DesktopAppIndex.verify(data, keys: keys, now: now())
+        guard state.matches(index) else { throw DesktopAppError.corruptState }
+        return index
+    }
+
+    private func readLibrary(in apps: PluginDirectory) throws -> DesktopAppLibrary {
+        guard let data = try apps.readPrivate("library.json", limit: DesktopAppIndex.maxBytes)
+        else { return .init() }
+        return try PluginJSON.decode(DesktopAppLibrary.self, from: data, limit: DesktopAppIndex.maxBytes)
+    }
+
+    private func save(_ library: DesktopAppLibrary, in apps: PluginDirectory) throws {
+        try apps.writePrivate(JSONEncoder().encode(library), to: "library.json")
+    }
+
+    private func accountDirectories() throws -> [URL] {
+        guard let root = try PluginDirectory.openRoot(paths.accountsDir, prepare: false) else { return [] }
+        return try root.names(limit: 65_536).compactMap { bytes in
+            guard let name = String(data: bytes, encoding: .utf8), AccountID(name) != nil else { return nil }
+            return paths.accountsDir.appendingPathComponent(name, isDirectory: true)
+        }
+    }
+
+    func selection(index: DesktopAppIndex, baseDiskID: String, hostVersion: String) throws -> Selection {
+        guard let app = index.apps.first, app.supports(hostVersion: hostVersion),
+              let variant = app.variants.first(where: { $0.baseDiskID == baseDiskID })
+        else { throw DesktopAppError.unavailable }
+        let auth = DesktopGuest.Authorization(appVersion: app.version, manifestDigest: variant.manifestDigest,
+                                               indexSerial: index.serial, indexDigest: index.payloadDigest,
+                                               expiresAt: index.expiresAt)
+        return Selection(app: app, variant: variant, authorization: auth)
+    }
+
+    private func requireCurrent(_ selection: Selection, in apps: PluginDirectory) throws -> DesktopAppLibrary {
+        let index = try acceptedIndex(in: apps)
+        guard index.serial == selection.authorization.indexSerial,
+              index.payloadDigest == selection.authorization.indexDigest,
+              index.expiresAt == selection.authorization.expiresAt,
+              index.apps.contains(selection.app), selection.app.variants.contains(selection.variant),
+              selection.authorization.appVersion == selection.app.version,
+              selection.authorization.manifestDigest == selection.variant.manifestDigest
+        else { throw DesktopAppError.authorizationChanged }
+        let library = try readLibrary(in: apps)
+        guard library.entries.first?.state != .removing else { throw DesktopAppError.busy }
+        return library
+    }
+
+    func cache(_ selection: Selection, replacing previousDigest: String? = nil, on accountDisk: URL? = nil) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15 * 60))
+        let prepared = try locked { apps -> (part: PluginDirectory?, previous: BundleLease?, cached: BundleLease?) in
+            let library = try requireCurrent(selection, in: apps)
+            if library.entries.first?.bundles.contains(.init(app: selection.app, variant: selection.variant)) == true {
+                return (nil, nil, try bundle(selection.variant.manifestDigest, in: apps, matching: selection))
+            }
+            let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
+            return (try apps.ensureDirectory("part", mode: 0o700), previous, nil)
+        }
+        if let cached = prepared.cached {
+            guard try Self.verifyTree(cached.directory, selection: selection, deadline: deadline)
+            else { throw DesktopAppError.invalidArtifact }
+            _ = try locked { try requireCurrent(selection, in: $0) }
+            return
+        }
+        guard let part = prepared.part else { throw DesktopAppError.unavailable }
+
+        let digest = selection.variant.manifestDigest
+        let fd = openat(part.fd, digest + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw DesktopAppError.unavailable }
+        let transferLock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? transferLock.close() }
+        _ = try PluginFiles.verifyRegular(transferLock, mode: 0o600)
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw DesktopAppError.busy }
+        let staging = try part.ensureDirectory(digest, mode: 0o700)
+        let variant = selection.variant
+        let packageNames = variant.artifacts.map { $0.sha256 + ".deb" }
+        // A crash before rename can leave already sealed children in private staging.
+        for name in packageNames {
+            if let file = try staging.openRegular(name) {
+                let info = try PluginFiles.stat(file.fileDescriptor)
+                guard [0o600, 0o444].contains(info.st_mode & 0o7777),
+                      fchmod(file.fileDescriptor, 0o600) == 0 else { throw DesktopAppError.invalidArtifact }
+            }
+        }
+        let manifestURL = URL(string: "https://cchouse.app/apps/manifests/\(digest).json")!
+        let manifest = try await https.desktop(url: manifestURL, limit: Int(variant.manifestSize), deadline: deadline)
+        let verified = try DesktopAppManifest.verify(manifest, app: selection.app, variant: variant)
+
+        var missing = UInt64(manifest.count)
+        for artifact in variant.artifacts {
+            let file = try staging.openRegular(artifact.sha256 + ".deb", mode: 0o600)
+            let size = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
+            let remaining = size < artifact.size ? artifact.size - UInt64(size) : artifact.size
+            missing = try DesktopSpaceBudget.sum(missing, remaining)
+        }
+        if let accountDisk {
+            let budget = try DesktopSpaceBudget(new: verified, coexisting: prepared.previous?.manifest)
+            var metadata = stat()
+            guard lstat(accountDisk.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG
+            else { throw DesktopAppError.insufficientSpace }
+            if try PluginFiles.stat(staging.fd).st_dev == metadata.st_dev {
+                missing = try DesktopSpaceBudget.sum(missing, budget.hostGrowth)
+            } else {
+                try Self.requireDiskSpace(accountDisk, bytes: budget.hostGrowth)
+            }
+        }
+        try Self.requireSpace(at: staging.fd, bytes: missing)
+        for artifact in variant.artifacts {
+            try await download(artifact, in: staging, deadline: deadline)
+        }
+        try staging.writePrivate(manifest, to: "manifest.json")
+        try Task.checkCancellation()
+
+        try locked { apps in
+            guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+            var library = try requireCurrent(selection, in: apps)
+            guard let currentPart = try apps.openDirectory("part", mode: 0o700), part.matches(currentPart)
+            else { throw DesktopAppError.unavailable }
+            let root = try apps.ensureDirectory("sha256", mode: 0o755)
+            let installed: PluginDirectory
+            let needsSeal: Bool
+            if let existing = try root.openDirectory(digest) {
+                // A crash between rename, seal and registration leaves a recoverable orphan.
+                let info = try PluginFiles.stat(existing.fd)
+                guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777),
+                      try Self.verifyTree(existing, selection: selection, deadline: deadline)
+                else { throw DesktopAppError.invalidArtifact }
+                installed = existing
+                needsSeal = info.st_mode & 0o7777 == 0o700
+            } else {
+                let names = Set(packageNames.map { Data($0.utf8) } + [Data("manifest.json".utf8)])
+                guard try Set(staging.names(limit: names.count)) == names else { throw DesktopAppError.invalidArtifact }
+                let files = try names.map { name in
+                    guard let file = try staging.openRegular(String(decoding: name, as: UTF8.self), mode: 0o600)
+                    else { throw DesktopAppError.invalidArtifact }
+                    return file
+                }
+                do {
+                    for file in files {
+                        guard fchmod(file.fileDescriptor, 0o444) == 0 else { throw DesktopAppError.unavailable }
+                        try file.synchronize()
+                    }
+                    // APFS requires a writable source directory for a cross-parent
+                    // rename. The contents are sealed first and the library lock spans
+                    // rename, root sealing and registration.
+                    guard fsync(staging.fd) == 0, renameatx_np(part.fd, digest, root.fd, digest, UInt32(RENAME_EXCL)) == 0
+                    else { throw DesktopAppError.unavailable }
+                } catch {
+                    for file in files { _ = fchmod(file.fileDescriptor, 0o600) }
+                    throw error
+                }
+                installed = staging
+                needsSeal = true
+            }
+            let current = try root.openDirectory(digest)
+            guard current.map(installed.matches) == true, !needsSeal || fchmod(installed.fd, 0o555) == 0,
+                  fsync(installed.fd) == 0,
+                  fsync(root.fd) == 0, fsync(part.fd) == 0 else { throw DesktopAppError.unavailable }
+            _ = try bundle(digest, in: apps, matching: selection)
+            guard ContinuousClock.now < deadline,
+                  DesktopAppRules.date(selection.authorization.expiresAt).map({ now() < $0 }) == true
+            else { throw DesktopAppError.expired }
+            var entry = library.entries.first ?? .init(app: selection.app)
+            entry.name = selection.app.name
+            entry.description = selection.app.description
+            let registered = DesktopAppLibrary.Bundle(app: selection.app, variant: variant)
+            if !entry.bundles.contains(registered) { entry.bundles.append(registered) }
+            library.entries = [entry]
+            try save(library, in: apps)
+        }
+    }
+
+    private static func verifyTree(_ directory: PluginDirectory, selection: Selection,
+                                   deadline: ContinuousClock.Instant) throws -> Bool {
+        let variant = selection.variant
+        guard let file = try directory.openRegular("manifest.json", mode: 0o444),
+              let data = try file.read(upToCount: DesktopAppManifest.maxBytes + 1) else { return false }
+        _ = try DesktopAppManifest.verify(data, app: selection.app, variant: variant)
+        for artifact in variant.artifacts {
+            guard let package = try directory.openRegular(artifact.sha256 + ".deb", mode: 0o444),
+                  try verify(file: package, digest: artifact.sha256, size: artifact.size, deadline: deadline)
+            else { return false }
+        }
+        return true
+    }
+
+    private func download(_ artifact: DesktopAppIndex.Artifact, in staging: PluginDirectory,
+                          deadline: ContinuousClock.Instant) async throws {
+        let name = artifact.sha256 + ".deb"
+        let file = try staging.openRegular(name, flags: O_RDWR, mode: 0o600) ?? staging.createFile(name)
+        let size = try PluginFiles.stat(file.fileDescriptor).st_size
+        let offset: Int
+        if size == artifact.size {
+            if try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline) { return }
+            offset = 0
+        } else {
+            offset = size < artifact.size ? Int(size) : 0
+        }
+        var attemptedResume = offset > 0
+        do {
+            _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, offset: offset,
+                                        deadline: deadline)
+        } catch PluginStoreError.invalidDownload where attemptedResume {
+            try file.truncate(atOffset: 0)
+            _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, deadline: deadline)
+            attemptedResume = false
+        }
+        var valid = try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline)
+        if !valid, attemptedResume {
+            try file.truncate(atOffset: 0)
+            _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, deadline: deadline)
+            valid = try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline)
+        }
+        guard valid else {
+            try file.truncate(atOffset: 0)
+            throw DesktopAppError.invalidArtifact
+        }
+        try file.synchronize()
+    }
+
+    static func verify(file: FileHandle, digest: String, size: UInt64, deadline: ContinuousClock.Instant) throws -> Bool {
+        let before = try PluginFiles.verifyRegular(file)
+        guard before.st_size == size else { return false }
+        try file.seek(toOffset: 0)
+        var hash = SHA256()
+        var bytes: UInt64 = 0
+        while let piece = try file.read(upToCount: 1024 * 1024), !piece.isEmpty {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+            bytes += UInt64(piece.count)
+            guard bytes <= size else { return false }
+            hash.update(data: piece)
+        }
+        let after = try PluginFiles.verifyRegular(file)
+        return bytes == size && before.st_size == after.st_size &&
+            before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
+            PluginTreeDigest.hex(hash.finalize()) == digest
+    }
+
+    /// Called on main, with the reservation closure doing no asynchronous work and acquiring
+    /// only the account permit. The artifact and exact authorization survive unlocking.
+    func admit<T>(_ selection: Selection, previousDigest: String?, disk: URL,
+                  reserve: (BundleLease, DesktopSpaceBudget) throws -> T) throws -> T {
+        try locked { apps in
+            let library = try requireCurrent(selection, in: apps)
+            let descriptor = DesktopAppLibrary.Bundle(app: selection.app, variant: selection.variant)
+            guard library.entries.first?.bundles.contains(descriptor) == true else { throw DesktopAppError.unavailable }
+            let lease = try bundle(descriptor.digest, in: apps, matching: selection)
+            let previous = try previousDigest.map { try bundle($0, in: apps, matching: nil) }
+            let budget = try DesktopSpaceBudget(new: lease.manifest, coexisting: previous?.manifest)
+            try Self.requireDiskSpace(disk, bytes: budget.hostGrowth)
+            return try reserve(lease, budget)
+        }
+    }
+
+    private func bundle(_ digest: String, in apps: PluginDirectory, matching selection: Selection?) throws -> BundleLease {
+        guard PluginRules.validDigest(digest), let root = try apps.openDirectory("sha256", mode: 0o755),
+              let directory = try root.openDirectory(digest, mode: 0o555),
+              flock(directory.fd, LOCK_SH | LOCK_NB) == 0,
+              let file = try directory.openRegular("manifest.json", mode: 0o444),
+              let bytes = try file.read(upToCount: DesktopAppManifest.maxBytes + 1),
+              DesktopAppRules.digest(bytes) == digest else { throw DesktopAppError.invalidArtifact }
+        let manifest: DesktopAppManifest
+        if let selection {
+            manifest = try DesktopAppManifest.verify(bytes, app: selection.app, variant: selection.variant)
+        } else {
+            manifest = try DesktopAppManifest.decode(bytes)
+        }
+        var names: Set<Data> = [Data("manifest.json".utf8)]
+        for package in manifest.packages {
+            guard let hash = package.sha256, let size = package.size else { throw DesktopAppError.invalidArtifact }
+            let name = hash + ".deb"
+            guard let file = try directory.openRegular(name, mode: 0o444),
+                  try PluginFiles.stat(file.fileDescriptor).st_size == size else { throw DesktopAppError.invalidArtifact }
+            names.insert(Data(name.utf8))
+        }
+        guard try Set(directory.names(limit: names.count)) == names else { throw DesktopAppError.invalidArtifact }
+        return BundleLease(directory: directory, manifest: manifest)
+    }
+
+    static func requireDiskSpace(_ disk: URL, bytes: UInt64) throws {
+        let fd = open(disk.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw DesktopAppError.insufficientSpace }
+        defer { close(fd) }
+        try requireSpace(at: fd, bytes: bytes)
+    }
+
+    private static func requireSpace(at fd: Int32, bytes: UInt64) throws {
+        var fs = statfs()
+        guard fstatfs(fd, &fs) == 0 else { throw DesktopAppError.insufficientSpace }
+        let type = withUnsafeBytes(of: &fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let (available, overflow) = fs.f_bavail.multipliedReportingOverflow(by: UInt64(fs.f_bsize))
+        guard type == "apfs", !overflow, available >= bytes else { throw DesktopAppError.insufficientSpace }
+    }
+}

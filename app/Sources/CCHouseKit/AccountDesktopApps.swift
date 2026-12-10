@@ -1,0 +1,763 @@
+import CCHCore
+import Foundation
+
+@MainActor
+final class AccountDesktopApps {
+    private weak var runtime: AccountRuntime?
+    private var catalog: DesktopAppCatalog? { runtime?.store.desktopCatalog }
+
+    private struct Binding {
+        let vm: UUID
+        let disk: DesktopDiskIdentity?
+        let registration: DesktopAppRegistration?
+        let share: DesktopArtifactStore.ShareRoot?
+        let metadata: DesktopAppMetadataShare?
+        let memoryMiB: UInt64
+    }
+
+    private struct Peer {
+        let boot: String
+        let build: String?
+        let capabilities: Set<String>
+    }
+
+    private struct Freeze {
+        let permit: AccountTxn.Permit
+        let vm: UUID
+        let connection: UUID
+        let boot: String
+        let context: DesktopGuest.Context?
+        let lease: String?
+        let clear: Bool
+    }
+
+    /// The socket write queue checks the ticket again immediately before writing.
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token = UUID()
+        func invalidate() { lock.withLock { token = UUID() } }
+        func ticket() -> @Sendable () -> Bool {
+            let expected = lock.withLock { token }
+            return { self.lock.withLock { self.token == expected } }
+        }
+    }
+
+    private let gate = Gate()
+    private var binding: Binding?
+    private var peer: Peer?
+    private var context: DesktopGuest.Context?
+    private var sessionEvents: Set<DesktopGuest.EventName> = []
+    private var connection = UUID()
+    private var state: DesktopGuest.State?
+    private var focus: DesktopGuest.Focus = .none
+    private var job: DesktopGuest.Job?
+    private var policy: UInt64 = 0
+    private var acknowledgedPolicy: UInt64?
+    private var policyRevision = UUID()
+    private var helloTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
+    private var revocationTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
+    private var readinessPing: UInt64?
+    private var backup: Freeze?
+    private var backupLeaseID: String?
+    private var packageLease: (id: String, artifact: DesktopArtifactStore.BundleLease?)?
+    private var expectedPackage: (jobID: String, authorization: DesktopGuest.Authorization)?
+    private var dispatchingPackage = false
+    private var packageRevoked = false
+    private var knownActiveVersion: String?
+    private var knownInstance: String?
+    var onOAuth: ((DesktopGuest.OAuthStage) -> Void)?
+
+    init(runtime: AccountRuntime) { self.runtime = runtime }
+
+    func beginVM(_ vm: UUID, disk: DesktopDiskIdentity?, registration: DesktopAppRegistration?,
+                 share: DesktopArtifactStore.ShareRoot?, metadata: DesktopAppMetadataShare?, memoryMiB: UInt64) {
+        disconnected()
+        binding = Binding(vm: vm, disk: disk, registration: registration, share: share,
+                          metadata: metadata, memoryMiB: memoryMiB)
+        publish()
+    }
+
+    func endVM() {
+        binding = nil
+        backup = nil
+        backupLeaseID = nil
+        packageLease = nil
+        expectedPackage = nil
+        dispatchingPackage = false
+        packageRevoked = false
+        knownActiveVersion = nil
+        knownInstance = nil
+        revocationTask?.cancel()
+        revocationTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        disconnected()
+    }
+
+    func disconnected() {
+        gate.invalidate()
+        connection = UUID()
+        context = nil
+        peer = nil
+        sessionEvents = []
+        readinessPing = nil
+        policy = 0
+        acknowledgedPolicy = nil
+        state = nil
+        focus = .none
+        helloTask?.cancel()
+        helloTask = nil
+        updateTask?.cancel()
+        updateTask = nil
+        publish()
+    }
+
+    func receivePing(_ ping: GuestChannel.Body, vm: UUID) {
+        guard binding?.vm == vm, let boot = ping["guestd_boot_id"]?.string, DesktopGuest.validID(boot) else { return }
+        if peer?.boot != nil, peer?.boot != boot { disconnected() }
+        let capabilities = Set(ping["capabilities"]?.strings ?? [])
+        let changed = peer?.capabilities != capabilities
+        peer = Peer(boot: boot, build: ping["build"]?.string, capabilities: capabilities)
+        guard capabilities.contains(DesktopGuest.controlCapability), context == nil, helloTask == nil else {
+            if changed { permissionChanged() } else { publish() }
+            return
+        }
+        let requested = DesktopGuest.EventName.allCases.filter { $0 != .oauth || capabilities.contains(DesktopGuest.oauthCapability) }
+        let epoch = connection
+        helloTask = Task { [weak self] in
+            guard let self, let runtime = self.runtime else { return }
+            defer { if self.connection == epoch { self.helloTask = nil } }
+            do {
+                let frame = DesktopGuest.Request.hello(boot: boot, client: DesktopGuest.newID(), events: requested)
+                let reply = try await runtime.guest.desktop(frame, timeout: 3)
+                guard self.connection == epoch, self.binding?.vm == vm, self.peer?.boot == boot,
+                      case .hello(let events) = reply.payload else { return }
+                self.context = reply.context
+                self.sessionEvents = Set(events)
+                _ = try await self.status(nil)
+                self.catalogChanged()
+                self.reconcileAfterReconnect()
+            } catch {
+                if self.connection == epoch { self.publish() }
+            }
+        }
+    }
+
+    func receive(_ event: DesktopGuest.Event) {
+        guard let context, binding?.vm == runtime?.readyVM,
+              event.isCurrent(for: context, events: sessionEvents) else { return }
+        switch event.payload {
+        case .state(let state):
+            guard state.policy >= (acknowledgedPolicy ?? 0), state.policy <= policy else { return }
+            if event.context != context {
+                self.context = event.context
+                focus = .none
+                gate.invalidate()
+                permissionChanged()
+            }
+            updateState(state)
+            if state.device == .ready, state.session == .ready, state.resource == .ready,
+               peer?.capabilities.contains(DesktopGuest.appsCapability) == false,
+               readinessPing != event.context.generation, let runtime, let vm = binding?.vm {
+                readinessPing = event.context.generation
+                let epoch = connection
+                runtime.guest.send(.ping, timeout: 3) { [weak self] result in
+                    guard let self, self.connection == epoch, case .success(let ping) = result else { return }
+                    self.receivePing(ping, vm: vm)
+                }
+            }
+        case .focus(let focus, _):
+            if case .app(let instance) = focus, instance != state?.entry?.instance { return }
+            self.focus = focus
+        case .job(let job):
+            guard job.id == self.job?.id || job.id == expectedPackage?.jobID else { return }
+            self.job = job
+        case .quiesced:
+            // A lease must be queried immediately before crossing an export/package boundary.
+            break
+        case .oauth(let instance, let stage):
+            guard runtime?.operation == nil, backupLeaseID == nil, packageLease == nil,
+                  state?.entry?.instance == instance, admission == .available else { return }
+            onOAuth?(stage)
+        }
+        publish()
+    }
+
+    private func updateState(_ state: DesktopGuest.State) {
+        let wasReady = self.state?.device == .ready && self.state?.session == .ready && self.state?.resource == .ready
+        let previousVersion = self.state?.entry?.version
+        self.state = state
+        if let entry = state.entry, let version = entry.version, let instance = entry.instance {
+            knownActiveVersion = version
+            knownInstance = instance
+        } else if state.entry?.run == .stopped || state.entry?.install == .absent {
+            knownActiveVersion = nil
+            knownInstance = nil
+        }
+        if case .app(let instance) = focus, instance != state.entry?.instance { focus = .none }
+        let ready = state.device == .ready && state.session == .ready && state.resource == .ready
+        if wasReady != ready || previousVersion != state.entry?.version { permissionChanged() }
+        stopRevokedInstance()
+    }
+
+    private var canUseNetwork: Bool { runtime?.desktopNetworkReady == true }
+
+    private var deviceAdmission: DesktopAppProjection.Admission {
+        guard let runtime, let binding, binding.vm == runtime.readyVM else { return .unavailable }
+        guard runtime.config.memoryMiB >= 6144, binding.memoryMiB >= 6144 else { return .memoryRequired }
+        guard canUseNetwork else { return .offline }
+        guard let share = binding.share, share.isStillInPlace(in: runtime.paths),
+              binding.metadata?.isStillInPlace() == true else { return .restartRequired }
+        guard let context, context.generation > 0, peer?.capabilities.contains(DesktopGuest.appsCapability) == true,
+              state?.device == .ready, state?.session == .ready, state?.resource == .ready,
+              binding.registration != nil else { return .unavailable }
+        return .available
+    }
+
+    private var admission: DesktopAppProjection.Admission {
+        let hardware = deviceAdmission
+        guard hardware == .available else { return hardware }
+        guard let runtime, let revocations = catalog?.revocations, catalog?.library != nil else { return .unavailable }
+        if catalog?.library?.entries.first?.state == .removing || backupLeaseID != nil ||
+            packageLease != nil || runtime.operation != nil { return .busy }
+        if let version = state?.entry?.version, revocations.contains(where: {
+            $0.matches(id: DesktopGuest.appID, version: version)
+        }) { return .revoked }
+        return .available
+    }
+
+    private func publish() {
+        guard let runtime else { return }
+        let projection = DesktopAppProjection(admission: admission, installed: state?.entry, guest: state, focus: focus, job: job,
+                                              fetching: catalog?.refreshing == true,
+                                              removing: catalog?.library?.entries.first?.state == .removing)
+        if runtime.desktopAppProjection != projection { runtime.desktopAppProjection = projection }
+    }
+
+    func permissionChanged() {
+        policyRevision = UUID()
+        gate.invalidate()
+        publish()
+        guard context != nil, updateTask == nil else { return }
+        let epoch = connection
+        updateTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.connection == epoch { self.updateTask = nil } }
+            // An in-flight package owns its install policy. Any policy change invalidates its
+            // queued send, and may turn off installation while dpkg settles.
+            while self.connection == epoch, !Task.isCancelled {
+                let revision = self.policyRevision
+                do { try await self.syncPolicy() }
+                catch {
+                    if self.policyRevision == revision { self.closeUnverifiedPolicy(epoch: epoch); return }
+                }
+                if self.policyRevision == revision { return }
+            }
+        }
+    }
+
+    func catalogChanged() {
+        if let target = expectedPackage?.authorization.appVersion,
+           catalog?.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: target) }) != false {
+            packageRevoked = true
+        }
+        permissionChanged()
+        stopRevokedInstance()
+    }
+
+    private func stopRevokedInstance() {
+        guard let version = knownActiveVersion, let instance = knownInstance,
+              catalog?.lastVerifiedRevocations.contains(where: { $0.matches(id: DesktopGuest.appID, version: version) }) == true,
+              revocationTask == nil else { return }
+        let vm = binding?.vm
+        revocationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.revocationTask = nil }
+            do {
+                await self.updateTask?.value
+                try await self.stopInstance(instance)
+            }
+            catch {
+                guard self.binding?.vm == vm, let runtime = self.runtime else { return }
+                _ = runtime.stop(force: true)
+            }
+        }
+    }
+
+    private func closeUnverifiedPolicy(epoch: UUID) {
+        guard connection == epoch else { return }
+        acknowledgedPolicy = nil
+        gate.invalidate()
+        runtime?.guest.reconnect()
+    }
+
+    private func status(_ query: DesktopGuest.StatusQuery?, timeout: TimeInterval = 10) async throws -> DesktopGuest.Status {
+        let reply = try await send(.status(query), timeout: timeout)
+        guard case .status(let status) = reply.payload, status.state.policy <= policy else {
+            throw DesktopGuest.Code.staleGeneration
+        }
+        if context != reply.context {
+            context = reply.context
+            gate.invalidate()
+        }
+        updateState(status.state)
+        focus = status.focus
+        if let observed = status.job { job = observed }
+        publish()
+        return status
+    }
+
+    private func send(_ command: DesktopGuest.Command, timeout: TimeInterval = 10,
+                      admit: (@Sendable () -> Bool)? = nil) async throws -> DesktopGuest.Reply {
+        guard let runtime, let context, let binding, runtime.readyVM == binding.vm, runtime.guest.isConnected
+        else { throw DesktopGuest.Code.unsupported }
+        let epoch = connection
+        let reply: DesktopGuest.Reply
+        do {
+            reply = try await runtime.guest.desktop(.command(context, command), timeout: timeout, admit: admit)
+        } catch let error as GuestChannel.GuestError {
+            if let code = error.code.flatMap(DesktopGuest.Code.init(rawValue:)) { throw code }
+            throw DesktopGuest.Code.stopUnverified
+        }
+        guard epoch == connection, binding.vm == self.binding?.vm, binding.vm == runtime.readyVM,
+              self.context == context else { throw DesktopGuest.Code.staleGeneration }
+        return reply
+    }
+
+    private func registration(allowHistorical: Bool = false) throws -> DesktopAppRegistration {
+        guard let runtime, let binding, let disk = binding.disk,
+              try DesktopDiskIdentity(disk: runtime.paths.disk(runtime.id)) == disk
+        else { throw DesktopAppError.corruptState }
+        let directory = runtime.paths.accountDir(runtime.id)
+        if let record = try DesktopAppRegistration.read(in: directory), record.disk == disk {
+            if let bound = binding.registration {
+                guard bound.matches(record) else { throw DesktopAppError.corruptState }
+            } else if !allowHistorical {
+                throw DesktopAppError.corruptState
+            }
+            return record
+        }
+        guard allowHistorical, try DesktopAppRegistration.read(in: directory) == nil else {
+            throw DesktopAppError.corruptState
+        }
+        return DesktopAppRegistration(disk: disk, neverAdmitted: false)
+    }
+
+    private func syncPolicy(launchOwner: AccountTxn.Permit? = nil,
+                            installOwner: AccountTxn.Permit? = nil) async throws {
+        guard let runtime, context != nil else { throw DesktopGuest.Code.unsupported }
+        let revocations = catalog?.revocations
+        let catalogAvailable = catalog?.library.map { $0.entries.first?.state != .removing } == true && revocations != nil
+        let hardwareReady = deviceAdmission == .available
+        let publicLaunch: Bool
+        if hardwareReady, catalogAvailable, runtime.operation == launchOwner, backupLeaseID == nil,
+           packageLease == nil, let record = try? registration(), record.pending == nil, !record.neverAdmitted,
+           let installed = record.apps.first, state?.entry?.install == .installed,
+           state?.entry?.version == installed.version, state?.entry?.manifest == installed.digest,
+           revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: installed.version) }) == false {
+            publicLaunch = true
+        } else {
+            publicLaunch = false
+        }
+        let install = installOwner != nil && runtime.operation == installOwner && canUseNetwork &&
+            hardwareReady && backupLeaseID == nil && !packageRevoked && catalogAvailable
+        guard policy < DesktopAppRules.maxInteger else { throw DesktopGuest.Code.staleGeneration }
+        policy += 1
+        let generation = policy
+        let epoch = connection
+        let revision = policyRevision
+        do {
+            let reply = try await send(.policy(generation: generation, allowLaunch: publicLaunch, allowInstall: install,
+                                               revoked: revocations ?? catalog?.lastVerifiedRevocations ?? []),
+                                       timeout: 3, admit: publicLaunch || install ? launchTicket() : nil)
+            guard reply.payload == .policy(generation), policy == generation, policyRevision == revision
+            else { throw DesktopGuest.Code.staleGeneration }
+            acknowledgedPolicy = generation
+        } catch {
+            if connection == epoch, policyRevision == revision { closeUnverifiedPolicy(epoch: epoch) }
+            throw error
+        }
+    }
+
+    private func launchTicket() -> @Sendable () -> Bool {
+        let permission = gate.ticket()
+        let network = runtime?.desktopNetworkTicket()
+        return { permission() && network?() == true }
+    }
+
+    func open() async throws {
+        guard let runtime, let catalog, let vm = binding?.vm, runtime.operation == nil else { throw DesktopAppError.busy }
+        await catalog.refreshBeforeOpen()
+        try Task.checkCancellation()
+        guard vm == binding?.vm, runtime.operation == nil else { throw DesktopAppError.busy }
+        if peer?.capabilities.contains(DesktopGuest.appsCapability) == false {
+            let ping = try await runtime.guest.sendAsync(.ping, timeout: 3)
+            receivePing(ping, vm: vm)
+        }
+        let observed = try await status(nil)
+        guard observed.state.entry?.install == .installed, admission == .available,
+              let permit = runtime.beginOperation(.desktopApps) else { throw DesktopGuest.Code.notAllowed }
+        defer { runtime.finishOperation(permit) }
+        await updateTask?.value
+        try Task.checkCancellation()
+        let record = try registration()
+        guard record.pending == nil, record.apps.first?.version == observed.state.entry?.version,
+              record.apps.first?.digest == observed.state.entry?.manifest else { throw DesktopAppError.corruptState }
+        try await syncPolicy(launchOwner: permit)
+        guard let policy = acknowledgedPolicy, runtime.operation == permit,
+              canUseNetwork, catalog.library?.entries.first?.state != .removing,
+              catalog.revocations?.contains(where: { $0.matches(id: DesktopGuest.appID, version: record.apps[0].version) }) == false
+        else { throw DesktopGuest.Code.notAllowed }
+        _ = try await send(.launch(policy: policy), admit: launchTicket())
+    }
+
+    func exit() async throws {
+        let current = try await status(nil)
+        guard let instance = current.state.entry?.instance else { return }
+        try await stopInstance(instance)
+    }
+
+    private func stopInstance(_ instance: String) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        _ = try await send(.exit(instance: instance), timeout: 3)
+        while let remaining = Self.remaining(until: deadline) {
+            let current = try await status(nil, timeout: min(remaining, 2))
+            if let entry = current.state.entry, entry.run == .stopped { return }
+            try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))), clock: .continuous)
+        }
+        throw DesktopGuest.Code.stopUnverified
+    }
+
+    func activateBrowser() async throws {
+        guard backupLeaseID == nil else { throw DesktopAppError.busy }
+        _ = try await send(.activate(focus: DesktopGuest.newID(), .browser), admit: gate.ticket())
+    }
+
+    func activateApp() async throws {
+        guard let catalog, let vm = binding?.vm else { throw DesktopGuest.Code.notAllowed }
+        await catalog.refreshBeforeOpen()
+        guard binding?.vm == vm else { throw DesktopGuest.Code.staleGeneration }
+        _ = try await status(nil)
+        guard admission == .available, let instance = state?.entry?.instance else { throw DesktopGuest.Code.notAllowed }
+        try await syncPolicy()
+        guard let policy = acknowledgedPolicy, admission == .available else { throw DesktopGuest.Code.notAllowed }
+        _ = try await send(.activate(focus: DesktopGuest.newID(), .app(instance: instance, policy: policy)),
+                           admit: launchTicket())
+    }
+
+    // MARK: Online backup
+
+    func freezeForBackup(_ permit: AccountTxn.Permit) async throws {
+        guard let runtime, runtime.operation == permit, permit.kind == .exportBackup, let binding,
+              let peer, runtime.guest.isConnected else { throw DesktopAppError.stopUnverified }
+        let epoch = connection
+        let token = DesktopGuest.newID()
+        gate.invalidate()
+        // The guest closes deep-link and launch admission on every result of quiesce.
+        if peer.capabilities.contains(DesktopGuest.controlCapability) {
+            try await reconcilePending(owner: permit)
+            backupLeaseID = token
+            let reply = try await send(.quiesce(lease: token, .backup), timeout: 10.5)
+            guard case .quiescence(let result) = reply.payload,
+                  connection == epoch, runtime.operation == permit
+            else { throw DesktopAppError.stopUnverified }
+            backup = Freeze(permit: permit, vm: binding.vm, connection: epoch, boot: peer.boot,
+                            context: reply.context, lease: token, clear: result.state == .clear)
+            guard result.state == .clear else { throw DesktopAppError.stopUnverified }
+        } else {
+            let current = try registration()
+            guard current.neverAdmitted, binding.share == nil,
+                  Self.knownLegacyGuestBuilds.contains(peer.build ?? "") else { throw DesktopAppError.stopUnverified }
+            backup = Freeze(permit: permit, vm: binding.vm, connection: epoch, boot: peer.boot,
+                            context: nil, lease: nil, clear: true)
+            backupLeaseID = token
+        }
+    }
+
+    // The full release commit for the last guestd before Desktop, embedded in its ping.
+    static let knownLegacyGuestBuilds: Set<String> = ["9cff0490a46ffbe92c62d7dd597bb2519a3e05a4"]
+
+    func backupProofStillBound(_ permit: AccountTxn.Permit) -> Bool {
+        guard let backup, let runtime, backup.permit == permit, runtime.operation == permit,
+              runtime.guest.isConnected, runtime.readyVM == backup.vm, binding?.vm == backup.vm,
+              connection == backup.connection, peer?.boot == backup.boot, context == backup.context else { return false }
+        return backup.clear && (try? registration(allowHistorical: backup.lease != nil)) != nil
+    }
+
+    func revalidateBackup(_ permit: AccountTxn.Permit) async throws {
+        guard let backup, backupProofStillBound(permit) else { throw DesktopAppError.stopUnverified }
+        if let lease = backup.lease {
+            let observed = try await status(.lease(lease))
+            guard observed.quiescence?.purpose == .backup, observed.quiescence?.lease == lease,
+                  observed.quiescence?.state == .clear, backupProofStillBound(permit)
+            else { throw DesktopAppError.stopUnverified }
+        } else {
+            guard try registration().neverAdmitted else { throw DesktopAppError.stopUnverified }
+        }
+    }
+
+    func releaseBackup(_ permit: AccountTxn.Permit) async throws {
+        guard let token = backupLeaseID else { return }
+        guard let runtime, runtime.operation == permit else { throw DesktopAppError.stopUnverified }
+        if let backup, backup.lease == nil, backupProofStillBound(permit) {
+            self.backup = nil
+            backupLeaseID = nil
+            return
+        }
+        // A failed/lost initial acknowledgement may still have installed the freeze.
+        if backup?.connection != connection || backup?.context != context {
+            guard context != nil else { throw DesktopAppError.stopUnverified }
+            _ = try await send(.quiesce(lease: token, .backup), timeout: 10.5)
+        }
+        _ = try await send(.release(lease: token))
+        backup = nil
+        backupLeaseID = nil
+    }
+
+    // MARK: Package work
+
+    func install(_ selection: DesktopArtifactStore.Selection) async throws {
+        guard let runtime, let catalog, let vm = binding?.vm,
+              runtime.config.baseDiskID == selection.variant.baseDiskID, runtime.operation == nil
+        else { throw DesktopAppError.unavailable }
+        if peer?.capabilities.contains(DesktopGuest.appsCapability) == false {
+            receivePing(try await runtime.guest.sendAsync(.ping, timeout: 3), vm: vm)
+        }
+        let observed = try await status(nil)
+        let app = observed.state.entry
+        let kind: DesktopGuest.Kind
+        if app?.install == .installed, let version = app?.version,
+           let current = DebianVersion(version), let candidate = DebianVersion(selection.app.version), current < candidate {
+            kind = .upgrade
+        } else if app == nil || app?.install == .absent {
+            kind = .install
+        } else {
+            throw DesktopGuest.Code.notAllowed
+        }
+        let previous = app?.manifest
+        guard admission == .available || (admission == .revoked && kind == .upgrade) else {
+            throw DesktopGuest.Code.notAllowed
+        }
+        try await catalog.cache(selection, replacing: previous, on: runtime.paths.disk(runtime.id))
+        guard binding?.vm == vm, runtime.operation == nil else { throw DesktopAppError.busy }
+        let budget = try catalog.artifacts.cachedBudget(selection, previousDigest: previous)
+        try await checkGuestSpace(budget)
+        guard binding?.vm == vm, admission == .available || (admission == .revoked && kind == .upgrade),
+              runtime.operation == nil, try registration().pending == nil else { throw DesktopAppError.busy }
+
+        let admitted = try catalog.artifacts.admit(selection, previousDigest: previous, disk: runtime.paths.disk(runtime.id)) {
+            lease, budget -> (AccountTxn.Permit, DesktopArtifactStore.BundleLease, DesktopSpaceBudget) in
+            guard let permit = runtime.beginOperation(.desktopApps) else { throw DesktopAppError.busy }
+            return (permit, lease, budget)
+        }
+        defer { runtime.finishOperation(admitted.0) }
+        try await executePackage(kind, permit: admitted.0, selection: selection, artifact: admitted.1, budget: admitted.2)
+    }
+
+    func reconcile() async throws {
+        guard let runtime, let permit = runtime.beginOperation(.desktopApps) else { throw DesktopAppError.busy }
+        defer { runtime.finishOperation(permit) }
+        try await reconcilePending(owner: permit)
+    }
+
+    private func reconcileAfterReconnect() {
+        guard recoveryTask == nil, runtime?.operation == nil,
+              (try? registration())?.pending != nil else { return }
+        recoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.recoveryTask = nil }
+            try? await self.reconcile()
+        }
+    }
+
+    func uninstall() async throws {
+        guard let runtime, let permit = runtime.beginOperation(.desktopApps) else { throw DesktopAppError.busy }
+        defer { runtime.finishOperation(permit) }
+        let wasStopped = runtime.vmState == .stopped
+        do {
+            if wasStopped {
+                try await runtime.startDesktopMaintenance(owner: permit)
+            }
+            await helloTask?.value
+            try await reconcilePending(owner: permit)
+            if context == nil, let peer, binding?.share == nil, Self.knownLegacyGuestBuilds.contains(peer.build ?? ""),
+               try registration().neverAdmitted {
+                // A proven never-admitted golden disk with a known old guest cannot have managed apps.
+            } else {
+                let snapshot = try await status(nil)
+                switch snapshot.state.entry?.install ?? .absent {
+                case .installed:
+                    try await executePackage(.uninstall, permit: permit, selection: nil, artifact: nil, budget: nil)
+                case .absent:
+                    guard runtime.operation == permit else { throw DesktopAppError.busy }
+                    var record = try registration(allowHistorical: true)
+                    record.apps = []
+                    try record.write(in: runtime.paths.accountDir(runtime.id))
+                case .incomplete, .unknown: throw DesktopAppError.packageFailed
+                }
+            }
+        } catch {
+            if wasStopped { await runtime.stopForBackup(owner: permit) }
+            throw error
+        }
+        if wasStopped { await runtime.stopForBackup(owner: permit) }
+    }
+
+    private func executePackage(_ kind: DesktopGuest.Kind, permit: AccountTxn.Permit,
+                                selection: DesktopArtifactStore.Selection?, artifact: DesktopArtifactStore.BundleLease?,
+                                budget: DesktopSpaceBudget?) async throws {
+        guard let runtime, let vm = binding?.vm, runtime.operation == permit else { throw DesktopAppError.busy }
+        let lease = DesktopGuest.newID()
+        let id = DesktopGuest.newID()
+        packageLease = (lease, artifact)
+        expectedPackage = selection.map { (id, $0.authorization) }
+        packageRevoked = false
+        dispatchingPackage = false
+        gate.invalidate()
+        defer { publish() }
+        do {
+            await updateTask?.value
+            let frozen = try await send(.quiesce(lease: lease, .package), timeout: 10.5)
+            guard case .quiescence(let result) = frozen.payload, result.state == .clear else {
+                throw DesktopGuest.Code.busy
+            }
+            if let budget {
+                try await checkGuestSpace(budget)
+                try DesktopArtifactStore.requireDiskSpace(runtime.paths.disk(runtime.id), bytes: budget.hostGrowth)
+            }
+            let proof = try await status(.lease(lease))
+            guard proof.quiescence?.purpose == .package, proof.quiescence?.state == .clear,
+                  binding?.vm == vm, runtime.operation == permit else { throw DesktopAppError.stopUnverified }
+            var record = try registration(allowHistorical: kind == .uninstall)
+            guard record.pending == nil else { throw DesktopAppError.busy }
+            let command: DesktopGuest.Package
+            if let selection {
+                try await syncPolicy(installOwner: permit)
+                guard let generation = acknowledgedPolicy, !packageRevoked, deviceAdmission == .available,
+                      let expiry = DesktopAppRules.date(selection.authorization.expiresAt), Date() < expiry
+                else { throw DesktopGuest.Code.authorizationExpired }
+                command = kind == .install ? .install(policy: generation, selection.authorization)
+                    : .upgrade(policy: generation, selection.authorization)
+            } else {
+                command = .uninstall
+            }
+            guard binding?.vm == vm, runtime.operation == permit else { throw DesktopAppError.busy }
+            let ticket = kind == .uninstall ? gate.ticket() : launchTicket()
+            record.neverAdmitted = false
+            record.pending = .init(jobID: id, kind: kind)
+            try record.write(in: runtime.paths.accountDir(runtime.id))
+            dispatchingPackage = true
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10 * 60))
+            let expiry = selection.flatMap { DesktopAppRules.date($0.authorization.expiresAt) }
+            // A lost ACK is reconciled by job ID, never by issuing a different operation.
+            do {
+                _ = try await send(.package(job: id, lease: lease, command), timeout: 10, admit: {
+                    ticket() && (expiry.map { Date() < $0 } ?? true)
+                })
+            } catch let denial as DesktopGuest.Code where [
+                .invalidRequest, .authorizationExpired, .notAllowed, .busy, .resourceUnverified,
+                .insufficientSpace, .artifactUnverified, .needsRestart
+            ].contains(denial) {
+                // Guest definitively rejected before starting a package operation.
+                guard runtime.operation == permit, binding?.vm == vm,
+                      try registration(allowHistorical: kind == .uninstall).matches(record) else {
+                    throw DesktopAppError.busy
+                }
+                record.pending = nil
+                try record.write(in: runtime.paths.accountDir(runtime.id))
+                dispatchingPackage = false
+                throw denial
+            } catch {
+                // The socket may have closed after the guest persisted this job.
+            }
+            try await reconcilePending(owner: permit, deadline: deadline)
+        } catch {
+            if !dispatchingPackage {
+                try? await releasePackageLease()
+            }
+            throw error
+        }
+    }
+
+    private static func remaining(until deadline: ContinuousClock.Instant) -> TimeInterval? {
+        let duration = ContinuousClock.now.duration(to: deadline).components
+        let value = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+        return value > 0 ? value : nil
+    }
+
+    private func reconcilePending(owner: AccountTxn.Permit,
+                                  deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(10 * 60))) async throws {
+        guard let runtime, runtime.operation == owner, let vm = binding?.vm else { throw DesktopAppError.busy }
+        let record = try registration(allowHistorical: true)
+        guard let pending = record.pending else {
+            if packageLease != nil { try await releasePackageLease() }
+            return
+        }
+        while let remaining = Self.remaining(until: deadline) {
+            try Task.checkCancellation()
+            guard binding?.vm == vm, runtime.operation == owner else { throw DesktopAppError.busy }
+            if let observed = try? await status(.job(pending.jobID), timeout: min(remaining, 2)),
+               let job = observed.job, job.kind == pending.kind {
+                switch job.state {
+                case .succeeded, .failed:
+                    var next = try registration(allowHistorical: true)
+                    guard next.pending == pending else { throw DesktopAppError.corruptState }
+                    let entry = observed.state.entry
+                    if let entry, entry.install == .installed, let version = entry.version, let digest = entry.manifest {
+                        if job.state == .succeeded, pending.kind == .uninstall { throw DesktopAppError.packageFailed }
+                        if job.state == .succeeded, let expected = expectedPackage?.authorization,
+                           expected.appVersion != version || expected.manifestDigest != digest {
+                            throw DesktopAppError.packageFailed
+                        }
+                        next.apps = [.init(version: version, digest: digest)]
+                    } else if (entry == nil || entry?.install == .absent),
+                              job.state == .failed || pending.kind == .uninstall {
+                        next.apps = []
+                    } else {
+                        throw DesktopAppError.packageFailed
+                    }
+                    try await releasePackageLease()
+                    guard runtime.operation == owner, binding?.vm == vm,
+                          try registration(allowHistorical: true).matches(next) else { throw DesktopAppError.busy }
+                    next.pending = nil
+                    try next.write(in: runtime.paths.accountDir(runtime.id))
+                    dispatchingPackage = false
+                    if job.state == .failed { throw DesktopAppError.packageFailed }
+                    return
+                case .accepted, .running, .unknown: break
+                }
+            }
+            try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(500))), clock: .continuous)
+        }
+        throw DesktopAppError.packageFailed
+    }
+
+    private func releasePackageLease() async throws {
+        if let packageLease {
+            // Re-establish the same freeze when an ACK or the control connection was lost.
+            _ = try await send(.quiesce(lease: packageLease.id, .package), timeout: 10.5)
+            _ = try await send(.release(lease: packageLease.id))
+        }
+        packageLease = nil
+        expectedPackage = nil
+        packageRevoked = false
+    }
+
+    private func checkGuestSpace(_ budget: DesktopSpaceBudget) async throws {
+        guard let runtime else { throw DesktopAppError.insufficientSpace }
+        let script = """
+        import os, sys
+        with open('/proc/self/mountinfo', encoding='utf-8') as stream:
+            ext4 = any(line.split(' - ', 1)[0].split()[4] == '/' and
+                       line.split(' - ', 1)[1].split()[0] == 'ext4' for line in stream)
+        space = os.statvfs('/')
+        sys.exit(0 if ext4 and space.f_frsize * space.f_bavail >= int(sys.argv[1]) and
+                 space.f_favail >= int(sys.argv[2]) else 1)
+        """
+        guard try await runtime.execGuest(["/usr/bin/python3", "-I", "-c", script,
+                                           String(budget.guestBytes), String(budget.guestInodes)], timeout: 5) == 0
+        else { throw DesktopAppError.insufficientSpace }
+    }
+}

@@ -113,6 +113,7 @@ public enum GuestProtocol {
     public enum Request: Equatable, Sendable {
         case ping
         case pluginSync(GuestPluginProtocol.Sync)
+        case desktop(DesktopGuest.Request)
         case clipboardSet(String)
         case pasteText(String)
         case openURL(String)
@@ -150,6 +151,7 @@ public enum GuestProtocol {
             switch self {
             case .ping: return "ping"
             case .pluginSync: return "plugin_sync"
+            case .desktop(let request): return request.op
             case .clipboardSet: return "clipboard_set"
             case .pasteText: return "paste_text"
             case .openURL: return "open_url"
@@ -177,6 +179,7 @@ public enum GuestProtocol {
         public func validate() -> String? {
             switch self {
             case .pluginSync(let sync): return sync.valid ? nil : "invalid plugin_sync"
+            case .desktop(let request): return (try? request.line(id: maxRequestID)) == nil ? "invalid desktop request" : nil
             case .clipboardSet(let t) where !GuestProtocol.clipboardLineFits(t): return "剪贴板编码后超过 1 MiB"
             case .pasteText(let t) where t.utf8.count > GuestProtocol.pasteMax: return "输入超过 64 KiB"
             case .openURL(let u) where !URLPolicy.isWebURL(u): return "只允许 http/https 链接"
@@ -243,8 +246,10 @@ public enum GuestProtocol {
         }
 
         public func line(id: String) throws -> Data {
+            if case .desktop(let request) = self { return try request.line(id: id) }
             var obj: [String: Any] = ["id": id, "op": op]
             switch self {
+            case .desktop: throw DesktopGuest.Code.invalidRequest
             case .pluginSync(let sync):
                 guard sync.valid else { throw PluginJSON.Invalid.document }
                 obj["guestd_boot_id"] = sync.bootID
@@ -309,10 +314,17 @@ public enum GuestProtocol {
     public enum Message: Sendable {
         case response(id: String, ok: Bool, body: [String: SendableJSON])
         case event(Event)
+        case desktopEvent(DesktopGuest.Event)
     }
 
     public static func decode(line: Data) -> Message? {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+        if let name = obj["event"] as? String, name.hasPrefix("desktop_") {
+            guard desktopLineIsStrict(line), let eventName = DesktopGuest.EventName(rawValue: name),
+                  let event = try? DesktopGuest.Event.decode(eventName, values: obj.mapValues(SendableJSON.init))
+            else { return nil }
+            return .desktopEvent(event)
+        }
         // plugin_state has an id for the plugin, unlike the request ID on a response.
         if let event = obj["event"] as? String, event == "plugin_state" || event == "plugin_forward" {
             guard obj["ok"] == nil, (try? PluginJSON.rejectDuplicateKeys(line)) != nil else { return nil }
@@ -362,6 +374,11 @@ public enum GuestProtocol {
         default:
             return .event(.unknown(name))
         }
+    }
+
+    public static func desktopLineIsStrict(_ line: Data) -> Bool {
+        let length = line.count + (line.last == 10 ? 0 : 1)
+        return length <= DesktopGuest.maxFrame && (try? PluginJSON.rejectDuplicateKeys(line)) != nil
     }
 }
 

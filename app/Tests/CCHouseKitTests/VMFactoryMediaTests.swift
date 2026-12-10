@@ -4,6 +4,67 @@ import Virtualization
 import XCTest
 
 final class VMFactoryMediaTests: XCTestCase {
+    func testDesktopSharesAreReadOnlyAndMaintenanceHasNoNIC() throws {
+        try withConfiguration { initial in
+            var input = initial
+            let id = input.config.id
+            try Data(count: 4096).write(to: input.paths.disk(id))
+            _ = try VZEFIVariableStore(creatingVariableStoreAt: input.paths.efi(id))
+            input.desktopDeviceAuthorized = true
+            XCTAssertNil(try VMFactory.buildConfiguration(input).desktopShareRoot)
+            let diskID = String(repeating: "a", count: 64)
+            input.config.baseDiskID = diskID
+            let direct = try VMFactory.buildConfiguration(input)
+            let devices = direct.config.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }
+            let artifact = try XCTUnwrap(devices.first { $0.tag == VMFactory.desktopTag }?.share as? VZSingleDirectoryShare)
+            let metadata = try XCTUnwrap(devices.first { $0.tag == VMFactory.desktopMetadataTag }?.share as? VZSingleDirectoryShare)
+            XCTAssertTrue(artifact.directory.isReadOnly)
+            XCTAssertEqual(artifact.directory.url.resolvingSymlinksInPath(), input.paths.appSHA256Dir.resolvingSymlinksInPath())
+            XCTAssertTrue(metadata.directory.isReadOnly)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: metadata.directory.url.path), ["base-disk-id"])
+            let identity = metadata.directory.url.appendingPathComponent("base-disk-id")
+            XCTAssertEqual(try Data(contentsOf: identity), Data((diskID + "\n").utf8))
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: identity.path)[.posixPermissions] as? Int, 0o444)
+
+            var pair: [Int32] = [-1, -1]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair), 0)
+            defer { pair.forEach { close($0) } }
+            input.config.network = .fixedNode
+            input.config.proxy = .pendingBinding(for: id)
+            input.network = .fixedNode
+            input.gatewayFD = pair[0]
+            XCTAssertNil(try VMFactory.buildConfiguration(input).desktopShareRoot)
+            input.config.proxy?.mode = "single"
+            XCTAssertNotNil(try VMFactory.buildConfiguration(input).desktopShareRoot)
+            input.network = .offline
+            let offline = try VMFactory.buildConfiguration(input)
+            XCTAssertEqual(offline.config.networkDevices.count, 1)
+            XCTAssertNil(offline.desktopShareRoot)
+            input.desktopMaintenance = true
+            input.gatewayFD = nil
+            let maintenance = try VMFactory.buildConfiguration(input)
+            XCTAssertTrue(maintenance.config.networkDevices.isEmpty)
+            XCTAssertTrue(maintenance.config.directorySharingDevices.isEmpty)
+            try VMFactory.assertIsolation(maintenance.config, mode: .offline, desktopMaintenance: true)
+            XCTAssertThrowsError(try VMFactory.assertIsolation(maintenance.config, mode: .offline))
+        }
+    }
+
+    func testDesktopShareRejectsLinkedRootWithoutBlockingVM() throws {
+        try withConfiguration { initial in
+            var input = initial
+            try Data(count: 4096).write(to: input.paths.disk(input.config.id))
+            _ = try VZEFIVariableStore(creatingVariableStoreAt: input.paths.efi(input.config.id))
+            input.config.baseDiskID = String(repeating: "a", count: 64)
+            input.desktopDeviceAuthorized = true
+            try FileManager.default.createSymbolicLink(at: input.paths.appsDir, withDestinationURL: input.paths.accountsDir)
+            let built = try VMFactory.buildConfiguration(input)
+            XCTAssertNil(built.desktopShareRoot)
+            XCTAssertNil(built.desktopMetadata)
+            XCTAssertEqual(built.config.networkDevices.count, 1)
+        }
+    }
+
     func testMissingDiskReportsAccountAndFilename() throws {
         try withConfiguration { inputs in
             _ = try VZEFIVariableStore(creatingVariableStoreAt: inputs.paths.efi(inputs.config.id))
