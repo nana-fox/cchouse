@@ -494,19 +494,25 @@ final class AppModel: ObservableObject {
     }
 
     /// 新建账号's tooltip (sidebar and welcome page): the shortcut, or why it is off right now.
-    var newAccountHelp: String {
-        Self.newAccountHelp(quitting: isQuitting, baseNeedsSetup: baseNeedsSetup, claudeMissing: !claudeCache.isInstalled,
-                            baseWorking: baseSetup.isWorking, claudeWorking: claudeCache.isWorking)
+    var newAccountHelp: String { accountEntryHelp(.new) }
+
+    /// 从备份恢复…'s tooltip on the welcome page: its own menu shortcut, not 新建's (#234).
+    var restoreBackupHelp: String { accountEntryHelp(.restore) }
+
+    private func accountEntryHelp(_ mode: AccountEntryMode) -> String {
+        Self.accountEntryHelp(mode, quitting: isQuitting, baseNeedsSetup: baseNeedsSetup, claudeMissing: !claudeCache.isInstalled,
+                              baseWorking: baseSetup.isWorking, claudeWorking: claudeCache.isWorking)
     }
 
-    nonisolated static func newAccountHelp(quitting: Bool, baseNeedsSetup: Bool, claudeMissing: Bool,
-                                           baseWorking: Bool, claudeWorking: Bool) -> String {
+    nonisolated static func accountEntryHelp(_ mode: AccountEntryMode, quitting: Bool, baseNeedsSetup: Bool, claudeMissing: Bool,
+                                             baseWorking: Bool, claudeWorking: Bool) -> String {
+        let verb = mode == .restore ? "恢复" : "新建"
         if quitting { return "cchouse 正在退出" }
-        if baseWorking { return "正在准备运行环境，完成后可新建" }
-        if claudeWorking { return "正在下载 Claude Code，完成后可新建" }
-        if baseNeedsSetup { return "运行环境未就绪，完成准备后可新建" }
-        if claudeMissing { return "Claude Code 未下载，完成准备后可新建" }
-        return "新建账号（⌘N）"
+        if baseWorking { return "正在准备运行环境，完成后可\(verb)" }
+        if claudeWorking { return "正在下载 Claude Code，完成后可\(verb)" }
+        if baseNeedsSetup { return "运行环境未就绪，完成准备后可\(verb)" }
+        if claudeMissing { return "Claude Code 未下载，完成准备后可\(verb)" }
+        return mode == .restore ? "从备份恢复账号（⇧⌘R）" : "新建账号（⌘N）"
     }
 
     func newAccount(prefill: String? = nil) {
@@ -1466,7 +1472,8 @@ final class AppModel: ObservableObject {
     }
 
     /// 「在终端中登录」 starts `claude` in a new terminal. An existing or connecting terminal
-    /// may have a foreground task, so bring it back and let the user start login by hand (#17).
+    /// may have a foreground task, so bring it back and let the user start login by hand (#17):
+    /// the input gets the focus and the toast names the next step either way (#233).
     func loginInTerminal(_ rt: AccountRuntime) {
         guard !isQuitting, lifecycleAllowed(rt) else { return }
         selectedID = rt.id
@@ -1477,7 +1484,12 @@ final class AppModel: ObservableObject {
         tab = .terminal
         imeVisible = false
         noteUserGesture(rt)
-        showToast("如有任务在运行，请先结束，再输入 claude 登录", duration: 6)
+        showToast("请在终端输入 claude 登录；如有任务在运行，请先结束", duration: 6)
+        let v = rt.terminal.view
+        DispatchQueue.main.async { [weak self] in
+            guard self?.selected === rt, self?.visibleTab == .terminal else { return }
+            v.window?.makeFirstResponder(v)
+        }
     }
 
     /// Login banner 「取消」 (Issue #12): stop waiting, go back to that account's terminal if it is the one
