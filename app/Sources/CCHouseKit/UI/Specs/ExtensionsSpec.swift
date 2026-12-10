@@ -200,7 +200,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 enum ExtensionsCardSpec {
     static let title = "扩展"
     static let libraryUnreadable = "扩展库无法读取"
-    /// Below this card content width, address and token wrap under the name.
+    /// Below this card content width, status moves under the name.
     static let wrapWidth: CGFloat = 480
 
     enum Content: String, Encodable {
@@ -240,28 +240,48 @@ struct PluginRowSpec: Encodable, Equatable {
         var connecting = false
         var port: UInt16? = nil
         var failureCode: String? = nil
+        var hostEligible = false
+        var hostActive = false
     }
 
     static let gateFallback = "账号操作进行中"
-    static let tokenMask = "cchp_••••••••"
+
+    enum HostAction: String, Encodable {
+        case use = "使用"
+        case active = "使用中"
+        case unavailable = "不可用"
+    }
+
+    enum MenuItem: String, Encodable {
+        case copyAddress = "复制地址"
+        case copyToken = "复制令牌"
+        case stopUse = "停止使用"
+    }
 
     /// 1…20, the contract row this state hit.
     let row: Int
     let state: String
-    /// The middle text, or nil when running (address and token instead).
-    let text: String?
+    let text: String
     let red: Bool
     let help: String?
     let toggleOn: Bool
     let toggleEnabled: Bool
-    /// `127.0.0.1:<port>` when running.
+    /// `127.0.0.1:<port>` for the copy action when running.
     let address: String?
+    let hostAction: HostAction
+    let menu: [MenuItem]
 
     static func derive(_ f: Facts) -> Self {
-        func row(_ n: Int, _ text: String?, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
+        func row(_ n: Int, _ text: String, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
                  address: String? = nil) -> Self {
-            .init(row: n, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
-                  address: address)
+            let action: HostAction
+            if !on { action = .unavailable }
+            else if f.hostActive { action = .active }
+            else { action = f.hostEligible ? .use : .unavailable }
+            var menu: [MenuItem] = address == nil ? [] : [.copyAddress, .copyToken]
+            if action == .active { menu.append(.stopUse) }
+            return .init(row: n, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
+                         address: address, hostAction: action, menu: menu)
         }
         switch f.phase {
         case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)
@@ -288,7 +308,7 @@ struct PluginRowSpec: Encodable, Equatable {
         case .unavailable: return row(18, "暂不可用", on: true, enabled: true)
         case .running:
             guard let port = f.port else { return row(20, "正在启动…", on: true, enabled: true) }
-            return row(19, nil, on: true, enabled: true, address: "127.0.0.1:\(port)")
+            return row(19, "运行中", on: true, enabled: true, address: "127.0.0.1:\(port)")
         case .starting:
             if f.vmStarting { return row(9, "正在启动…", on: true, enabled: true) }
             if !f.guestReady { return row(12, "正在启动…", on: true, enabled: true) }

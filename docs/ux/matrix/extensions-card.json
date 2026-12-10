@@ -11,6 +11,10 @@
     "content" : "rows",
     "id" : "1-removing",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 1,
       "state" : "removing",
@@ -23,6 +27,10 @@
     "content" : "rows",
     "id" : "2-settings-unreadable",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : true,
       "row" : 2,
       "state" : "settings_unreadable",
@@ -35,6 +43,10 @@
     "content" : "rows",
     "id" : "3-offline-or-pending",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 3,
       "state" : "not_allowed",
@@ -47,6 +59,10 @@
     "content" : "rows",
     "id" : "4-host-direct",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 4,
       "state" : "not_allowed",
@@ -59,6 +75,10 @@
     "content" : "rows",
     "id" : "5-exporting",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 5,
       "state" : "paused",
@@ -71,6 +91,10 @@
     "content" : "rows",
     "id" : "6-operation",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 6,
       "state" : "running",
@@ -83,6 +107,10 @@
     "content" : "rows",
     "id" : "7-stopped",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 7,
       "state" : "stopped",
@@ -95,6 +123,10 @@
     "content" : "rows",
     "id" : "8-vm-stopped",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 8,
       "state" : "waiting_vm",
@@ -107,6 +139,10 @@
     "content" : "rows",
     "id" : "9-vm-starting",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 9,
       "state" : "starting",
@@ -119,6 +155,10 @@
     "content" : "rows",
     "id" : "10-restart-required",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 10,
       "state" : "restart_required",
@@ -131,6 +171,10 @@
     "content" : "rows",
     "id" : "11-store-unavailable",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : true,
       "row" : 11,
       "state" : "store_unavailable",
@@ -143,6 +187,10 @@
     "content" : "rows",
     "id" : "12-guest-not-ready",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 12,
       "state" : "starting",
@@ -156,6 +204,10 @@
     "id" : "13-unsupported",
     "spec" : {
       "help" : "重启或重置账号环境后再试",
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 13,
       "state" : "unsupported",
@@ -168,6 +220,10 @@
     "content" : "rows",
     "id" : "14-network-paused",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 14,
       "state" : "paused",
@@ -180,6 +236,10 @@
     "content" : "rows",
     "id" : "15-connecting",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 15,
       "state" : "starting",
@@ -192,6 +252,10 @@
     "content" : "rows",
     "id" : "16-port-in-use",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : true,
       "row" : 16,
       "state" : "port_in_use",
@@ -205,6 +269,10 @@
     "id" : "17-failed",
     "spec" : {
       "help" : "扩展文件校验失败",
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : true,
       "row" : 17,
       "state" : "failed",
@@ -217,6 +285,10 @@
     "content" : "rows",
     "id" : "18-unavailable",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 18,
       "state" : "unavailable",
@@ -230,9 +302,15 @@
     "id" : "19-running",
     "spec" : {
       "address" : "127.0.0.1:43125",
+      "hostAction" : "不可用",
+      "menu" : [
+        "复制地址",
+        "复制令牌"
+      ],
       "red" : false,
       "row" : 19,
       "state" : "running",
+      "text" : "运行中",
       "toggleEnabled" : true,
       "toggleOn" : true
     }
@@ -241,6 +319,10 @@
     "content" : "rows",
     "id" : "20-other",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 20,
       "state" : "starting",
@@ -251,8 +333,97 @@
   },
   {
     "content" : "rows",
+    "id" : "host-switch-off",
+    "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 7,
+      "state" : "stopped",
+      "text" : "未启动",
+      "toggleEnabled" : true,
+      "toggleOn" : false
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-use-vm-stopped",
+    "spec" : {
+      "hostAction" : "使用",
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-active-vm-stopped",
+    "spec" : {
+      "hostAction" : "使用中",
+      "menu" : [
+        "停止使用"
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-use-running",
+    "spec" : {
+      "address" : "127.0.0.1:43125",
+      "hostAction" : "使用",
+      "menu" : [
+        "复制地址",
+        "复制令牌"
+      ],
+      "red" : false,
+      "row" : 19,
+      "state" : "running",
+      "text" : "运行中",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-active-running",
+    "spec" : {
+      "address" : "127.0.0.1:43125",
+      "hostAction" : "使用中",
+      "menu" : [
+        "复制地址",
+        "复制令牌",
+        "停止使用"
+      ],
+      "red" : false,
+      "row" : 19,
+      "state" : "running",
+      "text" : "运行中",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
     "id" : "live-fixed-stopped",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 7,
       "state" : "stopped",
@@ -265,6 +436,10 @@
     "content" : "rows",
     "id" : "live-fixed-exporting",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 5,
       "state" : "paused",
@@ -277,6 +452,10 @@
     "content" : "rows",
     "id" : "live-fixed-restarting",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 6,
       "state" : "paused",
@@ -289,6 +468,10 @@
     "content" : "rows",
     "id" : "live-offline",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 3,
       "state" : "not_allowed",
@@ -301,6 +484,10 @@
     "content" : "rows",
     "id" : "live-pending",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 3,
       "state" : "not_allowed",
@@ -313,6 +500,10 @@
     "content" : "rows",
     "id" : "live-host-direct",
     "spec" : {
+      "hostAction" : "不可用",
+      "menu" : [
+
+      ],
       "red" : false,
       "row" : 4,
       "state" : "not_allowed",

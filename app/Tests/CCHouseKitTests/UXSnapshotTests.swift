@@ -952,8 +952,11 @@ final class UXSnapshotTests: XCTestCase {
         let card = try source("UI/ExtensionsCard.swift")
         XCTAssertTrue(card.contains("BackupPassphraseClipboard.copy(address"), "the address is copied through the private-marker path")
         XCTAssertTrue(card.contains("rt.plugins.copyToken(for: entry)"), "the token is copied through the private-marker path")
-        XCTAssertFalse(card.contains("PluginSecrets") || card.contains("credentials["), "the card never reads the token itself")
-        XCTAssertFalse(card.contains("本机使用"), "Phase 1 has the one 启动 switch")
+        XCTAssertFalse(card.contains("Text(address)") || card.contains("tokenMask"), "the row never displays connection values")
+        XCTAssertTrue(card.contains(".menuStyle(.borderlessButton)") && card.contains("Image(systemName: \"ellipsis\")"))
+        XCTAssertTrue(card.contains(".accessibilityLabel(\"更多操作 \\(name)\")"))
+        XCTAssertTrue(card.contains(".accessibilityLabel(\"启动 \\(name)\")"))
+        XCTAssertFalse(card.contains("Text(\"启动\")") || card.contains("打开配置"))
     }
 
     func testExtensionsEntryOpensWithoutAccountsAndRespectsModalState() throws {
@@ -1618,7 +1621,94 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private static let runningCard = cardRow(.init(phase: .running, enabled: true, toggleAllowed: true, guestReady: true,
-                                                   port: 43125))
+                                                   port: 43125, hostEligible: true))
+    private static let activationCard = ExtensionsCard.Preview.rows([
+        (name: "Hello HTTP", spec: .derive(.init(phase: .running, enabled: true, toggleAllowed: true,
+                                                port: 43125, hostEligible: true))),
+        (name: "Hello HTTP · 已激活", spec: .derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                                        hostActive: true))),
+        (name: "Hello HTTP · 已停用", spec: .derive(.init(phase: .stopped, enabled: false, toggleAllowed: true,
+                                                        hostEligible: true))),
+    ])
+
+    func testExtensionsCardObservesFirstHostActivationAndRestore() async throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let paths = model.store.paths
+        let account = try XCTUnwrap(model.selected).id
+        let home = root.appendingPathComponent("host-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let activation = PluginHostActivation(paths: paths, home: home)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationDir.path))
+
+        let id = "hello-http"
+        var settings = AccountPluginSettings()
+        settings.plugins[id] = .init(enabled: true)
+        try settings.write(account, in: paths)
+        let credential = try PluginSecrets(paths: paths).create(account, plugin: id, instance: settings.accountInstanceUUID)
+        let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: settings.accountInstanceUUID,
+                                                       pluginID: id, tokenVersion: credential.tokenVersion)
+        let initial = expectation(description: "The card starts observing before the first activation")
+        let used = expectation(description: "The card sees the new activation record")
+        let unused = expectation(description: "The card sees the activation record removed")
+        var pending: XCTestExpectation? = initial
+        var expected: PluginHostActivation.Reference?
+        let observer = Task {
+            await ExtensionsCard.observeActivation(in: paths) {
+                let active = try? activation.active { HostPluginActivation.endpoint(for: $0, in: paths) }
+                if active == expected {
+                    pending?.fulfill()
+                    pending = nil
+                }
+            }
+        }
+        defer { observer.cancel() }
+
+        await fulfillment(of: [initial], timeout: 3)
+        pending = used
+        expected = reference
+        try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) {
+            HostPluginActivation.endpoint(for: $0, in: paths)
+        }
+        await fulfillment(of: [used], timeout: 3)
+        pending = unused
+        expected = nil
+        _ = try activation.unuse()
+        await fulfillment(of: [unused], timeout: 3)
+    }
+
+    func testExtensionsCardRefusalCopiesManualConfigurationWithPrivateMarker() throws {
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        let (model, root) = try makeModel(account: fixed)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let id = "hello-http"
+        var settings = AccountPluginSettings()
+        settings.plugins[id] = .init(enabled: true)
+        try settings.write(rt.id, in: rt.paths)
+        let secrets = PluginSecrets(paths: rt.paths)
+        let credential = try secrets.create(rt.id, plugin: id, instance: settings.accountInstanceUUID)
+        let failure = HostPluginActivation.UseFailure(reason: .conflict("apiKeyHelper"), port: credential.hostPort)
+        let fallback = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id))
+        XCTAssertTrue(fallback.message.contains("apiKeyHelper"))
+        XCTAssertFalse(fallback.message.contains(credential.token))
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        XCTAssertTrue(fallback.copy(in: rt.paths, to: pasteboard))
+        XCTAssertTrue(pasteboard.types?.contains(BackupPassphraseClipboard.pluginMarker) == true)
+        XCTAssertTrue(pasteboard.string(forType: .string) == """
+        ANTHROPIC_BASE_URL=http://127.0.0.1:\(credential.hostPort)
+        ANTHROPIC_AUTH_TOKEN=\(credential.token)
+        """)
+        pasteboard.clearContents()
+        settings.plugins[id] = .init(enabled: false)
+        try settings.write(rt.id, in: rt.paths)
+        XCTAssertFalse(fallback.copy(in: rt.paths, to: pasteboard), "a disabled extension can no longer supply a token")
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
 
     /// 扩展 (docs/ux/README.md §11.2): the sheet reachable with 0 accounts.
     func testRenderExtensionsSheetShots() throws {
@@ -1649,26 +1739,8 @@ final class UXSnapshotTests: XCTestCase {
                                                    updating: [official.id: progress])
         // An installed service keeps its artifact icon when it has an update or the official index is unavailable.
         let artifactEntry = try ExtensionsUXFixture.entry()
-        let paths = empty.store.paths
-        let artifact = try XCTUnwrap(paths.pluginArtifact(artifactEntry.sha256))
-        let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
-            .ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
-            .ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
-        _ = try directory.ensureDirectory(artifactEntry.sha256, mode: 0o700)
+        let artifact = try installSampleIcon(for: artifactEntry, in: empty.store.paths)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
-        let sampleIcon = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
-            NSColor(srgbRed: 0.18, green: 0.35, blue: 0.51, alpha: 1).setFill()
-            rect.fill()
-            (">_" as NSString).draw(at: NSPoint(x: 8, y: 12), withAttributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 24, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ])
-            return true
-        }
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(sampleIcon.tiffRepresentation)))
-        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-        try FileOps.writeAtomically(png, to: artifact.appendingPathComponent("icon.png"), mode: 0o444)
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: artifact.path)
         var installedLibrary = PluginLibrary()
         installedLibrary.plugins = [artifactEntry]
         empty.store.pluginLibrary = installedLibrary
@@ -1684,6 +1756,28 @@ final class UXSnapshotTests: XCTestCase {
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: nil)), model: empty)
         try shot("extensions-sheet-loading",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: [])), model: empty)
+    }
+
+    private func installSampleIcon(for entry: PluginLibrary.Entry, in paths: CCHPaths) throws -> URL {
+        let artifact = try XCTUnwrap(paths.pluginArtifact(entry.sha256))
+        let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
+            .ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
+            .ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        _ = try directory.ensureDirectory(entry.sha256, mode: 0o700)
+        let icon = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
+            NSColor(srgbRed: 0.18, green: 0.35, blue: 0.51, alpha: 1).setFill()
+            rect.fill()
+            (">_" as NSString).draw(at: NSPoint(x: 8, y: 12), withAttributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 24, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ])
+            return true
+        }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(icon.tiffRepresentation)))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try FileOps.writeAtomically(png, to: artifact.appendingPathComponent("icon.png"), mode: 0o444)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: artifact.path)
+        return artifact
     }
 
     /// The account menu entry and the Overview card in light and dark.
@@ -1703,8 +1797,11 @@ final class UXSnapshotTests: XCTestCase {
         try shot("overview-extensions-none", OverviewView(rt: rt), model: model, canvas: CGSize(width: 720, height: 700))
 
         // Installed, the live projection of a stopped account with the intent off: 未启动.
+        let entry = try ExtensionsUXFixture.entry()
+        let artifact = try installSampleIcon(for: entry, in: rt.paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
         var library = PluginLibrary()
-        library.plugins = [try ExtensionsUXFixture.entry()]
+        library.plugins = [entry]
         model.store.pluginLibrary = library
         XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
         XCTAssertEqual(PluginRowSpec.derive(ExtensionsCard.facts(library.plugins[0], rt: rt)).text, "未启动")
@@ -1719,7 +1816,7 @@ final class UXSnapshotTests: XCTestCase {
         typealias F = PluginRowSpec.Facts
         let states: [(String, ExtensionsCard.Preview)] = [
             ("运行中", Self.runningCard),
-            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true))),
+            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostActive: true))),
             ("已暂停联网", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: true, guestReady: true))),
             ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
                                          gateReason: AccountTxn.Kind.exportBackup.status))),
@@ -1730,6 +1827,10 @@ final class UXSnapshotTests: XCTestCase {
             ("扩展库无法读取", .unreadable),
         ]
         for dark in [false, true] {
+            try shot("extensions-card" + (dark ? "-dark" : ""),
+                     ExtensionsCard(rt: rt, preview: Self.activationCard).fixedSize(horizontal: false, vertical: true)
+                         .frame(width: 524).padding(16).background(Palette.canvas),
+                     model: model, dark: dark)
             try shot("extensions-card-states" + (dark ? "-dark" : ""),
                      VStack(alignment: .leading, spacing: 8) {
                          ForEach(states.indices, id: \.self) { index in
@@ -1739,10 +1840,10 @@ final class UXSnapshotTests: XCTestCase {
                      }
                      .frame(width: 640).padding(16).background(Palette.canvas),
                      model: model, dark: dark)
-            // Narrow: below 480pt of card content the address and token wrap under the name.
+            // A 480pt card has less than 480pt of content after its horizontal insets.
             try shot("extensions-card-narrow" + (dark ? "-dark" : ""),
-                     ExtensionsCard(rt: rt, preview: Self.runningCard).fixedSize(horizontal: false, vertical: true)
-                         .frame(width: 440).padding(16).background(Palette.canvas),
+                     ExtensionsCard(rt: rt, preview: Self.activationCard).fixedSize(horizontal: false, vertical: true)
+                         .frame(width: 480).padding(16).background(Palette.canvas),
                      model: model, dark: dark)
         }
     }
