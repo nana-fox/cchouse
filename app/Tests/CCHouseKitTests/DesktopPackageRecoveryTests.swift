@@ -145,6 +145,79 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertEqual(ready, 0, "The timed-out desktop frame must never reach the guest")
     }
 
+    func testOnlineExportWithoutDesktopControlOrShareSkipsFreezeForHistoricalAccount() async throws {
+        let fixture = try Fixture(registration: false)
+        defer { fixture.close() }
+        fixture.ping(capabilities: [], build: String(repeating: "b", count: 40))
+        try await fixture.exportBackupRoundTrip()
+        XCTAssertNil(try DesktopAppRegistration.read(in: fixture.runtime.paths.accountDir(fixture.runtime.id)))
+    }
+
+    func testOnlineExportWithoutDesktopControlOrShareSkipsFreezeForAdmittedAccount() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        XCTAssertFalse(try fixture.record().neverAdmitted)
+        fixture.ping(capabilities: [], build: String(repeating: "c", count: 40))
+        try await fixture.exportBackupRoundTrip()
+    }
+
+    func testOnlineExportWithShareButNoDesktopControlStillFailsClosed() async throws {
+        let fixture = try Fixture(share: true)
+        defer { fixture.close() }
+        fixture.ping(capabilities: [], build: AccountDesktopApps.knownLegacyGuestBuilds.first)
+        let permit = try XCTUnwrap(fixture.runtime.beginOperation(.exportBackup))
+        defer { fixture.runtime.finishOperation(permit) }
+        do {
+            try await fixture.runtime.desktopApps.freezeForBackup(permit)
+            XCTFail("A mounted desktop app share needs a guest quiesce proof")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .stopUnverified) }
+        XCTAssertFalse(fixture.runtime.desktopApps.backupProofStillBound(permit))
+    }
+
+    func testOnlineExportWithDesktopControlStillRequiresClearQuiesce() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let handshake = fixture.serve { try await $0.handshake() }
+        try await handshake.value
+        let permit = try XCTUnwrap(fixture.runtime.beginOperation(.exportBackup))
+        defer { fixture.runtime.finishOperation(permit) }
+        let service = Task.detached { [guest = fixture.guest] in
+            let freeze = try await guest.request("desktop_quiesce")
+            let lease = try XCTUnwrap(freeze["lease_id"]?.string)
+            try await guest.reply(freeze, ["quiescence": ["lease_id": lease, "purpose": "backup", "state": "busy"]])
+        }
+        defer { service.cancel() }
+        do {
+            try await fixture.runtime.desktopApps.freezeForBackup(permit)
+            XCTFail("A busy desktop app must block online export")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .stopUnverified) }
+        try await service.value
+        XCTAssertFalse(fixture.runtime.desktopApps.backupProofStillBound(permit))
+    }
+
+    func testLocalBackupFreezeNeverSendsRecoveryFramesAfterGuestGainsDesktopControl() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        fixture.ping(capabilities: [], build: nil)
+        let permit = try XCTUnwrap(fixture.runtime.beginOperation(.exportBackup))
+        defer { fixture.runtime.finishOperation(permit) }
+        try await fixture.runtime.desktopApps.freezeForBackup(permit)
+        let handshake = fixture.serve { try await $0.handshake() }
+        try await handshake.value
+        XCTAssertFalse(fixture.runtime.desktopApps.backupProofStillBound(permit))
+        do {
+            try await fixture.runtime.desktopApps.releaseBackup(permit)
+            XCTFail("A local freeze proof that is no longer bound cannot be released as clean")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .stopUnverified) }
+        let operations = try await fixture.guest.drain()
+        XCTAssertFalse(operations.contains("desktop_quiesce"), "\(operations)")
+        XCTAssertFalse(operations.contains("desktop_release"), "\(operations)")
+        // The local freeze is gone, so a retry has nothing left to release.
+        try await fixture.runtime.desktopApps.releaseBackup(permit)
+        let retry = try await fixture.guest.drain()
+        XCTAssertTrue(retry.isEmpty, "\(retry)")
+    }
+
     @MainActor
     private struct Fixture {
         let root: URL
@@ -152,10 +225,12 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         let writer: SerialFDWriter
         let channel: GuestChannel
         let peer: PluginSocket
+        let guest: Guest
         let fd: Int32
         let boot = DesktopGuest.newID()
 
-        init(pending: Bool = false, installed: Bool = false) throws {
+        init(pending: Bool = false, installed: Bool = false, registration writeRegistration: Bool = true,
+             share: Bool = false) throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-desktop-job-\(UUID())")
             let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
             try store.prepareDirectories()
@@ -174,16 +249,19 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             if pending || installed {
                 registration.apps = [.init(version: "1.0", digest: String(repeating: "a", count: 64))]
             }
-            try registration.write(in: directory)
+            if writeRegistration { try registration.write(in: directory) }
+            let desktopShare = share ? try DesktopArtifactStore.prepareShare(in: store.paths) : nil
             var fds: [Int32] = [-1, -1]
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
             fd = fds[0]
             writer = SerialFDWriter(fd: fd, generation: 1)
             channel = GuestChannel(writer: writer)
             peer = try PluginSocket(fds[1])
+            guest = Guest(peer: peer, channel: channel, boot: boot)
             runtime = AccountRuntime(config: configOnDisk, store: store, guest: channel)
             let vm = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
-            runtime.desktopApps.beginVM(vm, disk: disk, registration: registration, share: nil, metadata: nil, memoryMiB: 6144)
+            runtime.desktopApps.beginVM(vm, disk: disk, registration: writeRegistration ? registration : nil,
+                                        share: desktopShare, metadata: nil, memoryMiB: 6144)
             runtime.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
         }
 
@@ -191,12 +269,34 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             try XCTUnwrap(DesktopAppRegistration.read(in: runtime.paths.accountDir(runtime.id)))
         }
 
+        func ping(capabilities: [String], build: String?) {
+            var body: GuestChannel.Body = [
+                "guestd_boot_id": .string(boot), "capabilities": .array(capabilities.map { .string($0) })
+            ]
+            if let build { body["build"] = .string(build) }
+            runtime.desktopApps.receivePing(body, vm: runtime.readyVM!)
+        }
+
         func serve(_ body: @escaping @Sendable (Guest) async throws -> Void) -> Task<Void, Error> {
-            runtime.desktopApps.receivePing([
-                "guestd_boot_id": .string(boot), "capabilities": .array([.string(DesktopGuest.controlCapability)])
-            ], vm: runtime.readyVM!)
-            let guest = Guest(peer: peer, channel: channel, boot: boot)
+            ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+            let guest = guest
             return Task.detached { try await body(guest) }
+        }
+
+        /// Without a control-capable peer, no desktop frame may reach the guest at any step.
+        func exportBackupRoundTrip() async throws {
+            let permit = try XCTUnwrap(runtime.beginOperation(.exportBackup))
+            defer { runtime.finishOperation(permit) }
+            try await runtime.desktopApps.freezeForBackup(permit)
+            XCTAssertTrue(runtime.desktopApps.backupProofStillBound(permit))
+            try await runtime.desktopApps.revalidateBackup(permit)
+            try await runtime.desktopApps.releaseBackup(permit)
+            XCTAssertFalse(runtime.desktopApps.backupProofStillBound(permit))
+            let pending = try peer.withFD { fd in
+                var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                return poll(&item, 1, 0)
+            }
+            XCTAssertEqual(pending, 0)
         }
 
         func close() {
@@ -246,6 +346,24 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             let proof = try await request("desktop_status")
             XCTAssertEqual(proof["lease_id"]?.string, lease)
             try await reply(proof, snapshot(installed: installed, incomplete: incomplete, quiescence: clear(lease)))
+        }
+
+        /// Every frame the host has sent so far, answering policy frames so none stays pending.
+        func drain() async throws -> [String] {
+            var operations: [String] = []
+            while true {
+                let deadline = ContinuousClock.now.advanced(by: .milliseconds(200))
+                guard let bytes = try? reader.line(limit: DesktopGuest.maxFrame, by: deadline, exact: true) else {
+                    return operations
+                }
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                let request = object.mapValues(SendableJSON.init)
+                let op = try XCTUnwrap(request["op"]?.string)
+                operations.append(op)
+                if op == "desktop_policy" {
+                    try await reply(request, ["policy_generation": try XCTUnwrap(request["policy_generation"]?.uint64)])
+                }
+            }
         }
 
         func request(_ op: String) async throws -> [String: SendableJSON] {

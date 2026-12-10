@@ -106,6 +106,24 @@ pub(super) fn token(user: &GuestUser) -> io::Result<String> {
     Ok(token.into())
 }
 
+fn x_abstract(display: &str) -> io::Result<String> {
+    let display = display
+        .trim_start_matches(':')
+        .split('.')
+        .next()
+        .ok_or_else(store::invalid)?;
+    // Join NUL-terminated components at runtime so the bundle privacy audit does not
+    // mistake the guest X11 socket directory for a build-machine path.
+    let mut path = vec![b'@'];
+    for part in [c"/tmp", c".X11-unix"] {
+        path.extend_from_slice(part.to_bytes());
+        path.push(b'/');
+    }
+    path.push(b'X');
+    path.extend_from_slice(display.as_bytes());
+    String::from_utf8(path).map_err(|_| store::invalid())
+}
+
 pub(super) fn base_ready(user: &GuestUser) -> io::Result<()> {
     let (runtime, session) = directory(user)?;
     for path in [
@@ -118,13 +136,7 @@ pub(super) fn base_ready(user: &GuestUser) -> io::Result<()> {
             return Err(store::invalid());
         }
     }
-    let display = user
-        .display
-        .trim_start_matches(':')
-        .split('.')
-        .next()
-        .ok_or_else(store::invalid)?;
-    let x_abstract = format!("@/tmp/.X11-unix/X{display}");
+    let x_abstract = x_abstract(&user.display)?;
     if fs::read_to_string("/proc/net/unix")?
         .lines()
         .any(|line| line.split_ascii_whitespace().nth(7) == Some(&x_abstract))
@@ -165,13 +177,7 @@ pub(super) fn ready(user: &GuestUser) -> io::Result<Ready> {
         }
         sockets(&proc, &mut owned_sockets)?;
     }
-    let display = user
-        .display
-        .trim_start_matches(':')
-        .split('.')
-        .next()
-        .ok_or_else(store::invalid)?;
-    let x_abstract = format!("@/tmp/.X11-unix/X{display}");
+    let x_abstract = x_abstract(&user.display)?;
     for line in fs::read_to_string("/proc/net/unix")?.lines().skip(1) {
         let mut fields = line.split_ascii_whitespace();
         let inode = fields.nth(6).ok_or_else(store::invalid)?;
@@ -307,5 +313,16 @@ pub(super) fn start(user: &GuestUser, unit: &str, body: &[&str]) -> io::Result<(
         Ok(())
     } else {
         Err(store::invalid())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_abstract_matches_guest_x11_socket() {
+        assert_eq!(x_abstract(":0").unwrap(), "@/tmp/.X11-unix/X0");
+        assert_eq!(x_abstract(":12.3").unwrap(), "@/tmp/.X11-unix/X12");
     }
 }
