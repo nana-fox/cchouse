@@ -660,6 +660,33 @@ final class AppModel: ObservableObject {
         return folder.hostPath
     }
 
+    /// One project in the terminal directory menu: the Mac folder's name over the path the shell enters.
+    struct TerminalProject: Identifiable {
+        var folder: AccountConfig.SharedFolder
+        var name: String
+        var path: String
+        var unavailable: AccountRuntime.FolderUnavailable?
+        var id: String { folder.id }
+    }
+
+    func terminalProjects(in rt: AccountRuntime) -> [TerminalProject] {
+        rt.config.sharedFolders.map { folder in
+            TerminalProject(folder: folder, name: (folder.hostPath as NSString).lastPathComponent,
+                            path: projectGuestPath(folder, in: rt), unavailable: rt.folderUnavailable(folder))
+        }
+    }
+
+    /// Re-checked at the click: a folder that became unusable since the menu opened keeps the current directory.
+    @discardableResult
+    func openTerminalProject(_ folder: AccountConfig.SharedFolder, in rt: AccountRuntime) -> Bool {
+        if let reason = rt.folderUnavailable(folder) {
+            showToast("「\((folder.hostPath as NSString).lastPathComponent)」\(reason.label)，终端仍在原目录")
+            return false
+        }
+        rt.terminal.changeDirectory(projectGuestPath(folder, in: rt))
+        return true
+    }
+
     #if DEBUG
     func previewGuestSamePath(_ folder: AccountConfig.SharedFolder) -> String? {
         guard isUIPreviewMode else { return nil }

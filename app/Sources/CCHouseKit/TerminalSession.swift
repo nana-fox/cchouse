@@ -97,10 +97,15 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
         }
     }
 
-    private func availableCwd(_ cwd: String?, in runtime: AccountRuntime) -> String? {
-        guard let cwd, let folder = runtime.config.sharedFolders.first(where: { $0.hostPath == cwd }),
-              !runtime.isSamePathMounted(folder.shareName) else { return cwd }
-        return runtime.config.shareRoot
+    /// A project directory that is gone or not mounted opens the share root instead. Internal for tests.
+    func availableCwd(_ cwd: String?, in runtime: AccountRuntime) -> String? {
+        guard let cwd, let folder = runtime.config.sharedFolders.first(where: { $0.hostPath == cwd || $0.guestMount == cwd })
+        else { return cwd }
+        switch runtime.folderUnavailable(folder) {
+        case .missing?, .needsReauthorization?: return runtime.config.shareRoot
+        case .samePathPending?, nil:
+            return folder.hostPath == cwd && !runtime.isSamePathMounted(folder.shareName) ? runtime.config.shareRoot : cwd
+        }
     }
 
     /// Takes over a connected PTY stream (`fd` belongs to `owner`; `release` closes it). Internal for tests.

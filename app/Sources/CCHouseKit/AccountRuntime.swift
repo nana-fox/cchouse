@@ -1578,6 +1578,36 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         return shareFence.committed?.samePathErrors[name]
     }
 
+    /// Why a shared folder can't be entered right now, worded as its overview row; nil when usable.
+    enum FolderUnavailable: Equatable {
+        case missing
+        case needsReauthorization(String)
+        case samePathPending(String?)
+
+        var label: String {
+            switch self {
+            case .missing: "已不存在"
+            case .needsReauthorization: "需重新授权"
+            case .samePathPending: "同路径未就绪"
+            }
+        }
+
+        var detail: String? {
+            switch self {
+            case .missing: nil
+            case .needsReauthorization(let reason): reason
+            case .samePathPending(let reason): reason
+            }
+        }
+    }
+
+    func folderUnavailable(_ folder: AccountConfig.SharedFolder) -> FolderUnavailable? {
+        if !FileManager.default.fileExists(atPath: folder.hostPath) { return .missing }
+        if let issue = folderIssues[folder.id] { return .needsReauthorization(issue) }
+        if config.samePath, !isSamePathMounted(folder.shareName) { return .samePathPending(samePathError(for: folder.shareName)) }
+        return nil
+    }
+
     /// Adds the directory the user approved (`snap`, captured when the prompt was shown). It is
     /// re-resolved now: if the path was swapped or re-pointed in between, the add is refused.
     func addFolder(_ snap: FolderSnapshot, sensitiveAck: Bool = false, alias: String? = nil) throws -> AccountConfig.SharedFolder {

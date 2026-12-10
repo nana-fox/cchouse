@@ -544,12 +544,15 @@ struct FolderRow: View {
                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.pillSurface))
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Palette.hairline, lineWidth: 0.5))
-                if !FileManager.default.fileExists(atPath: folder.hostPath) {
+                switch rt.folderUnavailable(folder) {
+                case .missing?:
                     Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
-                } else if let issue = rt.folderIssues[folder.id] {
+                case .needsReauthorization(let issue)?:
                     Text("需重新授权").font(.system(size: 11)).foregroundStyle(Palette.red).help(issue).fixedSize()
-                } else if let issue = rt.samePathError(for: folder.shareName) {
+                case .samePathPending(let issue?)?:
                     Text("同路径未就绪").font(.system(size: 11)).foregroundStyle(Palette.amber).help(issue).fixedSize()
+                default:
+                    EmptyView()
                 }
             }
             Spacer(minLength: 0)
@@ -915,15 +918,15 @@ private struct TerminalDirectoryMenu: View {
                         open = false
                         terminal.changeDirectory(rt.config.shareRoot)
                     }
-                    ForEach(rt.config.sharedFolders) { folder in
-                        let path = model.projectGuestPath(folder, in: rt)
-                        let ready = !rt.config.samePath || rt.isSamePathMounted(folder.shareName)
-                        TerminalDirRow(label: FolderPolicy.guestDisplay(path), selected: currentPath == path) {
+                    // Mac folder name first (aliases like ~/share/----- are hard to tell apart), guest path below.
+                    ForEach(model.terminalProjects(in: rt)) { project in
+                        TerminalDirRow(label: project.name, detail: FolderPolicy.guestDisplay(project.path),
+                                       status: project.unavailable?.label, selected: currentPath == project.path) {
                             open = false
-                            terminal.changeDirectory(path)
+                            model.openTerminalProject(project.folder, in: rt)
                         }
-                        .disabled(!ready)
-                        .help(ready ? path : rt.samePathError(for: folder.shareName) ?? "同路径未就绪")
+                        .disabled(project.unavailable != nil)
+                        .help(project.unavailable?.detail ?? FolderPolicy.display(project.folder.hostPath))
                     }
                     Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
                 }
@@ -941,8 +944,11 @@ private struct TerminalDirectoryMenu: View {
 
 private struct TerminalDirRow: View {
     var label: String
+    var detail: String? = nil
+    var status: String? = nil
     var selected: Bool
     var action: () -> Void
+    @Environment(\.isEnabled) private var enabled
     @State private var hovered = false
 
     var body: some View {
@@ -953,16 +959,28 @@ private struct TerminalDirRow: View {
                     .foregroundStyle(Palette.accent)
                     .opacity(selected ? 1 : 0)
                     .frame(width: 12)
-                Text(label)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(Color(hex: 0xE5E7EB))
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label)
+                        .font(.system(size: 12, design: detail == nil ? .monospaced : .default))
+                        .foregroundStyle(Color(hex: 0xE5E7EB))
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Color(hex: 0x9CA3AF))
+                    }
+                }
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .opacity(enabled ? 1 : 0.45)
                 Spacer(minLength: 8)
+                if let status {
+                    Text(status).font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
+                }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(hovered ? Color.white.opacity(0.10) : .clear)
+                    .fill(hovered && enabled ? Color.white.opacity(0.10) : .clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
