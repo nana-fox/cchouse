@@ -93,8 +93,9 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 ### 桌面应用与布局兼容
 
 - 保留 `layout-version = 3`。桌面应用的库、缓存、签名信封、高水位及账号登记均有独立路径，旧 App 忽略这些宿主文件，既有 `config.json`、代理凭据和服务库读写照常。旧 App 不附加 `cchapps` 或握手，客机托管入口默认禁止启动。
-- `apps/library.json` 包含 `version:1` 与 `entries`。每项含 `id`、`name`、可选 `description`、`state`（`cached` 或 `removing`）、`bundles:[{app_version,base_disk_id,manifest_sha256}]`，`removing` 可含待续做的 `pending_accounts` 账号 ID 列表。账号登记为 `{version:1,account_instance_uuid,disk_generation,apps:[{id,app_version,manifest_sha256}],pending_job?}`，其中 `disk_generation` 为本次账号盘身份的 UUID，重置或恢复时更换，`pending_job` 仅存 `{job_id,kind,id}`。账号实例 UUID 在同名重建时不可复用，账号软重启保持身份。客机 dpkg 状态和作业账本是装入的事实来源，宿主文件用于对账及 UI 投影。
-- 新账号缺少登记（`ENOENT`）可从空状态建立。未知版本、解析、权限或类型错误保留原件，相关变更失败，原有桌面应用可受控退出，其他账号/应用域照常。宿主读回时核对账号、磁盘代次与本次 VM 绑定。删号随账号目录退役，重置和恢复不继承旧盘的应用登记，缓存可以保留。全局清理按当前登记和活跃租约判断可回收范围。
+- `apps/library.json` 包含 `version:1` 与 `entries`。每项含 `id`、`name`、可选 `description`、`state`（`cached` 或 `removing`）、`bundles:[{app_version,base_disk_id,manifest_sha256}]`，`removing` 可含待续做的 `pending_accounts` 账号 ID 列表。账号登记为 `{version:1,account_instance_uuid,disk_generation,disk_file_identity,never_admitted,apps:[{id,app_version,manifest_sha256}],pending_job?}`，其中 `disk_generation` 为本次账号盘的 UUID，重置或恢复时更换。`disk_file_identity` 为真实文件的 `{device,inode,birthtime_sec,birthtime_nsec}`，与 `disk_generation` 同步记录。`pending_job` 仅存 `{job_id,kind,id}`。账号实例 UUID 在同名重建时不可复用，账号软重启保持身份。客机 dpkg 状态和作业账本是装入的事实来源，宿主文件用于对账及 UI 投影。
+- `never_admitted:true` 仅在本版本从已核验、未含应用的黄金盘新建磁盘代次时，在账号目录公开前原子登记。每次为该盘附加应用设备或放行应用装入/启动前，先在账号许可内持久写为 `false`，该磁盘代次不恢复为 `true`。已有盘的登记缺失（`ENOENT`）或缺少该字段均属历史未知，首次对账不能据此建立 `true`。已知空列表或卸载成功也不恢复该标记。导出使用该标记前，在账号许可内核对登记身份与 VM 构建时绑定的实际磁盘文件身份，拒绝仅凭路径或两处相同的磁盘代次字符串证明身份。
+- 未知版本、解析、权限或类型错误保留原件，相关变更失败，原有桌面应用可受控退出，其他账号/应用域照常。宿主读回时核对账号、磁盘代次与本次 VM 绑定。删号随账号目录退役，重置和恢复不继承旧盘的应用登记，缓存可以保留。全局清理按当前登记和活跃租约判断可回收范围。
 - 只读设备 `cchapps` 与账号共享、服务制品和底包制备设备各自独立。轮换版本只新增不可变摘要目录，发布前 staging 与断点不外露。规则见[桌面应用契约](desktop-app.md)。
 
 ### 备份暂存与恢复标记
