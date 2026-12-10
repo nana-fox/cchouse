@@ -277,14 +277,7 @@ pub(super) fn recovery_identities(job: &Job) -> io::Result<BTreeSet<Identity>> {
     if !list.status.success() {
         return Err(invalid());
     }
-    for path in std::str::from_utf8(&list.stdout)
-        .map_err(|_| invalid())?
-        .lines()
-    {
-        if !path.starts_with('/') {
-            return Err(invalid());
-        }
-        let path = Path::new(if path == ENTRY { REAL_ENTRY } else { path });
+    for path in recovery_paths(&list.stdout, managed_diversion()?)? {
         let metadata = match path.symlink_metadata() {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -297,11 +290,57 @@ pub(super) fn recovery_identities(job: &Job) -> io::Result<BTreeSet<Identity>> {
     Ok(identities)
 }
 
+fn recovery_paths(list: &[u8], diverted: bool) -> io::Result<Vec<&Path>> {
+    let destination = format!("locally diverted to: {REAL_ENTRY}");
+    let diversion = diversion_description();
+    std::str::from_utf8(list)
+        .map_err(|_| invalid())?
+        .lines()
+        .filter(|path| !diverted || (*path != destination && *path != diversion))
+        .map(|path| {
+            if !path.starts_with('/') {
+                return Err(invalid());
+            }
+            Ok(Path::new(if path == ENTRY && diverted {
+                REAL_ENTRY
+            } else {
+                path
+            }))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_recovery_scans_real_dpkg_divert_paths() {
+        let listing = b"/.\n/usr/bin/claude-desktop\nlocally diverted to: /usr/bin/claude-desktop.cch-real\n/usr/lib/claude-desktop/app\nlocal diversion of /usr/bin/claude-desktop to /usr/bin/claude-desktop.cch-real\n";
+        assert_eq!(
+            recovery_paths(listing, true).unwrap(),
+            [
+                Path::new("/."),
+                Path::new(REAL_ENTRY),
+                Path::new("/usr/lib/claude-desktop/app")
+            ]
+        );
+        assert!(recovery_paths(listing, false).is_err());
+        assert!(recovery_paths(b"locally diverted to: /usr/bin/unrelated\n", true).is_err());
+        assert_eq!(
+            recovery_paths(b"/usr/bin/claude-desktop\n", false).unwrap(),
+            [Path::new(ENTRY)]
+        );
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Installed {
     pub version: String,
     pub manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keyring_sha256: Option<String>,
     pub identities: BTreeSet<Identity>,
     sandbox: PathBuf,
     pub peak_bytes: u64,
@@ -313,6 +352,10 @@ pub(super) fn installed_record() -> io::Result<Option<Installed>> {
     if installed.as_ref().is_some_and(|record| {
         version_parts(&record.version).is_none()
             || !hex(&record.manifest_sha256, 64)
+            || record
+                .keyring_sha256
+                .as_ref()
+                .is_some_and(|sha| !hex(sha, 64))
             || record.identities.is_empty()
             || record.peak_bytes == 0
             || record.peak_inodes == 0
@@ -375,25 +418,35 @@ fn entry_verified() -> io::Result<bool> {
     {
         return Ok(false);
     }
-    let actual = Command::new("/usr/bin/dpkg-divert")
-        .env_clear()
-        .args(["--truename", ENTRY])
-        .stderr(Stdio::null())
-        .output()?;
     let inverse = fs::metadata(REAL_ENTRY)?;
-    let owner = Command::new("/usr/bin/dpkg-divert")
-        .env_clear()
-        .args(["--listpackage", ENTRY])
-        .stderr(Stdio::null())
-        .output()?;
-    Ok(actual.status.success()
-        && owner.status.success()
-        && owner.stdout == b"LOCAL\n"
-        && actual.stdout == format!("{REAL_ENTRY}\n").as_bytes()
+    Ok(managed_diversion()?
         && inverse.is_file()
         && inverse.uid() == 0
         && inverse.mode() & 0o022 == 0
         && inverse.mode() & 0o111 != 0)
+}
+
+fn diversion_description() -> String {
+    format!("local diversion of {ENTRY} to {REAL_ENTRY}")
+}
+
+fn managed_diversion() -> io::Result<bool> {
+    let listing = Command::new("/usr/bin/dpkg-divert")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .args(["--list", ENTRY])
+        .stderr(Stdio::null())
+        .output()?;
+    if !listing.status.success() {
+        return Err(invalid());
+    }
+    if listing.stdout.is_empty() {
+        return Ok(false);
+    }
+    if listing.stdout == format!("{}\n", diversion_description()).as_bytes() {
+        return Ok(true);
+    }
+    Err(invalid())
 }
 
 fn sandbox_verified(record: &Installed) -> io::Result<bool> {
@@ -430,6 +483,7 @@ pub(super) fn execute(
         "manifest": manifest,
         "work": data,
         "old_version": job.old.as_ref().map(|old| &old.version),
+        "old_keyring_sha256": job.old.as_ref().and_then(|old| old.keyring_sha256.as_ref()),
         "expires": job.target.as_ref().map(|target| target.expires),
         "permit": permit,
         "commit": match (&job.target, manifest) {

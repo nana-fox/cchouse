@@ -232,6 +232,7 @@ pub(super) fn user_command(user: &GuestUser, program: &str) -> Command {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C.UTF-8")
+        .env("XDG_CURRENT_DESKTOP", "Openbox")
         .args(["-u", &user.name, "--", "/usr/bin/env"])
         .arg(format!("XDG_RUNTIME_DIR={}", directory.display()))
         .arg(format!("DBUS_SESSION_BUS_ADDRESS={bus}"))
