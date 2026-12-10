@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import PurePosixPath
@@ -13,6 +14,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 
@@ -50,6 +52,42 @@ class UniquePlistDict(dict):
         super().__setitem__(key, value)
 
 
+def release_plist_fields(raw: bytes) -> dict:
+    fields = plistlib.loads(raw, dict_type=UniquePlistDict)
+    if not isinstance(fields, dict) or fields.get("CFBundleIdentifier") != RELEASE_BUNDLE_ID:
+        raise ValueError("unexpected bundle identifier")
+    for key, pattern in (
+        ("CFBundleShortVersionString", VERSION_RE),
+        ("CFBundleVersion", BUILD_RE),
+    ):
+        value = fields.get(key)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise ValueError(f"invalid {key}")
+    return fields
+
+
+def validate_worktree_plist() -> None:
+    with open(INFO_PLIST, "rb") as source:
+        raw = source.read()
+    release_plist_fields(raw)
+    if raw.startswith(b"bplist00"):
+        return
+
+    # plistlib skips unknown XML elements and accepts multiple top-level values.
+    document = ElementTree.fromstring(raw)
+    if document.tag != "plist" or len(document) != 1 or document[0].tag != "dict":
+        raise ValueError("expected one top-level plist dictionary")
+    scalar_tags = {"key", "string", "data", "date", "integer", "real", "true", "false"}
+    for node in document.iter():
+        if node is document or node.tag in {"dict", "array"}:
+            if (node.text or "").strip():
+                raise ValueError("unexpected text in plist container")
+        elif node.tag not in scalar_tags or len(node):
+            raise ValueError("invalid plist element")
+        if (node.tail or "").strip():
+            raise ValueError("unexpected text after plist element")
+
+
 def version_only(base: str, head: str) -> bool:
     try:
         def nonversion_fields(revision: str) -> bytes:
@@ -58,15 +96,8 @@ def version_only(base: str, head: str) -> bool:
                 stderr=subprocess.DEVNULL,
                 timeout=30,
             )
-            fields = plistlib.loads(raw, dict_type=UniquePlistDict)
-            if fields.get("CFBundleIdentifier") != RELEASE_BUNDLE_ID:
-                raise ValueError("unexpected bundle identifier")
-            short_ver = fields.pop("CFBundleShortVersionString", None)
-            build_ver = fields.pop("CFBundleVersion", None)
-            if not isinstance(short_ver, str) or not VERSION_RE.fullmatch(short_ver):
-                raise ValueError("invalid CFBundleShortVersionString")
-            if not isinstance(build_ver, str) or not BUILD_RE.fullmatch(build_ver):
-                raise ValueError("invalid CFBundleVersion")
+            fields = release_plist_fields(raw)
+            del fields["CFBundleShortVersionString"], fields["CFBundleVersion"]
             return plistlib.dumps(fields, fmt=plistlib.FMT_BINARY)
 
         return nonversion_fields(base) == nonversion_fields(head)
@@ -328,4 +359,13 @@ def scope() -> str:
 
 
 if __name__ == "__main__":
-    print(f"kind={scope()}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--validate-plist", action="store_true", help=f"validate the checked-out {INFO_PLIST}")
+    if parser.parse_args().validate_plist:
+        try:
+            validate_worktree_plist()
+        except (OSError, ValueError, ExpatError, ElementTree.ParseError, plistlib.InvalidFileException) as error:
+            sys.exit(f"{INFO_PLIST}: {error}")
+        print(f"{INFO_PLIST}: OK")
+    else:
+        print(f"kind={scope()}")
