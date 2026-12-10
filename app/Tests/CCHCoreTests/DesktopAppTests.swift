@@ -34,6 +34,13 @@ final class DesktopAppTests: XCTestCase {
         }
     }
 
+    func testProductionKeysArePrimaryThenBackup() {
+        let keys = DesktopAppIndex.productionKeys
+        XCTAssertEqual(keys.count, 2)
+        XCTAssertNotEqual(keys.first?.rawRepresentation, keys.last?.rawRepresentation)
+        XCTAssertEqual(keys.map(DesktopAppRules.keyID), ["56983ecc22cfa583", "84e4881db61dabfd"])
+    }
+
     func testDebianOrderingAndEquivalence() throws {
         let values = try ["1:2.0~rc1-1", "1:2.0-1", "1:2.0-1+b1", "2:1.0-1"].map {
             try XCTUnwrap(DebianVersion($0))

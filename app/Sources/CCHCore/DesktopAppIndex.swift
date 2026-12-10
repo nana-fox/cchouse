@@ -105,9 +105,11 @@ public struct DesktopAppIndex: Sendable {
     public static let maxBytes = 1024 * 1024
     public static let officialURL = URL(string: "https://cchouse.app/apps/index.json")!
 
-    // Provision the offline signer's public key before publishing an official index.
-    // Until then even a structurally valid index cannot be admitted in production.
-    public static let productionKeys: [Curve25519.Signing.PublicKey] = []
+    // Offline Ed25519 signers for the official index: primary, then backup.
+    public static let productionKeys: [Curve25519.Signing.PublicKey] = [
+        try! .init(rawRepresentation: Data(base64Encoded: "5098ie1hpe9WmBrGJMBHWYhSSKu9e4x78bmrt2/e+Oo=")!),
+        try! .init(rawRepresentation: Data(base64Encoded: "xNOZyYhEC19xwHS55nGqepWNJgqwlqq/TntUyiZbWC8=")!),
+    ]
 
     public let serial: UInt64
     public let issuedAt: String
