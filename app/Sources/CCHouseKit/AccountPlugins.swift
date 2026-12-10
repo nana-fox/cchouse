@@ -213,10 +213,12 @@ final class AccountPlugins {
         let revision = commands.current
         // The guest may finish probing while there are no enabled extensions to reconcile.
         if peer?.host != true, !startupBanned {
-            if let body = try? await runtime.guest.sendAsync(.ping, timeout: 1), commands.current == revision {
-                receivePing(body, scheduleReconcile: false)
+            let body = try? await runtime.guest.sendAsync(.ping, timeout: 1)
+            if let body, commands.current == revision {
+                receivePing(body)
             }
             guard commands.current == revision, canStart else { return nil }
+            guard body != nil else { return .milliseconds(500) }
             if peer?.host != true, probeDeadline.map({ .now < $0 }) == true { return .milliseconds(200) }
         }
         do {

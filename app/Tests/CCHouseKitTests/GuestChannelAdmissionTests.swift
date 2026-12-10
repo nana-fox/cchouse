@@ -113,21 +113,46 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertEqual(phase, .unsupported)
     }
 
-    func testHotEnableProbeWithNewBootDoesNotSendSyncFromInvalidatedReconcile() async throws {
+    func testHotEnableProbeWithNewBootRequeuesSync() async throws {
         let (guest, peer, guestFD) = try pluginGuest()
         defer { peer.close(); guest.close(); close(guestFD) }
         let rt = try pluginRuntime(guest: guest, probeWindow: .milliseconds(1))
         defer { try? FileManager.default.removeItem(at: rt.paths.root) }
         _ = try await hotEnableHelloHTTP(in: rt, boot: String(repeating: "a", count: 32))
+        let newBoot = String(repeating: "b", count: 32)
         let ping = try await pluginRequest(from: peer)
-        guard ping["op"] as? String == "ping" else { return XCTFail("Expected ping, got \(ping["op"] ?? "no op")") }
-        try replyToPluginPing(ping, on: guest, boot: String(repeating: "b", count: 32), supported: true)
+        XCTAssertEqual(ping["op"] as? String, "ping")
+        try replyToPluginPing(ping, on: guest, boot: newBoot, supported: true)
+        let sync = try await pluginRequest(from: peer)
+        XCTAssertEqual(sync["op"] as? String, "plugin_sync")
+        XCTAssertEqual(sync["guestd_boot_id"] as? String, newBoot)
+        XCTAssertEqual(sync["sync_generation"] as? Int, 1)
+        XCTAssertEqual((sync["plugins"] as? [[String: Any]])?.map { $0["id"] as? String }, ["hello-http"])
         do {
             let request = try await pluginRequest(from: peer, timeout: .milliseconds(300))
             XCTFail("Invalidated reconcile sent \(request["op"] ?? "an unknown request")")
-        } catch PluginSocket.Failure.timeout {
-            XCTAssertEqual(rt.plugins.supportsGuest, true)
+        } catch PluginSocket.Failure.timeout {}
+    }
+
+    func testHotEnableRetriesWhenCapabilityPingTimesOut() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest, probeWindow: .milliseconds(1))
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let boot = String(repeating: "a", count: 32)
+        _ = try await hotEnableHelloHTTP(in: rt, boot: boot)
+        let ping = try await pluginRequest(from: peer)
+        XCTAssertEqual(ping["op"] as? String, "ping")
+        // Leave the first request unanswered so the guest channel times it out.
+        let retry = try await pluginRequest(from: peer, timeout: .seconds(4))
+        guard retry["op"] as? String == "ping" else {
+            return XCTFail("Expected another ping after timeout, got \(retry["op"] ?? "no op")")
         }
+        XCTAssertNotEqual(retry["id"] as? String, ping["id"] as? String)
+        try replyToPluginPing(retry, on: guest, boot: boot, supported: true)
+        let sync = try await pluginRequest(from: peer)
+        XCTAssertEqual(sync["op"] as? String, "plugin_sync")
+        XCTAssertEqual((sync["plugins"] as? [[String: Any]])?.map { $0["id"] as? String }, ["hello-http"])
     }
 
     private func hotEnableAfterProbeExpires(supported: Bool) async throws -> PluginPhase {
