@@ -1,6 +1,10 @@
 #!/bin/sh
 # Keep one maximized Chromium alive (⌘W on the last tab exits it). Profile stays on the local ext4 disk.
 while true; do
+  if [ -n "${CCH_X_SESSION_TOKEN:-}" ] &&
+    [ "$(cat "$CCH_IME_DIR/session-token" 2>/dev/null)" != "$CCH_X_SESSION_TOKEN" ]; then
+    exit 0
+  fi
   chromium --no-first-run --no-default-browser-check \
     --password-store=basic --disable-session-crashed-bubble --start-maximized --enable-smooth-scrolling \
     --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync \

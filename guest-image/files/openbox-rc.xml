@@ -2,6 +2,9 @@
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <desktops><number>1</number></desktops>
   <applications>
-    <application class="*"><decor>no</decor><maximized>yes</maximized></application>
+    <application class="Chromium" type="normal"><decor>no</decor><maximized>yes</maximized></application>
+    <application class="com.anthropic.Claude" type="normal"><decor>no</decor><maximized>yes</maximized></application>
+    <application type="dialog"><decor>yes</decor><position><x>center</x><y>center</y></position></application>
+    <application type="utility"><decor>yes</decor><position><x>center</x><y>center</y></position></application>
   </applications>
 </openbox_config>

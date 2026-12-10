@@ -2,7 +2,7 @@ use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,6 +20,7 @@ use super::{
     chromium_pause::DEFAULT_PAUSE_TTL_SECS,
     clipboard_image::Images,
     desktop::{Desktop, Geometry},
+    desktop_apps,
     ime::{ImeBridge, ImeState},
     plugins::{Supervisor, Sync as PluginSync},
     scroll::ScrollDevice,
@@ -35,6 +36,7 @@ use crate::{
 
 pub(crate) struct Control {
     desktop: Arc<Desktop>,
+    apps: Arc<desktop_apps::Runtime>,
     state: Arc<GuestState>,
     ime: Arc<ImeBridge>,
     started: Instant,
@@ -45,13 +47,28 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub(crate) fn new(user: Arc<GuestUser>, state: Arc<GuestState>) -> io::Result<Self> {
+    pub(crate) fn new(
+        user: Arc<GuestUser>,
+        state: Arc<GuestState>,
+        maintenance: bool,
+    ) -> io::Result<Self> {
         let ime = Arc::new(ImeBridge::new(
-            user.home.join(".cache/cchouse-ime/ime.sock"),
+            if Path::new("/usr/local/bin/cch-x-session").is_file() {
+                std::path::PathBuf::from(format!("/run/user/{}/cch-desktop/ime.sock", user.uid()))
+            } else {
+                user.home.join(".cache/cchouse-ime/ime.sock")
+            },
             user.uid(),
         ));
+        let apps = desktop_apps::Runtime::new(
+            Arc::clone(&user),
+            state.boot_id().into(),
+            maintenance,
+            Arc::clone(&state.plugins),
+        );
         Ok(Self {
             desktop: Desktop::new(user)?,
+            apps,
             state,
             ime,
             started: Instant::now(),
@@ -68,6 +85,7 @@ impl Control {
     ) -> io::Result<()> {
         let (reader, writer) = split(stream);
         let (responses, rx) = mpsc::channel(8);
+        let desktop = desktop_apps::Connection::new(Arc::clone(&self.apps))?;
         let output = write_output(
             writer,
             rx,
@@ -75,6 +93,10 @@ impl Control {
             self.state.plugins.subscribe(),
             self.desktop.ready.subscribe(),
             self.ime.state(),
+            Some(DesktopEvents {
+                connection: Arc::downgrade(&desktop),
+                events: desktop.receiver(),
+            }),
         );
         let requests = Self::requests(
             BufReader::new(reader),
@@ -82,6 +104,7 @@ impl Control {
             &self.claude_status_run,
             &self.claude_status_slots,
             &self.state.plugins,
+            Some(desktop),
             |request| {
                 let control = Arc::clone(&self);
                 async move { control.respond(request).await }
@@ -96,11 +119,35 @@ impl Control {
         claude_status_run: &Arc<Semaphore>,
         claude_status_slots: &Arc<Semaphore>,
         plugins: &Arc<Supervisor>,
+        desktop: Option<Arc<desktop_apps::Connection>>,
         respond: impl Fn(Request) -> Response,
     ) -> io::Result<()> {
         let mut bytes = Vec::new();
         // Dropping the connection's tasks cancels both running and queued status requests.
         let mut status_tasks = JoinSet::new();
+        let desktop = desktop.map(|connection| {
+            let (sender, mut inbox) = mpsc::channel::<DesktopRequest>(4);
+            let responses = responses.clone();
+            let worker = Arc::clone(&connection);
+            tokio::spawn(async move {
+                while let Some(request) = inbox.recv().await {
+                    if inbox.is_closed() {
+                        break;
+                    }
+                    let (reply, work) = worker
+                        .request(&request.id, &request.bytes, request.policy)
+                        .await;
+                    let sent = responses.send(line(&reply, MAX_LINE)).await;
+                    if let Some(work) = work {
+                        worker.accepted(work);
+                    }
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            });
+            DesktopLane { sender, connection }
+        });
         while read_line(&mut reader, &mut bytes, MAX_LINE).await? {
             let message: Value =
                 serde_json::from_slice(&bytes).map_err(|_| invalid("invalid request JSON"))?;
@@ -108,6 +155,28 @@ impl Control {
                 .as_str()
                 .ok_or_else(|| invalid("missing request id"))?
                 .to_owned();
+            if message["op"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("desktop_"))
+                && let Some(lane) = &desktop
+            {
+                // Keep desktop requests ordered without holding up legacy
+                // control operations. Saturation closes the connection and
+                // its launch gate rather than dropping a policy update.
+                let bytes = if bytes.len() < desktop_apps::MAX_FRAME {
+                    bytes.clone()
+                } else {
+                    Vec::new()
+                };
+                lane.sender
+                    .try_send(DesktopRequest {
+                        id,
+                        bytes,
+                        policy: message["op"] == "desktop_policy",
+                    })
+                    .map_err(|_| io::Error::other("desktop request queue unavailable"))?;
+                continue;
+            }
             if message["op"] == "plugin_sync" {
                 let admission = PluginSync::parse(&bytes).and_then(|request| {
                     let sync_slot = plugins.try_sync()?;
@@ -177,12 +246,14 @@ impl Control {
         operation.validate()?;
         match operation {
             Operation::Ping => {
-                return Ok(ping(
+                let mut value = ping(
                     self.desktop.ready.borrow().is_some(),
                     self.ime.is_available(),
                     self.started.elapsed().as_millis() as u64,
                     &self.state,
-                ));
+                );
+                self.apps.ping(&mut value);
+                return Ok(value);
             }
             Operation::ClipboardSet { text } => self.desktop.set(text).await?,
             Operation::PasteText { text } => Arc::clone(&self.desktop).paste(text).await?,
@@ -326,6 +397,23 @@ impl Control {
     }
 }
 
+struct DesktopRequest {
+    id: String,
+    bytes: Vec<u8>,
+    policy: bool,
+}
+
+struct DesktopLane {
+    sender: mpsc::Sender<DesktopRequest>,
+    connection: Arc<desktop_apps::Connection>,
+}
+
+impl Drop for DesktopLane {
+    fn drop(&mut self) {
+        self.connection.disconnect();
+    }
+}
+
 async fn serve_connection(
     requests: impl Future<Output = io::Result<()>>,
     output: impl Future<Output = io::Result<()>>,
@@ -347,6 +435,7 @@ async fn write_output<W: AsyncWrite + Unpin>(
     mut plugin_events: broadcast::Receiver<Value>,
     mut ready: watch::Receiver<Option<Geometry>>,
     mut ime_state: watch::Receiver<ImeState>,
+    mut desktop: Option<DesktopEvents>,
 ) -> io::Result<()> {
     let initial = *ready.borrow_and_update();
     if let Some(geometry) = initial {
@@ -388,8 +477,34 @@ async fn write_output<W: AsyncWrite + Unpin>(
                     return Err(io::Error::other("plugin events lagged"));
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            event = desktop_event(&mut desktop) => {
+                if let Some(value) = event? {
+                    writer.write_all(&line(&value, MAX_LINE)?).await?;
+                }
             }
         }
+    }
+}
+
+struct DesktopEvents {
+    connection: Weak<desktop_apps::Connection>,
+    events: broadcast::Receiver<(String, Value)>,
+}
+
+async fn desktop_event(events: &mut Option<DesktopEvents>) -> io::Result<Option<Value>> {
+    let Some(events) = events else {
+        return std::future::pending().await;
+    };
+    match events.events.recv().await {
+        Ok((token, event)) => {
+            let current = events
+                .connection
+                .upgrade()
+                .is_some_and(|connection| connection.matches(&token));
+            Ok(current.then_some(event))
+        }
+        Err(_) => Err(io::Error::other("desktop events unavailable")),
     }
 }
 
@@ -547,6 +662,15 @@ mod tests {
             slots: Arc<Semaphore>,
             respond: impl Fn(Request) -> Response + Send + 'static,
         ) -> Self {
+            Self::with_desktop(run, slots, None, respond)
+        }
+
+        fn with_desktop<Response: Future<Output = Value> + Send + 'static>(
+            run: Arc<Semaphore>,
+            slots: Arc<Semaphore>,
+            desktop: Option<Arc<desktop_apps::Connection>>,
+            respond: impl Fn(Request) -> Response + Send + 'static,
+        ) -> Self {
             let (client, server) = tokio::io::duplex(512);
             let task = tokio::spawn(async move {
                 let (reader, writer) = split(server);
@@ -562,6 +686,7 @@ mod tests {
                         &run,
                         &slots,
                         &plugins,
+                        desktop,
                         respond,
                     ),
                     write_output(
@@ -571,6 +696,7 @@ mod tests {
                         plugins.subscribe(),
                         ready_rx,
                         ime_rx,
+                        None,
                     ),
                 )
                 .await
@@ -617,6 +743,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocked_desktop_request_does_not_delay_ping() {
+        let scratch = state::tests::Scratch::new("desktop-control-lane");
+        let user = Arc::new(GuestUser::current(scratch.0.clone()));
+        let boot = state::tests::BOOT;
+        let plugins = Arc::new(Supervisor::new(boot.into(), None));
+        let runtime = desktop_apps::Runtime::new(user, boot.into(), true, plugins);
+        let desktop = desktop_apps::Connection::new(runtime.clone()).unwrap();
+        let mut connection = Connection::with_desktop(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            Some(desktop),
+            |request| async move { json!({"id":request.id,"ok":true}) },
+        );
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _guard = runtime.test_lock();
+            locked.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        acquired.await.unwrap();
+        connection
+            .send(
+                json!({"id":"desktop","op":"desktop_hello","guestd_boot_id":boot,
+            "client_session_id":"1".repeat(32),"events":[]}),
+            )
+            .await;
+        connection
+            .send(
+                json!({"id":"status", "op":"desktop_status", "guestd_boot_id":boot,
+                "client_session_id":"1".repeat(32), "session_generation":0}),
+            )
+            .await;
+        connection.send(json!({"id":"probe","op":"ping"})).await;
+        connection
+            .send(json!({"id":"ime","op":"ime_reset","generation":1}))
+            .await;
+        connection.expect_ok("probe").await;
+        connection.expect_ok("ime").await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        for id in ["desktop", "status"] {
+            let response = connection.receive().await;
+            assert_eq!(response["id"], id);
+            assert_eq!(response["ok"], true);
+        }
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn plugin_sync_uses_strict_decoding_at_the_control_entry_point() {
         let mut connection = Connection::start(
             Arc::new(Semaphore::new(1)),
@@ -658,7 +834,12 @@ mod tests {
         let mut user = GuestUser::current(scratch.0.clone());
         user.display = ":77".into();
         let control = Arc::new(
-            Control::new(Arc::new(user), Arc::new(state::tests::state(&scratch.0))).unwrap(),
+            Control::new(
+                Arc::new(user),
+                Arc::new(state::tests::state(&scratch.0)),
+                true,
+            )
+            .unwrap(),
         );
         let mut conn = Connection::start(
             Arc::clone(&control.claude_status_run),
@@ -978,6 +1159,7 @@ mod tests {
             plugin_rx,
             ready_rx,
             ime_rx,
+            None,
         ));
         let mut reader = BufReader::new(reader);
         let mut buffer = Vec::new();

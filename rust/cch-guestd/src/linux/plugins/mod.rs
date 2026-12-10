@@ -1,6 +1,6 @@
-mod artifact;
+pub(super) mod artifact;
 mod forward;
-mod fs;
+pub(super) mod fs;
 mod group;
 mod identity;
 mod isolation;
@@ -159,6 +159,19 @@ impl Supervisor {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
+    }
+
+    /// Desktop MIME argv is private only after pre-upgrade instances were
+    /// swept. New extensions always pass the filtered procfs check at exec.
+    pub(super) fn desktop_isolation(&self) -> bool {
+        if self.base.is_some() {
+            return self.availability.borrow().sweep == SweepState::Clean;
+        }
+        let groups = "/sys/fs/cgroup/system.slice/cch-guestd.service/plugins/cgroup.events";
+        match std::fs::read_to_string(groups) {
+            Ok(value) => value.lines().any(|line| line == "populated 0"),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 
     pub fn ping(&self, response: &mut Value) {

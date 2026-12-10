@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Desktop
+Exec=/usr/local/bin/cch-desktop-client callback %u
+NoDisplay=true
+Terminal=false
+MimeType=x-scheme-handler/claude;
+StartupWMClass=com.anthropic.Claude

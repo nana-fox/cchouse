@@ -1,0 +1,17 @@
+[Unit]
+Description=cchouse desktop application shutdown inhibitor
+Requires=systemd-logind.service
+After=systemd-logind.service
+Before=cch-guestd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cch-desktop-shutdown
+Restart=on-failure
+RestartSec=1s
+RuntimeDirectory=cch-desktop-shutdown
+RuntimeDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

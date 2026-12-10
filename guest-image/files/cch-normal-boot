@@ -1,0 +1,11 @@
+#!/bin/sh
+# Maintenance VMs have no Ethernet device. The virtio check also covers the
+# interval before udev has registered and renamed the interface.
+for device in /sys/class/net/* /sys/bus/virtio/devices/*/device; do
+  if { [ -d "$device" ] && [ "${device##*/}" != lo ]; } ||
+    { [ -f "$device" ] && [ "$(cat "$device")" = 0x0001 ]; }
+  then
+    exit 0
+  fi
+done
+exit 1

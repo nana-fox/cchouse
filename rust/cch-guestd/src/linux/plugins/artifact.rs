@@ -405,14 +405,14 @@ fn regular(file: &File, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> 
     Ok(())
 }
 
-fn memory_file() -> io::Result<File> {
+pub(in crate::linux) fn memory_file() -> io::Result<File> {
     let fd = unsafe { libc::memfd_create(c"cch-plugin-tree".as_ptr(), libc::MFD_CLOEXEC) };
     Ok(safe::owned(fd)?.into())
 }
 
 // Use the base image's coreutils implementation, as the clipboard path does. No
 // filenames or manifest values are passed as arguments to the digest helper.
-fn sha256(file: File) -> io::Result<String> {
+pub(in crate::linux) fn sha256(file: File) -> io::Result<String> {
     let output = Command::new("/usr/bin/sha256sum")
         .env_clear()
         .stdin(Stdio::from(file))

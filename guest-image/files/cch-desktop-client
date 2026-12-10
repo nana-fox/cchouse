@@ -1,0 +1,58 @@
+#!/usr/bin/python3 -I
+"""Fixed local desktop launch and OAuth IPC client."""
+
+import json
+import os
+import socket
+import sys
+
+
+def exec_vendor(*extra):
+    real = "/usr/bin/claude-desktop.cch-real"
+    fixed = {name: os.environ[name] for name in (
+        "HOME", "USER", "LOGNAME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "GTK_IM_MODULE", "QT_IM_MODULE",
+        "XMODIFIERS", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+    )}
+    fixed.update(PATH="/usr/local/lib/cchouse/desktop-bin:/usr/bin:/bin",
+                 BROWSER="/usr/local/bin/cch-desktop-browser", LANG="C.UTF-8",
+                 TMPDIR=fixed["XDG_RUNTIME_DIR"] + "/cch-desktop/tmp")
+    os.execve(real, [real, "--password-store=gnome-libsecret", *extra], fixed)
+
+
+def main():
+    entry = os.path.basename(sys.argv[0])
+    if entry in ("cch-desktop-browser", "xdg-open") and len(sys.argv) == 2 and len(sys.argv[1]) <= 8192:
+        if entry == "xdg-open" and not sys.argv[1].startswith(("http://", "https://", "claude://")):
+            os.execv("/usr/bin/xdg-open", ["/usr/bin/xdg-open", sys.argv[1]])
+        message = {"op": "browser", "url": sys.argv[1]}
+    elif len(sys.argv) == 2 and sys.argv[1] in ("launch", "receive", "managed"):
+        message = {"op": sys.argv[1]}
+    elif len(sys.argv) == 3 and sys.argv[1] == "callback" and len(sys.argv[2]) <= 8192:
+        message = {"op": sys.argv[1], "url": sys.argv[2]}
+    else:
+        return 1
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(4.0)
+        channel.connect("/run/cch-guestd/desktop/activation.sock")
+        channel.sendall(json.dumps(message).encode() + b"\n")
+        if message["op"] == "receive":
+            # The same PID becomes the vendor launcher. Only this hop puts
+            # the reply URL in a process argument.
+            with channel.makefile("rb") as incoming:
+                reply = incoming.readline(8194)
+            if not reply.startswith(b"claude://") or not reply.endswith(b"\n"):
+                return 1
+            exec_vendor(reply[:-1].decode("ascii"))
+        if channel.recv(8) != b"ok\n":
+            return 1
+        if message["op"] == "managed":
+            exec_vendor()
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeError, KeyError):
+        sys.exit(1)

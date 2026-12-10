@@ -11,6 +11,7 @@ StartLimitIntervalSec=0
 Environment=CCH_GUEST_USER=claude CCH_DISPLAY=:0 XAUTHORITY=/home/claude/.Xauthority
 ExecStart=/usr/local/bin/cch-guestd-launch
 Delegate=yes
+OOMScoreAdjust=-900
 Restart=always
 RestartSec=1
 

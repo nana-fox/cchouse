@@ -70,6 +70,28 @@ if [ -f "$F/cch-guestd-launch" ]; then
   install -m 0755 "$F/cch-guestd-launch" /usr/local/bin/cch-guestd-launch
 fi
 install -m 0644 "$F/cch-guestd.service" /etc/systemd/system/cch-guestd.service
+for f in cch-x-session cch-ime-bridge cch-desktop-session-probe cch-desktop-shutdown \
+  cch-desktop-package cch-desktop-client cch-normal-boot; do
+  install -m 0755 "$F/$f" /usr/local/bin/"$f"
+done
+ln -s cch-desktop-client /usr/local/bin/cch-desktop-browser
+install -m 0755 -d /usr/local/lib/cchouse/desktop-bin
+ln -s /usr/local/bin/cch-desktop-client /usr/local/lib/cchouse/desktop-bin/xdg-open
+install -m 0644 "$F/cch-desktop-shutdown.service" /etc/systemd/system/cch-desktop-shutdown.service
+install -Dm0644 "$F/cch-desktop-memory.conf" /etc/systemd/user/app.slice.d/90-cch-desktop.conf
+install -Dm0644 "$F/cch-logind.conf" /etc/systemd/logind.conf.d/90-cch-desktop.conf
+for unit in getty@tty1.service ssh.service cch-ssh-hostkeys.service cch-desktop-shutdown.service; do
+  install -Dm0644 "$F/cch-normal-boot.conf" "/etc/systemd/system/$unit.d/90-cch-normal.conf"
+done
+for unit in gnome-keyring-daemon xdg-desktop-portal xdg-desktop-portal-gtk xdg-document-portal xdg-permission-store; do
+  install -Dm0644 "$F/cch-session-slice.conf" "/etc/systemd/user/$unit.service.d/90-cch-desktop.conf"
+done
+install -Dm0644 "$F/cch-desktop.desktop" /usr/local/share/applications/cch-desktop.desktop
+install -m 0644 "$F/cch-desktop-mimeapps.list" /etc/xdg/mimeapps.list
+install -Dm0644 "$F/cch-desktop-portals.conf" /etc/xdg/xdg-desktop-portal/openbox-portals.conf
+if [ ! -e /usr/sbin/policy-rc.d ] && [ ! -L /usr/sbin/policy-rc.d ]; then
+  install -m 0755 "$F/cch-policy-rc-placeholder" /usr/sbin/policy-rc.d
+fi
 printf '\n\n[include]\n\tpath = /run/cch-guestd/gitconfig\n' >> /etc/gitconfig
 chmod 0644 /etc/gitconfig
 install -m 0644 "$F/cch-ssh-hostkeys.service" /etc/systemd/system/cch-ssh-hostkeys.service
@@ -91,7 +113,7 @@ install -o claude -g claude -m 0700 -d $H/.claude
 install -o claude -g claude -m 0644 "$F/openbox-rc.xml" $H/.config/openbox/rc.xml
 install -o claude -g claude -m 0644 "$F/openbox-autostart" $H/.config/openbox/autostart
 install -o claude -g claude -m 0644 "$F/bash_profile" $H/.bash_profile
-echo 'exec openbox-session' > $H/.xinitrc && chown claude:claude $H/.xinitrc
+echo 'exec /usr/local/bin/cch-x-session' > $H/.xinitrc && chown claude:claude $H/.xinitrc
 install -o claude -g claude -m 0644 "$F/claude-settings.json" $H/.claude/settings.json
 if [ -s /mnt/seed/authorized_keys ]; then
   install -o claude -g claude -m 0700 -d $H/.ssh
@@ -120,12 +142,12 @@ esac
 
 test -z "$(find $H -not -user claude -print -quit)"
 step system
-systemctl enable cch-guestd.service cch-ssh-hostkeys.service cch-netmode.service ssh.service
+systemctl enable cch-guestd.service cch-ssh-hostkeys.service cch-netmode.service cch-desktop-shutdown.service ssh.service
 systemctl set-default multi-user.target
 # hvc0 is the host's output-only console log: no login prompt there (and no vhangup eating markers).
 systemctl mask serial-getty@hvc0.service
 systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
-mkdir -p /mnt/share /mnt/cchclaude /mnt/cchbin
+mkdir -p /mnt/share /mnt/cchclaude /mnt/cchbin /mnt/cchapps /mnt/cchappmeta
 grep -q '^cchbin ' /etc/fstab || echo 'cchbin /mnt/cchbin virtiofs ro,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
 grep -q '^cchshare ' /etc/fstab || echo 'cchshare /mnt/share virtiofs rw,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab
 grep -q '^cchclaude ' /etc/fstab || echo 'cchclaude /mnt/cchclaude virtiofs ro,nofail,x-systemd.device-timeout=3 0 0' >> /etc/fstab

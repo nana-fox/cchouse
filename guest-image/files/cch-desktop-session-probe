@@ -1,0 +1,147 @@
+#!/usr/bin/python3 -I
+"""Use Secret Service directly so a locked collection cannot show a prompt."""
+
+import json
+import fcntl
+import os
+import secrets
+import stat
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+BUS = "org.freedesktop.secrets"
+SERVICE = "org.freedesktop.Secret.Service"
+INTERNAL = "org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface"
+ROOT = "/org/freedesktop/secrets"
+
+
+def keyring(connection):
+    def call(path, interface, method, signature, args):
+        return connection.call_sync(BUS, path, interface, method, GLib.Variant(signature, args),
+                                    None, Gio.DBusCallFlags.NONE, 1500, None).unpack()
+
+    _, session = call(ROOT, SERVICE, "OpenSession", "(sv)", ("plain", GLib.Variant("s", "")))
+    try:
+        collection = call(ROOT, SERVICE, "ReadAlias", "(s)", ("default",))[0]
+        store = Path(os.environ["HOME"]) / ".local/share/keyrings"
+        if store.is_symlink():
+            return False
+        master = session, b"", b"", "text/plain"
+        if collection == "/":
+            # Only the empty seed creates a collection, and the GNOME-specific
+            # method supplies the empty password without invoking a prompt.
+            if store.exists() and any(store.iterdir()):
+                return False
+            properties = {"org.freedesktop.Secret.Collection.Label": GLib.Variant("s", "Default")}
+            collection = call(ROOT, INTERNAL, "CreateWithMasterPassword",
+                              "(a{sv}(oayays))", (properties, master))[0]
+            if collection == "/":
+                return False
+            call(ROOT, SERVICE, "SetAlias", "(so)", ("default", collection))
+        locked = call(collection, "org.freedesktop.DBus.Properties", "Get",
+                      "(ss)", ("org.freedesktop.Secret.Collection", "Locked"))[0]
+        if locked:
+            call(ROOT, INTERNAL, "UnlockWithMasterPassword", "(o(oayays))", (collection, master))
+        material = list(store.glob("*.keyring"))
+        if not material or not all(
+            stat.S_ISREG((info := path.lstat()).st_mode)
+            and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
+            for path in material
+        ):
+            return False
+        nonce = secrets.token_hex(24)
+        secret = secrets.token_bytes(32)
+        properties = {
+            "org.freedesktop.Secret.Item.Label": GLib.Variant("s", "cchouse readiness probe"),
+            "org.freedesktop.Secret.Item.Attributes": GLib.Variant("a{ss}", {"cchouse-probe": nonce}),
+        }
+        item, prompt = call(collection, "org.freedesktop.Secret.Collection", "CreateItem",
+                            "(a{sv}(oayays)b)", (properties, (session, b"", secret, "application/octet-stream"), False))
+        if prompt != "/" or item == "/":
+            return False
+        try:
+            observed = call(item, "org.freedesktop.Secret.Item", "GetSecret", "(o)", (session,))[0]
+        finally:
+            if call(item, "org.freedesktop.Secret.Item", "Delete", "()", ())[0] != "/":
+                return False
+        return bytes(observed[2]) == secret
+    finally:
+        call(session, "org.freedesktop.Secret.Session", "Close", "()", ())
+
+
+def main():
+    if subprocess.check_output(
+        ["/usr/bin/xdg-mime", "query", "default", "x-scheme-handler/claude"],
+        timeout=2
+    ).strip() != b"cch-desktop.desktop":
+        return
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "cch-desktop"
+    token = (runtime / "session-token").read_text().strip()
+    lock = (runtime / "probe.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    address = f"unix:path={runtime.parent}/bus"
+    if os.environ["DBUS_SESSION_BUS_ADDRESS"] != address:
+        return
+    for _ in range(40):
+        if (runtime / "ready").is_file() and (runtime / "ime.sock").is_socket():
+            break
+        time.sleep(0.1)
+    else:
+        return
+    connection = Gio.DBusConnection.new_for_address_sync(
+        address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+        Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    if not Path("/usr/bin/gnome-keyring-daemon").is_file():
+        return
+    subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], timeout=2, check=True)
+    subprocess.run(["/usr/bin/systemctl", "--user", "start", "gnome-keyring-daemon.service"],
+                   timeout=3, check=True)
+    with socket.socket(socket.AF_UNIX) as ibus_socket:
+        ibus_socket.connect(str(runtime / "ibus.sock"))
+        raw = ibus_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        ibus, uid, _ = struct.unpack("3i", raw)
+        if uid != os.getuid():
+            return
+
+    def owner(name):
+        return connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)), None,
+            Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+
+    for name in ("org.freedesktop.portal.Desktop", "org.freedesktop.impl.portal.desktop.gtk"):
+        connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "StartServiceByName", GLib.Variant("(su)", (name, 0)), None,
+            Gio.DBusCallFlags.NONE, 1600, None)
+    try:
+        ready = keyring(connection)
+    except (GLib.Error, OSError, subprocess.SubprocessError):
+        ready = False
+    record = {
+        "token": token,
+        "keyring": ready,
+        "portal": owner("org.freedesktop.portal.Desktop"),
+        "gtk": owner("org.freedesktop.impl.portal.desktop.gtk"),
+        "secret": owner(BUS) if ready else 0,
+        "dbus": owner("org.freedesktop.DBus"),
+        "ibus": ibus,
+    }
+    fd, name = tempfile.mkstemp(dir=runtime, prefix=".session.")
+    try:
+        with os.fdopen(fd, "w") as file:
+            json.dump(record, file)
+        if (runtime / "session-token").read_text().strip() == token:
+            os.replace(name, runtime / "session.json")
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

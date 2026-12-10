@@ -28,3 +28,5 @@ ibus-gtk3
 gir1.2-ibus-1.0
 python3-gi
 dbus
+dbus-user-session
+xdg-utils
