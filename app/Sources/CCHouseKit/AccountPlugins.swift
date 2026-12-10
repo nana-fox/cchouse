@@ -8,6 +8,7 @@ import Foundation
 final class AccountPlugins {
     private weak var runtime: AccountRuntime?
     private let gate: NetGate
+    private let probeWindow: Duration
     let proxy: PluginLoopbackProxy
     private var settings: AccountPluginSettings.ReadResult = .missing
     private var peer: GuestPluginProtocol.Peer?
@@ -26,9 +27,10 @@ final class AccountPlugins {
     // Set before queuing any enabled item. A disconnect or guestd restart never erases it.
     private var mayHaveStarted = false
 
-    init(runtime: AccountRuntime, gate: NetGate) {
+    init(runtime: AccountRuntime, gate: NetGate, probeWindow: Duration = .seconds(6)) {
         self.runtime = runtime
         self.gate = gate
+        self.probeWindow = probeWindow
         let proxy = PluginLoopbackProxy { [weak runtime] complete in
             guard let vm = runtime?.vm else { complete(nil); return }
             Vsock.connect(vm, port: VsockPort.plugin) { result in
@@ -160,7 +162,7 @@ final class AccountPlugins {
         if generationBoot != next.bootID {
             generationBoot = next.bootID
             sent = 0
-            probeDeadline = .now.advanced(by: .seconds(6))
+            probeDeadline = .now.advanced(by: probeWindow)
         }
         if next.host || next.sweep == .unknown || next.sweep == .residual
             || probeDeadline.map({ .now >= $0 }) == true {
@@ -209,11 +211,13 @@ final class AccountPlugins {
     private func reconcile() async -> Duration? {
         guard canStart, let runtime else { return nil }
         let revision = commands.current
-        if peer?.host != true, probeDeadline.map({ .now < $0 }) == true, !startupBanned {
+        // The guest may finish probing while there are no enabled extensions to reconcile.
+        if peer?.host != true, !startupBanned {
             if let body = try? await runtime.guest.sendAsync(.ping, timeout: 1), commands.current == revision {
-                receivePing(body)
+                receivePing(body, scheduleReconcile: false)
             }
-            return .milliseconds(200)
+            guard commands.current == revision, canStart else { return nil }
+            if peer?.host != true, probeDeadline.map({ .now < $0 }) == true { return .milliseconds(200) }
         }
         do {
             let response = try await sync(stop: nil, empty: startupBanned, timeout: 10)

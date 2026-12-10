@@ -104,21 +104,107 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertTrue(noSync)
     }
 
-    func testGuestRestartCannotErasePreviousLaunchRiskForExport() async throws {
+    func testHotEnableAfterProbeExpiresRefreshesCapabilityBeforeSync() async throws {
+        _ = try await hotEnableAfterProbeExpires(supported: true)
+    }
+
+    func testHotEnableAfterProbeExpiresProjectsUnsupported() async throws {
+        let phase = try await hotEnableAfterProbeExpires(supported: false)
+        XCTAssertEqual(phase, .unsupported)
+    }
+
+    func testHotEnableProbeWithNewBootDoesNotSendSyncFromInvalidatedReconcile() async throws {
         let (guest, peer, guestFD) = try pluginGuest()
-        defer { guest.close(); close(guestFD) }
-        let rt = try pluginRuntime(guest: guest)
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest, probeWindow: .milliseconds(1))
         defer { try? FileManager.default.removeItem(at: rt.paths.root) }
-        let plugin = "hello-http"
+        _ = try await hotEnableHelloHTTP(in: rt, boot: String(repeating: "a", count: 32))
+        let ping = try await pluginRequest(from: peer)
+        guard ping["op"] as? String == "ping" else { return XCTFail("Expected ping, got \(ping["op"] ?? "no op")") }
+        try replyToPluginPing(ping, on: guest, boot: String(repeating: "b", count: 32), supported: true)
+        do {
+            let request = try await pluginRequest(from: peer, timeout: .milliseconds(300))
+            XCTFail("Invalidated reconcile sent \(request["op"] ?? "an unknown request")")
+        } catch PluginSocket.Failure.timeout {
+            XCTAssertEqual(rt.plugins.supportsGuest, true)
+        }
+    }
+
+    private func hotEnableAfterProbeExpires(supported: Bool) async throws -> PluginPhase {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest, probeWindow: .milliseconds(1))
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let boot = String(repeating: "a", count: 32)
+        let entry = try await hotEnableHelloHTTP(in: rt, boot: boot)
+        let first = try await pluginRequest(from: peer)
+        XCTAssertEqual(first["op"] as? String, "ping")
+        let sync: [String: Any]
+        if first["op"] as? String == "ping" {
+            try replyToPluginPing(first, on: guest, boot: boot, supported: supported)
+            sync = try await pluginRequest(from: peer)
+        } else {
+            sync = first
+        }
+        XCTAssertEqual(sync["op"] as? String, "plugin_sync")
+        XCTAssertEqual((sync["plugins"] as? [[String: Any]])?.map { $0["id"] as? String },
+                       supported ? ["hello-http"] : [])
+        return rt.plugins.projection(entry).phase
+    }
+
+    private func hotEnableHelloHTTP(in rt: AccountRuntime, boot: String) async throws -> PluginLibrary.Entry {
+        let entry = try installHelloHTTP(in: rt)
+        let share = try PluginArtifactStore.prepareShare(in: rt.paths)
+        let vm = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, pluginShare: share, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        reportPluginPing(rt, vm: vm, boot: boot, supported: false, sweep: "sweeping")
+        XCTAssertEqual(rt.vmState, .running)
+        XCTAssertFalse(rt.plugins.projection(entry).enabled)
+        XCTAssertNil(rt.plugins.supportsGuest)
+        try await Task.sleep(for: .milliseconds(1))
+        var settings = AccountPluginSettings()
+        settings.plugins[entry.id] = .init(enabled: true)
+        try settings.write(rt.id, in: rt.paths)
+        rt.plugins.configurationChanged()
+        return entry
+    }
+
+    private func pluginRequest(from peer: PluginSocket, timeout: Duration = .seconds(2)) async throws -> [String: Any] {
+        let line = try await Task.detached {
+            try PluginSocketReader(peer).line(limit: 4096, by: .now.advanced(by: timeout), exact: true)
+        }.value
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+    }
+
+    private func replyToPluginPing(_ request: [String: Any], on guest: GuestChannel, boot: String, supported: Bool) throws {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "id": try XCTUnwrap(request["id"]), "ok": true, "guestd_boot_id": boot,
+            "plugin_sync_generation": 0, "plugin_sweep_state": supported ? "clean" : "sweeping",
+            "capabilities": supported ? ["plugin_host"] : []
+        ])
+        guest.handle(data)
+    }
+
+    private func installHelloHTTP(in rt: AccountRuntime) throws -> PluginLibrary.Entry {
         let digest = String(repeating: "a", count: 64)
         let manifest = try PluginManifest.decode(Data(#"""
         {"schema":0,"id":"hello-http","name":"Hello HTTP","version":"0.1.0","arch":"linux-arm64",
          "entry":"bin/hello-http","health":{"path":"/healthz"},"capabilities":["http"],
          "http":{"methods":["GET"],"path_prefixes":["/v1/"],"response_types":["text/plain"]}}
         """#.utf8))
+        let entry = PluginLibrary.Entry(manifest: manifest, sha256: digest, treeSHA256: digest, source: .local, now: Date())
         var library = PluginLibrary()
-        library.plugins.append(.init(manifest: manifest, sha256: digest, treeSHA256: digest, source: .local, now: Date()))
+        library.plugins.append(entry)
         rt.store.pluginLibrary = library
+        return entry
+    }
+
+    func testGuestRestartCannotErasePreviousLaunchRiskForExport() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { try? FileManager.default.removeItem(at: rt.paths.root) }
+        let plugin = try installHelloHTTP(in: rt).id
         var settings = AccountPluginSettings()
         settings.plugins[plugin] = .init(enabled: true)
         try settings.write(rt.id, in: rt.paths)
@@ -164,7 +250,7 @@ final class GuestChannelAdmissionTests: XCTestCase {
         return (GuestChannel(writer: SerialFDWriter(fd: fds[0], generation: 1)), try PluginSocket(fds[1]), fds[0])
     }
 
-    private func pluginRuntime(guest: GuestChannel? = nil) throws -> AccountRuntime {
+    private func pluginRuntime(guest: GuestChannel? = nil, probeWindow: Duration? = nil) throws -> AccountRuntime {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-plugin-control-\(UUID())")
         let store = AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
         try store.prepareDirectories()
@@ -174,7 +260,10 @@ final class GuestChannelAdmissionTests: XCTestCase {
                                    proxy: .init(mode: "single", proto: "socks5", endpointLabel: "hello-http",
                                                 keychainRef: AccountConfig.keychainRef(for: id)), machineIdB64: "AAAA")
         try FileManager.default.createDirectory(at: store.paths.accountDir(id), withIntermediateDirectories: false)
-        return AccountRuntime(config: try store.save(config), store: store, guest: guest)
+        let gate = NetGate()
+        let runtime = AccountRuntime(config: try store.save(config), store: store, netGate: gate, guest: guest)
+        if let probeWindow { runtime.plugins = AccountPlugins(runtime: runtime, gate: gate, probeWindow: probeWindow) }
+        return runtime
     }
 
     private func reportPluginPing(_ runtime: AccountRuntime, vm: UUID, boot: String, supported: Bool, sweep: String) {
