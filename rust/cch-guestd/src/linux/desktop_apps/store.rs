@@ -192,9 +192,9 @@ pub(super) fn transaction_active() -> io::Result<bool> {
     }
 }
 
-pub(super) fn settle_old_jobs() -> io::Result<()> {
+pub(super) fn settle_old_jobs() -> io::Result<Option<Job>> {
     if transaction_active()? {
-        return Ok(());
+        return Ok(None);
     }
     let root = jobs()?;
     for item in fs::read_dir(&root)? {
@@ -206,26 +206,9 @@ pub(super) fn settle_old_jobs() -> io::Result<()> {
         if matches!(job.state, JobState::Succeeded | JobState::Failed) && !job.dirty {
             continue;
         }
-        if matches!(
-            job.state,
-            JobState::Running | JobState::Unknown | JobState::Accepted
-        ) {
-            // systemd-run and the Python worker can outlive guestd, including
-            // the interval before the worker takes its transaction lock.
-            let unit = format!("cch-desktop-package-{id}.service");
-            let active = Command::new("/usr/bin/systemctl")
-                .env_clear()
-                .args(["show", "--property=ActiveState", "--value", &unit])
-                .stderr(Stdio::null())
-                .output()?;
-            if active.status.success()
-                && matches!(
-                    active.stdout.as_slice(),
-                    b"activating\n" | b"active\n" | b"deactivating\n" | b"reloading\n"
-                )
-            {
-                continue;
-            }
+        // The worker can outlive guestd, even before taking the native lock.
+        if unit_active(id)? {
+            return Ok(None);
         }
         match publish(&mut job) {
             Ok(()) => {
@@ -234,6 +217,9 @@ pub(super) fn settle_old_jobs() -> io::Result<()> {
             }
             Err(_) => {
                 job.dirty = root.join(format!("{id}.writing")).exists();
+                if job.dirty {
+                    return Ok(Some(job));
+                }
                 job.code = Some("package_failed".into());
                 job.state = JobState::Failed;
             }
@@ -243,7 +229,72 @@ pub(super) fn settle_old_jobs() -> io::Result<()> {
             discard_stage(&job);
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn unit_active(id: &str) -> io::Result<bool> {
+    let active = Command::new("/usr/bin/timeout")
+        .env_clear()
+        .args([
+            "2",
+            "/usr/bin/systemctl",
+            "show",
+            "--property=ActiveState",
+            "--value",
+            &unit_name(id),
+        ])
+        .stderr(Stdio::null())
+        .output()?;
+    if active.status.code() == Some(124) {
+        return Err(invalid());
+    }
+    Ok(active.status.success()
+        && matches!(
+            active.stdout.as_slice(),
+            b"activating\n" | b"active\n" | b"deactivating\n" | b"reloading\n"
+        ))
+}
+
+fn unit_name(id: &str) -> String {
+    format!("cch-desktop-package-{id}.service")
+}
+
+pub(super) fn recovery_identities(job: &Job) -> io::Result<BTreeSet<Identity>> {
+    let mut identities = job
+        .old
+        .as_ref()
+        .map(|old| old.identities.clone())
+        .unwrap_or_default();
+    let list = Command::new("/usr/bin/dpkg-query")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .args(["-L", APP])
+        .stderr(Stdio::null())
+        .output()?;
+    if list.status.code() == Some(1) {
+        return Ok(identities);
+    }
+    if !list.status.success() {
+        return Err(invalid());
+    }
+    for path in std::str::from_utf8(&list.stdout)
+        .map_err(|_| invalid())?
+        .lines()
+    {
+        if !path.starts_with('/') {
+            return Err(invalid());
+        }
+        let path = Path::new(if path == ENTRY { REAL_ENTRY } else { path });
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o111 != 0 {
+            identities.insert(metadata.into());
+        }
+    }
+    Ok(identities)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -296,7 +347,7 @@ pub(super) fn dpkg() -> io::Result<Option<String>> {
         ["ii ", "arm64", version] if version_parts(version).is_some() => {
             Ok(Some((*version).into()))
         }
-        ["rc " | "un ", "arm64" | "all", _] => Ok(None),
+        ["rc " | "rn " | "pn " | "un ", "arm64" | "all", _] => Ok(None),
         _ => Err(invalid()),
     }
 }
@@ -392,48 +443,54 @@ pub(super) fn execute(
     job.dirty = true;
     job.persist()?;
     write(&root.join(format!("{}.plan", job.job_id)), &plan)?;
-    let unit = format!("cch-desktop-package-{}.service", job.job_id);
     let start = Instant::now();
-    let run = |remaining: u64| {
-        Command::new("/usr/bin/systemd-run")
-            .env_clear()
-            .args([
-                "--system",
-                "--unit",
-                &unit,
-                "--wait",
-                "--collect",
-                "--quiet",
-                "--service-type=exec",
-                &format!("--property=RuntimeMaxSec={remaining}s"),
-                "--property=TimeoutStopSec=3s",
-                "--property=UMask=0077",
-                "--property=StandardOutput=null",
-                "--property=StandardError=null",
-                PACKAGE,
-                "--job",
-                &job.job_id,
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::null())
-            .status()
-    };
-    let mut status = run(540)?;
-    if !status.success()
+    let mut status = run_worker(&job.job_id, 540, false)?;
+    if !status
         && root.join(format!("{}.writing", job.job_id)).exists()
         && start.elapsed() < Duration::from_secs(240)
     {
-        // A preflight failure cannot start a second transaction. An admitted
-        // transaction can retry its exact plan and original assertions once.
-        let remaining = 540 - start.elapsed().as_secs();
-        status = run(remaining)?;
+        status = run_worker(&job.job_id, 540 - start.elapsed().as_secs(), true)?;
     }
-    if !status.success() {
+    if !status {
         job.dirty = root.join(format!("{}.writing", job.job_id)).exists();
         return Err(invalid());
     }
     publish(job)
+}
+
+pub(super) fn recover(job: &mut Job) -> io::Result<()> {
+    if !run_worker(&job.job_id, 540, true)? {
+        return Err(invalid());
+    }
+    publish(job)
+}
+
+fn run_worker(id: &str, remaining: u64, recovering: bool) -> io::Result<bool> {
+    let unit = unit_name(id);
+    Command::new("/usr/bin/systemd-run")
+        .env_clear()
+        .args([
+            "--system",
+            "--unit",
+            &unit,
+            "--wait",
+            "--collect",
+            "--quiet",
+            "--service-type=exec",
+            &format!("--property=RuntimeMaxSec={remaining}s"),
+            "--property=TimeoutStopSec=3s",
+            "--property=UMask=0077",
+            "--property=StandardOutput=null",
+            "--property=StandardError=null",
+            PACKAGE,
+            if recovering { "--recover" } else { "--job" },
+            id,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .map(|status| status.success())
 }
 
 #[derive(Deserialize)]

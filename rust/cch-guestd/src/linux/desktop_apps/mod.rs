@@ -7,6 +7,7 @@ mod window;
 mod wire;
 
 pub(super) use session::maintenance;
+pub(super) const MAX_FRAME: usize = wire::MAX_FRAME;
 
 use std::{
     cmp::Ordering,
@@ -14,13 +15,16 @@ use std::{
     fs, io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::linux::{plugins::Supervisor, state::boot_id, user::GuestUser};
 use wire::{APP, Event, Kind, Operation, Purpose, Request};
@@ -28,6 +32,8 @@ use wire::{APP, Event, Kind, Operation, Purpose, Request};
 const STALE: &str = "stale_generation";
 const DENIED: &str = "not_allowed";
 const UNVERIFIED: &str = "stop_unverified";
+const OAUTH_CAPABILITY: u8 = 1;
+const APPS_CAPABILITY: u8 = 2;
 
 pub(super) struct Runtime {
     user: Arc<GuestUser>,
@@ -36,6 +42,8 @@ pub(super) struct Runtime {
     services: Arc<Supervisor>,
     inner: Mutex<Inner>,
     events: broadcast::Sender<(String, Value)>,
+    event_owner: watch::Sender<Option<String>>,
+    capabilities: AtomicU8,
 }
 
 #[derive(Default)]
@@ -47,6 +55,7 @@ struct Inner {
     lease: Option<Lease>,
     released: Option<String>,
     active_job: Option<String>,
+    reconciling: bool,
     instance: Option<Instance>,
     instance_unverified: bool,
     last_stopped: Option<String>,
@@ -87,7 +96,7 @@ struct OAuth {
     callback: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Instance {
     id: String,
@@ -99,6 +108,41 @@ struct Instance {
     stopping: bool,
     #[serde(skip)]
     stop_unverified: bool,
+}
+
+struct PlatformProbe {
+    token: Option<String>,
+    session: &'static str,
+    resource: &'static str,
+    device: &'static str,
+    base_ready: bool,
+    package: PackageProbe,
+    at: Instant,
+    job: Option<String>,
+}
+
+struct PackageProbe {
+    state: &'static str,
+    installed: Option<store::Installed>,
+}
+
+impl PackageProbe {
+    fn read() -> Self {
+        let (state, installed) = match store::installed() {
+            Ok(Some(record)) => ("installed", Some(record)),
+            Ok(None) => ("absent", None),
+            Err(_) if store::unsettled().unwrap_or(false) => ("incomplete", None),
+            Err(_) => ("unknown", None),
+        };
+        Self { state, installed }
+    }
+
+    fn identities(&self) -> BTreeSet<process::Identity> {
+        self.installed
+            .as_ref()
+            .map(|record| record.identities.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Instance {
@@ -137,27 +181,46 @@ enum Proof {
 pub(super) struct Connection {
     runtime: Arc<Runtime>,
     token: String,
+    live: Arc<AtomicBool>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.runtime.inner.lock()
-            && inner
-                .link
-                .as_ref()
-                .is_some_and(|link| link.token == self.token)
-        {
-            self.runtime.close_policy(&mut inner);
-            inner.link = None;
-        }
+        self.disconnect();
     }
 }
 
 impl Connection {
+    pub fn disconnect(&self) {
+        if !self.live.swap(false, AtomicOrdering::AcqRel) {
+            return;
+        }
+        self.runtime.event_owner.send_if_modified(|owner| {
+            if owner.as_deref() != Some(&self.token) {
+                return false;
+            }
+            *owner = None;
+            true
+        });
+        let runtime = Arc::clone(&self.runtime);
+        let token = self.token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if let Ok(mut inner) = runtime.inner.lock()
+                    && inner.link.as_ref().is_some_and(|link| link.token == token)
+                {
+                    runtime.close_policy(&mut inner);
+                    inner.link = None;
+                }
+            });
+        }
+    }
+
     pub fn new(runtime: Arc<Runtime>) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             runtime,
             token: boot_id()?,
+            live: Arc::new(AtomicBool::new(true)),
         }))
     }
 
@@ -167,12 +230,7 @@ impl Connection {
 
     pub fn matches(&self, event_token: &str) -> bool {
         self.token == event_token
-            && self.runtime.inner.lock().is_ok_and(|inner| {
-                inner
-                    .link
-                    .as_ref()
-                    .is_some_and(|link| link.token == event_token)
-            })
+            && self.runtime.event_owner.borrow().as_deref() == Some(event_token)
     }
 
     pub async fn request(
@@ -181,23 +239,21 @@ impl Connection {
         bytes: &[u8],
         policy: bool,
     ) -> (Value, Option<Work>) {
-        let connection = Arc::clone(self);
+        let runtime = Arc::clone(&self.runtime);
+        let live = Arc::clone(&self.live);
+        let token = self.token.clone();
         let id = id.to_owned();
         let request = wire::parse(bytes);
         tokio::task::spawn_blocking(move || {
-            let result =
-                request.and_then(|request| connection.runtime.respond(&connection.token, request));
+            let result = request.and_then(|request| runtime.respond(&token, &live, request));
             match result {
                 Ok((reply, work)) => (reply, work.map(Work)),
                 Err(code) => {
                     if policy
-                        && let Ok(mut inner) = connection.runtime.inner.lock()
-                        && inner
-                            .link
-                            .as_ref()
-                            .is_some_and(|link| link.token == connection.token)
+                        && let Ok(mut inner) = runtime.inner.lock()
+                        && inner.link.as_ref().is_some_and(|link| link.token == token)
                     {
-                        connection.runtime.close_policy(&mut inner);
+                        runtime.close_policy(&mut inner);
                     }
                     let id = if wire::request_id(&id) {
                         id.as_str()
@@ -240,6 +296,10 @@ enum Deferred {
 }
 
 impl Runtime {
+    #[cfg(test)]
+    pub(crate) fn test_lock(&self) -> impl Drop + '_ {
+        self.inner.lock().unwrap()
+    }
     pub fn new(
         user: Arc<GuestUser>,
         boot: String,
@@ -253,11 +313,30 @@ impl Runtime {
             maintenance,
             services,
             events,
+            event_owner: watch::channel(None).0,
+            capabilities: AtomicU8::new(0),
             inner: Mutex::new(Inner::default()),
         });
+        if Path::new(session::SEED).is_file() {
+            let worker = Arc::clone(&runtime);
+            tokio::spawn(async move {
+                loop {
+                    let active = Arc::clone(&worker);
+                    let attempted =
+                        tokio::task::spawn_blocking(move || active.reconcile_packages())
+                            .await
+                            .unwrap_or(false);
+                    tokio::time::sleep(Duration::from_secs(if attempted { 30 } else { 2 })).await;
+                }
+            });
+        }
         if !maintenance {
             if Path::new(session::SEED).is_file() {
-                let _ = local::listen(&runtime);
+                if local::listen(&runtime).is_ok() {
+                    runtime
+                        .capabilities
+                        .store(OAUTH_CAPABILITY, AtomicOrdering::Release);
+                }
                 let mut inner = runtime.inner.lock().expect("new desktop state");
                 match store::read::<Instance>(&instance_record()) {
                     Ok(Some(instance))
@@ -278,14 +357,16 @@ impl Runtime {
             let runtime = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(artifact::mount_share).await;
+                let mut probe = None;
                 loop {
                     let active = Arc::clone(&runtime);
-                    if tokio::task::spawn_blocking(move || active.tick())
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    let result = tokio::task::spawn_blocking(move || {
+                        active.tick(&mut probe);
+                        probe
+                    })
+                    .await;
+                    let Ok(next) = result else { break };
+                    probe = next;
                     tokio::time::sleep(Duration::from_millis(350)).await;
                 }
             });
@@ -298,13 +379,12 @@ impl Runtime {
             return;
         };
         caps.push(json!("desktop_control_v1"));
-        if let Ok(inner) = self.inner.try_lock() {
-            if inner.local_available {
-                caps.push(json!("desktop_oauth_v1"));
-            }
-            if self.admissible(&inner) {
-                caps.push(json!("desktop_apps_v1"));
-            }
+        let available = self.capabilities.load(AtomicOrdering::Acquire);
+        if available & OAUTH_CAPABILITY != 0 {
+            caps.push(json!("desktop_oauth_v1"));
+        }
+        if available & APPS_CAPABILITY != 0 {
+            caps.push(json!("desktop_apps_v1"));
         }
     }
 
@@ -346,21 +426,21 @@ impl Runtime {
     }
 
     fn refresh(&self, inner: &mut Inner) -> &'static str {
+        let token = session::token(&self.user).ok();
+        let readiness = self.session_state(token.is_some());
+        self.apply_session(inner, token);
+        readiness
+    }
+
+    fn session_state(&self, has_token: bool) -> &'static str {
         if self.maintenance || !Path::new(session::SEED).is_file() {
             return "legacy";
         }
         let ready = session::ready(&self.user).ok();
-        let token = session::token(&self.user).ok();
-        if inner.session != token {
-            self.close_policy(inner);
-            inner.generation = inner.generation.saturating_add(1).min(wire::MAX_SERIAL);
-            inner.session = token;
-            inner.last_focus = None;
-        }
         match ready {
             Some(ready) if ready.keyring => "ready",
             Some(_) => "keyring_unavailable",
-            None if inner.session.is_some() && session::base_ready(&self.user).is_ok() => {
+            None if has_token && session::base_ready(&self.user).is_ok() => {
                 if Path::new("/usr/bin/gnome-keyring-daemon").exists() {
                     "keyring_unavailable"
                 } else {
@@ -368,6 +448,15 @@ impl Runtime {
                 }
             }
             None => "starting",
+        }
+    }
+
+    fn apply_session(&self, inner: &mut Inner, token: Option<String>) {
+        if inner.session != token {
+            self.close_policy(inner);
+            inner.generation = inner.generation.saturating_add(1).min(wire::MAX_SERIAL);
+            inner.session = token;
+            inner.last_focus = None;
         }
     }
 
@@ -388,10 +477,6 @@ impl Runtime {
         } else {
             "unverified"
         }
-    }
-
-    fn admissible(&self, inner: &Inner) -> bool {
-        self.prerequisites(inner).is_ok()
     }
 
     fn prerequisites(&self, inner: &Inner) -> Result<(), &'static str> {
@@ -425,18 +510,29 @@ impl Runtime {
         let Some(instance) = &mut inner.instance else {
             return Ok(BTreeSet::new());
         };
+        let before = instance.clone();
+        let pids = self.scan_instance(instance, records)?;
+        if *instance != before {
+            instance.persist()?;
+        }
+        Ok(pids)
+    }
+
+    fn scan_instance(
+        &self,
+        instance: &mut Instance,
+        records: &BTreeSet<process::Identity>,
+    ) -> io::Result<BTreeSet<i32>> {
         let parent = process::slice(self.user.uid());
         let processes = process::scan(records)?;
-        let mut modified = false;
         for task in &processes {
             if instance.tracks(&task.group) {
-                modified |= instance.spawned.insert(task.pid, task.start) != Some(task.start);
+                instance.spawned.insert(task.pid, task.start);
             } else if instance.spawned.get(&task.pid) == Some(&task.start)
                 && task.group == parent.join(format!("app-com.anthropic.Claude-{}.scope", task.pid))
             {
                 let stamp = process::group_identity(&task.group)?;
                 instance.groups.insert(task.group.clone(), Some(stamp));
-                modified = true;
             }
         }
         let mut pids = BTreeSet::new();
@@ -466,43 +562,50 @@ impl Runtime {
                 return Err(store::invalid());
             }
         }
-        if instance.spawned != lineage {
-            instance.spawned = lineage;
-            modified = true;
-        }
-        if modified {
-            instance.persist()?;
-        }
+        instance.spawned = lineage;
         Ok(pids)
     }
 
     fn snapshot(&self, inner: &mut Inner) -> (Value, window::Snapshot) {
         let session = self.refresh(inner);
         let resource = session::resource(&self.user);
-        let package = store::installed();
-        let records = package
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(|record| record.identities.clone())
+        let device = self.device();
+        let package = PackageProbe::read();
+        let pids = self.pids(inner, &package.identities());
+        let window = self
+            .sample_window(inner.session.is_some(), &pids)
             .unwrap_or_default();
-        let pids = self.pids(inner, &records);
-        let window = if inner.session.is_some() {
-            pids.as_ref()
-                .ok()
-                .and_then(|pids| window::sample(&self.user, pids).ok())
-                .unwrap_or_default()
+        (
+            Self::projection(inner, session, resource, device, &package, &pids, &window),
+            window,
+        )
+    }
+
+    fn sample_window(
+        &self,
+        has_token: bool,
+        pids: &io::Result<BTreeSet<i32>>,
+    ) -> Option<window::Snapshot> {
+        if !has_token {
+            return None;
+        }
+        let pids = pids.as_ref().ok()?;
+        window::sample(&self.user, pids).ok()
+    }
+
+    fn projection(
+        inner: &Inner,
+        session: &'static str,
+        resource: &'static str,
+        device: &'static str,
+        package: &PackageProbe,
+        pids: &io::Result<BTreeSet<i32>>,
+        window: &window::Snapshot,
+    ) -> Value {
+        let install_state = if inner.active_job.is_some() {
+            "incomplete"
         } else {
-            window::Snapshot::default()
-        };
-        let install_state = match &package {
-            _ if inner.active_job.is_some() => "incomplete",
-            Ok(Some(_)) => "installed",
-            Ok(None) => "absent",
-            Err(_) if inner.active_job.is_some() || store::unsettled().unwrap_or(false) => {
-                "incomplete"
-            }
-            Err(_) => "unknown",
+            package.state
         };
         let run_state = match (&inner.instance, &pids) {
             _ if inner.instance_unverified => "unknown",
@@ -516,7 +619,7 @@ impl Runtime {
         let mut entry = json!({"app_id":APP, "install_state":install_state, "run_state":run_state,
                                "has_window":window.has_window});
         if install_state == "installed"
-            && let Ok(Some(record)) = package
+            && let Some(record) = &package.installed
         {
             entry["app_version"] = json!(record.version);
             entry["manifest_sha256"] = json!(record.manifest_sha256);
@@ -527,22 +630,110 @@ impl Runtime {
                 entry["code"] = json!(UNVERIFIED);
             }
         }
-        (
-            json!({"policy_generation":inner.policy.generation, "device":self.device(),
-                "session":session, "resource":resource, "entries":[entry]}),
-            window,
-        )
+        json!({"policy_generation":inner.policy.generation, "device":device,
+            "session":session, "resource":resource, "entries":[entry]})
     }
 
-    fn tick(self: &Arc<Self>) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
+    fn tick(self: &Arc<Self>, cached: &mut Option<PlatformProbe>) {
+        let (original, job, generation, original_focus, tracking) = {
+            let Ok(inner) = self.inner.lock() else { return };
+            (
+                inner.instance.clone(),
+                inner.active_job.clone(),
+                inner.generation,
+                inner.last_focus.clone(),
+                inner.link.is_some() || inner.instance.is_some(),
+            )
         };
-        if inner.link.is_none() && inner.instance.is_none() {
-            self.refresh(&mut inner);
+        let token = session::token(&self.user).ok();
+        // Package state and the underlying device/resource checks change much
+        // less often than the EWMH focus. Never sample either with inner held.
+        if cached.as_ref().is_none_or(|probe| {
+            probe.at.elapsed() >= Duration::from_secs(2) || probe.token != token || probe.job != job
+        }) {
+            let device = self.device();
+            let resource = session::resource(&self.user);
+            *cached = Some(PlatformProbe {
+                session: self.session_state(token.is_some()),
+                base_ready: token.is_some()
+                    && device == "ready"
+                    && resource == "ready"
+                    && session::base_ready(&self.user).is_ok()
+                    && session::shutdown_ready()
+                    && self.services.desktop_isolation()
+                    && window::sample(&self.user, &BTreeSet::new()).is_ok(),
+                token: token.clone(),
+                resource,
+                device,
+                package: PackageProbe::read(),
+                at: Instant::now(),
+                job: job.clone(),
+            });
+        }
+        let probe = cached.as_ref().expect("platform sampled");
+        let mut observed = original.clone();
+        let mut pids = observed.as_mut().map_or_else(
+            || Ok(BTreeSet::new()),
+            |instance| self.scan_instance(instance, &probe.package.identities()),
+        );
+        let window = if tracking {
+            self.sample_window(token.is_some(), &pids)
+        } else {
+            None
+        };
+        let stopped = pids.as_ref().is_ok_and(BTreeSet::is_empty)
+            && observed.as_ref().is_some_and(|instance| {
+                !instance.stopping
+                    && instance.spawned.is_empty()
+                    && instance
+                        .groups
+                        .keys()
+                        .all(|group| process::populated(group).is_ok_and(|value| !value))
+            });
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return,
+        };
+        // A request may have installed a new instance, started a package job
+        // or already noticed a new session while the probes were in flight.
+        if inner.instance != original || inner.active_job != job || inner.generation != generation {
             return;
         }
-        let (snapshot, window) = self.snapshot(&mut inner);
+        let current_focus = inner.last_focus == original_focus;
+        self.apply_session(&mut inner, token);
+        let mut capabilities = 0;
+        if inner.local_available {
+            capabilities |= OAUTH_CAPABILITY;
+            if !inner.shutdown && probe.base_ready {
+                capabilities |= APPS_CAPABILITY;
+            }
+        }
+        self.capabilities
+            .store(capabilities, AtomicOrdering::Release);
+        if inner.link.is_none() && inner.instance.is_none() {
+            return;
+        }
+        if pids.is_ok()
+            && observed != original
+            && let Some(instance) = observed
+        {
+            // Persist only new lineage, before using it as authority to
+            // signal or accept an instance on a subsequent request.
+            match instance.persist() {
+                Ok(()) => inner.instance = Some(instance),
+                Err(error) => pids = Err(error),
+            }
+        }
+        let window = window.unwrap_or_default();
+        let snapshot = Self::projection(
+            &inner,
+            probe.session,
+            probe.resource,
+            probe.device,
+            &probe.package,
+            &pids,
+            &window,
+        );
         if let Some(instance) = &mut inner.instance
             && !instance.stopping
             && (snapshot["resource"] != "ready" || snapshot["entries"][0]["run_state"] == "unknown")
@@ -560,14 +751,15 @@ impl Runtime {
             self.emit(&inner, Event::State, snapshot.clone());
             inner.last_state = Some(snapshot);
         }
-        if inner.last_focus.as_ref() != Some(&focus) {
+        if current_focus && inner.last_focus.as_ref() != Some(&focus) {
             self.emit(&inner, Event::Focus, json!({"focus":focus}));
             inner.last_focus = Some(focus);
         }
         if let Some(until) = inner.callback_pending {
             if until <= Instant::now() {
                 inner.callback_pending = None;
-            } else if window.active_app()
+            } else if current_focus
+                && window.active_app()
                 && let Some(instance) = &inner.instance
             {
                 self.emit(
@@ -578,15 +770,10 @@ impl Runtime {
                 inner.callback_pending = None;
             }
         }
-        let stopped = inner.instance.as_ref().is_some_and(|instance| {
-            !instance.stopping
-                && instance
-                    .groups
-                    .keys()
-                    .all(|group| process::populated(group).is_ok_and(|value| !value))
-                && process::lineage(&instance.spawned).is_ok_and(|pids| pids.is_empty())
-        });
-        if stopped && let Some(instance) = inner.instance.take() {
+        if stopped
+            && pids.is_ok()
+            && let Some(instance) = inner.instance.take()
+        {
             inner.last_stopped = Some(instance.id);
             inner.oauth = None;
             let _ = fs::remove_file(instance_record());
@@ -596,6 +783,9 @@ impl Runtime {
     fn proof(&self, inner: &Inner, except_job: Option<&str>) -> Proof {
         if inner.instance_unverified {
             return Proof::Unknown;
+        }
+        if inner.reconciling {
+            return Proof::Busy;
         }
         if inner
             .active_job
@@ -641,14 +831,15 @@ impl Runtime {
     fn respond(
         self: &Arc<Self>,
         token: &str,
+        live: &AtomicBool,
         request: Request,
     ) -> Result<(Value, Option<Deferred>), &'static str> {
         if request.guestd_boot_id != self.boot {
             return Err(STALE);
         }
         let mut inner = self.inner.lock().map_err(|_| "unsupported")?;
-        if inner.active_job.is_none() {
-            let _ = store::settle_old_jobs();
+        if !live.load(AtomicOrdering::Acquire) {
+            return Err(STALE);
         }
         self.refresh(&mut inner);
         let generation = inner
@@ -672,6 +863,10 @@ impl Runtime {
                 token: token.into(),
                 client: request.client_session_id,
                 events: events.clone(),
+            });
+            self.event_owner.send_if_modified(|owner| {
+                *owner = live.load(AtomicOrdering::Acquire).then(|| token.to_owned());
+                true
             });
             json!({"events":events})
         } else {
@@ -841,10 +1036,19 @@ impl Runtime {
                         last_clear: false,
                     });
                     let until = Instant::now() + Duration::from_secs(9);
-                    while inner.active_job.is_some() && Instant::now() < until {
+                    while (inner.active_job.is_some() || inner.reconciling)
+                        && Instant::now() < until
+                    {
                         drop(inner);
                         std::thread::sleep(Duration::from_millis(50));
                         inner = self.inner.lock().map_err(|_| UNVERIFIED)?;
+                    }
+                    let current_generation = inner.session.as_ref().map_or(0, |_| inner.generation);
+                    if !live.load(AtomicOrdering::Acquire)
+                        || inner.link.as_ref().is_none_or(|link| link.token != token)
+                        || current_generation != generation
+                    {
+                        return Err(STALE);
                     }
                     let lease = matching_lease(&inner, token, &lease_id, generation)?;
                     let proof = self.proof(&inner, None);
@@ -976,6 +1180,10 @@ impl Runtime {
             return Err(STALE);
         }
         if !inner.policy.allow_launch
+            || inner
+                .link
+                .as_ref()
+                .is_none_or(|link| self.event_owner.borrow().as_deref() != Some(&link.token))
             || inner.lease.is_some()
             || inner.active_job.is_some()
             || inner
@@ -1222,7 +1430,7 @@ impl Runtime {
                     return Err(UNVERIFIED);
                 }
                 if let Some(target) = &job.target {
-                    if inner.link.as_ref().is_none_or(|link| link.token != owner) {
+                    if self.event_owner.borrow().as_deref() != Some(owner) {
                         return Err(STALE);
                     }
                     self.check_install(&inner, policy, target)?;
@@ -1282,6 +1490,73 @@ impl Runtime {
                 self.emit(&inner, Event::Job, json!({"job":job.projection()}));
             }
         }
+    }
+
+    fn reconcile_packages(&self) -> bool {
+        if !store::unsettled().unwrap_or(false) {
+            return false;
+        }
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return false;
+            };
+            if inner.active_job.is_some()
+                || inner.reconciling
+                || inner.shutdown
+                || inner
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.purpose == Purpose::Backup)
+            {
+                return false;
+            }
+            inner.reconciling = true;
+        }
+        let candidate = store::settle_old_jobs();
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        inner.reconciling = false;
+        let Ok(Some(mut job)) = candidate else {
+            return false;
+        };
+        if inner.instance.is_some()
+            || inner.instance_unverified
+            || inner.shutdown
+            || inner
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.purpose == Purpose::Backup)
+        {
+            return false;
+        }
+        inner.active_job = Some(job.job_id.clone());
+        drop(inner);
+
+        let admitted = store::recovery_identities(&job)
+            .and_then(|identities| process::scan(&identities))
+            .is_ok_and(|found| found.is_empty());
+        if admitted {
+            job.state = store::JobState::Running;
+            job.code = None;
+            let result = job.persist().and_then(|()| store::recover(&mut job));
+            job.state = if result.is_ok() {
+                store::JobState::Succeeded
+            } else {
+                store::JobState::Failed
+            };
+            job.code = result.err().map(|_| "package_failed".into());
+            if job.persist().is_ok() {
+                store::discard_stage(&job);
+            }
+            if !job.dirty && job.target.is_some() && !self.maintenance {
+                session::probe_dependencies(&self.user);
+            }
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.active_job = None;
+        }
+        admitted
     }
 }
 
@@ -1374,6 +1649,25 @@ mod tests {
             assert_eq!(compare(pair[0], pair[1]), Some(Ordering::Less));
         }
         assert!(revoked_version(&["01:02.0-01".into()], "1:2.0-1"));
+    }
+
+    #[tokio::test]
+    async fn ping_keeps_desktop_capabilities_during_state_contention() {
+        let (boot, _, _) = connection_ids();
+        let runtime = Runtime::new(
+            Arc::new(GuestUser::current(PathBuf::from("/nonexistent"))),
+            boot.clone(),
+            true,
+            Arc::new(Supervisor::new(boot, None)),
+        );
+        runtime
+            .capabilities
+            .store(OAUTH_CAPABILITY | APPS_CAPABILITY, AtomicOrdering::Release);
+        let expected = json!(["desktop_control_v1", "desktop_oauth_v1", "desktop_apps_v1"]);
+        let _busy = runtime.inner.lock().unwrap();
+        let mut response = json!({"capabilities":[]});
+        runtime.ping(&mut response);
+        assert_eq!(response["capabilities"], expected);
     }
 
     #[tokio::test]

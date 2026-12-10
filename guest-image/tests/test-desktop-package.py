@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import os
 import shutil
 import subprocess
 import tempfile
@@ -39,7 +40,7 @@ class Plans(unittest.TestCase):
             with self.assertRaises(package.Unverified):
                 package.repo_opt_out(invalid)
 
-    @unittest.skipUnless(shutil.which("dpkg-deb"), "requires Debian package tooling")
+    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("dpkg-deb"), "requires root and Debian package tooling")
     def test_signed_digest_fixture_fails_debian_package_metadata(self):
         digest = "97accc7293a3380ffa30e06c1efa796c4e690ed3144ea8cd18b60b55896e9760"
         with tempfile.TemporaryDirectory() as root:

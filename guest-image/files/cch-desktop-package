@@ -112,10 +112,12 @@ def apt_state():
     return snapshot(APT_ROOTS), hashlib.sha256(settings).hexdigest(), hashlib.sha256(sources).hexdigest()
 
 
-def baseline(plan):
+def baseline(plan, recovering):
     root = Path(plan["work"]) / "jobs"
     path = root / (plan["job_id"] + ".baseline")
     if not path.exists():
+        if recovering:
+            raise Unverified()
         sources, settings, effective = apt_state()
         units = snapshot(UNIT_ROOTS)
         record = {"apt": [[str(path), info] for path, info in sources.items()],
@@ -123,7 +125,7 @@ def baseline(plan):
                   "settings": settings, "sources": effective}
         atomic(path, json.dumps(record).encode(), 0o600)
         return (sources, settings, effective), units
-    record = json.loads(path.read_bytes())
+    record = json.loads(trusted_file(path, 8 * 1024 * 1024))
     def restore(entries):
         return {Path(path): tuple(info) if info is not None else None for path, info in entries}
     return (restore(record["apt"]), record["settings"], record["sources"]), restore(record["units"])
@@ -293,7 +295,9 @@ def make_repository(stage, packages, work):
     records = []
     for item in packages:
         path = stage / (item["sha256"] + ".deb")
-        if path.stat().st_size != item["size"] or digest(path) != item["sha256"]:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or info.st_size != item["size"] or digest(path) != item["sha256"]):
             raise Unverified()
         control = command(["/usr/bin/dpkg-deb", "--field", path], capture=True).stdout.decode()
         if len(control) > 1024 * 1024 or "\n\n" in control.strip():
@@ -356,12 +360,18 @@ def divert(install):
     current = command(["/usr/bin/dpkg-divert", "--truename", str(ENTRY)], capture=True).stdout
     if install and current == os.fsencode(ENTRY) + b"\n" and not ENTRY.exists() and not ENTRY.is_symlink():
         command(tool + ["--add", str(ENTRY)])
+    elif not install and current == os.fsencode(ENTRY) + b"\n" and not os.path.lexists(ENTRY) and not os.path.lexists(DIVERSION):
+        return
     elif current != os.fsencode(DIVERSION) + b"\n":
         raise Unverified()
+    owner = command(["/usr/bin/dpkg-divert", "--listpackage", str(ENTRY)], capture=True).stdout
+    if owner != b"LOCAL\n":
+        raise Unverified()
     if not install:
-        if ENTRY.is_symlink() or ENTRY.read_bytes() != WRAPPER or DIVERSION.exists() or DIVERSION.is_symlink():
+        if (os.path.lexists(DIVERSION) or (os.path.lexists(ENTRY)
+                and (ENTRY.is_symlink() or ENTRY.read_bytes() != WRAPPER))):
             raise Unverified()
-        ENTRY.unlink()
+        ENTRY.unlink(missing_ok=True)
         command(tool + ["--remove", str(ENTRY)])
 
 
@@ -395,7 +405,88 @@ def verified_payload():
     return {"identities": identities, "sandbox": str(sandboxes[0])}
 
 
-def transaction(plan):
+def marker(plan):
+    return Path(plan["work"]) / "jobs" / (plan["job_id"] + ".writing")
+
+
+def trusted_file(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or info.st_mode & 0o077 or info.st_size > limit):
+            raise Unverified()
+        return stream.read(limit + 1)
+
+
+def verify_recovery(plan):
+    root = Path("/var/lib/cch-desktop")
+    if plan["work"] != str(root) or trusted_file(marker(plan), 2) != b"1\n":
+        raise Unverified()
+    if plan["manifest"] is not None:
+        stage = root / "staging" / plan["job_id"]
+        if plan["stage"] != str(stage):
+            raise Unverified()
+        info = stage.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Unverified()
+        raw = trusted_file(stage / "manifest.json", 262_144)
+        if (hashlib.sha256(raw).hexdigest() != plan["commit"]["manifest_sha256"]
+                or json.loads(raw) != plan["manifest"]):
+            raise Unverified()
+
+
+def recover_dpkg(plan, packages, before, work):
+    # APT refuses to run while dpkg's update fragments are pending after a
+    # hard stop. Use dpkg's own locks and named package operations so it can
+    # checkpoint the journal without configuring unrelated packages.
+    updates = Path("/var/lib/dpkg/updates")
+    interrupted = any(entry.name.isdecimal() for entry in updates.iterdir())
+    if not packages:
+        current = before.get((APP, "arm64"))
+        present = current and current[1].split()[-1] not in ("config-files", "not-installed")
+        if present and current[0] != plan["old_version"]:
+            raise Unverified()
+        if interrupted or (present and current[1] != "install ok installed"):
+            command(["/usr/bin/dpkg", "--remove", APP + ":arm64"])
+        return
+    if not interrupted:
+        return
+
+    configure, unpack, triggers, missing = [], [], [], []
+    for package in packages:
+        name, version, arch = identity(package)
+        key = name if arch == "all" else f"{name}:{arch}"
+        archive = work / (package["sha256"] + ".deb")
+        current = before.get((name, arch), ("", "not-installed"))
+        state = current[1].split()[-1]
+        if state in ("config-files", "not-installed"):
+            missing.append(archive)
+        elif state in ("unpacked", "half-configured", "triggers-awaited", "triggers-pending"):
+            if current[0] != version:
+                raise Unverified()
+            configure.append(key)
+        elif state == "half-installed":
+            if current[0] != version and not (name == APP and current[0] == plan["old_version"]):
+                raise Unverified()
+            unpack.append(archive)
+        elif state == "installed" and current[0] == version:
+            triggers.append(key)
+
+    # The durable marker precedes these two steps. Reapply them before any
+    # maintainer script can run, including through dpkg directly.
+    set_repo_opt_out()
+    divert(True)
+    if unpack:
+        command(["/usr/bin/dpkg", "--unpack", *unpack])
+    if configure:
+        command(["/usr/bin/dpkg", "--configure", *configure])
+    elif not unpack and triggers:
+        command(["/usr/bin/dpkg", "--triggers-only", *triggers])
+    elif not unpack and missing:
+        command(["/usr/bin/dpkg", "--unpack", *missing])
+
+
+def transaction(plan, recovering=False):
     with tempfile.TemporaryDirectory(prefix="apt-", dir=plan["work"]) as tmp, ExitStack() as mounts:
         work = Path(tmp)
         manifest = plan.get("manifest")
@@ -407,7 +498,7 @@ def transaction(plan):
             raise Unverified()
         env = configure_apt(work, bool(packages))
         permit = Path(plan["permit"])
-        if manifest:
+        if manifest and not recovering:
             # Keep just the root-only admission files visible. The guestd
             # activation/shutdown sockets remain under the covered /run.
             authority = work / "authority"
@@ -420,6 +511,10 @@ def transaction(plan):
         apt = ["/usr/bin/apt-get"]
         if manifest:
             make_repository(Path(plan["stage"]), packages, work)
+        if recovering:
+            recover_dpkg(plan, packages, before, work)
+            before = installed()
+        if manifest:
             command(apt + ["update", "--error-on=any"], env=env)
             action = ["install", "--no-install-recommends", "--no-remove"]
             action += [f"{name}:{arch}={version}" for name, version, arch in sorted(required)]
@@ -427,26 +522,13 @@ def transaction(plan):
             removals = set()
         else:
             version = plan["old_version"]
-            if not exact(before, (APP, version, "arm64")):
+            missing = before.get((APP, "arm64"), ("", "not-installed"))[1].split()[-1] in ("config-files", "not-installed")
+            if not exact(before, (APP, version, "arm64")) and not (recovering and missing):
                 raise Unverified()
-            action = ["remove", APP + ":arm64"]
-            changes, removals = set(), {APP}
-        simulation = command(apt + ["-s"] + action, capture=True, env=env).stdout.decode()
-        verify_plan(simulation, changes, removals)
-        hook = work / "admission.json"
-        atomic(hook, json.dumps({
-            "changes": [[*identity(package), package["sha256"]] for package in packages
-                        if identity(package) in changes],
-            "remove": plan["old_version"] if not manifest else None,
-            "expires": plan["expires"],
-            "permit": str(permit),
-            "marker": str(Path(plan["work"]) / "jobs" / (plan["job_id"] + ".writing")),
-        }).encode(), 0o600)
-        hook_command = "/usr/local/bin/cch-desktop-package"
-        with (work / "apt.conf").open("a") as config:
-            config.write(f'DPkg::Pre-Install-Pkgs {{ "{hook_command}"; }};\n'
-                         f'DPkg::Tools::Options::{hook_command}::Version "3";\n')
-        command(apt + ["-y"] + action, env={**env, "CCH_APT_ADMISSION": str(hook)})
+            action = [] if missing else ["remove", APP + ":arm64"]
+            changes, removals = set(), set() if missing else {APP}
+        if action:
+            execute_apt(plan, work, packages, permit, manifest, recovering, apt, env, action, changes, removals)
         audit = command(["/usr/bin/dpkg", "--audit"], capture=True).stdout
         if audit:
             raise Unverified()
@@ -460,17 +542,45 @@ def transaction(plan):
             result = verified_payload()
             atomic(ENTRY, WRAPPER, 0o755)
         else:
-            if after.get((APP, "arm64"), ("", ""))[1] not in ("", "deinstall ok config-files"):
+            status = after.get((APP, "arm64"), ("", ""))[1]
+            if status not in ("", "deinstall ok config-files", "deinstall ok not-installed",
+                              "purge ok not-installed", "unknown ok not-installed"):
                 raise Unverified()
             divert(False)
             result = None
         return result
 
 
+def execute_apt(plan, work, packages, permit, manifest, recovering, apt, env, action, changes, removals):
+    simulation = command(apt + ["-s"] + action, capture=True, env=env).stdout.decode()
+    verify_plan(simulation, changes, removals)
+    hook = work / "admission.json"
+    atomic(hook, json.dumps({
+        "changes": [[*identity(package), package["sha256"]] for package in packages
+                    if identity(package) in changes],
+        "remove": plan["old_version"] if not manifest else None,
+        "expires": plan["expires"],
+        "permit": str(permit),
+        "marker": str(marker(plan)),
+        "recovering": recovering,
+    }).encode(), 0o600)
+    hook_command = "/usr/local/bin/cch-desktop-package"
+    with (work / "apt.conf").open("a") as config:
+        config.write(f'DPkg::Pre-Install-Pkgs {{ "{hook_command}"; }};\n'
+                     f'DPkg::Tools::Options::{hook_command}::Version "3";\n')
+    command(apt + ["-y"] + action, env={**env, "CCH_APT_ADMISSION": str(hook)})
+
 def apt_hook(path):
     args = json.loads(path.read_bytes())
     changes = {tuple(item[:3]): item[3] for item in args["changes"]}
     verify_actual_plan(iter(sys.stdin), changes, args["remove"], path.parent)
+    if args["recovering"]:
+        if trusted_file(Path(args["marker"]), 2) != b"1\n":
+            raise Unverified()
+        if args["remove"] is None:
+            set_repo_opt_out()
+            divert(True)
+        return
     if args["remove"] is None:
         permit = Path(args["permit"])
         with (permit.parent / "admission.lock").open("rb") as admission:
@@ -497,27 +607,33 @@ def main():
         apt_hook(Path(admission))
         return
     job = None
-    if len(sys.argv) == 3 and sys.argv[1] == "--job":
+    recovering = sys.argv[1:2] in (["--recover"], ["--isolated-recovery"])
+    if len(sys.argv) == 3 and sys.argv[1] in ("--job", "--recover"):
         job = sys.argv[2]
         if not re.fullmatch(r"[a-f0-9]{32}", job):
             raise Unverified()
-        payload = (Path("/var/lib/cch-desktop/jobs") / (job + ".plan")).read_bytes()
+        payload = trusted_file(Path("/var/lib/cch-desktop/jobs") / (job + ".plan"), 300_000)
     elif len(sys.argv) <= 2:
         payload = sys.stdin.buffer.read(300_000)
     else:
         raise Unverified()
     plan = json.loads(payload)
-    if sys.argv[1:] == ["--isolated"]:
-        print(json.dumps(transaction(plan)))
+    if job is not None and plan["job_id"] != job:
+        raise Unverified()
+    if sys.argv[1:] in (["--isolated"], ["--isolated-recovery"]):
+        print(json.dumps(transaction(plan, recovering)))
         return
     if job is None and sys.argv[1:]:
         raise Unverified()
     root = Path(plan["work"])
     with (root / "transaction.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        apt_before, units_before = baseline(plan)
+        if recovering:
+            verify_recovery(plan)
+        apt_before, units_before = baseline(plan, recovering)
         result = command(["/usr/bin/unshare", "--net", "--mount", "--propagation", "private",
-                          "--", sys.argv[0], "--isolated"], input=payload, capture=True)
+                          "--", sys.argv[0], "--isolated-recovery" if recovering else "--isolated"],
+                         input=payload, capture=True)
         manifest = plan.get("manifest")
         verify_apt(apt_before, apt_state(), manifest["keyring_sha256"] if manifest else None)
         verify_units(units_before, snapshot(UNIT_ROOTS),
