@@ -9,9 +9,9 @@ final class PluginManager {
     private let artifacts: PluginArtifactStore
     private var recoveryTask: Task<Void, Never>?
 
-    init(model: AppModel) {
+    init(model: AppModel, artifacts: PluginArtifactStore? = nil) {
         self.model = model
-        artifacts = PluginArtifactStore(paths: model.store.paths)
+        self.artifacts = artifacts ?? PluginArtifactStore(paths: model.store.paths)
     }
 
     var library: PluginLibrary? { model.store.pluginLibrary }
@@ -313,6 +313,8 @@ final class PluginManager {
             _ = try? PluginArtifactStore.prepareShare(in: store.paths)
             var library = try artifacts.readLibrary(in: lease.directory)
             store.pluginLibrary = library
+            do { try artifacts.discardOrphanArtifacts(referencedBy: library, lease: lease) }
+            catch { failures.append(PluginControlError.writeFailed) }
             let accounts = try store.pluginAccountIDs()
             for id in library.plugins.filter({ $0.state == .removing }).map(\.id).sorted() {
                 guard let index = library.plugins.firstIndex(where: { $0.id == id }) else { continue }
@@ -401,5 +403,105 @@ final class PluginManager {
         case .timeout: return "等待扩展响应超时"
         case .writeFailed: return "无法保存扩展状态"
         }
+    }
+}
+
+extension PluginManager {
+    enum UpdateFailure: Error {
+        case retainedOldVersion
+        case accountBusy
+        case activeHostInterfaceUnavailable
+    }
+
+    func isRunning(_ id: String) -> Bool {
+        guard let entry = library?.plugins.first(where: { $0.id == id }) else { return false }
+        return model.runtimes.contains { $0.plugins.projection(entry).phase == .running }
+    }
+
+    @discardableResult
+    func update(_ id: String, from index: PluginIndex, appVersion: String,
+                stopTimeout: Duration = .seconds(30), onStaged: () -> Void = {}) async throws -> PluginLibrary.Entry {
+        // Keep the same lease across staging, stop proofs, commit and cleanup. Another library
+        // writer cannot remove the target or take an account permit between these phases.
+        let lease = try lock()
+        defer { withExtendedLifetime(lease) {} }
+        let original = try read(lease)
+        guard let offset = original.plugins.firstIndex(where: { $0.id == id }) else {
+            throw PluginControlError.pluginNotFound
+        }
+        let previous = original.plugins[offset]
+        let replacement = try await artifacts.stageOfficialUpdate(replacing: previous, from: index,
+                                                                  appVersion: appVersion, lease: lease)
+        var permits: [(AccountRuntime, AccountTxn.Permit)] = []
+        func releasePermits() {
+            for (runtime, permit) in permits.reversed() { runtime.finishPluginEdit(permit) }
+            permits.removeAll()
+        }
+        var discardReplacement = true
+        defer {
+            releasePermits()
+            if discardReplacement, !original.plugins.contains(where: { $0.sha256 == replacement.sha256 }) {
+                try? artifacts.discardArtifact(replacement, in: lease.directory)
+            }
+        }
+        // Host use acquires this same library lease and commits synchronously on the main actor.
+        // Reject an incompatible replacement before stopping the old version or modifying settings.
+        if try model.store.hostActivation.hasRecordedUse(of: id) {
+            let manifest = try PluginArtifactStore.manifest(for: replacement, in: model.store.paths)
+            guard HostPluginActivation.canUse(manifest.http) else { throw UpdateFailure.activeHostInterfaceUnavailable }
+        }
+        onStaged()
+
+        for runtime in model.runtimes.sorted(by: { $0.id < $1.id }) {
+            guard !model.isQuitting, let permit = runtime.beginPluginEdit(id) else { throw UpdateFailure.accountBusy }
+            permits.append((runtime, permit))
+        }
+        do {
+            for (runtime, permit) in permits where runtime.vmState != .stopped {
+                switch AccountPluginSettings.read(runtime.id, in: model.store.paths) {
+                case .unreadable: throw PluginControlError.settingsUnreadable
+                case .available(let settings) where settings.plugins[id]?.enabled == true:
+                    try await runtime.plugins.proveStopped(id, owner: permit, timeout: stopTimeout)
+                case .available, .missing: break
+                }
+            }
+            try Task.checkCancellation()
+            guard !model.isQuitting else { throw PluginControlError.busy }
+        } catch { throw UpdateFailure.retainedOldVersion }
+
+        var updated = original
+        updated.plugins[offset] = replacement
+        let durable: Bool
+        do {
+            try artifacts.writeLibrary(updated, in: lease.directory)
+            discardReplacement = false
+            durable = true
+        } catch {
+            // Directory sync can fail after the atomic rename. Roll back if the new
+            // entry became visible, and retain both artifacts if durability is unknown.
+            let persisted = try? artifacts.readLibrary(in: lease.directory)
+            if persisted == original { throw UpdateFailure.retainedOldVersion }
+            discardReplacement = false
+            if persisted == updated, (try? artifacts.writeLibrary(original, in: lease.directory)) != nil {
+                discardReplacement = true
+                throw UpdateFailure.retainedOldVersion
+            }
+            let current = try? artifacts.readLibrary(in: lease.directory)
+            if current == original { throw UpdateFailure.retainedOldVersion }
+            guard current == updated else {
+                publish(nil)
+                throw error
+            }
+            durable = false
+        }
+
+        // Releasing permits can queue reconciliation. Publish the new library in this same
+        // main-actor turn so those tasks and the refreshed listeners use the new manifest.
+        releasePermits()
+        publish(updated)
+        if durable, !updated.plugins.contains(where: { $0.sha256 == previous.sha256 }) {
+            try? artifacts.discardArtifact(previous, in: lease.directory)
+        }
+        return replacement
     }
 }

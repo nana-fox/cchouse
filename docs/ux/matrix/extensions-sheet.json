@@ -73,6 +73,41 @@
     }
   },
   {
+    "id" : "update-available",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "更新",
+          "actionEnabled" : true,
+          "detail" : "版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP",
+          "secondaryAction" : "移除"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
+    "id" : "updating",
+    "spec" : {
+      "libraryUnreadable" : false,
+      "retry" : false,
+      "rows" : [
+        {
+          "action" : "正在更新 1.2 \/ 3.4 MB",
+          "actionEnabled" : false,
+          "detail" : "版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展",
+          "id" : "hello-http",
+          "name" : "Hello HTTP"
+        }
+      ],
+      "statusIsError" : false
+    }
+  },
+  {
     "id" : "delisted-and-local",
     "spec" : {
       "libraryUnreadable" : false,

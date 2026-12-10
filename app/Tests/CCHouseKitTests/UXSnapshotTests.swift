@@ -1572,10 +1572,6 @@ final class UXSnapshotTests: XCTestCase {
         model.store.pluginLibrary = library
         for dark in [false, true] {
             let suffix = dark ? "-dark" : ""
-            let sheet = DesktopUXPreview.sheet(applicationFailure: dark)
-            try shot("desktop-extension-groups" + suffix,
-                     ExtensionsSheet(catalog: model.extensionsCatalog, preview: sheet.services, applicationPreview: sheet.applications),
-                     model: model, dark: dark)
             model.desktopPreview = .init(account: rt.id, installed: true, window: !dark)
             let size = CGSize(width: dark ? 759 : 760, height: 820)
             try shot("desktop-overview" + suffix, OverviewView(rt: rt), model: model, canvas: size, dark: dark)
@@ -1586,6 +1582,28 @@ final class UXSnapshotTests: XCTestCase {
             try shot("desktop-workspace-stopped" + suffix, DesktopAppWorkspace(rt: rt), model: model,
                      canvas: CGSize(width: 600, height: 475), dark: dark)
             model.desktopPreview = nil
+        }
+    }
+
+    func testRenderDesktopExtensionGroupShots() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.2.0",
+                                                    description: "示例 HTTP 扩展", installable: true)
+        var library = PluginLibrary()
+        library.plugins = [try ExtensionsUXFixture.entry()]
+        model.store.pluginLibrary = library
+        let installed = ExtensionsCatalog.installedItems(library)
+        for dark in [false, true] {
+            let progress = ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)
+            let services = ExtensionsSheetSpec.derive(listing: .loaded([service]), library: installed,
+                                                       updateVersions: [service.id: service.version],
+                                                       updating: dark ? [service.id: progress] : [:])
+            let applications = DesktopUXPreview.sheet(applicationFailure: dark).applications
+            let suffix = dark ? "-dark" : ""
+            try shot("desktop-extension-groups" + suffix,
+                     ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: applications),
+                     model: model, dark: dark)
         }
     }
 
@@ -1602,37 +1620,41 @@ final class UXSnapshotTests: XCTestCase {
     private static let runningCard = cardRow(.init(phase: .running, enabled: true, toggleAllowed: true, guestReady: true,
                                                    port: 43125))
 
-    /// 扩展 (docs/ux/README.md §11.4): the sheet reachable with 0 accounts, the account menu entry, 0 extensions
-    /// leaving 概览 unchanged, and the card's states in light and dark.
-    func testRenderExtensionsShots() throws {
+    /// 扩展 (docs/ux/README.md §11.2): the sheet reachable with 0 accounts.
+    func testRenderExtensionsSheetShots() throws {
         let (empty, emptyRoot) = try makeModel(readyBase: true)
         defer { dispose(empty, emptyRoot) }
         XCTAssertTrue(empty.runtimes.isEmpty, "fixture: 0 accounts")
         XCTAssertEqual(empty.store.pluginLibrary?.plugins.count, 0)
+        let official = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.2.0",
+                                                     description: "示例 HTTP 扩展", installable: true)
+        let installed = ExtensionsSheetSpec.InstalledItem(id: official.id, name: official.name, version: "0.1.0",
+                                                            description: official.description, local: false, removing: false)
+        let progress = ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)
         let listed = ExtensionsSheetSpec.derive(
-            listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展",
-                                    installable: true),
+            listing: .loaded([official,
                               .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: nil,
                                     installable: true),
                               .init(id: "hello-http-next", name: "Hello HTTP Next", version: "0.3.0", description: nil,
                                     installable: false)]),
-            library: [.init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
+            library: [installed,
+                      .init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
                             local: false, removing: false),
                       .init(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
                             local: true, removing: true)],
-            installing: ["hello-http": ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])
-        for dark in [false, true] {
-            try shot("extensions-sheet" + (dark ? "-dark" : ""),
-                     ExtensionsSheet(catalog: empty.extensionsCatalog, preview: listed), model: empty, dark: dark)
-        }
-        // An installed service keeps its artifact icon when the official index is unavailable.
-        let installed = try ExtensionsUXFixture.entry()
+            installing: ["hello-http-extra": progress],
+            updateVersions: [official.id: official.version])
+        let updating = ExtensionsSheetSpec.derive(listing: .loaded([official]), library: [installed],
+                                                   updateVersions: [official.id: official.version],
+                                                   updating: [official.id: progress])
+        // An installed service keeps its artifact icon when it has an update or the official index is unavailable.
+        let artifactEntry = try ExtensionsUXFixture.entry()
         let paths = empty.store.paths
-        let artifact = try XCTUnwrap(paths.pluginArtifact(installed.sha256))
+        let artifact = try XCTUnwrap(paths.pluginArtifact(artifactEntry.sha256))
         let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
             .ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
             .ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
-        _ = try directory.ensureDirectory(installed.sha256, mode: 0o700)
+        _ = try directory.ensureDirectory(artifactEntry.sha256, mode: 0o700)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
         let sampleIcon = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
             NSColor(srgbRed: 0.18, green: 0.35, blue: 0.51, alpha: 1).setFill()
@@ -1648,15 +1670,24 @@ final class UXSnapshotTests: XCTestCase {
         try FileOps.writeAtomically(png, to: artifact.appendingPathComponent("icon.png"), mode: 0o444)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: artifact.path)
         var installedLibrary = PluginLibrary()
-        installedLibrary.plugins = [installed]
+        installedLibrary.plugins = [artifactEntry]
         empty.store.pluginLibrary = installedLibrary
+        for dark in [false, true] {
+            try shot("extensions-sheet" + (dark ? "-dark" : ""),
+                     ExtensionsSheet(catalog: empty.extensionsCatalog, preview: listed), model: empty, dark: dark)
+            try shot("extensions-sheet-updating" + (dark ? "-dark" : ""),
+                     ExtensionsSheet(catalog: empty.extensionsCatalog, preview: updating), model: empty, dark: dark)
+        }
         let failed = ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: ExtensionsCatalog.installedItems(installedLibrary))
         try shot("extensions-sheet-failed", ExtensionsSheet(catalog: empty.extensionsCatalog, preview: failed), model: empty)
         try shot("extensions-sheet-unreadable",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: nil)), model: empty)
         try shot("extensions-sheet-loading",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: [])), model: empty)
+    }
 
+    /// The account menu entry and the Overview card in light and dark.
+    func testRenderExtensionsShots() throws {
         var fixed = fixtureAccount(.fixedNode)
         fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
                             keychainRef: AccountConfig.keychainRef(for: fixed.id))

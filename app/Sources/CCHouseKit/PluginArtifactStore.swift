@@ -86,37 +86,57 @@ struct PluginArtifactStore: Sendable {
 
     func installOfficial(id: String, from index: PluginIndex, appVersion: String) async throws -> PluginLibrary.Entry {
         try await withLibraryLock { directory in
-            guard try indexState(in: directory)?.matches(index) == true else { throw PluginStoreError.indexUpdated }
-            try checkExpiry(index)
-            guard let entry = index.plugins.first(where: { $0.id == id }) else { throw PluginStoreError.pluginNotFound }
-            guard entry.isInstallable(appVersion: appVersion) else { throw PluginStoreError.appUpdateRequired }
-
+            let entry = try authorizedEntry(id, from: index, appVersion: appVersion, in: directory)
             var library = try readLibrary(in: directory)
             try requireNewID(entry.id, in: library)
-            let part = try directory.ensureDirectory(paths.pluginPartDir.lastPathComponent, mode: 0o700)
-            let partial = "\(entry.sha256).part"
-            let verified = "\(entry.sha256).verify-\(UUID().uuidString)"
-            try await download(entry, directory: part, name: partial)
-            try Task.checkCancellation()
-            guard renameatx_np(part.fd, partial, part.fd, verified, UInt32(RENAME_EXCL)) == 0
-            else { throw PluginStoreError.storeUnavailable }
-            defer { unlinkat(part.fd, verified, 0) }
+            let item = try await publishOfficial(entry, from: index, in: directory)
+            library.plugins.append(item)
+            try writeLibrary(library, in: directory)
+            return item
+        }
+    }
 
-            do {
-                guard let archive = try part.openRegular(verified, mode: 0o600) else {
-                    throw PluginStoreError.storeUnavailable
-                }
-                let candidate = try stage(archive, in: part, expected: entry)
-                defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
-                let receipt = try publish(candidate, part: part, directory: directory, source: .official,
-                                          library: &library, authorization: { try checkExpiry(index) })
-                return receipt
-            } catch PluginStoreError.indexExpired {
-                // A successfully downloaded archive is still reusable by a fresh index.
-                guard renameatx_np(part.fd, verified, part.fd, partial, UInt32(RENAME_EXCL)) == 0
-                else { throw PluginStoreError.storeUnavailable }
-                throw PluginStoreError.indexExpired
+    func stageOfficialUpdate(replacing installed: PluginLibrary.Entry, from index: PluginIndex, appVersion: String,
+                             lease: LibraryLease) async throws -> PluginLibrary.Entry {
+        let entry = try authorizedEntry(installed.id, from: index, appVersion: appVersion, in: lease.directory)
+        guard entry.canUpdate(installed, appVersion: appVersion) else { throw PluginStoreError.alreadyInstalled }
+        defer { withExtendedLifetime(lease) {} }
+        return try await publishOfficial(entry, from: index, in: lease.directory)
+    }
+
+    private func authorizedEntry(_ id: String, from index: PluginIndex, appVersion: String,
+                                 in directory: PluginDirectory) throws -> PluginIndex.Entry {
+        guard try indexState(in: directory)?.matches(index) == true else { throw PluginStoreError.indexUpdated }
+        try checkExpiry(index)
+        guard let entry = index.plugins.first(where: { $0.id == id }) else { throw PluginStoreError.pluginNotFound }
+        guard entry.isInstallable(appVersion: appVersion) else { throw PluginStoreError.appUpdateRequired }
+        return entry
+    }
+
+    private func publishOfficial(_ entry: PluginIndex.Entry, from index: PluginIndex,
+                                 in directory: PluginDirectory) async throws -> PluginLibrary.Entry {
+        let part = try directory.ensureDirectory(paths.pluginPartDir.lastPathComponent, mode: 0o700)
+        let partial = "\(entry.sha256).part"
+        let verified = "\(entry.sha256).verify-\(UUID().uuidString)"
+        try await download(entry, directory: part, name: partial)
+        try Task.checkCancellation()
+        guard renameatx_np(part.fd, partial, part.fd, verified, UInt32(RENAME_EXCL)) == 0
+        else { throw PluginStoreError.storeUnavailable }
+        defer { unlinkat(part.fd, verified, 0) }
+
+        do {
+            guard let archive = try part.openRegular(verified, mode: 0o600) else {
+                throw PluginStoreError.storeUnavailable
             }
+            let candidate = try stage(archive, in: part, expected: entry)
+            defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
+            return try publish(candidate, part: part, directory: directory, source: .official,
+                               authorization: { try checkExpiry(index) })
+        } catch PluginStoreError.indexExpired {
+            // A successfully downloaded archive is still reusable by a fresh index.
+            guard renameatx_np(part.fd, verified, part.fd, partial, UInt32(RENAME_EXCL)) == 0
+            else { throw PluginStoreError.storeUnavailable }
+            throw PluginStoreError.indexExpired
         }
     }
 
@@ -152,8 +172,10 @@ struct PluginArtifactStore: Sendable {
         let candidate = try stage(archive, in: part, expected: nil)
         defer { try? PluginArtifactTree.discardStaging(candidate.name, in: part) }
         try requireNewID(candidate.tree.manifest.id, in: library)
-        return try publish(candidate, part: part, directory: directory, source: .local,
-                           library: &library, authorization: {})
+        let item = try publish(candidate, part: part, directory: directory, source: .local, authorization: {})
+        library.plugins.append(item)
+        try writeLibrary(library, in: directory)
+        return item
     }
 
     func library() async throws -> PluginLibrary {
@@ -272,6 +294,27 @@ struct PluginArtifactStore: Sendable {
         guard fsync(share.fd) == 0 else { throw PluginStoreError.storeUnavailable }
     }
 
+    func discardOrphanArtifacts(referencedBy library: PluginLibrary, lease: LibraryLease) throws {
+        guard let share = try lease.directory.openDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        else { return }
+        let referenced = Set(library.plugins.map(\.sha256))
+        var failure: Error?
+        for bytes in try share.names(limit: Int.max) {
+            guard let name = String(data: bytes, encoding: .utf8), PluginRules.validDigest(name),
+                  !referenced.contains(name) else { continue }
+            var info = stat()
+            guard fstatat(share.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno != ENOENT { failure = PluginStoreError.storeUnavailable }
+                continue
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else { continue }
+            do { try PluginArtifactTree.discardStaging(name, in: share) }
+            catch { failure = error }
+        }
+        guard fsync(share.fd) == 0 else { throw PluginStoreError.storeUnavailable }
+        if let failure { throw failure }
+    }
+
     private func download(_ entry: PluginIndex.Entry, directory: PluginDirectory, name: String) async throws {
         let file = try directory.openRegular(name, flags: O_RDWR, mode: 0o600) ?? directory.createFile(name)
         let info = try PluginFiles.stat(file.fileDescriptor)
@@ -338,8 +381,7 @@ struct PluginArtifactStore: Sendable {
     }
 
     private func publish(_ candidate: Staged, part: PluginDirectory, directory: PluginDirectory,
-                         source: PluginLibrary.Entry.Source, library: inout PluginLibrary,
-                         authorization: () throws -> Void) throws -> PluginLibrary.Entry {
+                         source: PluginLibrary.Entry.Source, authorization: () throws -> Void) throws -> PluginLibrary.Entry {
         let shared = try directory.ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
         try PluginFiles.requirePlainMetadata(shared.fd)
         let artifact = candidate.sha256
@@ -352,7 +394,16 @@ struct PluginArtifactStore: Sendable {
         try authorization()
         let root: PluginDirectory
         let needsSeal: Bool
+        var movedFromStaging = false
+        var published = false
+        defer {
+            if movedFromStaging, !published {
+                try? PluginArtifactTree.discardStaging(artifact, in: shared)
+                _ = fsync(shared.fd)
+            }
+        }
         if renameatx_np(part.fd, candidate.name, shared.fd, artifact, UInt32(RENAME_EXCL)) == 0 {
+            movedFromStaging = true
             root = stagedRoot
             needsSeal = true
         } else {
@@ -378,10 +429,19 @@ struct PluginArtifactStore: Sendable {
               fsync(shared.fd) == 0, fsync(part.fd) == 0
         else { throw PluginStoreError.storeUnavailable }
 
-        let item = PluginLibrary.Entry(manifest: candidate.tree.manifest, sha256: artifact,
-                                       treeSHA256: candidate.treeSHA256, source: source, now: now())
-        library.plugins.append(item)
-        try writeLibrary(library, in: directory)
-        return item
+        published = true
+        return PluginLibrary.Entry(manifest: candidate.tree.manifest, sha256: artifact,
+                                   treeSHA256: candidate.treeSHA256, source: source, now: now())
+    }
+}
+
+extension PluginIndex.Entry {
+    func canUpdate(_ installed: PluginLibrary.Entry, appVersion: String) -> Bool {
+        guard id == installed.id, installed.source == .official, installed.state == .installed,
+              sha256 != installed.sha256, isInstallable(appVersion: appVersion) else { return false }
+        // Same numeric component ordering as isInstallable, including components larger than UInt64.
+        return installed.version.split(separator: ".").lexicographicallyPrecedes(version.split(separator: ".")) {
+            $0.count == $1.count ? $0 < $1 : $0.count < $1.count
+        }
     }
 }

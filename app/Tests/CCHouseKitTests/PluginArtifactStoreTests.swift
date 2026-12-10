@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import CryptoKit
 import Darwin
@@ -353,6 +354,331 @@ final class PluginArtifactStoreTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testOfficialUpdatePreservesAccountIntentAndCredential() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let account = try XCTUnwrap(AccountID(Self.pluginID))
+        _ = try await manager.enable(old.id, selection: .init(accountFlag: account.rawValue))
+        let settings = AccountPluginSettings.read(account, in: paths)
+        let secrets = PluginSecrets(paths: paths)
+        let credentials = try XCTUnwrap(secrets.load(account, plugin: old.id))
+
+        let item = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+
+        XCTAssertEqual(item.id, old.id)
+        XCTAssertEqual(item.version, "0.10.0")
+        XCTAssertEqual(item.name, "Hello HTTP Next")
+        XCTAssertEqual(item.description, "新版示例")
+        XCTAssertEqual(item.entry, "bin/hello-http-next")
+        XCTAssertEqual(item.state, .installed)
+        XCTAssertEqual(item.source, .official)
+        XCTAssertEqual(item.sha256, index.plugins.first?.sha256)
+        XCTAssertNotEqual(item.treeSHA256, old.treeSHA256)
+        let saved = try await artifacts.library()
+        XCTAssertEqual(saved.plugins, [item])
+        XCTAssertEqual(manager.library, saved)
+        XCTAssertEqual(AccountPluginSettings.read(account, in: paths), settings)
+        XCTAssertTrue(try secrets.load(account, plugin: old.id) == credentials)
+        XCTAssertTrue(try manager.list().first?.accounts.first?.enabled == true)
+        XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+        XCTAssertTrue(try artifactExists(item.sha256, in: paths))
+    }
+
+    @MainActor
+    func testUpdateRejectsIncompatibleInterfaceWhileHostUseIsRecorded() async throws {
+        try await assertHostUpdate(replacementSupportsHost: false)
+    }
+
+    @MainActor
+    func testUpdatePreservesHostUseWithCompatibleInterface() async throws {
+        try await assertHostUpdate(replacementSupportsHost: true)
+    }
+
+    @MainActor
+    private func assertHostUpdate(replacementSupportsHost: Bool) async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true,
+                                                           replacementSupportsHost: replacementSupportsHost)
+        let home = paths.root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let activation = PluginHostActivation(paths: paths, home: home)
+        let model = try updateModel(in: paths, hostActivation: activation)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let account = try XCTUnwrap(AccountID(Self.pluginID))
+        let selection = PluginAccountSelection(accountFlag: account.rawValue)
+        _ = try manager.use(old.id, selection: selection)
+        let settingsURL = home.appendingPathComponent(".claude/settings.json")
+        let settings = try Data(contentsOf: settingsURL)
+        let activationRecord = try Data(contentsOf: paths.pluginHostActivationFile)
+        let proposed = try XCTUnwrap(index.plugins.first)
+        XCTAssertTrue(try XCTUnwrap(manager.list().first?.accounts.first { $0.account == account }).active)
+
+        if replacementSupportsHost {
+            let item = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+            XCTAssertEqual(item.sha256, proposed.sha256)
+            XCTAssertEqual(manager.library?.plugins, [item])
+            XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+        } else {
+            do {
+                _ = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+                return XCTFail("An incompatible update must preserve the active version")
+            } catch {
+                XCTAssertEqual(error as? PluginManager.UpdateFailure, .activeHostInterfaceUnavailable)
+            }
+            let saved = try await artifacts.library()
+            XCTAssertEqual(saved.plugins, [old])
+            XCTAssertEqual(manager.library, saved)
+            XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+            XCTAssertFalse(try artifactExists(proposed.sha256, in: paths))
+        }
+
+        XCTAssertEqual(try Data(contentsOf: settingsURL), settings)
+        XCTAssertEqual(try Data(contentsOf: paths.pluginHostActivationFile), activationRecord)
+        XCTAssertTrue(try XCTUnwrap(manager.list().first?.accounts.first { $0.account == account }).active)
+        if !replacementSupportsHost {
+            // The same verified archive can be installed after the user takes it out of host use.
+            _ = try manager.unuse()
+            let item = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+            XCTAssertEqual(item.sha256, proposed.sha256)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+            XCTAssertThrowsError(try manager.use(old.id, selection: selection)) {
+                XCTAssertEqual($0 as? PluginControlError, .hostInterfaceUnavailable)
+            }
+        }
+    }
+
+    @MainActor
+    func testUpdateVerificationFailureKeepsOldLibraryAndArtifact() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let proposed = try XCTUnwrap(index.plugins.first)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let library = try Data(contentsOf: paths.pluginLibraryFile)
+
+        FixtureProtocol.handle = { _ in .init(status: 503, body: Data()) }
+        await assertFailure(.invalidDownload) {
+            _ = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        }
+        FixtureProtocol.handle = { _ in .init(body: Data(repeating: 1, count: proposed.size)) }
+        await assertFailure(.pluginInvalid) {
+            _ = try await manager.update(old.id, from: index, appVersion: "1.0.0")
+        }
+        XCTAssertEqual(try Data(contentsOf: paths.pluginLibraryFile), library)
+        XCTAssertEqual(manager.library?.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(proposed.sha256, in: paths))
+    }
+
+    #if DEBUG
+    @MainActor
+    func testUpdateStopTimeoutDiscardsStagedArtifactAndReleasesPermits() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let proposed = try XCTUnwrap(index.plugins.first)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let account = try XCTUnwrap(AccountID(Self.pluginID))
+        _ = try await manager.enable(old.id, selection: .init(accountFlag: account.rawValue))
+        let runtime = try XCTUnwrap(model.runtime(account))
+        runtime.applyUIPreviewState(mode: .fixedNode, claude: nil)
+        let library = try Data(contentsOf: paths.pluginLibraryFile)
+
+        do {
+            try await manager.update(old.id, from: index, appVersion: "1.0.0", stopTimeout: .milliseconds(50))
+            XCTFail("An enabled account with no guest stop proof cannot update")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+
+        XCTAssertEqual(try Data(contentsOf: paths.pluginLibraryFile), library)
+        XCTAssertEqual(manager.library?.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(proposed.sha256, in: paths))
+        let permit = try XCTUnwrap(runtime.beginPluginEdit(old.id))
+        runtime.finishPluginEdit(permit)
+    }
+    #endif
+
+    @MainActor
+    func testUpdateBusyAccountReleasesEarlierPermitAndKeepsOldVersion() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let first = try XCTUnwrap(model.runtimes.min { $0.id < $1.id })
+        let last = try XCTUnwrap(model.runtimes.max { $0.id < $1.id })
+        XCTAssertNotEqual(first.id, last.id)
+        let busy = try XCTUnwrap(last.beginOperation(.exportBackup))
+        defer { last.finishOperation(busy) }
+
+        do {
+            try await manager.update(old.id, from: index, appVersion: "1.0.0")
+            XCTFail("An account with an export permit cannot be updated")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .accountBusy) }
+
+        XCTAssertEqual(manager.library?.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(XCTUnwrap(index.plugins.first).sha256, in: paths))
+        XCTAssertEqual(last.operation, busy)
+        let permit = try XCTUnwrap(first.beginPluginEdit(old.id))
+        first.finishPluginEdit(permit)
+    }
+
+    @MainActor
+    func testUpdateLibraryWriteFailureKeepsOldVersion() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let library = try Data(contentsOf: paths.pluginLibraryFile)
+        defer { _ = chmod(paths.pluginsDir.path, 0o700) }
+
+        do {
+            try await manager.update(old.id, from: index, appVersion: "1.0.0") {
+                XCTAssertEqual(chmod(paths.pluginsDir.path, 0o500), 0)
+            }
+            XCTFail("An unwritable library cannot commit an update")
+        } catch { XCTAssertEqual(error as? PluginManager.UpdateFailure, .retainedOldVersion) }
+
+        XCTAssertEqual(try Data(contentsOf: paths.pluginLibraryFile), library)
+        XCTAssertEqual(manager.library?.plugins, [old])
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertFalse(try artifactExists(XCTUnwrap(index.plugins.first).sha256, in: paths))
+    }
+
+    @MainActor
+    func testLaunchClearsOnlyUnreferencedArtifactDirectories() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts)
+        let accountStore = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try accountStore.prepareDirectories()
+        func recover(_ expected: PluginLibrary.Entry) {
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: accountStore, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(accountStore.pluginLibrary?.plugins, [expected])
+        }
+        func leaveBothArtifacts(commit: Bool) async throws -> PluginLibrary.Entry {
+            let lease = try artifacts.tryLibraryLock()
+            let item = try await artifacts.stageOfficialUpdate(replacing: old, from: index,
+                                                                appVersion: "1.0.0", lease: lease)
+            var library = try artifacts.readLibrary(in: lease.directory)
+            XCTAssertEqual(library.plugins, [old])
+            if commit {
+                library.plugins = [item]
+                try artifacts.writeLibrary(library, in: lease.directory)
+            }
+            return item
+        }
+
+        let alias = try XCTUnwrap(paths.pluginArtifact(String(repeating: "f", count: 64)))
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: XCTUnwrap(paths.pluginArtifact(old.sha256)))
+        let other = paths.pluginSHA256Dir.appendingPathComponent("unrecognized")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let staged = try await leaveBothArtifacts(commit: false)
+        XCTAssertTrue(try artifactExists(staged.sha256, in: paths))
+        recover(old)
+        XCTAssertFalse(try artifactExists(staged.sha256, in: paths))
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+        XCTAssertNoThrow(try FileManager.default.destinationOfSymbolicLink(atPath: alias.path))
+
+        let committed = try await leaveBothArtifacts(commit: true)
+        XCTAssertTrue(try artifactExists(old.sha256, in: paths))
+        recover(committed)
+        XCTAssertFalse(try artifactExists(old.sha256, in: paths))
+        XCTAssertTrue(try artifactExists(committed.sha256, in: paths))
+    }
+
+    @MainActor
+    func testUpdateRequiresNewerOfficialArtifactAndCompatibleApp() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (old, index) = try await officialUpdateFixture(paths, artifacts: artifacts, minAppVersion: "1.10.0")
+        let entry = try XCTUnwrap(index.plugins.first)
+        XCTAssertTrue(entry.canUpdate(old, appVersion: "1.10.0"))
+        var removing = old
+        removing.state = .removing
+        XCTAssertFalse(entry.canUpdate(removing, appVersion: "1.10.0"))
+        let manifest = try PluginArtifactStore.manifest(for: old, in: paths)
+        let local = PluginLibrary.Entry(manifest: manifest, sha256: old.sha256, treeSHA256: old.treeSHA256,
+                                       source: .local, now: Self.fixedNow)
+        XCTAssertFalse(entry.canUpdate(local, appVersion: "1.10.0"))
+        let sameHash = PluginLibrary.Entry(manifest: manifest, sha256: entry.sha256, treeSHA256: old.treeSHA256,
+                                          source: .official, now: Self.fixedNow)
+        XCTAssertFalse(entry.canUpdate(sameHash, appVersion: "1.10.0"))
+        func candidate(version: String) throws -> PluginIndex.Entry {
+            let bytes = Data("different archive".utf8)
+            let signedIndex = try signed(payload(bytes, serial: 3, version: version))
+            return try XCTUnwrap(PluginIndex.verify(signedIndex, keys: [signingKey.publicKey], now: Self.fixedNow).plugins.first)
+        }
+        XCTAssertFalse(try candidate(version: "0.2.0").canUpdate(old, appVersion: "1.10.0"))
+        XCTAssertFalse(try candidate(version: "0.1.0").canUpdate(old, appVersion: "1.10.0"))
+
+        let model = try updateModel(in: paths)
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        FixtureProtocol.handle = { _ in
+            XCTFail("Incompatible extensions must never be downloaded")
+            return .init(status: 503, body: Data())
+        }
+        await assertFailure(.appUpdateRequired) {
+            _ = try await manager.update(old.id, from: index, appVersion: "1.9.9")
+        }
+        _ = try await artifacts.acceptSignedIndex(signed(payload(Data([1]), serial: 3)))
+        await assertFailure(.indexUpdated) {
+            _ = try await manager.update(old.id, from: index, appVersion: "1.10.0")
+        }
+        XCTAssertEqual(manager.library?.plugins, [old])
+        XCTAssertFalse(try artifactExists(entry.sha256, in: paths))
+    }
+
+    @MainActor
+    private func updateModel(in paths: CCHPaths, hostActivation: PluginHostActivation? = nil) throws -> AppModel {
+        _ = NSApplication.shared
+        let accountStore = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try accountStore.prepareDirectories()
+        for id in [Self.pluginID, "hello-http-other"] {
+            _ = try seedFixedAccount(XCTUnwrap(AccountID(id)), in: accountStore)
+        }
+        return try AppModel(paths: paths, secrets: accountStore.secrets, hostActivation: hostActivation)
+    }
+
+    private func officialUpdateFixture(_ paths: CCHPaths, artifacts: PluginArtifactStore,
+                                       minAppVersion: String? = nil, originalSupportsHost: Bool = false,
+                                       replacementSupportsHost: Bool = false) async throws -> (PluginLibrary.Entry, PluginIndex) {
+        let (_, archive) = try makeArchive(in: paths, version: "0.2.0", supportsHost: originalSupportsHost)
+        FixtureProtocol.handle = { _ in .init(body: archive) }
+        let index = try await artifacts.acceptSignedIndex(signed(payload(archive, serial: 1, version: "0.2.0")))
+        let item = try await artifacts.installOfficial(id: Self.pluginID, from: index, appVersion: "1.0.0")
+        let (_, update) = try makeArchive(in: paths, manifestEntry: "bin/hello-http-next", executablePath: "bin/hello-http-next",
+                                          version: "0.10.0",
+                                          name: "Hello HTTP Next", description: "新版示例", supportsHost: replacementSupportsHost)
+        FixtureProtocol.handle = { _ in .init(body: update) }
+        let next = try await artifacts.acceptSignedIndex(signed(payload(update, serial: 2, version: "0.10.0",
+                                                                         minAppVersion: minAppVersion)))
+        return (item, next)
+    }
+
+    private func artifactExists(_ hash: String, in paths: CCHPaths) throws -> Bool {
+        FileManager.default.fileExists(atPath: try XCTUnwrap(paths.pluginArtifact(hash)).path)
+    }
+
     func testIndexRejectsRedirectsNonOKResponsesAndContentEncoding() async throws {
         let paths = try paths()
         let store = store(paths)
@@ -700,13 +1026,16 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     private func payload(_ archive: Data, serial: UInt64, url: String = archiveURL,
-                         issued: String = issued, expires: String = expires) throws -> Data {
-        try JSONSerialization.data(withJSONObject: [
+                         issued: String = issued, expires: String = expires, version: String = "0.1.0",
+                         minAppVersion: String? = nil) throws -> Data {
+        var entry: [String: Any] = [
+            "id": Self.pluginID, "name": "Hello HTTP", "version": version, "sha256": Self.digest(archive),
+            "size": archive.count, "url": url
+        ]
+        if let minAppVersion { entry["min_app_version"] = minAppVersion }
+        return try JSONSerialization.data(withJSONObject: [
             "format": "cchouse-plugin-index", "version": 1, "serial": serial,
-            "issued_at": issued, "expires_at": expires, "plugins": [[
-                "id": Self.pluginID, "name": "Hello HTTP", "version": "0.1.0", "sha256": Self.digest(archive),
-                "size": archive.count, "url": url
-            ]]
+            "issued_at": issued, "expires_at": expires, "plugins": [entry]
         ], options: [.sortedKeys])
     }
 
@@ -744,12 +1073,19 @@ final class PluginArtifactStoreTests: XCTestCase {
     }()
 
     private func makeArchive(in paths: CCHPaths, extra: [TarMember] = [], manifestEntry: String = "bin/hello-http",
-                             executable: Data = elf) throws -> (URL, Data) {
-        let manifest = #"{"schema":0,"id":"hello-http","name":"Hello HTTP","version":"0.1.0","arch":"linux-arm64","entry":"\#(manifestEntry)","health":{"path":"/healthz"},"http":{"methods":["GET"],"path_prefixes":["/"],"response_types":["text/plain"]},"capabilities":["http"]}"#
+                             executable: Data = elf, executablePath: String = "bin/hello-http",
+                             version: String = "0.1.0", name: String = "Hello HTTP", description: String? = nil,
+                             supportsHost: Bool = false) throws -> (URL, Data) {
+        let detail = description.map { #","description":"\#($0)""# } ?? ""
+        let policy = supportsHost
+            ? #"{"methods":["POST"],"path_prefixes":["/v1/"],"response_types":["text/event-stream"],"extra_request_headers":["anthropic-version"]}"#
+            : #"{"methods":["GET"],"path_prefixes":["/"],"response_types":["text/plain"]}"#
+        let capabilities = supportsHost ? #"["http","sse"]"# : #"["http"]"#
+        let manifest = #"{"schema":0,"id":"hello-http","name":"\#(name)","version":"\#(version)","arch":"linux-arm64","entry":"\#(manifestEntry)","health":{"path":"/healthz"},"http":\#(policy),"capabilities":\#(capabilities)\#(detail)}"#
         var tar = Data()
         let entries: [TarMember] = [
             .init("plugin.json", data: Data(manifest.utf8)),
-            .init("bin/hello-http", mode: 0o755, data: executable),
+            .init(executablePath, mode: 0o755, data: executable),
             .init("share/empty/", type: 53, mode: 0o755),
             .init("share/doc/readme.txt", data: Data("hi\n".utf8))
         ]
