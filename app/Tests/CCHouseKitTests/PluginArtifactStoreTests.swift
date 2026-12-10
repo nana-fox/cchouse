@@ -41,6 +41,13 @@ final class PluginArtifactStoreTests: XCTestCase {
                             https: PluginHTTPS(testProtocol: FixtureProtocol.self), now: now)
     }
 
+    func testOfficialIndexKeyID() throws {
+        XCTAssertEqual(PluginIndex.officialKeys.count, 1)
+        let key = try XCTUnwrap(PluginIndex.officialKeys.first)
+        let keyID = String(PluginTreeDigest.hex(SHA256.hash(data: key.rawRepresentation)).prefix(16))
+        XCTAssertEqual(keyID, "e9a89f25d577e1b2")
+    }
+
     func testIndexSignatureCanonicalEncodingAndTime() throws {
         let paths = try paths()
         let (_, archive) = try makeArchive(in: paths)
