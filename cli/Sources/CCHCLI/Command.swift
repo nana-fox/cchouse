@@ -38,6 +38,8 @@ public enum Command: Equatable {
       cch plugin ls               列出已安装扩展与各账号状态（别名 cch p）
       cch plugin on <扩展> [-a <账号>]   启用扩展并显示回环地址
       cch plugin off <扩展> [-a <账号>]  停用扩展
+      cch plugin use <扩展> [-a <账号>]  为宿主 Claude Code 配置扩展
+      cch plugin unuse             还原宿主 Claude Code 设置
       cch plugin add <本地包路径>  安装本地扩展包（.tar.gz）
       cch plugin rm <扩展>         从扩展库卸载
 

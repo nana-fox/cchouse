@@ -1,0 +1,138 @@
+import CCHCore
+import Foundation
+import Virtualization
+import XCTest
+@testable import CCHouseKit
+
+final class PluginHostActivationLifecycleTests: XCTestCase {
+    private let account = AccountID("fixture")!
+    private let plugin = "hello-http"
+    private let bearer = PluginHostActivation.Key.authToken.rawValue
+
+    @MainActor
+    func testEligibilityMatchesTheGatewayPolicy() async throws {
+        XCTAssertTrue(HostPluginActivation.canUse(try manifest().http))
+        XCTAssertTrue(HostPluginActivation.canUse(try manifest(prefix: "/").http))
+        XCTAssertFalse(HostPluginActivation.canUse(try manifest(method: "GET").http))
+        XCTAssertFalse(HostPluginActivation.canUse(try manifest(prefix: "/v1/messages/").http))
+        XCTAssertFalse(HostPluginActivation.canUse(try manifest(response: "application/json").http))
+        XCTAssertFalse(HostPluginActivation.canUse(try manifest(header: "x-fixture").http))
+        XCTAssertEqual(PluginManager.errorMessage(PluginControlError.hostInterfaceUnavailable), "此扩展不提供 Claude Code 接口")
+    }
+
+    @MainActor
+    func testLaunchRevalidatesTheEnabledCredentialAndRestoresOnReplacement() async throws {
+        try withStore { store, settingsURL in
+            let instance = try installFixture(in: store)
+            let credential = try activate(in: store, instance: instance, settingsURL: settingsURL)
+            let activation = store.hostActivation
+            let settingsBefore = try Data(contentsOf: settingsURL)
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: settingsURL), settingsBefore)
+            XCTAssertNotNil(try activation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) })
+
+            let secrets = PluginSecrets(paths: store.paths)
+            XCTAssertEqual(try secrets.accountIDs(), [account])
+            try secrets.uninstall(account, plugin: plugin)
+            let replacement = try secrets.create(account, plugin: plugin, instance: instance)
+            XCTAssertEqual(replacement.tokenVersion, credential.tokenVersion)
+            XCTAssertNil(try activation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) })
+            PluginManager.recoverAtLaunch(store: store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(try restoredToken(settingsURL), "original")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.pluginHostActivationFile.path))
+        }
+    }
+
+    @MainActor
+    func testLaunchClearsActivationWhenEnableIntentWasDisabled() async throws {
+        try withStore { store, settingsURL in
+            let instance = try installFixture(in: store)
+            _ = try activate(in: store, instance: instance, settingsURL: settingsURL)
+            guard case .available(var settings) = AccountPluginSettings.read(account, in: store.paths) else {
+                return XCTFail("Missing fixture settings")
+            }
+            settings.plugins[plugin] = .init(enabled: false)
+            try settings.write(account, in: store.paths)
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            XCTAssertEqual(try restoredToken(settingsURL), "original")
+            XCTAssertNotNil(try PluginSecrets(paths: store.paths).load(account, plugin: plugin))
+        }
+    }
+
+    func testCommittedAccountDeleteRestoresHostSettings() throws {
+        try withStore { store, settingsURL in
+            let instance = try installFixture(in: store)
+            _ = try activate(in: store, instance: instance, settingsURL: settingsURL)
+            try store.delete(account)
+            XCTAssertEqual(try restoredToken(settingsURL), "original")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.pluginHostActivationFile.path))
+            XCTAssertNil(try PluginSecrets(paths: store.paths).load(account, plugin: plugin))
+        }
+    }
+
+    private func manifest(method: String = "POST", prefix: String = "/v1/", response: String = "text/event-stream",
+                          header: String = "anthropic-version") throws -> PluginManifest {
+        let fields: [String: Any] = [
+            "schema": 0, "id": plugin, "name": "Hello HTTP", "version": "0.1.0", "arch": "linux-arm64",
+            "entry": "bin/hello-http", "health": ["path": "/healthz"], "capabilities": ["http", "sse"],
+            "http": ["methods": [method], "path_prefixes": [prefix],
+                     "response_types": [response], "extra_request_headers": [header]],
+        ]
+        return try PluginManifest.decode(JSONSerialization.data(withJSONObject: fields))
+    }
+
+    private func withStore(_ body: (AccountStore, URL) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let home = root.appendingPathComponent("home")
+        let paths = CCHPaths(root: root.appendingPathComponent("data"))
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let activation = PluginHostActivation(paths: paths, home: home)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: activation)
+        try store.prepareDirectories()
+        try body(store, home.appendingPathComponent(".claude/settings.json"))
+    }
+
+    private func installFixture(in store: AccountStore) throws -> UUID {
+        let paths = store.paths
+        let artifacts = PluginArtifactStore(paths: paths)
+        let lease = try artifacts.tryLibraryLock()
+        defer { withExtendedLifetime(lease) {} }
+        var library = PluginLibrary()
+        let digest = String(repeating: "1", count: 64)
+        library.plugins = [try .init(manifest: manifest(), sha256: digest, treeSHA256: digest, source: .local, now: Date())]
+        try artifacts.writeLibrary(library, in: lease.directory)
+        try FileManager.default.createDirectory(at: paths.accountDir(account), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let config = AccountConfig(id: account, displayName: "Fixture", macAddress: "02:00:00:00:00:02",
+                                   cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                   machineIdB64: VZGenericMachineIdentifier().dataRepresentation.base64EncodedString())
+        try FileOps.writeAtomically(config.encoded(), to: paths.configFile(account), mode: 0o600)
+        var settings = AccountPluginSettings()
+        settings.plugins[plugin] = .init(enabled: true)
+        try settings.write(account, in: paths)
+        return settings.accountInstanceUUID
+    }
+
+    private func activate(in store: AccountStore, instance: UUID, settingsURL: URL) throws -> PluginCredential {
+        let previous = try JSONSerialization.data(withJSONObject: ["env": [bearer: "original"]])
+        try FileOps.writeAtomically(previous, to: settingsURL, mode: 0o600)
+        let credential = try PluginSecrets(paths: store.paths).create(account, plugin: plugin, instance: instance)
+        let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: instance,
+                                                       pluginID: plugin, tokenVersion: credential.tokenVersion)
+        try store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) {
+            HostPluginActivation.endpoint(for: $0, in: store.paths)
+        }
+        return credential
+    }
+
+    private func restoredToken(_ url: URL) throws -> String? {
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String: String]])
+        return document["env"]?[bearer]
+    }
+}

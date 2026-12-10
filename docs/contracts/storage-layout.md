@@ -56,7 +56,10 @@
 ├── secrets/
 │   ├── <account-id>.json        # 活动代理凭据
 │   ├── .<account-id>.replacement # 换节点待提交凭据
-│   └── plugins/<account-id>/<plugin-id>.json # 扩展稳定端口与令牌（目录 0700、文件 0600）
+│   ├── plugins/<account-id>/<plugin-id>.json # 扩展稳定端口与令牌（目录 0700、文件 0600）
+│   └── host-activation/        # 宿主激活专用目录（0700）
+│       ├── .host-activation.lock # 宿主激活记录锁（0600）
+│       └── state.json           # 宿主激活的原配置快照与已应用值指纹（0600）
 └── run/
     ├── app.lock                 # flock，保证一个数据根只有一个应用实例
     ├── control.sock             # 本机同 UID 控制入口（0600）
@@ -79,11 +82,12 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 
 ### 扩展数据与布局兼容
 
-扩展状态不升级 `layout-version`，仍为 `3`。旧版 App 打开含扩展数据的数据根时照常加载账号，忽略 `plugins/`、`accounts/<id>/plugins.json` 与 `secrets/plugins/`，也不会运行扩展。扩展状态不写入 `config.json`，避免旧版 `AccountConfig` 回写丢弃。
+扩展状态不升级 `layout-version`，仍为 `3`。旧版 App 打开含扩展数据的数据根时照常加载账号，忽略 `plugins/`、`accounts/<id>/plugins.json`、`secrets/plugins/` 与 `secrets/host-activation/`，也不会运行扩展。扩展状态不写入 `config.json`，避免旧版 `AccountConfig` 回写丢弃。
 
 - `accounts/<id>/plugins.json` 的 `version` 当前为 `1`，内含不可复用的 `account_instance_uuid` 与各扩展的 `enabled`。文件随账号目录一起移入删除工件；同名重建账号生成新 UUID。读取区分三种结果：`ENOENT` 表示未启用任何扩展；合法 v1 正常使用；未知 `version`、解析失败、权限或类型不符及其他 I/O 错误时，该账号扩展全部停用，保留原件和该账号全部令牌文件，不改写，孤儿清扫跳过该账号；卸载遇到此类账号时同样不删令牌、不改写，只把账号 ID 记入 `library.json` 该项的 `pending_accounts`，待文件可读后续做。`library.json` 本身无法读取时扩展功能整体不可用，保留原件。
 - `secrets/plugins/<account-id>/<plugin-id>.json` 按账号目录、扩展文件两级分层，避免含连字符的 ID 拼接歧义。文件记录 `account_instance_uuid`、稳定 `host_port`、令牌与令牌版本，与 `plugins.json` 实例 UUID 不符的文件视为孤儿，按 [账号事务契约](account-txn.md#扩展清理) 清扫。令牌不进入配置、日志、`argv`、诊断包或备份。
 - `secrets/plugins/` 的端口与令牌在停用、停机、重启、App 升级与重置后保持不变，只在卸载、删号或孤儿清扫时删除。
+- `secrets/host-activation/state.json` 保存宿主 Claude Code 的激活记录，包含用于还原的原配置值，可能含凭据。扩展令牌的孤儿清扫不扫描此目录。
 - App 启动时确保 `plugins/sha256/` 是属主为当前用户、无符号链接组件的 `0755` 真实目录，未安装扩展时为空目录。构建 VM 时只给本次以 `fixed_node` 开机的账号附加只读 VirtioFS 设备 tag `cchplugins`（独立于 `cchshare`），校验失败则不附加，账号照常开机，扩展显示存储异常。`host_direct`、`offline`、待绑定账号与备份/恢复的离线临时 VM 不附加该设备；运行中从 `offline` 热绑定的账号须重启后才有该设备，运行时按构建时记录的 `pluginDeviceAttached` 判断。
 - 客机以 `ro,nosuid,nodev,noexec` 挂载到 `/mnt/cchplugins`，不直接执行其中文件：复制前以挂载 ID 与 `fstatfs` 标志确认源目录仍来自已核验的 `noexec` 挂载，复制到客机本地 `/var/lib/cch-plugins/.store/<tree_sha256>/`（root 所有、只读），按宿主下发的树摘要核验后再执行；摘要不符拒绝启动。
 - 客机扩展数据位于客机盘 `/var/lib/cch-plugins/<plugin-id>/`（专属用户 `0700`），不在 `/home/claude` 下，重置账号时与本地存储一起随客机盘清空。

@@ -1,0 +1,369 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import CCHCore
+
+final class PluginHostActivationTests: XCTestCase {
+    private let base = PluginHostActivation.Key.baseURL.rawValue
+    private let auth = PluginHostActivation.Key.authToken.rawValue
+    private let api = PluginHostActivation.Key.apiKey.rawValue
+    private let first = PluginHostActivation.Reference(account: AccountID("first")!, accountInstanceUUID: UUID(),
+                                                        pluginID: "hello-http", tokenVersion: 1)
+    private let second = PluginHostActivation.Reference(account: AccountID("second")!, accountInstanceUUID: UUID(),
+                                                         pluginID: "hello-http", tokenVersion: 1)
+    private let firstEndpoint = PluginHostActivation.Endpoint(port: 41001, token: "cchp_" + String(repeating: "A", count: 43))
+    private let secondEndpoint = PluginHostActivation.Endpoint(port: 41002, token: "cchp_" + String(repeating: "B", count: 43))
+
+    func testMissingSettingsAndPrivateState() throws {
+        try withFixture { fixture in
+            let activation = fixture.activation
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.settings.path))
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let document = try fixture.readSettings()
+            XCTAssertEqual(Set(document.keys), ["env"])
+            XCTAssertEqual(document["env"] as? [String: String], [base: firstEndpoint.baseURL, auth: firstEndpoint.token])
+            XCTAssertEqual(try mode(fixture.settings), 0o600)
+            XCTAssertEqual(try mode(fixture.paths.secretsDir), 0o700)
+            XCTAssertEqual(try mode(fixture.paths.pluginHostActivationDir), 0o700)
+            XCTAssertEqual(try mode(fixture.paths.pluginHostActivationFile), 0o600)
+            let bytes = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("cchp_"))
+            let record = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            XCTAssertEqual(record["version"] as? Int, 1)
+            XCTAssertEqual(record["account"] as? String, first.account.rawValue)
+            XCTAssertEqual(record["account_instance_uuid"] as? String, first.accountInstanceUUID.uuidString)
+            XCTAssertEqual(record["plugin_id"] as? String, first.pluginID)
+            XCTAssertEqual(record["token_version"] as? Int, 1)
+            XCTAssertEqual(record["settings_path"] as? String, fixture.settings.path)
+            let applied = try XCTUnwrap(record["applied"] as? [String: String])
+            XCTAssertEqual(Set(applied.keys), [base, auth, api])
+            XCTAssertTrue(applied.values.allSatisfy { $0.count == 71 && $0.hasPrefix("sha256:") })
+            XCTAssertEqual(try activation.active(lookup: endpoint(for:)), first)
+            let offline = PluginHostActivation(paths: fixture.paths, home: fixture.home)
+            XCTAssertEqual(try offline.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings()["env"] as? [String: String], [:])
+            XCTAssertNil(try offline.unuse())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+        }
+    }
+
+    func testSwitchPreservesOriginalSnapshotAndUnrelatedKeys() throws {
+        try withFixture { fixture in
+            let original: [String: Any] = ["env": [base: "original-host", auth: "original-token", api: "original-key", "KEEP": "1"],
+                                           "other": ["number": 0.125, "enabled": true, "null": NSNull()]]
+            try fixture.writeSettings(original)
+            XCTAssertEqual(chmod(fixture.settings.path, 0o644), 0)
+            let activation = fixture.activation
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try mode(fixture.settings), 0o600)
+            let activated = try String(contentsOf: fixture.settings, encoding: .utf8)
+            XCTAssertTrue(activated.hasPrefix("{\n "))
+            XCTAssertTrue(activated.hasSuffix("\n}\n"))
+            XCTAssertNil(try fixture.readSettingsEnv()[api])
+            let beforeSwitch = try fixture.readState()
+            let previous = try XCTUnwrap(beforeSwitch["previous"] as? [String: [String: Any]])
+            XCTAssertEqual(previous[auth]?["value"] as? String, "original-token")
+            XCTAssertEqual(previous[api]?["value"] as? String, "original-key")
+            try activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            let afterSwitch = try fixture.readState()
+            XCTAssertEqual(beforeSwitch["previous"] as? NSDictionary, afterSwitch["previous"] as? NSDictionary)
+            XCTAssertEqual(try fixture.readSettingsEnv()[base] as? String, secondEndpoint.baseURL)
+            XCTAssertEqual(try fixture.readSettingsEnv()[auth] as? String, secondEndpoint.token)
+            XCTAssertEqual(try activation.active(lookup: endpoint(for:)), second)
+            XCTAssertNil(try activation.unuse { $0 == first })
+            // An editor can change the mode again while the activation is in use.
+            XCTAssertEqual(chmod(fixture.settings.path, 0o644), 0)
+            XCTAssertEqual(try activation.unuse()?.keptKeys, [])
+            let restored = try String(contentsOf: fixture.settings, encoding: .utf8)
+            XCTAssertTrue(restored.hasPrefix("{\n "))
+            XCTAssertTrue(restored.hasSuffix("\n}\n"))
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
+            XCTAssertEqual(try mode(fixture.settings), 0o600)
+        }
+    }
+
+    func testAnotherDataRootCannotReplaceAnActiveHostEndpoint() throws {
+        try withFixture { fixture in
+            let other = Fixture(paths: CCHPaths(root: fixture.paths.root.deletingLastPathComponent()
+                .appendingPathComponent("other-data")), home: fixture.home)
+            try DataLayout.prepare(other.paths.root)
+            let original = ["env": [base: "original-host", auth: "original-token"]]
+            try fixture.writeSettings(original)
+            try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            let firstState = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+
+            try assertRefused(other, reason: .conflict(base))
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), firstState)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
+        }
+    }
+
+    func testIPv6LoopbackWithoutActivationRecordIsRefused() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "http://[::1]:41002", auth: "existing-token"]])
+            try assertRefused(fixture, reason: .conflict(base))
+        }
+    }
+
+    func testDefaultHomeIsRefusedUnderXCTest() throws {
+        try withFixture { fixture in
+            // The unmarked data root also prevents the old implementation from reaching the real HOME.
+            let paths = CCHPaths(root: fixture.paths.root.appendingPathComponent("unmarked"))
+            let activation = PluginHostActivation(paths: paths)
+            XCTAssertThrowsError(try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .unsafeSettings)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.root.path))
+        }
+    }
+
+    func testUseAndRestoreHoldTheSharedSettingsDirectoryLock() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host"]])
+            let directory = fixture.settings.deletingLastPathComponent()
+            let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            defer { close(fd) }
+            var comparisons = 0
+            let activation = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                comparisons += 1
+                let result = flock(fd, LOCK_EX | LOCK_NB)
+                let error = errno
+                if result == 0 { flock(fd, LOCK_UN) }
+                XCTAssertEqual(result, -1)
+                XCTAssertEqual(error, EWOULDBLOCK)
+            }
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(comparisons, 2)
+        }
+    }
+
+    func testThreeWayRestoreKeepsEditsAndDeletions() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "old-host", auth: "old-token", api: "old-key"]])
+            let activation = fixture.activation
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            try fixture.writeSettings(["env": [base: "manual-host", "OTHER": "manual"]])
+            XCTAssertEqual(try activation.unuse()?.keptKeys, [base])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], [base: "manual-host", api: "old-key", "OTHER": "manual"])
+
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            try fixture.writeSettings(["env": [base: firstEndpoint.baseURL, auth: firstEndpoint.token, api: "manual-key"]])
+            XCTAssertEqual(try activation.unuse()?.keptKeys, [api])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], [base: "manual-host", api: "manual-key"])
+        }
+    }
+
+    func testSettingsConflictsRefuseWithoutWriting() throws {
+        try withFixture { fixture in
+            let examples: [(String, [String: Any])] = [
+                ("apiKeyHelper", ["apiKeyHelper": NSNull()]),
+                ("CLAUDE_CODE_USE_BEDROCK", ["env": ["CLAUDE_CODE_USE_BEDROCK": "true"]]),
+                ("CLAUDE_CODE_USE_VERTEX", ["env": ["CLAUDE_CODE_USE_VERTEX": "1"]]),
+                ("CLAUDE_CODE_USE_VERTEX", ["env": ["CLAUDE_CODE_USE_VERTEX": true]]),
+            ]
+            for (key, document) in examples {
+                try fixture.writeSettings(document)
+                try assertRefused(fixture, reason: .conflict(key))
+            }
+            try fixture.writeSettings(["env": ["CLAUDE_CODE_USE_BEDROCK": "false", "CLAUDE_CODE_USE_VERTEX": "0"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+        }
+    }
+
+    func testMalformedAndOversizedSettingsRefuseWithoutWriting() throws {
+        try withFixture { fixture in
+            for raw in [#"{"env":{"BROKEN":}}"#, #"{"env":{"KEEP":"1",}}"#, #"{"env":{},}"#,
+                        #"{"env":{} /* comment */}"#, #"{"env":null}"#, "[]"] {
+                try fixture.writeSettingsBytes(Data(raw.utf8))
+                try assertRefused(fixture, reason: .unsafeSettings)
+            }
+            try fixture.writeSettingsBytes(Data(repeating: 32, count: 1024 * 1024 + 1))
+            try assertRefused(fixture, reason: .unsafeSettings)
+        }
+    }
+
+    func testSymlinkAndNonregularFilesAreRefused() throws {
+        try withFixture { fixture in
+            let target = fixture.home.appendingPathComponent("fixture.json")
+            let unchanged = Data(#"{"env":{}}"#.utf8)
+            try unchanged.write(to: target)
+            try FileManager.default.createDirectory(at: fixture.settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: fixture.settings, withDestinationURL: target)
+            try assertRefused(fixture, reason: .unsafeSettings)
+            XCTAssertEqual(try Data(contentsOf: target), unchanged)
+            var link = stat()
+            XCTAssertEqual(lstat(fixture.settings.path, &link), 0)
+            XCTAssertEqual(link.st_mode & S_IFMT, S_IFLNK)
+            try FileManager.default.removeItem(at: fixture.settings)
+            XCTAssertEqual(mkfifo(fixture.settings.path, 0o600), 0)
+            XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .unsafeSettings)
+            }
+        }
+    }
+
+    func testUnuseRefusesUnsafeSettingsAndCanBeRetried() throws {
+        try withFixture { fixture in
+            let activation = fixture.activation
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let previous = try Data(contentsOf: fixture.settings)
+            let invalid = Data("{malformed".utf8)
+            try fixture.writeSettingsBytes(invalid)
+            XCTAssertThrowsError(try activation.unuse()) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .unsafeSettings)
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), invalid)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+            try fixture.writeSettingsBytes(previous)
+            XCTAssertEqual(try activation.unuse()?.keptKeys, [])
+        }
+    }
+
+    func testPreRenameRetryDetectsSameSizeInPlaceEditsAndPreservesConcurrentChange() throws {
+        try withFixture { fixture in
+            try fixture.writeSettingsBytes(Data(#"{"env":{"KEEP":"a"}}"#.utf8))
+            var comparisons = 0
+            let activation = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                comparisons += 1
+                if comparisons == 1 { try fixture.writeSettingsBytes(Data(#"{"env":{"KEEP":"b"}}"#.utf8)) }
+            }
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(comparisons, 2)
+            XCTAssertEqual(try fixture.readSettingsEnv()["KEEP"] as? String, "b")
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+        }
+    }
+
+    func testFailedSwitchKeepsEarlierActivationAfterTwoConcurrentChanges() throws {
+        try withFixture { fixture in
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            var comparisons = 0
+            let activation = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                comparisons += 1
+                var document = try fixture.readSettings()
+                document["editor"] = comparisons
+                try fixture.writeSettings(document)
+            }
+            XCTAssertThrowsError(try activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            }
+            XCTAssertEqual(comparisons, 2)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            XCTAssertEqual(try fixture.readSettings()["editor"] as? Int, 2)
+            XCTAssertEqual(try fixture.readSettingsEnv()[auth] as? String, firstEndpoint.token)
+        }
+    }
+
+    func testInterruptedSwitchReconcilesOnEitherSideOfTheSettingsRename() throws {
+        try withFixture { fixture in
+            let original: [String: String] = [auth: "original-token", api: "original-key"]
+            try fixture.writeSettings(["env": original])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let stateURL = fixture.paths.pluginHostActivationFile
+            var pending: Data?
+            let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                pending = try Data(contentsOf: stateURL)
+                throw PluginHostActivation.Failure.io
+            }
+            XCTAssertThrowsError(try interrupted.use(second, endpoint: secondEndpoint, lookup: endpoint(for:)))
+            try FileOps.writeAtomically(XCTUnwrap(pending), to: stateURL, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+
+            let committed = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                pending = try Data(contentsOf: stateURL)
+            }
+            try committed.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            try FileOps.writeAtomically(XCTUnwrap(pending), to: stateURL, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), second)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], original)
+        }
+    }
+
+    func testDeletedSettingsAreLeftMissing() throws {
+        try withFixture { fixture in
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            try FileManager.default.removeItem(at: fixture.settings)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.settings.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+        }
+    }
+
+    func testHostActivationControlWireAndOlderRows() throws {
+        let selection = PluginAccountSelection(accountFlag: first.account.rawValue, envAccount: second.account.rawValue)
+        let use = ControlRequest.pluginUse(first.pluginID, selection)
+        XCTAssertEqual(try ControlRequest.parse(use.line()).get(), use)
+        XCTAssertEqual(try ControlRequest.parse(ControlRequest.pluginUnuse.line()).get(), .pluginUnuse)
+        XCTAssertThrowsError(try ControlRequest.parse(Data(#"{"cmd":"plugin_unuse","plugin":"hello-http"}"#.utf8)).get())
+        let row = PluginAccountSummary(account: first.account, enabled: true, state: .waitingVM, active: true)
+        let bytes = try JSONEncoder().encode(row)
+        XCTAssertEqual(try JSONDecoder().decode(PluginAccountSummary.self, from: bytes), row)
+        let oldBytes = Data(#"{"account":"first","enabled":true,"state":"waiting_vm"}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(PluginAccountSummary.self, from: oldBytes).active)
+        let response = ControlResponse.ok(["kept_keys": [auth]])
+        XCTAssertEqual(ControlResponse.parse(response)?.keptHostKeys, [auth])
+        XCTAssertNil(ControlResponse.parse(ControlResponse.ok(["kept_keys": ["unexpected"]])))
+    }
+
+    private func endpoint(for reference: PluginHostActivation.Reference) -> PluginHostActivation.Endpoint? {
+        if reference == first { return firstEndpoint }
+        return reference == second ? secondEndpoint : nil
+    }
+
+    private func assertRefused(_ fixture: Fixture, reason: PluginHostActivation.Failure,
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+        let before = try Data(contentsOf: fixture.settings)
+        XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)), file: file, line: line) {
+            XCTAssertEqual($0 as? PluginHostActivation.Failure, reason, file: file, line: line)
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.settings), before, file: file, line: line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path), file: file, line: line)
+    }
+
+    private func mode(_ url: URL) throws -> mode_t {
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0 else { throw POSIXError(.ENOENT) }
+        return metadata.st_mode & 0o7777
+    }
+
+    private struct Fixture {
+        let paths: CCHPaths
+        let home: URL
+        var settings: URL { home.appendingPathComponent(".claude/settings.json") }
+        var activation: PluginHostActivation { PluginHostActivation(paths: paths, home: home) }
+
+        func readSettings() throws -> [String: Any] { try read(settings) }
+        func readState() throws -> [String: Any] { try read(paths.pluginHostActivationFile) }
+        func readSettingsEnv() throws -> [String: Any] {
+            try XCTUnwrap(readSettings()["env"] as? [String: Any])
+        }
+
+        private func read(_ url: URL) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        }
+
+        func writeSettings(_ document: [String: Any]) throws {
+            try writeSettingsBytes(JSONSerialization.data(withJSONObject: document))
+        }
+
+        func writeSettingsBytes(_ data: Data) throws {
+            try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: settings)
+        }
+    }
+
+    private func withFixture(_ body: (Fixture) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let home = root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root.appendingPathComponent("data"))
+        try DataLayout.prepare(paths.root)
+        try body(Fixture(paths: paths, home: home))
+    }
+}

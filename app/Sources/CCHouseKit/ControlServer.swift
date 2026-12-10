@@ -261,7 +261,7 @@ final class ControlServer {
         }
         requests.insert(fd)
         switch req {
-        case .pluginList, .pluginOn, .pluginOff, .pluginAdd, .pluginRemove:
+        case .pluginList, .pluginOn, .pluginOff, .pluginUse, .pluginUnuse, .pluginAdd, .pluginRemove:
             pluginWork[fd] = Task { [weak self, weak model] in
                 guard let self, let model else { return }
                 let result = await self.pluginResponse(req, model: model)
@@ -360,7 +360,7 @@ final class ControlServer {
             } catch {
                 finish(fd, ControlResponse.error("设为默认账号失败：\(error)", code: "state_write_failed"))
             }
-        case .list, .getDefault, .pasteClipboardImage, .pluginList, .pluginOn, .pluginOff, .pluginAdd, .pluginRemove:
+        case .list, .getDefault, .pasteClipboardImage, .pluginList, .pluginOn, .pluginOff, .pluginUse, .pluginUnuse, .pluginAdd, .pluginRemove:
             break
         }
     }
@@ -380,6 +380,12 @@ final class ControlServer {
             case .pluginOff(let id, let selection):
                 let account = try await model.plugins.disable(id, selection: selection)
                 return ControlResponse.ok(["account": account.rawValue, "plugin": id, "state": PluginPhase.stopped.rawValue])
+            case .pluginUse(let id, let selection):
+                let result = try model.plugins.use(id, selection: selection)
+                return ControlResponse.ok(["account": result.account.rawValue, "plugin": id, "waiting_for_vm": result.waitingForVM])
+            case .pluginUnuse:
+                let result = try model.plugins.unuse()
+                return ControlResponse.ok(["kept_keys": result?.keptKeys ?? []])
             case .pluginAdd(let path):
                 let entry = try await model.plugins.addLocal(path)
                 return ControlResponse.ok(["plugin": entry.id, "version": entry.version, "sha256": entry.sha256])

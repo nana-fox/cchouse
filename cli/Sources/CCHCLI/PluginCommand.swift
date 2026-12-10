@@ -4,11 +4,13 @@ public enum PluginCommand: Equatable {
     case list
     case on(String, accountFlag: String?)
     case off(String, accountFlag: String?)
+    case use(String, accountFlag: String?)
+    case unuse
     case add(path: String)
     case remove(String)
 
     private enum Verb: String {
-        case ls, on, off, add, rm
+        case ls, on, off, use, unuse, add, rm
     }
 
     /// A nil result leaves `plugin` and `p` available as account names.
@@ -16,16 +18,16 @@ public enum PluginCommand: Equatable {
         guard let raw = args.first, let verb = Verb(rawValue: raw) else { return nil }
         let parameters = Array(args.dropFirst())
         switch verb {
-        case .ls:
+        case .ls, .unuse:
             if let extra = parameters.first { return .failure(.unexpected(extra)) }
-            return .success(.list)
+            return .success(verb == .ls ? .list : .unuse)
         case .add:
             guard let path = parameters.first, !path.isEmpty, !path.hasPrefix("-") else {
                 return .failure(.invalidOption("cch plugin add 需要本地包路径"))
             }
             if parameters.count > 1 { return .failure(.unexpected(parameters[1])) }
             return .success(.add(path: path))
-        case .on, .off, .rm:
+        case .on, .off, .use, .rm:
             guard let id = parameters.first, AccountID.isValid(id) else {
                 return .failure(.invalidOption("cch plugin \(raw) 需要有效的扩展 ID（小写字母、数字或 -，最多 32 位）"))
             }
@@ -41,6 +43,7 @@ public enum PluginCommand: Equatable {
                 if parameters.count > 3 { return .failure(.unexpected(parameters[3])) }
                 accountFlag = parameters[2]
             }
+            if verb == .use { return .success(.use(id, accountFlag: accountFlag)) }
             return .success(verb == .on ? .on(id, accountFlag: accountFlag) : .off(id, accountFlag: accountFlag))
         }
     }
@@ -50,6 +53,8 @@ public enum PluginCommand: Equatable {
         case .list: return .pluginList
         case .on(let id, let flag): return .pluginOn(id, .init(accountFlag: flag, envAccount: envAccount))
         case .off(let id, let flag): return .pluginOff(id, .init(accountFlag: flag, envAccount: envAccount))
+        case .use(let id, let flag): return .pluginUse(id, .init(accountFlag: flag, envAccount: envAccount))
+        case .unuse: return .pluginUnuse
         case .remove(let id): return .pluginRemove(id)
         case .add(let path):
             var absolute = path
@@ -75,7 +80,8 @@ public enum PluginCommand: Equatable {
                 let heading = "\(plugin.id)  \(plugin.name)  \(plugin.version)  \(plugin.source.rawValue)  \(plugin.state.rawValue)"
                 return [heading] + plugin.accounts.map {
                     let intent = $0.enabled ? "已启用" : "未启用"
-                    return "  \($0.account.rawValue)  \(intent)  \($0.state.rawValue)"
+                    let active = $0.active ? "  使用中" : ""
+                    return "  \($0.account.rawValue)  \(intent)  \($0.state.rawValue)\(active)"
                 }
             }.joined(separator: "\n")
         case .on(let id, _):
@@ -88,6 +94,14 @@ public enum PluginCommand: Equatable {
             guard response.plugin == id, let account = response.account.flatMap(AccountID.init),
                   response.pluginState == .stopped else { throw invalid }
             return "\(account.rawValue) 的 \(id) 已停用"
+        case .use(let id, _):
+            guard response.plugin == id, let account = response.account.flatMap(AccountID.init),
+                  let waiting = response.waitingForVM else { throw invalid }
+            let notice = waiting ? "（开机后生效）" : ""
+            return "宿主 Claude Code 已配置为使用 \(account.rawValue) 的 \(id)\(notice)"
+        case .unuse:
+            guard let keptKeys = response.keptHostKeys else { throw invalid }
+            return Self.unuseOutput(keptKeys: keptKeys)
         case .add:
             guard let id = response.plugin, AccountID.isValid(id), let version = response.version else { throw invalid }
             return "已安装本地扩展 \(id) \(version)"
@@ -99,5 +113,17 @@ public enum PluginCommand: Equatable {
             }
             return "已卸载 \(id)"
         }
+    }
+
+    public static func unuseOutput(keptKeys: [String]) -> String {
+        let summary = "宿主 Claude Code 扩展已取消使用"
+        guard !keptKeys.isEmpty else { return summary }
+        return summary + "\n已被手动修改，未还原：\(keptKeys.joined(separator: "、"))"
+    }
+
+    public static func shellWarning(environment: [String: String]) -> String? {
+        let names = PluginHostActivation.Key.allCases.map(\.rawValue).filter { environment[$0] != nil }
+        guard !names.isEmpty else { return nil }
+        return "当前 shell 已设置 \(names.joined(separator: "、"))。启动环境可能覆盖设置，ANTHROPIC_API_KEY 也可能与新令牌冲突。"
     }
 }

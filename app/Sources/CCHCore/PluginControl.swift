@@ -27,6 +27,7 @@ public enum PluginControlError: String, Error, Sendable {
     case libraryBusy = "plugin_busy"
     case unsupported = "plugin_unsupported"
     case notAllowed = "plugin_not_allowed"
+    case hostInterfaceUnavailable = "plugin_host_interface_unavailable"
     case settingsUnreadable = "plugin_settings_unreadable"
     case portInUse = "port_in_use"
     case accountAmbiguous = "account_ambiguous"
@@ -53,11 +54,23 @@ public struct PluginAccountSummary: Codable, Equatable, Sendable {
     public let account: AccountID
     public let enabled: Bool
     public let state: PluginPhase
+    public let active: Bool
 
-    public init(account: AccountID, enabled: Bool, state: PluginPhase) {
+    public init(account: AccountID, enabled: Bool, state: PluginPhase, active: Bool = false) {
         self.account = account
         self.enabled = enabled
         self.state = state
+        self.active = active
+    }
+
+    private enum CodingKeys: String, CodingKey { case account, enabled, state, active }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(account: try fields.decode(AccountID.self, forKey: .account),
+                  enabled: try fields.decode(Bool.self, forKey: .enabled),
+                  state: try fields.decode(PluginPhase.self, forKey: .state),
+                  active: try fields.decodeIfPresent(Bool.self, forKey: .active) ?? false)
     }
 }
 

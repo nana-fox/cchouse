@@ -59,6 +59,8 @@ final class PluginManager {
             guard let cached = self.library else { throw PluginControlError.libraryBusy }
             library = cached
         }
+        let paths = model.store.paths
+        let active = try? model.store.hostActivation.active { HostPluginActivation.endpoint(for: $0, in: paths) }
         let runtimes = model.runtimes.sorted { $0.id < $1.id }
         for runtime in runtimes { runtime.plugins.refreshListeners() }
         return library.plugins.sorted { $0.id < $1.id }.map { entry in
@@ -67,7 +69,9 @@ final class PluginManager {
                           state: entry.state == .installed ? .installed : .removing,
                           accounts: runtimes.map {
                               let projection = $0.plugins.projection(entry)
-                              return PluginAccountSummary(account: $0.id, enabled: projection.enabled, state: projection.phase)
+                              let isActive = entry.state == .installed && active?.account == $0.id && active?.pluginID == entry.id
+                              return PluginAccountSummary(account: $0.id, enabled: projection.enabled, state: projection.phase,
+                                                          active: isActive)
                           })
         }
     }
@@ -93,7 +97,7 @@ final class PluginManager {
         let initialState: AccountRuntime.VMState
     }
 
-    private func beginChange(_ id: String, selection: PluginAccountSelection, enabled: Bool) throws -> Change {
+    private func beginChange(_ id: String, selection: PluginAccountSelection, enabled: Bool, hostUse: Bool = false) throws -> Change {
         let lease = try lock()
         defer { withExtendedLifetime(lease) {} }
         let library = try read(lease)
@@ -102,6 +106,10 @@ final class PluginManager {
         guard let runtime = model.runtime(account) else { throw PluginControlError.busy }
         guard let entry = library.plugins.first(where: { $0.id == id }) else { throw PluginControlError.pluginNotFound }
         guard entry.state == .installed else { throw PluginControlError.libraryBusy }
+        if hostUse {
+            let manifest = try PluginArtifactStore.manifest(for: entry, in: model.store.paths)
+            guard HostPluginActivation.canUse(manifest.http) else { throw PluginControlError.hostInterfaceUnavailable }
+        }
         guard let permit = runtime.beginPluginEdit(id) else { throw PluginControlError.busy }
         do {
             var settings: AccountPluginSettings
@@ -135,6 +143,13 @@ final class PluginManager {
             }
             let initial = runtime.vmState
             runtime.plugins.configurationChanged()
+            if !enabled {
+                _ = HostPluginActivation.automaticRestore {
+                    try model.store.hostActivation.unuse {
+                        $0.account == account && $0.pluginID == id
+                    }
+                }
+            }
             return Change(runtime: runtime, owner: permit, credential: credential, initialState: initial)
         } catch {
             runtime.finishPluginEdit(permit)
@@ -148,6 +163,31 @@ final class PluginManager {
         let state: PluginPhase
         let port: UInt16
         let listening: Bool
+    }
+
+    func use(_ id: String, selection: PluginAccountSelection) throws -> (account: AccountID, waitingForVM: Bool) {
+        let change = try beginChange(id, selection: selection, enabled: true, hostUse: true)
+        defer { change.runtime.finishPluginEdit(change.owner) }
+        guard let credential = change.credential else { throw PluginControlError.writeFailed }
+        let reference = PluginHostActivation.Reference(account: change.runtime.id,
+                                                       accountInstanceUUID: credential.accountInstanceUUID,
+                                                       pluginID: id, tokenVersion: credential.tokenVersion)
+        let paths = model.store.paths
+        do {
+            try model.store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) { active in
+                guard let library, library.plugins.contains(where: { entry in
+                    entry.id == active.pluginID && entry.state == .installed
+                }) else { return nil }
+                return HostPluginActivation.endpoint(for: active, in: paths)
+            }
+        } catch let reason as PluginHostActivation.Failure {
+            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort)
+        }
+        return (change.runtime.id, change.initialState != .running)
+    }
+
+    func unuse() throws -> PluginHostActivation.Restoration? {
+        try model.store.hostActivation.unuse()
     }
 
     func enable(_ id: String, selection: PluginAccountSelection) async throws -> Enabled {
@@ -205,6 +245,9 @@ final class PluginManager {
             library.plugins[index].state = .removing
             try artifacts.writeLibrary(library, in: lease.directory)
             publish(library)
+        }
+        _ = HostPluginActivation.automaticRestore {
+            try model.store.hostActivation.unuse { $0.pluginID == id }
         }
         // A non-nil pending list is written only after every account has been proven stopped
         // for this extension. Its removing state freezes re-enabling until cleanup completes.
@@ -288,6 +331,13 @@ final class PluginManager {
             // An unreadable library has its own overview projection. Ordinary accounts still load.
             store.pluginLibrary = nil
         }
+        if let failure = HostPluginActivation.automaticRestore({
+            try store.hostActivation.unuseInvalid { reference in
+                if let library = store.pluginLibrary,
+                   !library.plugins.contains(where: { $0.id == reference.pluginID && $0.state == .installed }) { return nil }
+                return HostPluginActivation.endpoint(for: reference, in: store.paths)
+            }
+        }) { failures.append(failure) }
     }
 
     /// Only pending removals need periodic local reconciliation. A repaired or removed account
@@ -334,12 +384,15 @@ final class PluginManager {
     }
 
     static func errorMessage(_ error: Error) -> String {
+        if let issue = error as? HostPluginActivation.UseFailure { return issue.message }
+        if let issue = error as? PluginHostActivation.Failure { return issue.description }
         switch errorCode(error) {
         case .pluginNotFound: return "扩展未安装"
         case .invalid: return "扩展制品无效"
         case .libraryBusy: return "扩展正在安装或移除"
         case .unsupported: return "此账号环境暂不支持扩展"
         case .notAllowed: return "此账号的网络模式无法运行扩展"
+        case .hostInterfaceUnavailable: return "此扩展不提供 Claude Code 接口"
         case .settingsUnreadable: return "扩展设置或扩展库无法读取"
         case .portInUse: return "扩展端口已被占用"
         case .accountAmbiguous: return "请指定账号"
