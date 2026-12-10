@@ -195,6 +195,29 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertFalse(fixture.runtime.desktopApps.backupProofStillBound(permit))
     }
 
+    func testLocalBackupFreezeNeverSendsRecoveryFramesAfterGuestGainsDesktopControl() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        fixture.ping(capabilities: [], build: nil)
+        let permit = try XCTUnwrap(fixture.runtime.beginOperation(.exportBackup))
+        defer { fixture.runtime.finishOperation(permit) }
+        try await fixture.runtime.desktopApps.freezeForBackup(permit)
+        let handshake = fixture.serve { try await $0.handshake() }
+        try await handshake.value
+        XCTAssertFalse(fixture.runtime.desktopApps.backupProofStillBound(permit))
+        do {
+            try await fixture.runtime.desktopApps.releaseBackup(permit)
+            XCTFail("A local freeze proof that is no longer bound cannot be released as clean")
+        } catch { XCTAssertEqual(error as? DesktopAppError, .stopUnverified) }
+        let operations = try await fixture.guest.drain()
+        XCTAssertFalse(operations.contains("desktop_quiesce"), "\(operations)")
+        XCTAssertFalse(operations.contains("desktop_release"), "\(operations)")
+        // The local freeze is gone, so a retry has nothing left to release.
+        try await fixture.runtime.desktopApps.releaseBackup(permit)
+        let retry = try await fixture.guest.drain()
+        XCTAssertTrue(retry.isEmpty, "\(retry)")
+    }
+
     @MainActor
     private struct Fixture {
         let root: URL
@@ -323,6 +346,24 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             let proof = try await request("desktop_status")
             XCTAssertEqual(proof["lease_id"]?.string, lease)
             try await reply(proof, snapshot(installed: installed, incomplete: incomplete, quiescence: clear(lease)))
+        }
+
+        /// Every frame the host has sent so far, answering policy frames so none stays pending.
+        func drain() async throws -> [String] {
+            var operations: [String] = []
+            while true {
+                let deadline = ContinuousClock.now.advanced(by: .milliseconds(200))
+                guard let bytes = try? reader.line(limit: DesktopGuest.maxFrame, by: deadline, exact: true) else {
+                    return operations
+                }
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                let request = object.mapValues(SendableJSON.init)
+                let op = try XCTUnwrap(request["op"]?.string)
+                operations.append(op)
+                if op == "desktop_policy" {
+                    try await reply(request, ["policy_generation": try XCTUnwrap(request["policy_generation"]?.uint64)])
+                }
+            }
         }
 
         func request(_ op: String) async throws -> [String: SendableJSON] {

@@ -515,9 +515,12 @@ final class AccountDesktopApps {
     func releaseBackup(_ permit: AccountTxn.Permit) async throws {
         guard let token = backupLeaseID else { return }
         guard let runtime, runtime.operation == permit else { throw DesktopAppError.stopUnverified }
-        if let backup, backup.lease == nil, backupProofStillBound(permit) {
+        if let backup, backup.lease == nil {
+            // No quiesce frame was ever sent for a local proof, so there is nothing to recover remotely.
+            let bound = backupProofStillBound(permit)
             self.backup = nil
             backupLeaseID = nil
+            guard bound else { throw DesktopAppError.stopUnverified }
             return
         }
         // A failed/lost initial acknowledgement may still have installed the freeze.
