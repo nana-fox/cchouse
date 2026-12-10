@@ -1,2 +1,4 @@
 [ -f ~/.profile ] && . ~/.profile
-if [ -z "$DISPLAY" ] && [ "$(tty)" = /dev/tty1 ]; then exec startx -- -nolisten tcp vt1 >/tmp/x.log 2>&1; fi
+if [ -z "$DISPLAY" ] && [ "$(tty)" = /dev/tty1 ] && /usr/local/bin/cch-normal-boot; then
+  exec startx -- -nolisten tcp -nolisten local vt1 >/tmp/x.log 2>&1
+fi

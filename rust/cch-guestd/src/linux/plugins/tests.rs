@@ -224,6 +224,7 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     group::enable(root, &plugins).unwrap();
     std::fs::create_dir_all("/home/claude").unwrap();
     std::fs::create_dir_all("/mnt/share/__cchouse_transfer__").unwrap();
+    std::fs::create_dir_all("/mnt/cchapps").unwrap();
     fs::checked(unsafe {
         libc::mount(
             c"tmpfs".as_ptr(),
@@ -235,6 +236,10 @@ async fn real_launcher_masks_shares_and_reaps_detached_hello_http() {
     })
     .unwrap();
     let masks = isolation::prepare(Path::new("/home/claude")).unwrap();
+    std::fs::create_dir_all("/run/user/1000/cch-desktop").unwrap();
+    let _bus = std::os::unix::net::UnixListener::bind("/run/user/1000/bus").unwrap();
+    let _ime =
+        std::os::unix::net::UnixListener::bind("/run/user/1000/cch-desktop/ime.sock").unwrap();
     let parent_mounts = std::fs::read("/proc/self/mountinfo").unwrap();
     let (identity, home) = Identity::plugin("hello-http").unwrap();
     let (again, _) = Identity::plugin("hello-http").unwrap();
@@ -416,6 +421,12 @@ fn hello_http_fixture_child() {
         "/home/claude",
         "/mnt/share",
         "/mnt/share/__cchouse_transfer__",
+        "/mnt/cchapps",
+        "/mnt/cchappmeta",
+        "/var/lib/cch-desktop",
+        "/run/user/1000",
+        "/run/user/1000/bus",
+        "/run/user/1000/cch-desktop/ime.sock",
         "/Users",
         "/Volumes",
     ] {
@@ -424,6 +435,11 @@ fn hello_http_fixture_child() {
             Some(libc::EACCES)
         );
     }
+    let root_parent = unsafe { libc::getppid() };
+    let error = std::fs::read(format!("/proc/{root_parent}/cmdline")).unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EACCES)));
+    assert!(!std::fs::read_dir("/proc").unwrap().flatten()
+        .any(|entry| entry.file_name() == root_parent.to_string().as_str()));
     let mut inherited = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()

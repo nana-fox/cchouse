@@ -486,25 +486,31 @@ struct Transfer {
     deadline: Instant,
 }
 
+pub(super) fn connect_local(display: &str, xauthority: &Path, uid: u32, required: bool) -> io::Result<(RustConnection, usize)> {
+    let local = display.strip_prefix(':').ok_or_else(unavailable)?;
+    let (display, screen) = local.split_once('.').unwrap_or((local, "0"));
+    let number = display.parse::<u16>().map_err(io::Error::other)?;
+    let screen = screen.parse::<usize>().map_err(io::Error::other)?;
+    let socket_path = Path::new("/tmp")
+        .join(".X11-unix")
+        .join(format!("X{number}"));
+    let socket = UnixStream::connect(socket_path)?;
+    let (stream, (_, hostname)) = DefaultStream::from_unix_stream(socket)?;
+    let cookie = cookie(xauthority, uid, display.as_bytes(), &hostname)?.unwrap_or_default();
+    if required && cookie.is_empty() { return Err(unavailable()); }
+    let name = if cookie.is_empty() {
+        Vec::new()
+    } else {
+        b"MIT-MAGIC-COOKIE-1".to_vec()
+    };
+    let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, name, cookie)
+        .map_err(io::Error::other)?;
+    Ok((conn, screen))
+}
+
 impl X11 {
     fn connect(display: &str, xauthority: &Path, uid: u32) -> io::Result<Self> {
-        let local = display.strip_prefix(':').ok_or_else(unavailable)?;
-        let (display, screen) = local.split_once('.').unwrap_or((local, "0"));
-        let number = display.parse::<u16>().map_err(io::Error::other)?;
-        let screen = screen.parse::<usize>().map_err(io::Error::other)?;
-        let socket_path = Path::new("/tmp")
-            .join(".X11-unix")
-            .join(format!("X{number}"));
-        let socket = UnixStream::connect(socket_path)?;
-        let (stream, (_, hostname)) = DefaultStream::from_unix_stream(socket)?;
-        let cookie = cookie(xauthority, uid, display.as_bytes(), &hostname)?.unwrap_or_default();
-        let name = if cookie.is_empty() {
-            Vec::new()
-        } else {
-            b"MIT-MAGIC-COOKIE-1".to_vec()
-        };
-        let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, name, cookie)
-            .map_err(io::Error::other)?;
+        let (conn, screen) = connect_local(display, xauthority, uid, false)?;
         Self::setup(conn, screen)
     }
 

@@ -140,6 +140,11 @@ struct LocalProvisioner: LocalProvisionerProtocol {
         try fm.createDirectory(at: bin, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let required = [
             "autologin.conf", "bash_profile", "cch-chromium", "cch-guestd.service", "cch-netmode",
+            "cch-desktop-client", "cch-desktop-memory.conf", "cch-desktop-mimeapps.list",
+            "cch-desktop-package", "cch-desktop-portals.conf", "cch-desktop-session-probe", "cch-desktop-shutdown",
+            "cch-desktop-shutdown.service", "cch-desktop.desktop", "cch-ime-bridge", "cch-logind.conf",
+            "cch-normal-boot", "cch-normal-boot.conf", "cch-policy-rc-placeholder", "cch-session-slice.conf",
+            "cch-x-session",
             "cch-netmode.service", "cch-packages", "cch-provision.sh", "cch-resize-watch", "cch-set-display-scale",
             "cch-ssh-hostkeys.service", "cch-statusline", "claude", "claude-settings.json", "grub-99-cch.cfg",
             "modules-cch.conf", "netplan-90-cch.yaml", "openbox-autostart", "openbox-rc.xml", "profile-cch.sh",

@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""Own the logind delay independently of the daemon and the guest session."""
+
+import os
+import socket
+import subprocess
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+LOGIND = "org.freedesktop.login1"
+PATH = "/org/freedesktop/login1"
+MANAGER = LOGIND + ".Manager"
+DIRECTORY = Path("/run/cch-desktop-shutdown")
+READY = DIRECTORY / "ready"
+
+
+def main():
+    if sorted(os.listdir("/sys/class/net")) == ["lo"] and not any(
+        p.read_text().strip() == "0x0001" for p in Path("/sys/bus/virtio/devices").glob("*/device")
+    ):
+        return
+    loop = GLib.MainLoop()
+    system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    owner = system.call_sync(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+        GLib.Variant("(s)", (LOGIND,)), None, Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+    logind_pid = system.call_sync(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+        GLib.Variant("(s)", (owner,)), None, Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+    fd = None
+    stale = False
+
+    def gate():
+        READY.unlink(missing_ok=True)
+
+    def owner_changed(*args):
+        nonlocal stale
+        stale = True
+        gate()
+        loop.quit()
+
+    def shutdown(_connection, _sender, _path, _interface, _member, parameters, *_):
+        if not parameters.unpack()[0]:
+            return
+        gate()
+        try:
+            with socket.socket(socket.AF_UNIX) as control:
+                control.settimeout(7.5)
+                control.connect("/run/cch-guestd/desktop/shutdown.sock")
+                control.sendall(b"stop\n")
+                control.recv(16)
+        except OSError:
+            pass
+        loop.quit()
+
+    def setting(key):
+        result = system.call_sync(
+            owner, PATH, "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (MANAGER, key)), None, Gio.DBusCallFlags.NONE, 1500, None)
+        return result.unpack()[0]
+
+    system.signal_subscribe(owner, MANAGER, "PrepareForShutdown", PATH, None,
+                            Gio.DBusSignalFlags.NONE, shutdown)
+    system.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                            "/org/freedesktop/DBus", LOGIND, Gio.DBusSignalFlags.NONE, owner_changed)
+    try:
+        settings = {}
+        section = None
+        config = subprocess.check_output(
+            ["/usr/bin/systemd-analyze", "cat-config", "systemd/logind.conf"],
+            timeout=2, text=True)
+        for line in config.splitlines():
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line
+            elif section == "[Login]" and line and line[0] not in "#;":
+                key, sep, value = line.partition("=")
+                if sep:
+                    settings[key.strip()] = value.strip()
+        if (settings.get("HandlePowerKey") != "poweroff"
+                or settings.get("PowerKeyIgnoreInhibited") != "no"):
+            raise RuntimeError("unverified power-key route")
+        # Check that this logind instance is watching a kernel power-button
+        # event device. The VM's real ACPI event is exercised in integration.
+        has_power_key = False
+        for descriptor in (Path("/proc") / str(logind_pid) / "fd").iterdir():
+            try:
+                target = os.readlink(descriptor)
+                if target.startswith("/dev/input/event"):
+                    capability = Path("/sys/class/input") / Path(target).name / "device/capabilities/key"
+                    # The kernel writes the highest word first.
+                    words = capability.read_text().split()
+                    index, bit = divmod(116, 64)  # Linux ARM64 unsigned long
+                    if len(words) > index:
+                        has_power_key |= bool(int(words[-index - 1], 16) & (1 << bit))
+            except (OSError, ValueError):
+                continue
+        if not has_power_key:
+            raise RuntimeError("logind has no power-key event device")
+        result, descriptors = system.call_with_unix_fd_list_sync(
+            owner, PATH, MANAGER, "Inhibit",
+            GLib.Variant("(ssss)", ("shutdown", "cchouse", "Stop the desktop application", "delay")),
+            GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 1500, None, None)
+        fd = descriptors.get(result.unpack()[0])
+        os.set_inheritable(fd, False)
+        if setting("PreparingForShutdown") or setting("InhibitDelayMaxUSec") != 8_000_000:
+            raise RuntimeError("logind unavailable")
+        temp = DIRECTORY / ".ready"
+        temp.write_text(f"{os.getpid()}\n")
+        temp.replace(READY)
+        loop.run()
+        if stale:
+            raise RuntimeError("logind owner changed")
+    finally:
+        gate()
+        if fd is not None:
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    main()

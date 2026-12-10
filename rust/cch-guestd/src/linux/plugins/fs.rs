@@ -16,11 +16,11 @@ use std::{
 use super::super::share::mount_id;
 use super::super::share::open_dir;
 
-pub(super) fn invalid() -> io::Error {
+pub(in crate::linux) fn invalid() -> io::Error {
     io::Error::other("unverified plugin filesystem")
 }
 
-pub(super) fn checked(value: libc::c_int) -> io::Result<()> {
+pub(in crate::linux) fn checked(value: libc::c_int) -> io::Result<()> {
     if value < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -28,17 +28,17 @@ pub(super) fn checked(value: libc::c_int) -> io::Result<()> {
     }
 }
 
-pub(super) fn owned(fd: RawFd) -> io::Result<OwnedFd> {
+pub(in crate::linux) fn owned(fd: RawFd) -> io::Result<OwnedFd> {
     checked(fd)?;
     // SAFETY: the caller passes the return value of an fd-creating syscall.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-pub(super) fn path(dir: &impl AsRawFd) -> PathBuf {
+pub(in crate::linux) fn path(dir: &impl AsRawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
-pub(super) fn open_absolute(path: &Path) -> io::Result<File> {
+pub(in crate::linux) fn open_absolute(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(invalid());
     }
@@ -52,7 +52,7 @@ pub(super) fn open_absolute(path: &Path) -> io::Result<File> {
     Ok(dir.into())
 }
 
-pub(super) fn directory(dir: &File, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+pub(in crate::linux) fn directory(dir: &File, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
     let meta = dir.metadata()?;
     if !meta.is_dir() || meta.uid() != uid || meta.gid() != gid || meta.mode() & 0o7777 != mode {
         return Err(invalid());
@@ -62,7 +62,7 @@ pub(super) fn directory(dir: &File, uid: u32, gid: u32, mode: u32) -> io::Result
 
 /// Existing directories are checked without modifying them. Only a just-created
 /// directory may have its ownership or permissions set.
-pub(super) fn ensure_dir(
+pub(in crate::linux) fn ensure_dir(
     parent: &File,
     name: &CStr,
     uid: u32,
@@ -92,7 +92,7 @@ pub(super) fn ensure_dir(
     result
 }
 
-pub(super) fn root_owned_path(path: &Path) -> io::Result<File> {
+pub(in crate::linux) fn root_owned_path(path: &Path) -> io::Result<File> {
     let mut dir = open_absolute(Path::new("/"))?;
     for component in path.components().skip(1) {
         let Component::Normal(component) = component else {
@@ -107,7 +107,7 @@ pub(super) fn root_owned_path(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-pub(super) fn open_node(parent: &File, name: &CStr) -> io::Result<File> {
+pub(in crate::linux) fn open_node(parent: &File, name: &CStr) -> io::Result<File> {
     // O_PATH inspects a device, symlink or FIFO without opening it for I/O.
     let fd = unsafe {
         libc::openat(
@@ -119,7 +119,7 @@ pub(super) fn open_node(parent: &File, name: &CStr) -> io::Result<File> {
     Ok(owned(fd)?.into())
 }
 
-pub(super) fn remove_tree(parent: &File, name: &CStr, mount: u64) -> io::Result<()> {
+pub(in crate::linux) fn remove_tree(parent: &File, name: &CStr, mount: u64) -> io::Result<()> {
     let node = match open_node(parent, name) {
         Ok(node) => node,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -137,7 +137,7 @@ pub(super) fn remove_tree(parent: &File, name: &CStr, mount: u64) -> io::Result<
 /// Traverses a tree whose writers have stopped. Use a stack of relative names
 /// and reopen ".." from the pinned directory when ascending, so an arbitrary
 /// depth costs neither call stack nor one open descriptor per level.
-pub(super) fn remove_open_tree(
+pub(in crate::linux) fn remove_open_tree(
     parent: &File,
     name: &CStr,
     mut node: File,
@@ -202,12 +202,14 @@ fn unlink(parent: &File, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     checked(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) })
 }
 
-pub(super) struct Mount<'a> {
+pub(in crate::linux) struct Mount<'a> {
     pub id: &'a [u8],
+    pub root: &'a [u8],
     pub target: &'a [u8],
     pub flags: &'a [u8],
     pub fs: &'a [u8],
     pub source: &'a [u8],
+    pub super_options: &'a [u8],
     pub propagates: bool,
 }
 
@@ -215,7 +217,8 @@ impl<'a> Mount<'a> {
     pub fn parse(line: &'a [u8]) -> Option<Self> {
         let mut fields = line.split(|&byte| byte == b' ');
         let id = fields.next()?;
-        let target = fields.nth(3)?;
+        let root = fields.nth(2)?;
+        let target = fields.next()?;
         let flags = fields.next()?;
         let mut propagates = false;
         loop {
@@ -227,10 +230,12 @@ impl<'a> Mount<'a> {
         }
         Some(Self {
             id,
+            root,
             target,
             flags,
             fs: fields.next()?,
             source: fields.next()?,
+            super_options: fields.next()?,
             propagates,
         })
     }
@@ -246,7 +251,7 @@ impl<'a> Mount<'a> {
     }
 }
 
-pub(super) fn mounts(bytes: &[u8]) -> impl Iterator<Item = Option<Mount<'_>>> {
+pub(in crate::linux) fn mounts(bytes: &[u8]) -> impl Iterator<Item = Option<Mount<'_>>> {
     bytes
         .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())

@@ -16,6 +16,10 @@ const PATHS: &[&CStr] = &[
     c"/mnt/cchbin",
     c"/mnt/cchclaude",
     c"/mnt/cchplugins",
+    c"/mnt/cchapps",
+    c"/mnt/cchappmeta",
+    c"/var/lib/cch-desktop",
+    c"/run/user",
     c"/run/cch-guestd",
 ];
 pub(super) const MOUNTINFO_MAX: usize = 1024 * 1024;
@@ -68,6 +72,21 @@ pub(super) fn prepare(home: &Path) -> io::Result<Vec<CString>> {
     for name in [c"Users", c"Volumes"] {
         safe::ensure_dir(&root, name, 0, 0, 0o755, false)?;
     }
+    for (parent, name, mode) in [
+        ("/run", c"user", 0o755),
+        ("/var/lib", c"cch-desktop", 0o700),
+    ] {
+        safe::ensure_dir(&safe::root_owned_path(Path::new(parent))?, name, 0, 0, mode, false)?;
+    }
+    // Reserve the mountpoint before any extension starts, including when the
+    // device is absent. An existing VirtioFS root may use a different mode.
+    let mnt = safe::root_owned_path(Path::new("/mnt"))?;
+    for tag in [c"cchapps", c"cchappmeta"] {
+        let mkdir = unsafe { libc::mkdirat(std::os::fd::AsRawFd::as_raw_fd(&mnt), tag.as_ptr(), 0o755) };
+        if mkdir != 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
+            return Err(io::Error::last_os_error());
+        }
+    }
     let mut paths = base_paths();
     if let Some(custom) = custom_home_bytes(home, &paths[0])? {
         paths.push(CString::new(custom)?);
@@ -88,13 +107,71 @@ pub(super) fn apply(paths: &[CString], source: &CStr, buffer: &mut [u8]) -> bool
                 ptr::null(),
             ) == 0
     };
-    if !private || !paths.iter().all(|path| mask(path, source)) {
+    if !private
+        || !paths.iter().all(|path| mask(path, source))
+        || unsafe {
+            libc::mount(
+                c"proc".as_ptr(), c"/proc".as_ptr(), c"proc".as_ptr(), FLAGS,
+                c"hidepid=invisible".as_ptr().cast(),
+            ) != 0
+        }
+    {
         return false;
     }
     let Some(table) = read_mountinfo(buffer) else {
         return false;
     };
-    verify_table(paths, table) && paths.iter().all(|path| verify_mask(path, source, table))
+    let mut digits = [0; 20];
+    let proc_id = mount_stat(c"/proc").map(|stat| decimal(stat.stx_mnt_id, &mut digits));
+    proc_id.is_some_and(|id| filtered_proc(table, id))
+        && verify_table(paths, table)
+        && paths.iter().all(|path| verify_mask(path, source, table))
+}
+
+fn filtered_proc(table: &[u8], id: &[u8]) -> bool {
+    let mut verified = false;
+    for entry in safe::mounts(table).flatten().filter(|entry| entry.fs == b"proc") {
+        if entry.id == id {
+            let mut options = entry.super_options.split(|&byte| byte == b',');
+            verified = entry.target == b"/proc"
+                && entry.root == b"/"
+                && entry.hardened()
+                && options.clone().any(|option| matches!(option, b"hidepid=invisible" | b"hidepid=2"))
+                && !options.any(|option| option.starts_with(b"gid=") && option != b"gid=0");
+        } else if entry.target != b"/proc" && !entry.target.starts_with(b"/proc/") {
+            return false;
+        }
+    }
+    verified
+}
+
+/// Check the live view after dropping to the extension identity.
+pub(super) fn probe_access(paths: &[CString]) -> bool {
+    let denied = |path: *const libc::c_char, allow_absent| {
+        let fd = unsafe { libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            return false;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EACCES) => true,
+            Some(libc::ENOENT) => allow_absent,
+            _ => false,
+        }
+    };
+    let mut pid = [0; 20];
+    let pid = decimal(unsafe { libc::getppid() } as u64, &mut pid);
+    let mut command = [0; 40];
+    command[..6].copy_from_slice(b"/proc/");
+    command[6..6 + pid.len()].copy_from_slice(pid);
+    command[6 + pid.len()..14 + pid.len()].copy_from_slice(b"/cmdline");
+    // O_RDONLY on a mode-0000 mount tests access to the mountpoint itself.
+    paths.iter().all(|path| denied(path.as_ptr(), true))
+        && denied(c"/mnt/cchapps".as_ptr(), false)
+        && denied(c"/mnt/cchappmeta".as_ptr(), false)
+        && denied(c"/run/user".as_ptr(), false)
+        && denied(c"/var/lib/cch-desktop".as_ptr(), false)
+        && denied(command.as_ptr().cast(), true)
 }
 
 pub(super) fn probe_source(instance_id: &str) -> CString {
@@ -255,6 +332,17 @@ fn verify_mask(path: &CStr, source: &CStr, table: &[u8]) -> bool {
         })
 }
 
+fn mount_stat(path: &CStr) -> Option<libc::statx> {
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::statx(
+            libc::AT_FDCWD, path.as_ptr(), libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID, &mut stat,
+        )
+    };
+    (result == 0 && stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat)
+}
+
 fn verify_table(paths: &[CString], table: &[u8]) -> bool {
     !table.is_empty()
         && safe::mounts(table).all(|entry| {
@@ -349,6 +437,9 @@ mod tests {
     #[test]
     fn base_paths_and_custom_home_validation() {
         let masks = base_paths();
+        for path in [c"/mnt/cchapps", c"/mnt/cchappmeta", c"/var/lib/cch-desktop", c"/run/user"] {
+            assert!(masks.iter().any(|mask| mask.as_c_str() == path));
+        }
         assert_eq!(masks.first().map(CString::as_c_str), Some(c"/home/claude"));
         assert_eq!(masks.last().map(CString::as_c_str), Some(c"/tmp/.X11-unix"));
         let default = &masks[0];
@@ -369,5 +460,19 @@ mod tests {
         ] {
             assert!(custom_home_bytes(Path::new(invalid), default).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn proc_table_checks_filter_flags_and_rejects_external_aliases() {
+        let good = b"44 20 0:44 / /proc ro,nosuid,nodev,noexec - proc proc ro,hidepid=invisible\n";
+        assert!(filtered_proc(good, b"44"));
+        assert!(!filtered_proc(good, b"45"));
+        let weak = b"44 20 0:44 / /proc ro,nosuid,nodev - proc proc ro,hidepid=invisible\n";
+        assert!(!filtered_proc(weak, b"44"));
+        let group = b"44 20 0:44 / /proc ro,nosuid,nodev,noexec - proc proc ro,hidepid=invisible,gid=1000\n";
+        assert!(!filtered_proc(group, b"44"));
+        let mut alias = good.to_vec();
+        alias.extend(b"45 20 0:45 / /mnt/proc-alias ro,nosuid,nodev,noexec - proc proc ro\n");
+        assert!(!filtered_proc(&alias, b"44"));
     }
 }

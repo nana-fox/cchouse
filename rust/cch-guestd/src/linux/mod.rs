@@ -5,6 +5,7 @@ mod chromium_pause;
 mod clipboard_image;
 mod control;
 mod desktop;
+mod desktop_apps;
 mod gitconfig;
 mod ime;
 mod open2;
@@ -43,17 +44,27 @@ pub fn run() -> io::Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let share_user = Arc::clone(&user);
-            tokio::spawn(async move { share::mount_on_start(&share_user).await });
-            state.plugins.start(user.home.clone());
+            let maintenance = desktop_apps::maintenance();
+            if !maintenance {
+                let share_user = Arc::clone(&user);
+                tokio::spawn(async move { share::mount_on_start(&share_user).await });
+                state.plugins.start(user.home.clone());
+            }
             let control_listen = listen(CONTROL_PORT)?;
-            let pty_listen = listen(PTY_PORT)?;
-            let ssh_listen = listen(SSH_PORT)?;
-            let browser_listen = control::bind_open_url(&user)?;
             let control = Arc::new(control::Control::new(
                 Arc::clone(&user),
                 Arc::clone(&state),
+                maintenance,
             )?);
+            if maintenance {
+                return serve(
+                    control_listen, 8, move |stream| Arc::clone(&control).serve(stream),
+                    None::<fn(VsockStream)>,
+                ).await;
+            }
+            let pty_listen = listen(PTY_PORT)?;
+            let ssh_listen = listen(SSH_PORT)?;
+            let browser_listen = control::bind_open_url(&user)?;
             let pty_user = Arc::clone(&user);
             let vsock_control = Arc::clone(&control);
             let busy = Arc::new(Semaphore::new(BUSY_REPLIES));

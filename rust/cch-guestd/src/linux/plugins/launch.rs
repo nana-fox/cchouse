@@ -125,6 +125,9 @@ pub(super) fn start(group: &Group, program: Program<'_>) -> io::Result<(Child, S
         if !ok {
             fail(status, SPAWN_ERROR);
         }
+        if !isolation::probe_access(program.masks) {
+            fail(status, MASK_ERROR);
+        }
         // Private data created by the extension starts owner-only.
         unsafe {
             libc::umask(0o077);

@@ -1,0 +1,540 @@
+#!/usr/bin/python3 -I
+"""Root-only package transaction. The daemon supplies the verified staging plan."""
+
+import hashlib
+import fcntl
+from contextlib import ExitStack
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+APP = "claude-desktop"
+ENTRY = Path("/usr/bin/claude-desktop")
+DIVERSION = Path("/usr/bin/claude-desktop.cch-real")
+KEYRING = Path("/usr/share/keyrings/claude-desktop-archive-keyring.asc")
+OPTOUT = Path("/etc/default/claude-desktop")
+WRAPPER = b"#!/bin/sh\nexec /usr/local/bin/cch-desktop-client launch \"$@\"\n"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8",
+       "DEBIAN_FRONTEND": "noninteractive"}
+APT_ROOTS = tuple(map(Path, (
+    "/etc/apt/sources.list", "/etc/apt/sources.list.d", "/etc/apt/apt.conf",
+    "/etc/apt/apt.conf.d", "/etc/apt/trusted.gpg", "/etc/apt/trusted.gpg.d",
+    "/etc/apt/keyrings", "/usr/share/keyrings",
+)))
+UNIT_ROOTS = tuple(map(Path, (
+    "/etc/systemd/system", "/etc/systemd/user", "/usr/lib/systemd/system",
+    "/usr/lib/systemd/user", "/etc/xdg/autostart", "/etc/crontab",
+    "/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly",
+    "/etc/cron.monthly", "/etc/cron.yearly", "/var/spool/cron",
+)))
+# Only these dependency units can be introduced by an offline plan. They
+# provide session services, never system/network timers or app autostart.
+SESSION_UNITS = {
+    "gnome-keyring-daemon.service": "gnome-keyring",
+    "gnome-keyring-daemon.socket": "gnome-keyring",
+    "xdg-desktop-portal-gtk.service": "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal.service": "xdg-desktop-portal",
+    "xdg-document-portal.service": "xdg-desktop-portal",
+    "xdg-permission-store.service": "xdg-desktop-portal",
+    "xdg-desktop-portal-rewrite-launchers.service": "xdg-desktop-portal",
+    "gcr-ssh-agent.service": "gcr4",
+    "gcr-ssh-agent.socket": "gcr4",
+    "dconf.service": "dconf-service",
+    "glib-pacrunner.service": "glib-networking-services",
+}
+SESSION_AUTOSTART = {
+    "gnome-keyring-pkcs11.desktop", "gnome-keyring-secrets.desktop", "gnome-keyring-ssh.desktop",
+}
+
+
+class Unverified(Exception):
+    pass
+
+
+def command(args, *, env=ENV, capture=False, check=True, input=None):
+    return subprocess.run(args, env=env, check=check, input=input,
+                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=490,
+                          stdin=subprocess.DEVNULL if input is None else None)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def snapshot(roots):
+    entries = {}
+
+    def visit(path):
+        try:
+            meta = path.lstat()
+        except FileNotFoundError:
+            entries[path] = None
+            return
+        attributes = meta.st_mode, meta.st_uid, meta.st_gid
+        if stat.S_ISDIR(meta.st_mode):
+            entries[path] = attributes
+            for child in sorted(path.iterdir()):
+                visit(child)
+        elif stat.S_ISLNK(meta.st_mode):
+            target = os.readlink(path)
+            # A source/config symlink can affect APT without changing its link text.
+            if any(path.is_relative_to(root) for root in APT_ROOTS):
+                attributes += (digest(path) if path.is_file() else None,)
+            entries[path] = (*attributes, target)
+        elif stat.S_ISREG(meta.st_mode):
+            entries[path] = (*attributes, digest(path))
+        else:
+            raise Unverified()
+
+    for root in roots:
+        visit(root)
+    return entries
+
+
+def apt_state():
+    settings = command(["/usr/bin/apt-config", "dump"], capture=True).stdout
+    sources = command(["/usr/bin/apt-get", "indextargets", "--no-release-info"], capture=True).stdout
+    for root in APT_ROOTS[:2]:
+        for source in (root.iterdir() if root.is_dir() else (root,)):
+            if source.is_file() and source.suffix in (".list", ".sources"):
+                active = b"\n".join(line for line in source.read_bytes().splitlines()
+                                    if not line.lstrip().startswith(b"#"))
+                if re.search(rb"anthropic|claude", active, re.I):
+                    raise Unverified()
+    return snapshot(APT_ROOTS), hashlib.sha256(settings).hexdigest(), hashlib.sha256(sources).hexdigest()
+
+
+def baseline(plan):
+    root = Path(plan["work"]) / "jobs"
+    path = root / (plan["job_id"] + ".baseline")
+    if not path.exists():
+        sources, settings, effective = apt_state()
+        units = snapshot(UNIT_ROOTS)
+        record = {"apt": [[str(path), info] for path, info in sources.items()],
+                  "units": [[str(path), info] for path, info in units.items()],
+                  "settings": settings, "sources": effective}
+        atomic(path, json.dumps(record).encode(), 0o600)
+        return (sources, settings, effective), units
+    record = json.loads(path.read_bytes())
+    def restore(entries):
+        return {Path(path): tuple(info) if info is not None else None for path, info in entries}
+    return (restore(record["apt"]), record["settings"], record["sources"]), restore(record["units"])
+
+
+def verify_apt(before, after, keyring):
+    prior, *prior_effective = before
+    current, *effective = after
+    if prior_effective != effective:
+        raise Unverified()
+    if keyring is not None:
+        meta = KEYRING.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022
+                or digest(KEYRING) != keyring):
+            raise Unverified()
+        prior.pop(KEYRING, None)
+        current.pop(KEYRING, None)
+    if prior != current:
+        raise Unverified()
+
+
+def listing(package):
+    result = command(["/usr/bin/dpkg-query", "-L", package], capture=True)
+    return {Path(line) for line in result.stdout.decode().splitlines() if line.startswith("/")}
+
+
+def verify_units(before, after, planned_names):
+    for item in before.keys() | after.keys():
+        if before.get(item) == after.get(item):
+            continue
+        owner = SESSION_UNITS.get(item.name) if item.parent == Path("/usr/lib/systemd/user") else None
+        if item.parent == Path("/etc/xdg/autostart") and item.name in SESSION_AUTOSTART:
+            owner = "gnome-keyring"
+        if (item in before or owner not in planned_names or item not in listing(owner)
+                or not stat.S_ISREG(item.lstat().st_mode)):
+            raise Unverified()
+
+
+def atomic(path, content, mode):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cch-desktop-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            os.fchmod(file.fileno(), mode)
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def repo_opt_out(previous):
+    enabled = rb"""CLAUDE_DESKTOP_ADD_REPO=(?:false|"false"|'false')"""
+    seen = False
+    for raw in previous.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(b"#"):
+            continue
+        if seen or not re.fullmatch(enabled, line):
+            raise Unverified()
+        seen = True
+    if seen:
+        return previous
+    return previous.rstrip(b"\n") + b'\nCLAUDE_DESKTOP_ADD_REPO="false"\n'
+
+
+def set_repo_opt_out():
+    try:
+        meta = OPTOUT.lstat()
+    except FileNotFoundError:
+        current = b""
+    else:
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+            raise Unverified()
+        current = OPTOUT.read_bytes()
+    validated = repo_opt_out(current)
+    if validated != current:
+        atomic(OPTOUT, validated, 0o644)
+
+
+def identity(package):
+    return package["name"], package["version"], package["architecture"]
+
+
+def installed():
+    query = "${Package}\t${Version}\t${Architecture}\t${Status}\n"
+    stdout = command(["/usr/bin/dpkg-query", "-W", "-f=" + query], capture=True).stdout
+    values = {}
+    for line in stdout.decode().splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4:
+            raise Unverified()
+        name, version, arch, status = fields
+        if (name, arch) in values:
+            raise Unverified()
+        values[name, arch] = version, status
+    return values
+
+
+def exact(db, item):
+    name, version, arch = item
+    return db.get((name, arch)) == (version, "install ok installed")
+
+
+def verify_plan(output, additions, removals):
+    seen_additions, seen_removals = set(), set()
+    for line in output.splitlines():
+        if line.startswith(("Inst ", "Conf ")):
+            match = re.fullmatch(
+                r"(Inst|Conf) ([^:\s]+)(?::([^\s]+))?(?: \[[^]]+\])? \((\S+).* \[([^]]+)\]\)", line)
+            if not match:
+                raise Unverified()
+            verb, name, token_arch, version, arch = match.groups()
+            item = (name, version, arch)
+            if item not in additions or token_arch not in (arch, None):
+                raise Unverified()
+            if verb in ("Inst", "Conf"):
+                seen_additions.add(item)
+        elif line.startswith(("Remv ", "Purg ")):
+            match = re.fullmatch(r"Remv ([^:\s]+)(?::arm64)?(?: \[[^]]+\])?", line)
+            if not match or match[1] not in removals:
+                raise Unverified()
+            seen_removals.add(match[1])
+    if seen_additions != additions or seen_removals != removals:
+        raise Unverified()
+
+
+def verify_actual_plan(lines, changes, remove, work):
+    header = next(lines, "")
+    if header.rstrip("\n") != "VERSION 3":
+        raise Unverified()
+    for line in lines:
+        if line == "\n":
+            break
+    else:
+        raise Unverified()
+    observed, removed = set(), set()
+    for line in lines:
+        fields = line.rstrip("\n").split(" ", 8)
+        if len(fields) != 9:
+            raise Unverified()
+        name, old, old_arch, _, order, version, architecture, _, action = fields
+        if action == "**REMOVE**":
+            if not remove or name != APP or old_arch != "arm64" or old != remove:
+                raise Unverified()
+            removed.add(name)
+            continue
+        item = name, version, architecture
+        if remove or order == ">" or item not in changes:
+            raise Unverified()
+        if action != "**CONFIGURE**":
+            expected = changes[item]
+            path = Path(action)
+            if not path.is_relative_to(work) or not path.is_file() or digest(path) != expected:
+                raise Unverified()
+        observed.add(item)
+    if observed != changes.keys() or removed != ({APP} if remove else set()):
+        raise Unverified()
+
+
+def make_repository(stage, packages, work):
+    records = []
+    for item in packages:
+        path = stage / (item["sha256"] + ".deb")
+        if path.stat().st_size != item["size"] or digest(path) != item["sha256"]:
+            raise Unverified()
+        control = command(["/usr/bin/dpkg-deb", "--field", path], capture=True).stdout.decode()
+        if len(control) > 1024 * 1024 or "\n\n" in control.strip():
+            raise Unverified()
+        values = {}
+        for line in control.splitlines():
+            if not line or line[0].isspace():
+                continue
+            key, separator, value = line.partition(":")
+            key = key.casefold()
+            if not separator or key in values or key in ("filename", "size", "sha256"):
+                raise Unverified()
+            values[key] = value.strip()
+        if (values.get("package"), values.get("version"), values.get("architecture")) != identity(item):
+            raise Unverified()
+        # APT can read only the local file: repository below this directory.
+        os.link(path, work / path.name)
+        records.append(f"{control.rstrip()}\nFilename: ./{path.name}\n"
+                       f"Size: {item['size']}\nSHA256: {item['sha256']}\n\n")
+    (work / "Packages").write_text("".join(records))
+
+
+def configure_apt(work, has_packages):
+    for name in ("lists", "archives", "empty"):
+        (work / name).mkdir()
+    source = f"deb [trusted=yes] file:{work} ./\n" if has_packages else ""
+    (work / "sources.list").write_text(source)
+    (work / "apt.conf").write_text(
+        f'Dir::Etc::parts "{work}/empty"; Dir::Etc::main "/dev/null";\n'
+        f'Dir::Etc::sourcelist "{work}/sources.list"; Dir::Etc::sourceparts "{work}/empty";\n'
+        f'Dir::State::lists "{work}/lists"; Dir::Cache::archives "{work}/archives";\n'
+        'Dir::Cache::pkgcache ""; Dir::Cache::srcpkgcache "";\n'
+        'APT::Sandbox::User "root"; Acquire::Languages "none"; Acquire::Retries "0";\n'
+        'DPkg::Lock::Timeout "0"; APT::Get::AutomaticRemove "false";\n')
+    return {**ENV, "APT_CONFIG": str(work / "apt.conf")}
+
+
+def conceal_runtime(work):
+    if sorted(os.listdir("/sys/class/net")) != ["lo"]:
+        # sysfs reflects its original network namespace until remounted.
+        command(["/bin/mount", "-t", "sysfs", "-o", "ro,nosuid,nodev,noexec", "sysfs", "/sys"])
+    if sorted(os.listdir("/sys/class/net")) != ["lo"]:
+        raise Unverified()
+    policy = work / "policy-rc.d"
+    policy.write_bytes(b"#!/bin/sh\nexit 101\n")
+    policy.chmod(0o755)
+    command(["/bin/mount", "--bind", policy, "/usr/sbin/policy-rc.d"])
+    for target in ("/run", "/tmp", "/var/tmp", "/home"):
+        command(["/bin/mount", "-t", "tmpfs", "-o", "nosuid,nodev,noexec,mode=0755", "tmpfs", target])
+    # Prevent writes to persistent system activation entries even if a package
+    # attempts to enable itself through a symlink without reaching logind.
+    for directory in UNIT_ROOTS:
+        if directory.is_dir() and directory not in (Path("/usr/lib/systemd/user"), Path("/etc/xdg/autostart")):
+            command(["/bin/mount", "--bind", directory, directory])
+            command(["/bin/mount", "-o", "remount,bind,ro", directory])
+
+
+def divert(install):
+    tool = ["/usr/bin/dpkg-divert", "--local", "--rename", "--divert", str(DIVERSION)]
+    current = command(["/usr/bin/dpkg-divert", "--truename", str(ENTRY)], capture=True).stdout
+    if install and current == os.fsencode(ENTRY) + b"\n" and not ENTRY.exists() and not ENTRY.is_symlink():
+        command(tool + ["--add", str(ENTRY)])
+    elif current != os.fsencode(DIVERSION) + b"\n":
+        raise Unverified()
+    if not install:
+        if ENTRY.is_symlink() or ENTRY.read_bytes() != WRAPPER or DIVERSION.exists() or DIVERSION.is_symlink():
+            raise Unverified()
+        ENTRY.unlink()
+        command(tool + ["--remove", str(ENTRY)])
+
+
+def verified_payload():
+    if not DIVERSION.is_file():
+        raise Unverified()
+    identities = []
+    sandboxes = []
+    for path in sorted(listing(APP)):
+        if path == ENTRY:
+            path = DIVERSION
+        meta = path.lstat()
+        if not stat.S_ISREG(meta.st_mode) or not meta.st_mode & 0o111:
+            continue
+        if meta.st_uid != 0 or meta.st_gid != 0 or meta.st_mode & 0o022:
+            raise Unverified()
+        with path.open("rb") as stream:
+            if stream.read(4) == b"\x7fELF":
+                identities.append({"dev": meta.st_dev, "ino": meta.st_ino})
+                if path.name == "chrome-sandbox":
+                    sandboxes.append(path)
+                    if stat.S_IMODE(meta.st_mode) != 0o4755 or os.statvfs(path).f_flag & os.ST_NOSUID:
+                        raise Unverified()
+    if not identities or len(sandboxes) != 1:
+        raise Unverified()
+    userns = Path("/proc/sys/kernel/unprivileged_userns_clone")
+    if (userns.exists() and userns.read_text().strip() != "1") or int(
+        Path("/proc/sys/user/max_user_namespaces").read_text()
+    ) <= 0:
+        raise Unverified()
+    return {"identities": identities, "sandbox": str(sandboxes[0])}
+
+
+def transaction(plan):
+    with tempfile.TemporaryDirectory(prefix="apt-", dir=plan["work"]) as tmp, ExitStack() as mounts:
+        work = Path(tmp)
+        manifest = plan.get("manifest")
+        packages = manifest["packages"] if manifest else []
+        required = {identity(package) for package in packages}
+        base = {identity(package) for package in manifest["base_packages"]} if manifest else set()
+        before = installed()
+        if not all(exact(before, item) for item in base):
+            raise Unverified()
+        env = configure_apt(work, bool(packages))
+        permit = Path(plan["permit"])
+        if manifest:
+            # Keep just the root-only admission files visible. The guestd
+            # activation/shutdown sockets remain under the covered /run.
+            authority = work / "authority"
+            authority.mkdir()
+            command(["/bin/mount", "--bind", permit.parent, authority])
+            mounts.callback(command, ["/bin/umount", authority])
+            command(["/bin/mount", "-o", "remount,bind,ro", authority])
+            permit = authority / permit.name
+        conceal_runtime(work)
+        apt = ["/usr/bin/apt-get"]
+        if manifest:
+            make_repository(Path(plan["stage"]), packages, work)
+            command(apt + ["update", "--error-on=any"], env=env)
+            action = ["install", "--no-install-recommends", "--no-remove"]
+            action += [f"{name}:{arch}={version}" for name, version, arch in sorted(required)]
+            changes = {item for item in required if not exact(before, item)}
+            removals = set()
+        else:
+            version = plan["old_version"]
+            if not exact(before, (APP, version, "arm64")):
+                raise Unverified()
+            action = ["remove", APP + ":arm64"]
+            changes, removals = set(), {APP}
+        simulation = command(apt + ["-s"] + action, capture=True, env=env).stdout.decode()
+        verify_plan(simulation, changes, removals)
+        hook = work / "admission.json"
+        atomic(hook, json.dumps({
+            "changes": [[*identity(package), package["sha256"]] for package in packages
+                        if identity(package) in changes],
+            "remove": plan["old_version"] if not manifest else None,
+            "expires": plan["expires"],
+            "permit": str(permit),
+            "marker": str(Path(plan["work"]) / "jobs" / (plan["job_id"] + ".writing")),
+        }).encode(), 0o600)
+        hook_command = "/usr/local/bin/cch-desktop-package"
+        with (work / "apt.conf").open("a") as config:
+            config.write(f'DPkg::Pre-Install-Pkgs {{ "{hook_command}"; }};\n'
+                         f'DPkg::Tools::Options::{hook_command}::Version "3";\n')
+        command(apt + ["-y"] + action, env={**env, "CCH_APT_ADMISSION": str(hook)})
+        audit = command(["/usr/bin/dpkg", "--audit"], capture=True).stdout
+        if audit:
+            raise Unverified()
+        command(apt + ["check"], env=env)
+        after = installed()
+        if manifest:
+            if not all(exact(after, item) for item in required | base):
+                raise Unverified()
+            if repo_opt_out(OPTOUT.read_bytes()) != OPTOUT.read_bytes():
+                raise Unverified()
+            result = verified_payload()
+            atomic(ENTRY, WRAPPER, 0o755)
+        else:
+            if after.get((APP, "arm64"), ("", ""))[1] not in ("", "deinstall ok config-files"):
+                raise Unverified()
+            divert(False)
+            result = None
+        return result
+
+
+def apt_hook(path):
+    args = json.loads(path.read_bytes())
+    changes = {tuple(item[:3]): item[3] for item in args["changes"]}
+    verify_actual_plan(iter(sys.stdin), changes, args["remove"], path.parent)
+    if args["remove"] is None:
+        permit = Path(args["permit"])
+        with (permit.parent / "admission.lock").open("rb") as admission:
+            fcntl.flock(admission, fcntl.LOCK_EX)
+            authority = json.loads(permit.read_bytes())
+            proc = Path("/proc") / str(authority["pid"]) / "stat"
+            started = int(proc.read_text().rsplit(") ", 1)[1].split()[19])
+            if (time.time() >= args["expires"] or authority["start"] != started
+                    or Path(args["marker"]).stem != authority["job_id"]):
+                raise Unverified()
+            # APT holds its native frontend lock. The daemon can now revoke
+            # further admissions, and this one transaction will finish.
+            atomic(Path(args["marker"]), b"1\n", 0o600)
+        set_repo_opt_out()
+        divert(True)
+    else:
+        atomic(Path(args["marker"]), b"1\n", 0o600)
+
+
+def main():
+    if os.geteuid() != 0:
+        raise Unverified()
+    if len(sys.argv) == 1 and (admission := os.environ.get("CCH_APT_ADMISSION")):
+        apt_hook(Path(admission))
+        return
+    job = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--job":
+        job = sys.argv[2]
+        if not re.fullmatch(r"[a-f0-9]{32}", job):
+            raise Unverified()
+        payload = (Path("/var/lib/cch-desktop/jobs") / (job + ".plan")).read_bytes()
+    elif len(sys.argv) <= 2:
+        payload = sys.stdin.buffer.read(300_000)
+    else:
+        raise Unverified()
+    plan = json.loads(payload)
+    if sys.argv[1:] == ["--isolated"]:
+        print(json.dumps(transaction(plan)))
+        return
+    if job is None and sys.argv[1:]:
+        raise Unverified()
+    root = Path(plan["work"])
+    with (root / "transaction.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        apt_before, units_before = baseline(plan)
+        result = command(["/usr/bin/unshare", "--net", "--mount", "--propagation", "private",
+                          "--", sys.argv[0], "--isolated"], input=payload, capture=True)
+        manifest = plan.get("manifest")
+        verify_apt(apt_before, apt_state(), manifest["keyring_sha256"] if manifest else None)
+        verify_units(units_before, snapshot(UNIT_ROOTS),
+                     {p["name"] for p in manifest["packages"]} if manifest else set())
+        if job is None:
+            print(result.stdout.decode().strip())
+        else:
+            payload = json.loads(result.stdout)
+            installed = plan["commit"]
+            if installed is not None:
+                installed.update(payload)
+            result_path = root / "jobs" / (job + ".result")
+            atomic(result_path, json.dumps({"installed": installed}).encode(), 0o600)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Unverified, OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+        sys.exit(1)
