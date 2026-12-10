@@ -24,6 +24,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     static let removing = "正在移除…"
     static let indexUpdated = "扩展列表已更新"
     static let indexExpired = "扩展列表已过期"
+    static let updateFailed = "更新失败，仍为旧版本"
 
     enum Listing: Equatable {
         case loading
@@ -55,6 +56,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         case installing(String)
         case remove
         case removing
+        case update
+        case updating(String)
         /// 安装 disabled, help 「需要更新 cchouse」.
         case updateRequired
     }
@@ -75,8 +78,9 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             try c.encodeIfPresent(badge, forKey: .badge)
             try c.encode(actionTitle, forKey: .action)
             try c.encode(actionEnabled, forKey: .actionEnabled)
+            try c.encodeIfPresent(secondaryActionTitle, forKey: .secondaryAction)
         }
-        private enum Keys: String, CodingKey { case id, name, detail, badge, action, actionEnabled }
+        private enum Keys: String, CodingKey { case id, name, detail, badge, action, actionEnabled, secondaryAction }
 
         var actionTitle: String {
             switch action {
@@ -84,11 +88,14 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             case .installing(let progress): return progress
             case .remove: return "移除"
             case .removing: return ExtensionsSheetSpec.removing
+            case .update: return "更新"
+            case .updating(let progress): return "正在更新 \(progress)"
             case .updateRequired: return "安装"
             }
         }
 
-        var actionEnabled: Bool { action == .install || action == .remove }
+        var actionEnabled: Bool { action == .install || action == .remove || action == .update }
+        var secondaryActionTitle: String? { action == .update ? "移除" : nil }
     }
 
     /// The line under the list header: loading or the failure reason (with 重试), else nothing.
@@ -101,7 +108,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 
     /// `library == nil` means 扩展库无法读取. `installing` maps an id to its progress text.
     static func derive(listing: Listing, library: [InstalledItem]?, installing: [String: String] = [:],
-                       removing: Set<String> = []) -> Self {
+                       removing: Set<String> = [], updateVersions: [String: String] = [:],
+                       updating: [String: String] = [:]) -> Self {
         guard let library else {
             return .init(status: libraryUnreadable, statusIsError: true, retry: false, libraryUnreadable: true, rows: [])
         }
@@ -109,16 +117,26 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         var seen = Set<String>()
         let installedByID = Dictionary(library.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
-        func installedRow(_ item: InstalledItem, badge: String?) -> Row {
-            Row(id: item.id, name: item.name, detail: detail(item.version, item.description), badge: badge,
-                action: item.removing || removing.contains(item.id) ? .removing : .remove)
+        func installedRow(_ item: InstalledItem, badge: String?, updateVersion: String? = nil) -> Row {
+            let action: Action
+            let version: String
+            if item.removing || removing.contains(item.id) {
+                (action, version) = (.removing, item.version)
+            } else if let progress = updating[item.id] {
+                (action, version) = (.updating(progress), updateVersion.map { "\(item.version) → \($0)" } ?? item.version)
+            } else if let updateVersion {
+                (action, version) = (.update, "\(item.version) → \(updateVersion)")
+            } else {
+                (action, version) = (.remove, item.version)
+            }
+            return Row(id: item.id, name: item.name, detail: detail(version, item.description), badge: badge, action: action)
         }
 
         if case .loaded(let index) = listing {
             for entry in index where !seen.contains(entry.id) && installedByID[entry.id]?.local != true {
                 seen.insert(entry.id)
                 if let installed = installedByID[entry.id] {
-                    rows.append(installedRow(installed, badge: nil))
+                    rows.append(installedRow(installed, badge: nil, updateVersion: updateVersions[installed.id]))
                 } else if let progress = installing[entry.id] {
                     rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
                                     badge: nil, action: .installing(progress)))
@@ -174,6 +192,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     /// Removal confirmation (native alert, `.destructive`).
     static func removeTitle(_ name: String) -> String { "移除「\(name)」？" }
     static let removeMessage = "所有账号将停止使用此扩展。账号环境内的扩展数据会保留。"
+    static func updateTitle(_ name: String) -> String { "更新「\(name)」？" }
+    static let updateMessage = "正在运行的扩展会短暂重启，数据与连接信息保留。"
 }
 
 /// 概览「扩展」 card (docs/ux/README.md §11.3, docs/contracts/plugin.md §8.3).

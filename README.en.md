@@ -81,7 +81,7 @@ Enable **Mac Same-Path** in the account’s Project Folders card to use matching
 
 ### Extensions
 
-Open **Extensions…** to install an extension, then turn on **Start** in a Dedicated Proxy account’s Overview. Once it’s ready, copy its local address and token into your client.
+Open **Extensions…** to install or update an official service extension, then turn on **Start** in a Dedicated Proxy account’s Overview. Once it’s ready, copy its local address and token into your client.
 See the [user guide](docs/plugins-user-guide.md) and [developer guide](docs/plugins-dev-guide.md) (both in Chinese).
 
 ---

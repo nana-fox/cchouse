@@ -2,23 +2,24 @@ import AppKit
 import CCHCore
 import SwiftUI
 
-/// The official index, installs and removals behind the 「扩展」 sheet. Owned by the model so an install
-/// or removal keeps going after the sheet closes; the 概览 card follows the published library.
+/// The model owns store operations so they continue after the 「扩展」 sheet closes.
 @MainActor
 final class ExtensionsCatalog: ObservableObject {
     @Published private(set) var listing: ExtensionsSheetSpec.Listing = .loading
     /// Extension id → 已下载 / 总量 MB.
     @Published private(set) var installing: [String: String] = [:]
+    @Published private(set) var updating: [String: String] = [:]
     @Published private(set) var removing: Set<String> = []
-    /// 扩展列表已更新 / 已过期 or an install / removal failure, until the next action.
+    /// An index notice or store operation failure, until the next action.
     @Published private(set) var notice: String?
     let applications: DesktopExtensionsCatalog
 
     private unowned let model: AppModel
     private var index: PluginIndex?
     private var loadTask: Task<Void, Never>?
-    /// A list read waits for running installs: both need the library lock.
-    private var reloadAfterInstall = false
+    /// A list read waits for active downloads: they share the library lock.
+    private var reloadAfterDownload = false
+    private var downloading: Bool { !installing.isEmpty || !updating.isEmpty }
 
     init(model: AppModel) {
         self.model = model
@@ -36,7 +37,7 @@ final class ExtensionsCatalog: ObservableObject {
     /// Read the signed index; only while the sheet is open.
     func load() {
         guard case .extensions? = model.sheet, loadTask == nil else { return }
-        guard installing.isEmpty else { reloadAfterInstall = true; return }
+        guard !downloading else { reloadAfterDownload = true; return }
         index = nil
         listing = .loading
         refreshLibrary()
@@ -67,7 +68,7 @@ final class ExtensionsCatalog: ObservableObject {
         applications.cancelLoad()
         loadTask?.cancel()
         loadTask = nil
-        reloadAfterInstall = false
+        reloadAfterDownload = false
     }
 
     func retry() {
@@ -81,18 +82,9 @@ final class ExtensionsCatalog: ObservableObject {
         notice = nil
         installing[id] = ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size))
         let artifacts = self.artifacts
-        let part = model.store.paths.pluginPartDir.appendingPathComponent("\(entry.sha256).part")
         let appVersion = Self.appVersion
-        // The download writes a resumable `.part` file; its size is the progress.
-        let meter = Task { [weak self] in
-            while !Task.isCancelled {
-                let size = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value
-                if let size, let self, self.installing[id] != nil {
-                    let progress = ExtensionsSheetSpec.progress(received: size, total: Int64(entry.size))
-                    if self.installing[id] != progress { self.installing[id] = progress }
-                }
-                try? await Task.sleep(for: .milliseconds(250))
-            }
+        let meter = meter(for: entry) { [weak self] in
+            if self?.installing[id] != $0 { self?.installing[id] = $0 }
         }
         Task { [weak self] in
             var failure: Error?
@@ -104,26 +96,92 @@ final class ExtensionsCatalog: ObservableObject {
                 switch failure as? PluginStoreError {
                 case .indexUpdated?:
                     self.notice = ExtensionsSheetSpec.indexUpdated
-                    self.reloadAfterInstall = true
+                    self.reloadAfterDownload = true
                 case .indexExpired?:
                     self.notice = ExtensionsSheetSpec.indexExpired
-                    self.reloadAfterInstall = true
+                    self.reloadAfterDownload = true
                 case .alreadyInstalled?:
                     break
                 default:
                     self.notice = "安装失败：\(Self.installFailure(failure))"
                 }
             }
-            self.refreshLibrary()
-            if self.installing.isEmpty, self.reloadAfterInstall {
-                self.reloadAfterInstall = false
-                self.load()
+            self.downloadFinished()
+        }
+    }
+
+    var updateVersions: [String: String] {
+        guard let index, let library = model.store.pluginLibrary else { return [:] }
+        let installed = Dictionary(uniqueKeysWithValues: library.plugins.map { ($0.id, $0) })
+        let appVersion = Self.appVersion
+        return Dictionary(uniqueKeysWithValues: index.plugins.compactMap { entry in
+            guard let item = installed[entry.id], entry.canUpdate(item, appVersion: appVersion) else { return nil }
+            return (entry.id, entry.version)
+        })
+    }
+
+    func isRunning(_ id: String) -> Bool { model.plugins.isRunning(id) }
+
+    func update(_ id: String) {
+        guard case .extensions? = model.sheet, let index, updating[id] == nil, !removing.contains(id),
+              updateVersions[id] != nil, let entry = index.plugins.first(where: { $0.id == id }) else { return }
+        notice = nil
+        updating[id] = ExtensionsSheetSpec.progress(received: 0, total: Int64(entry.size))
+        let meter = meter(for: entry) { [weak self] in
+            if self?.updating[id] != $0 { self?.updating[id] = $0 }
+        }
+        Task { [weak self] in
+            defer { meter.cancel() }
+            guard let self else { return }
+            do {
+                try await self.model.plugins.update(id, from: index, appVersion: Self.appVersion) {
+                    meter.cancel()
+                    let total = Int64(entry.size)
+                    self.updating[id] = ExtensionsSheetSpec.progress(received: total, total: total)
+                }
+            } catch PluginStoreError.indexUpdated {
+                self.notice = ExtensionsSheetSpec.indexUpdated
+                self.reloadAfterDownload = true
+            } catch PluginStoreError.indexExpired {
+                self.notice = ExtensionsSheetSpec.indexExpired
+                self.reloadAfterDownload = true
+            } catch PluginManager.UpdateFailure.accountBusy {
+                self.notice = "\(ExtensionsSheetSpec.updateFailed)。账号正在执行其他操作。"
+            } catch PluginManager.UpdateFailure.retainedOldVersion {
+                self.notice = ExtensionsSheetSpec.updateFailed
+            } catch PluginManager.UpdateFailure.activeHostInterfaceUnavailable {
+                self.notice = "\(ExtensionsSheetSpec.updateFailed)。新版不兼容 Mac 上的 Claude Code，请先运行 cch plugin unuse 再更新。"
+            } catch {
+                self.notice = "更新失败：\(Self.installFailure(error))"
+            }
+            self.updating[id] = nil
+            self.downloadFinished()
+        }
+    }
+
+    private func meter(for entry: PluginIndex.Entry, report: @escaping @MainActor (String) -> Void) -> Task<Void, Never> {
+        // The download writes a resumable `.part` file; its size is the progress.
+        let part = model.store.paths.pluginPartDir.appendingPathComponent("\(entry.sha256).part")
+        return Task {
+            while !Task.isCancelled {
+                if let size = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value {
+                    report(ExtensionsSheetSpec.progress(received: size, total: Int64(entry.size)))
+                }
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
     }
 
+    private func downloadFinished() {
+        refreshLibrary()
+        if !downloading, reloadAfterDownload {
+            reloadAfterDownload = false
+            load()
+        }
+    }
+
     func remove(_ id: String) {
-        guard !removing.contains(id) else { return }
+        guard !removing.contains(id), updating[id] == nil else { return }
         notice = nil
         removing.insert(id)
         Task { [weak self] in
@@ -157,7 +215,7 @@ final class ExtensionsCatalog: ObservableObject {
     }
 }
 
-/// 「扩展」 (docs/ux/README.md §11.2): one grouped list, 安装 / 移除 per row, 完成 as the only primary.
+/// 「扩展」 (docs/ux/README.md §11.2): one grouped list with 完成 as the only primary.
 struct ExtensionsSheet: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var catalog: ExtensionsCatalog
@@ -165,11 +223,25 @@ struct ExtensionsSheet: View {
     /// Offscreen snapshots pin the list instead of reading the index.
     var preview: ExtensionsSheetSpec?
     var applicationPreview: ExtensionsSheetSpec?
-    @State private var confirmRemoval: Removal?
+    @State private var confirmation: Confirmation?
 
-    struct Removal {
-        let row: ExtensionsSheetSpec.Row
-        let application: Bool
+    private enum Confirmation {
+        case remove(ExtensionsSheetSpec.Row, application: Bool)
+        case update(ExtensionsSheetSpec.Row)
+
+        var title: String {
+            switch self {
+            case let .remove(row, _): ExtensionsSheetSpec.removeTitle(row.name)
+            case let .update(row): ExtensionsSheetSpec.updateTitle(row.name)
+            }
+        }
+
+        var message: String {
+            switch self {
+            case let .remove(_, application): application ? DesktopAppUX.removeNote : ExtensionsSheetSpec.removeMessage
+            case .update: ExtensionsSheetSpec.updateMessage
+            }
+        }
     }
 
     init(catalog: ExtensionsCatalog, preview: ExtensionsSheetSpec? = nil, applicationPreview: ExtensionsSheetSpec? = nil) {
@@ -182,7 +254,8 @@ struct ExtensionsSheet: View {
     private var spec: ExtensionsSheetSpec {
         preview ?? .derive(listing: catalog.listing,
                            library: ExtensionsCatalog.installedItems(model.store.pluginLibrary),
-                           installing: catalog.installing, removing: catalog.removing)
+                           installing: catalog.installing, removing: catalog.removing,
+                           updateVersions: catalog.updateVersions, updating: catalog.updating)
     }
 
     var body: some View {
@@ -206,16 +279,21 @@ struct ExtensionsSheet: View {
             catalog.load()
             if applicationPreview == nil { applications.load() }
         }
-        .alert(confirmRemoval.map { ExtensionsSheetSpec.removeTitle($0.row.name) } ?? "",
-               isPresented: Binding(get: { confirmRemoval != nil }, set: { if !$0 { confirmRemoval = nil } }),
-               presenting: confirmRemoval) { removal in
+        .alert(confirmation?.title ?? "",
+               isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+               presenting: confirmation) { action in
             Button("取消", role: .cancel) {}
-            Button("移除", role: .destructive) {
-                if removal.application { applications.remove() }
-                else { catalog.remove(removal.row.id) }
+            switch action {
+            case let .remove(row, application):
+                Button("移除", role: .destructive) {
+                    if application { applications.remove() }
+                    else { catalog.remove(row.id) }
+                }
+            case let .update(row):
+                Button("更新") { catalog.update(row.id) }
             }
-        } message: { removal in
-            Text(removal.application ? DesktopAppUX.removeNote : ExtensionsSheetSpec.removeMessage)
+        } message: { action in
+            Text(action.message)
         }
     }
 
@@ -226,8 +304,8 @@ struct ExtensionsSheet: View {
                 Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
                     .accessibilityAddTraits(.isHeader)
                 Text(note)
-                .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                .fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let status = spec.status {
                     HStack(spacing: 8) {
                         if !spec.statusIsError { ProgressView().controlSize(.small) }
@@ -254,7 +332,10 @@ struct ExtensionsSheet: View {
                 Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
                 ExtensionsSheetRow(row: row, showsPluginIcon: !application, install: {
                     if application { applications.install() } else { catalog.install(row.id) }
-                }, remove: { confirmRemoval = .init(row: row, application: application) })
+                }, remove: { confirmation = .remove(row, application: application) }, update: {
+                    if catalog.isRunning(row.id) { confirmation = .update(row) }
+                    else { catalog.update(row.id) }
+                })
             }
         }
     }
@@ -266,6 +347,7 @@ private struct ExtensionsSheetRow: View {
     var showsPluginIcon: Bool
     var install: () -> Void
     var remove: () -> Void
+    var update: () -> Void
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -299,13 +381,18 @@ private struct ExtensionsSheetRow: View {
             Button("安装", action: install).buttonStyle(.cc)
         case .remove:
             Button("移除", action: remove).buttonStyle(.cc)
+        case .update:
+            HStack(spacing: 8) {
+                if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLink) }
+                Button(row.actionTitle, action: update).buttonStyle(.cc)
+            }
         case .updateRequired:
             HStack(spacing: 8) {
                 Text(ExtensionsSheetSpec.updateRequired).font(.system(size: 11)).foregroundStyle(Palette.ink3).fixedSize()
                 Button("安装", action: install).buttonStyle(.cc).disabled(true)
             }
             .help(ExtensionsSheetSpec.updateRequired)
-        case .installing, .removing:
+        case .installing, .removing, .updating:
             Text(row.actionTitle)
                 .font(.system(size: 12)).monospacedDigit().foregroundStyle(Palette.ink2)
                 .fixedSize()

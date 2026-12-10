@@ -174,8 +174,8 @@ final class AppModel: ObservableObject {
     }
 
     init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main,
-         makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil) throws {
-        store = AccountStore(paths: paths, secrets: secrets)
+         hostActivation: PluginHostActivation? = nil, makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil) throws {
+        store = AccountStore(paths: paths, secrets: secrets, hostActivation: hostActivation)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
         // instance's Xray children (it throws InstanceLock.Busy and AppDelegate quits).

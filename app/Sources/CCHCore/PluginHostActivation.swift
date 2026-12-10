@@ -102,6 +102,13 @@ public struct PluginHostActivation {
         }
     }
 
+    /// Settings may still refer to the recorded extension while its endpoint is unavailable.
+    public func hasRecordedUse(of pluginID: String) throws -> Bool {
+        try withLock(create: false) { directory in
+            try readRecord(directory)?.target.reference.pluginID == pluginID
+        }
+    }
+
     public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?) throws {
         guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
         try withLock(create: true) { state in

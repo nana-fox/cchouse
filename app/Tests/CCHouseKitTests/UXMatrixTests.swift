@@ -606,7 +606,7 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
-    /// 「扩展」 sheet list (docs/ux/README.md §11.2): official, 已下架, 本地, 正在移除, list failure, unreadable library.
+    /// 「扩展」 sheet list (docs/ux/README.md §11.2), including update actions and progress.
     func testExtensionsSheetMatrix() throws {
         struct Row: Encodable {
             let id: String
@@ -633,6 +633,11 @@ final class UXMatrixTests: XCTestCase {
             ("official", .derive(listing: .loaded([official, next, newer]), library: [installed])),
             ("installing", .derive(listing: .loaded([official, next]), library: [],
                                    installing: ["hello-http-next": ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])),
+            ("update-available", .derive(listing: .loaded([official]), library: [installed],
+                                         updateVersions: [official.id: official.version])),
+            ("updating", .derive(listing: .loaded([official]), library: [installed],
+                                 updateVersions: [official.id: official.version],
+                                 updating: [official.id: ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)])),
             ("delisted-and-local", .derive(listing: .loaded([official]), library: [local, delisted, installed])),
             ("local-matches-index", .derive(listing: .loaded([official, next]), library: [localMatchingIndex, delisted])),
             ("removing", .derive(listing: .loaded([official]), library: [removing])),
@@ -646,8 +651,8 @@ final class UXMatrixTests: XCTestCase {
         for row in rows {
             XCTAssertEqual(Set(row.spec.rows.map(\.id)).count, row.spec.rows.count, "\(row.id): one row per id")
             for item in row.spec.rows {
-                XCTAssertTrue(["安装", "移除", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
-                              "\(row.id): only 安装 / 移除 per row")
+                XCTAssertTrue(["安装", "移除", "更新", "正在移除…"].contains(item.actionTitle) || item.actionTitle.hasSuffix(" MB"),
+                              "\(row.id): store action or progress")
                 XCTAssertFalse(item.detail.contains("://"), "\(row.id): never a URL")
             }
             if row.spec.libraryUnreadable { XCTAssertTrue(row.spec.rows.isEmpty, row.id) }
@@ -664,6 +669,16 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["official"]?.rows.map(\.action), [.remove, .install, .updateRequired])
         XCTAssertEqual(byID["official"]?.rows[1].detail, "版本 0.3.0", "no description: version only")
         XCTAssertEqual(byID["installing"]?.rows[1].actionTitle, "1.2 / 3.4 MB")
+        let update = try XCTUnwrap(byID["update-available"]?.rows.first)
+        XCTAssertEqual(update.detail, "版本 0.1.0 → 0.2.0 · 示例 HTTP 扩展")
+        XCTAssertEqual(update.action, .update)
+        XCTAssertEqual(update.secondaryActionTitle, "移除")
+        XCTAssertTrue(update.actionEnabled)
+        let updating = try XCTUnwrap(byID["updating"]?.rows.first)
+        XCTAssertEqual(updating.detail, update.detail)
+        XCTAssertEqual(updating.actionTitle, "正在更新 1.2 / 3.4 MB")
+        XCTAssertNil(updating.secondaryActionTitle)
+        XCTAssertFalse(updating.actionEnabled)
         XCTAssertEqual(byID["removing"]?.rows.first?.action, .removing)
         XCTAssertEqual(byID["removing-in-flight"]?.rows.first?.action, .removing)
         // A failed list keeps installed extensions removable, without calling them 已下架.
@@ -677,12 +692,15 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(PluginStoreError.indexStateCorrupt), "扩展列表状态损坏")
         XCTAssertEqual(ExtensionsSheetSpec.failureReason(URLError(.notConnectedToInternet)), "无法连接")
         XCTAssertEqual(ExtensionsSheetSpec.removeTitle("Hello HTTP"), "移除「Hello HTTP」？")
+        XCTAssertEqual(ExtensionsSheetSpec.updateTitle("Hello HTTP"), "更新「Hello HTTP」？")
+        XCTAssertEqual(ExtensionsSheetSpec.updateMessage, "正在运行的扩展会短暂重启，数据与连接信息保留。")
 
         try assertSheetMatrix("extensions-sheet", title: "扩展 · 弹窗列表", rows: rows,
                               headers: ["状态", "状态行", "重试", "行（名称〔标记〕 · 第二行 · 按钮）"]) { row in
             let items = row.spec.rows.map { item -> String in
                 let badge = item.badge.map { "〔\($0)〕" } ?? ""
-                let button = item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)]"
+                let primary = item.actionEnabled ? item.actionTitle : "[\(item.actionTitle)]"
+                let button = item.secondaryActionTitle.map { "\($0) / \(primary)" } ?? primary
                 return "\(item.name)\(badge) · \(item.detail) · \(button)"
             }
             return [row.id, row.spec.status ?? "—", bit(row.spec.retry), items.isEmpty ? "—" : items.joined(separator: "<br>")]

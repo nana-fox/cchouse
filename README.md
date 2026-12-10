@@ -83,7 +83,7 @@ CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
 
 ### 扩展
 
-从菜单打开「扩展…」安装，在独立代理账号的概览页打开「启动」，即可复制本机地址与令牌供客户端连接。
+从菜单打开「扩展…」安装或更新官方服务扩展，在独立代理账号的概览页打开「启动」，即可复制本机地址与令牌供客户端连接。
 详见[扩展使用指南](docs/plugins-user-guide.md)和[扩展开发指南](docs/plugins-dev-guide.md)。
 
 ---
