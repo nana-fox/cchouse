@@ -12,12 +12,33 @@ case "${1:-}" in
     *) exit 2 ;;
 esac
 
-dir="$HOME/.config/gtk-3.0"
-ini="$dir/settings.ini"
-mkdir -p "$dir"
-tmp=$(mktemp "$dir/.settings.XXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
+# A Chromium younger than this read the previous settings.ini moments ago, before anyone used it:
+# cch-chromium starts it again at once, now with this scheme (the cold-boot race with autologin).
+fresh_browser_secs=30
 key=gtk-application-prefer-dark-theme
+
+ini="$HOME/.config/gtk-3.0/settings.ini"
+mkdir -p "${ini%/*}"
+# The user's own symlink (dotfiles) stays a symlink: the new file replaces its target instead.
+if [ -L "$ini" ]; then
+    target=$(readlink -f -- "$ini") || exit 1
+    ini=$target
+    mkdir -p "${ini%/*}"
+fi
+
+# The value GTK programs started so far have read; no file means GTK's default, light.
+previous=0
+if [ -f "$ini" ]; then
+    previous=$(awk -v key="$key" '
+        /^[[:space:]]*\[/ { in_settings = ($0 ~ /^[[:space:]]*\[Settings\][[:space:]]*$/) }
+        in_settings && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); value = v
+        }
+        END { print (value == "1" || value == "true") ? 1 : 0 }' "$ini")
+fi
+
+tmp=$(mktemp "${ini%/*}/.settings.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
 if [ -f "$ini" ]; then
     # Replace (or add) the key in [Settings]; every other line stays as it was.
     awk -v key="$key" -v value="$prefer" '
@@ -49,3 +70,17 @@ if [ -S "$bus" ] && command -v dconf >/dev/null 2>&1; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" timeout 2 \
         dconf write /org/gnome/desktop/interface/color-scheme "$scheme" >/dev/null 2>&1 || :
 fi
+
+# Without xdg-desktop-portal a running Chromium keeps the scheme it started with. Only a browser that
+# has just started is restarted; one in use keeps running until its next start.
+if [ "$previous" != "$prefer" ] && command -v pgrep >/dev/null 2>&1 && command -v ps >/dev/null 2>&1; then
+    browser=$(pgrep -o -u "$(id -u)" -x chromium 2>/dev/null || :)
+    if [ -n "$browser" ]; then
+        age=$(ps -o etimes= -p "$browser" 2>/dev/null | tr -d ' ' || :)
+        case "$age" in
+            '' | *[!0-9]*) ;;
+            *) [ "$age" -ge "$fresh_browser_secs" ] || kill -TERM "$browser" 2>/dev/null || : ;;
+        esac
+    fi
+fi
+exit 0

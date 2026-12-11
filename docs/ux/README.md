@@ -137,7 +137,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 - 偏好设置「外观」一组：「外观」为三段 `CCSegmented`「跟随系统 / 浅色 / 深色」（默认跟随系统），即时设置 `NSApp.appearance`；系统自动切换深浅色时同样生效。
 - 「终端配色」为菜单：跟随外观（默认）、始终深色、Tokyo Night、Catppuccin Mocha、Solarized Dark、Solarized Light、自定义。跟随外观在浅色下为柔和纸白底 + 深色高对比 16 色，深色下为原炭灰底 + 16 色。选「自定义」后多出一行「自定义配色」，两个取色器「背景」「文字」，以 `#RRGGBB` 存入全局状态；其余颜色按背景明暗取浅色或深色 16 色。
 - 终端工具栏、画布、关机页与目录菜单都取自同一调色板，无接缝；浅色画布上的悬停底、分隔线与胶囊改用黑色透明度。切换外观或配色就地重着色，不重建终端、不丢回滚内容，SwiftUI 刷新不再重复覆盖颜色。
-- 账号环境的浏览器随 App 的实际深浅色切换（`color_scheme`，见[客机契约](../contracts/guest-vsock.md)）：开机时在浏览器启动前写入，深色不闪白；装有桌面应用（带 xdg-desktop-portal）的账号即时切换，其余账号在浏览器下次启动（含重启账号）时生效。旧客机不认识该操作时静默忽略。
+- 账号环境的浏览器随 App 的实际深浅色切换（`color_scheme`，见[客机契约](../contracts/guest-vsock.md)）：开机时按启动瞬间的外观写入，深色不闪白（抢在写入前打开、启动不足 30 秒的浏览器会自动重开一次）；装有桌面应用（带 xdg-desktop-portal）的账号即时切换，其余账号在浏览器下次启动（含重启账号）时生效。旧客机不认识该操作时静默忽略。
 - 浏览器页右下角「剪贴板同步 / 中文输入」胶囊与中文输入条使用系统材质、`Palette` 动态色，两种外观下均保持对比与描边。
 - [外观与自定义配色快照](shots/preferences-appearance-custom.png) · [深色](shots/preferences-appearance-custom-dark.png) · [自定义终端快照](shots/terminal-stopped-custom.png)
 

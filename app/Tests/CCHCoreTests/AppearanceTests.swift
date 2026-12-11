@@ -85,6 +85,17 @@ final class AppearanceTests: XCTestCase {
         }
     }
 
+    func testWhiteAndBrightWhiteStayReadableOnLightCanvases() {
+        // `printf '\e[97m'` and bold white are ordinary text; on paper they must not fade into it.
+        for theme in TerminalThemeID.allCases {
+            let p = TerminalPalette.resolve(theme, custom: nil, appearanceIsDark: false)
+            guard !p.isDark else { continue }
+            for i in [7, 15] {
+                XCTAssertGreaterThanOrEqual(p.ansi[i].contrast(with: p.background), 4.5, "\(theme) ANSI \(i)")
+            }
+        }
+    }
+
     func testCustomColorsPickAnsiByBackgroundBrightness() {
         let paper = TerminalPalette.custom(TerminalCustomColors(background: RGB(0xFFF8E7), foreground: RGB(0x222222)))
         XCTAssertEqual(paper.ansi, TerminalPalette.light.ansi)

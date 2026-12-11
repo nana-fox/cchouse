@@ -633,7 +633,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: guestBinDir,
                                                  desktopDeviceAuthorized: desktopPermit != nil && registration?.neverAdmitted == false,
-                                                 desktopMaintenance: desktopMaintenance))
+                                                 desktopMaintenance: desktopMaintenance,
+                                                 colorScheme: colorScheme))
             noteFolderRejections(built.rejected)
             folderPins = built.namedPins
             let machine = VZVirtualMachine(configuration: built.config)

@@ -155,11 +155,12 @@ public struct TerminalPalette: Equatable, Sendable {
         ansi: [0x484F58, 0xFF7B72, 0x3FB950, 0xD29922, 0x58A6FF, 0xBC8CFF, 0x39C5CF, 0xB1BAC4,
                0x6E7681, 0xFFA198, 0x56D364, 0xE3B341, 0x79C0FF, 0xD2A8FF, 0x56D4DD, 0xF0F3F6])
 
-    /// 跟随外观 in light mode: soft paper white with dark, high-contrast ANSI colors.
+    /// 跟随外观 in light mode: soft paper white with dark, high-contrast ANSI colors. White and bright
+    /// white are greys dark enough to read on the paper, as programs print them as text.
     public static let light = TerminalPalette(
         0xFAFAF8, 0x1F2328, cursor: 0x1F2328, selection: 0xCFE3FB,
-        ansi: [0x24292F, 0xCF222E, 0x116329, 0x7D4E00, 0x0969DA, 0x8250DF, 0x1B7C83, 0x6E7781,
-               0x57606A, 0xA40E26, 0x1A7F37, 0x633C01, 0x0550AE, 0x6639BA, 0x136061, 0x8C959F])
+        ansi: [0x24292F, 0xCF222E, 0x116329, 0x7D4E00, 0x0969DA, 0x8250DF, 0x1B7C83, 0x636C76,
+               0x57606A, 0xA40E26, 0x1A7F37, 0x633C01, 0x0550AE, 0x6639BA, 0x136061, 0x4F5760])
 
     public static let tokyoNight = TerminalPalette(
         0x1A1B26, 0xC0CAF5, cursor: 0xC0CAF5, selection: 0x33467C,
@@ -176,11 +177,12 @@ public struct TerminalPalette: Equatable, Sendable {
         ansi: [0x073642, 0xDC322F, 0x859900, 0xB58900, 0x268BD2, 0xD33682, 0x2AA198, 0xEEE8D5,
                0x335E69, 0xCB4B16, 0x586E75, 0x657B83, 0x839496, 0x6C71C4, 0x93A1A1, 0xFDF6E3])
 
-    /// Text is base01 rather than base00: base00 on base3 is only 4.1:1.
+    /// Text is base01 rather than base00: base00 on base3 is only 4.1:1. White and bright white are
+    /// base01 and base02, since base2 / base3 would vanish into the canvas.
     public static let solarizedLight = TerminalPalette(
         0xFDF6E3, 0x586E75, cursor: 0x073642, selection: 0xEEE8D5,
-        ansi: [0x073642, 0xDC322F, 0x859900, 0xB58900, 0x268BD2, 0xD33682, 0x2AA198, 0xBBB5A2,
-               0x002B36, 0xCB4B16, 0x586E75, 0x657B83, 0x839496, 0x6C71C4, 0x93A1A1, 0xFDF6E3])
+        ansi: [0x073642, 0xDC322F, 0x859900, 0xB58900, 0x268BD2, 0xD33682, 0x2AA198, 0x586E75,
+               0x002B36, 0xCB4B16, 0x586E75, 0x657B83, 0x839496, 0x6C71C4, 0x93A1A1, 0x073642])
 
     /// 自定义: the user's canvas and text; caret, selection and ANSI follow the canvas brightness.
     public static func custom(_ colors: TerminalCustomColors) -> TerminalPalette {

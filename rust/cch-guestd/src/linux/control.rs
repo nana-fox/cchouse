@@ -37,7 +37,7 @@ use crate::{
 
 pub(crate) struct Control {
     desktop: Arc<Desktop>,
-    appearance: Arc<Appearance>,
+    appearance: Appearance,
     apps: Arc<desktop_apps::Runtime>,
     state: Arc<GuestState>,
     ime: Arc<ImeBridge>,
@@ -285,7 +285,7 @@ impl Control {
                     return Err(invalid("could not update display scale"));
                 }
             }
-            Operation::ColorScheme { scheme } => self.appearance.set(scheme).await?,
+            Operation::ColorScheme { scheme } => self.appearance.set(scheme)?,
             Operation::SyncTime { unix_secs } => {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
             }
@@ -745,6 +745,45 @@ mod tests {
             drop(self.client);
             timeout(RESPONSE_TIMEOUT, self.task).await.unwrap().unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_color_scheme_helper_does_not_delay_ping() {
+        let scratch = state::tests::Scratch::new("color-scheme-lane");
+        let helper = scratch.0.join("slow-helper");
+        std::fs::write(&helper, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_ready, ready_rx) = watch::channel(None);
+        let appearance = Arc::new(Appearance::with(
+            Arc::new(GuestUser::current(scratch.0.clone())),
+            ready_rx,
+            helper,
+            None,
+        ));
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            move |request| {
+                let appearance = Arc::clone(&appearance);
+                async move {
+                    let result = match request.operation {
+                        Operation::ColorScheme { scheme } => appearance.set(scheme),
+                        _ => Ok(()),
+                    };
+                    json!({"id": request.id, "ok": result.is_ok()})
+                }
+            },
+        );
+        // Each response is due within RESPONSE_TIMEOUT, while the helper is still running.
+        for scheme in ["dark", "light", "dark"] {
+            connection
+                .send(json!({"id":"scheme","op":"color_scheme","scheme":scheme}))
+                .await;
+            connection.expect_ok("scheme").await;
+            connection.send(json!({"id":"ping","op":"ping"})).await;
+            connection.expect_ok("ping").await;
+        }
+        connection.finish().await.unwrap();
     }
 
     #[tokio::test]
