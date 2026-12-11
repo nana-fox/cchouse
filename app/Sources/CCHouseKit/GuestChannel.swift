@@ -343,7 +343,7 @@ final class GuestChannel {
              .clipboardImageBegin, .clipboardImageChunk, .clipboardImageCommit:
             interaction = true
         case .ping, .dropCaches, .shareFenceBegin, .shareFenceCommit, .syncBinds, .clipboardImageClear,
-             .claudeStatus, .syncTime, .displayScale, .chromiumPause, .chromiumResume, .pluginSync:
+             .claudeStatus, .syncTime, .displayScale, .colorScheme, .chromiumPause, .chromiumResume, .pluginSync:
             interaction = false
         }
         guard !interaction || interactionsAllowed else {

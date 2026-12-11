@@ -94,7 +94,7 @@ flowchart TD
 
 - 菜单栏「视图」提供「概览」⌘1、「浏览器」⌘2、「终端」⌘3，勾选当前可见的页签；没有选中账号或弹窗打开时禁用，账号操作进行中工作区回落到概览，菜单同样勾选「概览」并禁用其余两项。内置浏览器获焦时 ⌘1/⌘2/⌘3 与 ⇧⌘R 仍交给宿主菜单，其余 ⌘ 快捷键照常发给客机。
 - **[待作者批准 #223]** 当前账号已装入桌面应用时，追加「应用」⌘4 并与原生工具栏、客机按键路由共用可见项投影。第四项的冻结变更与运行、关机及弹窗状态见 [§11.5](#115-应用工作区与快捷键)。
-- 已关机账号的浏览器和终端页显示同一句「环境已关机」与主按钮「启动」，终端保持深色画布。[终端关机快照](shots/terminal-stopped.png)
+- 已关机账号的浏览器和终端页显示同一句「环境已关机」与主按钮「启动」，终端画布与工具栏使用「终端配色」（默认跟随外观：浅色纸白、深色炭灰）。[终端关机快照](shots/terminal-stopped.png) · [深色快照](shots/terminal-stopped-dark.png)
 - 中文输入条右侧有关闭按钮（Esc），空回车同样关闭。[输入条快照](shots/ime-bar.png)
 
 ### 概览网络卡片
@@ -131,6 +131,15 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 偏好设置中 App 自身一行标题为「cchouse」，与 Claude Code 一行的「检查更新」按钮不重名。检查遇到 GitHub 限流时，用户可以直接打开发布页。响应带有效等待时间时，副标题显示大致等待时长。[检查更新状态矩阵](matrix/preferences-update.md)
 
 磁盘占用一行显示总量，下方一行列出运行环境、下载缓存和各账号的占用。终端命令路径以 `~/` 显示。[CLI 路径提示快照](shots/preferences-cli-hint.png)
+
+### 外观与终端配色（#288）
+
+- 偏好设置「外观」一组：「外观」为三段 `CCSegmented`「跟随系统 / 浅色 / 深色」（默认跟随系统），即时设置 `NSApp.appearance`；系统自动切换深浅色时同样生效。
+- 「终端配色」为菜单：跟随外观（默认）、始终深色、Tokyo Night、Catppuccin Mocha、Solarized Dark、Solarized Light、自定义。跟随外观在浅色下为柔和纸白底 + 深色高对比 16 色，深色下为原炭灰底 + 16 色。选「自定义」后多出一行「自定义配色」，两个取色器「背景」「文字」，以 `#RRGGBB` 存入全局状态；其余颜色按背景明暗取浅色或深色 16 色。
+- 终端工具栏、画布、关机页与目录菜单都取自同一调色板，无接缝；浅色画布上的悬停底、分隔线与胶囊改用黑色透明度。切换外观或配色就地重着色，不重建终端、不丢回滚内容，SwiftUI 刷新不再重复覆盖颜色。
+- 账号环境的浏览器随 App 的实际深浅色切换（`color_scheme`，见[客机契约](../contracts/guest-vsock.md)）：开机时客机服务尽早按启动瞬间的外观写入，通常早于浏览器启动，深色不闪白，但没有严格的先后保证；装有桌面应用（带 xdg-desktop-portal）的账号即时切换；其余账号若浏览器抢在写入前已启动，或在运行中切换外观，都在浏览器下次启动（含重启账号）时生效。旧客机不认识该操作时静默忽略。
+- 浏览器页右下角「剪贴板同步 / 中文输入」胶囊与中文输入条使用系统材质、`Palette` 动态色，两种外观下均保持对比与描边。
+- [外观与自定义配色快照](shots/preferences-appearance-custom.png) · [深色](shots/preferences-appearance-custom-dark.png) · [自定义终端快照](shots/terminal-stopped-custom.png)
 
 ## 4. 冻结默认项
 
@@ -186,7 +195,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 - **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt)`，弹窗拖到其他显示器或显示器参数变化时重新计算。同一弹窗内从「独立代理」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
 - 表单输入统一用 `CCTextField`：`.text`（比例字体，账号名称）、`.mono`（等宽，节点链接与账号 ID）、`.secure`（等宽，口令，可带行内「显示 / 隐藏」）。圆角 10，聚焦时柔和强调色描边，错误提示在下方，12pt `Palette.red`。
 - 分段控件 `CCSegmented` 在 macOS 26+ 采用同心胶囊造型，跟随深浅色自适应。
-- **设置类列表**（偏好设置、扩展）统一用 `CCGroupBox`（`Palette.controlSurface` 底、圆角 10、`hairlineBorder`）分组，组内行用 `CCSettingsRow`（13pt medium `ink` 标题、可选 12pt `ink3` 副标题，可等宽；内边距水平 12 / 垂直 10），行间用 `CCGroupDivider`（0.5pt `Palette.hairline`，左缩进 12）。组之间间距 12，不加组标题；组内不再叠一层 `controlSurface` 灰底，需要内嵌框时用 `cardSurface`。偏好设置分三组：「新账号的配置」；运行环境 / Claude Code / 终端命令 `cch` / `cchouse`；磁盘占用。
+- **设置类列表**（偏好设置、扩展）统一用 `CCGroupBox`（`Palette.controlSurface` 底、圆角 10、`hairlineBorder`）分组，组内行用 `CCSettingsRow`（13pt medium `ink` 标题、可选 12pt `ink3` 副标题，可等宽；内边距水平 12 / 垂直 10），行间用 `CCGroupDivider`（0.5pt `Palette.hairline`，左缩进 12）。组之间间距 12，不加组标题；组内不再叠一层 `controlSurface` 灰底，需要内嵌框时用 `cardSurface`。偏好设置分四组：「新账号的配置」；「外观 / 终端配色」（自定义时追加一行取色）；运行环境 / Claude Code / 终端命令 `cch` / `cchouse`；磁盘占用。
 
 ## 7. 新建与恢复账号（Direction B）
 
@@ -242,7 +251,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 2. **SDK 链接对齐**：
    - `app/scripts/build-app.sh` 在签名之前以 `xcrun vtool -set-build-version` 写入当前 Xcode SDK 版本（macOS ≥ 26），并用 `otool -l` 机械校验，防止 SwiftPM 隐式写入旧 SDK（如 `14.0`）导致系统降级成兼容外观并出现接缝台阶。
 3. **深 / 浅色自适应 Token**：
-   - 禁止在生产路径硬编码 `.aqua` 或 `.environment(\.colorScheme, .light)`；全部表面色、分割线、状态底色均通过 `Palette` 语义与 `Color.dynamic(...)` 随系统深浅色切换（仅终端关机/运行页保留深色终端画布）。
+   - 禁止在生产路径硬编码 `.aqua` 或 `.environment(\.colorScheme, .light)`；全部表面色、分割线、状态底色均通过 `Palette` 语义与 `Color.dynamic(...)` 随系统深浅色切换（终端页按「终端配色」取色，默认跟随外观，见 §3「外观与终端配色」）。
 4. **概览响应式 2+1 等高 Bento 布局**：
    - 详情区宽度 `≥ 760pt` 时，第一排为「网络出口」与「Claude 账号」并排 2 列，强制严格等高、顶栏等高对齐（`minHeight: 26`）；第二排为全宽「项目文件夹」。
    - 详情区宽度 `< 760pt` 时自动退回单列堆叠，确保小窗与窄分屏零截断。

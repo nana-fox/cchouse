@@ -174,11 +174,54 @@ final class GuestBinStoreTests: XCTestCase {
                     XCTAssertTrue(share.directory.isReadOnly)
                     XCTAssertEqual(share.directory.url, dir)
                 }
+                XCTAssertFalse(devices.contains { $0.tag == VMFactory.darkMarkerTag }, "light is the guest's default")
                 // Mutating just the NIC still trips the same guard with the share attached.
                 built.config.networkDevices = []
                 XCTAssertThrowsError(try VMFactory.assertIsolation(built.config, mode: mode))
             }
         }
+    }
+
+    /// #288: a dark App boots the guest with the `cchdark` tag so guestd writes settings.ini before
+    /// Chromium starts; the tag reuses the read-only guest-bin share and never joins a maintenance boot.
+    @MainActor func testDarkAppearanceBootsWithTheReadOnlyDarkMarker() async throws {
+        let (paths, resources) = try fixture()
+        try DataLayout.prepare(paths.root)
+        let id = AccountID("test-vm")!
+        try fm.createDirectory(at: paths.accountDir(id), withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: paths.disk(id))
+        _ = try VZEFIVariableStore(creatingVariableStoreAt: paths.efi(id))
+        var sockets: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets) == 0 else { return XCTFail("socketpair failed") }
+        defer { for socket in sockets { close(socket) } }
+        let before = try fm.contentsOfDirectory(atPath: paths.accountDir(id).path).sorted()
+
+        for mode in NetworkMode.allCases {
+            for (dir, scheme, maintenance, expected) in [(resources, GuestColorScheme.dark, false, true),
+                                                         (resources, .light, false, false),
+                                                         (nil, .dark, false, false)] as [(URL?, GuestColorScheme, Bool, Bool)] {
+                let built = try VMFactory.buildConfiguration(.init(config: account(id, mode: mode), paths: paths, network: mode,
+                    gatewayFD: mode == .hostDirect ? nil : sockets[1], displayPixels: CGSize(width: 1280, height: 800),
+                    consoleLog: paths.root.appendingPathComponent("console.log"), guestBinDir: dir,
+                    desktopMaintenance: maintenance, colorScheme: scheme))
+                try VMFactory.assertIsolation(built.config, mode: mode)
+                let dark = built.config.directorySharingDevices
+                    .compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }.filter { $0.tag == VMFactory.darkMarkerTag }
+                XCTAssertEqual(dark.count, expected ? 1 : 0, "\(mode) \(scheme)")
+                if let share = dark.first?.share as? VZSingleDirectoryShare {
+                    XCTAssertTrue(share.directory.isReadOnly)
+                    XCTAssertEqual(share.directory.url, resources)
+                }
+            }
+        }
+        // A maintenance boot only ever carries cchbin.
+        let maintenance = try VMFactory.buildConfiguration(.init(config: account(id, mode: .offline), paths: paths, network: .offline,
+            gatewayFD: nil, displayPixels: CGSize(width: 1280, height: 800),
+            consoleLog: paths.root.appendingPathComponent("console.log"), guestBinDir: resources,
+            desktopMaintenance: true, colorScheme: .dark))
+        XCTAssertEqual(maintenance.config.directorySharingDevices.compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }, ["cchbin"])
+        let after = try fm.contentsOfDirectory(atPath: paths.accountDir(id).path).filter { $0 != VMFactory.natMarkerDirectoryName }
+        XCTAssertEqual(after.sorted(), before, "no dark marker directory on disk")
     }
 
     @MainActor func testPingWithAndWithoutBuildConfirmsGuestStartup() async throws {

@@ -432,6 +432,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             self.shareFence.awaitingPing()
             self.syncGuestClock()
             self.sendDisplayScale()
+            self.sendColorScheme()
             self.refreshClaudeStatus()
             self.pingGuest(for: readyVM, epoch: self.pingEpoch)
         }
@@ -632,7 +633,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: guestBinDir,
                                                  desktopDeviceAuthorized: desktopPermit != nil && registration?.neverAdmitted == false,
-                                                 desktopMaintenance: desktopMaintenance))
+                                                 desktopMaintenance: desktopMaintenance,
+                                                 colorScheme: colorScheme))
             noteFolderRejections(built.rejected)
             folderPins = built.namedPins
             let machine = VZVirtualMachine(configuration: built.config)
@@ -999,6 +1001,24 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func sendDisplayScale() {
         guard guest.isConnected else { return }
         guest.send(.displayScale(displayScale))
+    }
+
+    // MARK: color scheme (#288)
+
+    /// The App's effective appearance, mirrored into the guest's GTK theme and Chromium.
+    private(set) var colorScheme = GuestColorScheme.light
+
+    /// AppModel forwards every change of `NSApp.effectiveAppearance` (system switch or 偏好设置「外观」).
+    func setColorScheme(_ scheme: GuestColorScheme) {
+        guard scheme != colorScheme else { return }
+        colorScheme = scheme
+        sendColorScheme()
+    }
+
+    /// Best effort: an older guestd answers `ok: false` for the unknown op, which changes nothing here.
+    private func sendColorScheme() {
+        guard guest.isConnected else { return }
+        guest.send(.colorScheme(colorScheme))
     }
 
     // MARK: host network changes

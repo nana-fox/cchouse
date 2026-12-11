@@ -1,3 +1,4 @@
+mod appearance;
 mod binds;
 mod browser_session;
 mod cgroup;

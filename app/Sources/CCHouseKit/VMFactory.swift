@@ -13,6 +13,10 @@ enum VMFactory {
     /// `cch-netmode` unit sees this tag and switches the NIC from the static gateway address to DHCP.
     static let natMarkerTag = "cchnat"
     static let natMarkerDirectoryName = "nat-marker"
+    /// Present only when the App is dark at boot (#288): guestd sees the tag and writes GTK's
+    /// settings.ini before the desktop session starts Chromium. It shares the read-only guest-bin
+    /// directory again, so no marker directory is kept on disk.
+    static let darkMarkerTag = "cchdark"
 
     struct Inputs {
         var config: AccountConfig
@@ -27,6 +31,7 @@ enum VMFactory {
         var guestBinDir: URL? = nil
         var desktopDeviceAuthorized = false
         var desktopMaintenance = false
+        var colorScheme = GuestColorScheme.light
     }
 
     struct IsolationError: Error, CustomStringConvertible {
@@ -193,6 +198,11 @@ enum VMFactory {
             let guestBin = VZVirtioFileSystemDeviceConfiguration(tag: "cchbin")
             guestBin.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: guestBinDir, readOnly: true))
             c.directorySharingDevices.append(guestBin)
+            if i.colorScheme == .dark, !i.desktopMaintenance {
+                let dark = VZVirtioFileSystemDeviceConfiguration(tag: darkMarkerTag)
+                dark.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: guestBinDir, readOnly: true))
+                c.directorySharingDevices.append(dark)
+            }
         }
         var pluginRoot: PluginArtifactStore.ShareRoot?
         var pluginDeviceUnavailableReason: PluginDeviceUnavailableReason?

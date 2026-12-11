@@ -136,6 +136,10 @@ public enum GuestProtocol {
         /// Sent after connect and whenever the window moves to a screen with another scale; an older
         /// guestd ignores unknown ops.
         case displayScale(Int)
+        /// #288: the App's effective light / dark appearance for GTK and Chromium (UI and `prefers-color-scheme`).
+        /// Sent after connect and whenever the appearance changes; an older guestd answers an unknown op with
+        /// `ok: false`, which the host ignores.
+        case colorScheme(GuestColorScheme)
         case imePreedit(text: String, cursorBegin: Int, cursorEnd: Int, generation: UInt64)
         case imeCommit(String, generation: UInt64)
         case imeReset(generation: UInt64)
@@ -167,6 +171,7 @@ public enum GuestProtocol {
             case .scroll: return "scroll"
             case .syncTime: return "sync_time"
             case .displayScale: return "display_scale"
+            case .colorScheme: return "color_scheme"
             case .imePreedit: return "ime_preedit"
             case .imeCommit: return "ime_commit"
             case .imeReset: return "ime_reset"
@@ -261,6 +266,7 @@ public enum GuestProtocol {
             case .scroll(let dx, let dy): obj["dx"] = dx; obj["dy"] = dy
             case .syncTime(let t): obj["unix_secs"] = t
             case .displayScale(let s): obj["scale"] = s
+            case .colorScheme(let scheme): obj["scheme"] = scheme.rawValue
             case .imePreedit(let t, let b, let e, let g):
                 obj["text"] = t
                 obj["cursor_begin"] = b
