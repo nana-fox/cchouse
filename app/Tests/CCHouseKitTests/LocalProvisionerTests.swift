@@ -22,9 +22,13 @@ final class LocalProvisionerTests: XCTestCase {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    private var appDirectory: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+    }
+
     func testBundledManifestAndPackageIndex() throws {
-        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+        let resources = appDirectory.appendingPathComponent("Resources")
         let bytes = try Data(contentsOf: resources.appendingPathComponent("runtime-manifest.json"))
         let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: bytes)
         try manifest.validate()
@@ -39,9 +43,48 @@ final class LocalProvisionerTests: XCTestCase {
             "ibus", "ibus-gtk3", "gir1.2-ibus-1.0", "python3-gi", "dbus",
         ]))
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-        let inputs = fields.filter { ["manifest_version", "debian_image", "packages_index", "deb_packages"].contains($0.key) }
+        // Match generate-manifest.py: sort object keys and omit insignificant whitespace.
+        let keys = ["manifest_version", "debian_image", "packages_index", "deb_packages"]
+        let inputs = try Dictionary(uniqueKeysWithValues: keys.map { ($0, try XCTUnwrap(fields[$0])) })
         let canonical = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
-        XCTAssertEqual(digest(canonical), manifest.diskID)
+        XCTAssertEqual(digest(canonical), manifest.diskID, "Recompute disk_id using generate-manifest.py's canonical JSON formula.")
+    }
+
+    func testBundledManifestVersionLocksGuestFilesRecipe() throws {
+        let pinnedManifestVersion = "13.20261211.1"
+        let pinnedRecipeDigest = "2901e0079ac683b5b6a96535039f4cc1698e917fe7833b652f25ccb259c57464"
+        let updateInstructions = "When guest-image/files/ changes, bump manifest_version in "
+            + "app/Resources/runtime-manifest.json, recompute disk_id, and update the pinned version and recipe digest in this test."
+        let manifestURL = appDirectory.appendingPathComponent("Resources/runtime-manifest.json")
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: manifestURL))
+
+        // build-app.sh copies this tree into guest-files for the seed and also ships
+        // cch-ime-session as a guest script. The compiled guest binaries are separate inputs.
+        let files = appDirectory.deletingLastPathComponent().appendingPathComponent("guest-image/files")
+        let manager = FileManager.default
+        var enumerationError: Error?
+        let entries = try XCTUnwrap(manager.enumerator(at: files, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            enumerationError = error
+            return false
+        }))
+        var records: [(path: String, contentDigest: String, mode: Int)] = []
+        for case let file as URL in entries where file.lastPathComponent != ".DS_Store" {
+            let attributes = try manager.attributesOfItem(atPath: file.path)
+            let type = attributes[.type] as? FileAttributeType
+            if type == .typeDirectory { continue }
+            let path = String(file.path.dropFirst(files.path.count + 1))
+            guard type == .typeRegular else { return XCTFail("Expected a regular guest recipe file at \(path)") }
+            let mode = try XCTUnwrap(attributes[.posixPermissions] as? Int)
+            records.append((path, digest(try Data(contentsOf: file)), mode))
+        }
+        if let enumerationError { throw enumerationError }
+        records.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
+        // Encode each record as NUL-delimited path, lowercase SHA-256, and octal mode.
+        let recipe = records.map {
+            "\($0.path)\0\($0.contentDigest)\0\(String(format: "%04o", $0.mode))\0"
+        }.joined()
+        XCTAssertEqual(manifest.manifestVersion, pinnedManifestVersion, updateInstructions)
+        XCTAssertEqual(digest(Data(recipe.utf8)), pinnedRecipeDigest, updateInstructions)
     }
 
     func testOfflineVMAllowsOnlyExpectedDevices() throws {
