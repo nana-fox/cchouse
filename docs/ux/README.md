@@ -8,7 +8,7 @@
 > 1. **先设计确认**：先改本文件（L1 规格）或附交互稿，作者确认后再动代码。
 > 2. **按稿实现，同步 L2**：改了规格就用 `CCH_UPDATE_GOLDEN=1 swift test --package-path app --filter UXMatrixTests` 更新 `matrix` golden 并随 PR 提交；普通 `swift test --package-path app` 会比对 golden、跑离屏布局与源码门禁。
 > 3. **刷新 L3 并逐屏对照**：凡改动界面或交互的 PR，必须刷新受影响的真实渲染 PNG 与 `docs/ux/preview.html`（`CCH_UPDATE_SHOTS=1 swift test --package-path app --filter UXSnapshotTests`，再跑 `python3 scripts/gen-ux-preview.py`），并逐屏对照规格，不再延迟到发版前。
-> 4. **快速真机交互验收**：运行 `bash scripts/ux-live-audit.sh` 在隔离数据目录自动截取深/浅色、原生 `Menu`、弹窗、接缝放大与关机态共 8 屏真机图，先逐张视觉审查无瑕疵再交维护者体验（弹窗缩高、Esc、焦点、悬停等离屏快照看不到的行为同步在真机核验并在 PR 中注明）。
+> 4. **快速真机交互验收**：运行 `bash scripts/ux-live-audit.sh`，默认在隔离数据目录后台截取 17 张真机图。需要两张原生菜单图时加 `--with-menus`，全程前台抓图时加 `--foreground`（包含菜单图）。先逐张审查再交维护者体验（弹窗缩高、Esc、焦点、悬停等离屏快照看不到的行为同步在真机核验并在 PR 中注明）。
 
 ---
 
@@ -246,7 +246,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
    - 双列等高时，内容只有一行的卡片，其唯一动作贴卡片底部右对齐；单列保持顶栏/行内。
    - 已安装 ≥ 1 个扩展时，项目文件夹卡片下方追加全宽「扩展」卡片；未安装时不占位，布局与现状逐像素一致。扩展行自身的折行阈值见 [§11.3](#113-概览扩展卡片)，与上述 760pt 双列阈值相互独立。
 5. **快速真机自检（`scripts/ux-live-audit.sh`）**：
-   - 所有界面/交互改动都直接先跑 `bash scripts/ux-live-audit.sh`（使用隔离的 `/tmp/cchouse-ux-audit-home`），自动采集主窗浅色、2× 顶栏接缝、原生菜单、新建/偏好弹窗、浏览器/终端关机态、主窗深色共 8 屏实机截图并先由 AI 逐张核查修正，确认无视觉瑕疵后再交维护者真机验真。
+   - 界面或交互改动先跑 `bash scripts/ux-live-audit.sh`。脚本默认用隔离的临时数据目录在后台采集 17 张实机截图，包括深浅色主窗、顶栏、弹窗和关机态。`--with-menus` 只在采集两张原生菜单图时切到前台，`--foreground` 则全程前台并包含两张菜单图。先由 AI 逐张核查修正，再交维护者真机验真。
 
 ## 11. 扩展（Phase 1）
 

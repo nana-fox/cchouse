@@ -2,20 +2,27 @@
 # Captures real-window visual audit screens from cchouse-dev.app in a fresh private temp home.
 # Self-contained synthetic seeding: never reads ~/Library/Application Support/cchouse or kills unrelated
 # dev sessions. Enforces exact HEAD SHA match (even with --no-build) and fails closed on any missing shot.
-# Usage: bash scripts/ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build]
+# Runs in the background by default (CCH_BACKGROUND=1: accessory app, window ordered behind everything,
+# captured by window ID) so the user's frontmost app never changes. The two native NSMenu shots need a
+# frontmost app: they are only taken with --with-menus or --foreground (which activates for every shot).
+# Usage: bash scripts/ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build] [--with-menus] [--foreground]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="/tmp/cchouse-ux-audit-shots"
 KEEP_OPEN=0
 NO_BUILD=0
+FOREGROUND=0
+WITH_MENUS=0
 
 for arg in "$@"; do
   case "$arg" in
     --keep-open) KEEP_OPEN=1 ;;
     --no-build) NO_BUILD=1 ;;
+    --foreground) FOREGROUND=1; WITH_MENUS=1 ;;
+    --with-menus) WITH_MENUS=1 ;;
     -h|--help)
-      echo "usage: ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build]"
+      echo "usage: ux-live-audit.sh [OUT_DIR] [--keep-open] [--no-build] [--with-menus] [--foreground]"
       exit 0
       ;;
     *) OUT_DIR="$arg" ;;
@@ -29,7 +36,6 @@ OFFICIAL_HOME="$HOME/Library/Application Support/cchouse"
 expected=(
   01-main-light.png
   02-toolbar-seam-2x.png
-  03-menu-open.png
   04-sheet-new-account.png
   05-sheet-preferences.png
   06-stopped-browser.png
@@ -41,12 +47,14 @@ expected=(
   12-extensions-card-installed-narrow-dark.png
   13-application-workspace-narrow-light.png
   14-extensions-other-account-dark.png
-  15-workspace-view-menu.png
   desktop-tabs-standard.png
   desktop-tabs-standard-dark.png
   desktop-tabs-installed.png
   desktop-tabs-installed-dark.png
 )
+if [ "$WITH_MENUS" -eq 1 ]; then
+  expected+=(03-menu-open.png 15-workspace-view-menu.png)
+fi
 
 if [ "$NO_BUILD" -eq 0 ]; then
   target="$ROOT/rust/target/dev"
@@ -75,12 +83,10 @@ got_sha="$(/usr/bin/plutil -extract CCHGitCommit raw "$APP/Contents/Info.plist" 
   exit 1
 }
 
-raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
-chmod 0700 "$raw_home"
-HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit-stage.XXXXXX")"
-chmod 0700 "$STAGE_DIR"
+raw_home=""
+STAGE_DIR=""
 LAUNCHED_PID=""
+KEPT_OPEN_READY=0
 
 kill_tracked_app() {
   if [ -n "${LAUNCHED_PID:-}" ]; then
@@ -91,13 +97,19 @@ kill_tracked_app() {
 }
 
 cleanup() {
-  rm -rf "${STAGE_DIR:-}"
-  if [ "$KEEP_OPEN" -eq 0 ]; then
+  if [ "$KEPT_OPEN_READY" -eq 0 ]; then
     kill_tracked_app
-    rm -rf "$HOME_DIR"
+    [ -z "$raw_home" ] || rm -rf -- "$raw_home"
   fi
+  [ -z "$STAGE_DIR" ] || rm -rf -- "$STAGE_DIR"
 }
 trap cleanup EXIT
+
+raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
+chmod 0700 "$raw_home"
+HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit-stage.XXXXXX")"
+chmod 0700 "$STAGE_DIR"
 
 python3 - "$HOME_DIR" "$ROOT" <<'PY'
 import hashlib, json, os, sys
@@ -244,6 +256,12 @@ state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 os.chmod(state_file, 0o600)
 PY
 
+app_env=(
+  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE -u CCH_PREVIEW_MENU
+  "CCHOUSE_HOME=$HOME_DIR"
+  CCH_UI_PREVIEW=1
+)
+
 wait_and_capture() {
   local out_file="$1"
   local capture_mode="$2" # main | sheet | menu | workspace-menu
@@ -256,10 +274,14 @@ wait_and_capture() {
 
   kill_tracked_app
 
+  # Native menus only open for a frontmost app: those shots always run in the foreground.
+  local background=1
+  if [ "$FOREGROUND" -eq 1 ] || [ "$capture_mode" = "menu" ] || [ "$capture_mode" = "workspace-menu" ]; then
+    background=0
+  fi
   local launch_env=(
-    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE
-    "CCHOUSE_HOME=$HOME_DIR"
-    "CCH_UI_PREVIEW=1"
+    "${app_env[@]}"
+    "CCH_BACKGROUND=$background"
     "CCH_PREVIEW_DESKTOP=$desktop"
     "CCH_PREVIEW_NARROW=$narrow"
   )
@@ -290,20 +312,27 @@ wait_and_capture() {
     exit 1
   fi
 
-  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" "$narrow" <<'SWIFT'
+  swift - "$LAUNCHED_PID" "$out_file" "$capture_mode" "$narrow" "$background" <<'SWIFT'
 import Cocoa
 import Quartz
 
-guard CommandLine.arguments.count >= 4, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
+guard CommandLine.arguments.count >= 6, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
 let outFile = CommandLine.arguments[2]
 let mode = CommandLine.arguments[3]
+let background = CommandLine.arguments[5] == "1"
 
-NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+// Background: the window sits behind other apps; screencapture -l still reads its own backing store.
+// .optionAll also lists never-shown cache windows (e.g. a 312x237 layer-101 one): only take on-screen ones.
+if !background {
+    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+}
+let listOptions: CGWindowListOption = background ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
+func isOnScreen(_ w: [String: Any]) -> Bool { (w[kCGWindowIsOnscreen as String] as? Bool) == true }
 
 func findMainWindow() -> (wid: Int, bounds: CGRect)? {
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let list = CGWindowListCopyWindowInfo(listOptions, kCGNullWindowID) as? [[String: Any]] ?? []
     for w in list {
-        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
+        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, isOnScreen(w),
               let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
               let wid = w[kCGWindowNumber as String] as? Int else { continue }
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
@@ -317,9 +346,9 @@ func findMainWindow() -> (wid: Int, bounds: CGRect)? {
 }
 
 func findSheetWindow(excluding mainWid: Int) -> Int? {
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let list = CGWindowListCopyWindowInfo(listOptions, kCGNullWindowID) as? [[String: Any]] ?? []
     for w in list {
-        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
+        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, isOnScreen(w),
               let wid = w[kCGWindowNumber as String] as? Int, wid != mainWid else { continue }
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
         let width = (b["Width"] as? Double) ?? 0
@@ -355,7 +384,9 @@ if abs(mainWin.bounds.width - expectedWidth) > 1 {
 func runCapture(_ args: [String]) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    p.arguments = ["-x"] + args
+    // -o: no shadow. Active and inactive (background) windows cast different shadows; without them the
+    // window geometry, and the toolbar crops below, are identical in both modes.
+    p.arguments = ["-x", "-o"] + args
     do {
         try p.run()
         p.waitUntilExit()
@@ -422,14 +453,16 @@ import Cocoa
 let src = CommandLine.arguments[1], dst = CommandLine.arguments[2]
 guard let img = NSImage(contentsOfFile: src),
       let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
-      let sub = cg.cropping(to: CGRect(x: 110, y: 70, width: cg.width - 220, height: 240)) else { exit(1) }
+      let sub = cg.cropping(to: CGRect(x: 0, y: 0, width: cg.width, height: 240)) else { exit(1) }
 let rep = NSBitmapImageRep(cgImage: sub)
 guard let data = rep.representation(using: .png, properties: [:]) else { exit(1) }
 try data.write(to: URL(fileURLWithPath: dst))
 SWIFT
 
 # 3. Native ... Menu window (direct window capture, unclipped, zero desktop pixels)
-wait_and_capture "$STAGE_DIR/03-menu-open.png" menu light cc01 overview
+if [ "$WITH_MENUS" -eq 1 ]; then
+  wait_and_capture "$STAGE_DIR/03-menu-open.png" menu light cc01 overview
+fi
 
 # 4. New Account sheet
 wait_and_capture "$STAGE_DIR/04-sheet-new-account.png" sheet light cc01 overview newAccount
@@ -453,7 +486,9 @@ wait_and_capture "$STAGE_DIR/11-extensions-card-cached-light.png" main light cc0
 wait_and_capture "$STAGE_DIR/12-extensions-card-installed-narrow-dark.png" main dark cc01 overview "" installed 1
 wait_and_capture "$STAGE_DIR/13-application-workspace-narrow-light.png" main light cc01 application "" installed 1
 wait_and_capture "$STAGE_DIR/14-extensions-other-account-dark.png" main dark local overview "" installed
-wait_and_capture "$STAGE_DIR/15-workspace-view-menu.png" workspace-menu light cc01 application "" installed
+if [ "$WITH_MENUS" -eq 1 ]; then
+  wait_and_capture "$STAGE_DIR/15-workspace-view-menu.png" workspace-menu light cc01 application "" installed
+fi
 
 # The segmented Picker is drawn by the native window compositor. Crop the actual
 # toolbar for L3 rather than asking the offscreen SwiftUI renderer to draw it.
@@ -470,9 +505,7 @@ for (source, destination) in pairs {
     guard let image = NSImage(contentsOf: directory.appendingPathComponent(source)),
           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
     let scale = Double(cg.width) / image.size.width
-    let margin = Int(55 * scale)
-    guard let strip = cg.cropping(to: CGRect(x: margin, y: Int(35 * scale),
-                                              width: cg.width - margin * 2, height: Int(60 * scale))),
+    guard let strip = cg.cropping(to: CGRect(x: 0, y: 0, width: cg.width, height: Int(60 * scale))),
           let data = NSBitmapImageRep(cgImage: strip).representation(using: .png, properties: [:]) else { exit(1) }
     try data.write(to: directory.appendingPathComponent(destination))
 }
@@ -494,23 +527,30 @@ for f in "${expected[@]}"; do
 done
 
 mkdir -p "$OUT_DIR"
+artifacts=()
 for f in "${expected[@]}"; do
   mv -f "$STAGE_DIR/$f" "$OUT_DIR/$f"
   [ ! -L "$OUT_DIR/$f" ] && [ -f "$OUT_DIR/$f" ] && [ -s "$OUT_DIR/$f" ] || {
     echo "ux-live-audit: failed to write regular file $OUT_DIR/$f" >&2
     exit 1
   }
+  artifacts+=("$OUT_DIR/$f")
 done
+ls -lh -- "${artifacts[@]}"
 
 if [ "$KEEP_OPEN" -eq 1 ]; then
   kill_tracked_app
-  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE \
-    CCHOUSE_HOME="$HOME_DIR" CCH_UI_PREVIEW=1 \
-    "$BIN" >/dev/null 2>&1 &
+  keep_background=$((1 - FOREGROUND))
+  "${app_env[@]}" CCH_BACKGROUND="$keep_background" "$BIN" >/dev/null 2>&1 &
   LAUNCHED_PID="$!"
   sleep 1.4
-  swift -e "import Cocoa; NSRunningApplication(processIdentifier: $LAUNCHED_PID)?.activate(options: [.activateAllWindows])"
+  if ! kill -0 "$LAUNCHED_PID" 2>/dev/null; then
+    echo "ux-live-audit: kept-open process exited during launch" >&2
+    exit 1
+  fi
+  if [ "$FOREGROUND" -eq 1 ]; then
+    swift -e "import Cocoa; NSRunningApplication(processIdentifier: $LAUNCHED_PID)?.activate(options: [.activateAllWindows])"
+  fi
   echo "ux-live-audit: kept open PID=$LAUNCHED_PID HOME=$HOME_DIR"
+  KEPT_OPEN_READY=1
 fi
-
-ls -lh "$OUT_DIR"/*.png
