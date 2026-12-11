@@ -429,14 +429,33 @@ final class PluginArtifactStoreTests: XCTestCase {
 
         XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
         let applied = try Data(contentsOf: settingsURL)
-        let unreadable = Data("{".utf8)
-        try FileOps.writeAtomically(unreadable, to: settingsURL, mode: 0o600)
-        let stopped = try await manager.disable(entry.id, selection: selection)
-        XCTAssertEqual(PluginRowSpec.disconnectionFeedback(stopped.hostRestore), "已停止扩展，原设置待恢复")
-        XCTAssertEqual(try Data(contentsOf: settingsURL), unreadable)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
-        try FileOps.writeAtomically(applied, to: settingsURL, mode: 0o600)
-        XCTAssertNotNil(try manager.unuse())
+        let stateURL = paths.pluginHostActivationFile
+        let state = try Data(contentsOf: stateURL)
+        let edited = Data(#"{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid/edited"}}"#.utf8)
+        var record = try XCTUnwrap(JSONSerialization.jsonObject(with: state) as? [String: Any])
+        record["token_version"] = 2
+        let mismatched = try JSONSerialization.data(withJSONObject: record)
+        for (hostBytes, stateBytes) in [(edited, state), (applied, mismatched)] {
+            try FileOps.writeAtomically(hostBytes, to: settingsURL, mode: 0o600)
+            try FileOps.writeAtomically(stateBytes, to: stateURL, mode: 0o600)
+            do {
+                _ = try await manager.disable(entry.id, selection: selection)
+                XCTFail("Disable reported success after host restore was refused")
+            } catch {
+                XCTAssertEqual(PluginManager.errorCode(error), .writeFailed)
+                XCTAssertTrue(PluginManager.errorMessage(error).contains("原设置待恢复"))
+            }
+            XCTAssertEqual(try Data(contentsOf: settingsURL), hostBytes)
+            XCTAssertEqual(try Data(contentsOf: stateURL), stateBytes)
+        }
+        let account = try XCTUnwrap(AccountID(Self.pluginID))
+        guard case .available(let pluginSettings) = AccountPluginSettings.read(account, in: paths) else {
+            return XCTFail("Missing account extension settings")
+        }
+        XCTAssertEqual(pluginSettings.plugins[entry.id]?.enabled, false)
+        try FileOps.writeAtomically(state, to: stateURL, mode: 0o600)
+        let retried = try await manager.disable(entry.id, selection: selection)
+        XCTAssertEqual(PluginRowSpec.disconnectionFeedback(retried.hostRestore), "已断开接入，原设置已恢复")
         XCTAssertEqual(try settings(), original as NSDictionary)
 
         XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])

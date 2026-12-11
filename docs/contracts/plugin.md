@@ -676,10 +676,18 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 - 持有账号许可的路径**不得**再等待扩展库锁。需要两者的操作（启用、卸载、删号）必须先取库锁再取账号许可。
 - 只读扩展库的路径（弹窗列表、开机对账）在库锁下读取快照后释放，不跨 `await` 持有。
 
-### 7.2 安装
+### 7.2 安装与官方扩展原地升级
 
 - 官方「安装」或 `cch plugin add`：在同一次库锁持有内完成核对、下载、校验、解包、原子发布（§4.3、§4.4），再原子更新 `library.json`。
-- 已安装同 `id`（含 `removing`）时，Phase 1 拒绝并提示先移除（不做原地升级）。本地 `add` 的 `id` 与已安装官方扩展相同也拒绝。
+- 新安装遇到已有同 `id` 的库项时拒绝，含 `removing` 项和本地 `add` 与官方扩展重名的情形。原地升级由扩展管理界面发起，仅允许从当前有效的已验签索引把 `installed` 状态的官方扩展更新到兼容当前 App 的更高版本。
+
+原地升级在同一把扩展库锁内完成：
+
+1. **准备**。核对索引的授权、有效期和版本，按安装流程下载并验证新制品，发布到其摘要目录。库项仍指向旧制品。如果已有宿主接入记录，新制品还须支持宿主 Claude Code 接口（§8.4），否则在撤流前拒绝升级。
+2. **停止旧实例**。按账号 ID 字典序取得账号许可，关闭该扩展的运行和转发准入。对未关机且该扩展已启用的账号取得停止证明。账号忙、扩展设置无法读取、停止失败或取消时，释放许可并按旧库项恢复对账，尽力清理未被旧库引用的新制品。
+3. **提交**。原子替换 `library.json` 中的同一条记录，保持 `installed`。保留启用意图、端口、令牌、宿主接入记录及客机扩展数据。释放许可和发布新库视图在同一个主线程执行段内完成，后续对账使用新制品。
+4. **处理写入失败**。重读目录。仍是旧目录时维持旧版。若新版已可见，尝试写回旧目录，成功则恢复旧版。如果无法确认回滚已持久化但重读可确认旧版，仍按旧版对账并保留两个制品；若重读确认新版仍可见，则以新版继续对账并保留两个制品。若无法确认任一版本，清空内存库视图并报错，保留两个制品供恢复。
+5. **清理**。新版持久提交后，尽力删除未被其他库项引用的旧制品。
 
 ### 7.3 启用与停用
 
@@ -801,24 +809,25 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 ### 8.2 CLI
 
 ```text
-cch plugin ls                         列出已安装扩展与各账号状态（不输出令牌）
-cch plugin on <扩展> [-a <账号>]       在账号启用扩展，输出 127.0.0.1:<端口>
-cch plugin off <扩展> [-a <账号>]      停用
-cch plugin use <扩展> [-a <账号>]      为宿主 Claude Code 配置扩展
-cch plugin unuse                      还原宿主 Claude Code 设置，支持 App 退出后执行
-cch plugin add <本地包>                本地开发安装（.tar.gz），不冒充官方
-cch plugin rm <扩展>                   全局卸载
+cch plugin ls                                    列出已安装扩展与各账号状态（不输出令牌）
+cch plugin on <扩展> [-a <账号>]                  在账号启用扩展，输出 127.0.0.1:<端口>
+cch plugin off <扩展> [-a <账号>]                 停用
+cch plugin use <扩展> [-a <账号>] [--force]       为宿主 Claude Code 配置扩展
+cch plugin unuse                                 还原宿主 Claude Code 设置，支持 App 退出后执行
+cch plugin add <本地包>                           本地开发安装（.tar.gz），不冒充官方
+cch plugin rm <扩展>                              全局卸载
 ```
 
 - 别名 `cch p`。CLI 不访问签名索引，也没有 `--remote` 选项。
 - **与 `Command.parse` 的兼容**：仅当 `plugin` 或 `p` 后紧跟 `ls`、`on`、`off`、`use`、`unuse`、`add`、`rm` 之一时才走扩展子命令。其余情况保持现行回退：`cch plugin`、`cch p`、`cch plugin -- …`、`cch p -- …` 仍是对名为 `plugin`/`p` 的账号执行 `attach`；`cch plugin <其他词>` 保持现行的参数错误。`cch attach plugin`、`cch attach p -- …`、`cch claude`、`cch-claude` 不变。
 - `-a` 只能出现在 `on`、`off`、`use` 的扩展参数之后，须带值。
+- `--force` 仅用于 `use`，确认替换用户配置的本机地址（§8.4）。
 - **退出码**：成功 `0`；参数错误 `2`（未知动词后的多余参数、缺少扩展名、`-a` 缺值或账号 ID 语法非法、`CCH_ACCOUNT` 语法非法、`add` 路径为空）；宿主返回 `account_ambiguous` 也为 `2`，并列出账号清单；其余宿主错误与连接失败为 `1`。
 - 手动配置时从 App 界面复制令牌。CLI 输出和控制协议只传递状态或键名。
 
 ### 8.3 状态投影
 
-**概览级投影（先于逐行投影）**：`library.json` 无法读取（§6.4）时不构造任何「账号 × 扩展」行。账号卡只显示一行「扩展库无法读取」（红色），不显示开关；「扩展管理…」弹窗显示同一提示，不显示列表与安装入口；`plugin_list`、`plugin_on`、`plugin_off`、`plugin_add`、`plugin_rm` 均返回 `plugin_settings_unreadable`。没有可构造的行时，任何账号都不打开扩展 listener，也不下发启用项。
+**概览级投影（先于逐行投影）**：`library.json` 无法读取（§6.4）时不构造任何「账号 × 扩展」行。账号卡只显示一行「扩展库无法读取」（红色），不显示开关；「扩展管理…」弹窗显示同一提示，不显示列表与安装入口；`plugin_list`、`plugin_on`、`plugin_off`、`plugin_use`、`plugin_add`、`plugin_rm` 均返回 `plugin_settings_unreadable`。没有可构造的行时，任何账号都不打开扩展 listener，也不下发启用项。
 
 账号 × 扩展的显示状态由下列输入共同决定，**不将网络暂停伪装为用户关闭**：`library.json` 项状态、`plugins.json` 可读性与意图、`config.network`、扩展启动禁令（在线导出）、账号操作门控、`vmState`、本次开机 `pluginDeviceAttached` 及其原因、`guestd` Ready、`plugin_host`、网关 armed 与暂停状态、端口绑定结果、`forward_ready`、实例状态。按序取第一个成立的行，最后一行兜底，保证每种组合都有输出。「当前意图」指 `plugins.json` 中该项的 `enabled` 值：
 
@@ -851,9 +860,9 @@ cch plugin rm <扩展>                   全局卸载
 
 - `cch plugin use <id> [-a <account>] [--force]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
 - 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号、同一对象内仅按 Unicode 规范等价区分的重复键名或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
-- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示 `~/.claude/settings.json` 中的对应配置与扩展冲突，请用户先移除，并附手动配置的回环地址。当前数据根没有激活记录，或设置中的地址与令牌已不是本数据根应用的值（被用户或其他数据根改写）时：
-  - `env.ANTHROPIC_AUTH_TOKEN` 以 `cchp_` 开头且不是本数据根应用的令牌，说明另一个数据根正在使用扩展。始终拒绝（含 `--force`），提示先在那边停止使用或运行它的 `cch plugin unuse`，避免两个数据根的还原快照互相覆盖。
-  - `env.ANTHROPIC_BASE_URL` 是 `http` 或 `https` 的本机地址（`127.0.0.1`、`[::1]` 或 `localhost`）时，默认拒绝并提示 `cch plugin use <id> -a <account> --force`，只展示清洗后的 `scheme://host[:port]`（不含用户信息、路径、查询、片段与令牌），CLI 列出将一并暂存的模型设置键名（不含值），App 确认弹窗仅展示将暂存的数量。App 弹窗确认「备份并接入」时以展示的地址作为 `replace_loopback`，CLI `--force` 传 `*`。宿主在同一把锁内重读设置：换成另一个本机地址时再次拒绝并返回新地址；确认的地址已被删除、改为非本机地址或已是本数据根的激活时返回「正在被其他程序修改」。以上检查都在改写设置或激活记录之前完成，激活记录所指的扩展已失效时也不预先还原。确认后按当前设置重新记录 `previous` 快照（仍为本数据根应用值的键沿用原快照，含仍处于移除状态的 `ANTHROPIC_API_KEY`），备份原地址、令牌与 API Key，停止使用时逐键还原。暂存同理：仍处于移除状态的已暂存设置沿用原值，当前存在的受管设置以当前值重新暂存。对已激活的同一端点（同一账号、实例、扩展与令牌版本，地址与令牌未变）再次调用 `use` 为幂等无操作，保留当前设置与暂存记录，激活期间写入的 API Key 仍会再次移除。设置仍保持本数据根应用的地址与令牌时，切换扩展或账号沿用原快照与暂存，无需确认；激活期间新出现且尚未暂存的受管设置补暂存并移除，已暂存的设置若被重新写入则保留原位，停止使用时报告。激活和还原改写时保留其他 JSON 键值，去除组和其他用户的权限，并重新输出为带缩进、按键名排序且以换行结尾的多行 JSON。新文件为 `0600`。
+- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示对应配置与扩展冲突，并附手动配置的回环地址。
+- 已有接入记录时，当前地址、令牌须同时匹配已应用的指纹，记录也须匹配对应账号实例与当前扩展凭据。已移除的 API Key 若被重新加入，接入或切换时保留该值并报错。以上校验失败时拒绝改写设置，即使指定了 `--force`。再次接入同一端点为幂等操作。切换到经核验的新端点时沿用原快照，新出现且尚未暂存的受管设置补入暂存，已有暂存的设置若被重新写入则保留原位。
+- 首次接入时，`env.ANTHROPIC_AUTH_TOKEN` 以 `cchp_` 开头表示其他数据根的接入，须先在原数据根执行 `cch plugin unuse`。若设置的是其他本机地址（`127.0.0.1`、`[::1]` 或 `localhost`），默认拒绝并只展示清洗后的 `scheme://host[:port]`。App 的「备份并接入」确认指定地址，CLI 的 `--force` 接受任一本机地址。确认的地址发生变化时，宿主按最新设置重新判断。确认后以当前设置建立原值快照。设置改写保留无关 JSON 键值，输出带缩进、按键名排序且以换行结尾的 JSON，并去除组和其他用户的权限。新文件为 `0600`。
 - 命令同时暂存并移除当前存在的受管模型设置，只按键名判断，不看值，也不区分原地址是否为本机地址。这些设置为原端点指定模型、`/model` 选单或路由，留在设置中会让新会话请求扩展不支持的模型。受管键为：
   - `env` 固定键 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_MODEL`、`ANTHROPIC_SMALL_FAST_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`、`CLAUDE_CODE_AUTO_MODE_MODEL`、`CLAUDE_CODE_MAX_CONTEXT_TOKENS`；
   - `env` 键名族 `ANTHROPIC_DEFAULT_<档位>_MODEL`（档位为大写字母或数字，覆盖以后新增的档位）与 `ANTHROPIC_CUSTOM_MODEL_OPTION`，各自连同 `_NAME`、`_DESCRIPTION`、`_SUPPORTED_CAPABILITIES` 后缀；
@@ -864,9 +873,9 @@ cch plugin rm <扩展>                   全局卸载
   不管理 `modelSettings`、`availableModels`、`deniedModels` 等策略与展示设置，以及 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 等不指定模型的变量，均原样保留。项目级 `.claude/settings.json`、`settings.local.json`、托管设置与 shell 导出不在范围内。成功时 App 行内提示暂存数量（「已设为本机使用，暂存 N 项模型设置」），CLI 输出列出全部暂存键名（不含值）。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键或受管模型变量，成功时只提示键名；shell 导出的模型变量会绕过已暂存的设置。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
 - `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。有暂存时写版本 2：在版本 1 全部字段之外增加 `stash: {env:{…}, settings:{…}}`，只列激活前存在的受管设置及其原样 JSON 值（可能是对象、数组或 `null`）；临时状态含切换前记录时同时写 `pending.fallback_stash`。暂存键的已应用值恒为缺失，不另存指纹。无暂存时继续写版本 1，结构与旧版一致。读取时版本 1 不得含 `stash` 或 `fallback_stash`，版本 2 须含合法 `stash`，且 `fallback_stash` 与 `pending.fallback` 同时存在或同时缺失；`pending.fallback` 存在时须为对象，否则视为无法读取。旧版读到版本 2 会拒绝操作，而不是丢弃暂存。
-- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。临时状态还记录设置目录内暂存文件的名称 `staged_name`（纯 ASCII，恰为 `.host-activation-<UUID>.tmp`，否则视为无法读取），写入临时状态前先同步设置目录。核对时该文件仍在且 inode 与记录一致，说明替换未执行，回退到切换前的记录；文件已不在说明替换已执行，提交目标。查询该名称遇到文件缺失以外的错误时报 `io`，该名称被 inode 不同的文件或符号链接占据时报 `invalid_state`，两者都不改动临时状态与该目录项，留待重试。回退提交之后、再次确认 inode 一致才删除残留的暂存文件；`use` 改写失败时同样先还原激活记录再删除暂存文件。旧版临时状态没有 `staged_name`，仍按 inode 与地址、令牌指纹判断。`use` 只在内存中核对遗留的临时状态；被拒绝时（含改写前检测到修改并重试后才拒绝）设置文件不被改写，激活记录按进入时的字节原样写回；`unuse` 与状态查询会提交核对结果。
-- `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。逐键对比当前值与 `applied`，相同则还原原值或删除原先不存在的键。已被外部改写的键保留并报告键名。用户删除的地址和令牌保持缺失。若 API Key 仍处于 cchouse 主动移除后的缺失状态，则恢复快照中的原值。暂存的设置逐键处理：当前缺失则写回原值；当前值与原值相同则不改不报；不同则保留当前值并报告键名。未暂存过的受管设置不动。写回后超过 1 MiB 时视为不安全文件，保留激活记录，用户缩减后可重试。完成后移除激活记录并保留设置文件。
-- 复选框勾选态要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。还原遇到不安全的宿主文件时留待用户修复后运行 `unuse`，扩展撤流照常进行。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
+- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时拒绝本次改写。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。临时状态还记录设置目录内暂存文件的名称 `staged_name`（纯 ASCII，恰为 `.host-activation-<UUID>.tmp`，否则视为无法读取），写入临时状态前先同步设置目录。核对时该文件仍在且 inode 与记录一致，说明替换未执行，回退到切换前的记录；文件已不在说明替换已执行，提交目标。查询该名称遇到文件缺失以外的错误时报 `io`，该名称被 inode 不同的文件或符号链接占据时报 `invalid_state`，两者都不改动临时状态与该目录项，留待重试。回退提交之后、再次确认 inode 一致才删除残留的暂存文件；`use` 改写失败时同样先还原激活记录再删除暂存文件。旧版临时状态没有 `staged_name`，仍按 inode 与地址、令牌指纹判断。`use` 只在内存中核对遗留的临时状态；被拒绝时保留设置文件和原有激活记录。`unuse` 在成功还原后清除记录，状态查询可单独提交临时状态的核对结果。
+- `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。当前地址和令牌均须匹配已应用指纹。文件缺失、地址或令牌被改写、以及原子替换前检测到外部改动时，返回错误并保留设置文件和激活记录。归属校验通过后还原地址和令牌，API Key 仍缺失时还原原值，若已被写入则保留并报告键名。暂存设置缺失时写回原值，等于原值时保留，存在其他值时保留并报告键名。写回后超过 1 MiB 时拒绝改写并保留记录。完成后移除激活记录。
+- 复选框勾选态要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。停用前还原会核对记录与账号实例和凭据。扩展照常撤流及停止。停用若未能还原宿主设置，即使已取得停止证明也返回 `state_write_failed`，保留记录待用户核对后运行 `unuse` 重试。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
 
 ## 9. 硬不变量
 

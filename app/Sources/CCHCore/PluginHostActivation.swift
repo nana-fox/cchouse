@@ -139,7 +139,7 @@ public struct PluginHostActivation {
             switch self {
             case .unsafeSettings: return "无法安全改写 ~/.claude/settings.json，请检查文件类型、属主、大小和 JSON 格式"
             case .invalidState: return "无法安全读取宿主扩展激活记录"
-            case .changed: return "~/.claude/settings.json 正在被其他程序修改，请重试"
+            case .changed: return "~/.claude/settings.json 已发生变化，请核对本机 Claude Code 的设置后重试"
             case .io: return "无法保存或还原宿主扩展设置"
             case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
             case .loopbackInUse(let url, _): return "~/.claude/settings.json 已设置 \(Key.baseURL.rawValue)=\(url)"
@@ -205,8 +205,7 @@ public struct PluginHostActivation {
 
     /// Returns the replaced local address when `expected` confirmed one. `expected` must equal the
     /// address from `loopbackInUse`, or be `anyLoopback`, as read again under the settings lock.
-    /// Ownership is decided from the settings themselves, so a record whose endpoint `lookup` no
-    /// longer finds is checked like any other before either file is changed.
+    /// A recorded endpoint must match both its credential and the settings before a switch.
     @discardableResult
     public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
                     replacingLoopback expected: String? = nil) throws -> Activation {
@@ -218,130 +217,101 @@ public struct PluginHostActivation {
             // A refusal leaves both files as they were, so an interrupted write is only reconciled in
             // memory here and the record is put back byte for byte. The pending record written below replaces it.
             let initial = try stateFile(state)
-            let reconciled = try reconcile(state, file: initial)
+            let reconciled = try reconcile(file: initial)
             let old = reconciled.record
-            for attempt in 0...1 {
-                let current: Snapshot?
-                do { current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) }
-                catch Failure.changed where attempt == 0 { continue }
-                var (document, env) = try Self.settings(current)
-                try Self.requireCompatible(document, env: env)
-                // The record only describes the settings while they still hold the applied address and
-                // token. Anything else was written later, by the user or by another data root.
-                let ownActive = try Self.holds(.baseURL, in: env, of: old) && Self.holds(.authToken, in: env, of: old)
-                // A concrete address confirms replacing that user setting, not whatever is there now.
-                let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
-                var replaced: String?
-                let previous: [String: Any]
-                // Model settings that only fit the previous endpoint. Present ones are stashed and removed.
-                let present = StashKey.present(in: document, env: env)
-                var stash: Stash
-                let stashing: [StashKey]
-                if let old, ownActive {
-                    if confirmed != nil { throw Failure.changed }
-                    previous = old.previous
-                    stash = old.stash
-                    // The settings already use this endpoint, so they and the record are kept as they are,
-                    // including model settings written since. Only an API key added since is removed again.
-                    // A write here would leave nothing to tell an interrupted rename from an editor's save.
-                    if try reference == old.target.reference && Self.evidence.allSatisfy({ key in
-                        try Self.digestValue(key == .baseURL ? endpoint.baseURL : endpoint.token) == old.target.applied[key.rawValue]
-                    }) {
-                        if env[Key.apiKey.rawValue] == nil { return Activation(replacedLoopback: nil, stashedKeys: []) }
-                        stashing = []
-                    } else {
-                        // A setting written during the activation is stashed as well. One already stashed
-                        // keeps its original; the new value stays in place and unuse reports it.
-                        stashing = present.filter { old.stash[$0] == nil }
-                    }
-                } else {
-                    if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix),
-                       try !Self.holds(.authToken, in: env, of: old) {
-                        throw Failure.foreignActivation
-                    }
-                    // This root's own applied address is not a user setting to confirm.
-                    if try !Self.holds(.baseURL, in: env, of: old),
-                       let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
-                        guard let expected, expected == Self.anyLoopback || expected == current else {
-                            throw Failure.loopbackInUse(current, stashKeys: present.map(\.name))
-                        }
-                        replaced = current
-                    } else if confirmed != nil {
-                        throw Failure.changed
-                    }
-                    // Snapshot the settings as they are now. A key that still holds this root's applied
-                    // value keeps its earlier original, so an own token never becomes the value to restore.
-                    var snapshot = env.filter { Key(rawValue: $0.key) != nil }
-                    // This includes an API key that is still absent because this root removed it.
-                    if let old {
-                        for key in Key.allCases where try Self.holds(key, in: env, of: old) {
-                            snapshot[key.rawValue] = old.previous[key.rawValue]
-                        }
-                    }
-                    previous = snapshot
-                    // Like the API key, a stashed setting that is still absent keeps its original.
-                    stash = Stash()
-                    if let old {
-                        for key in old.stash.keys where key.value(in: document, env: env) == nil {
-                            stash[key] = old.stash[key]
-                        }
-                    }
-                    stashing = present
-                }
-                let before = try Dictionary(uniqueKeysWithValues: Self.evidence.map { key in
-                    (key.rawValue, try Self.digestValue(env[key.rawValue]))
-                })
-                for key in stashing {
-                    stash[key] = key.value(in: document, env: env)
-                    key.set(nil, in: &document, env: &env)
-                }
-                guard stash.count <= StashKey.countLimit else { throw Failure.unsafeSettings }
-                env[Key.baseURL.rawValue] = endpoint.baseURL
-                env[Key.authToken.rawValue] = endpoint.token
-                env.removeValue(forKey: Key.apiKey.rawValue)
-                document["env"] = env
-                let applied = try Dictionary(uniqueKeysWithValues: Key.allCases.map { key in
-                    (key.rawValue, try Self.digestValue(env[key.rawValue]))
-                })
-                let record = Record(target: Target(reference: reference, applied: applied), previous: previous, stash: stash)
-                let data = try Self.encodeSettings(document)
-                let temp = try settings.stage(data, mode: (current?.mode ?? 0o600) & ~0o077)
-                // While a pending record names the staged file, its presence shows the rename never ran.
-                var keepStaged = false
-                defer { if !keepStaged { settings.discard(temp) } }
-                try settings.sync()
-
-                // Publish the recovery information before settings can contain the new token.
-                // The staged inode identifies the rename even if an editor then changes the file in place.
-                var renamed = false
-                do {
-                    try writeRecord(record, in: state, pending: Pending(file: temp.identity, staged: temp.name,
-                                                                        fallback: old, before: before))
-                    try beforeCompare()
-                    try verify(current, in: settings)
-                    try settings.publish(temp, as: settingsURL.lastPathComponent, exclusively: current == nil)
-                    renamed = true
-                    try settings.sync()
-                } catch {
-                    if !renamed {
-                        // The state goes back before the staged file is removed.
-                        do {
-                            if let initial { try publishState(initial.data, in: state) }
-                            else { try clearRecord(state) }
-                        } catch {
-                            keepStaged = true
-                            throw error
-                        }
-                        if case Failure.changed = error, attempt == 0 { continue }
-                    }
-                    throw error
-                }
-                try writeRecord(record, in: state)
-                // The committed record no longer names a file an earlier interrupted write left behind.
-                if let leftover = reconciled.leftover { remove(leftover, in: settings) }
-                return Activation(replacedLoopback: replaced, stashedKeys: stashing.map(\.name))
+            let current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+            var (document, env) = try Self.settings(current)
+            try Self.requireCompatible(document, env: env)
+            if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix),
+               try Self.digestValue(token) != old?.target.applied[Key.authToken.rawValue] {
+                throw Failure.foreignActivation
             }
-            throw Failure.changed
+            let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
+            let present = StashKey.present(in: document, env: env)
+            let previous: [String: Any]
+            var stash: Stash
+            let stashing: [StashKey]
+            var replaced: String?
+            if let old {
+                try old.target.requireOwnership(of: env)
+                guard try old.target.matches(lookup) else { throw Failure.invalidState }
+                // Leave an API key added by an editor in place.
+                guard confirmed == nil, env[Key.apiKey.rawValue] == nil else { throw Failure.changed }
+                previous = old.previous
+                stash = old.stash
+                if reference == old.target.reference {
+                    guard try old.target.matches(endpoint) else { throw Failure.invalidState }
+                    return Activation(replacedLoopback: nil, stashedKeys: [])
+                }
+                // Capture newly introduced model settings. A key already stashed keeps
+                // both its original value and the user's replacement in place.
+                stashing = present.filter { old.stash[$0] == nil }
+            } else {
+                if let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
+                    guard let expected, expected == Self.anyLoopback || expected == current else {
+                        throw Failure.loopbackInUse(current, stashKeys: present.map(\.name))
+                    }
+                    replaced = current
+                } else if confirmed != nil {
+                    throw Failure.changed
+                }
+                previous = env.filter { Key(rawValue: $0.key) != nil }
+                stash = Stash()
+                stashing = present
+            }
+            let before = try Dictionary(uniqueKeysWithValues: Self.evidence.map { key in
+                (key.rawValue, try Self.digestValue(env[key.rawValue]))
+            })
+            for key in stashing {
+                stash[key] = key.value(in: document, env: env)
+                key.set(nil, in: &document, env: &env)
+            }
+            guard stash.count <= StashKey.countLimit else { throw Failure.unsafeSettings }
+            env[Key.baseURL.rawValue] = endpoint.baseURL
+            env[Key.authToken.rawValue] = endpoint.token
+            env.removeValue(forKey: Key.apiKey.rawValue)
+            document["env"] = env
+            let applied = try Dictionary(uniqueKeysWithValues: Key.allCases.map { key in
+                (key.rawValue, try Self.digestValue(env[key.rawValue]))
+            })
+            let target = Target(reference: reference, applied: applied)
+            guard try target.matches(lookup) else { throw Failure.invalidState }
+            let record = Record(target: target, previous: previous, stash: stash)
+            let data = try Self.encodeSettings(document)
+            let temp = try settings.stage(data, mode: (current?.mode ?? 0o600) & ~0o077)
+            // While a pending record names the staged file, its presence shows the rename never ran.
+            var keepStaged = false
+            defer { if !keepStaged { settings.discard(temp) } }
+            try settings.sync()
+
+            // Publish the recovery information before settings can contain the new token.
+            // The staged inode identifies the rename even if an editor then changes the file in place.
+            var renamed = false
+            do {
+                try writeRecord(record, in: state, pending: Pending(file: temp.identity, staged: temp.name,
+                                                                    fallback: old, before: before))
+                try beforeCompare()
+                try verify(current, in: settings)
+                try settings.publish(temp, as: settingsURL.lastPathComponent, exclusively: current == nil)
+                renamed = true
+                try settings.sync()
+            } catch {
+                if !renamed {
+                    // The state goes back before the staged file is removed.
+                    do {
+                        if let initial { try publishState(initial.data, in: state) }
+                        else { try clearRecord(state) }
+                    } catch {
+                        keepStaged = true
+                        throw error
+                    }
+                }
+                throw error
+            }
+            try writeRecord(record, in: state)
+            // The committed record no longer names a file an earlier interrupted write left behind.
+            if let leftover = reconciled.leftover { remove(leftover, in: settings) }
+            return Activation(replacedLoopback: replaced, stashedKeys: stashing.map(\.name))
         }
     }
 
@@ -351,6 +321,17 @@ public struct PluginHostActivation {
         try unuse(matching: { matches($0.reference) })
     }
 
+    /// Used during account operations to verify the recorded instance and credential as well.
+    @discardableResult
+    public func unuse(validating lookup: (Reference) -> Endpoint?,
+                      if matches: (Reference) -> Bool) throws -> Restoration? {
+        try unuse(matching: { target in
+            guard matches(target.reference) else { return false }
+            guard try target.matches(lookup) else { throw Failure.invalidState }
+            return true
+        })
+    }
+
     @discardableResult
     public func unuseInvalid(lookup: (Reference) -> Endpoint?) throws -> Restoration? {
         try unuse(matching: { try !$0.matches(lookup) })
@@ -358,65 +339,60 @@ public struct PluginHostActivation {
 
     private func unuse(matching matches: (Target) throws -> Bool) throws -> Restoration? {
         try withLock(create: false) { state in
-            guard let state, let record = try readRecord(state), try matches(record.target) else { return nil }
+            guard let state, let file = try stateFile(state) else { return nil }
             let settings = try settingsDirectory(create: false)
             if let settings { try Self.lockExclusive(settings.fd) }
-            return try restore(record, settings: settings, state: state)
+            let reconciled = try reconcile(file: file)
+            guard let record = reconciled.record else {
+                if reconciled.pending { try clearRecord(state) }
+                if let leftover = reconciled.leftover { remove(leftover, in: settings) }
+                return nil
+            }
+            guard try matches(record.target) else { return nil }
+            guard let settings else { throw Failure.changed }
+            let restored = try restore(record, settings: settings, state: state)
+            if let leftover = reconciled.leftover { remove(leftover, in: settings) }
+            return restored
         }
     }
 
-    private func restore(_ record: Record, settings: Directory?, state: Directory) throws -> Restoration {
+    private func restore(_ record: Record, settings: Directory, state: Directory) throws -> Restoration {
         let name = settingsURL.lastPathComponent
-        for attempt in 0...1 {
-            let snapshot: Snapshot?
-            do { snapshot = try settings?.read(name, limit: Self.settingsLimit) }
-            catch Failure.changed where attempt == 0 { continue }
-            guard let settings, let current = snapshot else {
-                try clearRecord(state)
-                return Restoration(keptKeys: [])
+        guard let current = try settings.read(name, limit: Self.settingsLimit) else { throw Failure.changed }
+        var (document, env) = try Self.settings(current)
+        try record.target.requireOwnership(of: env)
+        var kept: [String] = []
+        var changed = false
+        for key in Key.allCases {
+            let name = key.rawValue
+            if key == .apiKey, env[name] != nil {
+                kept.append(name)
+            } else if try Self.digestValue(record.previous[name]) != record.target.applied[name] {
+                env[name] = record.previous[name]
+                changed = true
             }
-            var (document, env) = try Self.settings(current)
-            var kept: [String] = []
-            var changed = false
-            for key in Key.allCases {
-                let name = key.rawValue
-                let currentValue = env[name]
-                // An absent API key is the value we applied by removing it. An absent URL or
-                // bearer token is a user's later deletion and is left alone.
-                if currentValue == nil, key != .apiKey { continue }
-                if try Self.digestValue(currentValue) == record.target.applied[name] {
-                    let previous = record.previous[name]
-                    if try Self.digestValue(previous) != Self.digestValue(currentValue) {
-                        env[name] = previous
-                        changed = true
-                    }
-                } else if currentValue != nil {
-                    kept.append(name)
-                }
-            }
-            // A stashed setting was applied by removing it, so only an absent one is put back.
-            for key in record.stash.keys {
-                let original = record.stash[key]
-                let currentValue = key.value(in: document, env: env)
-                if currentValue == nil {
-                    key.set(original, in: &document, env: &env)
-                    changed = true
-                } else if try Self.digestValue(currentValue) != Self.digestValue(original) {
-                    kept.append(key.name)
-                }
-            }
-            if changed, document["env"] != nil || !env.isEmpty { document["env"] = env }
-            let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode & ~0o077) : nil
-            defer { if let temp { settings.discard(temp) } }
-            try beforeCompare()
-            do { try verify(current, in: settings) }
-            catch Failure.changed where attempt == 0 { continue }
-            if let temp { try settings.publish(temp, as: name) }
-            try settings.sync()
-            try clearRecord(state)
-            return Restoration(keptKeys: kept)
         }
-        throw Failure.changed
+
+        // A stashed setting was removed on activation. Preserve any replacement.
+        for key in record.stash.keys {
+            let original = record.stash[key]
+            let currentValue = key.value(in: document, env: env)
+            if currentValue == nil {
+                key.set(original, in: &document, env: &env)
+                changed = true
+            } else if try Self.digestValue(currentValue) != Self.digestValue(original) {
+                kept.append(key.name)
+            }
+        }
+        document["env"] = env
+        let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode & ~0o077) : nil
+        defer { if let temp { settings.discard(temp) } }
+        try beforeCompare()
+        try verify(current, in: settings)
+        if let temp { try settings.publish(temp, as: name) }
+        try settings.sync()
+        try clearRecord(state)
+        return Restoration(keptKeys: kept)
     }
 
     private struct Target {
@@ -446,8 +422,18 @@ public struct PluginHostActivation {
                                            tokenVersion: tokenVersion), applied: applied)
         }
 
+        func requireOwnership(of env: [String: Any]) throws {
+            for key in evidence where try digestValue(env[key.rawValue]) != applied[key.rawValue] {
+                throw Failure.changed
+            }
+        }
+
         func matches(_ lookup: (Reference) -> Endpoint?) throws -> Bool {
             guard let endpoint = lookup(reference) else { return false }
+            return try matches(endpoint)
+        }
+
+        func matches(_ endpoint: Endpoint) throws -> Bool {
             return try digestValue(endpoint.baseURL) == applied[Key.baseURL.rawValue]
                 && digestValue(endpoint.token) == applied[Key.authToken.rawValue]
         }
@@ -522,7 +508,7 @@ public struct PluginHostActivation {
 
     private func readRecord(_ directory: Directory?) throws -> Record? {
         guard let directory else { return nil }
-        let reconciled = try reconcile(directory, file: stateFile(directory))
+        let reconciled = try reconcile(file: stateFile(directory))
         if reconciled.pending {
             if let record = reconciled.record { try writeRecord(record, in: directory) }
             else { try clearRecord(directory) }
@@ -539,7 +525,7 @@ public struct PluginHostActivation {
     }
 
     /// Leaves the state file as it is.
-    private func reconcile(_ directory: Directory, file: Snapshot?) throws -> Reconciled {
+    private func reconcile(file: Snapshot?) throws -> Reconciled {
         guard let file else { return Reconciled() }
         guard let fields = try? Self.object(file.data),
               let version = fields["version"].flatMap({ SendableJSON($0).uint64 }), version == 1 || version == 2,
@@ -672,11 +658,6 @@ public struct PluginHostActivation {
     }
 
     /// Whether the settings still hold the value `record` applied for `key`.
-    private static func holds(_ key: Key, in env: [String: Any], of record: Record?) throws -> Bool {
-        guard let record else { return false }
-        return try digestValue(env[key.rawValue]) == record.target.applied[key.rawValue]
-    }
-
     private func clearRecord(_ directory: Directory) throws {
         guard unlinkat(directory.fd, paths.pluginHostActivationFile.lastPathComponent, 0) == 0 || errno == ENOENT
         else { throw Failure.io }

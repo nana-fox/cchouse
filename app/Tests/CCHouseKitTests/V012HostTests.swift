@@ -170,7 +170,30 @@ final class ClipboardOptOutMigrationTests: XCTestCase {
         try FileManager.default.createDirectory(at: configFile, withIntermediateDirectories: false)
         runtime.setClipboardSync(false)
         XCTAssertFalse(runtime.clipboardSyncEnabled)
+        XCTAssertTrue(runtime.lastError?.contains("仅在本次运行中关闭") == true)
         runtime.setClipboardSync(true)
         XCTAssertFalse(runtime.clipboardSyncEnabled)
+    }
+
+    func testClipboardOptOutReportsRefusedWriteAndPersistsOnRetry() throws {
+        let store = try makeStore()
+        defer { try? FileManager.default.removeItem(at: store.paths.root) }
+        let config = try add(AccountID("cc01")!, to: store)
+        let runtime = AccountRuntime(config: config, store: store)
+        let legacy = store.paths.accountDir(config.id).appendingPathComponent(".reset-old")
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: false)
+        let file = store.paths.configFile(config.id)
+        let original = try Data(contentsOf: file)
+
+        runtime.setClipboardSync(false)
+        XCTAssertFalse(runtime.clipboardSyncEnabled)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertTrue(runtime.lastError?.contains("仅在本次运行中关闭") == true)
+
+        try FileManager.default.removeItem(at: legacy)
+        runtime.setClipboardSync(false)
+        XCTAssertNil(runtime.lastError)
+        let reloaded = AccountRuntime(config: try store.load(config.id), store: store)
+        XCTAssertFalse(reloaded.clipboardSyncEnabled)
     }
 }

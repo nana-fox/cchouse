@@ -36,19 +36,19 @@ final class AccountStore {
         case idMismatch(dir: AccountID, config: AccountID)
         var description: String {
             switch self {
-            case .idMismatch(let d, let c): return "accounts/\(d)/config.json 声明的账号是 \(c)：目录与配置不一致，已拒绝加载"
-            case .lockViolation(let id, let m):
-                return "账号 \(id) 已锁定为固定节点（零直连），但 config.json 被改成了 \(m.rawValue)：已拒绝加载/保存，请恢复为 fixed_node"
+            case .idMismatch(let d, let c): return "账号目录 \(d) 与配置中的账号 \(c) 不一致，已拒绝加载"
+            case .lockViolation(let id, _):
+                return "账号 \(id) 已锁定使用独立代理。当前网络设置与锁定状态不一致，请恢复为独立代理"
             case .resetPending(let id): return "账号 \(id) 有未完成的重置，暂不可用"
-            case .bindingPending(let id): return "账号 \(id) 有未完成的节点绑定，暂不可用"
+            case .bindingPending(let id): return "账号 \(id) 有未完成的代理绑定，暂不可用"
             case .legacyOperationPending: return "账号目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
-            case .bindingRequired: return "请通过绑定固定节点完成这次网络切换"
+            case .bindingRequired: return "请通过绑定代理完成这次网络切换"
             case .accountDirectoryAlias(let name, let id):
                 return "账号目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
             case .accountDirectoryConflict(let name, let id):
                 return "账号目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
-            case .illegalTransition(let a, let b): return "不允许从 \(a.rawValue) 切换到 \(b.rawValue)（固定节点为单向锁定）"
-            case .missingNode: return "固定节点模式必须提供节点"
+            case .illegalTransition: return "当前网络模式只允许切换到独立代理"
+            case .missingNode: return "使用独立代理前须绑定代理"
             case .baseMissing: return "未找到运行环境，请先在 cchouse 中获取运行环境（首页或偏好设置 → 运行环境）"
             case .exists(let id): return "账号 \(id) 已存在"
             case .transactionPending(let id): return "账号 \(id) 有未完成的事务，暂无法操作"
@@ -334,14 +334,14 @@ final class AccountStore {
     /// Every write re-checks the one-way network lock (lock file first, then what is on disk): once an
     /// account is `fixed_node` it can never go back to `host_direct` / `offline`, whoever calls `save`.
     @discardableResult
-    func save(_ config: AccountConfig, owner: AccountTxn.Permit? = nil) throws -> AccountConfig {
+    func save(_ config: AccountConfig, owner: AccountTxn.Permit? = nil, requireExisting: Bool = false) throws -> AccountConfig {
         try accountLock.withLock {
             try requireOwner(config.id, owner)
-            return try saveConfig(config)
+            return try saveConfig(config, requireExisting: requireExisting)
         }
     }
 
-    private func saveConfig(_ config: AccountConfig) throws -> AccountConfig {
+    private func saveConfig(_ config: AccountConfig, requireExisting: Bool) throws -> AccountConfig {
         try ensureLayout()
         let id = config.id
         guard !legacyPending(id) else { throw StoreError.legacyOperationPending }
@@ -351,7 +351,9 @@ final class AccountStore {
             throw StoreError.lockViolation(config.id, config.network)
         }
         var next = config
-        if try !isDefinitelyAbsent(paths.configFile(id)) {
+        let exists = try !isDefinitelyAbsent(paths.configFile(id))
+        if requireExisting, !exists { throw StoreError.staleConfig(id) }
+        if exists {
             let current = try readConfig(id, healLock: true)
             guard NetworkMode.canTransition(from: current.network, to: config.network) else {
                 throw StoreError.illegalTransition(from: current.network, to: config.network)
