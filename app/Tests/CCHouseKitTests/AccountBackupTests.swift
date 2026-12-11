@@ -156,7 +156,11 @@ final class AccountBackupTests: XCTestCase {
         var attachedShares: [(url: URL?, readOnly: Bool)] = []
         var bootOverrides: [NetworkMode?] = []
         var stopCount = 0
+        var stopLeavesVMRunning = false
+        var onStop: (() async -> Void)?
         var resumeTokens: [String] = []
+        var browserFrozen = false
+        var pauseError: Error?
         var resumeError: Error?
         var onResume: (() -> Void)?
         var pluginProofError: Error?
@@ -165,6 +169,8 @@ final class AccountBackupTests: XCTestCase {
         var desktopChecks = 0
         var desktopFrozen = false
         var desktopReleased = false
+        var releaseDesktopError: Error?
+        var onReleaseDesktop: (() -> Void)?
         var detachError: Error?
         var exportSteps: [String] = []
         var execHandler: ([String], URL?) async throws -> Int32 = { _, _ in 0 }
@@ -185,7 +191,7 @@ final class AccountBackupTests: XCTestCase {
 
         func finishOperation(_ permit: AccountTxn.Permit) {
             if currentPermit == permit {
-                exportSteps.append("release")
+                exportSteps.append("finish")
                 currentPermit = nil
                 cancelHandler = nil
             }
@@ -206,7 +212,12 @@ final class AccountBackupTests: XCTestCase {
             XCTAssertEqual(currentPermit, owner)
             exportSteps.append("stop")
             stopCount += 1
+            await onStop?()
+            guard !stopLeavesVMRunning else { return }
             vmState = .stopped
+            desktopFrozen = false
+            browserFrozen = false
+            currentShareDir = nil
         }
 
         func ensureGuestBuild() async throws -> String? {
@@ -245,18 +256,26 @@ final class AccountBackupTests: XCTestCase {
         func releaseDesktopForExport(owner: AccountTxn.Permit) async throws {
             XCTAssertEqual(currentPermit, owner)
             XCTAssertNil(currentShareDir)
+            XCTAssertFalse(browserFrozen)
+            exportSteps.append("release-desktop")
+            onReleaseDesktop?()
+            if let releaseDesktopError { throw releaseDesktopError }
             desktopFrozen = false
             desktopReleased = true
         }
 
         func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
-            pauseLease
+            browserFrozen = true
+            if let pauseError { throw pauseError }
+            return pauseLease
         }
 
         func chromiumResume(leaseToken: String) async throws {
+            exportSteps.append("resume")
             resumeTokens.append(leaseToken)
             onResume?()
             if let resumeError { throw resumeError }
+            browserFrozen = false
         }
 
         func execGuest(_ cmd: [String], timeout: TimeInterval) async throws -> Int32 {
@@ -265,7 +284,7 @@ final class AccountBackupTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlineExportRequiresDesktopFreezeThroughArchivePublication() async throws {
+    func testOnlineExportRequiresDesktopFreezeUntilReadyToPublish() async throws {
         let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture", tier: .light,
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let destination = root.appendingPathComponent("fixture.cchbackup")
@@ -280,12 +299,21 @@ final class AccountBackupTests: XCTestCase {
                 try Data("fixture".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
                 return 0
             }
-            if invalidation == 3 { try Data("existing".utf8).write(to: destination) }
+            let existing = Data("existing".utf8)
+            if invalidation >= 3 { try existing.write(to: destination) }
+            if invalidation == 4 {
+                host.onReleaseDesktop = { [unowned host] in
+                    XCTAssertEqual(try? Data(contentsOf: destination), existing)
+                    XCTAssertNotNil(host.currentPermit)
+                }
+            }
             do {
                 try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: "fixture passphrase",
                                                                   includeProxySecret: false, destinationURL: destination)
                 XCTAssertEqual(invalidation, 4)
                 XCTAssertEqual(host.desktopChecks, 3)
+                XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "release-desktop", "finish"])
+                XCTAssertEqual(host.vmState, .running)
                 XCTAssertEqual(try Data(contentsOf: destination).prefix(7), Data("CCHBK01".utf8))
             } catch {
                 XCTAssertLessThan(invalidation, 4)
@@ -306,7 +334,7 @@ final class AccountBackupTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlineExportOnlyMountsAfterPluginProofAndStopsBeforeReleasingFailedDetach() async throws {
+    func testOnlineExportOnlyMountsAfterPluginProof() async throws {
         let config = try store.create(id: AccountID("hello-http")!, displayName: "Hello HTTP", tier: .light,
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let host = FakeBackupHost(config: config, vmState: .running)
@@ -320,27 +348,100 @@ final class AccountBackupTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? PluginControlError, .busy)
         }
-        XCTAssertEqual(host.exportSteps, ["prove", "release"])
+        XCTAssertEqual(host.exportSteps, ["prove", "resume", "release-desktop", "finish"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
 
-        host.exportSteps.removeAll()
-        host.pluginProofError = nil
-        host.detachError = PluginControlError.busy
-        host.execHandler = { _, directory in
-            let directory = try XCTUnwrap(directory)
-            try Data("hello-http".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
-            return 0
+    private enum ExportCleanupFault: String, CaseIterable {
+        case pause = "暂停内置浏览器"
+        case detach = "卸载备份共享目录"
+        case resume = "恢复内置浏览器"
+        case releaseDesktop = "解除桌面应用冻结"
+
+        var stepsBeforeStop: [String] {
+            switch self {
+            case .pause: return []
+            case .detach: return ["prove", "attach", "detach"]
+            case .resume: return ["prove", "attach", "detach", "resume"]
+            case .releaseDesktop: return ["prove", "attach", "detach", "resume", "release-desktop"]
+            }
         }
+    }
+
+    @MainActor
+    func testOnlineExportStopsBeforeFinishingWhenCleanupFails() async throws {
+        let config = try store.create(id: AccountID("cleanup")!, displayName: "Cleanup", tier: .light,
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let destination = root.appendingPathComponent("cleanup.cchbackup")
+        let existing = Data("existing backup".utf8)
+        for fault in ExportCleanupFault.allCases {
+            for extractionFails in [false, true] where fault != .pause || !extractionFails {
+                let host = FakeBackupHost(config: config, vmState: .running)
+                let injectedError = AccountBackupCoordinator.BackupError.guestFailed("guest fixture")
+                switch fault {
+                case .pause: host.pauseError = injectedError
+                case .detach: host.detachError = injectedError
+                case .resume: host.resumeError = injectedError
+                case .releaseDesktop: host.releaseDesktopError = injectedError
+                }
+                host.execHandler = { _, directory in
+                    if extractionFails { throw PluginControlError.busy }
+                    let directory = try XCTUnwrap(directory)
+                    try Data("fixture".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
+                    return 0
+                }
+                host.onStop = { [unowned host] in
+                    await Task.yield()
+                    XCTAssertEqual(host.vmState, .running)
+                    XCTAssertTrue(host.desktopFrozen)
+                    XCTAssertEqual(host.browserFrozen, fault != .releaseDesktop)
+                    XCTAssertEqual(host.currentPermit?.kind, .exportBackup)
+                    XCTAssertNil(host.beginOperation(.reset))
+                    XCTAssertEqual(try? Data(contentsOf: destination), existing)
+                }
+                try existing.write(to: destination)
+                do {
+                    try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: "fixture passphrase",
+                                                                      includeProxySecret: false, destinationURL: destination,
+                                                                      expectedGuestBuild: "deadbeef")
+                    XCTFail("Export accepted an unconfirmed \(fault) result")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains(fault.rawValue), "\(error)")
+                    XCTAssertTrue(error.localizedDescription.contains("账号环境已关机"), "\(error)")
+                }
+                XCTAssertEqual(host.exportSteps, fault.stepsBeforeStop + ["stop", "finish"])
+                XCTAssertEqual(host.vmState, .stopped)
+                XCTAssertFalse(host.desktopFrozen)
+                XCTAssertFalse(host.browserFrozen)
+                XCTAssertNil(host.currentShareDir)
+                XCTAssertNil(host.currentPermit)
+                XCTAssertEqual(try Data(contentsOf: destination), existing)
+                XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path)
+                    .contains { $0.hasPrefix(".cch-backup-") })
+            }
+        }
+    }
+
+    @MainActor
+    func testOnlineExportKeepsPermitIfStopIsUnconfirmed() async throws {
+        let config = try store.create(id: AccountID("unconfirmed")!, displayName: "Unconfirmed", tier: .light,
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let host = FakeBackupHost(config: config, vmState: .running)
+        host.execHandler = { _, _ in LogicalStateScripts.nothingToKeep }
+        host.resumeError = PluginControlError.busy
+        host.stopLeavesVMRunning = true
+        let destination = root.appendingPathComponent("unconfirmed.cchbackup")
         do {
             try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: "fixture passphrase",
-                                                              includeProxySecret: false, destinationURL: destination,
-                                                              expectedGuestBuild: "deadbeef")
-            XCTFail("Export completed without detaching")
+                                                              includeProxySecret: false, destinationURL: destination)
+            XCTFail("Export accepted an unconfirmed shutdown")
         } catch {
-            XCTAssertEqual(error as? PluginControlError, .busy)
+            XCTAssertTrue(error.localizedDescription.contains("未能确认账号环境已关机"), "\(error)")
         }
-        XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "detach", "stop", "release"])
-        XCTAssertEqual(host.vmState, .stopped)
+        XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "stop"])
+        XCTAssertEqual(host.currentPermit?.kind, .exportBackup)
+        XCTAssertNil(host.beginOperation(.reset))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
     @MainActor
@@ -456,9 +557,9 @@ final class AccountBackupTests: XCTestCase {
                 destinationURL: dest,
                 expectedGuestBuild: "new-commit"
             )
-            XCTFail("expected leaseInvalidated")
+            XCTFail("expected an unconfirmed browser resume to stop the VM")
         } catch let error as AccountBackupCoordinator.BackupError {
-            XCTAssertEqual(error, .leaseInvalidated)
+            XCTAssertEqual(error, .exportCleanupFailed(step: .resumeBrowser, stopped: true))
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
     }
