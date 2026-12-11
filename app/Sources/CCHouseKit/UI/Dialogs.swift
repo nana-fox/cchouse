@@ -1,6 +1,26 @@
 import CCHCore
 import SwiftUI
 
+enum AccountErrorPresentation {
+    static func message(_ error: Error) -> String {
+        switch error as? AccountStore.StoreError {
+        case .idMismatch(let directory, let account):
+            return "账号目录「\(directory)」与其中的账号「\(account)」不匹配。请在访达中核对原件。"
+        case .lockViolation(let id, _):
+            return "账号「\(id)」已锁定为独立代理，当前网络配置不一致。请恢复原有的代理配置。"
+        case .illegalTransition(let from, let to):
+            let names = Dictionary(uniqueKeysWithValues: NodeSheetSpec.modeOptions.map { ($0.mode, $0.title) })
+            return "无法从「\(names[from] ?? "")」切换到「\(names[to] ?? "")」。"
+        case .bindingRequired:
+            return "请先绑定代理，再切换网络模式。"
+        case .missingNode:
+            return "请为独立代理账号填写代理链接。"
+        default:
+            return String(describing: error)
+        }
+    }
+}
+
 /// Native alerts for 关机 / 重置 / 删除 / 允许访问文件夹 / 敏感目录警示.
 struct DialogsModifier: ViewModifier {
     @EnvironmentObject var model: AppModel
@@ -8,9 +28,9 @@ struct DialogsModifier: ViewModifier {
     func body(content: Content) -> some View {
         content.alert(title, isPresented: Binding(get: { model.dialog != nil }, set: { if !$0 { dismiss() } }), presenting: model.dialog) { d in
             switch d {
-            case .shutdown(let rt):
+            case .activeTerminal(let rt, let action):
                 Button("取消", role: .cancel) {}
-                Button(Self.shutdownAction) { model.shutdown(rt) }
+                Button(action.rawValue) { model.performPowerAction(action, for: rt) }
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
@@ -39,7 +59,7 @@ struct DialogsModifier: ViewModifier {
             }
         } message: { d in
             switch d {
-            case .shutdown: Text(Self.shutdownMessage)
+            case .activeTerminal: Text(Self.activeTerminalMessage)
             case .reset: Text(Self.resetMessage)
             case .delete: Text(Self.deleteMessage)
             case .folderWarning(_, _, let w, _): Text(w.message)
@@ -53,10 +73,9 @@ struct DialogsModifier: ViewModifier {
     private func dismiss() { model.dialog = nil }
 
     /// One sentence per alert. Keep the scope of data loss explicit.
-    static let shutdownMessage = "会结束正在运行的任务。"
-    static let shutdownAction = "关机"
-    static func shutdownTitle(_ name: String) -> String { "关机「\(name)」？" }
-    static let resetMessage = "将清空账号内文件与登录，代理与共享文件夹保留。"
+    static let activeTerminalMessage = "有活动终端，此操作会结束正在运行的任务。"
+    static func confirmationTitle(_ action: String, _ object: String) -> String { "\(action)「\(object)」？" }
+    static let resetMessage = "将清空账号内文件与登录，代理与项目文件夹保留。"
     static let resetBackupAction = "先导出备份…"
     static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
     /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).
@@ -64,10 +83,10 @@ struct DialogsModifier: ViewModifier {
 
     private var title: String {
         switch model.dialog {
-        case .shutdown(let rt)?: return Self.shutdownTitle(rt.config.displayName)
-        case .reset(let rt)?: return "重置 \(rt.config.displayName)？"
-        case .delete(let rt)?: return "删除 \(rt.config.displayName)？"
-        case .folderWarning?: return "共享敏感目录？"
+        case .activeTerminal(let rt, let action)?: return Self.confirmationTitle(action.rawValue, rt.config.displayName)
+        case .reset(let rt)?: return Self.confirmationTitle("重置", rt.config.displayName)
+        case .delete(let rt)?: return Self.confirmationTitle("删除", rt.config.displayName)
+        case .folderWarning?: return Self.confirmationTitle("共享", "敏感目录")
         case .error?: return Self.errorTitle
         case .recoveryError?: return "需要恢复账号"
         case .desktopOpen(let prompt)?: return prompt.title

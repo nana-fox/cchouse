@@ -83,6 +83,7 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertEqual(probe.help, refusal)
         _ = probe.press()
         XCTAssertNil(model.toast, "a disabled probe reached the runtime action")
+        XCTAssertNil(model.dialog, "a disabled probe must not show an error")
         XCTAssertFalse(rt.checking)
 
         rt.finishOperation(permit)
@@ -91,7 +92,9 @@ final class Issue67OverviewGateTests: XCTestCase {
         XCTAssertTrue(availableProbe.isEnabled)
         XCTAssertNotEqual(availableProbe.help, refusal)
         XCTAssertTrue(availableProbe.press())
-        XCTAssertEqual(model.toast?.message, "未联网")
+        guard case .error(let message)? = model.dialog else { return XCTFail("Expected a persistent probe error") }
+        XCTAssertEqual(message, "请先启动账号，再检测代理。")
+        XCTAssertNil(model.toast)
     }
 
     // MARK: rendering and accessibility

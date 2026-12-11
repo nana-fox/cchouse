@@ -342,13 +342,13 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: nil, tabs: installed), .application)
         XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: nil, tabs: standard), .overview)
         XCTAssertEqual(AppModel.visibleTab(.application, lifecycleRefusal: "正在重置…", tabs: installed), .overview)
-        XCTAssertTrue(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: "正在重置账号环境", sheetOpen: false))
-        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: "正在重置账号环境", sheetOpen: false))
+        XCTAssertTrue(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: "正在重置账号环境…", sheetOpen: false))
+        XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: "正在重置账号环境…", sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.terminal, hasAccount: false, lifecycleRefusal: nil, sheetOpen: false))
         XCTAssertFalse(AppModel.canSelectTab(.overview, hasAccount: true, lifecycleRefusal: nil, sheetOpen: true))
         XCTAssertTrue(AppModel.canSelectTab(.terminal, hasAccount: true, lifecycleRefusal: nil, sheetOpen: false))
         // 视图 menu checkmark and the segmented control follow the tab on screen, not the remembered one.
-        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置账号环境"), .overview)
+        XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置账号环境…"), .overview)
         XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: nil), .terminal)
         XCTAssertNil(PowerControlSpec.disabledReason(vmState: .running, lifecycleRefusal: nil))
         XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopping, lifecycleRefusal: nil), "正在关机…")
@@ -540,8 +540,76 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("不可恢复"))
         XCTAssertTrue(FolderPolicy.Warning.homeDirectory.message.contains("家目录"))
         XCTAssertTrue(FolderPolicy.Warning.sensitive("~/.ssh").message.contains("密钥"))
-        for m in [DialogsModifier.shutdownMessage, DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
+        for m in [DialogsModifier.activeTerminalMessage, DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
             XCTAssertLessThanOrEqual(m.count, 24, m)
+        }
+    }
+
+    func testPowerActionsWaitForConfirmationWithAnActiveTerminal() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let attempt = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        rt.externalSessionOpened()
+
+        model.powerToggle(rt)
+        guard case .activeTerminal(let target, .shutdown)? = model.dialog else {
+            return XCTFail("Expected shutdown confirmation")
+        }
+        XCTAssertTrue(target === rt)
+        XCTAssertEqual(rt.vmState, .running)
+        model.dialog = nil
+        model.restart(rt)
+        guard case .activeTerminal(let restartTarget, .restart)? = model.dialog else {
+            return XCTFail("Expected restart confirmation")
+        }
+        XCTAssertTrue(restartTarget === rt)
+        XCTAssertEqual(rt.vmState, .running)
+        XCTAssertNil(rt.operation)
+        rt.teardown(error: nil)
+    }
+
+    func testGatewayRestartHintPersistsForTheFailedVMOnly() throws {
+        var account = fixtureAccount(.fixedNode)
+        account.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                              keychainRef: AccountConfig.keychainRef(for: account.id))
+        let (model, root) = try makeModel(readyBase: true, account: account)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let attempt = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: attempt, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: attempt, desktopReady: true)
+        rt.recordGatewayFlushFailure(for: attempt)
+        XCTAssertTrue(model.gatewayRestartRequired.contains(rt.id))
+        rt.lastError = "无法保存剪贴板设置"
+        XCTAssertTrue(model.gatewayRestartRequired.contains(rt.id))
+        rt.teardown(error: nil)
+        XCTAssertFalse(model.gatewayRestartRequired.contains(rt.id))
+    }
+
+    func testMainAccountMenuUsesTheSelectedAccountsActionGates() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
+        defer { dispose(model, root) }
+        let delegate = AppDelegate(model: model, exportDiagnosticsAction: { _ in })
+        let rt = try XCTUnwrap(model.selected)
+        let power = NSMenuItem(title: "", action: NSSelectorFromString("accountPower"), keyEquivalent: "")
+        XCTAssertTrue(delegate.validateMenuItem(power))
+        XCTAssertEqual(power.title, "启动")
+
+        let spec = model.moreMenuSpec(for: rt)
+        for action in MoreMenuSpec.mainMenuActions {
+            let expected = try XCTUnwrap(spec.items.first { $0.action == action })
+            let item = NSMenuItem(title: "", action: NSSelectorFromString("performAccountAction:"), keyEquivalent: "")
+            item.representedObject = action.rawValue
+            XCTAssertEqual(delegate.validateMenuItem(item), expected.isEnabled)
+            XCTAssertEqual(item.title, expected.title)
+            XCTAssertEqual(item.toolTip, expected.disabledReason)
+            model.sheet = .preferences
+            XCTAssertFalse(delegate.validateMenuItem(item))
+            XCTAssertFalse(delegate.validateMenuItem(power))
+            model.sheet = nil
         }
     }
 
@@ -903,9 +971,10 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: source lint (docs/ux/README.md §5–§6, §9)
 
-    private func uiSources() throws -> [(name: String, text: String)] {
+    private func uiSources(subdirectory: String = "") throws -> [(name: String, text: String)] {
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
+            .appendingPathComponent("../../Sources/CCHouseKit/UI")
+            .appendingPathComponent(subdirectory).standardizedFileURL
         return try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".swift") }.sorted()
             .map { ($0, try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8)) }
     }
@@ -946,7 +1015,7 @@ final class UXSnapshotTests: XCTestCase {
     func testSourceLintButtonHierarchy() throws {
         // Custom-chromed rows, segments and icon buttons draw their own states.
         let plainAllowed: Set = ["SidebarRow", "MoreMenuRow", "ToastView", "CCSegmented",
-                                 "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow"]
+                                 "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow", "WorkspacePowerSwitch"]
         for (name, text) in try uiSources() {
             for gone in [".ccGhost", ".ccDanger", ".ccAmber", "kind: .ghost", "kind: .danger", "kind: .amber"] {
                 XCTAssertFalse(text.contains(gone), "\(name): \(gone)")
@@ -1095,20 +1164,10 @@ final class UXSnapshotTests: XCTestCase {
         let chrome = try source("UI/SheetChrome.swift")
         XCTAssertTrue(chrome.contains("button.keyboardShortcut(.cancelAction)"))
         XCTAssertTrue(chrome.contains(".help(\"关闭\")") && chrome.contains(".accessibilityLabel(\"关闭\")"))
-        for file in ["UI/NodeSheet.swift", "UI/BackupSheets.swift", "UI/PreferencesSheet.swift"] {
+        XCTAssertTrue(chrome.contains("secondary?.cancels == true"), "only the footer cancel action owns Esc")
+        for file in ["UI/NodeSheet.swift", "UI/AccountEntrySheet.swift", "UI/BackupSheets.swift", "UI/BaseSetupView.swift"] {
             let text = try source(file)
-            for footer in text.components(separatedBy: "var footer: some View {").dropFirst() {
-                let body = footer.components(separatedBy: "\n    }\n").first ?? footer
-                for line in body.split(separator: "\n") where line.contains("Button(\"取消\")") {
-                    XCTAssertTrue(line.contains(".keyboardShortcut(.cancelAction)"), "\(file): \(line)")
-                }
-                if body.contains("Button(\"取消\")") {
-                    let accountEntry = try source("UI/AccountEntrySheet.swift")
-                    XCTAssertTrue(text.contains("closeBindsEscape: !footerHasCancel")
-                        || (file == "UI/BackupSheets.swift" && accountEntry.contains("closeBindsEscape: !footerHasCancel")),
-                        "\(file): × must yield Esc to 取消")
-                }
-            }
+            XCTAssertTrue(text.contains("closeBindsEscape: !footer.bindsEscape"), "\(file): × must yield Esc to 取消")
         }
     }
 
@@ -1125,8 +1184,9 @@ final class UXSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(appDelegate.contains("return model?.canPresentGlobalSheet == true"))
         let root = try source("UI/RootView.swift")
-        XCTAssertTrue(root.contains("case .extensions: model.presentGlobalSheet(.extensions)"))
-        XCTAssertTrue(root.contains("case .preferences: model.presentGlobalSheet(.preferences)"))
+        let accountMenu = try source("UI/Specs/AccountMenuSpec.swift")
+        XCTAssertTrue(accountMenu.contains("case .extensions: presentGlobalSheet(.extensions)"))
+        XCTAssertTrue(accountMenu.contains("case .preferences: presentGlobalSheet(.preferences)"))
         XCTAssertTrue(root.contains("case .extensions, .preferences: model.canPresentGlobalSheet"))
         XCTAssertTrue(root.contains("item.action == .copyCommand ? rt.id.cliAttachCommand"))
         XCTAssertEqual(ExtensionsEntrySpec.title, "扩展管理…")
@@ -1192,8 +1252,19 @@ final class UXSnapshotTests: XCTestCase {
 
     /// 5. Glossary (docs/ux/README.md §9): typos stay out.
     func testSourceLintGlossary() throws {
-        for (name, text) in try uiSources() {
-            for typo in ["原共有"] { XCTAssertFalse(text.contains(typo), "\(name): \(typo)") }
+        let presentationSources = try uiSources() + uiSources(subdirectory: "Specs") + ["AppModel.swift", "AppDelegate.swift", "AccountTxn.swift"].map {
+            (name: $0, text: try source($0))
+        }
+        let obsolete = ["原共有", "停止所有账号", "关闭账号环境", "共享文件夹", "固定节点", "fixed_node", "未联网"]
+        for (name, text) in presentationSources {
+            let literals = text.split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.hasPrefix("//") }
+                .flatMap { $0.split(separator: "\"", omittingEmptySubsequences: false).enumerated() }
+                .compactMap { index, part in index.isMultiple(of: 2) ? nil : part }
+            for word in obsolete {
+                XCTAssertFalse(literals.contains { $0.contains(word) }, "\(name): \(word)")
+            }
         }
         XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原共享项目文件夹："))
         // 已暂停联网 has one source (AccountPhase.pausedDisconnected.label): no copy that could drift.
@@ -1389,7 +1460,7 @@ final class UXSnapshotTests: XCTestCase {
         }.first
         XCTAssertEqual(restartIdle.flatMap(MoreMenu.menuSubtitle(for:)), "已关机")
 
-        let busy = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: "正在重置账号环境", operationStatus: "正在重置…",
+        let busy = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: "正在重置账号环境…", operationStatus: "正在重置…",
                                        cliInstalled: false,
                                        showsDefaultControls: true, isDefault: false,
                                        baseAvailable: true, baseWorking: false)
@@ -1397,7 +1468,7 @@ final class UXSnapshotTests: XCTestCase {
             if case .item(let i) = entry, i.action == .delete { return i }
             return nil
         }.first
-        XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境")
+        XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境…")
 
         let cliReady = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
                                            cliInstalled: true,
@@ -1539,6 +1610,11 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: fixed)
         defer { dispose(model, root) }
         let runtime = try XCTUnwrap(model.selected)
+        let replace = NodeWizard(model: model, kind: .replace(runtime), prefill: "socks5://192.0.2.10:1080")
+        replace.phase = .passed
+        replace.steps = [.ok("已连接"), .ok("192.0.2.10"), .ok("正常")]
+        XCTAssertEqual(replace.spec.applyTitle, "更换")
+        try shot("node-replace-confirm", NodeSheet(wizard: replace), model: model)
         try shot("export-form", ExportBackupSheet(rt: runtime), model: model)
         try shot("export-done", ExportBackupSheet(rt: runtime, previewPhase: .done(URL(fileURLWithPath: "/tmp/audit-20261206.cchbackup"))),
                  model: model)
@@ -1623,7 +1699,7 @@ final class UXSnapshotTests: XCTestCase {
         fixed.lastProbe = BackupUXFixture.probe
         for (account, status, action) in [
             (fixed, "已关机", "登录"),
-            (fixtureAccount(.offline), "未联网", "绑定代理"),
+            (fixtureAccount(.offline), "离线", "绑定代理"),
             (fixtureAccount(.hostDirect), "本机网络", "绑定代理"),
         ] {
             let wide = try actionOffset(account: account, width: 760, status: status, action: action)
@@ -2207,6 +2283,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(runtime.vmState, .stopped)
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         try shot("banner-disconnect", DisconnectBanner(rt: runtime).frame(width: 720), model: model)
+        try shot("banner-gateway-restart", DisconnectBanner(rt: runtime, restartRequired: true).frame(width: 720), model: model)
         try shot("ime-bar", IMEBar().padding(24).background(Color(hex: 0xFAF9F6)), model: model)
 
         var pending = fixtureAccount(.fixedNode)

@@ -48,9 +48,9 @@
     "mode" : "fixed_node",
     "needsBinding" : false,
     "spec" : {
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "返回"
+      "secondaryTitle" : "返回"
     }
   },
   {
@@ -110,9 +110,9 @@
     "mode" : "fixed_node",
     "needsBinding" : true,
     "spec" : {
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "返回"
+      "secondaryTitle" : "返回"
     }
   },
   {
@@ -172,9 +172,9 @@
     "mode" : "host_direct",
     "needsBinding" : false,
     "spec" : {
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "返回"
+      "secondaryTitle" : "返回"
     }
   },
   {
@@ -234,9 +234,9 @@
     "mode" : "offline",
     "needsBinding" : false,
     "spec" : {
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "返回"
+      "secondaryTitle" : "返回"
     }
   },
   {

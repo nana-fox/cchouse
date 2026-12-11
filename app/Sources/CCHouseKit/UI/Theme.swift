@@ -180,45 +180,9 @@ struct StatusDot: View {
 }
 
 extension AccountRuntime {
-    /// `podDotClass`: red (disconnected) / gray (stopped or offline) / green halo (online, either network).
-    /// 本机网络 is a normal choice, not a warning: no amber.
-    var dotColor: Color {
-        if showsDisconnect { return Palette.red }
-        if phase == .stopped || mode == .offline { return Palette.grayDot }
-        return Palette.green
-    }
-
-    /// Halo only on a live green/amber dot.
-    var dotHalo: Bool { !showsDisconnect && phase == .online && mode != .offline }
-
-    /// Running on the Mac's network (VZNAT).
-    var isHostDirectLive: Bool { vmState == .running && bootedMode == .hostDirect && !showsDisconnect }
-
     var city: String {
-        switch mode {
-        case .offline: return "未联网"
-        case .hostDirect: return "本机网络"
-        case .fixedNode: break
-        }
-        guard let loc = config.lastProbe?.location, !loc.isEmpty else { return "未检测" }
-        return loc.split(separator: ",").first.map(String.init) ?? loc
-    }
-
-    /// Sidebar subtitle (`podSidebarSub`): 已暂停联网 / city · 已关机 / 已就绪 · 未配置节点 /
-    /// 本机网络 · 未隔离 IP / city.
-    var sidebarSubtitle: String {
-        if vmState == .starting || bootText != nil { return "正在启动…" }
-        if showsDisconnect { return AccountPhase.pausedDisconnected.label }
-        if phase == .stopped { return "\(city) · 已关机" }
-        if mode == .offline { return "已就绪 · 未联网" }
-        return city
-    }
-
-    var statusLabel: String {
-        if showsDisconnect { return AccountPhase.pausedDisconnected.label }
-        if phase == .stopped { return "已关机" }
-        if mode == .offline { return "已就绪 · 未联网" }
-        return city
+        AccountStatusSpec.networkLabel(mode: mode, pendingBinding: NodeWizard.needsBinding(self),
+                                       probe: displayedProbe)
     }
 }
 
@@ -544,7 +508,6 @@ struct DefaultPill: View {
 /// Red error bar: the full message on as many lines as it needs, selectable, with a copy button.
 struct ErrorNote: View {
     var text: String
-    @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -556,18 +519,14 @@ struct ErrorNote: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack {
                 Spacer()
-                Button(copied ? "已复制" : "复制错误信息") {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(text, forType: .string)
-                    copied = true
+                CCCopyLink(title: "复制错误信息") {
+                    CCCopyLink.copyText(text)
                 }
-                .buttonStyle(.ccLink)
+                .id(text)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.dangerBg))
-        .onChange(of: text) { copied = false }
     }
 }
 

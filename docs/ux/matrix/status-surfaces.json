@@ -1,0 +1,146 @@
+[
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "stopped-proxy",
+    "sidebar" : "东京 · 已关机",
+    "statusMenu" : "东京 · 已关机",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "已关机"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "stopped-unprobed",
+    "sidebar" : "未检测 · 已关机",
+    "statusMenu" : "未检测 · 已关机",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "已关机"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "stopped-pending",
+    "sidebar" : "待绑定代理 · 已关机",
+    "statusMenu" : "待绑定代理 · 已关机",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "已关机"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "stopped-local",
+    "sidebar" : "本机网络 · 已关机",
+    "statusMenu" : "本机网络 · 已关机",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "已关机"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "stopped-offline",
+    "sidebar" : "离线 · 已关机",
+    "statusMenu" : "离线 · 已关机",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "已关机"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "starting",
+    "sidebar" : "正在启动…",
+    "statusMenu" : "正在启动…",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "正在启动…"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "waiting-for-guest",
+    "sidebar" : "正在启动…",
+    "statusMenu" : "正在启动…",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "正在启动…"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "startup-timeout",
+    "sidebar" : "未响应",
+    "statusMenu" : "未响应",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "未响应"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "connecting",
+    "sidebar" : "正在连接…",
+    "statusMenu" : "正在连接…",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "正在连接…"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "online-unprobed",
+    "sidebar" : "未检测",
+    "statusMenu" : "未检测",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "未检测"
+  },
+  {
+    "dot" : "online",
+    "halo" : true,
+    "id" : "online-proxy",
+    "sidebar" : "东京",
+    "statusMenu" : "东京",
+    "statusTitle" : "1 个账号在线",
+    "toolbar" : "东京"
+  },
+  {
+    "dot" : "online",
+    "halo" : true,
+    "id" : "online-without-location",
+    "sidebar" : "位置未知",
+    "statusMenu" : "位置未知",
+    "statusTitle" : "1 个账号在线",
+    "toolbar" : "位置未知"
+  },
+  {
+    "dot" : "online",
+    "halo" : true,
+    "id" : "online-local",
+    "sidebar" : "本机网络",
+    "statusMenu" : "本机网络",
+    "statusTitle" : "1 个账号在线",
+    "toolbar" : "本机网络"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "running-offline",
+    "sidebar" : "已就绪 · 离线",
+    "statusMenu" : "已就绪 · 离线",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "已就绪 · 离线"
+  },
+  {
+    "dot" : "disconnected",
+    "halo" : false,
+    "id" : "disconnected",
+    "sidebar" : "已暂停联网",
+    "statusMenu" : "已暂停联网",
+    "statusTitle" : "示例账号 已暂停联网",
+    "toolbar" : "已暂停联网"
+  },
+  {
+    "dot" : "neutral",
+    "halo" : false,
+    "id" : "stopping",
+    "sidebar" : "正在关机…",
+    "statusMenu" : "正在关机…",
+    "statusTitle" : "0 个账号在线",
+    "toolbar" : "正在关机…"
+  }
+]

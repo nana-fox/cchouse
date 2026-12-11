@@ -12,7 +12,10 @@ final class NodeWizard: ObservableObject {
     /// What the sheet is doing, from `kind` + the account's network mode.
     enum Flavor { case new, replace, upgrade, configure }
     typealias StepState = NodeCheckState
-    enum Phase: Equatable { case edit, checking, failed(String), passed, building(Double, String), ready(AccountID) }
+    enum Phase: Equatable {
+        case edit, checking, failed(String), passed, building(Double, String), ready(AccountID)
+        case createdIncomplete(String)
+    }
 
     /// The first hop's pinned entry IP (`dial_ip`): resolved once via `cch-nethelper resolve-dial-ip`
     /// (DoH over the physical NIC), then written into the link so runtime needs no host DNS.
@@ -304,15 +307,16 @@ final class NodeWizard: ObservableObject {
         switch kind {
         case .replace(let rt):
             let restarts = rt.willRestartWhenApplyingNode
+            let replacing = flavor == .replace
             do {
                 try rt.applyNewNode(secret: secret, node: node, probe: result) { [weak model] r in
-                    Self.reportNodeRestart(r, model: model)
+                    Self.reportNodeRestart(r, replacing: replacing, model: model)
                 }
                 model.sheet = nil
                 // A restart reports its outcome after the binding and guest startup settle.
-                if !restarts { model.showToast(flavor == .replace ? "已更换代理" : "已绑定代理") }
+                if !restarts { model.showToast(replacing ? "已更换代理" : "已绑定代理") }
             } catch {
-                phase = .failed("保存失败：\(error)")
+                phase = .failed("保存失败：\(AccountErrorPresentation.message(error))")
             }
         case .new:
             guard let id = accountID, nameError == nil, model.canCreateAccount else { return }
@@ -336,7 +340,7 @@ final class NodeWizard: ObservableObject {
             }.value
             guard !model.isQuitting else { return }
             switch result {
-            case .failure(let error): phase = .failed("\(error)")
+            case .failure(let error): phase = .failed(AccountErrorPresentation.message(error))
             case .success(let config):
                 let rt = model.added(config)
                 model.tab = .overview
@@ -344,21 +348,22 @@ final class NodeWizard: ObservableObject {
                 rt.start { [self] result in
                     switch result {
                     case .success: self.phase = .ready(id)
-                    case .failure(let error): self.phase = .failed("已创建，但启动失败：\(error)")
+                    case .failure(let error): self.phase = .createdIncomplete("已创建，但启动失败：\(AccountErrorPresentation.message(error))")
                     }
                 }
             }
         }
     }
 
-    static func reportNodeRestart(_ result: Result<Void, Error>, model: AppModel?) {
+    static func reportNodeRestart(_ result: Result<Void, Error>, replacing: Bool, model: AppModel?) {
+        let operation = replacing ? "更换代理" : "绑定代理"
         switch result {
-        case .success: model?.showToast("已更换代理")
-        case .failure(let timeout as AccountRuntime.GuestStartupTimeout):
-            model?.showToast(timeout.title)
+        case .success: model?.showToast("已\(operation)")
+        case .failure(is AccountRuntime.GuestStartupTimeout):
+            break // The workspace already shows the persistent startup error.
         case .failure(let error as AccountRuntime.BoundNodeStartupError):
             model?.dialog = .error(error.description)
-        case .failure(let error): model?.dialog = .error("绑定代理失败：\(error)")
+        case .failure(let error): model?.dialog = .error("\(operation)失败：\(AccountErrorPresentation.message(error))")
         }
     }
 }
@@ -368,12 +373,12 @@ struct NodeSheet: View {
 
     var body: some View {
         let page = NodeSheetPage(wizard: wizard)
-        let footerHasCancel = wizard.phase == .checking
-        CCSheet(wizard.title, closeDisabled: page.isBuilding, closeBindsEscape: !footerHasCancel,
+        let footer = page.footer()
+        CCSheet(wizard.title, closeDisabled: page.isBuilding, closeBindsEscape: !footer.bindsEscape,
                 dismissDisabled: page.isBuilding, onClose: { wizard.model.sheet = nil }) {
             page.content
         } footer: {
-            page.footer
+            footer
         }
         .onDisappear { wizard.cancelCheck() }
     }
@@ -414,6 +419,8 @@ struct NodeSheetPage {
             } else {
                 checkRows
             }
+        case .createdIncomplete(let message):
+            ErrorNote(text: message)
         case .building(let p, _):
             Text("正在创建「\(wizard.buildingName ?? wizard.displayName)」").bold().foregroundStyle(Palette.ink)
             WizardProgressBar(value: p)
@@ -559,58 +566,49 @@ struct NodeSheetPage {
             }
     }
 
-    @ViewBuilder var footer: some View {
+    func footer(leading: CCSheetFooter.Action? = nil) -> CCSheetFooter {
+        let cancel = CCSheetFooter.Action(title: "取消", cancels: true) { model.sheet = nil }
         switch wizard.phase {
         case .edit where wizard.createsWithoutNode:
-            Spacer()
-            Button("创建") { wizard.createWithoutNode() }
-                .buttonStyle(.ccPrimary)
-                .disabled(wizard.nameError != nil || !model.canCreateAccount)
-                .keyboardShortcut(.defaultAction)
+            return CCSheetFooter(leading: leading, secondary: cancel,
+                                 primary: .init(title: "创建", disabled: wizard.nameError != nil || !model.canCreateAccount) {
+                wizard.createWithoutNode()
+            })
         case .edit:
-            Spacer()
-            Button(wizard.spec.checkTitle ?? "检测") { wizard.runCheck() }
-                .buttonStyle(.ccPrimary)
-                .disabled(wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount))
-                .keyboardShortcut(.defaultAction)
+            let disabled = wizard.validationError != nil || !wizard.dialReady || (!wizard.isReplace && !model.canCreateAccount)
+            return CCSheetFooter(leading: leading, secondary: cancel,
+                                 primary: .init(title: wizard.spec.checkTitle ?? "检测", disabled: disabled) {
+                wizard.runCheck()
+            })
         case .checking:
-            Spacer()
-            if let title = wizard.spec.secondaryTitle {
-                Button(title) { wizard.returnToEdit() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            }
+            return CCSheetFooter(secondary: .init(title: wizard.spec.secondaryTitle ?? "取消", cancels: true) {
+                wizard.returnToEdit()
+            })
         case .building:
-            Spacer()
-        case .failed(let msg) where msg.hasPrefix("已创建"):
-            // The account exists already (only its first boot failed): going back would create a second one.
-            Spacer()
-            Button("关闭") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            return CCSheetFooter()
+        case .createdIncomplete:
+            return CCSheetFooter(primary: .init(title: "关闭") { model.sheet = nil })
         case .failed:
-            Spacer()
-            Button("返回") { wizard.returnToEdit() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            return CCSheetFooter(leading: .init(title: "返回") { wizard.returnToEdit() }, secondary: cancel)
         case .passed:
-            Spacer()
-            if let title = wizard.spec.secondaryTitle {
-                Button(title) { wizard.returnToEdit() }.buttonStyle(.cc)
-            }
-            if let title = wizard.spec.applyTitle {
-                Button(title) { wizard.apply() }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-                    .disabled(!wizard.canApplyNodeBinding)
-            }
+            return CCSheetFooter(
+                leading: .init(title: wizard.spec.secondaryTitle ?? "返回") { wizard.returnToEdit() },
+                secondary: cancel,
+                primary: wizard.spec.applyTitle.map { title in
+                    .init(title: title, disabled: !wizard.canApplyNodeBinding) { wizard.apply() }
+                }
+            )
         case .ready(let id):
-            Button(wizard.spec.readySecondaryTitle ?? "添加文件夹…") {
+            return CCSheetFooter(leading: .init(title: wizard.spec.readySecondaryTitle ?? "添加文件夹…") {
                 model.sheet = nil
                 guard let rt = model.runtime(id) else { return }
                 model.selectedID = id
                 // The folder chooser opens once the sheet is gone.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { model.pickFolder(for: rt) }
-            }
-            .buttonStyle(.cc)
-            Spacer()
-            Button(wizard.spec.readyPrimaryTitle ?? "完成") {
+            }, primary: .init(title: wizard.spec.readyPrimaryTitle ?? "完成") {
                 model.sheet = nil
                 if wizard.netMode != .offline, let rt = model.runtime(id) { model.loginInTerminal(rt) }
-            }
-            .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            })
         }
     }
 

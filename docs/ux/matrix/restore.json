@@ -20,7 +20,7 @@
     "id" : "preview-no-secret",
     "spec" : {
       "canGoToNew" : false,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "恢复",
       "secondaryTitle" : "返回"
@@ -31,7 +31,7 @@
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测中…",
     "spec" : {
       "canGoToNew" : false,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "恢复",
       "secondaryTitle" : "返回"
@@ -42,7 +42,7 @@
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
     "spec" : {
       "canGoToNew" : false,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "恢复",
       "secondaryTitle" : "返回"
@@ -54,7 +54,7 @@
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：代理用户名或密码错误",
     "spec" : {
       "canGoToNew" : false,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "恢复",
       "secondaryTitle" : "返回"
@@ -66,7 +66,7 @@
     "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · Boston · 148ms",
     "spec" : {
       "canGoToNew" : false,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
       "primaryTitle" : "恢复",
       "secondaryTitle" : "返回"
@@ -84,18 +84,18 @@
     "id" : "failed-inspect",
     "spec" : {
       "canGoToNew" : true,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "返回"
+      "secondaryTitle" : "返回"
     }
   },
   {
     "id" : "failed-before-create",
     "spec" : {
       "canGoToNew" : true,
-      "hasCancel" : false,
+      "hasCancel" : true,
       "isWorking" : false,
-      "primaryTitle" : "返回"
+      "secondaryTitle" : "返回"
     }
   },
   {

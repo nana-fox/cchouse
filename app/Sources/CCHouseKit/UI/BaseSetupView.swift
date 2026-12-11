@@ -47,7 +47,12 @@ struct BaseSetupView: View {
         if inSheet {
             // Closing (× / Esc) only hides the sheet: a running download / install continues in the background
             // (偏好设置 → 运行环境 →「查看进度」brings it back); stopping it is the separate 取消 button.
-            CCSheet(title, onClose: { model.sheet = nil }) { sheetContent }
+            let footer = sheetFooter
+            CCSheet(title, closeBindsEscape: !footer.bindsEscape, onClose: { model.sheet = nil }) {
+                sheetContent
+            } footer: {
+                footer
+            }
         } else {
             OnboardingCardContainer {
                 pageSetupHeader
@@ -132,14 +137,26 @@ struct BaseSetupView: View {
                 if let fraction { WizardProgressBar(value: fraction) }
                 else { ProgressView().progressViewStyle(.linear) }
                 if let detail { Text(detail).font(.cc(.footnote)).foregroundStyle(Palette.ink2).monospacedDigit() }
-                Button(SetupScreenSpec.cancelTitle) { setup.cancel() }
-                    .buttonStyle(.cc).disabled(facts.cancelling)
-            case .idle, .failed:
-                if case .failed(let message, let detail) = facts.state { FailureNote(message: message, detail: detail) }
-                actionButtons
+            case .failed(let message, let detail):
+                FailureNote(message: message, detail: detail)
+            case .idle:
+                EmptyView()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var sheetFooter: CCSheetFooter {
+        if case .working = facts.state {
+            return CCSheetFooter(secondary: .init(title: SetupScreenSpec.cancelTitle, disabled: facts.cancelling) {
+                setup.cancel()
+            })
+        }
+        return CCSheetFooter(
+            leading: facts.hasPartial ? .init(title: "清除未完成的下载") { setup.discardResume() } : nil,
+            secondary: .init(title: "取消", cancels: true) { model.sheet = nil },
+            primary: .init(title: spec.primaryTitle) { model.startRuntimePreparation() }
+        )
     }
 
     @ViewBuilder private var actionButtons: some View {

@@ -209,7 +209,7 @@ struct ClaudeCard: View {
                     Spacer(minLength: 0)
                 }
             case .note(let text):
-                // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
+                // 离线 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 let note = Text(text).font(.cc(.emphasis)).foregroundStyle(Palette.ink2)
                 // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
                 let login = Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
@@ -325,7 +325,7 @@ struct NodeCard: View {
 
     /// Offline: the state in large type and one button.
     private var offlineCard: some View {
-        shortCard("未联网", color: Palette.ink)
+        shortCard("离线", color: Palette.ink)
     }
 
     /// 本机网络 (VZNAT): a neutral state, with 绑定节点 one click away.
@@ -474,7 +474,18 @@ struct NodeProbeButton: View {
 
     var body: some View {
         Button(rt.checking ? "检测中…" : "检测") {
-            rt.recheck { err in model.showToast(err ?? "检测正常") }
+            guard rt.vmState == .running else {
+                model.dialog = .error("请先启动账号，再检测代理。")
+                return
+            }
+            guard rt.netConnected else {
+                model.dialog = .error("代理尚未连接，请恢复联网后再检测。")
+                return
+            }
+            rt.recheck { error in
+                if let error { model.dialog = .error(error) }
+                else { model.showToast("检测正常") }
+            }
         }
         .buttonStyle(.ccLink)
         .gated(.probe, by: rt.overview)
@@ -576,9 +587,7 @@ struct FolderRow: View {
             Spacer(minLength: 0)
             HStack(spacing: 2) {
                 actionButton("doc.on.doc", hovered: $copyHover, hoverColor: Palette.ink, hoverFill: 0.06) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(guestPath, forType: .string)
-                    model.showToast("已复制 \(guestPath)")
+                    if CCCopyLink.copyText(guestPath) { model.showToast("已复制 \(guestPath)") }
                 }
                 .gated(.copyPath, by: rt.overview, help: "复制路径")
                 .accessibilityLabel("复制路径")

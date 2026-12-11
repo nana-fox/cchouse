@@ -1,0 +1,106 @@
+import AppKit
+import CCHCore
+import SwiftUI
+
+struct AccountStatusSpec: Equatable {
+    enum Dot: String, Encodable {
+        case neutral, online, disconnected
+
+        var sidebarColor: Color {
+            switch self {
+            case .neutral: Palette.grayDot
+            case .online: Palette.green
+            case .disconnected: Palette.red
+            }
+        }
+
+        var statusBarColor: NSColor {
+            switch self {
+            case .neutral: .systemGray
+            case .online: .systemGreen
+            case .disconnected: .systemRed
+            }
+        }
+    }
+
+    let dot: Dot
+    let halo: Bool
+    let short: String
+    let long: String
+
+    static func derive(vmState: AccountRuntime.VMState, phase: AccountPhase, mode: NetworkMode,
+                       pendingBinding: Bool = false, probe: AccountConfig.Probe? = nil, awaitingStartup: Bool = false,
+                       startupFailed: Bool = false, connecting: Bool = false) -> Self {
+        if vmState == .starting || awaitingStartup { return neutral("正在启动…") }
+        if vmState == .stopping { return neutral("正在关机…") }
+        if startupFailed { return neutral("未响应") }
+        if connecting { return neutral("正在连接…") }
+
+        let network = networkLabel(mode: mode, pendingBinding: pendingBinding, probe: probe)
+        switch phase {
+        case .stopped:
+            return neutral(AccountPhase.stopped.label, long: "\(network) · \(AccountPhase.stopped.label)")
+        case .offline:
+            return neutral("已就绪 · \(AccountPhase.offline.label)")
+        case .pausedDisconnected:
+            let text = AccountPhase.pausedDisconnected.label
+            return .init(dot: .disconnected, halo: false, short: text, long: text)
+        case .online:
+            guard mode != .fixedNode || (!pendingBinding && probe != nil) else {
+                return neutral(network)
+            }
+            return .init(dot: .online, halo: true, short: network, long: network)
+        }
+    }
+
+    static func statusBarTitle(_ accounts: [(name: String, status: Self)]) -> (text: String, dot: Dot) {
+        if let first = accounts.first(where: { $0.status.dot == .disconnected }) {
+            return ("\(first.name) \(first.status.short)", first.status.dot)
+        }
+        let online = accounts.filter { $0.status.dot == .online }.count
+        return ("\(online) 个账号在线", online > 0 ? .online : .neutral)
+    }
+
+    static func networkLabel(mode: NetworkMode, pendingBinding: Bool, probe: AccountConfig.Probe?) -> String {
+        switch mode {
+        case .offline: return AccountPhase.offline.label
+        case .hostDirect: return "本机网络"
+        case .fixedNode:
+            if pendingBinding { return "待绑定代理" }
+            guard let probe else { return "未检测" }
+            return usableLocation(probe.location) ?? "位置未知"
+        }
+    }
+
+    private static func usableLocation(_ location: String) -> String? {
+        let city = location.split(separator: ",", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return city.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private static func neutral(_ short: String, long: String? = nil) -> Self {
+        .init(dot: .neutral, halo: false, short: short, long: long ?? short)
+    }
+}
+
+extension AccountRuntime {
+    var accountStatus: AccountStatusSpec {
+        // The running VM can still be offline after a hot binding.
+        let activeMode = vmState == .running ? bootedMode ?? mode : mode
+        let phase = self.phase
+        return .derive(vmState: vmState, phase: phase, mode: activeMode,
+                       pendingBinding: NodeWizard.needsBinding(self), probe: displayedProbe,
+                       awaitingStartup: awaitingGuestStartup, startupFailed: guestStartupError != nil,
+                       connecting: phase == .pausedDisconnected && !showsDisconnect)
+    }
+
+    var workspaceSidebarStatus: String { accountStatus.long }
+    var workspaceToolbarStatus: String { accountStatus.short }
+    var workspaceStatusDot: Color { accountStatus.dot.sidebarColor }
+    var workspaceStatusHalo: Bool { accountStatus.halo }
+
+    var startupStatusLabel: String? {
+        guard awaitingGuestStartup || guestStartupError != nil else { return nil }
+        return accountStatus.short
+    }
+}

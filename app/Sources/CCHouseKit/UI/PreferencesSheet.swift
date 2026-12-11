@@ -35,6 +35,9 @@ struct PreferencesSheet: View {
                 }
                 CCGroupDivider()
                 cliRow
+                if let error = model.cliError {
+                    NoteBox(tone: .red, text: error).padding(.horizontal, 12).padding(.bottom, 10)
+                }
                 CCGroupDivider()
                 updateRow
             }
@@ -194,11 +197,10 @@ struct PreferencesSheet: View {
                             Text(hint).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink)
                                 .textSelection(.enabled).lineLimit(1)
                             Spacer(minLength: 4)
-                            Button("复制") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(hint, forType: .string)
+                            CCCopyLink(title: "复制") {
+                                CCCopyLink.copyText(hint)
                             }
-                            .buttonStyle(.ccLink)
+                            .id(hint)
                         }
                         Button("管理员安装") { model.installCLIAsAdmin() }.buttonStyle(.ccLink)
                     }

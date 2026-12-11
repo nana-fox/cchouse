@@ -92,7 +92,7 @@
       "red" : false,
       "row" : 6,
       "state" : "running",
-      "text" : "正在重启账号环境",
+      "text" : "正在重启账号环境…",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -450,7 +450,7 @@
     "id" : "host-gated",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "正在重启账号环境",
+        "disabledReason" : "正在重启账号环境…",
         "isOn" : false
       },
       "menu" : [
@@ -459,7 +459,7 @@
       "red" : false,
       "row" : 6,
       "state" : "waiting_vm",
-      "text" : "正在重启账号环境",
+      "text" : "正在重启账号环境…",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -507,7 +507,7 @@
     "id" : "live-fixed-restarting",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "正在重启账号环境",
+        "disabledReason" : "正在重启账号环境…",
         "isOn" : false
       },
       "menu" : [
@@ -516,7 +516,7 @@
       "red" : false,
       "row" : 6,
       "state" : "paused",
-      "text" : "正在重启账号环境",
+      "text" : "正在重启账号环境…",
       "toggleEnabled" : false,
       "toggleOn" : false
     }

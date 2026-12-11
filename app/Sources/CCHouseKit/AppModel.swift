@@ -31,8 +31,13 @@ final class AppModel: ObservableObject {
         static func == (a: Toast, b: Toast) -> Bool { a.id == b.id }
     }
 
+    enum ActiveTerminalAction: String {
+        case shutdown = "关机"
+        case restart = "重启"
+    }
+
     enum Dialog: Identifiable {
-        case shutdown(AccountRuntime)
+        case activeTerminal(AccountRuntime, ActiveTerminalAction)
         case reset(AccountRuntime)
         case delete(AccountRuntime)
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
@@ -42,7 +47,7 @@ final class AppModel: ObservableObject {
 
         var id: String {
             switch self {
-            case .shutdown(let r): return "shutdown-\(r.id)"
+            case .activeTerminal(let r, let action): return "\(action)-\(r.id)"
             case .reset(let r): return "reset-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
@@ -146,6 +151,7 @@ final class AppModel: ObservableObject {
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
     @Published private(set) var cliStatus: CLIInstaller.Status = CLIInstaller.current.status
+    @Published private(set) var cliError: String?
 
     let store: AccountStore
     lazy var plugins = PluginManager(model: self)
@@ -157,7 +163,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isQuitting = false
     private var quitWaiters: [() -> Void] = []
     private var quitFinished = false
-    private var bag: [AccountID: AnyCancellable] = [:]
+    private var bag: [AccountID: Set<AnyCancellable>] = [:]
+    private(set) var gatewayRestartRequired: Set<AccountID> = []
     private var desktopCatalogSink: AnyCancellable?
     private var desktopFocusRequest: DesktopFocusRequest?
     private var desktopLaunchNavigation: UUID?
@@ -227,7 +234,7 @@ final class AppModel: ObservableObject {
         }
         if !recovery.bindingFailed.isEmpty {
             recovered.append("以下账号的代理绑定恢复失败，暂不加载：\n"
-                             + recovery.bindingFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
+                             + recovery.bindingFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、"))
         }
         if !recovery.resetRecovered.isEmpty {
             recovered.append("上次中断的重置已恢复："
@@ -235,18 +242,18 @@ final class AppModel: ObservableObject {
         }
         if !recovery.resetFailed.isEmpty {
             recovered.append("以下账号的重置恢复失败，暂不加载：\n"
-                             + recovery.resetFailed.map { "\($0.0)：\($0.1)" }.joined(separator: "、"))
+                             + recovery.resetFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、"))
         }
         if !recovery.failed.isEmpty {
             recovered.append("以下账号的事务恢复需要处理，暂不加载：\n"
-                             + recovery.failed.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
+                             + recovery.failed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
         }
         // Only what still needs the user (an account that could not be loaded) is a dialog; an
         // automatic recovery that worked is a toast once the window is up.
         var blocking = recovered.filter { $0.hasPrefix("以下账号") }
         let informational = recovered.filter { !$0.hasPrefix("以下账号") }
         if !loaded.failures.isEmpty {
-            blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n"))
+            blocking.append("以下账号未加载：\n" + loaded.failures.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "\n"))
         }
         if !recovery.cleanupFailures.isEmpty {
             blocking.append("账号清理未完成，重启 cchouse 将重试：\n" + recovery.cleanupFailures.map { "\($0)" }.joined(separator: "\n"))
@@ -455,13 +462,24 @@ final class AppModel: ObservableObject {
             guard let self, let rt, self.selected === rt else { return }
             self.followDesktopFocus(focus, in: rt)
         }
-        bag[rt.id] = rt.objectWillChange.sink { [weak self, weak rt] _ in
+        let updates = rt.objectWillChange.sink { [weak self, weak rt] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.selected === rt { self.reconcileWorkspaceTabs() }
                 self.anyChange.send()
             }
         }
+        // The runtime reports this terminal gateway error once. A later folder or clipboard
+        // error can replace lastError, but only ending the VM clears its gateway failure.
+        let gateway = rt.$lastError.dropFirst().sink { [weak self, weak rt] error in
+            guard error == AccountRuntime.gatewayFlushFailure, let rt,
+                  rt.vmState == .starting || rt.vmState == .running else { return }
+            self?.gatewayRestartRequired.insert(rt.id)
+        }
+        let power = rt.$vmState.sink { [weak self, id = rt.id] state in
+            if state == .stopped { self?.gatewayRestartRequired.remove(id) }
+        }
+        bag[rt.id] = [updates, gateway, power]
     }
 
     private func selectionChanged() {
@@ -556,12 +574,12 @@ final class AppModel: ObservableObject {
 
     func startRuntimePreparation() {
         guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
-        guard !accountsPreventRuntimeUpdate else { showToast("请先停止所有账号，再准备运行环境"); return }
+        guard !accountsPreventRuntimeUpdate else { showToast("请先将所有账号关机，再准备运行环境"); return }
         baseSetup.start()
     }
 
     func updateBase() {
-        guard !accountsPreventRuntimeUpdate else { showToast("请先停止所有账号，再更新运行环境"); return }
+        guard !accountsPreventRuntimeUpdate else { showToast("请先将所有账号关机，再更新运行环境"); return }
         sheet = .baseSetup
         startRuntimePreparation()
     }
@@ -603,6 +621,7 @@ final class AppModel: ObservableObject {
 
     /// Installs both CLI links and repairs administrator installs in place.
     func installCLI() {
+        cliError = nil
         let inst = CLIInstaller.current
         if case .stale(let at) = inst.status, at == CLIInstaller.systemLink,
            access("/usr/local/bin", W_OK) != 0 {
@@ -615,24 +634,33 @@ final class AppModel: ObservableObject {
             showToast("已安装 cch → \(at)")
         } catch {
             refreshCLI()
-            showToast("\(error)")
+            cliError = "启用终端命令失败：\(error)"
         }
     }
 
     /// /usr/local/bin through the administrator prompt (when it is not writable for this user).
     func installCLIAsAdmin() {
-        guard let bundled = CLIInstaller.current.bundled else { showToast("只有从 cchouse.app 运行时才能安装 cch"); return }
+        cliError = nil
+        guard let bundled = CLIInstaller.current.bundled else {
+            cliError = "请在 cchouse 应用内启用终端命令。"
+            return
+        }
         do {
             try CLIInstaller.runPrivileged(link: bundled)
             refreshCLI()
             showToast("已安装 cch → \(CLIInstaller.systemLink)")
-        } catch { refreshCLI(); showToast("\(error)") }
+        } catch { refreshCLI(); cliError = "启用终端命令失败：\(error)" }
     }
 
     func uninstallCLI() {
+        cliError = nil
         let left = CLIInstaller.current.uninstall()
         if !Set(left).isDisjoint(with: [CLIInstaller.systemLink, CLIInstaller.systemClaudeLink]) {
-            do { try CLIInstaller.runPrivileged(link: nil) } catch { refreshCLI(); showToast("\(error)"); return }
+            do { try CLIInstaller.runPrivileged(link: nil) } catch {
+                refreshCLI()
+                cliError = "移除终端命令失败：\(error)"
+                return
+            }
         }
         refreshCLI()
         showToast("已移除 cch 命令行工具")
@@ -983,10 +1011,10 @@ final class AppModel: ObservableObject {
     }
 
     func powerToggle(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt) else { return }
+        guard dialog == nil, lifecycleAllowed(rt) else { return }
         switch rt.vmState {
         case .running, .starting:
-            if rt.hasActiveTerminal { dialog = .shutdown(rt) } else { shutdown(rt) }
+            requestPowerAction(.shutdown, for: rt)
         case .stopped:
             rt.start { [weak self] r in
                 if case .success = r { self?.showToast("\(rt.config.displayName) 已就绪") }
@@ -996,13 +1024,29 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func shutdown(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt) else { return }
-        rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+    func restart(_ rt: AccountRuntime) {
+        guard lifecycleAllowed(rt), rt.vmState == .running else { return }
+        requestPowerAction(.restart, for: rt)
     }
 
-    func restart(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt) else { return }
+    private func requestPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {
+        guard dialog == nil else { return }
+        if rt.hasActiveTerminal { dialog = .activeTerminal(rt, action) }
+        else { performPowerAction(action, for: rt) }
+    }
+
+    func performPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {
+        guard runtime(rt.id) === rt, lifecycleAllowed(rt),
+              rt.vmState == .running || (action == .shutdown && rt.vmState == .starting) else { return }
+        switch action {
+        case .shutdown:
+            rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+        case .restart:
+            restartConfirmed(rt)
+        }
+    }
+
+    private func restartConfirmed(_ rt: AccountRuntime) {
         let label = "正在重启 \(rt.config.displayName)…"
         rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
             self?.dialog = .error("重启失败：\(error)")
@@ -1163,6 +1207,7 @@ final class AppModel: ObservableObject {
             rt.finishOperation(owner)
             self.runtimes.removeAll { $0.id == rt.id }
             self.bag[rt.id] = nil
+            self.gatewayRestartRequired.remove(rt.id)
             self.desktopActions[ObjectIdentifier(rt)] = nil
             self.desktopCapacity[ObjectIdentifier(rt)] = nil
             self.desktopReinstallAccounts.remove(rt.id)
@@ -1265,11 +1310,11 @@ final class AppModel: ObservableObject {
             do {
                 let snap = try FolderPolicy.inspect(url.path)
                 if let w = FolderPolicy.warning(for: snap, dataRoot: self.store.paths.root.path), w.isBlocking {
-                    self.showToast(w.message); completion(nil); return
+                    self.dialog = .error(w.message); completion(nil); return
                 }
                 completion(snap)
             } catch {
-                self.showToast("\(error)"); completion(nil)
+                self.dialog = .error("\(error)"); completion(nil)
             }
         }
         PanelPresenter.present(panel, over: window, completion: handle)
@@ -1303,7 +1348,7 @@ final class AppModel: ObservableObject {
 
     private func samePathFolderChangeNotice(_ rt: AccountRuntime) -> String? {
         rt.config.samePath && rt.hasActiveTerminalSessions
-            ? "共享文件夹已更新；已打开的终端会话请重新 cd 或重开会话" : nil
+            ? "项目文件夹已更新；已打开的终端会话请重新 cd 或重开会话" : nil
     }
 
     func notifySamePathFolderChange(_ rt: AccountRuntime) {
@@ -1695,10 +1740,6 @@ final class AppModel: ObservableObject {
         quitWaiters.removeAll()
         waiters.forEach { $0() }
     }
-
-    /// Tray 「N 个账号在线」: running and connected; host_direct counts, offline (`.offline` phase) does not.
-    var onlineCount: Int { runtimes.filter { $0.phase == .online }.count }
-    var firstDisconnected: AccountRuntime? { runtimes.first { $0.showsDisconnect } }
 
 }
 

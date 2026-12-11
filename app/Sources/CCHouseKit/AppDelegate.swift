@@ -368,6 +368,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let restore = acct.addItem(withTitle: "从备份恢复账号…", action: #selector(restoreBackup), keyEquivalent: "r")
         restore.target = self
         restore.keyEquivalentModifierMask = [.command, .shift]
+        acct.addItem(.separator())
+        acct.addItem(withTitle: "启动", action: #selector(accountPower), keyEquivalent: "").target = self
+        for action in MoreMenuSpec.mainMenuActions {
+            let item = acct.addItem(withTitle: action.title, action: #selector(performAccountAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = action.rawValue
+        }
         acctItem.submenu = acct
         main.addItem(acctItem)
 
@@ -419,6 +426,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         model.setTab(tab)
     }
     @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
+
+    @objc private func accountPower() {
+        guard let rt = model.selected, model.canPresentGlobalSheet,
+              PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) == nil else { return }
+        showMainWindow()
+        model.powerToggle(rt)
+    }
+
+    @objc private func performAccountAction(_ sender: NSMenuItem) {
+        guard let rt = model.selected, model.canPresentGlobalSheet,
+              let item = accountMenuItem(sender), item.isEnabled else { return }
+        showMainWindow()
+        model.performMoreMenuAction(item.action, for: rt)
+    }
+
+    private func accountMenuItem(_ sender: NSMenuItem) -> MoreMenuSpec.Item? {
+        guard let rt = model.selected, let raw = sender.representedObject as? String,
+              let action = MoreMenuSpec.Action(rawValue: raw) else { return nil }
+        return model.moreMenuSpec(for: rt).items.first { $0.action == action }
+    }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
     @objc func openGuide() {
         guard model?.presentGlobalSheet(.guide) == true else { return }
@@ -448,6 +475,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             item.state = model.selected != nil && model.visibleTab == tab ? .on : .off
             return model.canSelectWorkspaceTab(tab)
         }
+        if item.action == #selector(accountPower) {
+            guard let rt = model.selected else { return false }
+            item.title = PowerControlSpec.title(rt.vmState)
+            let reason = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
+            item.toolTip = reason
+            return model.canPresentGlobalSheet && reason == nil
+        }
+        if item.action == #selector(performAccountAction(_:)) {
+            guard let spec = accountMenuItem(item) else { return false }
+            item.title = spec.title
+            item.toolTip = spec.disabledReason
+            return model.canPresentGlobalSheet && spec.isEnabled
+        }
         return true
     }
     @objc private func showMain() { showMainWindow() }
@@ -475,15 +515,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func refreshStatusItem() {
         guard let button = statusItem?.button, let model else { return }
-        let text: String, color: NSColor
-        if let d = model.firstDisconnected {
-            text = "\(d.config.displayName) \(AccountPhase.pausedDisconnected.label)"; color = Palette.redNS
-        } else {
-            let n = model.onlineCount
-            text = "\(n) 个账号在线"; color = n > 0 ? Palette.greenNS : Palette.grayNS
-        }
-        let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 9)])
-        s.append(NSAttributedString(string: Self.statusTitle(text, dev: Self.isDevBuild()),
+        let status = AccountStatusSpec.statusBarTitle(model.runtimes.map { ($0.config.displayName, $0.accountStatus) })
+        let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: status.dot.statusBarColor,
+                                                                     .font: NSFont.systemFont(ofSize: 9)])
+        s.append(NSAttributedString(string: Self.statusTitle(status.text, dev: Self.isDevBuild()),
                                     attributes: [.font: NSFont.menuBarFont(ofSize: 0)]))
         button.attributedTitle = s
     }
@@ -501,15 +536,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let item = NSMenuItem(title: rt.config.displayName, action: #selector(openAccount(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = rt.id.rawValue
-            let color: NSColor = rt.showsDisconnect ? Palette.redNS
-                : (rt.phase == .stopped || rt.mode == .offline ? Palette.grayNS
-                    : Palette.greenNS)
-            item.image = Self.dot(color)
-            let detail = rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (rt.phase == .stopped ? "已关机"
-                : (rt.mode == .hostDirect ? "本机网络" : (rt.mode == .offline ? "未联网" : (rt.config.lastProbe?.location ?? "在线"))))
+            let status = rt.accountStatus
+            item.image = Self.dot(status.dot.statusBarColor)
             let title = NSMutableAttributedString(string: rt.config.displayName + "   ")
-            title.append(NSAttributedString(string: detail, attributes: [.foregroundColor: NSColor.secondaryLabelColor,
-                                                                          .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)]))
+            title.append(NSAttributedString(string: status.long, attributes: [.foregroundColor: NSColor.secondaryLabelColor,
+                                                                              .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)]))
             item.attributedTitle = title
             menu.addItem(item)
         }

@@ -15,17 +15,17 @@
     "text" : "代理已断开，已暂停联网"
   },
   {
-    "concept" : "关闭账号环境",
+    "concept" : "账号关机",
     "surface" : "工具栏开关 \/ 侧栏右键",
     "text" : "关机"
   },
   {
-    "concept" : "关闭账号环境",
+    "concept" : "账号关机",
     "surface" : "未响应横幅",
     "text" : "关机"
   },
   {
-    "concept" : "关闭账号环境",
+    "concept" : "账号关机",
     "surface" : "确认框",
     "text" : "关机"
   },

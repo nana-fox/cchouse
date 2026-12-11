@@ -32,8 +32,8 @@ struct RestoreSheetSpec: Encodable {
         switch phase {
         case .pickFile: return .init(primaryTitle: "继续", hasCancel: true, canGoToNew: true)
         case .inspecting, .restoring: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
-        case .preview: return .init(primaryTitle: "恢复", secondaryTitle: "返回")
-        case .failed: return .init(primaryTitle: "返回", canGoToNew: true)
+        case .preview: return .init(primaryTitle: "恢复", secondaryTitle: "返回", hasCancel: true)
+        case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true, canGoToNew: true)
         case .createdIncomplete: return .init(primaryTitle: "前往账号")
         case .ready(_, let restoredBrowser):
             return .init(primaryTitle: pendingNode ? "绑定代理" : "打开", secondaryTitle: pendingNode ? nil : "完成",
@@ -65,7 +65,7 @@ struct ExportSheetSpec: Encodable {
                          refusal: lifecycleRefusal ?? (stopping ? "账号正在关机，请稍候。" : nil),
                          nodeNote: includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : nil)
         case .working: return .init(primaryTitle: nil, hasCancel: true, isWorking: true)
-        case .failed: return .init(primaryTitle: "返回")
+        case .failed: return .init(primaryTitle: nil, secondaryTitle: "返回", hasCancel: true)
         case .done: return .init(primaryTitle: "完成", secondaryTitle: "在访达中显示")
         }
     }

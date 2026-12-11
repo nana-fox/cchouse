@@ -27,10 +27,10 @@
     "dot" : "灰",
     "halo" : false,
     "id" : "desktop-loading",
-    "sidebar" : "已就绪 · 未联网",
+    "sidebar" : "已就绪 · 离线",
     "start" : "成功",
     "state" : "服务已应答，桌面加载中",
-    "toolbar" : "已就绪 · 未联网"
+    "toolbar" : "已就绪 · 离线"
   },
   {
     "banner" : "—",
@@ -38,10 +38,10 @@
     "dot" : "灰",
     "halo" : false,
     "id" : "desktop-ready",
-    "sidebar" : "已就绪 · 未联网",
+    "sidebar" : "已就绪 · 离线",
     "start" : "成功",
     "state" : "桌面已就绪",
-    "toolbar" : "已就绪 · 未联网"
+    "toolbar" : "已就绪 · 离线"
   },
   {
     "banner" : "账号环境服务未响应。可关机后重新启动。",
@@ -60,9 +60,9 @@
     "dot" : "灰",
     "halo" : false,
     "id" : "late-recovery",
-    "sidebar" : "已就绪 · 未联网",
+    "sidebar" : "已就绪 · 离线",
     "start" : "成功",
     "state" : "同一实例迟到恢复",
-    "toolbar" : "已就绪 · 未联网"
+    "toolbar" : "已就绪 · 离线"
   }
 ]

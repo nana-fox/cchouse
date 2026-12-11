@@ -139,20 +139,6 @@ struct SidebarRow: View {
 }
 
 extension AccountRuntime {
-    var startupStatusLabel: String? {
-        if awaitingGuestStartup { return "正在启动…" }
-        return guestStartupError == nil ? nil : "未响应"
-    }
-
-    var workspaceSidebarStatus: String {
-        if let startupStatusLabel { return startupStatusLabel }
-        // After guestd answers, the browser may still need the desktop overlay on this running VM.
-        return vmState == .running && bootText != nil ? statusLabel : sidebarSubtitle
-    }
-    var workspaceToolbarStatus: String { startupStatusLabel ?? statusLabel }
-    var workspaceStatusDot: Color { startupStatusLabel == nil ? dotColor : Palette.grayDot }
-    var workspaceStatusHalo: Bool { startupStatusLabel == nil && dotHalo }
-
     func workspaceBootOverlay(for tab: AppModel.Tab) -> String? {
         if tab != .overview, let bootText { return bootText }
         return isResetting ? "正在重置…" : nil
@@ -183,27 +169,31 @@ struct WorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             // At most one banner: 启动未确认 > 断开 > 错误 > 登录中.
-            switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
-                                        error: rt.vmState == .stopped ? rt.lastError : nil,
-                                        oauthPending: model.oauthPending == rt.id,
-                                        startupError: rt.guestStartupError) {
-            case .disconnect?:
-                DisconnectBanner(rt: rt)
-            case .startupError(let err)?:
-                // The button is the hint: 关机, then start again.
-                errorBanner(err) {
-                    Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
-                        .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
+            if model.gatewayRestartRequired.contains(rt.id), rt.vmState == .running {
+                DisconnectBanner(rt: rt, restartRequired: true)
+            } else {
+                switch WorkspaceBanner.pick(disconnected: rt.showsDisconnect,
+                                            error: rt.vmState == .stopped ? rt.lastError : nil,
+                                            oauthPending: model.oauthPending == rt.id,
+                                            startupError: rt.guestStartupError) {
+                case .disconnect?:
+                    DisconnectBanner(rt: rt)
+                case .startupError(let err)?:
+                    // The button is the hint: 关机, then start again.
+                    errorBanner(err) {
+                        Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
+                            .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
+                    }
+                case .error(let err)?:
+                    errorBanner(err) {
+                        Button("好") { rt.lastError = nil }.buttonStyle(.cc)
+                    }
+                case .oauth?:
+                    // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
+                    OAuthBanner(rt: rt)
+                case nil:
+                    EmptyView()
                 }
-            case .error(let err)?:
-                errorBanner(err) {
-                    Button("好") { rt.lastError = nil }.buttonStyle(.cc)
-                }
-            case .oauth?:
-                // Persistent for the whole OAuth round trip, on every tab (auto-switch → browser → terminal).
-                OAuthBanner(rt: rt)
-            case nil:
-                EmptyView()
             }
             ZStack {
                 let visibleTab = model.visibleTab
@@ -249,16 +239,7 @@ struct WorkspaceView: View {
                         .foregroundStyle(Palette.accent)
                         .help("cch claude 使用此账号")
                 }
-                let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
-                Toggle("", isOn: Binding(get: { rt.vmState == .running || rt.vmState == .starting },
-                                         set: { _ in model.powerToggle(rt) }))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .tint(Palette.green)
-                    .labelsHidden()
-                    .disabled(powerRefusal != nil)
-                    .help(powerRefusal ?? PowerControlSpec.title(rt.vmState))
-                    .accessibilityLabel(PowerControlSpec.title(rt.vmState))
+                WorkspacePowerSwitch(rt: rt)
             }
             .padding(.horizontal, 4)
         }
@@ -280,6 +261,36 @@ struct WorkspaceView: View {
             action()
         }
         .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
+    }
+}
+
+private struct WorkspacePowerSwitch: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var rt: AccountRuntime
+
+    var body: some View {
+        let title = PowerControlSpec.title(rt.vmState)
+        let refusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
+        let isOn = rt.vmState == .running || rt.vmState == .starting
+        // Only a confirmed VM transition can change the switch appearance.
+        Button { model.powerToggle(rt) } label: {
+            ZStack {
+                Toggle(title, isOn: .constant(isOn))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(Palette.green)
+                    .labelsHidden()
+                    .accessibilityLabel(title)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle(title, isOn: Binding(get: { isOn }, set: { _ in model.powerToggle(rt) }))
+        }
+        .disabled(refusal != nil)
+        .help(refusal ?? title)
     }
 }
 
@@ -346,12 +357,7 @@ struct MoreMenu: View {
     }
 
     private var spec: MoreMenuSpec {
-        let cliInstalled = previewCLIInstalled ?? model.cliInstalled
-        return .derive(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal, operationStatus: rt.operation?.kind.status,
-                       cliInstalled: cliInstalled,
-                       showsDefaultControls: AppModel.showsDefaultControls(accounts: model.runtimes.count, cliInstalled: cliInstalled),
-                       isDefault: model.isDefault(rt),
-                       baseAvailable: model.baseAvailable, baseWorking: model.baseSetup.isWorking)
+        model.moreMenuSpec(for: rt, cliInstalled: previewCLIInstalled)
     }
 
     private var menuContent: some View {
@@ -380,16 +386,7 @@ struct MoreMenu: View {
     }
 
     private func perform(_ action: MoreMenuSpec.Action) {
-        switch action {
-        case .copyCommand: copy(rt.id.cliAttachCommand)
-        case .setDefault: model.setDefault(rt)
-        case .restart: model.restart(rt)
-        case .exportBackup: model.sheet = .exportBackup(rt)
-        case .reset: model.dialog = .reset(rt)
-        case .extensions: model.presentGlobalSheet(.extensions)
-        case .preferences: model.presentGlobalSheet(.preferences)
-        case .delete: model.dialog = .delete(rt)
-        }
+        model.performMoreMenuAction(action, for: rt)
     }
 
     private func isEnabled(_ item: MoreMenuSpec.Item) -> Bool {
@@ -401,12 +398,6 @@ struct MoreMenu: View {
 
     private func help(for item: MoreMenuSpec.Item) -> String {
         item.action == .copyCommand ? rt.id.cliAttachCommand : (item.disabledReason ?? "")
-    }
-
-    private func copy(_ s: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-        model.showToast("已复制 \(s.count > 28 ? String(s.prefix(28)) + "…" : s)")
     }
 }
 
@@ -449,16 +440,27 @@ private struct MoreMenuRow: View {
 struct DisconnectBanner: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    var restartRequired = false
 
     var body: some View {
         HStack(spacing: 12) {
-            (Text(Self.title).bold().foregroundColor(Palette.dangerStrong)
-             + Text(rt.reconnecting ? " · 重试中（\(max(rt.retryCount, 1))）" : ""))
-                .help(rt.lastError ?? "")
+            if restartRequired {
+                Text(AccountRuntime.gatewayFlushFailure)
+                    .foregroundStyle(Palette.dangerStrong)
+            } else {
+                (Text(Self.title).bold().foregroundColor(Palette.dangerStrong)
+                 + Text(rt.reconnecting ? " · 重试中（\(max(rt.retryCount, 1))）" : ""))
+                    .help(rt.lastError ?? "")
+            }
             Spacer()
-            HStack(spacing: 7) {
-                Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
-                Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
+            if restartRequired {
+                Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
+                    .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
+            } else {
+                HStack(spacing: 7) {
+                    Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
+                    Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
+                }
             }
         }
         .font(.cc(.footnote))

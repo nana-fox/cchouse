@@ -21,7 +21,7 @@
     "id" : "exit-failed",
     "spec" : {
       "exit" : "available",
-      "help" : "可重试退出，或关闭账号环境。",
+      "help" : "可重试退出，或关机。",
       "open" : "disabled",
       "red" : true,
       "text" : "退出失败"
@@ -31,7 +31,7 @@
     "id" : "stop-unknown",
     "spec" : {
       "exit" : "disabled",
-      "help" : "确认连接后重试，或关闭账号环境。",
+      "help" : "确认连接后重试，或关机。",
       "open" : "disabled",
       "red" : true,
       "text" : "无法确认已退出 · 退出暂不可用"

@@ -357,6 +357,63 @@ final class UXMatrixTests: XCTestCase {
         try assertGolden("workspace-startup.md", header + lines.joined(separator: "\n") + "\n")
     }
 
+    func testStatusSurfacesMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let sidebar: String
+            let toolbar: String
+            let statusMenu: String
+            let statusTitle: String
+            let dot: AccountStatusSpec.Dot
+            let halo: Bool
+        }
+
+        var probe = BackupUXFixture.probe
+        probe.location = "东京, 日本"
+        var unlocatedProbe = probe
+        unlocatedProbe.location = " "
+        let fixtures: [(String, AccountStatusSpec)] = [
+            ("stopped-proxy", .derive(vmState: .stopped, phase: .stopped, mode: .fixedNode, probe: probe)),
+            ("stopped-unprobed", .derive(vmState: .stopped, phase: .stopped, mode: .fixedNode)),
+            ("stopped-pending", .derive(vmState: .stopped, phase: .stopped, mode: .fixedNode, pendingBinding: true)),
+            ("stopped-local", .derive(vmState: .stopped, phase: .stopped, mode: .hostDirect)),
+            ("stopped-offline", .derive(vmState: .stopped, phase: .stopped, mode: .offline)),
+            ("starting", .derive(vmState: .starting, phase: .stopped, mode: .fixedNode)),
+            ("waiting-for-guest", .derive(vmState: .running, phase: .online, mode: .hostDirect, awaitingStartup: true)),
+            ("startup-timeout", .derive(vmState: .running, phase: .online, mode: .hostDirect, startupFailed: true)),
+            ("connecting", .derive(vmState: .running, phase: .pausedDisconnected, mode: .fixedNode, connecting: true)),
+            ("online-unprobed", .derive(vmState: .running, phase: .online, mode: .fixedNode)),
+            ("online-proxy", .derive(vmState: .running, phase: .online, mode: .fixedNode, probe: probe)),
+            ("online-without-location", .derive(vmState: .running, phase: .online, mode: .fixedNode, probe: unlocatedProbe)),
+            ("online-local", .derive(vmState: .running, phase: .online, mode: .hostDirect)),
+            ("running-offline", .derive(vmState: .running, phase: .offline, mode: .offline)),
+            ("disconnected", .derive(vmState: .running, phase: .pausedDisconnected, mode: .fixedNode, probe: probe)),
+            ("stopping", .derive(vmState: .stopping, phase: .stopped, mode: .fixedNode))
+        ]
+        let rows = fixtures.map { id, status in
+            let summary = AccountStatusSpec.statusBarTitle([("示例账号", status)])
+            XCTAssertEqual(summary.dot, status.dot, id)
+            XCTAssertEqual(status.halo, status.dot == .online, id)
+            return Row(id: id, sidebar: status.long, toolbar: status.short, statusMenu: status.long,
+                       statusTitle: summary.text, dot: status.dot, halo: status.halo)
+        }
+        let states = Dictionary(uniqueKeysWithValues: fixtures)
+        let unprobed = try XCTUnwrap(states["online-unprobed"])
+        let proxy = try XCTUnwrap(states["online-proxy"])
+        let local = try XCTUnwrap(states["online-local"])
+        let disconnected = try XCTUnwrap(states["disconnected"])
+        XCTAssertEqual(unprobed.short, "未检测")
+        XCTAssertEqual(states["online-without-location"]?.short, "位置未知")
+        XCTAssertEqual(states["online-without-location"]?.dot, .online)
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", unprobed), ("c", local)]).text, "2 个账号在线")
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([("a", proxy), ("b", disconnected)]).text, "b \(disconnected.short)")
+        XCTAssertEqual(AccountStatusSpec.statusBarTitle([]).text, "0 个账号在线")
+        try assertSheetMatrix("status-surfaces", title: "账号状态 · 侧栏、工具栏与状态栏", rows: rows,
+                              headers: ["状态", "侧栏", "工具栏", "状态栏菜单", "状态栏标题（单账号）", "状态点", "光晕"]) {
+            [$0.id, $0.sidebar, $0.toolbar, $0.statusMenu, $0.statusTitle, $0.dot.rawValue, bit($0.halo)]
+        }
+    }
+
     @MainActor func testAccountEntryMatrix() throws {
         struct Row: Encodable {
             let id: String
@@ -472,11 +529,13 @@ final class UXMatrixTests: XCTestCase {
             let secondaryAction: String?
         }
         let rows = [
-            Row(surface: "关机", title: DialogsModifier.shutdownTitle("示例账号"), message: DialogsModifier.shutdownMessage,
-                action: DialogsModifier.shutdownAction, secondaryAction: nil),
-            Row(surface: "重置环境", title: nil, message: DialogsModifier.resetMessage,
+            Row(surface: "关机", title: DialogsModifier.confirmationTitle("关机", "示例账号"),
+                message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.shutdown.rawValue, secondaryAction: nil),
+            Row(surface: "重启", title: DialogsModifier.confirmationTitle("重启", "示例账号"),
+                message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.restart.rawValue, secondaryAction: nil),
+            Row(surface: "重置环境", title: DialogsModifier.confirmationTitle("重置", "示例账号"), message: DialogsModifier.resetMessage,
                 action: "重置", secondaryAction: DialogsModifier.resetBackupAction),
-            Row(surface: "选择共享文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
+            Row(surface: "选择项目文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
                 action: nil, secondaryAction: nil),
             Row(surface: "通用错误", title: DialogsModifier.errorTitle, message: "重启失败：…",
                 action: "好", secondaryAction: nil),
@@ -500,7 +559,7 @@ final class UXMatrixTests: XCTestCase {
         }
         let states: [(String, AccountRuntime.VMState)] = [("stopped", .stopped), ("starting", .starting),
                                                           ("running", .running), ("stopping", .stopping)]
-        let refusal = "正在重启账号环境"
+        let refusal = AccountTxn.Kind.restart.status
         var rows: [Row] = []
         for (stateName, vmState) in states {
             for lifecycleRefusal in [nil, refusal] {
@@ -1064,9 +1123,9 @@ final class UXMatrixTests: XCTestCase {
             Row(concept: "独立代理失联", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
             Row(concept: "独立代理失联", surface: "浏览器遮罩", text: paused),
             Row(concept: "独立代理失联", surface: "工作区横幅", text: DisconnectBanner.title),
-            Row(concept: "关闭账号环境", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
-            Row(concept: "关闭账号环境", surface: "未响应横幅", text: PowerControlSpec.title(.running)),
-            Row(concept: "关闭账号环境", surface: "确认框", text: DialogsModifier.shutdownAction),
+            Row(concept: "账号关机", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
+            Row(concept: "账号关机", surface: "未响应横幅", text: PowerControlSpec.title(.running)),
+            Row(concept: "账号关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
             Row(concept: "账号环境已关机", surface: "浏览器 / 终端", text: StoppedPage.title),
             Row(concept: "给账号加代理", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
             Row(concept: "给账号加代理", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
@@ -1074,7 +1133,7 @@ final class UXMatrixTests: XCTestCase {
         ]
         XCTAssertEqual(paused, "已暂停联网")
         XCTAssertTrue(DisconnectBanner.title.hasSuffix(paused))
-        XCTAssertEqual(Set(rows.filter { $0.concept == "关闭账号环境" }.map(\.text)), ["关机"])
+        XCTAssertEqual(Set(rows.filter { $0.concept == "账号关机" }.map(\.text)), ["关机"])
         XCTAssertEqual(Set(rows.filter { $0.concept == "给账号加代理" }.map(\.text)), ["绑定代理"])
         try assertSheetMatrix("terminology", title: "术语一致性", rows: rows, headers: ["概念", "界面", "用语"]) {
             [$0.concept, $0.surface, $0.text]
@@ -1364,7 +1423,7 @@ final class UXInvariantTests: XCTestCase {
             let bindsExisting = ["upgrade", "configure", "pending-fixed-node"].contains(row.flavor)
             let warns = row.phase == "edit" || (row.phase == "passed" && bindsExisting)
             XCTAssertEqual(spec.warning, warns ? warnings[row.flavor] : nil, id)
-            let apply = ["new": "创建", "replace": "应用", "configure": "绑定", "pending-fixed-node": "绑定",
+            let apply = ["new": "创建", "replace": "更换", "configure": "绑定", "pending-fixed-node": "绑定",
                          "upgrade": row.willRestart ? "重启并绑定" : "绑定"]
             XCTAssertEqual(spec.applyTitle, row.phase == "passed" ? apply[row.flavor] : nil, id)
             XCTAssertEqual(spec.showModePicker, row.flavor == "new" && row.phase == "edit", id)
