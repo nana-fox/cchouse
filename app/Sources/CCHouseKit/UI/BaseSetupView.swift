@@ -168,10 +168,15 @@ enum AppBrandIcon {
         return icon
     }
 
-    /// Tests: `swift test` has no app bundle. Replaces the lookup and drops the cached result.
-    static func override(_ lookup: @escaping () -> NSImage?) {
+    /// Tests: `swift test` has no app bundle. Runs `body` with `lookup` and an empty cache, then puts back the
+    /// lookup and cache from before, whether `body` returns or throws.
+    @discardableResult
+    static func withLoaderForTesting<T>(_ lookup: @escaping () -> NSImage?, body: () throws -> T) rethrows -> T {
+        let saved = (resolve, cached)
         resolve = lookup
         cached = nil
+        defer { (resolve, cached) = saved }
+        return try body()
     }
 }
 

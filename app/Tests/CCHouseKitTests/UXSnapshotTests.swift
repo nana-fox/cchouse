@@ -25,7 +25,6 @@ final class UXSnapshotTests: XCTestCase {
     /// Short root under /tmp so control.sock fits a unix socket path.
     private func makeModel(readyBase: Bool = false, account: AccountConfig? = nil, runtimeUpdate: Bool = false) throws -> (AppModel, URL) {
         _ = NSApplication.shared
-        useRepoAppIcon()
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("cchux-\(UUID().uuidString.prefix(8))")
         let paths = CCHPaths(root: root)
         let store = AccountStore(paths: paths)
@@ -115,13 +114,15 @@ final class UXSnapshotTests: XCTestCase {
         .appendingPathComponent("../../Resources/AppIcon.icns").standardizedFileURL
 
     /// `swift test` runs without the app bundle, so Bundle.main has no AppIcon: draw the shipped app/Resources/AppIcon.icns.
-    private func useRepoAppIcon() {
-        AppBrandIcon.override { NSImage(contentsOf: Self.repoAppIcon) }
+    @discardableResult
+    private func withRepoAppIcon<T>(_ body: () throws -> T) rethrows -> T {
+        try AppBrandIcon.withLoaderForTesting({ NSImage(contentsOf: Self.repoAppIcon) }, body: body)
     }
 
     private func setupPage(_ model: AppModel, _ facts: BaseSetupView.Facts, icon: NSImage?) throws -> NSBitmapImageRep {
-        AppBrandIcon.override { icon }
-        return try renderFreshBitmap(setupView(model, facts), model: model, size: Self.pageCanvas)
+        try AppBrandIcon.withLoaderForTesting({ icon }) {
+            try renderFreshBitmap(setupView(model, facts), model: model, size: Self.pageCanvas)
+        }
     }
 
     private let freshDownloading = BaseSetupView.Facts(
@@ -384,28 +385,40 @@ final class UXSnapshotTests: XCTestCase {
     /// Issue #273: the setup page re-evaluates `body` on every progress tick; the 1.7 MB AppIcon.icns is read once.
     func testAppBrandIconIsResolvedOnce() throws {
         let (model, root) = try makeModel()
-        defer { dispose(model, root); useRepoAppIcon() }
+        defer { dispose(model, root) }
+        let before = AppBrandIcon.image
         var reads = 0
-        AppBrandIcon.override { reads += 1; return NSImage(contentsOf: Self.repoAppIcon) }
-        let first = try XCTUnwrap(AppBrandIcon.image)
-        for _ in 0..<5 { XCTAssertTrue(AppBrandIcon.image === first) }
-        let h = host(setupView(model, freshDownloading), model: model)
-        h.rootView = AnyView(setupView(model, freshInstalling).environmentObject(model))
-        settle(h)
+        try AppBrandIcon.withLoaderForTesting({ reads += 1; return NSImage(contentsOf: Self.repoAppIcon) }) {
+            let first = try XCTUnwrap(AppBrandIcon.image)
+            for _ in 0..<5 { XCTAssertTrue(AppBrandIcon.image === first) }
+            let h = host(setupView(model, freshDownloading), model: model)
+            h.rootView = AnyView(setupView(model, freshInstalling).environmentObject(model))
+            settle(h)
+        }
         XCTAssertEqual(reads, 1, "progress updates reuse the cached icon")
 
         var missing = 0
-        AppBrandIcon.override { missing += 1; return nil }
-        XCTAssertNil(AppBrandIcon.image)
-        XCTAssertNil(AppBrandIcon.image)
+        AppBrandIcon.withLoaderForTesting({ missing += 1; return nil }) {
+            XCTAssertNil(AppBrandIcon.image)
+            XCTAssertNil(AppBrandIcon.image)
+        }
         XCTAssertEqual(missing, 1, "a missing icon is remembered too")
+
+        struct Thrown: Error {}
+        XCTAssertThrowsError(try AppBrandIcon.withLoaderForTesting({ missing += 1; return nil }) {
+            _ = AppBrandIcon.image
+            throw Thrown()
+        })
+        XCTAssertTrue(AppBrandIcon.image === before, "the test loader and its cache never outlive the scope")
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(missing, 2)
     }
 
     /// Issue #273: the page header draws the shipped AppIcon.icns (the warm honeycomb, not the generic blue app icon)
     /// inside a fixed 30 × 30 slot, and a missing icon leaves the slot empty instead of pulling the title left.
     func testSetupHeaderRendersRepoAppIconInFixedSlot() throws {
         let (model, root) = try makeModel()
-        defer { dispose(model, root); useRepoAppIcon() }
+        defer { dispose(model, root) }
         let icon = try XCTUnwrap(NSImage(contentsOf: Self.repoAppIcon))
         let blank = NSImage(size: icon.size, flipped: false) { _ in true }
         let drawn = try rgba(setupPage(model, freshDownloading, icon: icon))
@@ -1408,10 +1421,14 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         if updatingShots { try FileManager.default.createDirectory(at: Self.shotsDir, withIntermediateDirectories: true) }
 
-        try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
-        try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
+        try withRepoAppIcon {
+            try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
+            try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
+        }
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
-        try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
+        try withRepoAppIcon {
+            try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
+        }
         try shot("setup-sheet-base-failed", setupView(model, failedUpdate, inSheet: true), model: model)
         let (ready, readyRoot) = try makeModel(readyBase: true)
         defer { dispose(ready, readyRoot) }
