@@ -439,6 +439,7 @@ final class AppModel: ObservableObject {
     func runtime(_ id: AccountID) -> AccountRuntime? { runtimes.first { $0.id == id } }
 
     private func wire(_ rt: AccountRuntime) {
+        rt.setColorScheme(guestColorScheme)
         rt.preparationBlocksStart = { [weak self] in self?.baseSetup?.isWorking == true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
@@ -1597,6 +1598,55 @@ final class AppModel: ObservableObject {
 
     func setTier(_ t: SizeTier) { global.defaultTier = t; store.saveState(global) }
 
+    // MARK: appearance (#288)
+
+    /// The App's effective appearance as last observed; every account's guest follows it.
+    private(set) var guestColorScheme = GuestColorScheme.light
+    private var appearanceObservation: NSKeyValueObservation?
+    /// The App whose `appearance` 偏好设置「外观」 drives; nil until AppDelegate starts the sync (tests).
+    private weak var appearanceApp: NSApplication?
+
+    /// Applies 偏好设置「外观」 and follows `effectiveAppearance`, which also changes when the system switches.
+    func startAppearanceSync(_ app: NSApplication) {
+        appearanceApp = app
+        app.appearance = global.appearance.nsAppearance
+        appearanceObservation = app.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] app, _ in
+            let isDark = app.effectiveAppearance.isDark
+            if Thread.isMainThread { MainActor.assumeIsolated { self?.hostAppearanceChanged(isDark: isDark) } }
+            else { DispatchQueue.main.async { self?.hostAppearanceChanged(isDark: isDark) } }
+        }
+    }
+
+    func hostAppearanceChanged(isDark: Bool) {
+        guestColorScheme = GuestColorScheme(isDark: isDark)
+        runtimes.forEach { $0.setColorScheme(guestColorScheme) }
+    }
+
+    func setAppearance(_ mode: AppearanceMode) {
+        guard mode != global.appearance else { return }
+        global.appearance = mode
+        store.saveState(global)
+        appearanceApp?.appearance = mode.nsAppearance
+    }
+
+    func setTerminalTheme(_ theme: TerminalThemeID) {
+        guard theme != global.terminalTheme else { return }
+        global.terminalTheme = theme
+        if theme == .custom, global.terminalCustomColors == nil { global.terminalCustomColors = .initial }
+        store.saveState(global)
+    }
+
+    func setTerminalCustomColors(_ colors: TerminalCustomColors) {
+        guard colors != global.terminalCustomColors else { return }
+        global.terminalCustomColors = colors
+        store.saveState(global)
+    }
+
+    /// The built-in terminal's colors while the window shows light or dark.
+    func terminalPalette(appearanceIsDark: Bool) -> TerminalPalette {
+        TerminalPalette.resolve(global.terminalTheme, custom: global.terminalCustomColors, appearanceIsDark: appearanceIsDark)
+    }
+
     func stopAll(completion: @escaping () -> Void) {
         if quitFinished { completion(); return }
         quitWaiters.append(completion)
@@ -1673,6 +1723,17 @@ final class HostRevocationRegistry: @unchecked Sendable {
         lock.withLock {
             latest = change
             handles.forEach { $0.hostPathChanged(change) }
+        }
+    }
+}
+
+extension AppearanceMode {
+    /// `NSApp.appearance` for 偏好设置「外观」 (#288): nil hands the choice back to the system.
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
         }
     }
 }

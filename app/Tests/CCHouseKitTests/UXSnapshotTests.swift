@@ -2218,6 +2218,24 @@ final class UXSnapshotTests: XCTestCase {
         try shot("terminal-pending", TerminalTabView(rt: pendingRuntime), model: pendingModel, canvas: CGSize(width: 720, height: 420))
     }
 
+    /// 外观 (#288): 终端配色 in dark appearance and with 自定义 colors, and the preferences row for 自定义.
+    func testRenderAppearanceShots() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let runtime = try XCTUnwrap(model.selected)
+        try shot("terminal-stopped-dark", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420), dark: true)
+
+        model.setTerminalTheme(.custom)
+        model.setTerminalCustomColors(TerminalCustomColors(background: RGB(0xF4ECD8), foreground: RGB(0x3B3228)))
+        try shot("terminal-stopped-custom", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420), dark: true)
+        for dark in [false, true] {
+            let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
+                                         previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture)
+            XCTAssertLessThanOrEqual(fitting(sheet, model: model).height, Self.sheetLimit)
+            try shot("preferences-appearance-custom" + (dark ? "-dark" : ""), sheet, model: model, dark: dark)
+        }
+    }
+
     func testRenderWorkspaceResetLocked() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
         defer { dispose(model, root) }

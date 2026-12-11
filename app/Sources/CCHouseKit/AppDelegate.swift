@@ -122,6 +122,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     func launchUI(for model: AppModel, environment: [String: String]) {
         self.model = model
+        model.startAppearanceSync(NSApp)
         NSApp.mainMenu = buildMainMenu()
         if Self.isDevBuild() { NSApp.dockTile.badgeLabel = "DEV" }
         buildWindow()

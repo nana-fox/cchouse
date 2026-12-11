@@ -53,6 +53,9 @@ pub enum Operation {
         #[serde(deserialize_with = "display_scale")]
         scale: u8,
     },
+    ColorScheme {
+        scheme: ColorScheme,
+    },
     SyncTime {
         unix_secs: NonZeroU64,
     },
@@ -97,6 +100,23 @@ pub enum Operation {
     ClipboardImageChunk(ClipboardImageChunk),
     ClipboardImageCommit(ClipboardImageCommit),
     ClipboardImageClear(ClipboardImageClear),
+}
+
+/// The Mac's effective light / dark appearance, mirrored into GTK and Chromium (#288).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColorScheme::Light => "light",
+            ColorScheme::Dark => "dark",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -739,6 +759,34 @@ mod tests {
         assert!(
             serde_json::from_str::<Request>(r#"{"id":"screen","op":"display_scale"}"#).is_err()
         );
+    }
+
+    #[test]
+    fn color_scheme_accepts_only_light_or_dark() {
+        for (wire, expected) in [("light", ColorScheme::Light), ("dark", ColorScheme::Dark)] {
+            let request: Request = serde_json::from_str(&format!(
+                r#"{{"id":"look","op":"color_scheme","scheme":"{wire}"}}"#
+            ))
+            .unwrap();
+            assert_eq!(request.id, "look");
+            assert!(
+                matches!(request.operation, Operation::ColorScheme { scheme } if scheme == expected)
+            );
+            assert_eq!(expected.as_str(), wire);
+        }
+        for value in [
+            "\"Dark\"",
+            "\"auto\"",
+            "\"\"",
+            "\"prefer-dark\"",
+            "1",
+            "true",
+            "null",
+        ] {
+            let wire = format!(r#"{{"id":"look","op":"color_scheme","scheme":{value}}}"#);
+            assert!(serde_json::from_str::<Request>(&wire).is_err(), "{value}");
+        }
+        assert!(serde_json::from_str::<Request>(r#"{"id":"look","op":"color_scheme"}"#).is_err());
     }
 
     #[test]

@@ -136,9 +136,11 @@ for guest_bin in "${guest_bins[@]}"; do
   checksum="$(shasum -a 256 "$guest_out" | awk '{print $1}')"
   /usr/bin/plutil -insert "CCHGuestBinChecksums.$guest_bin" -string "$checksum" "$plist"
 done
-guest_scripts=(cch-ime-bridge cch-ime-session)
-for guest_script in "${guest_scripts[@]}"; do
-  script_src="$ROOT/guest-image/files/$guest_script"
+# guest-image/cchbin/ reaches every disk through /mnt/cchbin only; it is not part of the disk recipe.
+guest_scripts=(files/cch-ime-bridge files/cch-ime-session cchbin/cch-set-color-scheme)
+for guest_path in "${guest_scripts[@]}"; do
+  guest_script="${guest_path##*/}"
+  script_src="$ROOT/guest-image/$guest_path"
   [ -f "$script_src" ] && [ ! -L "$script_src" ] || die "missing guest script: $script_src"
   guest_out="$OUT/Contents/Resources/guest/$guest_script"
   install -m 0755 "$script_src" "$guest_out"

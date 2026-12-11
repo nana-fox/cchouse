@@ -12,8 +12,8 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
     @Published private(set) var connecting = false
     @Published var cwd: String?
 
-    /// Same color as the terminal tab's chrome (Tabs.swift `Color(hex: 0x13161D)`, sRGB) so no seam shows.
-    static let background = NSColor(srgbRed: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1D / 255.0, alpha: 1)
+    /// The colors the view draws with; the tab chrome (`TerminalChrome`) uses the same palette so no seam shows.
+    private(set) var palette = TerminalPalette.dark
 
     /// One PTY connection's plumbing. The reader is *owned* here: a reader that only lives in a local
     /// variable of `adopt` would be released on return and the terminal would never receive a byte
@@ -56,10 +56,32 @@ final class TerminalSession: NSObject, ObservableObject, TerminalViewDelegate {
                              font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular))
         v.terminalDelegate = self
         v.optionAsMetaKey = true
-        v.nativeBackgroundColor = TerminalSession.background
-        v.nativeForegroundColor = NSColor(calibratedWhite: 0.9, alpha: 1)
+        TerminalSession.install(palette, on: v)
         return v
     }()
+
+    /// Recolors the view (16 ANSI colors included) in place; a no-op when nothing changed, so SwiftUI
+    /// refreshes never repaint the terminal.
+    func apply(_ palette: TerminalPalette) {
+        guard palette != self.palette else { return }
+        self.palette = palette
+        TerminalSession.install(palette, on: view)
+    }
+
+    /// The palette's 16 ANSI colors in SwiftTerm's 16-bit channels (internal for tests).
+    static func ansiColors(_ p: TerminalPalette) -> [SwiftTerm.Color] {
+        p.ansi.map { SwiftTerm.Color(red: UInt16($0.red) * 257, green: UInt16($0.green) * 257, blue: UInt16($0.blue) * 257) }
+    }
+
+    private static func install(_ p: TerminalPalette, on v: TerminalView) {
+        v.installColors(ansiColors(p))
+        v.nativeBackgroundColor = p.background.nsColor
+        v.nativeForegroundColor = p.foreground.nsColor
+        v.caretColor = p.cursor.nsColor
+        v.caretTextColor = p.background.nsColor
+        v.selectedTextBackgroundColor = p.selection.nsColor
+        v.needsDisplay = true
+    }
 
     init(runtime: AccountRuntime?) {
         self.runtime = runtime

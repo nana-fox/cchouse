@@ -835,6 +835,12 @@ enum ClaudeLoginGuide {
 struct TerminalTabView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// 偏好设置「终端配色」 resolved against the window's appearance; recomputed when either changes.
+    private var chrome: TerminalChrome {
+        TerminalChrome(palette: model.terminalPalette(appearanceIsDark: colorScheme == .dark))
+    }
 
     var body: some View {
         if rt.vmState == .stopped {
@@ -844,36 +850,39 @@ struct TerminalTabView: View {
         }
     }
 
-    /// Mirrors the browser's 已关机 page, on the terminal's dark canvas.
+    /// Mirrors the browser's 已关机 page, on the terminal's canvas.
     private var stopped: some View {
-        Image(systemName: "terminal")
+        let chrome = chrome
+        return Image(systemName: "terminal")
             .font(.cc(.hero, weight: .light))
-            .foregroundStyle(Color.white.opacity(0.45))
+            .foregroundStyle(chrome.overlay.opacity(0.45))
             .accessibilityHidden(true)
-            .stoppedPageAction(rt, model: model, titleColor: Palette.terminalInk)
+            .stoppedPageAction(rt, model: model, titleColor: chrome.ink)
+            .environment(\.colorScheme, chrome.colorScheme)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.terminalCanvas)
+        .background(chrome.canvas)
     }
 
     private var terminal: some View {
-        VStack(spacing: 0) {
+        let chrome = chrome
+        return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                TerminalDirectoryMenu(rt: rt, terminal: rt.terminal)
+                TerminalDirectoryMenu(rt: rt, terminal: rt.terminal, chrome: chrome)
                 Spacer()
                 if rt.externalSessions > 0 {
                     Text("+\(rt.externalSessions) 外部会话")
                         .font(.cc(.caption))
-                        .foregroundStyle(Palette.terminalInk2)
+                        .foregroundStyle(chrome.ink2)
                 }
             }
             .padding(.horizontal, 18)
             .frame(height: 38)
-            .background(Palette.terminalToolbar)
-            .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
-            .environment(\.colorScheme, .dark)
-            TerminalRepresentable(session: rt.terminal)
+            .background(chrome.toolbar)
+            .overlay(alignment: .bottom) { Rectangle().fill(chrome.overlay.opacity(0.07)).frame(height: 0.5) }
+            .environment(\.colorScheme, chrome.colorScheme)
+            TerminalRepresentable(session: rt.terminal, palette: chrome.palette)
                 .padding(.horizontal, 18).padding(.vertical, 14)
-                .background(Palette.terminalCanvas)
+                .background(chrome.canvas)
         }
         .onAppear {
             if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
@@ -884,12 +893,13 @@ struct TerminalTabView: View {
     }
 }
 
-/// Dark ghost capsule dropdown replacing the stock blue macOS NSPopUpButton.
+/// Ghost capsule dropdown replacing the stock blue macOS NSPopUpButton.
 /// Uses a plain Button + Popover so SwiftUI never flattens the capsule fill, stroke, or chevron.
 private struct TerminalDirectoryMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
     @ObservedObject var terminal: TerminalSession
+    let chrome: TerminalChrome
     @State private var open = false
     @State private var hovered = false
 
@@ -904,40 +914,41 @@ private struct TerminalDirectoryMenu: View {
             HStack(spacing: 6) {
                 Image(systemName: "folder")
                     .font(.cc(.control, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.60))
+                    .foregroundStyle(chrome.overlay.opacity(0.60))
                 Text(displayLabel)
                     .font(.cc(.footnote, design: .monospaced))
-                    .foregroundStyle(Palette.terminalInk)
+                    .foregroundStyle(chrome.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(displayLabel)
                 Image(systemName: "chevron.down")
                     .font(.cc(.inline, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.55))
+                    .foregroundStyle(chrome.overlay.opacity(0.55))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(
                 Capsule()
-                    .fill(Color.white.opacity(hovered || open ? 0.12 : 0.07))
+                    .fill(chrome.overlay.opacity(hovered || open ? 0.12 : 0.07))
             )
-            .hairlineBorder(Capsule(), Color.white.opacity(hovered || open ? 0.22 : 0.12), width: 0.75)
+            .hairlineBorder(Capsule(), chrome.overlay.opacity(hovered || open ? 0.22 : 0.12), width: 0.75)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .animation(.easeOut(duration: 0.12), value: hovered)
         .popover(isPresented: $open, arrowEdge: .bottom) {
-            // Design order: ~/share/<alias> entries, separator, ~（客机家目录）.
+            // Design order: ~/share/<alias> entries, separator, ~（客机家目录）. The popover takes the
+            // toolbar's color so custom palettes keep their ink readable.
             VStack(alignment: .leading, spacing: 2) {
                 if !rt.config.sharedFolders.isEmpty {
-                    TerminalDirRow(label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
+                    TerminalDirRow(chrome: chrome, label: FolderPolicy.guestDisplay(rt.config.shareRoot), selected: currentPath == rt.config.shareRoot) {
                         open = false
                         terminal.changeDirectory(rt.config.shareRoot)
                     }
                     // Mac folder name first (aliases like ~/share/----- are hard to tell apart), guest path below.
                     ForEach(model.terminalProjects(in: rt)) { project in
-                        TerminalDirRow(label: project.name, detail: FolderPolicy.guestDisplay(project.path),
+                        TerminalDirRow(chrome: chrome, label: project.name, detail: FolderPolicy.guestDisplay(project.path),
                                        status: project.unavailable?.label, selected: currentPath == project.path) {
                             open = false
                             model.openTerminalProject(project.folder, in: rt)
@@ -945,21 +956,23 @@ private struct TerminalDirectoryMenu: View {
                         .disabled(project.unavailable != nil)
                         .help(project.unavailable?.detail ?? FolderPolicy.display(project.folder.hostPath))
                     }
-                    Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
+                    Rectangle().fill(chrome.overlay.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 3)
                 }
-                TerminalDirRow(label: "~", selected: currentPath == "~") {
+                TerminalDirRow(chrome: chrome, label: "~", selected: currentPath == "~") {
                     open = false
                     terminal.changeDirectory("~")
                 }
             }
             .padding(5)
             .frame(minWidth: 200)
-            .environment(\.colorScheme, .dark)
+            .environment(\.colorScheme, chrome.colorScheme)
+            .presentationBackground(chrome.toolbar)
         }
     }
 }
 
 private struct TerminalDirRow: View {
+    var chrome: TerminalChrome
     var label: String
     var detail: String? = nil
     var status: String? = nil
@@ -979,11 +992,11 @@ private struct TerminalDirRow: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(label)
                         .font(.cc(.footnote, design: detail == nil ? .monospaced : .default))
-                        .foregroundStyle(Palette.terminalInk)
+                        .foregroundStyle(chrome.ink)
                     if let detail {
                         Text(detail)
                             .font(.cc(.micro, design: .monospaced))
-                            .foregroundStyle(Palette.terminalInk2)
+                            .foregroundStyle(chrome.ink2)
                     }
                 }
                 .lineLimit(1)
@@ -997,7 +1010,7 @@ private struct TerminalDirRow: View {
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)
-                    .fill(hovered && enabled ? Color.white.opacity(0.10) : .clear)
+                    .fill(hovered && enabled ? chrome.overlay.opacity(0.10) : .clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
         }
@@ -1008,6 +1021,7 @@ private struct TerminalDirRow: View {
 
 struct TerminalRepresentable: NSViewRepresentable {
     let session: TerminalSession
+    let palette: TerminalPalette
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -1016,9 +1030,8 @@ struct TerminalRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ container: NSView, context: Context) {
+        session.apply(palette) // no-op unless 外观 or 终端配色 changed
         let v = session.view
-        v.nativeBackgroundColor = TerminalSession.background
-        v.nativeForegroundColor = Palette.terminalInkNS
         if v.font.pointSize != CCType.body.size {
             v.font = NSFont.monospacedSystemFont(ofSize: CCType.body.size, weight: .regular)
         }

@@ -16,6 +16,7 @@ use tokio::{
 };
 
 use super::{
+    appearance::Appearance,
     browser_session,
     chromium_pause::DEFAULT_PAUSE_TTL_SECS,
     clipboard_image::Images,
@@ -36,6 +37,7 @@ use crate::{
 
 pub(crate) struct Control {
     desktop: Arc<Desktop>,
+    appearance: Arc<Appearance>,
     apps: Arc<desktop_apps::Runtime>,
     state: Arc<GuestState>,
     ime: Arc<ImeBridge>,
@@ -66,8 +68,10 @@ impl Control {
             maintenance,
             Arc::clone(&state.plugins),
         );
+        let desktop = Desktop::new(user)?;
         Ok(Self {
-            desktop: Desktop::new(user)?,
+            appearance: Appearance::new(Arc::clone(&desktop.user), desktop.ready.subscribe()),
+            desktop,
             apps,
             state,
             ime,
@@ -281,6 +285,7 @@ impl Control {
                     return Err(invalid("could not update display scale"));
                 }
             }
+            Operation::ColorScheme { scheme } => self.appearance.set(scheme).await?,
             Operation::SyncTime { unix_secs } => {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
             }

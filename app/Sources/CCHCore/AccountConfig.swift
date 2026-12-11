@@ -266,16 +266,24 @@ public struct GlobalState: Codable, Equatable, Sendable {
     public var windowFrame: String?
     /// Target of `cch claude` (M2a).
     public var defaultAccount: AccountID?
+    /// 偏好设置「外观」 (#288).
+    public var appearance: AppearanceMode
+    /// 偏好设置「终端配色」, and the colors 自定义 last used (kept when another theme is picked).
+    public var terminalTheme: TerminalThemeID
+    public var terminalCustomColors: TerminalCustomColors?
 
     public init(selectedAccount: AccountID? = nil, defaultTier: SizeTier = .light, clipboardSync: Bool = true,
-                windowFrame: String? = nil, defaultAccount: AccountID? = nil) {
+                windowFrame: String? = nil, defaultAccount: AccountID? = nil, appearance: AppearanceMode = .system,
+                terminalTheme: TerminalThemeID = .followAppearance, terminalCustomColors: TerminalCustomColors? = nil) {
         self.selectedAccount = selectedAccount; self.defaultTier = defaultTier
         self.clipboardSync = clipboardSync; self.windowFrame = windowFrame; self.defaultAccount = defaultAccount
+        self.appearance = appearance; self.terminalTheme = terminalTheme; self.terminalCustomColors = terminalCustomColors
     }
 
     enum CodingKeys: String, CodingKey {
         case selectedAccount = "selected_account", defaultTier = "default_tier"
         case clipboardSync = "clipboard_sync", windowFrame = "window_frame", defaultAccount = "default_account"
+        case appearance, terminalTheme = "terminal_theme", terminalCustomColors = "terminal_custom_colors"
     }
 
     public init(from decoder: Decoder) throws {
@@ -285,5 +293,9 @@ public struct GlobalState: Codable, Equatable, Sendable {
         clipboardSync = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardSync)) ?? true
         windowFrame = try? c.decodeIfPresent(String.self, forKey: .windowFrame)
         defaultAccount = try? c.decodeIfPresent(AccountID.self, forKey: .defaultAccount)
+        // Older state.json has none of these; an unknown value (a newer build's theme) falls back too.
+        appearance = (try? c.decodeIfPresent(AppearanceMode.self, forKey: .appearance)) ?? .system
+        terminalTheme = (try? c.decodeIfPresent(TerminalThemeID.self, forKey: .terminalTheme)) ?? .followAppearance
+        terminalCustomColors = try? c.decodeIfPresent(TerminalCustomColors.self, forKey: .terminalCustomColors)
     }
 }

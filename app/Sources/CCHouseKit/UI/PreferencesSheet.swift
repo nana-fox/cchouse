@@ -19,6 +19,7 @@ struct PreferencesSheet: View {
                 TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
                     .padding(.horizontal, 12).padding(.vertical, 10)
             }
+            CCGroupBox { AppearancePreferenceRows() }
             CCGroupBox {
                 CCSettingsRow(title: "运行环境", subtitle: baseSubtitle) {
                     if setup.isWorking || setup.needsAttention || model.showsSetupPage {
@@ -254,5 +255,54 @@ struct TierSegmentedControl: View {
                     options: SizeTier.allCases.map { .init(value: $0, title: Self.title($0), accessibilityLabel: Self.accessibilityLabel($0)) },
                     size: .compact24)
             .accessibilityLabel("新账号的配置")
+    }
+}
+
+/// 偏好设置「外观」 (#288): the App's light/dark (also pushed to every VM's browser) and the built-in
+/// terminal's colors.
+struct AppearancePreferenceRows: View {
+    @EnvironmentObject var model: AppModel
+
+    /// Fits 「跟随系统」 untruncated at the compact segment size.
+    static let modeWidth: CGFloat = 240
+
+    var body: some View {
+        CCSettingsRow(title: "外观") {
+            CCSegmented(selection: Binding(get: { model.global.appearance }, set: { model.setAppearance($0) }),
+                        options: AppearanceMode.allCases.map { .init(value: $0, title: $0.label) },
+                        size: .compact24)
+                .frame(width: Self.modeWidth)
+                .accessibilityLabel("外观")
+        }
+        CCGroupDivider()
+        CCSettingsRow(title: "终端配色") {
+            Picker("终端配色", selection: Binding(get: { model.global.terminalTheme }, set: { model.setTerminalTheme($0) })) {
+                ForEach(TerminalThemeID.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+        }
+        if model.global.terminalTheme == .custom {
+            CCGroupDivider()
+            CCSettingsRow(title: "自定义配色") {
+                HStack(spacing: 14) {
+                    colorWell("背景", \.background)
+                    colorWell("文字", \.foreground)
+                }
+            }
+        }
+    }
+
+    private func colorWell(_ title: String, _ key: WritableKeyPath<TerminalCustomColors, RGB>) -> some View {
+        ColorPicker(title, selection: Binding(
+            get: { (model.global.terminalCustomColors ?? .initial)[keyPath: key].color },
+            set: { color in
+                var colors = model.global.terminalCustomColors ?? .initial
+                colors[keyPath: key] = RGB(NSColor(color))
+                model.setTerminalCustomColors(colors)
+            }), supportsOpacity: false)
+            .font(.cc(.footnote))
+            .foregroundStyle(Palette.ink2)
     }
 }

@@ -1,0 +1,51 @@
+#!/bin/sh
+# Mirrors the Mac's light / dark appearance into GTK and Chromium (#288). guestd runs it as the desktop user
+# from /mnt/cchbin: the App ships it, so disks provisioned before it existed have it too.
+# GTK reads settings.ini when a program starts, so Chromium opens in the right scheme without a white flash.
+# When xdg-desktop-portal-gtk is installed, it relays the dconf key and Chromium switches while running.
+set -eu
+umask 077
+
+case "${1:-}" in
+    dark) prefer=1 scheme="'prefer-dark'" ;;
+    light) prefer=0 scheme="'default'" ;;
+    *) exit 2 ;;
+esac
+
+dir="$HOME/.config/gtk-3.0"
+ini="$dir/settings.ini"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.settings.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+key=gtk-application-prefer-dark-theme
+if [ -f "$ini" ]; then
+    # Replace (or add) the key in [Settings]; every other line stays as it was.
+    awk -v key="$key" -v value="$prefer" '
+        /^[[:space:]]*\[/ {
+            if (in_settings && !done) { print key "=" value; done = 1 }
+            in_settings = ($0 ~ /^[[:space:]]*\[Settings\][[:space:]]*$/)
+            if (in_settings) seen = 1
+        }
+        in_settings && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            if (!done) { print key "=" value; done = 1 }
+            next
+        }
+        { print }
+        END {
+            if (!done) {
+                if (!seen) print "[Settings]"
+                print key "=" value
+            }
+        }' "$ini" > "$tmp"
+else
+    printf '[Settings]\n%s=%s\n' "$key" "$prefer" > "$tmp"
+fi
+mv -f -- "$tmp" "$ini"
+trap - EXIT
+
+# Before the desktop session exists there is no bus; guestd applies the scheme again once X is up.
+bus="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
+if [ -S "$bus" ] && command -v dconf >/dev/null 2>&1; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" timeout 2 \
+        dconf write /org/gnome/desktop/interface/color-scheme "$scheme" >/dev/null 2>&1 || :
+fi

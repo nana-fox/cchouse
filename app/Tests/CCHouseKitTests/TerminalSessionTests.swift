@@ -367,13 +367,41 @@ final class TerminalSessionTests: XCTestCase {
         return s(u.ru_utime) + s(u.ru_stime)
     }
 
+    private func srgb(_ color: NSColor) -> RGB { RGB(color) }
+
     func testBackgroundMatchesTabChrome() {
         start()
-        let c = TerminalSession.background.usingColorSpace(.sRGB)!
-        XCTAssertEqual(Int((c.redComponent * 255).rounded()), 0x13)
-        XCTAssertEqual(Int((c.greenComponent * 255).rounded()), 0x16)
-        XCTAssertEqual(Int((c.blueComponent * 255).rounded()), 0x1D)
-        XCTAssertEqual(session.view.nativeBackgroundColor, TerminalSession.background)
+        XCTAssertEqual(session.palette, .dark, "a fresh view keeps the charcoal canvas until the tab applies a theme")
+        XCTAssertEqual(srgb(session.view.nativeBackgroundColor), RGB(0x13161D))
+        XCTAssertEqual(TerminalChrome(palette: session.palette).canvas, session.palette.background.color)
+    }
+
+    /// #288: one call recolors canvas, text, caret, selection and all 16 ANSI colors, in place.
+    func testApplyingAPaletteRecolorsTheLiveView() {
+        start()
+        let view = session.view
+        session.apply(.solarizedLight)
+        XCTAssertTrue(session.view === view, "recoloring keeps the view (and its scrollback)")
+        XCTAssertEqual(srgb(view.nativeBackgroundColor), RGB(0xFDF6E3))
+        XCTAssertEqual(srgb(view.nativeForegroundColor), RGB(0x586E75))
+        XCTAssertEqual(srgb(view.caretColor), RGB(0x073642))
+        XCTAssertEqual(srgb(view.selectedTextBackgroundColor), RGB(0xEEE8D5))
+        let ansi = TerminalSession.ansiColors(.solarizedLight)
+        XCTAssertEqual(ansi.count, 16, "SwiftTerm ignores a palette that is not exactly 16 colors")
+        XCTAssertEqual(ansi.map { RGB(red: UInt8($0.red >> 8), green: UInt8($0.green >> 8), blue: UInt8($0.blue >> 8)) },
+                       TerminalPalette.solarizedLight.ansi)
+        XCTAssertEqual(ansi[0].red, 0x0707, "8-bit channels widen to the full 16-bit range")
+    }
+
+    func testReapplyingTheSamePaletteLeavesTheViewAlone() {
+        start()
+        session.apply(.light)
+        let marker = NSColor.systemPink
+        session.view.nativeBackgroundColor = marker
+        session.apply(.light) // what every SwiftUI refresh does
+        XCTAssertEqual(session.view.nativeBackgroundColor, marker, "an unchanged palette must not repaint the terminal")
+        session.apply(.dark)
+        XCTAssertEqual(srgb(session.view.nativeBackgroundColor), RGB(0x13161D))
     }
     // MARK: #17 「登录」 while the main terminal is in use
 
@@ -479,11 +507,11 @@ final class TerminalSessionTests: XCTestCase {
         window.contentView = host
         defer { window.contentView = nil; window.close() }
         host.frame = bounds
-        try verifyLoginShot(name, host: host)
+        try verifyLoginShot(name, host: host, terminal: runtime.terminal)
     }
 
     /// Writes (CCH_UPDATE_SHOTS=1) or checks the L3 shot of a host already on screen.
-    private func verifyLoginShot(_ name: String, host: NSView) throws {
+    private func verifyLoginShot(_ name: String, host: NSView, terminal: TerminalSession) throws {
         let bounds = host.bounds
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
@@ -499,7 +527,7 @@ final class TerminalSessionTests: XCTestCase {
         canvas.size = captured.size
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
-        TerminalSession.background.setFill()
+        terminal.palette.background.nsColor.setFill()
         NSRect(origin: .zero, size: canvas.size).fill()
         captured.draw(in: NSRect(origin: .zero, size: canvas.size), from: .zero, operation: .sourceOver,
                       fraction: 1, respectFlipped: false, hints: nil)
@@ -565,7 +593,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(spin { window.firstResponder === rt.terminal.view })
         try assertLoginToast("请在终端输入 claude 登录；如有任务在运行，请先结束", model: model,
                              matrixRow: "点击「登录」，主会话已连接（空闲 shell 或正在执行任务）")
-        try verifyLoginShot("terminal-login-active", host: host)
+        try verifyLoginShot("terminal-login-active", host: host, terminal: rt.terminal)
 
         // Typing the retry by hand is what reaches the shell.
         rt.terminal.send(source: rt.terminal.view, data: ArraySlice("claude\r".utf8))

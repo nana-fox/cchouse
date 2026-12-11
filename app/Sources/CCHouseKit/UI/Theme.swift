@@ -80,11 +80,6 @@ enum Palette {
     static let workspaceControlShadow = Color(hex: 0x0F172A).opacity(0.10)
     static let imeShadow = Color(hex: 0x0F1D38).opacity(0.24)
 
-    @MainActor static let terminalCanvas = Color(nsColor: TerminalSession.background)
-    static let terminalToolbar = Color(hex: 0x191D26)
-    static let terminalInkNS = NSColor(srgbRed: 0xE5 / 255, green: 0xE7 / 255, blue: 0xEB / 255, alpha: 1)
-    static let terminalInk = Color(nsColor: terminalInkNS)
-    static let terminalInk2 = Color(hex: 0x9CA3AF)
     static let warn = Color(hex: 0xF59E0B)
     /// `--amber-dot`: host_direct (本机网络) status dot.
     static let amberDot = Color(hex: 0xF59E0B)
@@ -124,6 +119,39 @@ extension Color {
                            alpha: alpha)
         })
     }
+}
+
+extension RGB {
+    var nsColor: NSColor {
+        NSColor(srgbRed: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1)
+    }
+
+    var color: Color { Color(nsColor: nsColor) }
+
+    /// The sRGB value of `color` (a color well may hand back any color space).
+    init(_ color: NSColor) {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        func byte(_ v: CGFloat) -> UInt8 { UInt8((min(max(v, 0), 1) * 255).rounded()) }
+        self.init(red: byte(c.redComponent), green: byte(c.greenComponent), blue: byte(c.blueComponent))
+    }
+}
+
+extension NSAppearance {
+    var isDark: Bool { bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
+}
+
+/// The terminal tab's chrome (toolbar, stopped page, directory menu), drawn from the terminal palette
+/// so the canvas, toolbar and SwiftTerm view meet without a seam in every theme.
+struct TerminalChrome {
+    let palette: TerminalPalette
+
+    var canvas: Color { palette.background.color }
+    var toolbar: Color { palette.toolbar.color }
+    var ink: Color { palette.foreground.color }
+    var ink2: Color { palette.secondaryInk.color }
+    /// Hover fills, hairlines and the folder capsule: white on a dark canvas, black on a light one.
+    var overlay: Color { palette.isDark ? .white : .black }
+    var colorScheme: ColorScheme { palette.isDark ? .dark : .light }
 }
 
 struct StatusDot: View {
