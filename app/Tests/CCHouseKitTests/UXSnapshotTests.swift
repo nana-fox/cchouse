@@ -870,12 +870,26 @@ final class UXSnapshotTests: XCTestCase {
 
     /// Offscreen `cacheDisplay` drew a `strokeBorder` capsule's bounding-box edges as vertical lines beside
     /// the curve. The column at the capsule's left and right extremes stays background where the curve
-    /// has turned inward.
+    /// has turned inward: always for an explicit `hairlineBorder(Capsule())`, and for `.cc` on macOS 26+,
+    /// where it is a capsule. Older systems draw `.cc` as a rounded rectangle with straight sides, so there
+    /// the column just outside it stays background.
     func testCapsuleEdgesLeaveNoOffscreenLines() throws {
+        let capsule = Capsule().fill(Palette.cardSurface).hairlineBorder(Capsule(), Palette.hairline2)
+            .frame(width: 80, height: 26)
+        try assertEdgeColumns(capsule, name: "hairlineBorder(Capsule())", outside: 0)
+        if #available(macOS 26.0, *) {
+            try assertEdgeColumns(Button("恢复备份") {}.buttonStyle(.cc), name: ".cc", outside: 0)
+        } else {
+            try assertEdgeColumns(Button("恢复备份") {}.buttonStyle(.cc), name: ".cc", outside: 1)
+        }
+    }
+
+    /// Renders `view` padded on white and checks the columns `outside` pixels beyond its left and right
+    /// edges at 20 / 30 / 70 / 80 % of its height are background.
+    private func assertEdgeColumns<V: View>(_ view: V, name: String, outside: Int) throws {
         _ = NSApplication.shared
         let pad: CGFloat = 20
-        let view = Button("移除") {}.buttonStyle(.cc).padding(pad).background(Color.white)
-        let host = NSHostingView(rootView: view.environment(\.colorScheme, .light))
+        let host = NSHostingView(rootView: view.padding(pad).background(Color.white).environment(\.colorScheme, .light))
         host.appearance = NSAppearance(named: .aqua)
         let size = host.fittingSize
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
@@ -887,7 +901,8 @@ final class UXSnapshotTests: XCTestCase {
         settle(host, seconds: 0.2)
         let rep = try renderBitmap(host)
         let scale = CGFloat(rep.pixelsWide) / size.width
-        let left = Int((pad * scale).rounded()), right = Int(((size.width - pad) * scale).rounded()) - 1
+        let left = Int((pad * scale).rounded()) - outside
+        let right = Int(((size.width - pad) * scale).rounded()) - 1 + outside
         let top = pad * scale, height = (size.height - 2 * pad) * scale
         func gray(_ x: Int, _ y: Int) throws -> CGFloat {
             let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
@@ -897,7 +912,7 @@ final class UXSnapshotTests: XCTestCase {
         for fraction in [0.2, 0.3, 0.7, 0.8] {
             let y = Int((top + height * fraction).rounded())
             for x in [left, right] {
-                XCTAssertEqual(try gray(x, y), background, accuracy: 1.5 / 255, "edge column x=\(x) y=\(y) is not background")
+                XCTAssertEqual(try gray(x, y), background, accuracy: 1.5 / 255, "\(name): edge column x=\(x) y=\(y) is not background")
             }
         }
     }
