@@ -156,12 +156,21 @@ enum AccountBackupCoordinator {
         var restoreBrowserState: Bool
     }
 
+    enum ExportCleanupStep: String, Error {
+        case pauseBrowser = "暂停内置浏览器"
+        case detachShare = "卸载备份共享目录"
+        case resumeBrowser = "恢复内置浏览器"
+        case releaseDesktop = "解除桌面应用冻结"
+    }
+
     enum BackupError: Error, LocalizedError, Equatable, CustomStringConvertible {
         case passphraseTooShort
         case busy(String)
         case staleGuestService
         case desktopNotQuiescent
         case leaseInvalidated
+        case exportCleanupFailed(step: ExportCleanupStep, stopped: Bool)
+        case exportStopUnconfirmed
         case chromiumDowngrade(sourceMajor: Int, targetMajor: Int)
         case invalidAccountID
         case duplicateAccountID(AccountID)
@@ -182,6 +191,11 @@ enum AccountBackupCoordinator {
                 return "无法确认桌面应用已退出并暂停启动。请先退出桌面应用，或关机后导出备份。"
             case .leaseInvalidated:
                 return "内置浏览器暂停已超时或账号环境中途重启，导出已中止，未生成备份文件。"
+            case .exportCleanupFailed(let step, let stopped):
+                let outcome = stopped ? "账号环境已关机。" : "未能确认账号环境已关机，账号操作仍被锁定。"
+                return "无法确认已完成\(step.rawValue)，导出已中止。\(outcome)"
+            case .exportStopUnconfirmed:
+                return "未能确认临时账号环境已关机，导出已中止，账号操作仍被锁定。"
             case .chromiumDowngrade(let sourceMajor, let targetMajor):
                 return "当前运行环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），无法直接恢复浏览器登录态；可改选仅恢复 Claude 登录态与配置，或先更新运行环境。"
             case .invalidAccountID:
@@ -255,33 +269,43 @@ enum AccountBackupCoordinator {
             var bootStarted = false
             var shareAttached = false
             var desktopFreezeRequested = false
+            var permitMayBeReleased = true
             let sealedURL = destinationURL.deletingLastPathComponent()
                 .appendingPathComponent(".cch-backup-\(opID.uuidString).tmp")
 
-            @MainActor func cleanupResources() async {
-                if shareAttached {
-                    do { try await host.attachTransferShare(nil, readOnly: false) }
-                    catch { bootStarted = true } // Stop a live VM if detach cannot be confirmed.
-                    shareAttached = false
-                }
-                if let token = activeLeaseToken {
-                    activeLeaseToken = nil
-                    try? await host.chromiumResume(leaseToken: token)
-                }
-                if desktopFreezeRequested && !bootStarted {
-                    do { try await host.releaseDesktopForExport(owner: permit) }
-                    catch { bootStarted = true }
-                }
-                if bootStarted {
-                    await host.stopForBackup(owner: permit)
-                    bootStarted = false
-                }
+            defer {
                 if let dir = stagingDir {
                     try? FileManager.default.removeItem(at: dir)
-                    stagingDir = nil
                 }
                 try? FileManager.default.removeItem(at: sealedURL)
-                host.finishOperation(permit)
+                if permitMayBeReleased { host.finishOperation(permit) }
+            }
+
+            @MainActor func detachTransferShare() async throws {
+                guard shareAttached else { return }
+                do { try await host.attachTransferShare(nil, readOnly: false) }
+                catch { throw ExportCleanupStep.detachShare }
+                shareAttached = false
+            }
+
+            @MainActor func resumeBrowser() async throws {
+                guard let token = activeLeaseToken else { return }
+                do { try await host.chromiumResume(leaseToken: token) }
+                catch { throw ExportCleanupStep.resumeBrowser }
+                activeLeaseToken = nil
+            }
+
+            @MainActor func releaseDesktopFreeze() async throws {
+                guard desktopFreezeRequested else { return }
+                do { try await host.releaseDesktopForExport(owner: permit) }
+                catch { throw ExportCleanupStep.releaseDesktop }
+                desktopFreezeRequested = false
+            }
+
+            @MainActor func stopVM() async {
+                await host.stopForBackup(owner: permit)
+                permitMayBeReleased = host.vmState == .stopped
+                bootStarted = false
             }
 
             do {
@@ -338,7 +362,9 @@ enum AccountBackupCoordinator {
                 }
 
                 onProgress(.init(stage: .quiescingBrowser))
-                let lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs)
+                let lease: ChromiumPauseLease
+                do { lease = try await host.chromiumPause(ttlSecs: chromiumPauseTTLSecs) }
+                catch { throw ExportCleanupStep.pauseBrowser } // The guest may have paused without returning a lease.
                 activeLeaseToken = lease.token
 
                 try Task.checkCancellation()
@@ -357,12 +383,8 @@ enum AccountBackupCoordinator {
                     timeout: TimeInterval(guestCommandTimeoutSecs)
                 )
                 if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
-                do { try await host.attachTransferShare(nil, readOnly: false) }
-                catch {
-                    bootStarted = true // Release the export permit only after this VM has stopped.
-                    throw error
-                }
-                shareAttached = false
+                try Task.checkCancellation()
+                try await detachTransferShare()
 
                 switch exitCode {
                 case 0, LogicalStateScripts.nothingToKeep:
@@ -380,18 +402,12 @@ enum AccountBackupCoordinator {
                 try Task.checkCancellation()
 
                 onProgress(.init(stage: .resumingBrowser))
-                let tokenToResume = lease.token
-                activeLeaseToken = nil
-                do {
-                    try await host.chromiumResume(leaseToken: tokenToResume)
-                } catch {
-                    throw BackupError.leaseInvalidated
-                }
+                try await resumeBrowser()
 
                 if bootStarted {
                     onProgress(.init(stage: .stoppingTempVM))
-                    await host.stopForBackup(owner: permit)
-                    bootStarted = false
+                    await stopVM()
+                    guard permitMayBeReleased else { throw BackupError.exportStopUnconfirmed }
                 }
 
                 let claudeURL = usableRegularFile(createdStaging.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
@@ -450,13 +466,30 @@ enum AccountBackupCoordinator {
                 }
                 if !wasStopped { try await host.revalidateDesktopForExport(owner: permit) }
                 try Task.checkCancellation()
+                try await releaseDesktopFreeze()
+                try Task.checkCancellation()
                 guard rename(sealedURL.path, destinationURL.path) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-
-                await cleanupResources()
             } catch {
-                await cleanupResources()
+                do {
+                    // Once a guest acknowledgement is missing, keep admission closed and stop.
+                    if let failedStep = error as? ExportCleanupStep { throw failedStep }
+                    // Share settlement observes cancellation. Cleanup must be able to await its proof
+                    // even after the export task has been cancelled.
+                    try await Task { @MainActor in
+                        try await detachTransferShare()
+                        try await resumeBrowser()
+                        try await releaseDesktopFreeze()
+                    }.value
+                } catch let failedStep as ExportCleanupStep {
+                    await stopVM()
+                    throw BackupError.exportCleanupFailed(step: failedStep, stopped: permitMayBeReleased)
+                }
+                if bootStarted {
+                    await stopVM()
+                    guard permitMayBeReleased else { throw BackupError.exportStopUnconfirmed }
+                }
                 throw error
             }
         }
