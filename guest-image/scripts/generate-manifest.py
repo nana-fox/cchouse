@@ -190,6 +190,7 @@ def generate(args):
         "required_free_bytes": args.required_free_bytes,
         "mirrors": {
             "debian_cloud": [
+                mirror("https://mirrors.nju.edu.cn/debian-cdimage/cloud/trixie/"),
                 mirror("https://cloud.debian.org/images/cloud/trixie/", "laotzu.ftp.acc.umu.se"),
                 mirror("https://laotzu.ftp.acc.umu.se/images/cloud/trixie/"),
             ],

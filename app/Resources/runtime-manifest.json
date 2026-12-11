@@ -5,6 +5,12 @@
   "mirrors": {
     "debian_cloud": [
       {
+        "base_url": "https://mirrors.nju.edu.cn/debian-cdimage/cloud/trixie/",
+        "allowed_hosts": [
+          "mirrors.nju.edu.cn"
+        ]
+      },
+      {
         "base_url": "https://cloud.debian.org/images/cloud/trixie/",
         "allowed_hosts": [
           "cloud.debian.org",
