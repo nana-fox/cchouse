@@ -33,6 +33,8 @@ const FRAME_QUEUE: usize = 256;
 pub(crate) enum State {
     PausedDisconnected = 0,
     Connected = 1,
+    // Report the existing CCH_GATEWAY_FLUSH_FAILED status on the state callback as well.
+    FlushFailed = -3,
 }
 
 pub(crate) enum Change {
@@ -74,7 +76,6 @@ struct Gateway {
     health: Option<Health>,
     probes: JoinSet<ProbeResult>,
     limiter: &'static DialLimiter,
-    reset_failed: bool,
     udp_dns_slots: Arc<Semaphore>,
 }
 
@@ -135,7 +136,6 @@ async fn run_inner(
         health: None,
         probes: JoinSet::new(),
         limiter,
-        reset_failed: false,
         udp_dns_slots: Arc::new(Semaphore::new(MAX_DNS)),
     };
     let mut writer = tokio::spawn(output::write(link.sink, outgoing, read_generation));
@@ -178,18 +178,21 @@ impl Gateway {
                 biased;
                 command = commands.recv() => {
                     let Some(Command { change, done }) = command else {
+                        let previous = self.state;
                         self.revoke(None).await;
-                        state_changed(self.state);
+                        if previous != State::FlushFailed {
+                            state_changed(self.state);
+                        }
                         return Ok(());
                     };
-                    let had_connection = self.state == State::Connected;
+                    let previous = self.state;
                     let stopping = matches!(change, Change::Stop);
                     let proxy = match change {
                         Change::SetProxy(proxy) => Some(proxy),
                         Change::Pause | Change::Stop => None,
                     };
                     let delivered = self.revoke(proxy).await;
-                    if had_connection {
+                    if self.state != previous {
                         state_changed(self.state);
                     }
                     let _ = done.send(delivered);
@@ -278,6 +281,10 @@ impl Gateway {
     }
 
     async fn revoke(&mut self, proxy: Option<ProxyConfig>) -> bool {
+        // The old streams are already gone. This guest link can never be armed again.
+        if self.state == State::FlushFailed {
+            return false;
+        }
         self.state = State::PausedDisconnected;
         // Drop the pool owner, then join cancellation of every remaining pool
         // borrower. Both idle and in-flight DNS sockets are gone before ACK/RST.
@@ -288,9 +295,6 @@ impl Gateway {
         // Current-thread runtime: between changing the gate and aborting, no data task can run.
         self.core.lock().revoke(generation);
         tokio::join!(self.probes.shutdown(), self.tasks.shutdown());
-        if self.reset_failed {
-            return false;
-        }
         let delivered = timeout(RESET_FLUSH_TIMEOUT, async {
             loop {
                 let (blocked, _) = self.core.lock().egress();
@@ -306,9 +310,11 @@ impl Gateway {
         .await
         .unwrap_or(false);
         self.core.lock().reap();
-        // A failed reset leaves this guest link unusable for all future armings.
-        self.reset_failed = !delivered;
-        if delivered && let Some(proxy) = proxy {
+        if !delivered {
+            self.state = State::FlushFailed;
+            return false;
+        }
+        if let Some(proxy) = proxy {
             let upstream = Arc::new(Upstream {
                 proxy,
                 dns: dns::Pool::default(),
@@ -320,7 +326,7 @@ impl Gateway {
                 ProbeResult::Admission(Health::admit(&upstream.proxy, timing).await)
             });
         }
-        delivered
+        true
     }
 
     fn ingress(&mut self, frame: Frame) {

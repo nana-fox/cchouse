@@ -272,6 +272,98 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         runtime.gatewayStateChanged(.connected, epoch: epoch, instance: instance)
     }
 
+    func testFailedGatewayFlushDoesNotScheduleReconnect() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        let gateway = try Gateway { _ in }
+        runtime.attachGatewayForTesting(gateway)
+        try store.secrets.save(.init(exit: "socks5://192.0.2.1:1080"), for: runtime.id)
+
+        backpressureGateway(gateway)
+        XCTAssertEqual(pauseUntilFailure(gateway), .flushFailed)
+
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 4, instance: instance)
+        XCTAssertEqual(runtime.phase, .pausedDisconnected)
+        XCTAssertFalse(runtime.reconnecting)
+        XCTAssertEqual(runtime.retryCount, 0)
+        XCTAssertFalse(gate.acceptsTraffic)
+        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
+        runtime.reconnectNow()
+        XCTAssertEqual(runtime.retryCount, 0)
+        XCTAssertEqual(runtime.phase, .pausedDisconnected)
+        XCTAssertEqual(runtime.mode, .fixedNode)
+        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+    }
+
+    func testTerminalGatewayCallbackSurvivesHostOutageAndIsScopedToVM() throws {
+        let (runtime, gate, store, instance) = try fixture()
+        defer { runtime.teardown(error: nil); try? FileManager.default.removeItem(at: store.paths.root) }
+        let gateway = try runtime.makeGateway(for: instance)
+        runtime.attachGatewayForTesting(gateway)
+        let original = ProxySecret(exit: "socks5://192.0.2.1:1080")
+        var stored = runtime.config
+        stored.proxy = AccountStore.proxyBlock(id: runtime.id, node: try NodeURI.parse(original.exit).get(), secret: original)
+        try store.save(stored)
+        try store.secrets.save(original, for: runtime.id)
+        backpressureGateway(gateway)
+        runtime.hostNetworkInvalidated(offline)
+        XCTAssertEqual(pauseUntilFailure(gateway), .flushFailed)
+
+        let settled = expectation(description: "terminal callback passed through the gateway queue and main actor")
+        runtime.hostRevocation.gatewayQueue.async { DispatchQueue.main.async { settled.fulfill() } }
+        wait(for: [settled], timeout: 1)
+        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+        XCTAssertFalse(gate.acceptsTraffic)
+        XCTAssertTrue(runtime.pluginNetworkPaused)
+
+        let failedGeneration = gate.current
+        runtime.hostNetworkRestored(wifi)
+        runtime.hostNetworkRecovered()
+        runtime.reconnectNow()
+        XCTAssertEqual(gate.current, failedGeneration)
+        XCTAssertFalse(runtime.reconnecting)
+        XCTAssertEqual(runtime.retryCount, 0)
+
+        let replacementSecret = ProxySecret(exit: "socks5://192.0.2.2:1080")
+        try runtime.applyNewNode(secret: replacementSecret, node: try NodeURI.parse(replacementSecret.exit).get(), probe: nil)
+        XCTAssertEqual(try store.secrets.load(runtime.id), replacementSecret)
+        XCTAssertFalse(gate.acceptsTraffic)
+        XCTAssertEqual(runtime.lastError, AccountRuntime.gatewayFlushFailure)
+
+        runtime.teardown(error: nil)
+        let replacement = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: nil)
+        runtime.didStartMachine(for: replacement, scheduleDeadline: { _ in }, connectGuest: {})
+        runtime.recordGatewayFlushFailure(for: instance)
+        connect(runtime, gate, epoch: 4, instance: replacement)
+        XCTAssertEqual(runtime.phase, .online)
+        XCTAssertTrue(gate.acceptsTraffic)
+        XCTAssertNil(runtime.lastError)
+    }
+
+    private func backpressureGateway(_ gateway: Gateway) {
+        // The real Rust writer cannot deliver its flush barrier while the guest stops reading.
+        let fd = gateway.guestFD
+        var receiveBuffer: Int32 = 1024
+        XCTAssertEqual(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receiveBuffer,
+                                  socklen_t(MemoryLayout<Int32>.size)), 0)
+        let arp: [UInt8] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 2, 0x08, 0x06,
+            0, 1, 0x08, 0, 6, 4, 0, 1, 2, 0, 0, 0, 0, 2, 10, 98, 0, 2,
+            0, 0, 0, 0, 0, 0, 10, 98, 0, 1
+        ]
+        for _ in 0..<128 {
+            XCTAssertEqual(arp.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }, arp.count)
+        }
+    }
+
+    private func pauseUntilFailure(_ gateway: Gateway) -> Gateway.Failure? {
+        let deadline = ContinuousClock.now + .seconds(1)
+        var failure: Gateway.Failure?
+        repeat { failure = gateway.pause() } while failure == nil && ContinuousClock.now < deadline
+        return failure
+    }
+
     /// The production wiring (AppModel): revoke on the watcher queue, reconcile on the main actor.
     private func watcher(_ runtime: AccountRuntime, debounce: TimeInterval = 2,
                          recover: @escaping @MainActor () -> Void = {}) -> HostNetworkWatcher {

@@ -1320,32 +1320,71 @@ async fn cold_backup_has_its_own_budget_and_recovers_a_slow_single_flow() {
 #[tokio::test]
 async fn failed_rst_flush_keeps_later_arming_closed() {
     let (hold, blocked) = watch::channel(false);
-    let proxy = Proxy::start().await;
+    let mut proxy = Proxy::start().await;
     let mut h = Harness::with_sink(Some(fixture_timing()), Some(blocked), &TEST_DIALS).await;
     h.configure(proxy.endpoint).await;
     h.state(State::Connected).await;
     let session = active(&h, 42217).await;
     hold.send_replace(true);
+    let began = Instant::now();
     let switched = h.submit(Change::SetProxy(ProxyConfig {
         endpoint: proxy.endpoint,
         auth: None,
     }));
     assert!(!timeout(SECOND, switched).await.unwrap().unwrap());
-    h.state(State::PausedDisconnected).await;
+    h.state(State::FlushFailed).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::Closed(BUSINESS))
+        .await;
+    assert!(began.elapsed() < SECOND);
     hold.send_replace(false);
     resets(&h, &[&session], None).await;
+    let mut replacement = Proxy::start().await;
     let retried = h.submit(Change::SetProxy(ProxyConfig {
-        endpoint: proxy.endpoint,
+        endpoint: replacement.endpoint,
         auth: None,
     }));
     assert!(!timeout(SECOND, retried).await.unwrap().unwrap());
+    assert!(
+        !timeout(SECOND, h.submit(Change::Pause))
+            .await
+            .unwrap()
+            .unwrap()
+    );
     h.refuses(42218).await;
+    assert!(
+        timeout(Duration::from_millis(200), replacement.events.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        h.states.try_recv().is_err(),
+        "terminal state must not be re-announced"
+    );
     assert!(
         !timeout(SECOND, h.submit(Change::Stop))
             .await
             .unwrap()
             .unwrap()
     );
+    h.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_admission_flush_reports_terminal_state_while_already_paused() {
+    let (hold, blocked) = watch::channel(false);
+    let mut proxy = Proxy::start().await;
+    proxy.health.blackhole.store(true, Ordering::SeqCst);
+    let mut h = Harness::with_sink(Some(fixture_timing()), Some(blocked), &TEST_DIALS).await;
+    h.configure(proxy.endpoint).await;
+    proxy
+        .expect(|event| *event == ProxyEvent::Connected(DNS))
+        .await;
+
+    hold.send_replace(true);
+    h.send(&arp(ArpOperation::Request, GUEST_IP, GW_IP)).await;
+    h.state(State::FlushFailed).await;
+    assert!(!h.submit(Change::Stop).await.unwrap());
     h.task.await.unwrap().unwrap();
 }
 
