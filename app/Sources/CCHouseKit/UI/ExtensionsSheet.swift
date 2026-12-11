@@ -215,7 +215,7 @@ final class ExtensionsCatalog: ObservableObject {
     }
 }
 
-/// 「扩展」 (docs/ux/README.md §11.2): one grouped list with 完成 as the only primary.
+/// 「扩展」 (docs/ux/README.md §11.2): one list with conditional groups and 完成 as the only primary.
 struct ExtensionsSheet: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var catalog: ExtensionsCatalog
@@ -258,14 +258,23 @@ struct ExtensionsSheet: View {
                            updateVersions: catalog.updateVersions, updating: catalog.updating)
     }
 
+    private var applicationSpec: ExtensionsSheetSpec? {
+        if let applicationPreview {
+            return applicationPreview.showsApplications() ? applicationPreview : nil
+        }
+        return preview == nil ? applications.visibleSpec : nil
+    }
+
     var body: some View {
+        let applicationSpec = self.applicationSpec
         CCSheet(ExtensionsSheetSpec.title, bodySpacing: 12, onClose: { model.sheet = nil }) {
             VStack(alignment: .leading, spacing: 0) {
-                group("应用", note: DesktopAppUX.downloadNote,
-                      spec: applicationPreview ?? (preview == nil ? applications.spec : .derive(listing: .loaded([]), library: [])),
-                      notice: applicationPreview == nil && preview == nil ? applications.notice : nil, application: true)
-                Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
-                group("服务", note: ExtensionsSheetSpec.note, spec: spec,
+                if let applicationSpec {
+                    group("应用", note: DesktopAppUX.downloadNote, spec: applicationSpec,
+                          notice: applicationPreview == nil ? applications.notice : nil, application: true)
+                    Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+                }
+                group(applicationSpec == nil ? nil : "服务", note: ExtensionsSheetSpec.note, spec: spec,
                       notice: preview == nil ? catalog.notice : nil, application: false)
             }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.controlSurface))
@@ -297,12 +306,14 @@ struct ExtensionsSheet: View {
         }
     }
 
-    private func group(_ title: String, note: String, spec: ExtensionsSheetSpec,
+    private func group(_ title: String?, note: String, spec: ExtensionsSheetSpec,
                        notice: String?, application: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
-                    .accessibilityAddTraits(.isHeader)
+                if let title {
+                    Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 Text(note)
                     .font(.system(size: 12)).foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -318,7 +329,7 @@ struct ExtensionsSheet: View {
                             Button(ExtensionsSheetSpec.retry) {
                                 if application { applications.retry() } else { catalog.retry() }
                             }.buttonStyle(.ccLink)
-                            .accessibilityLabel("重试读取\(title)列表")
+                            .accessibilityLabel("重试读取\(title ?? ExtensionsSheetSpec.title)列表")
                         }
                     }
                 }

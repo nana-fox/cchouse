@@ -1710,6 +1710,21 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertNil(pasteboard.string(forType: .string))
     }
 
+    func testExtensionsSheetOmitsUnavailableDesktopAppsWithoutLocalRecords() throws {
+        let (model, root) = try makeModel(readyBase: true)
+        defer { dispose(model, root) }
+        func height(_ listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]? = []) -> CGFloat {
+            let applications = DesktopExtensionsCatalog.spec(listing: listing, library: library)
+            return fitting(ExtensionsSheet(catalog: model.extensionsCatalog, preview: Self.extensionsSheetFixture,
+                                           applicationPreview: applications), model: model).height
+        }
+
+        let empty = height(.loaded([]))
+        XCTAssertEqual(height(.loading), empty, accuracy: 0.5, "Desktop loading leaves the service-only list unchanged")
+        XCTAssertEqual(height(.failed("无法连接")), empty, accuracy: 0.5, "Desktop failure leaves the service-only list unchanged")
+        XCTAssertGreaterThan(height(.loading, library: nil), empty, "An unreadable desktop library keeps a visible group")
+    }
+
     /// 扩展 (docs/ux/README.md §11.2): the sheet reachable with 0 accounts.
     func testRenderExtensionsSheetShots() throws {
         let (empty, emptyRoot) = try makeModel(readyBase: true)
@@ -1751,11 +1766,15 @@ final class UXSnapshotTests: XCTestCase {
                      ExtensionsSheet(catalog: empty.extensionsCatalog, preview: updating), model: empty, dark: dark)
         }
         let failed = ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: ExtensionsCatalog.installedItems(installedLibrary))
-        try shot("extensions-sheet-failed", ExtensionsSheet(catalog: empty.extensionsCatalog, preview: failed), model: empty)
+        let failedApps = DesktopExtensionsCatalog.spec(listing: .failed("无法连接"), library: [])
+        try shot("extensions-sheet-failed",
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: failed, applicationPreview: failedApps), model: empty)
         try shot("extensions-sheet-unreadable",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: nil)), model: empty)
+        let loadingApps = DesktopExtensionsCatalog.spec(listing: .loading, library: [])
         try shot("extensions-sheet-loading",
-                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: [])), model: empty)
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: []),
+                                 applicationPreview: loadingApps), model: empty)
     }
 
     private func installSampleIcon(for entry: PluginLibrary.Entry, in paths: CCHPaths) throws -> URL {

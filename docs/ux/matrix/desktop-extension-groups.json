@@ -10,6 +10,8 @@
       }
     ],
     "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
     "id" : "service-failed",
     "service" : [
 
@@ -29,7 +31,9 @@
     ],
     "applicationRetry" : true,
     "applicationStatus" : "无法连接",
-    "id" : "application-failed",
+    "applicationStatusIsError" : true,
+    "applicationVisible" : true,
+    "id" : "apps-failed-cached",
     "service" : [
       {
         "action" : "安装",
@@ -52,6 +56,8 @@
       }
     ],
     "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
     "id" : "service-loading",
     "service" : [
 
@@ -71,6 +77,8 @@
     ],
     "applicationRetry" : false,
     "applicationStatus" : "正在读取扩展列表…",
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
     "id" : "application-loading",
     "service" : [
       {
@@ -94,7 +102,192 @@
       }
     ],
     "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
     "id" : "both-loaded",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : false,
+    "id" : "apps-empty-none-installed",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : false,
+    "id" : "apps-failed-none-installed",
+    "service" : [
+
+    ],
+    "serviceRetry" : true,
+    "serviceStatus" : "无法连接"
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : false,
+    "id" : "apps-loading-none-installed",
+    "service" : [
+
+    ],
+    "serviceRetry" : false,
+    "serviceStatus" : "正在读取扩展列表…"
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatus" : "应用库无法读取",
+    "applicationStatusIsError" : true,
+    "applicationVisible" : true,
+    "id" : "apps-unreadable",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-listed",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "移除",
+        "actionEnabled" : true,
+        "badge" : "已下架",
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-delisted",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "正在移除…",
+        "actionEnabled" : false,
+        "badge" : "已下架",
+        "detail" : "版本 1.0.0",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-removing",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatus" : "正在读取扩展列表…",
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-installing",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-notice",
     "service" : [
       {
         "action" : "安装",

@@ -1133,9 +1133,11 @@ final class UXMatrixTests: XCTestCase {
     @MainActor func testDesktopExtensionGroupsMatrix() throws {
         struct Row: Encodable {
             let id: String
+            let applicationVisible: Bool
             let application: [ExtensionsSheetSpec.Row]
             let service: [ExtensionsSheetSpec.Row]
             let applicationStatus: String?
+            let applicationStatusIsError: Bool
             let serviceStatus: String?
             let applicationRetry: Bool
             let serviceRetry: Bool
@@ -1146,10 +1148,21 @@ final class UXMatrixTests: XCTestCase {
                                                    version: "0.1.0", description: nil, installable: true)
         let cached = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
                                                        description: nil, local: false, removing: false)
+        let removing = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
+                                                         description: nil, local: false, removing: true)
         typealias Listing = ExtensionsSheetSpec.Listing
+        let download = DesktopArtifactStore.DownloadProgress(receivedBytes: 47_200_000, totalBytes: 121_000_000)
+        let available = ExtensionsSheetSpec.derive(listing: .loaded([service]), library: [])
+        func row(_ id: String, _ a: ExtensionsSheetSpec, _ s: ExtensionsSheetSpec,
+                 installing: Bool = false, notice: String? = nil) -> Row {
+            let visible = a.showsApplications(installing: installing, notice: notice)
+            return Row(id: id, applicationVisible: visible, application: visible ? a.rows : [], service: s.rows,
+                       applicationStatus: visible ? a.status : nil, applicationStatusIsError: visible && a.statusIsError,
+                       serviceStatus: s.status, applicationRetry: visible && a.retry, serviceRetry: s.retry)
+        }
         let cases: [(String, Listing, Listing)] = [
             ("service-failed", .loaded([app]), .failed("无法连接")),
-            ("application-failed", .failed("无法连接"), .loaded([service])),
+            ("apps-failed-cached", .failed("无法连接"), .loaded([service])),
             ("service-loading", .loaded([app]), .loading),
             ("application-loading", .loading, .loaded([service])),
             ("both-loaded", .loaded([app]), .loaded([service]))
@@ -1158,18 +1171,44 @@ final class UXMatrixTests: XCTestCase {
             let a = DesktopExtensionsCatalog.spec(listing: applications, library: [cached])
             let s = ExtensionsSheetSpec.derive(listing: services, library: [])
             XCTAssertEqual(a.rows.first?.action, .remove, id)
-            XCTAssertEqual(a.retry, id == "application-failed", id)
             XCTAssertEqual(s.retry, id == "service-failed", id)
-            return Row(id: id, application: a.rows, service: s.rows, applicationStatus: a.status,
-                       serviceStatus: s.status, applicationRetry: a.retry, serviceRetry: s.retry)
+            return row(id, a, s)
+        } + [
+            row("apps-empty-none-installed", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available),
+            row("apps-failed-none-installed", DesktopExtensionsCatalog.spec(listing: .failed("无法连接"), library: []),
+                ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: [])),
+            row("apps-loading-none-installed", DesktopExtensionsCatalog.spec(listing: .loading, library: []),
+                ExtensionsSheetSpec.derive(listing: .loading, library: [])),
+            row("apps-unreadable", DesktopExtensionsCatalog.spec(listing: .loading, library: nil), available),
+            row("apps-listed", DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: []), available),
+            row("apps-delisted", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [cached]), available),
+            row("apps-removing", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [removing]), available),
+            row("apps-installing", DesktopExtensionsCatalog.spec(listing: .loading, library: [], progress: download),
+                available, installing: true),
+            row("apps-notice", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available,
+                notice: "应用列表已更新")
+        ]
+        let hidden = ["apps-empty-none-installed", "apps-failed-none-installed", "apps-loading-none-installed"]
+        for row in rows {
+            XCTAssertEqual(row.applicationVisible, !hidden.contains(row.id), row.id)
+            XCTAssertEqual(row.applicationRetry, row.id == "apps-failed-cached", row.id)
+            XCTAssertEqual(row.applicationStatusIsError, ["apps-failed-cached", "apps-unreadable"].contains(row.id), row.id)
+            if hidden.contains(row.id) { XCTAssertNil(row.applicationStatus, row.id) }
         }
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        XCTAssertEqual(byID["apps-failed-none-installed"]?.serviceRetry, true)
+        XCTAssertEqual(byID["apps-failed-cached"]?.applicationStatus, "无法连接")
+        XCTAssertEqual(byID["apps-unreadable"]?.applicationStatus, "应用库无法读取")
+        XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
+        XCTAssertEqual(byID["apps-delisted"]?.application.first?.badge, ExtensionsSheetSpec.delisted)
+        XCTAssertEqual(byID["apps-removing"]?.application.first?.action, .removing)
         let progress = DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
-                                                     progress: .init(receivedBytes: 47_200_000, totalBytes: 121_000_000))
+                                                     progress: download)
         XCTAssertEqual(progress.rows.first?.action, .installing("47.2 / 121.0 MB"))
-        XCTAssertTrue(DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: nil).libraryUnreadable)
         try assertSheetMatrix("desktop-extension-groups", title: "扩展 · 应用与服务", rows: rows,
-                              headers: ["条件", "应用行", "应用状态", "应用重试", "服务行", "服务状态", "服务重试"]) { row in
-            [row.id, row.application.map(\.name).joined(separator: "、"), row.applicationStatus ?? "—", bit(row.applicationRetry),
+                              headers: ["条件", "应用组显示", "应用行", "应用状态", "应用红字", "应用重试", "服务行", "服务状态", "服务重试"]) { row in
+            [row.id, bit(row.applicationVisible), row.application.map(\.name).joined(separator: "、"),
+             row.applicationStatus ?? "—", bit(row.applicationStatusIsError), bit(row.applicationRetry),
              row.service.map(\.name).joined(separator: "、"), row.serviceStatus ?? "—", bit(row.serviceRetry)]
         }
     }
