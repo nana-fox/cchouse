@@ -860,6 +860,67 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(theme.contains("static var ccLink: CCLinkButtonStyle"))
     }
 
+    /// §5: a sheet's body and footer share one `.ccPrimary`; row actions in 偏好设置 are `.cc`.
+    func testSourceLintPreferencesSinglePrimary() throws {
+        let preferences = try source("UI/PreferencesSheet.swift")
+        XCTAssertEqual(preferences.components(separatedBy: ".ccPrimary").count - 1, 1, "偏好设置 keeps only 完成 as .ccPrimary")
+        let theme = try source("UI/Theme.swift")
+        XCTAssertTrue(theme.contains("static var ccLinkQuiet: CCLinkButtonStyle"), "neutral inline link for quiet actions")
+    }
+
+    /// Offscreen `cacheDisplay` drew a `strokeBorder` capsule's bounding-box edges as vertical lines beside
+    /// the curve. The column at the capsule's left and right extremes stays background where the curve
+    /// has turned inward.
+    func testCapsuleEdgesLeaveNoOffscreenLines() throws {
+        _ = NSApplication.shared
+        let pad: CGFloat = 20
+        let view = Button("移除") {}.buttonStyle(.cc).padding(pad).background(Color.white)
+        let host = NSHostingView(rootView: view.environment(\.colorScheme, .light))
+        host.appearance = NSAppearance(named: .aqua)
+        let size = host.fittingSize
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        host.frame = CGRect(origin: .zero, size: size)
+        settle(host, seconds: 0.2)
+        let rep = try renderBitmap(host)
+        let scale = CGFloat(rep.pixelsWide) / size.width
+        let left = Int((pad * scale).rounded()), right = Int(((size.width - pad) * scale).rounded()) - 1
+        let top = pad * scale, height = (size.height - 2 * pad) * scale
+        func gray(_ x: Int, _ y: Int) throws -> CGFloat {
+            let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+            return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+        }
+        let background = try gray(2, 2)
+        for fraction in [0.2, 0.3, 0.7, 0.8] {
+            let y = Int((top + height * fraction).rounded())
+            for x in [left, right] {
+                XCTAssertEqual(try gray(x, y), background, accuracy: 1.5 / 255, "edge column x=\(x) y=\(y) is not background")
+            }
+        }
+    }
+
+    /// 偏好设置 in its tallest states still fits the sheet limit.
+    func testPreferencesFitSheetLimit() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)
+        defer { dispose(model, root) }
+        let states: [(String, CLIInstaller.Status, UpdateChecker.State?)] = [
+            ("cli-hint", .installed(CLIInstaller.userLink), nil),
+            ("not-installed", .notInstalled, nil),
+            ("stale", .stale(CLIInstaller.userLink), .available(version: "9.9.9", page: UpdateChecker.releasesPageURL)),
+            ("rate-limited", .notInstalled, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60)),
+        ]
+        for (name, cli, update) in states {
+            let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache, previewUpdate: update,
+                                         previewCLIStatus: cli, previewUsage: Self.usageFixture)
+            let size = fitting(sheet, model: model)
+            XCTAssertEqual(size.width, 456, accuracy: 0.5, name)
+            XCTAssertLessThanOrEqual(size.height, Self.sheetLimit, "\(name): \(size.height)pt")
+        }
+    }
+
     /// 2. Every sheet is a CCSheet; no Spacer / fixedSize stretching or pinning its height.
     func testSourceLintSheetsUseCCSheet() throws {
         var sheets: [String] = []

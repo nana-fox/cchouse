@@ -268,17 +268,15 @@ struct ExtensionsSheet: View {
     var body: some View {
         let applicationSpec = self.applicationSpec
         CCSheet(ExtensionsSheetSpec.title, bodySpacing: 12, onClose: { model.sheet = nil }) {
-            VStack(alignment: .leading, spacing: 0) {
+            CCGroupBox {
                 if let applicationSpec {
                     group("应用", note: DesktopAppUX.downloadNote, spec: applicationSpec,
                           notice: applicationPreview == nil ? applications.notice : nil, application: true)
-                    Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+                    CCGroupDivider()
                 }
                 group(applicationSpec == nil ? nil : "服务", note: ExtensionsSheetSpec.note, spec: spec,
                       notice: preview == nil ? catalog.notice : nil, application: false)
             }
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.controlSurface))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
         } footer: {
             Spacer()
             Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
@@ -340,7 +338,7 @@ struct ExtensionsSheet: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
             ForEach(spec.rows, id: \.id) { row in
-                Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+                CCGroupDivider()
                 ExtensionsSheetRow(row: row, showsPluginIcon: !application, install: {
                     if application { applications.install() } else { catalog.install(row.id) }
                 }, remove: { confirmation = .remove(row, application: application) }, update: {
@@ -394,7 +392,7 @@ private struct ExtensionsSheetRow: View {
             Button("移除", action: remove).buttonStyle(.cc)
         case .update:
             HStack(spacing: 8) {
-                if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLink) }
+                if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLinkQuiet) }
                 Button(row.actionTitle, action: update).buttonStyle(.cc)
             }
         case .updateRequired:

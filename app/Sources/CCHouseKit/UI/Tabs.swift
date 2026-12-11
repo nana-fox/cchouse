@@ -136,7 +136,7 @@ struct Card<Content: View, Actions: View>: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Palette.cardSurface)
         )
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
+        .hairlineBorder(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

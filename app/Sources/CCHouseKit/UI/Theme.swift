@@ -149,7 +149,6 @@ struct CCButtonStyle: ButtonStyle {
 
 private struct CCButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorScheme) private var colorScheme
     @State private var hovered = false
     let configuration: ButtonStyle.Configuration
     let kind: CCButtonStyle.Kind
@@ -167,7 +166,7 @@ private struct CCButtonBody: View {
         case .normal:
             bg = pressed || activeHover ? Palette.controlSurface : Palette.cardSurface
             fg = Palette.ink
-            shadowColor = colorScheme == .light ? Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(isEnabled ? 0.05 : 0) : .clear
+            shadowColor = .clear
         case .primary:
             bg = pressed ? Palette.accent.opacity(0.82) : (activeHover ? Palette.accentHover : Palette.accent)
             fg = .white
@@ -188,12 +187,9 @@ private struct CCButtonBody: View {
                     .background(
                         Capsule()
                             .fill(bg)
-                            .shadow(color: shadowColor, radius: kind == .normal ? 0.5 : 1.5, x: 0, y: 0.5)
+                            .shadow(color: shadowColor, radius: 1.5, x: 0, y: 0.5)
                     )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(kind == .normal ? Palette.hairline2 : Color.white.opacity(0.14), lineWidth: 0.5)
-                    )
+                    .hairlineBorder(Capsule(), kind == .normal ? Palette.hairline2 : Color.white.opacity(0.14))
                     .contentShape(Capsule())
             } else {
                 label
@@ -201,12 +197,10 @@ private struct CCButtonBody: View {
                     .background(
                         RoundedRectangle(cornerRadius: radius, style: .continuous)
                             .fill(bg)
-                            .shadow(color: shadowColor, radius: kind == .normal ? 0.5 : 1.5, x: 0, y: 0.5)
+                            .shadow(color: shadowColor, radius: 1.5, x: 0, y: 0.5)
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10), lineWidth: 0.5)
-                    )
+                    .hairlineBorder(RoundedRectangle(cornerRadius: radius, style: .continuous),
+                                    kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10))
                     .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             }
         }
@@ -380,6 +374,8 @@ extension ButtonStyle where Self == CCButtonStyle {
 
 extension ButtonStyle where Self == CCLinkButtonStyle {
     static var ccLink: CCLinkButtonStyle { CCLinkButtonStyle() }
+    /// Neutral gray link for quiet, rarely needed actions (e.g. 移除 beside 更新).
+    static var ccLinkQuiet: CCLinkButtonStyle { CCLinkButtonStyle(tint: Palette.ink2) }
 }
 
 /// `.note-box` (red / amber / neutral) with the design's leading icon (warn for amber, lock for neutral).
@@ -416,7 +412,27 @@ struct NoteBox: View {
         .foregroundStyle(c.fg)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(c.bg))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(c.border, lineWidth: 0.5))
+        .hairlineBorder(RoundedRectangle(cornerRadius: 8, style: .continuous), c.border)
+    }
+}
+
+/// An inside hairline drawn as an even-odd filled ring. Offscreen `cacheDisplay` renders `strokeBorder`
+/// with stray vertical lines along the shape's bounding box; a filled ring draws cleanly everywhere.
+struct HairlineRing<S: InsettableShape>: Shape {
+    var shape: S
+    var width: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = shape.path(in: rect)
+        path.addPath(shape.inset(by: width).path(in: rect))
+        return path
+    }
+}
+
+extension View {
+    /// The shared 0.5pt border (docs/ux/README.md §5): use instead of `.overlay(shape.strokeBorder(...))`.
+    func hairlineBorder<S: InsettableShape>(_ shape: S, _ color: Color = Palette.hairline, width: CGFloat = 0.5) -> some View {
+        overlay(HairlineRing(shape: shape, width: width).fill(color, style: FillStyle(eoFill: true)).allowsHitTesting(false))
     }
 }
 

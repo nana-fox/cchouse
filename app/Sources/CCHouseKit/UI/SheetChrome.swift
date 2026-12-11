@@ -246,6 +246,48 @@ struct SheetWindowSizer: NSViewRepresentable {
     }
 }
 
+/// Settings-style grouped list (docs/ux/README.md §6): rows on one soft surface, separated by
+/// `CCGroupDivider`, with a hairline edge.
+struct CCGroupBox<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.controlSurface))
+            .hairlineBorder(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+/// Hairline between two rows of a `CCGroupBox`, inset from the leading edge.
+struct CCGroupDivider: View {
+    var body: some View {
+        Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 12)
+    }
+}
+
+/// One `CCGroupBox` row: 13pt title, optional 12pt `ink3` subtitle, trailing control.
+struct CCSettingsRow<Trailing: View>: View {
+    var title: String
+    var subtitle: String? = nil
+    var mono = false
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                if let subtitle {
+                    Text(subtitle).font(.system(size: 12, design: mono ? .monospaced : .default)).foregroundStyle(Palette.ink3)
+                }
+            }
+            Spacer(minLength: 12)
+            trailing
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+}
+
 /// Labelled form row: 12pt label (with an optional trailing link) above the control.
 struct CCFormField<Control: View, Trailing: View>: View {
     let label: String
@@ -343,11 +385,9 @@ struct CCTextField: View {
                     .fill(Palette.cardSurface)
                     .shadow(color: isFocused ? Palette.accent.opacity(0.14) : .clear, radius: 4)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isFocused ? Palette.accent.opacity(0.85) : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
-                                  lineWidth: isFocused ? 1.5 : 0.5)
-            )
+            .hairlineBorder(RoundedRectangle(cornerRadius: 10, style: .continuous),
+                            isFocused ? Palette.accent.opacity(0.85) : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
+                            width: isFocused ? 1.5 : 0.5)
             .animation(.easeOut(duration: 0.12), value: isFocused)
             if let error {
                 Text(error).font(.system(size: 12)).foregroundStyle(Palette.red)
@@ -426,14 +466,13 @@ struct CCSegmented<Value: Hashable>: View {
                                     Capsule()
                                         .fill(Palette.cardSurface)
                                         .shadow(color: Palette.hairline, radius: 1.5, x: 0, y: 1)
-                                        .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 0.5))
+                                        .hairlineBorder(Capsule())
                                         .matchedGeometryEffect(id: "segment", in: ns)
                                 } else {
                                     RoundedRectangle(cornerRadius: radius, style: .continuous)
                                         .fill(Palette.cardSurface)
                                         .shadow(color: Palette.hairline, radius: 1.25, x: 0, y: 1)
-                                        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                            .strokeBorder(Palette.hairline, lineWidth: 0.5))
+                                        .hairlineBorder(RoundedRectangle(cornerRadius: radius, style: .continuous))
                                         .matchedGeometryEffect(id: "segment", in: ns)
                                 }
                             }
