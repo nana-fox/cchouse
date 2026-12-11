@@ -113,13 +113,15 @@ final class AppModel: ObservableObject {
             if case .replaceNode(let rt)? = sheet, !lifecycleAllowed(rt) { sheet = nil }
         }
     }
-    var canOpenExtensions: Bool {
-        ExtensionsEntrySpec.isEnabled(sheetOpen: sheet != nil || dialog != nil)
-    }
+    /// A global command must never replace an open sheet or interrupt a dialog.
+    var canPresentGlobalSheet: Bool { sheet == nil && dialog == nil }
+    var canOpenExtensions: Bool { canPresentGlobalSheet }
 
-    func showExtensions() {
-        guard canOpenExtensions else { return }
-        sheet = .extensions
+    @discardableResult
+    func presentGlobalSheet(_ destination: Sheet) -> Bool {
+        guard canPresentGlobalSheet else { return false }
+        sheet = destination
+        return true
     }
     @Published var global: GlobalState
     @Published private(set) var baseInfo: BaseManifest?
@@ -1221,6 +1223,7 @@ final class AppModel: ObservableObject {
     // MARK: diagnostics
 
     func exportDiagnostics() {
+        guard canPresentGlobalSheet else { return }
         let states = runtimes.map { rt in
             DiagnosticsExporter.AccountState(config: rt.config, vmState: "\(rt.vmState)", netConnected: rt.netConnected,
                                              lastError: rt.lastError, claudeLoggedIn: rt.claude?.loggedIn, claudePlan: rt.claude?.plan)
@@ -1490,19 +1493,27 @@ final class AppModel: ObservableObject {
             guard let self, self.oauthPending == rt.id else { t.invalidate(); return }
             guard Date().timeIntervalSince(started) < 600 else {
                 t.invalidate()
+                self.oauthTimer = nil
                 self.oauthPending = nil
                 self.showToast("\(rt.config.displayName) 的登录等待已超时，可在终端重新运行 claude 登录")
                 return
             }
             rt.guest.send(.claudeStatus) { r in
-                guard case .success(let body) = r, ClaudeStatus(body: body).loggedIn, self.oauthPending == rt.id else { return }
-                t.invalidate()
-                rt.refreshClaudeStatus()
-                self.oauthPending = nil
-                self.setTab(.terminal, byUser: false)
-                self.showToast("\(rt.config.displayName) 已登录")
+                guard self.oauthTimer === t, case .success(let body) = r, ClaudeStatus(body: body).loggedIn else { return }
+                self.finishOAuth(rt)
             }
         }
+    }
+
+    func finishOAuth(_ rt: AccountRuntime) {
+        guard oauthPending == rt.id else { return }
+        oauthTimer?.invalidate()
+        oauthTimer = nil
+        oauthPending = nil
+        guard runtime(rt.id) === rt else { return }
+        if selectedID == rt.id { setTab(.terminal, byUser: false) }
+        rt.refreshClaudeStatus()
+        showToast("\(rt.config.displayName) 已登录")
     }
 
     /// 「在终端中登录」 starts `claude` in a new terminal. An existing or connecting terminal

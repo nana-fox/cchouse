@@ -19,6 +19,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var appKitQuitPending = false
     private var signals: TerminationSignals?
     private var quitHUD: NSPanel?
+    private let exportDiagnosticsAction: (AppModel) -> Void
 
     /// `cch` started the app in the background (`open -g --env CCH_LAUNCHED_BY_CLI=1`): it must not take
     /// focus from the user's terminal. The window appears on Dock click / menu bar / OAuth as usual.
@@ -64,8 +65,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     nonisolated static func statusTitle(_ text: String, dev: Bool) -> String { dev ? "DEV " + text : text }
 
     public override init() {
+        exportDiagnosticsAction = { $0.exportDiagnostics() }
         super.init()
         AppDelegate.shared = self
+    }
+
+    init(model: AppModel, exportDiagnosticsAction: @escaping (AppModel) -> Void) {
+        self.model = model
+        self.exportDiagnosticsAction = exportDiagnosticsAction
+        super.init()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -384,13 +392,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     @objc private func about() { NSApp.activate(ignoringOtherApps: true); NSApp.orderFrontStandardAboutPanel(nil) }
     /// User-initiated only: opens 偏好设置 and asks GitHub once.
-    @objc private func checkUpdates() { showMainWindow(); model.sheet = .preferences; model.maintenance.checkForUpdates() }
-    @objc private func exportDiagnostics() { showMainWindow(); model.exportDiagnostics() }
-    @objc private func preferences() { showMainWindow(); model.sheet = .preferences }
-    @objc private func extensions() {
-        guard model.canOpenExtensions else { return }
+    @objc private func checkUpdates() {
+        guard let model, model.presentGlobalSheet(.preferences) else { return }
         showMainWindow()
-        model.showExtensions()
+        model.maintenance.checkForUpdates()
+    }
+    @objc private func exportDiagnostics() {
+        guard let model, model.canPresentGlobalSheet else { return }
+        showMainWindow()
+        exportDiagnosticsAction(model)
+    }
+    @objc private func preferences() {
+        guard model?.presentGlobalSheet(.preferences) == true else { return }
+        showMainWindow()
+    }
+    @objc private func extensions() {
+        guard model?.presentGlobalSheet(.extensions) == true else { return }
+        showMainWindow()
     }
     @objc private func newAccount() { showMainWindow(); model.newAccount() }
     @objc private func selectTab(_ sender: NSMenuItem) {
@@ -401,7 +419,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
     @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
     static let projectURL = URL(string: "https://github.com/nana-fox/cchouse")!
-    @objc func openGuide() { showMainWindow(); model.sheet = .guide }
+    @objc func openGuide() {
+        guard model?.presentGlobalSheet(.guide) == true else { return }
+        showMainWindow()
+    }
     @objc private func reportIssue() {
         guard let model else { return }
         let runtimeVersion = model.baseAvailable ? (model.baseVersion ?? "") : nil
@@ -416,8 +437,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
             return model?.canCreateAccount ?? false
         }
-        if item.action == #selector(extensions) {
-            return model?.canOpenExtensions == true
+        if item.action == #selector(preferences) || item.action == #selector(extensions)
+            || item.action == #selector(checkUpdates) || item.action == #selector(openGuide)
+            || item.action == #selector(exportDiagnostics) {
+            return model?.canPresentGlobalSheet == true
         }
         if item.action == #selector(selectTab(_:)) {
             guard let model, let tab = (item.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)) else { return false }

@@ -386,15 +386,15 @@ struct MoreMenu: View {
         case .restart: model.restart(rt)
         case .exportBackup: model.sheet = .exportBackup(rt)
         case .reset: model.dialog = .reset(rt)
-        case .extensions: model.showExtensions()
-        case .preferences: model.sheet = .preferences
+        case .extensions: model.presentGlobalSheet(.extensions)
+        case .preferences: model.presentGlobalSheet(.preferences)
         case .delete: model.dialog = .delete(rt)
         }
     }
 
     private func isEnabled(_ item: MoreMenuSpec.Item) -> Bool {
         switch item.action {
-        case .extensions, .preferences: model.canOpenExtensions
+        case .extensions, .preferences: model.canPresentGlobalSheet
         default: item.isEnabled
         }
     }
