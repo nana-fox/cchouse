@@ -117,6 +117,9 @@ struct DiagnosticsExporter {
             if let data = try? Data(contentsOf: paths.logsDir(c.id).appendingPathComponent("xray.log")) {
                 try write("logs/\(labels[i])-xray.log", XrayDiagnostics.sanitizedLog(String(decoding: data.suffix(64 * 1024), as: UTF8.self)))
             }
+            if let clean = NetworkEventLog.readSanitized(at: paths.logsDir(c.id).appendingPathComponent("network.log")) {
+                try write("logs/\(labels[i])-network.log", clean)
+            }
         }
         try write("accounts.json", try json(list))
         try write("routing.txt", Self.routingSummary(routingTable()))

@@ -227,6 +227,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published var lastError: String?
     @Published private(set) var externalSessions = 0
     @Published private(set) var checking = false
+    /// Volatile live probe telemetry (latency / checkedAt) kept out of `config.json` when IP/location/ISP are unchanged,
+    /// so `config` remains strictly synchronized with disk for `bindingRetry` and optimistic generation locking.
+    @Published private(set) var liveProbe: AccountConfig.Probe?
+    var displayedProbe: AccountConfig.Probe? { liveProbe ?? config.lastProbe }
     /// Shared folders refused at the last boot / hot-mount (folder id → reason); need re-authorization.
     @Published private(set) var folderIssues: [String: String] = [:]
     /// Open fds of the folders currently shared with the VM (see VMFactory.share).
@@ -307,6 +311,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private(set) var vm: VZVirtualMachine?
     private var gateway: Gateway? { didSet { publishHostRevocation() } }
     private var xray: XraySupervisor
+    private let networkLog: NetworkEventLog
     private var upstream: UpstreamEndpoint?
     private let netQueue = DispatchQueue(label: "cchouse.net")
     /// Host path changes revoke through this from the network watcher queue.
@@ -377,6 +382,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         self.paths = store.paths
         self.xray = XraySupervisor(logURL: store.paths.logsDir(config.id).appendingPathComponent("xray.log"),
                                    pidfile: XraySupervisor.pidfile(runDir: store.paths.runDir, owner: config.id.rawValue))
+        self.networkLog = NetworkEventLog(url: store.paths.logsDir(config.id).appendingPathComponent("network.log"))
         self.restorePending = store.isRestorePending(config.id)
         self.restoredFolderNames = store.restoredFolderNames(config.id)
         super.init()
@@ -948,6 +954,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         transferShare = nil
         netConnected = false
         reconnecting = false
+        liveProbe = nil
         clearRecheck()
         pendingHostPath = nil
         arming.reset()
@@ -1019,6 +1026,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let revokedOffMain = hostRevocation.claimForMainActor()
         guard revokedOffMain || netGate.acceptsTraffic else { return }
         if !revokedOffMain { _ = netGate.advance() }
+        networkLog.record(.hostNetworkInvalidated)
         acceptIPChange = false
         upstream = nil
         pauseNetwork(waitForGateway: false, pauseGateway: !revokedOffMain)
@@ -1036,6 +1044,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func hostNetworkRecovered(hostEpoch: UInt64? = nil) {
         guard pendingHostPath != nil, hostRevocation.endOutage(expectedHostEpoch: hostEpoch) else { return }
         pendingHostPath = nil
+        networkLog.record(.hostNetworkRecovered)
         guard hasLiveFixedNetwork, netGate.acceptsTraffic,
               let secret = networkRetrySecret(userInitiated: false) else { return }
         connectNetwork(secret: secret, userInitiated: false, hostEpoch: hostEpoch)
@@ -1067,13 +1076,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         switch verdict {
         case .ignore: return
         case .connected:
-            if !netConnected { netConnected = true }
+            if !netConnected {
+                netConnected = true
+                networkLog.record(.connected)
+            }
             plugins.networkChanged(generation: armedGeneration)
             reconnecting = false
             lastError = nil
             startReconnectStabilityCheck()
         case .failed:
             guard vmState == .running || vmState == .starting else { return }
+            networkLog.record(.gatewayPaused)
             plugins.networkChanged(generation: nil)
             netConnected = false
             lastError = Self.gatewayProbeFailure
@@ -1114,6 +1127,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func requireExitConfirmation(expected: String, observed: String) {
+        networkLog.record(.exitIPChanged)
         lastError = "出口 IP 已变化（\(expected) → \(observed)），已暂停联网。确认无误后点「重试」。"
         holdForUser = true
         pauseNetwork()
@@ -1163,6 +1177,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 gw.pause()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.netGeneration == revoked else { return }
+                    self.networkLog.record(.xrayExited)
                     self.netConnected = false
                     self.scheduleReconnect(reason: "xray 退出（\(code)）")
                 }
@@ -1180,6 +1195,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 guard let self, self.netGeneration == gen else { return }
                 switch outcome {
                 case .failure(let e):
+                    self.networkLog.record(.connectProbeFailed)
                     self.lastError = "\(e)"
                     if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
                         // Retrying the same node cannot fix this (e.g. fake-ip DNS); wait for the user.
@@ -1217,6 +1233,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                             gw.pause()
                             DispatchQueue.main.async {
                                 guard self.netGeneration == gen else { return }
+                                self.networkLog.record(.connectSetProxyFailed)
                                 self.lastError = "\(error)"
                                 self.scheduleReconnect(reason: "\(error)")
                             }
@@ -1246,6 +1263,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         let hostEpoch = hostRevocation.currentHostEpoch
         guard let secret = networkRetrySecret(userInitiated: userInitiated) else { return }
         if userInitiated {
+            networkLog.record(.manualRetry)
             pendingHostPath = nil
             hostRevocation.endOutage(expectedHostEpoch: hostEpoch)
         }
@@ -1454,15 +1472,26 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         config = committed
     }
 
-    private func recordProbe(_ p: ProxyProbe.Result) {
+    /// Background exit-IP check cadence (15 min). Live loss revocation is handled on demand by
+    /// the Rust gateway, so this timer only guards against silent exit-IP drift without hammering
+    /// third-party IP lookup APIs.
+    nonisolated static let periodicRecheckInterval: TimeInterval = 900
+
+    func recordProbe(_ p: ProxyProbe.Result) {
         guard !admissionClosed else { return }
+        let next = AccountConfig.Probe(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
+        liveProbe = next
+        let metadataChanged = config.lastProbe?.ip != next.ip
+            || config.lastProbe?.location != next.location
+            || config.lastProbe?.isp != next.isp
+        guard metadataChanged else { return }
         var updated = config
-        updated.lastProbe = .init(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
+        updated.lastProbe = next
         if let saved = try? store.save(updated, owner: operation) { config = saved }
     }
 
-    /// 检测 button and periodic health check: probe through the live upstream; failure pauses.
-    func recheck(completion: ((String?) -> Void)? = nil) {
+    /// 检测 button and periodic exit-IP check: probe through the live upstream.
+    func recheck(trigger: RecheckTrigger = .manual, completion: ((String?) -> Void)? = nil) {
         guard let ep = upstream, vmState == .running else { completion?("未联网"); return }
         let gen = netGeneration, expected = config.lastProbe?.ip
         let helper = Helpers.nethelper
@@ -1476,22 +1505,28 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 guard self.recheckRequest == request else { completion?("检测已取消"); return }
                 self.clearRecheck()
                 guard self.netGeneration == gen else { completion?("检测已取消"); return }
-                switch r {
-                case .success(let p) where expected == nil || expected == p.ip:
+                switch RecheckPolicy.decide(trigger: trigger, expectedIP: expected, outcome: r) {
+                case .record(let p):
                     self.recordProbe(p)
                     completion?(nil)
-                case .success(let p):
-                    self.requireExitConfirmation(expected: expected ?? "?", observed: p.ip)
+                case .confirmExitChange(let exp, let obs):
+                    self.requireExitConfirmation(expected: exp, observed: obs)
                     completion?(self.lastError)
-                case .failure(let e):
-                    self.lastError = "检测失败：\(e)"
-                    if let pe = e as? ProxyProbe.ProbeError, pe.needsUserAction {
-                        self.holdForUser = true
-                        self.pauseNetwork()
-                    } else {
-                        self.scheduleReconnect(reason: "\(e)")
-                    }
+                case .holdForUser(let reason):
+                    self.networkLog.record(.recheckNeedsAction)
+                    self.lastError = "检测失败：\(reason)"
+                    self.holdForUser = true
+                    self.reconnecting = false
+                    self.pauseNetwork()
                     completion?(self.lastError)
+                case .reconnect(let reason):
+                    self.networkLog.record(.manualRecheckFailed)
+                    self.lastError = "检测失败：\(reason)"
+                    self.scheduleReconnect(reason: reason)
+                    completion?(self.lastError)
+                case .ignoreTransientFailure:
+                    self.networkLog.record(.periodicRecheckFailed)
+                    completion?(nil)
                 }
             }
         }
@@ -1504,9 +1539,9 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     private func startTimers() {
         healthTimer?.invalidate(); statusTimer?.invalidate()
-        healthTimer = mainTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
+        healthTimer = mainTimer(withTimeInterval: Self.periodicRecheckInterval, repeats: true) { [weak self] _ in
             guard let self, self.netConnected, !self.checking else { return }
-            self.recheck()
+            self.recheck(trigger: .periodic)
         }
         statusTimer = mainTimer(withTimeInterval: 90, repeats: true) { [weak self] _ in self?.refreshClaudeStatus() }
     }
