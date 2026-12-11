@@ -46,9 +46,15 @@ public struct PluginHostActivation {
         /// Top-level settings, in the order they are reported.
         static let settingNames = ["model", "modelPicker", "modelOverrides", "fallbackModel", "advisorModel"]
 
+        /// Longest managed name in bytes, and most settings one activation stashes, so that a control
+        /// response can always list them (`ControlResponse.parse` accepts more).
+        public static let nameLimit = 128
+        public static let countLimit = 256
+
         /// Also every `ANTHROPIC_DEFAULT_<TIER>_MODEL` and `ANTHROPIC_CUSTOM_MODEL_OPTION`, each with its
         /// `_NAME`, `_DESCRIPTION` and `_SUPPORTED_CAPABILITIES` variables, so later tiers are included.
         public static func isEnvName(_ name: String) -> Bool {
+            guard isASCII(name) else { return false }
             if envNames.contains(name) { return true }
             let stem = ["_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"].first(where: name.hasSuffix)
                 .map { name.dropLast($0.count) } ?? Substring(name)
@@ -56,6 +62,22 @@ public struct PluginHostActivation {
             let prefix = "ANTHROPIC_DEFAULT_", suffix = "_MODEL"
             guard stem.hasPrefix(prefix), stem.hasSuffix(suffix), stem.count > prefix.count + suffix.count else { return false }
             return stem.dropFirst(prefix.count).dropLast(suffix.count).allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+        }
+
+        static func isSettingName(_ name: String) -> Bool {
+            isASCII(name) && settingNames.contains(name)
+        }
+
+        /// Swift compares strings by canonical equivalence, so a look-alike such as U+212A KELVIN SIGN
+        /// would match `K`. Settings keys are compared by their bytes instead.
+        private static func isASCII(_ name: String) -> Bool {
+            name.utf8.count <= nameLimit && name.utf8.allSatisfy { $0 < 0x80 }
+        }
+
+        init?(name: String) {
+            if Self.isEnvName(name) { self = .env(name) }
+            else if Self.isSettingName(name) { self = .setting(name) }
+            else { return nil }
         }
 
         /// The name shown to the user. Env variables and top-level settings never share one.
@@ -193,7 +215,9 @@ public struct PluginHostActivation {
             guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
             // Competing data roots each have their own state lock but share this directory.
             try Self.lockExclusive(settings.fd)
-            let old = try readRecord(state)
+            // A refusal leaves both files as they were, so an interrupted write is only reconciled in
+            // memory here. The pending record written below replaces it.
+            let old = try readRecord(state, commitPending: false)
             for attempt in 0...1 {
                 let current: Snapshot?
                 do { current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) }
@@ -259,6 +283,7 @@ public struct PluginHostActivation {
                     stash[key] = key.value(in: document, env: env)
                     key.set(nil, in: &document, env: &env)
                 }
+                guard stash.count <= StashKey.countLimit else { throw Failure.unsafeSettings }
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
                 env.removeValue(forKey: Key.apiKey.rawValue)
@@ -273,7 +298,8 @@ public struct PluginHostActivation {
 
                 // Publish the recovery information before settings can contain the new token.
                 // The staged inode identifies the rename even if an editor then changes the file in place.
-                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old, before: before))
+                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old, before: before,
+                                                                    stashed: stashing))
                 var renamed = false
                 do {
                     try beforeCompare()
@@ -411,6 +437,7 @@ public struct PluginHostActivation {
         private var settings: [String: Any] = [:]
 
         var isEmpty: Bool { env.isEmpty && settings.isEmpty }
+        var count: Int { env.count + settings.count }
         var keys: [StashKey] { StashKey.present(in: settings, env: env) }
         var fields: [String: Any] { ["env": env, "settings": settings] }
 
@@ -425,7 +452,8 @@ public struct PluginHostActivation {
             guard let fields = raw as? [String: Any], Set(fields.keys) == ["env", "settings"],
                   let env = fields["env"] as? [String: Any], env.keys.allSatisfy(StashKey.isEnvName),
                   let settings = fields["settings"] as? [String: Any],
-                  settings.keys.allSatisfy(StashKey.settingNames.contains) else { throw Failure.invalidState }
+                  settings.keys.allSatisfy(StashKey.isSettingName),
+                  env.count + settings.count <= StashKey.countLimit else { throw Failure.invalidState }
             self.env = env
             self.settings = settings
         }
@@ -443,21 +471,26 @@ public struct PluginHostActivation {
     /// settings that an interrupted first stash never removed.
     /// `before` holds digests of what the settings contained just before the write. `previous` can
     /// differ from that, because keys that still held the earlier applied value inherit its original.
+    /// `stashed` names the settings this write removes, all present before it. A retake on the same
+    /// endpoint changes neither address nor token, so only their absence shows the rename happened.
     private struct Pending {
         let file: Identity
         let fallback: Record?
         let before: [String: String]
+        let stashed: [StashKey]
 
-        func fields(stashed: Bool) -> [String: Any] {
+        func fields(version2: Bool) -> [String: Any] {
             var fields: [String: Any] = ["device": file.device, "inode": file.inode, "before": before]
             fields["fallback"] = fallback?.target.fields
             fields["fallback_previous"] = fallback.map { PluginHostActivation.encodePrevious($0.previous) }
-            if stashed { fields["fallback_stash"] = fallback?.stash.fields }
+            if version2 { fields["fallback_stash"] = fallback?.stash.fields }
+            if !stashed.isEmpty { fields["stashed"] = stashed.map(\.name) }
             return fields
         }
     }
 
-    private func readRecord(_ directory: Directory?) throws -> Record? {
+    /// With `commitPending` false an interrupted write is reconciled without changing the state file.
+    private func readRecord(_ directory: Directory?, commitPending: Bool = true) throws -> Record? {
         guard let directory else { return nil }
         let file: Snapshot?
         do {
@@ -480,49 +513,64 @@ public struct PluginHostActivation {
         let previous = try Self.decodePrevious(fields["previous"])
         let record = Record(target: target, previous: previous, stash: try stash(fields["stash"]))
         guard let raw = fields["pending"] else { return record }
+        // Version 2 writes `fallback_stash` exactly when there is a fallback; version 1 never does.
         guard let fields = raw as? [String: Any], let device = fields["device"] as? Int32,
               let inode = fields["inode"] as? UInt64,
+              fields["fallback"] == nil || fields["fallback"] is [String: Any],
               fields["fallback_previous"] == nil || fields["fallback"] != nil,
-              fields["fallback_stash"] == nil || fields["fallback"] != nil else { throw Failure.invalidState }
+              version == 2 ? (fields["fallback_stash"] != nil) == (fields["fallback"] != nil) : fields["fallback_stash"] == nil
+        else { throw Failure.invalidState }
         let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
         let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
-        let fallbackStash = try fallback.map { _ in try stash(fields["fallback_stash"]) } ?? Stash()
+        let fallbackStash = try fields["fallback_stash"].map { try Stash($0) } ?? Stash()
         let before = try fields["before"].map { raw -> [String: String] in
             guard let before = raw as? [String: String], Set(before.keys) == Set(Self.evidence.map(\.rawValue)),
                   Self.validDigests(before) else { throw Failure.invalidState }
             return before
         }
+        // Every setting the write removed was moved into the stash it records.
+        let stashed = try fields["stashed"].map { raw -> [StashKey] in
+            guard version == 2, let names = raw as? [String], !names.isEmpty, Set(names).count == names.count
+            else { throw Failure.invalidState }
+            return try names.map { name in
+                guard let key = StashKey(name: name), record.stash[key] != nil else { throw Failure.invalidState }
+                return key
+            }
+        } ?? []
         let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
-        let (_, env) = try Self.settings(current)
+        let (document, env) = try Self.settings(current)
         // A key shows the rename happened, even after an editor replaced the file, when it now holds
         // the target value and held something else before the write. Older states compare the fallback.
+        // A retake on the same endpoint leaves both keys alone, so a setting it removed shows it instead.
         let installed = try Self.evidence.contains { key in
             let name = key.rawValue
             let prior = before.map { $0[name] } ?? fallback?.applied[name]
             return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
-        }
+        } || !stashed.isEmpty && Self.evidence.allSatisfy { key in
+            try Self.digestValue(env[key.rawValue]) == target.applied[key.rawValue]
+        } && stashed.contains { $0.value(in: document, env: env) == nil }
+        let reconciled: Record?
         if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
-            try writeRecord(record, in: directory)
-            return record
+            reconciled = record
+        } else {
+            reconciled = fallback.map { Record(target: $0, previous: fallbackPrevious, stash: fallbackStash) }
         }
-        if let fallback {
-            let prior = Record(target: fallback, previous: fallbackPrevious, stash: fallbackStash)
-            try writeRecord(prior, in: directory)
-            return prior
+        if commitPending {
+            if let reconciled { try writeRecord(reconciled, in: directory) }
+            else { try clearRecord(directory) }
         }
-        try clearRecord(directory)
-        return nil
+        return reconciled
     }
 
     /// Without anything stashed the record keeps the version 1 layout, which earlier releases read.
     private func writeRecord(_ record: Record, in directory: Directory, pending: Pending? = nil) throws {
-        let stashed = !record.stash.isEmpty || pending?.fallback?.stash.isEmpty == false
+        let version2 = !record.stash.isEmpty || pending?.fallback?.stash.isEmpty == false
         var fields = record.target.fields
-        fields["version"] = stashed ? 2 : 1
+        fields["version"] = version2 ? 2 : 1
         fields["settings_path"] = settingsURL.path
         fields["previous"] = Self.encodePrevious(record.previous)
-        if stashed { fields["stash"] = record.stash.fields }
-        fields["pending"] = pending?.fields(stashed: stashed)
+        if version2 { fields["stash"] = record.stash.fields }
+        fields["pending"] = pending?.fields(version2: version2)
         let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
         guard data.count <= Self.stateLimit else { throw Failure.invalidState }
         let temp = try directory.stage(data, mode: 0o600)

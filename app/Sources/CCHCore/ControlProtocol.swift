@@ -402,10 +402,14 @@ public enum ControlResponse {
             guard !accounts.isEmpty, accounts.count == names.count, accounts == Set(accounts).sorted() else { return nil }
             return accounts
         }
-        // Setting names are only checked for shape, so a later App can manage more settings.
+        // Setting names are only checked for shape, so a later App can manage more settings. The bounds
+        // exceed what an activation reports (`PluginHostActivation.StashKey.nameLimit` and `countLimit`).
         func settingNames(_ field: String) -> [String]? {
-            guard let names = obj[field] as? [String], names.count <= 64, Set(names).count == names.count,
-                  names.allSatisfy({ $0.range(of: #"^[A-Za-z][A-Za-z0-9_]{0,63}\z"#, options: .regularExpression) != nil })
+            guard let names = obj[field] as? [String], names.count <= 512, Set(names).count == names.count,
+                  names.allSatisfy({ name in
+                      name.utf8.allSatisfy { $0 < 0x80 }
+                          && name.range(of: #"^[A-Za-z][A-Za-z0-9_]{0,127}\z"#, options: .regularExpression) != nil
+                  })
             else { return nil }
             return names
         }

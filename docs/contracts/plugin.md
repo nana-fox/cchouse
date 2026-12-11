@@ -756,7 +756,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_add` | `path`（本机绝对路径，由宿主以 `O_NOFOLLOW` 打开） | `{plugin, version, sha256}` |
 | `plugin_rm` | `plugin` | `{plugin, pending_accounts?}` |
 
-`kept_keys` 与 `stashed_keys` 只校验形状：字符串数组、去重、不超过 64 项，每项匹配 `^[A-Za-z][A-Za-z0-9_]{0,63}$`，不限定为已知键名。CLI 收到无 `stashed_keys` 的响应（旧版 App）时不输出暂存行。CLI 与 App 应同版本使用。
+`kept_keys` 与 `stashed_keys` 只校验形状：字符串数组、去重、不超过 512 项，每项为纯 ASCII 且匹配 `^[A-Za-z][A-Za-z0-9_]{0,127}$`，不限定为已知键名。该上限大于宿主激活可报告的键名数量与长度（§8.4）。CLI 收到无 `stashed_keys` 的响应（旧版 App）时不输出暂存行。CLI 与 App 应同版本使用。
 
 `plugin_rm` 全部完成时只返回 `ok:true` 与 `plugin`。部分完成时同样返回 `ok:true`，并附 `pending_accounts`，其值为非空、去重且按字典序排列的账号 ID 字符串数组。该扩展保留 `removing` 状态，待账号设置清理后完成卸载（见 §7.4）。
 
@@ -859,10 +859,12 @@ cch plugin rm <扩展>                   全局卸载
   - `env` 键名族 `ANTHROPIC_DEFAULT_<档位>_MODEL`（档位为大写字母或数字，覆盖以后新增的档位）与 `ANTHROPIC_CUSTOM_MODEL_OPTION`，各自连同 `_NAME`、`_DESCRIPTION`、`_SUPPORTED_CAPABILITIES` 后缀；
   - 顶层 `model`、`modelPicker`、`modelOverrides`、`fallbackModel`、`advisorModel`。
 
-  不管理 `modelSettings`、`availableModels`、`deniedModels` 等策略与展示设置，以及 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 等不指定模型的变量，均原样保留。项目级 `.claude/settings.json`、`settings.local.json`、托管设置与 shell 导出不在范围内。成功时 App 行内提示与 CLI 输出列出暂存的键名（不含值）。
+  键名按字节比较，须为纯 ASCII 且不超过 128 字节；含非 ASCII 字符（如与 `K` 规范等价的 U+212A）或更长的键名不受管理，原样保留。一次激活连同沿用的暂存最多 256 项，超出时按不安全文件拒绝，不改写任何文件。
+
+  不管理 `modelSettings`、`availableModels`、`deniedModels` 等策略与展示设置，以及 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 等不指定模型的变量，均原样保留。项目级 `.claude/settings.json`、`settings.local.json`、托管设置与 shell 导出不在范围内。成功时 App 行内提示暂存数量（「已设为本机使用，暂存 N 项模型设置」），CLI 输出列出全部暂存键名（不含值）。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键或受管模型变量，成功时只提示键名；shell 导出的模型变量会绕过已暂存的设置。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
-- `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。有暂存时写版本 2：在版本 1 全部字段之外增加 `stash: {env:{…}, settings:{…}}`，只列激活前存在的受管设置及其原样 JSON 值（可能是对象、数组或 `null`）；临时状态含切换前记录时同时写 `pending.fallback_stash`。暂存键的已应用值恒为缺失，不另存指纹。无暂存时继续写版本 1，结构与旧版一致。读取时版本 1 不得含 `stash` 或 `fallback_stash`，版本 2 须含合法 `stash`，且 `fallback_stash` 与 `pending.fallback` 同时存在或同时缺失，否则视为无法读取。旧版读到版本 2 会拒绝操作，而不是丢弃暂存。
-- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。
+- `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。有暂存时写版本 2：在版本 1 全部字段之外增加 `stash: {env:{…}, settings:{…}}`，只列激活前存在的受管设置及其原样 JSON 值（可能是对象、数组或 `null`）；临时状态含切换前记录时同时写 `pending.fallback_stash`，本次改写移除了设置时写 `pending.stashed`（移除的键名）。暂存键的已应用值恒为缺失，不另存指纹。无暂存时继续写版本 1，结构与旧版一致。读取时版本 1 不得含 `stash` 或 `fallback_stash`，版本 2 须含合法 `stash`，且 `fallback_stash` 与 `pending.fallback` 同时存在或同时缺失；`pending.fallback` 存在时须为对象；`pending.stashed` 仅见于版本 2，须为去重的受管键名且都在 `stash` 中，否则视为无法读取。旧版读到版本 2 会拒绝操作，而不是丢弃暂存。
+- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。同一端点重新激活时地址与令牌不变，此时以地址与令牌仍为目标值且 `pending.stashed` 中至少一项已缺失判定替换已生效。`use` 只在内存中核对遗留的临时状态，被拒绝时两个文件均保持不变；`unuse` 与状态查询会提交核对结果。
 - `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。逐键对比当前值与 `applied`，相同则还原原值或删除原先不存在的键。已被外部改写的键保留并报告键名。用户删除的地址和令牌保持缺失。若 API Key 仍处于 cchouse 主动移除后的缺失状态，则恢复快照中的原值。暂存的设置逐键处理：当前缺失则写回原值；当前值与原值相同则不改不报；不同则保留当前值并报告键名。未暂存过的受管设置不动。写回后超过 1 MiB 时视为不安全文件，保留激活记录，用户缩减后可重试。完成后移除激活记录并保留设置文件。
 - 「使用中」要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。还原遇到不安全的宿主文件时留待用户修复后运行 `unuse`，扩展撤流照常进行。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
 
