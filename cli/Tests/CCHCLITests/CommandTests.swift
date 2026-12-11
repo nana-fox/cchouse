@@ -103,6 +103,30 @@ final class CommandTests: XCTestCase {
         XCTAssertTrue(Command.usage.contains("cch plugin use <扩展> [-a <账号>] [--force]"))
     }
 
+    func testPluginUseOutputNamesStashedSettingsOnlyWhenReported() throws {
+        let command = PluginCommand.use("hello-http", accountFlag: "fixture")
+        let summary = "宿主 Claude Code 已配置为使用 fixture 的 hello-http"
+        var fields: [String: Any] = ["account": "fixture", "plugin": "hello-http", "waiting_for_vm": false]
+        // An App that predates the field, or nothing stashed.
+        XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))), summary)
+        fields["stashed_keys"] = []
+        XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))), summary)
+        fields["stashed_keys"] = ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"]
+        XCTAssertEqual(try command.render(XCTUnwrap(ControlResponse.parse(ControlResponse.ok(fields)))),
+                       summary + "\n已暂存 2 项模型设置，停止使用时自动还原：ANTHROPIC_DEFAULT_OPUS_MODEL、modelPicker")
+        XCTAssertEqual(PluginCommand.unuseOutput(keptKeys: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_DEFAULT_OPUS_MODEL", "model"]),
+                       "宿主 Claude Code 扩展已取消使用\n已被手动修改，未还原：ANTHROPIC_AUTH_TOKEN、ANTHROPIC_DEFAULT_OPUS_MODEL、model")
+    }
+
+    func testShellWarningNamesConnectionAndModelVariables() {
+        XCTAssertNil(PluginCommand.shellWarning(environment: ["PATH": "/bin", "model": "opus", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "1"]))
+        XCTAssertEqual(PluginCommand.shellWarning(environment: ["ANTHROPIC_API_KEY": "x"]),
+                       "当前 shell 已设置 ANTHROPIC_API_KEY。启动环境可能覆盖设置，ANTHROPIC_API_KEY 也可能与新令牌冲突。")
+        XCTAssertEqual(PluginCommand.shellWarning(environment: ["ANTHROPIC_MODEL": "x", "ANTHROPIC_BASE_URL": "x",
+                                                                "ANTHROPIC_DEFAULT_OPUS_MODEL": "x", "PATH": "/bin"]),
+                       "当前 shell 已设置 ANTHROPIC_BASE_URL、ANTHROPIC_DEFAULT_OPUS_MODEL、ANTHROPIC_MODEL。启动环境可能覆盖设置；其中模型相关变量会绕过已暂存的设置，ANTHROPIC_API_KEY 也可能与新令牌冲突。")
+    }
+
     func testClaudeEntryPointsForwardPluginLikeArguments() throws {
         let args = ["plugin", "on", "hello-http", "-a", "fixture"]
         for argv in [["cch", "claude"] + args, ["cch-claude"] + args] {

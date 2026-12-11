@@ -106,9 +106,15 @@ public enum PluginCommand: Equatable {
             guard response.plugin == id, let account = response.account.flatMap(AccountID.init),
                   let waiting = response.waitingForVM else { throw invalid }
             let notice = waiting ? "（开机后生效）" : ""
-            let summary = "宿主 Claude Code 已配置为使用 \(account.rawValue) 的 \(id)\(notice)"
-            guard let replaced = response.replacedLoopback else { return summary }
-            return summary + "\n已备份原 \(PluginHostActivation.Key.baseURL.rawValue)=\(replaced)，运行 cch plugin unuse 或停止使用时自动还原"
+            var lines = ["宿主 Claude Code 已配置为使用 \(account.rawValue) 的 \(id)\(notice)"]
+            if let replaced = response.replacedLoopback {
+                lines.append("已备份原 \(PluginHostActivation.Key.baseURL.rawValue)=\(replaced)，运行 cch plugin unuse 或停止使用时自动还原")
+            }
+            // An App without the field stashes nothing.
+            if let stashed = response.stashedHostKeys, !stashed.isEmpty {
+                lines.append("已暂存 \(stashed.count) 项模型设置，停止使用时自动还原：\(stashed.joined(separator: "、"))")
+            }
+            return lines.joined(separator: "\n")
         case .unuse:
             guard let keptKeys = response.keptHostKeys else { throw invalid }
             return Self.unuseOutput(keptKeys: keptKeys)
@@ -132,8 +138,10 @@ public enum PluginCommand: Equatable {
     }
 
     public static func shellWarning(environment: [String: String]) -> String? {
-        let names = PluginHostActivation.Key.allCases.map(\.rawValue).filter { environment[$0] != nil }
-        guard !names.isEmpty else { return nil }
-        return "当前 shell 已设置 \(names.joined(separator: "、"))。启动环境可能覆盖设置，ANTHROPIC_API_KEY 也可能与新令牌冲突。"
+        let connection = PluginHostActivation.Key.allCases.map(\.rawValue).filter { environment[$0] != nil }
+        let models = environment.keys.filter(PluginHostActivation.StashKey.isEnvName).sorted()
+        guard !connection.isEmpty || !models.isEmpty else { return nil }
+        let effect = models.isEmpty ? "启动环境可能覆盖设置，" : "启动环境可能覆盖设置；其中模型相关变量会绕过已暂存的设置，"
+        return "当前 shell 已设置 \((connection + models).joined(separator: "、"))。\(effect)ANTHROPIC_API_KEY 也可能与新令牌冲突。"
     }
 }

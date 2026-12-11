@@ -303,8 +303,9 @@ private struct ExtensionRow: View {
     private func use(replacingLoopback expected: String? = nil) {
         guard model.runtime(rt.id) === rt else { return }
         do {
-            _ = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
-            flash("已设为本机 Claude Code 使用")
+            let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
+            let feedback = ExtensionsCard.useFeedback(stashedKeys: result.stashedKeys)
+            flash(feedback.message, seconds: feedback.seconds)
         } catch let failure as HostPluginActivation.UseFailure {
             if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id, name: name) {
                 manualConfiguration = configuration
@@ -349,17 +350,22 @@ private struct ExtensionRow: View {
         flash("已复制连接配置")
     }
 
-    private func flash(_ message: String) {
+    private func flash(_ message: String, seconds: Double = 1.5) {
         feedbackReset?.cancel()
         feedback = message
         feedbackReset = Task { @MainActor in
-            do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             feedback = nil
         }
     }
 }
 
 extension ExtensionsCard {
+    /// The row text after「使用」succeeds and how long it stays. Stashed settings get a longer notice.
+    static func useFeedback(stashedKeys: [String]) -> (message: String, seconds: Double) {
+        stashedKeys.isEmpty ? ("已设为本机 Claude Code 使用", 1.5) : ("已设为本机使用，暂存 \(stashedKeys.count) 项模型设置", 3)
+    }
+
     /// A local address in the host settings asks to back it up and switch. Settings cchouse cannot
     /// change still offer the manual values, including while the VM is off. Other failures get a
     /// plain error (nil). Keep the token out of the alert and check the credential again before
@@ -383,11 +389,11 @@ extension ExtensionsCard {
             ANTHROPIC_AUTH_TOKEN=<复制后粘贴>
             """
             switch failure.reason {
-            case .loopbackInUse(let current, let modelKeys):
+            case .loopbackInUse(let current, let stashKeys):
                 title = "替换本机 Claude Code 的连接地址？"
                 replacingLoopback = current
                 var effect = "备份并切换后，新开的 Claude Code 会话改用「\(name)」；停止使用时自动还原原设置。"
-                if !modelKeys.isEmpty { effect += "\n" + HostPluginActivation.UseFailure.modelNotice(modelKeys) }
+                if !stashKeys.isEmpty { effect += "\n" + HostPluginActivation.UseFailure.stashNotice(stashKeys, limit: 5) }
                 message = """
                 ~/.claude/settings.json 已设置本机地址：
                 \(base)=\(current)

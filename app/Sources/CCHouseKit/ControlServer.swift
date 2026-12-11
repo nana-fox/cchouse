@@ -385,6 +385,7 @@ final class ControlServer {
                 var fields: [String: Any] = ["account": result.account.rawValue, "plugin": id,
                                              "waiting_for_vm": result.waitingForVM]
                 fields["replaced_loopback"] = result.replacedLoopback
+                fields["stashed_keys"] = result.stashedKeys
                 return ControlResponse.ok(fields)
             case .pluginUnuse:
                 let result = try model.plugins.unuse()

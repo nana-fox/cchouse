@@ -400,6 +400,38 @@ final class PluginArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testHostUseStashesModelSettingsUntilDisableOrRemove() async throws {
+        let paths = try paths()
+        let artifacts = store(paths)
+        let (entry, _) = try await officialUpdateFixture(paths, artifacts: artifacts, originalSupportsHost: true)
+        let home = paths.root.appendingPathComponent("home")
+        let settingsURL = home.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original: [String: Any] = [
+            "env": ["ANTHROPIC_BASE_URL": "https://example.invalid/gateway", "ANTHROPIC_DEFAULT_OPUS_MODEL": "gateway/claude-opus"],
+            "modelPicker": ["options": [["model": "gateway/claude-opus", "label": "Gateway Opus"]]],
+        ]
+        try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: original), to: settingsURL, mode: 0o600)
+        let model = try updateModel(in: paths, hostActivation: PluginHostActivation(paths: paths, home: home))
+        defer { model.shutdownControl() }
+        let manager = PluginManager(model: model, artifacts: artifacts)
+        let selection = PluginAccountSelection(accountFlag: Self.pluginID)
+        func settings() throws -> NSDictionary? {
+            try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? NSDictionary
+        }
+
+        XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
+        XCTAssertNil(try settings()?["modelPicker"])
+        _ = try await manager.disable(entry.id, selection: selection)
+        XCTAssertEqual(try settings(), original as NSDictionary)
+
+        XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
+        _ = try await manager.remove(entry.id)
+        XCTAssertEqual(try settings(), original as NSDictionary)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pluginHostActivationFile.path))
+    }
+
+    @MainActor
     private func assertHostUpdate(replacementSupportsHost: Bool) async throws {
         let paths = try paths()
         let artifacts = store(paths)

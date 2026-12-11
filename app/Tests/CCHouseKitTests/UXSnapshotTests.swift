@@ -1704,21 +1704,35 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertFalse(fallback.message.contains(credential.token))
 
         let local = "http://127.0.0.1:3425"
-        let loopback = HostPluginActivation.UseFailure(
-            reason: .loopbackInUse(local, modelKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
-            port: credential.hostPort, plugin: id,
-                                                          account: rt.id)
-        let confirmation = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: loopback, rt: rt, id: id, name: "Hello HTTP"))
-        XCTAssertEqual(confirmation.title, "替换本机 Claude Code 的连接地址？")
-        XCTAssertEqual(confirmation.replacingLoopback, local)
-        XCTAssertEqual(confirmation.message, """
+        func confirmation(_ stashKeys: [String]) throws -> ExtensionsCard.ManualConfiguration {
+            let loopback = HostPluginActivation.UseFailure(reason: .loopbackInUse(local, stashKeys: stashKeys),
+                                                           port: credential.hostPort, plugin: id, account: rt.id)
+            return try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: loopback, rt: rt, id: id, name: "Hello HTTP"))
+        }
+        let heading = """
         ~/.claude/settings.json 已设置本机地址：
         ANTHROPIC_BASE_URL=\(local)
 
         备份并切换后，新开的 Claude Code 会话改用「Hello HTTP」；停止使用时自动还原原设置。
-        以下设置仍会生效：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
+        """
+        let few = try confirmation(["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
+        XCTAssertEqual(few.title, "替换本机 Claude Code 的连接地址？")
+        XCTAssertEqual(few.replacingLoopback, local)
+        XCTAssertEqual(few.message, heading + """
+
+        同时暂存，停止使用时还原：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
         """ + "\n\n" + manual)
-        XCTAssertFalse(confirmation.message.contains(credential.token))
+        XCTAssertFalse(few.message.contains(credential.token))
+        // The alert names at most five settings.
+        let many = try confirmation(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                     "ANTHROPIC_MODEL", "model", "modelOverrides", "modelPicker"])
+        XCTAssertEqual(many.message, heading + """
+
+        同时暂存，停止使用时还原：ANTHROPIC_DEFAULT_HAIKU_MODEL、ANTHROPIC_DEFAULT_OPUS_MODEL、ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_MODEL、model 等 7 项
+        """ + "\n\n" + manual)
+        XCTAssertEqual(try confirmation([]).message, heading + "\n\n" + manual)
+        XCTAssertTrue(ExtensionsCard.useFeedback(stashedKeys: []) == ("已设为本机 Claude Code 使用", 1.5))
+        XCTAssertTrue(ExtensionsCard.useFeedback(stashedKeys: ["model", "modelPicker"]) == ("已设为本机使用，暂存 2 项模型设置", 3))
         for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState] {
             let plain = HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
                                                           account: rt.id)

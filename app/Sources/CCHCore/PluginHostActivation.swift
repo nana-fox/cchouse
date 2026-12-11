@@ -35,8 +35,82 @@ public struct PluginHostActivation {
         }
     }
 
+    /// Claude Code settings that pick a model, a `/model` picker row or a route for the previous
+    /// endpoint. `use` stashes every one that is present and `unuse` puts each back (plugin.md §8.4).
+    public enum StashKey {
+        case env(String), setting(String)
+
+        static let envNames: Set<String> = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+                                            "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL",
+                                            "CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+        /// Top-level settings, in the order they are reported.
+        static let settingNames = ["model", "modelPicker", "modelOverrides", "fallbackModel", "advisorModel"]
+
+        /// Longest managed name in bytes, and most settings one activation stashes, so that a control
+        /// response can always list them (`ControlResponse.parse` accepts more).
+        public static let nameLimit = 128
+        public static let countLimit = 256
+
+        /// Also every `ANTHROPIC_DEFAULT_<TIER>_MODEL` and `ANTHROPIC_CUSTOM_MODEL_OPTION`, each with its
+        /// `_NAME`, `_DESCRIPTION` and `_SUPPORTED_CAPABILITIES` variables, so later tiers are included.
+        public static func isEnvName(_ name: String) -> Bool {
+            guard isASCII(name) else { return false }
+            if envNames.contains(name) { return true }
+            let stem = ["_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"].first(where: name.hasSuffix)
+                .map { name.dropLast($0.count) } ?? Substring(name)
+            if stem == "ANTHROPIC_CUSTOM_MODEL_OPTION" { return true }
+            let prefix = "ANTHROPIC_DEFAULT_", suffix = "_MODEL"
+            guard stem.hasPrefix(prefix), stem.hasSuffix(suffix), stem.count > prefix.count + suffix.count else { return false }
+            return stem.dropFirst(prefix.count).dropLast(suffix.count).allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+        }
+
+        static func isSettingName(_ name: String) -> Bool {
+            isASCII(name) && settingNames.contains(name)
+        }
+
+        /// Swift compares strings by canonical equivalence, so a look-alike such as U+212A KELVIN SIGN
+        /// would match `K`. Settings keys are compared by their bytes instead.
+        private static func isASCII(_ name: String) -> Bool {
+            name.utf8.count <= nameLimit && name.utf8.allSatisfy { $0 < 0x80 }
+        }
+
+        /// The name shown to the user. Env variables and top-level settings never share one.
+        public var name: String {
+            switch self {
+            case .env(let name), .setting(let name): return name
+            }
+        }
+
+        /// The managed settings present, env names sorted before top-level settings.
+        static func present(in document: [String: Any], env: [String: Any]) -> [StashKey] {
+            env.keys.filter(isEnvName).sorted().map(StashKey.env) + settingNames.filter { document[$0] != nil }.map(StashKey.setting)
+        }
+
+        func value(in document: [String: Any], env: [String: Any]) -> Any? {
+            switch self {
+            case .env(let name): return env[name]
+            case .setting(let name): return document[name]
+            }
+        }
+
+        /// A nil `value` removes the setting.
+        func set(_ value: Any?, in document: inout [String: Any], env: inout [String: Any]) {
+            switch self {
+            case .env(let name): env[name] = value
+            case .setting(let name): document[name] = value
+            }
+        }
+    }
+
     public struct Restoration {
         public let keptKeys: [String]
+    }
+
+    public struct Activation: Equatable {
+        /// The confirmed local address that was backed up and replaced.
+        public let replacedLoopback: String?
+        /// Model settings moved out of the settings file by this call, by name.
+        public let stashedKeys: [String]
     }
 
     public struct Endpoint {
@@ -55,9 +129,9 @@ public struct PluginHostActivation {
         case unsafeSettings, invalidState, changed, io
         /// Settings that cannot coexist with the extension, such as `apiKeyHelper`.
         case conflict(String)
-        /// The user's own local address (`scheme://host[:port]` only). `modelKeys` names the model
-        /// settings that stay in effect after a confirmed switch; their values are never included.
-        case loopbackInUse(String, modelKeys: [String])
+        /// The user's own local address (`scheme://host[:port]` only). `stashKeys` names the model
+        /// settings a confirmed switch also stashes; their values are never included.
+        case loopbackInUse(String, stashKeys: [String])
         /// Another data root's activation. Replacing it would lose that root's restore snapshot.
         case foreignActivation
 
@@ -89,6 +163,7 @@ public struct PluginHostActivation {
     private let settingsURL: URL
     private let settingsAccessAllowed: Bool
     private let beforeCompare: () throws -> Void
+    private let statEntry: StatEntry
 
     public init(paths: CCHPaths, home: URL? = nil) {
         let settingsAccessAllowed = home != nil || !SecretStorePolicy.isUnderTest
@@ -100,7 +175,12 @@ public struct PluginHostActivation {
     }
 
     // The test seam exercises changes made by editors that don't hold the activation lock.
-    init(paths: CCHPaths, home: URL, settingsAccessAllowed: Bool = true, beforeCompare: @escaping () throws -> Void) {
+    /// `fstatat` without following a symbolic link. Tests replace it to inject errors.
+    typealias StatEntry = (Int32, String, inout stat) -> Int32
+
+    init(paths: CCHPaths, home: URL, settingsAccessAllowed: Bool = true, beforeCompare: @escaping () throws -> Void,
+         statEntry: @escaping StatEntry = { fstatat($0, $1, &$2, AT_SYMLINK_NOFOLLOW) }) {
+        self.statEntry = statEntry
         self.paths = paths
         self.settingsAccessAllowed = settingsAccessAllowed
         self.beforeCompare = beforeCompare
@@ -129,13 +209,17 @@ public struct PluginHostActivation {
     /// longer finds is checked like any other before either file is changed.
     @discardableResult
     public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
-                    replacingLoopback expected: String? = nil) throws -> String? {
+                    replacingLoopback expected: String? = nil) throws -> Activation {
         guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
         return try withLock(create: true) { state in
             guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
             // Competing data roots each have their own state lock but share this directory.
             try Self.lockExclusive(settings.fd)
-            let old = try readRecord(state)
+            // A refusal leaves both files as they were, so an interrupted write is only reconciled in
+            // memory here and the record is put back byte for byte. The pending record written below replaces it.
+            let initial = try stateFile(state)
+            let reconciled = try reconcile(state, file: initial)
+            let old = reconciled.record
             for attempt in 0...1 {
                 let current: Snapshot?
                 do { current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) }
@@ -149,9 +233,27 @@ public struct PluginHostActivation {
                 let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
                 var replaced: String?
                 let previous: [String: Any]
+                // Model settings that only fit the previous endpoint. Present ones are stashed and removed.
+                let present = StashKey.present(in: document, env: env)
+                var stash: Stash
+                let stashing: [StashKey]
                 if let old, ownActive {
                     if confirmed != nil { throw Failure.changed }
                     previous = old.previous
+                    stash = old.stash
+                    // The settings already use this endpoint, so they and the record are kept as they are,
+                    // including model settings written since. Only an API key added since is removed again.
+                    // A write here would leave nothing to tell an interrupted rename from an editor's save.
+                    if try reference == old.target.reference && Self.evidence.allSatisfy({ key in
+                        try Self.digestValue(key == .baseURL ? endpoint.baseURL : endpoint.token) == old.target.applied[key.rawValue]
+                    }) {
+                        if env[Key.apiKey.rawValue] == nil { return Activation(replacedLoopback: nil, stashedKeys: []) }
+                        stashing = []
+                    } else {
+                        // A setting written during the activation is stashed as well. One already stashed
+                        // keeps its original; the new value stays in place and unuse reports it.
+                        stashing = present.filter { old.stash[$0] == nil }
+                    }
                 } else {
                     if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix),
                        try !Self.holds(.authToken, in: env, of: old) {
@@ -161,7 +263,7 @@ public struct PluginHostActivation {
                     if try !Self.holds(.baseURL, in: env, of: old),
                        let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
                         guard let expected, expected == Self.anyLoopback || expected == current else {
-                            throw Failure.loopbackInUse(current, modelKeys: Self.modelKeys(env))
+                            throw Failure.loopbackInUse(current, stashKeys: present.map(\.name))
                         }
                         replaced = current
                     } else if confirmed != nil {
@@ -177,10 +279,23 @@ public struct PluginHostActivation {
                         }
                     }
                     previous = snapshot
+                    // Like the API key, a stashed setting that is still absent keeps its original.
+                    stash = Stash()
+                    if let old {
+                        for key in old.stash.keys where key.value(in: document, env: env) == nil {
+                            stash[key] = old.stash[key]
+                        }
+                    }
+                    stashing = present
                 }
                 let before = try Dictionary(uniqueKeysWithValues: Self.evidence.map { key in
                     (key.rawValue, try Self.digestValue(env[key.rawValue]))
                 })
+                for key in stashing {
+                    stash[key] = key.value(in: document, env: env)
+                    key.set(nil, in: &document, env: &env)
+                }
+                guard stash.count <= StashKey.countLimit else { throw Failure.unsafeSettings }
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
                 env.removeValue(forKey: Key.apiKey.rawValue)
@@ -188,16 +303,20 @@ public struct PluginHostActivation {
                 let applied = try Dictionary(uniqueKeysWithValues: Key.allCases.map { key in
                     (key.rawValue, try Self.digestValue(env[key.rawValue]))
                 })
-                let record = Record(target: Target(reference: reference, applied: applied), previous: previous)
+                let record = Record(target: Target(reference: reference, applied: applied), previous: previous, stash: stash)
                 let data = try Self.encodeSettings(document)
                 let temp = try settings.stage(data, mode: (current?.mode ?? 0o600) & ~0o077)
-                defer { settings.discard(temp) }
+                // While a pending record names the staged file, its presence shows the rename never ran.
+                var keepStaged = false
+                defer { if !keepStaged { settings.discard(temp) } }
+                try settings.sync()
 
                 // Publish the recovery information before settings can contain the new token.
                 // The staged inode identifies the rename even if an editor then changes the file in place.
-                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old, before: before))
                 var renamed = false
                 do {
+                    try writeRecord(record, in: state, pending: Pending(file: temp.identity, staged: temp.name,
+                                                                        fallback: old, before: before))
                     try beforeCompare()
                     try verify(current, in: settings)
                     try settings.publish(temp, as: settingsURL.lastPathComponent, exclusively: current == nil)
@@ -205,14 +324,22 @@ public struct PluginHostActivation {
                     try settings.sync()
                 } catch {
                     if !renamed {
-                        if let old { try writeRecord(old, in: state) }
-                        else { try clearRecord(state) }
+                        // The state goes back before the staged file is removed.
+                        do {
+                            if let initial { try publishState(initial.data, in: state) }
+                            else { try clearRecord(state) }
+                        } catch {
+                            keepStaged = true
+                            throw error
+                        }
                         if case Failure.changed = error, attempt == 0 { continue }
                     }
                     throw error
                 }
                 try writeRecord(record, in: state)
-                return replaced
+                // The committed record no longer names a file an earlier interrupted write left behind.
+                if let leftover = reconciled.leftover { remove(leftover, in: settings) }
+                return Activation(replacedLoopback: replaced, stashedKeys: stashing.map(\.name))
             }
             throw Failure.changed
         }
@@ -267,7 +394,18 @@ public struct PluginHostActivation {
                     kept.append(name)
                 }
             }
-            if changed { document["env"] = env }
+            // A stashed setting was applied by removing it, so only an absent one is put back.
+            for key in record.stash.keys {
+                let original = record.stash[key]
+                let currentValue = key.value(in: document, env: env)
+                if currentValue == nil {
+                    key.set(original, in: &document, env: &env)
+                    changed = true
+                } else if try Self.digestValue(currentValue) != Self.digestValue(original) {
+                    kept.append(key.name)
+                }
+            }
+            if changed, document["env"] != nil || !env.isEmpty { document["env"] = env }
             let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode & ~0o077) : nil
             defer { if let temp { settings.discard(temp) } }
             try beforeCompare()
@@ -315,87 +453,194 @@ public struct PluginHostActivation {
         }
     }
 
+    /// Original values of the model settings a `use` removed, as the JSON it read. A setting that
+    /// was absent is not listed: restoring it means leaving it absent.
+    private struct Stash {
+        private var env: [String: Any] = [:]
+        private var settings: [String: Any] = [:]
+
+        var isEmpty: Bool { env.isEmpty && settings.isEmpty }
+        var count: Int { env.count + settings.count }
+        var keys: [StashKey] { StashKey.present(in: settings, env: env) }
+        var fields: [String: Any] { ["env": env, "settings": settings] }
+
+        subscript(key: StashKey) -> Any? {
+            get { key.value(in: settings, env: env) }
+            set { key.set(newValue, in: &settings, env: &env) }
+        }
+
+        init() {}
+
+        init(_ raw: Any?) throws {
+            guard let fields = raw as? [String: Any], Set(fields.keys) == ["env", "settings"],
+                  let env = fields["env"] as? [String: Any], env.keys.allSatisfy(StashKey.isEnvName),
+                  let settings = fields["settings"] as? [String: Any],
+                  settings.keys.allSatisfy(StashKey.isSettingName),
+                  env.count + settings.count <= StashKey.countLimit else { throw Failure.invalidState }
+            self.env = env
+            self.settings = settings
+        }
+    }
+
     private struct Record {
         let target: Target
         let previous: [String: Any]
+        let stash: Stash
     }
 
     /// `fallback` is the whole earlier record: a switch can take a new `previous` snapshot, and the
     /// earlier target must keep its own. Older files without `fallback_previous` share the top-level one.
+    /// `fallback_stash` is always written with version 2: sharing the top-level stash would restore
+    /// settings that an interrupted first stash never removed.
     /// `before` holds digests of what the settings contained just before the write. `previous` can
     /// differ from that, because keys that still held the earlier applied value inherit its original.
+    /// `staged_name` is the staged settings file in the settings directory. Only the rename removes it
+    /// while the record is pending, so a file still there with the same inode shows the rename never ran.
     private struct Pending {
         let file: Identity
+        let staged: String
         let fallback: Record?
         let before: [String: String]
 
-        var fields: [String: Any] {
-            var fields: [String: Any] = ["device": file.device, "inode": file.inode, "before": before]
+        func fields(version2: Bool) -> [String: Any] {
+            var fields: [String: Any] = ["device": file.device, "inode": file.inode, "staged_name": staged, "before": before]
             fields["fallback"] = fallback?.target.fields
             fields["fallback_previous"] = fallback.map { PluginHostActivation.encodePrevious($0.previous) }
+            if version2 { fields["fallback_stash"] = fallback?.stash.fields }
             return fields
         }
     }
 
+    /// A record with any interrupted write reconciled in memory.
+    private struct Reconciled {
+        var record: Record?
+        /// Whether the state file still holds the interrupted write.
+        var pending = false
+        /// The staged settings file that write left behind, removed once the state no longer names it.
+        var leftover: Directory.Staged?
+    }
+
     private func readRecord(_ directory: Directory?) throws -> Record? {
         guard let directory else { return nil }
-        let file: Snapshot?
-        do {
-            file = try directory.read(paths.pluginHostActivationFile.lastPathComponent, limit: Self.stateLimit,
-                                      privateFile: true)
-        } catch { throw Failure.invalidState }
-        guard let file else { return nil }
+        let reconciled = try reconcile(directory, file: stateFile(directory))
+        if reconciled.pending {
+            if let record = reconciled.record { try writeRecord(record, in: directory) }
+            else { try clearRecord(directory) }
+            if let leftover = reconciled.leftover { try remove(leftover, in: settingsDirectory(create: false)) }
+        }
+        return reconciled.record
+    }
+
+    /// Only the file the pending record named, in case another took its name since.
+    private func remove(_ leftover: Directory.Staged, in settings: Directory?) {
+        guard let settings, (try? settings.identity(of: leftover.name, stat: statEntry)) == .present(leftover.identity) else { return }
+        settings.discard(leftover)
+        try? settings.sync()
+    }
+
+    /// Leaves the state file as it is.
+    private func reconcile(_ directory: Directory, file: Snapshot?) throws -> Reconciled {
+        guard let file else { return Reconciled() }
         guard let fields = try? Self.object(file.data),
-              fields["version"].flatMap({ SendableJSON($0).uint64 }) == 1,
+              let version = fields["version"].flatMap({ SendableJSON($0).uint64 }), version == 1 || version == 2,
               fields["settings_path"] as? String == settingsURL.path else { throw Failure.invalidState }
+        // Version 1 predates stashing. A stash in it is refused rather than dropped.
+        func stash(_ raw: Any?) throws -> Stash {
+            guard version == 2 else {
+                if raw != nil { throw Failure.invalidState }
+                return Stash()
+            }
+            return try Stash(raw)
+        }
         let target = try Target(fields)
         let previous = try Self.decodePrevious(fields["previous"])
-        let record = Record(target: target, previous: previous)
-        guard let raw = fields["pending"] else { return record }
+        let record = Record(target: target, previous: previous, stash: try stash(fields["stash"]))
+        guard let raw = fields["pending"] else { return Reconciled(record: record) }
+        // Version 2 writes `fallback_stash` exactly when there is a fallback; version 1 never does.
         guard let fields = raw as? [String: Any], let device = fields["device"] as? Int32,
               let inode = fields["inode"] as? UInt64,
-              fields["fallback_previous"] == nil || fields["fallback"] != nil else { throw Failure.invalidState }
+              fields["fallback"] == nil || fields["fallback"] is [String: Any],
+              fields["fallback_previous"] == nil || fields["fallback"] != nil,
+              version == 2 ? (fields["fallback_stash"] != nil) == (fields["fallback"] != nil) : fields["fallback_stash"] == nil
+        else { throw Failure.invalidState }
         let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
         let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
+        let fallbackStash = try fields["fallback_stash"].map { try Stash($0) } ?? Stash()
         let before = try fields["before"].map { raw -> [String: String] in
             guard let before = raw as? [String: String], Set(before.keys) == Set(Self.evidence.map(\.rawValue)),
                   Self.validDigests(before) else { throw Failure.invalidState }
             return before
         }
-        let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+        // Older pending records have no staged name.
+        let stagedName = try fields["staged_name"].map { raw -> String in
+            guard let name = raw as? String, Self.isStagedName(name) else { throw Failure.invalidState }
+            return name
+        }
+        let identity = Identity(device: device, inode: inode)
+        let settings = try settingsDirectory(create: false)
+        let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
-        // A key shows the rename happened, even after an editor replaced the file, when it now holds
-        // the target value and held something else before the write. Older states compare the fallback.
-        let installed = try Self.evidence.contains { key in
-            let name = key.rawValue
-            let prior = before.map { $0[name] } ?? fallback?.applied[name]
-            return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
+        var staged: Directory.Staged?
+        let installed: Bool
+        if current?.fingerprint.identity == identity {
+            installed = true
+        } else if let stagedName, let settings {
+            // Only the rename consumes the staged file: `use` removes it after putting the state back.
+            // Anything that can't confirm either case leaves the pending record for a later attempt.
+            switch try settings.identity(of: stagedName, stat: statEntry) {
+            case .absent:
+                installed = true
+            case .present(identity):
+                installed = false
+                staged = Directory.Staged(name: stagedName, identity: identity)
+            case .present:
+                throw Failure.invalidState
+            }
+        } else {
+            // A key shows the rename happened, even after an editor replaced the file, when it now holds
+            // the target value and held something else before the write. Older states compare the fallback.
+            installed = try Self.evidence.contains { key in
+                let name = key.rawValue
+                let prior = before.map { $0[name] } ?? fallback?.applied[name]
+                return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
+            }
         }
-        if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
-            try writeRecord(record, in: directory)
-            return record
-        }
-        if let fallback {
-            let prior = Record(target: fallback, previous: fallbackPrevious)
-            try writeRecord(prior, in: directory)
-            return prior
-        }
-        try clearRecord(directory)
-        return nil
+        let reconciled = installed ? record : fallback.map { Record(target: $0, previous: fallbackPrevious, stash: fallbackStash) }
+        return Reconciled(record: reconciled, pending: true, leftover: staged)
     }
 
+    /// The name `Directory.stage` gives a staged file, so it can only refer to a file in the settings directory.
+    private static func isStagedName(_ name: String) -> Bool {
+        name.utf8.allSatisfy { $0 < 0x80 } && name.range(
+            of: #"^\.host-activation-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\.tmp\z"#,
+            options: .regularExpression) != nil
+    }
+
+    /// Without anything stashed the record keeps the version 1 layout, which earlier releases read.
     private func writeRecord(_ record: Record, in directory: Directory, pending: Pending? = nil) throws {
+        let version2 = !record.stash.isEmpty || pending?.fallback?.stash.isEmpty == false
         var fields = record.target.fields
-        fields["version"] = 1
+        fields["version"] = version2 ? 2 : 1
         fields["settings_path"] = settingsURL.path
         fields["previous"] = Self.encodePrevious(record.previous)
-        fields["pending"] = pending?.fields
+        if version2 { fields["stash"] = record.stash.fields }
+        fields["pending"] = pending?.fields(version2: version2)
         let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
         guard data.count <= Self.stateLimit else { throw Failure.invalidState }
+        try publishState(data, in: directory)
+    }
+
+    private func publishState(_ data: Data, in directory: Directory) throws {
         let temp = try directory.stage(data, mode: 0o600)
         defer { directory.discard(temp) }
         try directory.publish(temp, as: paths.pluginHostActivationFile.lastPathComponent)
         try directory.sync()
+    }
+
+    private func stateFile(_ directory: Directory) throws -> Snapshot? {
+        do {
+            return try directory.read(paths.pluginHostActivationFile.lastPathComponent, limit: Self.stateLimit, privateFile: true)
+        } catch { throw Failure.invalidState }
     }
 
     /// Every key is listed with `present`, so an absent original is restored by removing the key.
@@ -433,7 +678,8 @@ public struct PluginHostActivation {
     }
 
     private func clearRecord(_ directory: Directory) throws {
-        guard unlinkat(directory.fd, paths.pluginHostActivationFile.lastPathComponent, 0) == 0 else { throw Failure.io }
+        guard unlinkat(directory.fd, paths.pluginHostActivationFile.lastPathComponent, 0) == 0 || errno == ENOENT
+        else { throw Failure.io }
         try directory.sync()
     }
 
@@ -517,8 +763,19 @@ public struct PluginHostActivation {
             }
             comma = byte == 44
         }
-        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.unsafeSettings }
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        guard !mergesKeys(parsed), let result = parsed as? [String: Any] else { throw Failure.unsafeSettings }
         return result
+    }
+
+    /// Foundation keeps keys such as `K` and U+212A KELVIN SIGN apart, but a Swift dictionary treats
+    /// canonically equivalent keys as one and would silently drop a value.
+    private static func mergesKeys(_ value: Any) -> Bool {
+        if let object = value as? NSDictionary {
+            return (object as? [String: Any])?.count != object.count || object.allValues.contains(where: mergesKeys)
+        }
+        if let array = value as? NSArray { return array.contains(where: mergesKeys) }
+        return false
     }
 
     private static func truthy(_ value: Any?) -> Bool {
@@ -542,13 +799,6 @@ public struct PluginHostActivation {
         return "\(scheme)://\(shown)" + (address.port.map { ":\($0)" } ?? "")
     }
 
-    private static func modelKeys(_ env: [String: Any]) -> [String] {
-        env.keys.filter { key in
-            key == "ANTHROPIC_SMALL_FAST_MODEL"
-                || (key.hasPrefix("ANTHROPIC_DEFAULT_") && key.hasSuffix("_MODEL") && key.count > 24)
-        }.sorted()
-    }
-
     private static func requireCompatible(_ document: [String: Any], env: [String: Any]) throws {
         if document["apiKeyHelper"] != nil { throw Failure.conflict("apiKeyHelper") }
         for name in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] where truthy(env[name]) {
@@ -570,6 +820,10 @@ public struct PluginHostActivation {
 
     private static func digest(_ data: Data) -> String {
         "sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private enum Entry: Equatable {
+        case present(Identity), absent
     }
 
     private struct Identity: Equatable {
@@ -697,6 +951,14 @@ public struct PluginHostActivation {
         }
 
         func discard(_ temp: Staged) { unlinkat(fd, temp.name, 0) }
+
+        /// Without following a symbolic link. Errors other than a missing entry are thrown.
+        func identity(of name: String, stat entry: StatEntry) throws -> Entry {
+            var info = stat()
+            if entry(fd, name, &info) == 0 { return .present(Identity(info)) }
+            guard errno == ENOENT else { throw Failure.io }
+            return .absent
+        }
 
         func publish(_ temp: Staged, as name: String, exclusively: Bool = false) throws {
             let result = exclusively
