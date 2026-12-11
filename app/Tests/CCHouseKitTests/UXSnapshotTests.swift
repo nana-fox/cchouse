@@ -1067,7 +1067,7 @@ final class UXSnapshotTests: XCTestCase {
             }
         }
         XCTAssertEqual(Set(sheets), ["NodeSheet", "ExportBackupSheet", "AccountEntrySheet", "PreferencesSheet", "GuideSheet",
-                                     "ExtensionsSheet"])
+                                     "ExtensionsSheet", "HostConnectConfirmationSheet"])
         let setup = try source("UI/BaseSetupView.swift")
         XCTAssertTrue(setup.contains("CCSheet(title"), "the 运行环境 sheet shares the shell")
     }
@@ -1112,7 +1112,7 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// 扩展… entry points (docs/ux/README.md §11.1): below 偏好设置… in the cchouse and status menus without a
+    /// 扩展管理… entry points (docs/ux/README.md §11.1): below 偏好设置… in the cchouse and status menus without a
     /// shortcut, gated only by another open sheet; 偏好设置 itself gains no extension page.
     func testSourceLintExtensionsEntries() throws {
         let appDelegate = try source("AppDelegate.swift")
@@ -1120,13 +1120,16 @@ final class UXSnapshotTests: XCTestCase {
         let entries = lines.indices.filter { lines[$0].contains("withTitle: ExtensionsEntrySpec.title, action: #selector(extensions)") }
         XCTAssertEqual(entries.count, 2, "cchouse menu and status menu")
         for index in entries {
-            XCTAssertTrue(lines[index].contains("keyEquivalent: \"\""), "扩展… has no shortcut")
-            XCTAssertTrue(lines[index - 1].contains("\"偏好设置…\""), "扩展… sits right below 偏好设置…")
+            XCTAssertTrue(lines[index].contains("keyEquivalent: \"\""), "扩展管理… has no shortcut")
+            XCTAssertTrue(lines[index - 1].contains("\"偏好设置…\""), "扩展管理… sits right below 偏好设置…")
         }
         XCTAssertTrue(appDelegate.contains("return model?.canOpenExtensions == true"))
         let root = try source("UI/RootView.swift")
         XCTAssertTrue(root.contains("case .extensions: model.showExtensions()"))
-        XCTAssertTrue(root.contains("item.action != .extensions || model.canOpenExtensions"))
+        XCTAssertTrue(root.contains("case .preferences: model.sheet = .preferences"))
+        XCTAssertTrue(root.contains("case .extensions, .preferences: model.canOpenExtensions"))
+        XCTAssertTrue(root.contains("item.action == .copyCommand ? rt.id.cliAttachCommand"))
+        XCTAssertEqual(ExtensionsEntrySpec.title, "扩展管理…")
         let preferences = try source("UI/PreferencesSheet.swift")
         XCTAssertFalse(preferences.contains("扩展"), "偏好设置 stays free of extension management")
         XCTAssertFalse(preferences.contains("Extensions"))
@@ -1143,6 +1146,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(card.contains(".menuStyle(.borderlessButton)") && card.contains("Image(systemName: \"ellipsis\")"))
         XCTAssertTrue(card.contains(".accessibilityLabel(\"更多操作 \\(name)\")"))
         XCTAssertTrue(card.contains(".accessibilityLabel(\"启动 \\(name)\")"))
+        XCTAssertTrue(card.contains(".toggleStyle(.checkbox)"))
+        XCTAssertFalse(card.contains("已停止使用"), "disconnect feedback should use the same wording for both controls")
+        XCTAssertTrue(card.contains(".id(checkboxRevision)"), "a refused checkbox click must reset the native control")
+        XCTAssertTrue(card.contains("case .loopbackInUse"))
+        XCTAssertTrue(card.contains("model.sheet = .hostConnect"))
+        let confirmation = try source("UI/HostConnectConfirmationSheet.swift")
+        XCTAssertTrue(confirmation.contains(".keyboardShortcut(.cancelAction)"))
+        XCTAssertTrue(confirmation.contains(".keyboardShortcut(.defaultAction)"))
+        XCTAssertTrue(confirmation.contains("paused: stationary"))
         XCTAssertFalse(card.contains("Text(\"启动\")") || card.contains("打开配置"))
     }
 
@@ -1264,7 +1276,7 @@ final class UXSnapshotTests: XCTestCase {
         let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
         XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
         XCTAssertFalse(triggerSection.contains(".popover("), "MoreMenu trigger must not fall back to fake .popover")
-        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item)"), "native Menu items surface disabled reasons & code subtitles")
+        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item)"), "native Menu items surface disabled reasons")
 
         let entrySheet = try source("UI/AccountEntrySheet.swift")
         let entryTrailing = entrySheet
@@ -1368,7 +1380,7 @@ final class UXSnapshotTests: XCTestCase {
 
     func testNativeMoreMenuSubtitlesAndDisabledReasons() {
         let stoppedIdle = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
-                                              cliInstalled: false, attachCommand: "cch attach cc01",
+                                              cliInstalled: false,
                                               showsDefaultControls: true, isDefault: false,
                                               baseAvailable: true, baseWorking: false)
         let restartIdle = stoppedIdle.entries.compactMap { entry -> MoreMenuSpec.Item? in
@@ -1378,7 +1390,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(restartIdle.flatMap(MoreMenu.menuSubtitle(for:)), "已关机")
 
         let busy = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: "正在重置账号环境", operationStatus: "正在重置…",
-                                       cliInstalled: false, attachCommand: "cch attach cc01",
+                                       cliInstalled: false,
                                        showsDefaultControls: true, isDefault: false,
                                        baseAvailable: true, baseWorking: false)
         let deleteItem = busy.entries.compactMap { entry -> MoreMenuSpec.Item? in
@@ -1388,14 +1400,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境")
 
         let cliReady = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
-                                           cliInstalled: true, attachCommand: "cch attach claude",
+                                           cliInstalled: true,
                                            showsDefaultControls: false, isDefault: false,
                                            baseAvailable: true, baseWorking: false)
         let copyItem = cliReady.entries.compactMap { entry -> MoreMenuSpec.Item? in
             if case .item(let i) = entry, i.action == .copyCommand { return i }
             return nil
         }.first
-        XCTAssertEqual(copyItem.flatMap(MoreMenu.menuSubtitle(for:)), "cch attach claude")
+        XCTAssertNotNil(copyItem)
+        XCTAssertNil(copyItem.flatMap(MoreMenu.menuSubtitle(for:)))
     }
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
@@ -1417,8 +1430,22 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true, account: config)
         defer { dispose(model, root) }
         let account = try XCTUnwrap(model.selected)
-        try shot("account-menu-copy-command", MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: true),
-                 model: model)
+        let other = fixtureAccount()
+        try model.store.save(other)
+        try model.setDefaultAccount(model.added(other))
+        XCTAssertFalse(model.isDefault(account))
+        let menu = MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: true)
+        XCTAssertEqual(fitting(menu, model: model).width, 248)
+        try shot("account-menu-copy-command", menu, model: model)
+    }
+
+    func testRenderAccountMenuRestarting() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let account = try XCTUnwrap(model.selected)
+        let permit = try XCTUnwrap(account.beginOperation(.restart))
+        defer { account.finishOperation(permit) }
+        try shot("account-menu-restarting", MoreMenu(rt: account, previewOpen: true, previewCLIInstalled: false), model: model)
     }
 
     func testRenderWorkspaceStartupUnconfirmed() throws {
@@ -1502,10 +1529,6 @@ final class UXSnapshotTests: XCTestCase {
                                                           previewUsage: Self.usageFixture),
                  model: workspace)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
-        let busy = account
-        let busyPermit = try XCTUnwrap(busy.beginOperation(.restart))
-        try shot("account-menu-restarting", MoreMenu(rt: busy, previewOpen: true), model: ready)
-        busy.finishOperation(busyPermit)
         try shot("welcome-disabled", WelcomeView(), model: model, canvas: Self.pageCanvas)
     }
 
@@ -1867,18 +1890,18 @@ final class UXSnapshotTests: XCTestCase {
                         local: true, removing: false)])
 
     private static func cardRow(_ facts: PluginRowSpec.Facts) -> ExtensionsCard.Preview {
-        .rows([(name: "Hello HTTP", spec: .derive(facts))])
+        .rows([(name: "Hello HTTP", spec: .derive(facts, name: "Hello HTTP"))])
     }
 
     private static let runningCard = cardRow(.init(phase: .running, enabled: true, toggleAllowed: true, guestReady: true,
                                                    port: 43125, hostEligible: true))
     private static let activationCard = ExtensionsCard.Preview.rows([
         (name: "Hello HTTP", spec: .derive(.init(phase: .running, enabled: true, toggleAllowed: true,
-                                                port: 43125, hostEligible: true))),
-        (name: "Hello HTTP · 已激活", spec: .derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
-                                                        hostActive: true))),
-        (name: "Hello HTTP · 已停用", spec: .derive(.init(phase: .stopped, enabled: false, toggleAllowed: true,
-                                                        hostEligible: true))),
+                                                port: 43125, hostEligible: true, otherActiveAccount: "cc02"), name: "Hello HTTP")),
+        (name: "Example Relay", spec: .derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                                    hostActive: true), name: "Example Relay")),
+        (name: "Example Adapter", spec: .derive(.init(phase: .stopped, enabled: false, toggleAllowed: true,
+                                                      hostEligible: true), name: "Example Adapter")),
     ])
 
     func testExtensionsCardObservesFirstHostActivationAndRestore() async throws {
@@ -1947,47 +1970,19 @@ final class UXSnapshotTests: XCTestCase {
         """
         let failure = HostPluginActivation.UseFailure(reason: .conflict("apiKeyHelper"), port: credential.hostPort, plugin: id,
                                                           account: rt.id)
-        let fallback = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id, name: "Hello HTTP"))
+        let fallback = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id))
         XCTAssertEqual(fallback.title, "无法自动设置 Claude Code")
-        XCTAssertNil(fallback.replacingLoopback)
         XCTAssertEqual(fallback.message, "~/.claude/settings.json 中的 apiKeyHelper 与扩展冲突，请先移除\n\n" + manual)
         XCTAssertFalse(fallback.message.contains(credential.token))
 
-        let local = "http://127.0.0.1:3425"
-        func confirmation(_ stashKeys: [String]) throws -> ExtensionsCard.ManualConfiguration {
-            let loopback = HostPluginActivation.UseFailure(reason: .loopbackInUse(local, stashKeys: stashKeys),
-                                                           port: credential.hostPort, plugin: id, account: rt.id)
-            return try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: loopback, rt: rt, id: id, name: "Hello HTTP"))
-        }
-        let few = try confirmation(["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
-        XCTAssertEqual(few.title, "替换本机 Claude Code 的连接地址？")
-        XCTAssertEqual(few.replacingLoopback, local)
-        XCTAssertEqual(few.message, """
-        ~/.claude/settings.json 已指向 \(local)。
-
-        切换后新会话将改用「Hello HTTP」，并暂存现有 2 项模型设置；停止使用时自动还原。
-        """)
-        XCTAssertFalse(few.message.contains(credential.token))
-        XCTAssertFalse(few.message.contains("ANTHROPIC_DEFAULT_SONNET_MODEL"))
-        XCTAssertFalse(few.message.contains("<复制后粘贴>"))
-        let many = try confirmation(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                                     "ANTHROPIC_MODEL", "model", "modelOverrides", "modelPicker"])
-        XCTAssertEqual(many.message, """
-        ~/.claude/settings.json 已指向 \(local)。
-
-        切换后新会话将改用「Hello HTTP」，并暂存现有 7 项模型设置；停止使用时自动还原。
-        """)
-        XCTAssertEqual(try confirmation([]).message, """
-        ~/.claude/settings.json 已指向 \(local)。
-
-        切换后新会话将改用「Hello HTTP」；停止使用时自动还原原设置。
-        """)
-        XCTAssertTrue(ExtensionsCard.useFeedback(stashedKeys: []) == ("已设为本机 Claude Code 使用", 1.5))
-        XCTAssertTrue(ExtensionsCard.useFeedback(stashedKeys: ["model", "modelPicker"]) == ("已设为本机使用，暂存 2 项模型设置", 3))
-        for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState] {
+        let unsafe = HostPluginActivation.UseFailure(reason: .unsafeSettings, port: credential.hostPort, plugin: id,
+                                                         account: rt.id)
+        XCTAssertTrue(try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: unsafe, rt: rt, id: id)).message.hasSuffix(manual))
+        for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState,
+                       .loopbackInUse("http://127.0.0.1:3425", stashKeys: [])] {
             let plain = HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
                                                           account: rt.id)
-            XCTAssertNil(ExtensionsCard.ManualConfiguration(failure: plain, rt: rt, id: id, name: "Hello HTTP"))
+            XCTAssertNil(ExtensionsCard.ManualConfiguration(failure: plain, rt: rt, id: id))
         }
 
         let pasteboard = NSPasteboard.withUniqueName()
@@ -2072,7 +2067,7 @@ final class UXSnapshotTests: XCTestCase {
                                  applicationPreview: loadingApps), model: empty)
     }
 
-    private func installSampleIcon(for entry: PluginLibrary.Entry, in paths: CCHPaths) throws -> URL {
+    private func installSampleIcon(for entry: PluginLibrary.Entry, in paths: CCHPaths, hostEligible: Bool = false) throws -> URL {
         let artifact = try XCTUnwrap(paths.pluginArtifact(entry.sha256))
         let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
             .ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
@@ -2090,6 +2085,9 @@ final class UXSnapshotTests: XCTestCase {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(icon.tiffRepresentation)))
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         try FileOps.writeAtomically(png, to: artifact.appendingPathComponent("icon.png"), mode: 0o444)
+        if hostEligible {
+            return try ExtensionsUXFixture.installHostManifest(for: entry, in: paths)
+        }
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: artifact.path)
         return artifact
     }
@@ -2104,7 +2102,7 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
         for dark in [false, true] {
-            try shot("account-menu-extensions" + (dark ? "-dark" : ""), MoreMenu(rt: rt, previewOpen: true), model: model, dark: dark)
+            try shot("account-menu-extensions" + (dark ? "-dark" : ""), MoreMenu(rt: rt, previewOpen: true, previewCLIInstalled: false), model: model, dark: dark)
         }
         // 0 extensions: the card is absent and 概览 is the same as before.
         XCTAssertFalse(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
@@ -2112,13 +2110,15 @@ final class UXSnapshotTests: XCTestCase {
 
         // Installed, the live projection of a stopped account with the intent off: 未启动.
         let entry = try ExtensionsUXFixture.entry()
-        let artifact = try installSampleIcon(for: entry, in: rt.paths)
+        let artifact = try installSampleIcon(for: entry, in: rt.paths, hostEligible: true)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
         var library = PluginLibrary()
         library.plugins = [entry]
         model.store.pluginLibrary = library
         XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
-        XCTAssertEqual(PluginRowSpec.derive(ExtensionsCard.facts(library.plugins[0], rt: rt)).text, "未启动")
+        let stopped = PluginRowSpec.derive(ExtensionsCard.facts(entry, rt: rt), name: entry.name)
+        XCTAssertEqual(stopped.text, "未启动")
+        XCTAssertEqual(stopped.hostCheckbox, .init(isOn: false, disabledReason: "先启动 Hello HTTP"))
         for dark in [false, true] {
             try shot("overview-extensions-stopped" + (dark ? "-dark" : ""), OverviewView(rt: rt), model: model,
                      canvas: CGSize(width: 720, height: 760), dark: dark)
@@ -2130,7 +2130,7 @@ final class UXSnapshotTests: XCTestCase {
         typealias F = PluginRowSpec.Facts
         let states: [(String, ExtensionsCard.Preview)] = [
             ("运行中", Self.runningCard),
-            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostActive: true))),
+            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true, hostActive: true))),
             ("已暂停联网", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: true, guestReady: true))),
             ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
                                          gateReason: AccountTxn.Kind.exportBackup.status))),
@@ -2159,6 +2159,40 @@ final class UXSnapshotTests: XCTestCase {
                      ExtensionsCard(rt: rt, preview: Self.activationCard).fixedSize(horizontal: false, vertical: true)
                          .frame(width: 480).padding(16).background(Palette.canvas),
                      model: model, dark: dark)
+        }
+    }
+
+    func testHostCheckboxKeepsCardHeightWithRunSwitchOff() throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let off = Self.cardRow(.init(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true))
+        let on = Self.cardRow(.init(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true))
+        for width: CGFloat in [480, 524] {
+            let offHeight = fitting(ExtensionsCard(rt: rt, preview: off).frame(width: width), model: model).height
+            let onHeight = fitting(ExtensionsCard(rt: rt, preview: on).frame(width: width), model: model).height
+            XCTAssertEqual(offHeight, onHeight, accuracy: 0.5)
+        }
+    }
+
+    func testRenderHostConnectConfirmationShots() throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let paths = model.store.paths
+        let entry = try ExtensionsUXFixture.entry()
+        let artifact = try installSampleIcon(for: entry, in: paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
+        for (name, count, dark) in [("host-connect-confirmation", 2, false),
+                                    ("host-connect-confirmation-dark", 2, true),
+                                    ("host-connect-confirmation-no-models", 0, false)] {
+            let spec = HostConnectConfirmationSpec(pluginName: entry.name, currentAddress: "http://127.0.0.1:3425",
+                                                   accountDisplayName: "示例账号", stashCount: count)
+            let view = HostConnectConfirmationSheet(spec: spec, entry: entry, paths: paths, previewReduceMotion: true,
+                                                    onCancel: {}, onConfirm: {})
+            let size = fitting(view, model: model)
+            XCTAssertEqual(size.width, 356)
+            XCTAssertLessThan(size.height, 360)
+            try shot(name, view, model: model, dark: dark)
         }
     }
 

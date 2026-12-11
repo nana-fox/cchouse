@@ -464,7 +464,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         button.attributedTitle = s
     }
 
-    /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 扩展…, 退出. Never offers a direct-network bypass.
+    /// Accounts (select → 浏览器), 打开 cchouse, 偏好设置…, 扩展管理…, 退出. Never offers a direct-network bypass.
     public func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === workspaceMenu { updateWorkspaceMenu(); return }
         menu.removeAllItems()

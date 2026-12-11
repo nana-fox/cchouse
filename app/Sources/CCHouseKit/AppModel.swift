@@ -64,6 +64,8 @@ final class AppModel: ObservableObject {
         case guide
         /// The global 扩展 sheet (docs/ux/README.md §11.2).
         case extensions
+        case hostConnect(HostConnectConfirmationSpec, PluginLibrary.Entry, CCHPaths, confirm: () -> Void)
+
         var id: String {
             switch self {
             case .accountEntry: return "account-entry"
@@ -73,6 +75,7 @@ final class AppModel: ObservableObject {
             case .baseSetup: return "base"
             case .guide: return "guide"
             case .extensions: return "extensions"
+            case .hostConnect: return "host-connect"
             }
         }
     }

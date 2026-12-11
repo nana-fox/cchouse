@@ -108,7 +108,6 @@ struct PluginIconView: View {
                     .clipShape(shape)
             } else {
                 shape.fill(Palette.controlSurface)
-                    .overlay { shape.strokeBorder(Palette.hairline, lineWidth: 0.5) }
                     .overlay {
                         Text(verbatim: PluginIcon.monogram(for: name))
                             .font(.system(size: size / 2, weight: .semibold))

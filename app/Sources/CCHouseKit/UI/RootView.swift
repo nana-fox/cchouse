@@ -5,6 +5,8 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject var model: AppModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    // A changed loopback address can require a new confirmation after this sheet closes.
+    @State private var afterSheetDismiss: (() -> Void)?
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -16,7 +18,11 @@ struct RootView: View {
                 .background(Palette.canvas)
         }
         .overlay(alignment: .top) { ToastView() }
-        .sheet(item: $model.sheet) { sheet in
+        .sheet(item: $model.sheet, onDismiss: {
+            let action = afterSheetDismiss
+            afterSheetDismiss = nil
+            action?()
+        }) { sheet in
             switch sheet {
             case .accountEntry(let mode, let prefill): AccountEntrySheet(model: model, mode: mode, prefill: prefill)
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
@@ -24,6 +30,11 @@ struct RootView: View {
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
             case .baseSetup: BaseSetupView(setup: model.baseSetup, inSheet: true)
             case .guide: GuideSheet()
+            case .hostConnect(let spec, let entry, let paths, let confirm):
+                HostConnectConfirmationSheet(spec: spec, entry: entry, paths: paths, onCancel: { model.sheet = nil }) {
+                    afterSheetDismiss = confirm
+                    model.sheet = nil
+                }
             case .extensions:
                 #if DEBUG
                 ExtensionsSheet(catalog: model.extensionsCatalog, preview: model.extensionSheetPreview?.services,
@@ -289,7 +300,6 @@ struct WorkspaceTabPicker: View {
 struct MoreMenu: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var rt: AccountRuntime
-    @State private var open = false
     var inToolbar = false
     var previewOpen = false
     var previewCLIInstalled: Bool?
@@ -320,6 +330,7 @@ struct MoreMenu: View {
                         }
                     }
                     .disabled(!isEnabled(item))
+                    .help(help(for: item))
                 }
             }
         } label: {
@@ -331,14 +342,16 @@ struct MoreMenu: View {
     }
 
     static func menuSubtitle(for item: MoreMenuSpec.Item) -> String? {
-        !item.isEnabled ? item.disabledReason : item.code
+        item.disabledReason
     }
 
     private var spec: MoreMenuSpec {
-        .derive(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal, operationStatus: rt.operation?.kind.status,
-                cliInstalled: previewCLIInstalled ?? model.cliInstalled, attachCommand: rt.id.cliAttachCommand,
-                showsDefaultControls: model.showsDefaultControls, isDefault: model.isDefault(rt),
-                baseAvailable: model.baseAvailable, baseWorking: model.baseSetup.isWorking)
+        let cliInstalled = previewCLIInstalled ?? model.cliInstalled
+        return .derive(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal, operationStatus: rt.operation?.kind.status,
+                       cliInstalled: cliInstalled,
+                       showsDefaultControls: AppModel.showsDefaultControls(accounts: model.runtimes.count, cliInstalled: cliInstalled),
+                       isDefault: model.isDefault(rt),
+                       baseAvailable: model.baseAvailable, baseWorking: model.baseSetup.isWorking)
     }
 
     private var menuContent: some View {
@@ -353,17 +366,17 @@ struct MoreMenu: View {
                 case .separator:
                     Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
                 case .item(let item):
-                    MoreMenuRow(title: item.title, code: item.code, danger: item.danger) {
-                        open = false
+                    MoreMenuRow(title: item.title, subtitle: Self.menuSubtitle(for: item), danger: item.danger) {
                         perform(item.action)
                     }
                     .disabled(!isEnabled(item))
-                    .help(item.disabledReason ?? item.code ?? "")
+                    .help(help(for: item))
                 }
             }
         }
         .padding(5)
         .frame(width: MoreMenuSpec.width)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: Radius.inline))
     }
 
     private func perform(_ action: MoreMenuSpec.Action) {
@@ -374,12 +387,20 @@ struct MoreMenu: View {
         case .exportBackup: model.sheet = .exportBackup(rt)
         case .reset: model.dialog = .reset(rt)
         case .extensions: model.showExtensions()
+        case .preferences: model.sheet = .preferences
         case .delete: model.dialog = .delete(rt)
         }
     }
 
     private func isEnabled(_ item: MoreMenuSpec.Item) -> Bool {
-        item.isEnabled && (item.action != .extensions || model.canOpenExtensions)
+        switch item.action {
+        case .extensions, .preferences: model.canOpenExtensions
+        default: item.isEnabled
+        }
+    }
+
+    private func help(for item: MoreMenuSpec.Item) -> String {
+        item.action == .copyCommand ? rt.id.cliAttachCommand : (item.disabledReason ?? "")
     }
 
     private func copy(_ s: String) {
@@ -391,7 +412,7 @@ struct MoreMenu: View {
 
 private struct MoreMenuRow: View {
     var title: String
-    var code: String? = nil
+    var subtitle: String?
     var danger = false
     var action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
@@ -400,18 +421,18 @@ private struct MoreMenuRow: View {
     var body: some View {
         let lit = hovered && isEnabled
         Button(action: action) {
-            HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.cc(.body))
                     .foregroundStyle(lit ? .white : (!isEnabled ? Palette.ink3 : (danger ? Palette.red : Palette.ink)))
-                Spacer(minLength: 8)
-                if let code {
-                    Text(code)
-                        .font(.cc(.caption, design: .monospaced))
-                        .foregroundStyle(lit ? Color.white.opacity(0.82) : Palette.ink3)
-                        .lineLimit(1).truncationMode(.middle)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.cc(.caption))
+                        .foregroundStyle(Palette.ink3)
+                        .lineLimit(2)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10).padding(.vertical, 6.5)
             .background(
                 RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)

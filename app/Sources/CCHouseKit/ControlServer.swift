@@ -378,8 +378,8 @@ final class ControlServer {
                                            "state": result.state.rawValue, "host": "127.0.0.1",
                                            "port": result.port, "listening": result.listening])
             case .pluginOff(let id, let selection):
-                let account = try await model.plugins.disable(id, selection: selection)
-                return ControlResponse.ok(["account": account.rawValue, "plugin": id, "state": PluginPhase.stopped.rawValue])
+                let result = try await model.plugins.disable(id, selection: selection)
+                return ControlResponse.ok(["account": result.account.rawValue, "plugin": id, "state": PluginPhase.stopped.rawValue])
             case .pluginUse(let id, let selection, let expected):
                 let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
                 var fields: [String: Any] = ["account": result.account.rawValue, "plugin": id,

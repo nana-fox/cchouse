@@ -11,7 +11,6 @@
     "content" : "rows",
     "id" : "1-removing",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -27,7 +26,6 @@
     "content" : "rows",
     "id" : "2-settings-unreadable",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -43,7 +41,6 @@
     "content" : "rows",
     "id" : "3-offline-or-pending",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -59,7 +56,6 @@
     "content" : "rows",
     "id" : "4-host-direct",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -75,7 +71,6 @@
     "content" : "rows",
     "id" : "5-exporting",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -91,7 +86,6 @@
     "content" : "rows",
     "id" : "6-operation",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -107,7 +101,6 @@
     "content" : "rows",
     "id" : "7-stopped",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -123,7 +116,6 @@
     "content" : "rows",
     "id" : "8-vm-stopped",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -139,7 +131,6 @@
     "content" : "rows",
     "id" : "9-vm-starting",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -155,7 +146,6 @@
     "content" : "rows",
     "id" : "10-restart-required",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -171,7 +161,6 @@
     "content" : "rows",
     "id" : "11-store-unavailable",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -187,7 +176,6 @@
     "content" : "rows",
     "id" : "12-guest-not-ready",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -204,7 +192,6 @@
     "id" : "13-unsupported",
     "spec" : {
       "help" : "重启或重置账号环境后再试",
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -220,7 +207,6 @@
     "content" : "rows",
     "id" : "14-network-paused",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -236,7 +222,6 @@
     "content" : "rows",
     "id" : "15-connecting",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -252,7 +237,6 @@
     "content" : "rows",
     "id" : "16-port-in-use",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -269,7 +253,6 @@
     "id" : "17-failed",
     "spec" : {
       "help" : "扩展文件校验失败",
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -285,7 +268,6 @@
     "content" : "rows",
     "id" : "18-unavailable",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -302,7 +284,6 @@
     "id" : "19-running",
     "spec" : {
       "address" : "127.0.0.1:43125",
-      "hostAction" : "不可用",
       "menu" : [
         "复制地址",
         "复制令牌"
@@ -319,7 +300,6 @@
     "content" : "rows",
     "id" : "20-other",
     "spec" : {
-      "hostAction" : "不可用",
       "menu" : [
 
       ],
@@ -335,7 +315,10 @@
     "content" : "rows",
     "id" : "host-switch-off",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "先启动 Hello HTTP",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -351,7 +334,9 @@
     "content" : "rows",
     "id" : "host-use-vm-stopped",
     "spec" : {
-      "hostAction" : "使用",
+      "hostCheckbox" : {
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -367,9 +352,29 @@
     "content" : "rows",
     "id" : "host-active-vm-stopped",
     "spec" : {
-      "hostAction" : "使用中",
+      "hostCheckbox" : {
+        "isOn" : true
+      },
       "menu" : [
-        "停止使用"
+
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-active-manifest-unavailable",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true
+      },
+      "menu" : [
+
       ],
       "red" : false,
       "row" : 8,
@@ -384,7 +389,9 @@
     "id" : "host-use-running",
     "spec" : {
       "address" : "127.0.0.1:43125",
-      "hostAction" : "使用",
+      "hostCheckbox" : {
+        "isOn" : false
+      },
       "menu" : [
         "复制地址",
         "复制令牌"
@@ -402,11 +409,12 @@
     "id" : "host-active-running",
     "spec" : {
       "address" : "127.0.0.1:43125",
-      "hostAction" : "使用中",
+      "hostCheckbox" : {
+        "isOn" : true
+      },
       "menu" : [
         "复制地址",
-        "复制令牌",
-        "停止使用"
+        "复制令牌"
       ],
       "red" : false,
       "row" : 19,
@@ -418,9 +426,52 @@
   },
   {
     "content" : "rows",
+    "id" : "host-active-elsewhere",
+    "spec" : {
+      "address" : "127.0.0.1:43125",
+      "hostCheckbox" : {
+        "isOn" : false,
+        "otherAccountLabel" : "当前：cc02"
+      },
+      "menu" : [
+        "复制地址",
+        "复制令牌"
+      ],
+      "red" : false,
+      "row" : 19,
+      "state" : "running",
+      "text" : "运行中",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-gated",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "正在重启账号环境",
+        "isOn" : false
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 6,
+      "state" : "waiting_vm",
+      "text" : "正在重启账号环境",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
     "id" : "live-fixed-stopped",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "先启动 Hello HTTP",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -436,7 +487,10 @@
     "content" : "rows",
     "id" : "live-fixed-exporting",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "正在导出备份",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -452,7 +506,10 @@
     "content" : "rows",
     "id" : "live-fixed-restarting",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "正在重启账号环境",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -468,7 +525,10 @@
     "content" : "rows",
     "id" : "live-offline",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "绑定代理后可用",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -484,7 +544,10 @@
     "content" : "rows",
     "id" : "live-pending",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "绑定代理后可用",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
@@ -500,7 +563,10 @@
     "content" : "rows",
     "id" : "live-host-direct",
     "spec" : {
-      "hostAction" : "不可用",
+      "hostCheckbox" : {
+        "disabledReason" : "本机网络不可用",
+        "isOn" : false
+      },
       "menu" : [
 
       ],
