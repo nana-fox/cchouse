@@ -83,12 +83,10 @@ got_sha="$(/usr/bin/plutil -extract CCHGitCommit raw "$APP/Contents/Info.plist" 
   exit 1
 }
 
-raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
-chmod 0700 "$raw_home"
-HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit-stage.XXXXXX")"
-chmod 0700 "$STAGE_DIR"
+raw_home=""
+STAGE_DIR=""
 LAUNCHED_PID=""
+KEPT_OPEN_READY=0
 
 kill_tracked_app() {
   if [ -n "${LAUNCHED_PID:-}" ]; then
@@ -99,13 +97,19 @@ kill_tracked_app() {
 }
 
 cleanup() {
-  rm -rf "${STAGE_DIR:-}"
-  if [ "$KEEP_OPEN" -eq 0 ]; then
+  if [ "$KEPT_OPEN_READY" -eq 0 ]; then
     kill_tracked_app
-    rm -rf "$HOME_DIR"
+    [ -z "$raw_home" ] || rm -rf -- "$raw_home"
   fi
+  [ -z "$STAGE_DIR" ] || rm -rf -- "$STAGE_DIR"
 }
 trap cleanup EXIT
+
+raw_home="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit.XXXXXX")"
+chmod 0700 "$raw_home"
+HOME_DIR="$(python3 -I "$ROOT/scripts/dev-run-guard.py" guard "$raw_home" "$OFFICIAL_HOME")"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cchouse-ux-audit-stage.XXXXXX")"
+chmod 0700 "$STAGE_DIR"
 
 python3 - "$HOME_DIR" "$ROOT" <<'PY'
 import hashlib, json, os, sys
@@ -252,6 +256,12 @@ state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 os.chmod(state_file, 0o600)
 PY
 
+app_env=(
+  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE -u CCH_PREVIEW_MENU
+  "CCHOUSE_HOME=$HOME_DIR"
+  CCH_UI_PREVIEW=1
+)
+
 wait_and_capture() {
   local out_file="$1"
   local capture_mode="$2" # main | sheet | menu | workspace-menu
@@ -270,10 +280,8 @@ wait_and_capture() {
     background=0
   fi
   local launch_env=(
-    env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE
+    "${app_env[@]}"
     "CCH_BACKGROUND=$background"
-    "CCHOUSE_HOME=$HOME_DIR"
-    "CCH_UI_PREVIEW=1"
     "CCH_PREVIEW_DESKTOP=$desktop"
     "CCH_PREVIEW_NARROW=$narrow"
   )
@@ -519,26 +527,30 @@ for f in "${expected[@]}"; do
 done
 
 mkdir -p "$OUT_DIR"
+artifacts=()
 for f in "${expected[@]}"; do
   mv -f "$STAGE_DIR/$f" "$OUT_DIR/$f"
   [ ! -L "$OUT_DIR/$f" ] && [ -f "$OUT_DIR/$f" ] && [ -s "$OUT_DIR/$f" ] || {
     echo "ux-live-audit: failed to write regular file $OUT_DIR/$f" >&2
     exit 1
   }
+  artifacts+=("$OUT_DIR/$f")
 done
+ls -lh -- "${artifacts[@]}"
 
 if [ "$KEEP_OPEN" -eq 1 ]; then
   kill_tracked_app
   keep_background=$((1 - FOREGROUND))
-  env -u CCH_XRAY -u CCH_NETHELPER -u CCH_SECRET_STORE -u CCH_PREVIEW_SHOWCASE \
-    CCH_BACKGROUND="$keep_background" CCHOUSE_HOME="$HOME_DIR" CCH_UI_PREVIEW=1 \
-    "$BIN" >/dev/null 2>&1 &
+  "${app_env[@]}" CCH_BACKGROUND="$keep_background" "$BIN" >/dev/null 2>&1 &
   LAUNCHED_PID="$!"
   sleep 1.4
+  if ! kill -0 "$LAUNCHED_PID" 2>/dev/null; then
+    echo "ux-live-audit: kept-open process exited during launch" >&2
+    exit 1
+  fi
   if [ "$FOREGROUND" -eq 1 ]; then
     swift -e "import Cocoa; NSRunningApplication(processIdentifier: $LAUNCHED_PID)?.activate(options: [.activateAllWindows])"
   fi
   echo "ux-live-audit: kept open PID=$LAUNCHED_PID HOME=$HOME_DIR"
+  KEPT_OPEN_READY=1
 fi
-
-ls -lh "$OUT_DIR"/*.png

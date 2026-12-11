@@ -12,4 +12,21 @@ final class BackgroundAutomationTests: XCTestCase {
         XCTAssertFalse(AppDelegate.isBackgroundAutomation(environment: ["CCH_BACKGROUND": "true", "CCHOUSE_HOME": "/tmp/cch-audit"]))
         XCTAssertEqual(AppDelegate.backgroundKey, "CCH_BACKGROUND")
     }
+
+    #if DEBUG
+    func testBackgroundModeIgnoresInheritedPreviewMenus() {
+        for menu in ["1", "workspace"] {
+            let environment = ["CCH_BACKGROUND": "1", "CCHOUSE_HOME": "/tmp/cch-audit", "CCH_PREVIEW_MENU": menu]
+            XCTAssertNil(AppDelegate.previewMenu(environment: environment))
+        }
+    }
+
+    func testPreviewMenusRemainAvailableOutsideBackgroundMode() {
+        for menu in ["1", "workspace"] {
+            XCTAssertEqual(AppDelegate.previewMenu(environment: [
+                "CCH_BACKGROUND": "0", "CCHOUSE_HOME": "/tmp/cch-audit", "CCH_PREVIEW_MENU": menu,
+            ]), menu)
+        }
+    }
+    #endif
 }

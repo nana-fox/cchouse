@@ -50,6 +50,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         bundleID == DevBuild.bundleID
     }
     #if DEBUG
+    nonisolated static func previewMenu(environment: [String: String]) -> String? {
+        guard !isBackgroundAutomation(environment: environment) else { return nil }
+        return environment["CCH_PREVIEW_MENU"]
+    }
+
     static func uiPreviewRefusal(root: URL, environment: [String: String], devBuild: Bool = isDevBuild()) -> String? {
         guard environment["CCH_UI_PREVIEW"] == "1" else { return nil }
         guard !AppModel.isSafeUIPreviewRoot(root, environment: environment, devBuild: devBuild) else { return nil }
@@ -270,7 +275,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // A menu action can present its own sheet immediately after showing the window.
         DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
         #if DEBUG
-        if model.isUIPreviewMode, let menu = ProcessInfo.processInfo.environment["CCH_PREVIEW_MENU"] {
+        if model.isUIPreviewMode, let menu = Self.previewMenu(environment: ProcessInfo.processInfo.environment) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self, weak w] in
                 guard let w else { return }
                 if menu == "1" {
@@ -286,7 +291,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     #if DEBUG
     private static func openPreviewMoreMenu(in window: NSWindow) {
-        guard let items = window.toolbar?.items else { return }
+        guard !runsInBackground, let items = window.toolbar?.items else { return }
         for item in items.reversed() {
             if let menu = item.menuFormRepresentation?.submenu, let view = item.view {
                 NSApp.activate(ignoringOtherApps: true)
