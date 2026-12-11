@@ -51,7 +51,7 @@
       "allowed_hosts": [
         "snapshot.debian.org"
       ],
-      "timestamp": "20261203T000000Z",
+      "timestamp": "20261211T105309Z",
       "max_concurrency": 2
     }
   },
@@ -2377,27 +2377,27 @@
     {
       "archive": "debian_security",
       "name": "chromium-common",
-      "version": "156.0.8078.114-1~deb13u1",
+      "version": "156.0.8078.149-1~deb13u1",
       "arch": "arm64",
-      "filename": "chromium-common_156.0.8078.114-1~deb13u1_arm64.deb",
-      "pool_path": "pool/updates/main/c/chromium/chromium-common_156.0.8078.114-1~deb13u1_arm64.deb",
-      "size_bytes": 36721660,
-      "sha256": "ceeb9fdf7ee8682995efba7e238f59f6387b9934e7ca292d35892d9cc83175ad"
+      "filename": "chromium-common_156.0.8078.149-1~deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/c/chromium/chromium-common_156.0.8078.149-1~deb13u1_arm64.deb",
+      "size_bytes": 36672372,
+      "sha256": "bed2a6970078b9d638e94e9fe37d4227f204dcdf6264bbde3f2ab76cfefb8776"
     },
     {
       "archive": "debian_security",
       "name": "chromium",
-      "version": "156.0.8078.114-1~deb13u1",
+      "version": "156.0.8078.149-1~deb13u1",
       "arch": "arm64",
-      "filename": "chromium_156.0.8078.114-1~deb13u1_arm64.deb",
-      "pool_path": "pool/updates/main/c/chromium/chromium_156.0.8078.114-1~deb13u1_arm64.deb",
-      "size_bytes": 79486576,
-      "sha256": "6afff8b1f954e1c6fc9dd2f03a0dd7e93bb807168527538cc1c08e7620740d46"
+      "filename": "chromium_156.0.8078.149-1~deb13u1_arm64.deb",
+      "pool_path": "pool/updates/main/c/chromium/chromium_156.0.8078.149-1~deb13u1_arm64.deb",
+      "size_bytes": 79537268,
+      "sha256": "c50ea47cc75ca13ff3f3910d336ca16cf4cf97caa6adb2af3e5bd42fd912e71f"
     }
   ],
   "packages_index": {
     "resource": "Packages.gz",
-    "sha256": "9659984f808f1cd6b51176d81c41be31d3710741b08e02309b03bd34819ece32"
+    "sha256": "1e8e27cb37d7c20a67f19c6967181057a82a6fb1f331f51d6818fc878ca3d663"
   },
-  "disk_id": "f1b81ff37878789b1f55de70f5d52b1cb47fa9414c7e185ff1af23aa129b10c4"
+  "disk_id": "21ca8e032fc871eee0b098649ee62f9b8035fb3f11546b785dcde6244d45d5e6"
 }

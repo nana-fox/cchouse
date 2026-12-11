@@ -62,6 +62,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -121,6 +122,26 @@ def pgroup_alive(pgid: int) -> bool:
         return True
     return any(not s.startswith("Z") for s in states)
 
+def runtime_failure(log):
+    prefix = "cchouse: "
+    marker = prefix + "runtime preparation failed:"
+    if marker not in log.read_text(errors="replace"):
+        return None
+
+    # Give the App time to finish writing the diagnostic before draining it.
+    time.sleep(0.5)
+    lines = iter(log.read_text(errors="replace").splitlines())
+    for line in lines:
+        if marker in line:
+            block = [line[line.index(marker) + len(prefix):]]
+            for continuation in lines:
+                if re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", continuation):
+                    break
+                block.append(continuation)
+            return "\n".join(block)
+    return None
+
+
 def await_launch(home, name, check, timeout):
     global active_process, in_drain
     log = work / (name + ".log")
@@ -129,23 +150,31 @@ def await_launch(home, name, check, timeout):
         env.pop("CCH_LAUNCHED_BY_CLI", None)
         process = subprocess.Popen([binary], env=env, stdout=stream, stderr=stream, start_new_session=True)
         active_process = process
+        failure = None
         try:
             deadline = time.monotonic() + timeout
             while not check(log):
                 if name == "fresh":
-                    for line in log.read_text(errors="replace").splitlines():
-                        if "cchouse: runtime preparation failed:" in line:
-                            sys.exit(line.partition("cchouse: ")[2])
+                    failure = runtime_failure(log)
+                    if failure is not None:
+                        print(failure, file=sys.stderr, flush=True)
+                        sys.exit(1)
                 if process.poll() is not None or time.monotonic() >= deadline:
                     sys.exit(f"release-smoke: {name} did not reach its expected state")
                 time.sleep(0.25)
         finally:
             in_drain = True
             try:
+                # Reap an exited App before signalling its group. On macOS an
+                # unreaped leader can make killpg fail with EPERM.
+                process.poll()
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    if process.poll() is None or pgroup_alive(process.pid):
+                        raise
                 drain_deadline = time.monotonic() + 25.0
                 while process.poll() is None or pgroup_alive(process.pid):
                     effective = drain_deadline
@@ -173,7 +202,7 @@ def await_launch(home, name, check, timeout):
                 in_drain = False
             if cancelled:
                 sys.exit(cancel_code)
-            if name == "fresh" and status != 0:
+            if name == "fresh" and failure is None and status != 0:
                 sys.exit(f"release-smoke: fresh App exited with status {status}")
 
 def digest(path):
