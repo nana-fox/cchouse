@@ -55,7 +55,7 @@ struct ExtensionsCard: View {
             if preview == nil, content == .rows {
                 let store = model.store
                 await Self.observeActivation(in: store.paths) {
-                    active = try? store.hostActivation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) }
+                    active = Self.activeReference(in: store)
                 }
             }
         }
@@ -73,8 +73,10 @@ struct ExtensionsCard: View {
         if case .rows(let rows)? = preview {
             return rows.map { (id: $0.name, name: $0.name, entry: nil, spec: $0.spec) }
         }
+        let activeAccountName = active.flatMap { model.runtime($0.account)?.config.displayName }
         return (model.store.pluginLibrary?.plugins ?? []).map { entry in
-            (id: entry.id, name: entry.name, entry: entry, spec: .derive(Self.facts(entry, rt: rt, active: active)))
+            let facts = Self.facts(entry, rt: rt, active: active, activeAccountName: activeAccountName)
+            return (id: entry.id, name: entry.name, entry: entry, spec: .derive(facts, name: entry.name))
         }
     }
 
@@ -112,23 +114,29 @@ struct ExtensionsCard: View {
         }
     }
 
+    static func activeReference(in store: AccountStore) -> PluginHostActivation.Reference? {
+        try? store.hostActivation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) }
+    }
+
     /// The live projection plus the account context its wording needs.
     static func facts(_ entry: PluginLibrary.Entry, rt: AccountRuntime,
-                      active: PluginHostActivation.Reference? = nil) -> PluginRowSpec.Facts {
+                      active: PluginHostActivation.Reference? = nil,
+                      activeAccountName: String? = nil) -> PluginRowSpec.Facts {
         let projection = rt.plugins.projection(entry)
         let guestReady = rt.plugins.supportsGuest == true
         let gate = rt.lifecycleRefusal
             ?? (rt.pluginBeingEdited == entry.id ? AccountTxn.Kind.configurePlugin.status : nil)
             ?? (rt.vmState == .stopping ? "正在关机…" : nil)
         let installed = entry.state == .installed
-        let manifest = installed && projection.enabled ? try? PluginArtifactStore.manifest(for: entry, in: rt.paths) : nil
+        let manifest = installed ? try? PluginArtifactStore.manifest(for: entry, in: rt.paths) : nil
         return .init(phase: projection.phase, enabled: projection.enabled, toggleAllowed: projection.toggleAllowed,
                      exportBanned: rt.plugins.startupBanned, gateReason: gate, hostDirect: rt.mode == .hostDirect,
                      vmStarting: rt.vmState == .starting, guestReady: guestReady,
                      connecting: guestReady && !rt.netConnected && !rt.pluginNetworkPaused,
                      port: projection.port, failureCode: projection.failureCode,
                      hostEligible: manifest.map { HostPluginActivation.canUse($0.http) } ?? false,
-                     hostActive: installed && active?.account == rt.id && active?.pluginID == entry.id)
+                     hostActive: installed && active?.account == rt.id && active?.pluginID == entry.id,
+                     otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : (activeAccountName ?? $0.account.rawValue) })
     }
 }
 
@@ -188,62 +196,61 @@ private struct ExtensionRow: View {
     var body: some View {
         let textLayout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                               : AnyLayout(HStackLayout(spacing: 10))
-        HStack(spacing: 10) {
-            PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20)
-            textLayout {
-                Text(name)
-                    .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
-                    .lineLimit(1).truncationMode(.tail)
-                Text(feedback ?? spec.text)
-                    .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                    .help(spec.help ?? "")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20)
+                textLayout {
+                    Text(name)
+                        .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
+                        .lineLimit(1).truncationMode(.tail)
+                    Text(feedback ?? spec.text)
+                        .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .help(spec.help ?? "")
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    if !spec.menu.isEmpty { overflow }
+                    power
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) {
-                hostAction
-                if !spec.menu.isEmpty { overflow }
-                power
+            .frame(minHeight: 24)
+            if let checkbox = spec.hostCheckbox {
+                hostAction(checkbox)
+                    .padding(.leading, 30)
             }
-            .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(minHeight: 24)
         .padding(.vertical, 9)
         .onDisappear { feedbackReset?.cancel() }
         .alert(manualConfiguration?.title ?? DialogsModifier.errorTitle, isPresented: Binding(
             get: { manualConfiguration != nil },
             set: { if !$0 { manualConfiguration = nil } }
         ), presenting: manualConfiguration) { configuration in
-            if let expected = configuration.replacingLoopback {
-                // After the alert has dismissed, so a refreshed confirmation is not cleared with it.
-                Button("备份并切换") { Task { @MainActor in use(replacingLoopback: expected) } }
-                Button("复制连接配置") { copyConfiguration(configuration) }
-                Button("取消", role: .cancel) {}
-            } else {
-                Button("复制连接配置") { copyConfiguration(configuration) }
-                Button("好", role: .cancel) {}
-            }
+            Button("复制连接配置") { copyConfiguration(configuration) }
+            Button("好", role: .cancel) {}
         } message: { configuration in
             Text(configuration.message)
         }
     }
 
-    @ViewBuilder private var hostAction: some View {
-        switch spec.hostAction {
-        case .use:
-            Button(spec.hostAction.rawValue) { use() }
-                .buttonStyle(.cc)
-                .accessibilityLabel("使用 \(name)")
-                .disabled(!spec.toggleEnabled)
-        case .active:
-            HStack(spacing: 4) {
-                Image(systemName: "checkmark").accessibilityHidden(true)
-                Text(spec.hostAction.rawValue)
+    private func hostAction(_ checkbox: PluginRowSpec.HostCheckbox) -> some View {
+        HStack(spacing: 8) {
+            Toggle(PluginRowSpec.HostCheckbox.title, isOn: Binding(
+                get: { checkbox.isOn },
+                set: { if $0 { use() } else { stopUse() } }
+            ))
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .disabled(!checkbox.isEnabled)
+            .help(checkbox.disabledReason ?? "")
+            if let otherAccount = checkbox.otherAccountLabel {
+                Text(otherAccount)
+                    .font(.cc(.caption))
+                    .foregroundStyle(Palette.ink3)
+                    .lineLimit(1)
             }
-            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-        case .unavailable:
-            EmptyView()
         }
     }
 
@@ -255,9 +262,6 @@ private struct ExtensionRow: View {
                     Button(item.rawValue, action: copyAddress)
                 case .copyToken:
                     Button(item.rawValue, action: copyToken)
-                case .stopUse:
-                    if spec.address != nil { Divider() }
-                    Button(item.rawValue, action: stopUse)
                 }
             }
         } label: {
@@ -279,13 +283,13 @@ private struct ExtensionRow: View {
             .labelsHidden()
             .accessibilityLabel("启动 \(name)")
             .disabled(!spec.toggleEnabled)
-            .help(spec.toggleEnabled ? "" : (spec.help ?? spec.text))
+            .help(spec.toggleEnabled ? "在 \(rt.config.displayName) 中运行 \(name)" : (spec.help ?? spec.text))
     }
 
     private var selection: PluginAccountSelection { .init(accountFlag: rt.id.rawValue) }
 
     private func setEnabled(_ enabled: Bool) {
-        guard !enabled, spec.hostAction == .active else {
+        guard !enabled, spec.hostCheckbox?.isOn == true else {
             model.setPlugin(id, enabled: enabled, for: rt)
             return
         }
@@ -302,13 +306,26 @@ private struct ExtensionRow: View {
 
     /// `expected` is the local address the user confirmed; the write is refused again if it changed meanwhile.
     private func use(replacingLoopback expected: String? = nil) {
-        guard model.runtime(rt.id) === rt else { return }
+        guard model.runtime(rt.id) === rt, model.canOpenExtensions, let entry else { return }
+        let active = ExtensionsCard.activeReference(in: model.store)
+        let switchedFrom = active.flatMap { reference -> String? in
+            guard reference.account != rt.id else { return nil }
+            return model.runtime(reference.account)?.config.displayName ?? reference.account.rawValue
+        }
+        let facts = ExtensionsCard.facts(entry, rt: rt, active: active)
+        guard let checkbox = PluginRowSpec.derive(facts, name: name).hostCheckbox,
+              checkbox.isEnabled, !checkbox.isOn else { return }
         do {
             let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
-            let feedback = ExtensionsCard.useFeedback(stashedKeys: result.stashedKeys)
+            let feedback = HostConnectConfirmationSpec.feedback(switchedFrom: switchedFrom,
+                                                                 backedUp: result.replacedLoopback != nil || !result.stashedKeys.isEmpty)
             flash(feedback.message, seconds: feedback.seconds)
         } catch let failure as HostPluginActivation.UseFailure {
-            if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id, name: name) {
+            if case .loopbackInUse(let currentAddress, let stashKeys) = failure.reason {
+                let spec = HostConnectConfirmationSpec(pluginName: name, currentAddress: currentAddress,
+                                                        accountDisplayName: rt.config.displayName, stashCount: stashKeys.count)
+                model.sheet = .hostConnect(spec, entry, rt.paths, confirm: { use(replacingLoopback: currentAddress) })
+            } else if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id) {
                 manualConfiguration = configuration
             } else {
                 model.dialog = .error("使用扩展失败：\(failure.reason)")
@@ -321,10 +338,9 @@ private struct ExtensionRow: View {
     private func stopUse() {
         guard model.runtime(rt.id) === rt else { return }
         do {
-            // Match the row under the activation lock. A CLI command may have changed the target
-            // while this menu was open.
-            if try model.store.hostActivation.unuse(if: { $0.account == rt.id && $0.pluginID == id }) != nil {
-                flash("已停止使用")
+            // Match the row under the activation lock in case the CLI has changed the target.
+            if let result = try model.store.hostActivation.unuse(if: { $0.account == rt.id && $0.pluginID == id }) {
+                flash(result.keptKeys.isEmpty ? "已断开接入，原设置已恢复" : "已断开接入，保留手动修改")
             }
         } catch {
             model.dialog = .error("停止使用失败：\(PluginManager.errorMessage(error))")
@@ -362,25 +378,15 @@ private struct ExtensionRow: View {
 }
 
 extension ExtensionsCard {
-    /// The row text after「使用」succeeds and how long it stays. Stashed settings get a longer notice.
-    static func useFeedback(stashedKeys: [String]) -> (message: String, seconds: Double) {
-        stashedKeys.isEmpty ? ("已设为本机 Claude Code 使用", 1.5) : ("已设为本机使用，暂存 \(stashedKeys.count) 项模型设置", 3)
-    }
-
-    /// A local address in the host settings asks to back it up and switch. Settings cchouse cannot
-    /// change still offer the manual values, including while the VM is off. Other failures get a
-    /// plain error (nil). Keep the token out of the alert and check the credential again before
-    /// putting it on the clipboard.
+    /// Keep the token out of the manual fallback and recheck the credential before copying.
     struct ManualConfiguration {
         let title: String
         let message: String
-        /// Set for the backup-and-switch confirmation: the address the user is shown.
-        let replacingLoopback: String?
         private let reference: PluginHostActivation.Reference
         private let port: UInt16
         private let tokenDigest: SHA256.Digest
 
-        init?(failure: HostPluginActivation.UseFailure, rt: AccountRuntime, id: String, name: String) {
+        init?(failure: HostPluginActivation.UseFailure, rt: AccountRuntime, id: String) {
             guard let credential = try? PluginSecrets(paths: rt.paths).load(rt.id, plugin: id),
                   credential.hostPort == failure.port else { return nil }
             let base = PluginHostActivation.Key.baseURL.rawValue
@@ -390,20 +396,8 @@ extension ExtensionsCard {
             ANTHROPIC_AUTH_TOKEN=<复制后粘贴>
             """
             switch failure.reason {
-            case .loopbackInUse(let current, let stashKeys):
-                title = "替换本机 Claude Code 的连接地址？"
-                replacingLoopback = current
-                let effect = stashKeys.isEmpty
-                    ? "切换后新会话将改用「\(name)」；停止使用时自动还原原设置。"
-                    : "切换后新会话将改用「\(name)」，并暂存现有 \(stashKeys.count) 项模型设置；停止使用时自动还原。"
-                message = """
-                ~/.claude/settings.json 已指向 \(current)。
-
-                \(effect)
-                """
             case .conflict, .unsafeSettings:
                 title = "无法自动设置 Claude Code"
-                replacingLoopback = nil
                 message = "\(failure.reason)\n\n\(manual)"
             default:
                 return nil

@@ -9,29 +9,34 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -47,29 +52,34 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -83,14 +93,11 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -98,29 +105,34 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -134,38 +146,41 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "已关机",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -185,7 +200,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -193,24 +208,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -230,7 +250,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -238,24 +258,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -273,14 +298,11 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -288,7 +310,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -296,24 +318,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -331,16 +358,14 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -348,24 +373,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -381,29 +411,34 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -419,29 +454,34 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -455,14 +495,11 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -470,29 +507,34 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -506,38 +548,41 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在启动…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -557,7 +602,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -565,24 +610,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -602,7 +652,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -610,24 +660,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -645,14 +700,11 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -660,7 +712,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -668,24 +720,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -703,16 +760,14 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -720,24 +775,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -752,29 +812,34 @@
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -789,29 +854,34 @@
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -825,43 +895,45 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -875,37 +947,40 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
           "danger" : false,
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -925,7 +1000,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -933,24 +1008,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -970,7 +1050,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -978,24 +1058,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1013,14 +1098,11 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -1028,7 +1110,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1036,24 +1118,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1071,16 +1158,14 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1088,24 +1173,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1121,7 +1211,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1129,22 +1219,27 @@
           "disabledReason" : "正在关机…",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1160,7 +1255,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1168,22 +1263,27 @@
           "disabledReason" : "正在关机…",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1197,14 +1297,11 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -1212,7 +1309,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1220,22 +1317,27 @@
           "disabledReason" : "正在关机…",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1249,16 +1351,14 @@
       "entries" : [
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在关机…",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1266,22 +1366,27 @@
           "disabledReason" : "正在关机…",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
         {
+          "action" : "reset",
+          "danger" : false,
+          "title" : "重置账号…"
+        },
+        {
           "action" : "delete",
           "danger" : true,
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1301,7 +1406,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1309,24 +1414,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1346,7 +1456,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1354,24 +1464,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1389,14 +1504,11 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "setDefault",
-          "code" : "cch claude",
           "danger" : false,
           "title" : "设为默认"
         },
@@ -1404,7 +1516,7 @@
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1412,24 +1524,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },
@@ -1447,16 +1564,14 @@
         },
         {
           "action" : "copyCommand",
-          "code" : "cch attach claude",
           "danger" : false,
           "title" : "复制命令"
         },
-        "—",
         {
           "action" : "restart",
           "danger" : false,
           "disabledReason" : "正在重启账号环境",
-          "title" : "重启"
+          "title" : "重启账号"
         },
         {
           "action" : "exportBackup",
@@ -1464,24 +1579,29 @@
           "disabledReason" : "正在重启账号环境",
           "title" : "导出备份…"
         },
-        {
-          "action" : "reset",
-          "danger" : false,
-          "disabledReason" : "正在重启账号环境",
-          "title" : "重置…"
-        },
         "—",
         {
           "action" : "extensions",
           "danger" : false,
-          "title" : "扩展…"
+          "title" : "扩展管理…"
+        },
+        {
+          "action" : "preferences",
+          "danger" : false,
+          "title" : "偏好设置…"
         },
         "—",
+        {
+          "action" : "reset",
+          "danger" : false,
+          "disabledReason" : "正在重启账号环境",
+          "title" : "重置账号…"
+        },
         {
           "action" : "delete",
           "danger" : true,
           "disabledReason" : "正在重启账号环境",
-          "title" : "删除…"
+          "title" : "删除账号…"
         }
       ]
     },

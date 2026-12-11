@@ -6,12 +6,11 @@ struct MoreMenuSpec: Encodable, Equatable {
     /// Fixed: the menu never jumps wider when 复制命令 appears.
     static let width: CGFloat = 248
 
-    enum Action: String, Encodable { case copyCommand, setDefault, restart, exportBackup, reset, extensions, delete }
+    enum Action: String, Encodable { case copyCommand, setDefault, restart, exportBackup, extensions, preferences, reset, delete }
 
     struct Item: Encodable, Equatable {
         let action: Action
         let title: String
-        var code: String? = nil
         var disabledReason: String? = nil
         var danger = false
         var isEnabled: Bool { disabledReason == nil }
@@ -28,7 +27,7 @@ struct MoreMenuSpec: Encodable, Equatable {
     var items: [Item] { entries.compactMap { if case .item(let item) = $0 { return item }; return nil } }
 
     static func derive(vmState: AccountRuntime.VMState, lifecycleRefusal: String?, operationStatus: String? = nil,
-                       cliInstalled: Bool, attachCommand: String, showsDefaultControls: Bool, isDefault: Bool,
+                       cliInstalled: Bool, showsDefaultControls: Bool, isDefault: Bool,
                        baseAvailable: Bool = true, baseWorking: Bool = false) -> Self {
         let restartReason: String? = lifecycleRefusal ?? {
             switch vmState {
@@ -41,20 +40,18 @@ struct MoreMenuSpec: Encodable, Equatable {
         let exportReason = lifecycleRefusal ?? (vmState == .stopping ? "正在关机…" : nil)
         let resetReason = lifecycleRefusal ?? (!baseAvailable ? "运行环境未就绪" : (baseWorking ? "运行环境准备中" : nil))
 
-        var groups: [[Item]] = []
-        groups.append(cliInstalled ? [Item(action: .copyCommand, title: "复制命令", code: attachCommand)] : [])
         var account: [Item] = []
-        if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: "设为默认", code: "cch claude")) }
-        account.append(Item(action: .restart, title: "重启", disabledReason: restartReason))
+        if cliInstalled { account.append(Item(action: .copyCommand, title: "复制命令")) }
+        if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: "设为默认")) }
+        account.append(Item(action: .restart, title: "重启账号", disabledReason: restartReason))
         account.append(Item(action: .exportBackup, title: "导出备份…", disabledReason: exportReason))
-        account.append(Item(action: .reset, title: "重置…", disabledReason: resetReason))
-        groups.append(account)
-        // The global 扩展 sheet, its own group just above the red 删除… (docs/ux/README.md §11.1).
-        groups.append([Item(action: .extensions, title: ExtensionsEntrySpec.title)])
-        groups.append([Item(action: .delete, title: "删除…", disabledReason: lifecycleRefusal, danger: true)])
+        let global = [Item(action: .extensions, title: ExtensionsEntrySpec.title),
+                      Item(action: .preferences, title: "偏好设置…")]
+        let destructive = [Item(action: .reset, title: "重置账号…", disabledReason: resetReason),
+                           Item(action: .delete, title: "删除账号…", disabledReason: lifecycleRefusal, danger: true)]
 
         var entries: [Entry] = (operationStatus ?? lifecycleRefusal).map { [.status($0)] } ?? []
-        entries += join(groups)
+        entries += join([account, global, destructive])
         return Self(entries: entries)
     }
 

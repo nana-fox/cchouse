@@ -509,7 +509,7 @@ final class UXMatrixTests: XCTestCase {
                         // 设为默认 needs the cch command (and 2+ accounts, assumed here).
                         let spec = MoreMenuSpec.derive(vmState: vmState, lifecycleRefusal: lifecycleRefusal,
                                                        operationStatus: lifecycleRefusal, cliInstalled: cliInstalled,
-                                                       attachCommand: "cch attach claude", showsDefaultControls: cliInstalled,
+                                                       showsDefaultControls: cliInstalled,
                                                        isDefault: isDefault)
                         let id = [stateName, lifecycleRefusal == nil ? "idle" : "busy", cliInstalled ? "cli" : "nocli",
                                   isDefault ? "default" : "other"].joined(separator: "-")
@@ -529,23 +529,21 @@ final class UXMatrixTests: XCTestCase {
                 XCTAssertFalse(a == .separator && b == .separator, "\(row.id): two separators in a row")
             }
             let actions = spec.items.map(\.action)
-            XCTAssertEqual(actions.last, .delete, row.id)
-            for always in [MoreMenuSpec.Action.restart, .exportBackup, .reset, .delete] {
-                XCTAssertTrue(actions.contains(always), "\(row.id): \(always) is disabled, never hidden")
+            let copy: [MoreMenuSpec.Entry] = row.cliInstalled ? [.item(.init(action: .copyCommand, title: "复制命令"))] : []
+            let setDefault: [MoreMenuSpec.Entry] = row.cliInstalled && !row.isDefault
+                ? [.item(.init(action: .setDefault, title: "设为默认"))] : []
+            XCTAssertEqual(Array(kinds.prefix(copy.count + setDefault.count)), copy + setDefault, row.id)
+            XCTAssertEqual(actions, (copy.isEmpty ? [] : [.copyCommand]) + (setDefault.isEmpty ? [] : [.setDefault])
+                            + [.restart, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
+            XCTAssertEqual(kinds.map { entry -> String? in
+                if case .item(let item) = entry { return item.title }
+                return "—"
+            }, (copy.isEmpty ? [] : ["复制命令"]) + (setDefault.isEmpty ? [] : ["设为默认"])
+                            + ["重启账号", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
+            for item in spec.items where [.extensions, .preferences].contains(item.action) {
+                XCTAssertTrue(item.isEnabled, "\(row.id): \(item.title) does not depend on the account")
             }
-            // 扩展… sits alone just above the red 删除…, a separator on each side (§11.1).
-            let kindsOnly = Array(kinds)
-            let extensionsIndex = try XCTUnwrap(kindsOnly.firstIndex { if case .item(let i) = $0 { return i.action == .extensions }; return false }, row.id)
-            XCTAssertEqual(kindsOnly[extensionsIndex - 1], .separator, row.id)
-            XCTAssertEqual(kindsOnly[extensionsIndex + 1], .separator, row.id)
-            if case .item(let last) = kindsOnly[extensionsIndex + 2] { XCTAssertEqual(last.action, .delete, row.id) } else { XCTFail(row.id) }
-            let extensionsItem = try XCTUnwrap(spec.items.first { $0.action == .extensions })
-            XCTAssertEqual(extensionsItem.title, "扩展…", row.id)
-            XCTAssertTrue(extensionsItem.isEnabled, "\(row.id): 扩展… does not depend on the account")
-            XCTAssertFalse(extensionsItem.danger, row.id)
-            XCTAssertNil(extensionsItem.code, "\(row.id): no duplicated shortcut or command subtitle")
-            XCTAssertEqual(actions.contains(.copyCommand), row.cliInstalled, row.id)
-            XCTAssertEqual(actions.contains(.setDefault), row.cliInstalled && !row.isDefault, row.id)
+            XCTAssertEqual(spec.items.filter(\.danger).map(\.action), [.delete], row.id)
             for item in spec.items where !item.isEnabled {
                 XCTAssertFalse(item.disabledReason?.isEmpty ?? true, "\(row.id): \(item.title) says why")
             }
@@ -560,7 +558,7 @@ final class UXMatrixTests: XCTestCase {
         }
         XCTAssertEqual(MoreMenuSpec.width, 248)
         XCTAssertEqual(MoreMenuSpec.join([[], [], []]), [])
-        let one = MoreMenuSpec.Item(action: .delete, title: "删除…")
+        let one = MoreMenuSpec.Item(action: .delete, title: "删除账号…")
         XCTAssertEqual(MoreMenuSpec.join([[], [one], [], [one], []]), [.item(one), .separator, .item(one)])
 
         try assertSheetMatrix("more-menu", title: "账号菜单", rows: rows,
@@ -577,7 +575,7 @@ final class UXMatrixTests: XCTestCase {
         }
     }
 
-    /// 「扩展…」 entry points (docs/ux/README.md §11.1): global, 0-account reachable, disabled only behind another sheet.
+    /// 「扩展管理…」 entry points (docs/ux/README.md §11.1): global, 0-account reachable, disabled only behind another sheet.
     func testExtensionsEntryMatrix() throws {
         struct Row: Encodable {
             let surface: String
@@ -597,7 +595,7 @@ final class UXMatrixTests: XCTestCase {
             }
         }
         for row in rows {
-            XCTAssertEqual(row.title, "扩展…")
+            XCTAssertEqual(row.title, "扩展管理…")
             XCTAssertEqual(row.enabled, !row.sheetOpen, row.surface)
         }
         try assertSheetMatrix("extensions-entry", title: "扩展 · 入口", rows: rows,
@@ -748,7 +746,7 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(rows.map(\.content), [.hidden, .unreadable])
         XCTAssertEqual(ExtensionsCardSpec.content(installedCount: 1), .rows)
         for (id, facts, expected) in contract {
-            let spec = PluginRowSpec.derive(facts)
+            let spec = PluginRowSpec.derive(facts, name: "Hello HTTP")
             XCTAssertEqual(spec.row, expected, id)
             rows.append(Row(id: "\(expected)-\(id)", content: .rows, spec: spec))
         }
@@ -761,7 +759,7 @@ final class UXMatrixTests: XCTestCase {
         for n in [1, 5, 6] { XCTAssertEqual([byRow[n]?.toggleOn, byRow[n]?.toggleEnabled], [true, false], "row \(n)") }
         XCTAssertEqual(byRow[6]?.text, AccountTxn.Kind.restart.status, "the overview's shared gate reason")
         let unsupportedDuringOperation = PluginRowSpec.derive(F(phase: .unsupported, enabled: true, toggleAllowed: false,
-                                                                gateReason: AccountTxn.Kind.restart.status))
+                                                                gateReason: AccountTxn.Kind.restart.status), name: "Hello HTTP")
         XCTAssertEqual(unsupportedDuringOperation.row, 6, "an operation takes priority over an earlier unsupported state")
         XCTAssertEqual(byRow[14]?.text, AccountPhase.pausedDisconnected.label, "a network pause is not 未启动")
         XCTAssertEqual(byRow[14]?.toggleOn, true)
@@ -773,25 +771,32 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byRow[19]?.text, "运行中")
         XCTAssertEqual(specs.filter { $0.address != nil }.map(\.row), [19], "only a running row can copy the address")
         XCTAssertEqual(byRow[19]?.menu, [.copyAddress, .copyToken])
-        XCTAssertEqual(byRow[19]?.hostAction, .unavailable, "an ineligible extension still offers copy actions while running")
+        XCTAssertNil(byRow[19]?.hostCheckbox, "an ineligible extension still offers copy actions while running")
         XCTAssertEqual(ExtensionsCardSpec.wrapWidth, 480)
 
-        let hostCases: [(String, F, String, PluginRowSpec.HostAction, [PluginRowSpec.MenuItem])] = [
-            ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true),
-             "未启动", .unavailable, []),
+        typealias Checkbox = PluginRowSpec.HostCheckbox
+        let hostCases: [(String, F, Checkbox, [PluginRowSpec.MenuItem])] = [
+            ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true, otherActiveAccount: "cc02"),
+             .init(isOn: false, disabledReason: "先启动 Hello HTTP"), []),
             ("host-use-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true),
-             "开机后启动", .use, []),
-            ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostActive: true),
-             "开机后启动", .active, [.stopUse]),
+             .init(isOn: false), []),
+            ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true, hostActive: true),
+             .init(isOn: true), []),
             ("host-use-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostEligible: true),
-             "运行中", .use, [.copyAddress, .copyToken]),
-            ("host-active-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostActive: true),
-             "运行中", .active, [.copyAddress, .copyToken, .stopUse]),
+             .init(isOn: false), [.copyAddress, .copyToken]),
+            ("host-active-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
+                                      hostEligible: true, hostActive: true),
+             .init(isOn: true), [.copyAddress, .copyToken]),
+            ("host-active-elsewhere", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
+                                        hostEligible: true, otherActiveAccount: "cc02"),
+             .init(isOn: false, otherAccountLabel: "当前：cc02"), [.copyAddress, .copyToken]),
+            ("host-gated", F(phase: .waitingVM, enabled: true, toggleAllowed: false,
+                             gateReason: AccountTxn.Kind.restart.status, hostEligible: true, otherActiveAccount: "cc02"),
+             .init(isOn: false, disabledReason: AccountTxn.Kind.restart.status), []),
         ]
-        for (id, facts, text, action, menu) in hostCases {
-            let spec = PluginRowSpec.derive(facts)
-            XCTAssertEqual(spec.text, text, id)
-            XCTAssertEqual(spec.hostAction, action, id)
+        for (id, facts, checkbox, menu) in hostCases {
+            let spec = PluginRowSpec.derive(facts, name: "Hello HTTP")
+            XCTAssertEqual(spec.hostCheckbox, checkbox, id)
             XCTAssertEqual(spec.menu, menu, id)
             rows.append(Row(id: id, content: .rows, spec: spec))
         }
@@ -802,6 +807,8 @@ final class UXMatrixTests: XCTestCase {
         let store = AccountStore(paths: CCHPaths(root: root))
         try store.prepareDirectories()
         let entry = try ExtensionsUXFixture.entry()
+        let artifact = try ExtensionsUXFixture.installHostManifest(for: entry, in: store.paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
         var library = PluginLibrary()
         library.plugins = [entry]
         store.pluginLibrary = library
@@ -814,9 +821,15 @@ final class UXMatrixTests: XCTestCase {
         }
         let bound = AccountConfig.Proxy(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
                                         keychainRef: AccountConfig.keychainRef(for: id))
-        func live(_ rt: AccountRuntime) -> PluginRowSpec { .derive(ExtensionsCard.facts(entry, rt: rt)) }
+        func live(_ rt: AccountRuntime) -> PluginRowSpec {
+            .derive(ExtensionsCard.facts(entry, rt: rt), name: entry.name)
+        }
         let fixed = try runtime(.fixedNode, bound)
         XCTAssertEqual(live(fixed).row, 7, "a stopped account with the intent off reads 未启动")
+        XCTAssertEqual(live(fixed).hostCheckbox, .init(isOn: false, disabledReason: "先启动 Hello HTTP"))
+        let other = PluginHostActivation.Reference(account: AccountID("cc02")!, accountInstanceUUID: UUID(),
+                                                   pluginID: entry.id, tokenVersion: 1)
+        XCTAssertEqual(ExtensionsCard.facts(entry, rt: fixed, active: other, activeAccountName: "另一账号").otherActiveAccount, "另一账号")
         let export = try XCTUnwrap(fixed.beginOperation(.exportBackup))
         let exporting = live(fixed)
         XCTAssertEqual(exporting.row, 5, "export holds the start ban: row 5, not the generic row 6")
@@ -841,15 +854,50 @@ final class UXMatrixTests: XCTestCase {
         rows += liveRows.map { Row(id: $0.0, content: .rows, spec: $0.1) }
 
         try assertSheetMatrix("extensions-card", title: "概览 · 扩展卡片", rows: rows,
-                              headers: ["状态", "卡片", "契约行", "中间区", "标红", "悬停", "运行开关", "使用动作", "更多操作"]) { row in
+                              headers: ["状态", "卡片", "契约行", "中间区", "标红", "悬停", "运行开关", "宿主接入复选框", "更多操作"]) { row in
             guard let spec = row.spec else {
                 return [row.id, row.content.rawValue, "—",
                         row.content == .unreadable ? ExtensionsCardSpec.libraryUnreadable : "（不显示）", "—", "—", "—", "—", "—"]
             }
             let toggle = (spec.toggleOn ? "开" : "关") + (spec.toggleEnabled ? "" : "、禁用")
             let menu = spec.menu.map(\.rawValue).joined(separator: "、")
+            var host = "—"
+            if let checkbox = spec.hostCheckbox {
+                host = checkbox.isOn ? "已勾选" : "未勾选"
+                if let reason = checkbox.disabledReason { host += "、禁用（\(reason)）" }
+                if let other = checkbox.otherAccountLabel { host += " · \(other)" }
+            }
             return [row.id, row.content.rawValue, "\(spec.row)", spec.text, bit(spec.red), spec.help ?? "—",
-                    toggle, spec.hostAction.rawValue, menu.isEmpty ? "—" : menu]
+                    toggle, host, menu.isEmpty ? "—" : menu]
+        }
+    }
+
+    func testHostConnectConfirmationMatrix() throws {
+        struct Row: Encodable {
+            let id: String
+            let spec: HostConnectConfirmationSpec
+        }
+        let address = "http://127.0.0.1:3425"
+        let rows = [("connection-only", 0), ("with-model-settings", 2)].map { id, count in
+            Row(id: id, spec: .init(pluginName: "Hello HTTP", currentAddress: address, accountDisplayName: "工作账号", stashCount: count))
+        }
+        for row in rows {
+            XCTAssertEqual(row.spec.title, "本机 Claude Code 接入 Hello HTTP？")
+            XCTAssertEqual(row.spec.accountLabel, "账号 工作账号")
+            XCTAssertEqual(row.spec.currentConnectionLabel, "当前连接")
+            XCTAssertEqual(row.spec.currentAddress, address)
+            XCTAssertEqual(row.spec.cancelTitle, "取消")
+            XCTAssertEqual(row.spec.confirmTitle, "备份并接入")
+        }
+        XCTAssertEqual(rows[0].spec.message, "新开的会话将接入账号「工作账号」的 Hello HTTP。原连接会先备份，断开后自动恢复。")
+        XCTAssertEqual(rows[1].spec.message, "新开的会话将接入账号「工作账号」的 Hello HTTP。原连接和 2 项模型设置会先备份，断开后自动恢复。")
+        XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: false) == ("已接入本机 Claude Code", 1.5))
+        XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: true) == ("已接入，原设置已备份", 3))
+        XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: "cc02", backedUp: true) == ("已从 cc02 切换接入", 1.5))
+        try assertSheetMatrix("host-connect-confirmation", title: "本机 Claude Code 接入确认", rows: rows,
+                              headers: ["状态", "标题", "当前连接", "目标账号", "说明", "按钮"]) { row in
+            let spec = row.spec
+            return [row.id, spec.title, spec.currentAddress, spec.accountLabel, spec.message, spec.cancelTitle + "、" + spec.confirmTitle]
         }
     }
 
@@ -1422,6 +1470,23 @@ enum ExtensionsUXFixture {
         """#.utf8))
         let digest = String(repeating: "a", count: 64)
         return .init(manifest: manifest, sha256: digest, treeSHA256: digest, source: source, now: Date(timeIntervalSince1970: 0))
+    }
+
+    static func installHostManifest(for entry: PluginLibrary.Entry, in paths: CCHPaths) throws -> URL {
+        let path = try XCTUnwrap(paths.pluginArtifact(entry.sha256))
+        let directory = try XCTUnwrap(PluginDirectory.openRoot(paths.root, prepare: false))
+            .ensureDirectory(paths.pluginsDir.lastPathComponent, mode: 0o700)
+            .ensureDirectory(paths.pluginSHA256Dir.lastPathComponent, mode: 0o755)
+        _ = try directory.ensureDirectory(entry.sha256, mode: 0o700)
+        let data = Data(#"""
+        {"schema":0,"id":"hello-http","name":"Hello HTTP","version":"0.1.0","arch":"linux-arm64",
+         "entry":"bin/hello-http","health":{"path":"/healthz"},"capabilities":["http","sse"],
+         "http":{"methods":["POST"],"path_prefixes":["/v1/"],"response_types":["text/event-stream"],
+                 "extra_request_headers":["anthropic-version"]}}
+        """#.utf8)
+        try FileOps.writeAtomically(data, to: path.appendingPathComponent("plugin.json"), mode: 0o444)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: path.path)
+        return path
     }
 }
 

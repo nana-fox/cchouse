@@ -4,62 +4,62 @@
     "enabled" : true,
     "sheetOpen" : false,
     "surface" : "cchouse 菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 0,
     "enabled" : false,
     "sheetOpen" : true,
     "surface" : "cchouse 菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 1,
     "enabled" : true,
     "sheetOpen" : false,
     "surface" : "cchouse 菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 1,
     "enabled" : false,
     "sheetOpen" : true,
     "surface" : "cchouse 菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 0,
     "enabled" : true,
     "sheetOpen" : false,
     "surface" : "状态栏菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 0,
     "enabled" : false,
     "sheetOpen" : true,
     "surface" : "状态栏菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 1,
     "enabled" : true,
     "sheetOpen" : false,
     "surface" : "状态栏菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 1,
     "enabled" : false,
     "sheetOpen" : true,
     "surface" : "状态栏菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   },
   {
     "accounts" : 1,
     "enabled" : true,
     "sheetOpen" : false,
     "surface" : "账号「…」菜单",
-    "title" : "扩展…"
+    "title" : "扩展管理…"
   }
 ]

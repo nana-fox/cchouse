@@ -27,6 +27,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     var dismissDisabled = false
     var bodySpacing: CGFloat = 14
     let onClose: () -> Void
+    private let width: CGFloat
     private let hasFooter: Bool
     private let content: Content
     private let footer: Footer
@@ -40,7 +41,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
     @State private var windowLimit: CGFloat = SheetLayout.maxHeight
 
     init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
-         bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
+         bodySpacing: CGFloat = 14, width: CGFloat = SheetLayout.standardWidth, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer,
          @ViewBuilder leadingAccessory: () -> Leading, @ViewBuilder trailingAccessory: () -> Trailing) {
         self.title = title
@@ -49,6 +50,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
         self.dismissDisabled = dismissDisabled
         self.bodySpacing = bodySpacing
         self.onClose = onClose
+        self.width = width
         self.hasFooter = Footer.self != EmptyView.self
         self.content = content()
         self.footer = footer()
@@ -80,7 +82,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
                     .reportHeight($footerHeight)
             }
         }
-        .frame(width: SheetLayout.standardWidth)
+        .frame(width: width)
         // While the window catches up with a shorter body, the content stays pinned to the top.
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -128,10 +130,10 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
 
 extension CCSheet where Leading == EmptyView, Trailing == EmptyView {
     init(_ title: String, closeDisabled: Bool = false, closeBindsEscape: Bool = true, dismissDisabled: Bool = false,
-         bodySpacing: CGFloat = 14, onClose: @escaping () -> Void,
+         bodySpacing: CGFloat = 14, width: CGFloat = SheetLayout.standardWidth, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
         self.init(title, closeDisabled: closeDisabled, closeBindsEscape: closeBindsEscape, dismissDisabled: dismissDisabled,
-                  bodySpacing: bodySpacing, onClose: onClose, content: content, footer: footer,
+                  bodySpacing: bodySpacing, width: width, onClose: onClose, content: content, footer: footer,
                   leadingAccessory: { EmptyView() }, trailingAccessory: { EmptyView() })
     }
 }

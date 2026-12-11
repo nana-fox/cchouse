@@ -66,6 +66,8 @@ enum Palette {
     static let greenText = Color.dynamic(light: 0x15803D, dark: 0x4ADE80)
     static let red = Color(nsColor: .systemRed)
     static let amber = Color.dynamic(light: 0xB45309, dark: 0xFBBF24)
+    static let hostConnectTerminalInk = Color(hex: 0xFFD49A)
+    static let hostConnectTerminalSurface = Color(hex: 0x53341E)
     static let amberSoft = Color.dynamic(light: 0xF59E0B, lightAlpha: 0.12, dark: 0xF59E0B, darkAlpha: 0.18)
     static let grayDot = Color(nsColor: .tertiaryLabelColor)
     static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x141518)

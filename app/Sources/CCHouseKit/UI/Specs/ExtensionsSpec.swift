@@ -1,10 +1,10 @@
 import CCHCore
 import Foundation
 
-/// 「扩展…」 entry points (docs/ux/README.md §11.1): the cchouse menu, the status menu and the account
+/// 「扩展管理…」 entry points (docs/ux/README.md §11.1): the cchouse menu, the status menu and the account
 /// 「…」 menu all open the one global sheet, reachable with 0 accounts.
 enum ExtensionsEntrySpec {
-    static let title = "扩展…"
+    static let title = "扩展管理…"
 
     /// Disabled only while another sheet is open.
     static func isEnabled(sheetOpen: Bool) -> Bool { !sheetOpen }
@@ -247,20 +247,24 @@ struct PluginRowSpec: Encodable, Equatable {
         var failureCode: String? = nil
         var hostEligible = false
         var hostActive = false
+        var otherActiveAccount: String? = nil
     }
 
     static let gateFallback = "账号操作进行中"
 
-    enum HostAction: String, Encodable {
-        case use = "使用"
-        case active = "使用中"
-        case unavailable = "不可用"
+    struct HostCheckbox: Encodable, Equatable {
+        static let title = "接入本机 Claude Code"
+
+        let isOn: Bool
+        var disabledReason: String? = nil
+        var otherAccountLabel: String? = nil
+
+        var isEnabled: Bool { disabledReason == nil }
     }
 
     enum MenuItem: String, Encodable {
         case copyAddress = "复制地址"
         case copyToken = "复制令牌"
-        case stopUse = "停止使用"
     }
 
     /// 1…20, the contract row this state hit.
@@ -273,20 +277,25 @@ struct PluginRowSpec: Encodable, Equatable {
     let toggleEnabled: Bool
     /// `127.0.0.1:<port>` for the copy action when running.
     let address: String?
-    let hostAction: HostAction
+    let hostCheckbox: HostCheckbox?
     let menu: [MenuItem]
 
-    static func derive(_ f: Facts) -> Self {
+    static func derive(_ f: Facts, name: String) -> Self {
         func row(_ n: Int, _ text: String, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
                  address: String? = nil) -> Self {
-            let action: HostAction
-            if !on { action = .unavailable }
-            else if f.hostActive { action = .active }
-            else { action = f.hostEligible ? .use : .unavailable }
-            var menu: [MenuItem] = address == nil ? [] : [.copyAddress, .copyToken]
-            if action == .active { menu.append(.stopUse) }
+            let checkbox: HostCheckbox?
+            if !f.hostEligible {
+                checkbox = nil
+            } else if f.hostActive {
+                checkbox = .init(isOn: true)
+            } else if !enabled || !on {
+                let reason = enabled ? "先启动 \(name)" : (help ?? text)
+                checkbox = .init(isOn: false, disabledReason: reason)
+            } else {
+                checkbox = .init(isOn: false, otherAccountLabel: f.otherActiveAccount.map { "当前：\($0)" })
+            }
             return .init(row: n, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
-                         address: address, hostAction: action, menu: menu)
+                         address: address, hostCheckbox: checkbox, menu: address == nil ? [] : [.copyAddress, .copyToken])
         }
         switch f.phase {
         case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)
@@ -332,5 +341,34 @@ struct PluginRowSpec: Encodable, Equatable {
         case "stop_timeout"?: return "扩展未能按时停止"
         case let code?: return "启动失败（\(code)）"
         }
+    }
+}
+
+/// The loopback address is already sanitized by HostPluginActivation before it reaches the UI.
+struct HostConnectConfirmationSpec: Encodable, Equatable {
+    static let width: CGFloat = 356
+    static let sourceLabel = "本机 Claude Code"
+
+    let pluginName: String
+    let currentAddress: String
+    let accountLabel: String
+    let title: String
+    let currentConnectionLabel = "当前连接"
+    let message: String
+    let cancelTitle = "取消"
+    let confirmTitle = "备份并接入"
+
+    init(pluginName: String, currentAddress: String, accountDisplayName: String, stashCount: Int) {
+        self.pluginName = pluginName
+        self.currentAddress = currentAddress
+        accountLabel = "账号 \(accountDisplayName)"
+        title = "本机 Claude Code 接入 \(pluginName)？"
+        let backup = stashCount > 0 ? "原连接和 \(stashCount) 项模型设置" : "原连接"
+        message = "新开的会话将接入账号「\(accountDisplayName)」的 \(pluginName)。\(backup)会先备份，断开后自动恢复。"
+    }
+
+    static func feedback(switchedFrom: String?, backedUp: Bool) -> (message: String, seconds: Double) {
+        if let switchedFrom { return ("已从 \(switchedFrom) 切换接入", 1.5) }
+        return backedUp ? ("已接入，原设置已备份", 3) : ("已接入本机 Claude Code", 1.5)
     }
 }
