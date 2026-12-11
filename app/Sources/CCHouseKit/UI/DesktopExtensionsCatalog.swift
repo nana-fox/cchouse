@@ -109,7 +109,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
         }
     }
 
-    var spec: ExtensionsSheetSpec {
+    var visibleSpec: ExtensionsSheetSpec? {
         let library = catalog.library.map { library in
             library.entries.compactMap { entry -> ExtensionsSheetSpec.InstalledItem? in
                 guard let bundle = entry.bundles.max(by: {
@@ -120,7 +120,8 @@ final class DesktopExtensionsCatalog: ObservableObject {
                              local: false, removing: entry.state == .removing || removing)
             }
         }
-        return Self.spec(listing: listing, library: library, progress: progress)
+        let spec = Self.spec(listing: listing, library: library, progress: progress)
+        return spec.showsApplications(installing: progress != nil, notice: notice) ? spec : nil
     }
 
     static func spec(listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]?,

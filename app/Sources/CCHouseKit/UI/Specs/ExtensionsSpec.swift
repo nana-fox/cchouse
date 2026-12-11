@@ -106,6 +106,11 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     let libraryUnreadable: Bool
     let rows: [Row]
 
+    /// Application rows represent listed apps and local records, including cached apps during an index failure.
+    func showsApplications(installing: Bool = false, notice: String? = nil) -> Bool {
+        libraryUnreadable || !rows.isEmpty || installing || notice != nil
+    }
+
     /// `library == nil` means 扩展库无法读取. `installing` maps an id to its progress text.
     static func derive(listing: Listing, library: [InstalledItem]?, installing: [String: String] = [:],
                        removing: Set<String> = [], updateVersions: [String: String] = [:],
