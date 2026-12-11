@@ -92,17 +92,91 @@ final class PluginHostActivationTests: XCTestCase {
             try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
             let firstState = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
 
-            try assertRefused(other, reason: .conflict(base))
+            try assertRefused(other, reason: .foreignActivation)
+            try assertRefused(other, reason: .foreignActivation, replacingLoopback: "*")
+            try assertRefused(other, reason: .foreignActivation, replacingLoopback: secondEndpoint.baseURL)
             XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), firstState)
             XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
             XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
         }
     }
 
-    func testIPv6LoopbackWithoutActivationRecordIsRefused() throws {
+    func testLoopbackWithoutActivationRecordAsksBeforeReplacing() throws {
         try withFixture { fixture in
-            try fixture.writeSettings(["env": [base: "http://[::1]:41002", auth: "existing-token"]])
-            try assertRefused(fixture, reason: .conflict(base))
+            let examples = [
+                ("http://[::1]:41002", "http://[::1]:41002"),
+                ("http://localhost:3425", "http://localhost:3425"),
+                ("HTTPS://user:secret@LOCALHOST:3425/v1?token=secret#secret", "https://localhost:3425"),
+                ("http://127.0.0.1/", "http://127.0.0.1"),
+            ]
+            for (configured, shown) in examples {
+                try fixture.writeSettings(["env": [base: configured, auth: "existing-token"]])
+                try assertRefused(fixture, reason: .loopbackInUse(shown, modelKeys: []))
+                XCTAssertFalse(PluginHostActivation.Failure.loopbackInUse(shown, modelKeys: []).description.contains("secret"))
+            }
+            try fixture.writeSettings(["env": [base: "http://192.0.2.10:3425", auth: "existing-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+        }
+    }
+
+    func testConfirmedLoopbackIsBackedUpAndRestored() throws {
+        try withFixture { fixture in
+            let local = "http://127.0.0.1:3425"
+            let models = ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]
+            let original: [String: Any] = [
+                "env": [base: local, auth: "local-proxy-token", api: "local-key", "NO_PROXY": "127.0.0.1",
+                        models[2]: "fast", models[1]: "sonnet", models[0]: "opus", "ANTHROPIC_MODEL_HINT": "kept"],
+                "other": ["enabled": true],
+            ]
+            try fixture.writeSettings(original)
+            let asked = PluginHostActivation.Failure.loopbackInUse(local, modelKeys: models)
+            try assertRefused(fixture, reason: asked)
+            // The settings changed while the confirmation was open.
+            try assertRefused(fixture, reason: asked, replacingLoopback: "http://127.0.0.1:3426")
+
+            XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                      replacingLoopback: local), local)
+            let env = try fixture.readSettingsEnv()
+            XCTAssertEqual(env[base] as? String, firstEndpoint.baseURL)
+            XCTAssertEqual(env[auth] as? String, firstEndpoint.token)
+            XCTAssertNil(env[api])
+            XCTAssertEqual(env["NO_PROXY"] as? String, "127.0.0.1")
+            XCTAssertEqual(env[models[1]] as? String, "sonnet")
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            // Switching to another extension keeps the original snapshot and needs no confirmation.
+            XCTAssertNil(try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:)))
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
+
+            XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                      replacingLoopback: "*"), local)
+            var edited = try fixture.readSettingsEnv()
+            edited[base] = "http://127.0.0.1:4000"
+            try fixture.writeSettings(["env": edited, "other": ["enabled": true]])
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [base])
+            let restored = try fixture.readSettingsEnv()
+            XCTAssertEqual(restored[base] as? String, "http://127.0.0.1:4000")
+            XCTAssertEqual(restored[auth] as? String, "local-proxy-token")
+            XCTAssertEqual(restored[api] as? String, "local-key")
+            let state = fixture.paths.pluginHostActivationFile.path
+            XCTAssertFalse(FileManager.default.fileExists(atPath: state))
+        }
+    }
+
+    func testCchouseTokenIsNeverReplacedEvenWhenForced() throws {
+        try withFixture { fixture in
+            let token = "cchp_" + String(repeating: "C", count: 43)
+            for url in ["http://127.0.0.1:41002", "http://localhost:41002", "http://192.0.2.10:41002"] {
+                try fixture.writeSettings(["env": [base: url, auth: token]])
+                for expected in [nil, "*", url] {
+                    try assertRefused(fixture, reason: .foreignActivation, replacingLoopback: expected)
+                }
+            }
+            XCTAssertFalse(PluginHostActivation.Failure.foreignActivation.description.contains(token))
+            XCTAssertTrue(PluginHostActivation.Failure.foreignActivation.description.contains("cch plugin unuse"))
+            XCTAssertEqual(PluginHostActivation.Failure.conflict("apiKeyHelper").description,
+                           "~/.claude/settings.json 中的 apiKeyHelper 与扩展冲突，请先移除")
         }
     }
 
@@ -298,6 +372,23 @@ final class PluginHostActivationTests: XCTestCase {
         let selection = PluginAccountSelection(accountFlag: first.account.rawValue, envAccount: second.account.rawValue)
         let use = ControlRequest.pluginUse(first.pluginID, selection)
         XCTAssertEqual(try ControlRequest.parse(use.line()).get(), use)
+        XCTAssertFalse(String(decoding: use.line(), as: UTF8.self).contains("replace_loopback"))
+        for expected in ["*", "http://127.0.0.1:3425"] {
+            let forced = ControlRequest.pluginUse(first.pluginID, selection, replaceLoopback: expected)
+            XCTAssertEqual(try ControlRequest.parse(forced.line()).get(), forced)
+        }
+        let olderUse = Data(#"{"cmd":"plugin_use","plugin":"hello-http","account_flag":null,"env_account":null}"#.utf8)
+        XCTAssertEqual(try ControlRequest.parse(olderUse).get(), .pluginUse(first.pluginID, .init()))
+        let explicitNull = Data(#"{"cmd":"plugin_use","plugin":"hello-http","replace_loopback":null}"#.utf8)
+        XCTAssertEqual(try ControlRequest.parse(explicitNull).get(), .pluginUse(first.pluginID, .init()))
+        for invalid in [#"{"cmd":"plugin_use","plugin":"hello-http","replace_loopback":""}"#,
+                        #"{"cmd":"plugin_use","plugin":"hello-http","replace_loopback":1}"#,
+                        #"{"cmd":"plugin_on","plugin":"hello-http","replace_loopback":"*"}"#] {
+            XCTAssertThrowsError(try ControlRequest.parse(Data(invalid.utf8)).get(), invalid)
+        }
+        let replaced = ControlResponse.ok(["account": "first", "plugin": "hello-http", "waiting_for_vm": false,
+                                           "replaced_loopback": "http://127.0.0.1:3425"])
+        XCTAssertEqual(ControlResponse.parse(replaced)?.replacedLoopback, "http://127.0.0.1:3425")
         XCTAssertEqual(try ControlRequest.parse(ControlRequest.pluginUnuse.line()).get(), .pluginUnuse)
         XCTAssertThrowsError(try ControlRequest.parse(Data(#"{"cmd":"plugin_unuse","plugin":"hello-http"}"#.utf8)).get())
         let row = PluginAccountSummary(account: first.account, enabled: true, state: .waitingVM, active: true)
@@ -315,10 +406,11 @@ final class PluginHostActivationTests: XCTestCase {
         return reference == second ? secondEndpoint : nil
     }
 
-    private func assertRefused(_ fixture: Fixture, reason: PluginHostActivation.Failure,
+    private func assertRefused(_ fixture: Fixture, reason: PluginHostActivation.Failure, replacingLoopback expected: String? = nil,
                                file: StaticString = #filePath, line: UInt = #line) throws {
         let before = try Data(contentsOf: fixture.settings)
-        XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)), file: file, line: line) {
+        XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                        replacingLoopback: expected), file: file, line: line) {
             XCTAssertEqual($0 as? PluginHostActivation.Failure, reason, file: file, line: line)
         }
         XCTAssertEqual(try Data(contentsOf: fixture.settings), before, file: file, line: line)

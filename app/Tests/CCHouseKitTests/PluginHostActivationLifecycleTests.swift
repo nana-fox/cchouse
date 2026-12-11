@@ -75,6 +75,56 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
         }
     }
 
+    func testUseFailureMessagesNameTheSettingsFileWithoutTokens() throws {
+        let local = "http://127.0.0.1:3425"
+        let loopback = HostPluginActivation.UseFailure(
+            reason: .loopbackInUse(local, modelKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
+            port: 41001, plugin: plugin)
+        XCTAssertEqual(loopback.message, """
+        ~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use \(plugin) --force；停止使用时会自动还原。
+        以下设置仍会生效：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
+        """)
+        let foreign = HostPluginActivation.UseFailure(reason: .foreignActivation, port: 41001, plugin: plugin)
+        XCTAssertEqual(foreign.message, PluginHostActivation.Failure.foreignActivation.description)
+        XCTAssertFalse(foreign.message.contains("ANTHROPIC_BASE_URL"))
+        for reason in [PluginHostActivation.Failure.conflict("apiKeyHelper"), .unsafeSettings] {
+            let message = HostPluginActivation.UseFailure(reason: reason, port: 41001, plugin: plugin).message
+            XCTAssertTrue(message.hasPrefix(reason.description + "\n\n"), message)
+            XCTAssertTrue(message.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:41001\n"), message)
+            XCTAssertFalse(message.contains("cchp_"), message)
+        }
+        for reason in [PluginHostActivation.Failure.changed, .io, .invalidState] {
+            XCTAssertEqual(HostPluginActivation.UseFailure(reason: reason, port: 41001, plugin: plugin).message,
+                           reason.description)
+        }
+    }
+
+    @MainActor
+    func testInvalidatedActivationRestoresTheReplacedLoopback() async throws {
+        try withStore { store, settingsURL in
+            let instance = try installFixture(in: store)
+            let original = ["env": ["ANTHROPIC_BASE_URL": "http://localhost:3425", bearer: "local-proxy-token"]]
+            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: original), to: settingsURL, mode: 0o600)
+            let credential = try PluginSecrets(paths: store.paths).create(account, plugin: plugin, instance: instance)
+            let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: instance,
+                                                           pluginID: plugin, tokenVersion: credential.tokenVersion)
+            let endpoint = PluginHostActivation.Endpoint(port: credential.hostPort, token: credential.token)
+            let lookup = { HostPluginActivation.endpoint(for: $0, in: store.paths) }
+            XCTAssertThrowsError(try store.hostActivation.use(reference, endpoint: endpoint, lookup: lookup)) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .loopbackInUse("http://localhost:3425", modelKeys: []))
+            }
+            try store.hostActivation.use(reference, endpoint: endpoint, lookup: lookup, replacingLoopback: "http://localhost:3425")
+            XCTAssertEqual(try restoredToken(settingsURL), credential.token)
+
+            try PluginSecrets(paths: store.paths).uninstall(account, plugin: plugin)
+            var failures: [Error] = []
+            PluginManager.recoverAtLaunch(store: store, failures: &failures)
+            XCTAssertTrue(failures.isEmpty)
+            let restored = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? NSDictionary
+            XCTAssertEqual(restored, original as NSDictionary)
+        }
+    }
+
     private func manifest(method: String = "POST", prefix: String = "/v1/", response: String = "text/event-stream",
                           header: String = "anthropic-version") throws -> PluginManifest {
         let fields: [String: Any] = [

@@ -82,6 +82,27 @@ final class CommandTests: XCTestCase {
         }
     }
 
+    func testPluginUseForceAcceptsEitherOrderAroundTheAccount() throws {
+        XCTAssertEqual(try Command.parse(["plugin", "use", "hello-http"]).get(),
+                       .plugin(.use("hello-http", accountFlag: nil)))
+        XCTAssertEqual(try Command.parse(["p", "use", "hello-http", "--force"]).get(),
+                       .plugin(.use("hello-http", accountFlag: nil, force: true)))
+        for args in [["use", "hello-http", "-a", "fixture", "--force"], ["use", "hello-http", "--force", "-a", "fixture"]] {
+            XCTAssertEqual(try Command.parse(["plugin"] + args).get(),
+                           .plugin(.use("hello-http", accountFlag: "fixture", force: true)), "\(args)")
+        }
+        XCTAssertEqual(Command.parse(["plugin", "use", "hello-http", "--force", "--force"]), .failure(.unexpected("--force")))
+        XCTAssertEqual(Command.parse(["plugin", "on", "hello-http", "--force"]), .failure(.unexpected("--force")))
+        XCTAssertEqual(Command.parse(["plugin", "use", "hello-http", "--force", "-a"]),
+                       .failure(.missingAccount("plugin use -a")))
+        XCTAssertEqual(try PluginCommand.use("hello-http", accountFlag: "fixture", force: true)
+            .request(cwd: "/", envAccount: nil),
+                       .pluginUse("hello-http", .init(accountFlag: "fixture"), replaceLoopback: "*"))
+        XCTAssertEqual(try PluginCommand.use("hello-http", accountFlag: nil).request(cwd: "/", envAccount: nil),
+                       .pluginUse("hello-http", .init()))
+        XCTAssertTrue(Command.usage.contains("cch plugin use <扩展> [-a <账号>] [--force]"))
+    }
+
     func testClaudeEntryPointsForwardPluginLikeArguments() throws {
         let args = ["plugin", "on", "hello-http", "-a", "fixture"]
         for argv in [["cch", "claude"] + args, ["cch-claude"] + args] {
