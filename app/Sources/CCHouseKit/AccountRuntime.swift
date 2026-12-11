@@ -1861,13 +1861,30 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             clipboardDisabledInSession = true
             onImagePasteRevoked?()
         }
-        guard !legacyClipboardDisabled, lifecycleRefusal == nil else { return }
-        var updated = config
-        updated.clipboardSync = on
+        let errorPrefix = "无法保存剪贴板设置"
         do {
-            config = try store.save(updated)
+            if legacyClipboardDisabled { throw RuntimeError("请重启 cchouse 完成剪贴板设置迁移") }
+            if let refusal = lifecycleRefusal { throw RuntimeError(refusal) }
+            var updated = config
+            updated.clipboardSync = on
+            config = try store.save(updated, requireExisting: true)
             clipboardDisabledInSession = false
-        } catch { lastError = "无法保存剪贴板设置：\(error)" }
+            if lastError?.hasPrefix(errorPrefix) == true { lastError = nil }
+        } catch {
+            let reason = (error as? RuntimeError)?.description ?? (error as? AccountStore.StoreError)?.description
+                ?? "请检查账号配置后重试"
+            let session = on ? "" : "。剪贴板同步仅在本次运行中关闭，重启后可能重新开启"
+            let message = "\(errorPrefix)：\(reason)\(session)。"
+            lastError = message
+            // The workspace error banner is only displayed while the account is stopped.
+            if vmState != .stopped, let window = PanelPresenter.host(for: NSApp?.keyWindow ?? NSApp?.mainWindow) {
+                let alert = NSAlert()
+                alert.messageText = errorPrefix
+                alert.informativeText = "\(reason)\(session)。"
+                alert.addButton(withTitle: "好")
+                Task { await PanelPresenter.present(alert, over: window) }
+            }
+        }
     }
 
     // MARK: browser view

@@ -149,10 +149,10 @@ public struct BackupManifest: Codable, Equatable, Sendable {
             throw BackupContainer.Error.invalidManifest("账号 CPU 或内存配置无效")
         }
         if account.fixedNodeLocked && account.network != .fixedNode {
-            throw BackupContainer.Error.invalidManifest("固定节点锁定与网络模式冲突")
+            throw BackupContainer.Error.invalidManifest("独立代理锁定与网络模式冲突")
         }
         if contents.hasProxySecret && account.network != .fixedNode {
-            throw BackupContainer.Error.invalidManifest("非固定节点账号不允许携带代理凭据")
+            throw BackupContainer.Error.invalidManifest("只有使用独立代理的账号才能携带代理凭据")
         }
         guard contents.hasProxySecret == hasSecretEntry else {
             throw BackupContainer.Error.invalidManifest("代理凭据声明与归档内容不一致")

@@ -148,8 +148,16 @@ final class PluginManager {
             if enabled {
                 hostRestore = .success(nil)
             } else {
+                let paths = model.store.paths
+                let instance = missing ? nil : settings.accountInstanceUUID
                 hostRestore = HostPluginActivation.automaticRestore {
-                    try model.store.hostActivation.unuse {
+                    try model.store.hostActivation.unuse(validating: { reference in
+                        guard reference.accountInstanceUUID == instance,
+                              let credential = try? PluginSecrets(paths: paths).load(account, plugin: id),
+                              credential.accountInstanceUUID == reference.accountInstanceUUID,
+                              credential.tokenVersion == reference.tokenVersion else { return nil }
+                        return .init(port: credential.hostPort, token: credential.token)
+                    }) {
                         $0.account == account && $0.pluginID == id
                     }
                 }
@@ -229,12 +237,15 @@ final class PluginManager {
         .seconds(vm == .running ? 10 : 30)
     }
 
+    private struct HostRestoreFailure: Error {}
+
     func disable(_ id: String, selection: PluginAccountSelection) async throws
         -> (account: AccountID, hostRestore: HostPluginActivation.RestoreResult) {
         let change = try beginChange(id, selection: selection, enabled: false)
         defer { change.runtime.finishPluginEdit(change.owner) }
         try await change.runtime.plugins.proveStopped(id, owner: change.owner,
                                                       timeout: Self.disableTimeout(vm: change.initialState))
+        if case .failure = change.hostRestore { throw HostRestoreFailure() }
         return (change.runtime.id, change.hostRestore)
     }
 
@@ -396,6 +407,9 @@ final class PluginManager {
     }
 
     static func errorMessage(_ error: Error) -> String {
+        if error is HostRestoreFailure {
+            return "扩展已停止，原设置待恢复。请检查 ~/.claude/settings.json 后运行 cch plugin unuse"
+        }
         if let issue = error as? HostPluginActivation.UseFailure { return issue.message }
         if let issue = error as? PluginHostActivation.Failure { return issue.description }
         switch errorCode(error) {

@@ -34,7 +34,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         }
 
         public static func pendingBinding(for id: AccountID) -> Proxy {
-            Proxy(mode: "pending", proto: "unconfigured", endpointLabel: "待配置节点", keychainRef: AccountConfig.keychainRef(for: id))
+            Proxy(mode: "pending", proto: "unconfigured", endpointLabel: "待绑定代理", keychainRef: AccountConfig.keychainRef(for: id))
         }
 
         public var isPendingBinding: Bool { mode == "pending" }
