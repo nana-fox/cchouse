@@ -53,7 +53,13 @@ public struct PluginHostActivation {
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case unsafeSettings, invalidState, changed, io
+        /// Settings that cannot coexist with the extension, such as `apiKeyHelper`.
         case conflict(String)
+        /// The user's own local address (`scheme://host[:port]` only). `modelKeys` names the model
+        /// settings that stay in effect after a confirmed switch; their values are never included.
+        case loopbackInUse(String, modelKeys: [String])
+        /// Another data root's activation. Replacing it would lose that root's restore snapshot.
+        case foreignActivation
 
         public var description: String {
             switch self {
@@ -61,10 +67,18 @@ public struct PluginHostActivation {
             case .invalidState: return "无法安全读取宿主扩展激活记录"
             case .changed: return "~/.claude/settings.json 正在被其他程序修改，请重试"
             case .io: return "无法保存或还原宿主扩展设置"
-            case .conflict(let name): return "请先移除 \(name)"
+            case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
+            case .loopbackInUse(let url, _): return "~/.claude/settings.json 已设置 \(Key.baseURL.rawValue)=\(url)"
+            case .foreignActivation:
+                return "~/.claude/settings.json 已由另一个 cchouse 数据目录设为使用扩展。请先在那边停止使用（或运行它的 cch plugin unuse），再回来重试。"
             }
         }
     }
+
+    /// Accepted as `replacingLoopback` to replace whatever local address is configured (CLI `--force`).
+    public static let anyLoopback = "*"
+    /// Every extension token starts with this prefix (plugin.md §6.2).
+    public static let tokenPrefix = "cchp_"
 
     private static let settingsLimit = 1024 * 1024
     // Escaping old values can expand the serialized snapshot beyond the settings file limit.
@@ -109,9 +123,13 @@ public struct PluginHostActivation {
         }
     }
 
-    public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?) throws {
+    /// Returns the replaced local address when `expected` confirmed one. `expected` must equal the
+    /// address from `loopbackInUse`, or be `anyLoopback`, as read again under the settings lock.
+    @discardableResult
+    public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
+                    replacingLoopback expected: String? = nil) throws -> String? {
         guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
-        try withLock(create: true) { state in
+        return try withLock(create: true) { state in
             guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
             // Competing data roots each have their own state lock but share this directory.
             try Self.lockExclusive(settings.fd)
@@ -128,10 +146,17 @@ public struct PluginHostActivation {
                 catch Failure.changed where attempt == 0 { continue }
                 var (document, env) = try Self.settings(current)
                 try Self.requireCompatible(document, env: env)
-                if old == nil, let baseURL = env[Key.baseURL.rawValue] as? String,
-                   let address = URLComponents(string: baseURL), address.scheme?.lowercased() == "http",
-                   address.host == "127.0.0.1" || address.host == "[::1]" {
-                    throw Failure.conflict(Key.baseURL.rawValue)
+                var replaced: String?
+                if old == nil {
+                    if (env[Key.authToken.rawValue] as? String)?.hasPrefix(Self.tokenPrefix) == true {
+                        throw Failure.foreignActivation
+                    }
+                    if let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
+                        guard let expected, expected == Self.anyLoopback || expected == current else {
+                            throw Failure.loopbackInUse(current, modelKeys: Self.modelKeys(env))
+                        }
+                        replaced = current
+                    }
                 }
                 let previous = old?.previous ?? env.filter { Key(rawValue: $0.key) != nil }
                 env[Key.baseURL.rawValue] = endpoint.baseURL
@@ -165,8 +190,9 @@ public struct PluginHostActivation {
                     throw error
                 }
                 try writeRecord(record, in: state)
-                return
+                return replaced
             }
+            throw Failure.changed
         }
     }
 
@@ -442,6 +468,24 @@ public struct PluginHostActivation {
         case nil, is NSNull: return false
         default: return true
         }
+    }
+
+    /// `scheme://host[:port]` of an HTTP(S) loopback address, without credentials, path, query or fragment.
+    static func loopback(_ value: String) -> String? {
+        guard let address = URLComponents(string: value.trimmingCharacters(in: .whitespaces)),
+              let scheme = address.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              var host = address.host?.lowercased() else { return nil }
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        guard ["127.0.0.1", "::1", "localhost"].contains(host) else { return nil }
+        let shown = host == "::1" ? "[::1]" : host
+        return "\(scheme)://\(shown)" + (address.port.map { ":\($0)" } ?? "")
+    }
+
+    private static func modelKeys(_ env: [String: Any]) -> [String] {
+        env.keys.filter { key in
+            key == "ANTHROPIC_SMALL_FAST_MODEL"
+                || (key.hasPrefix("ANTHROPIC_DEFAULT_") && key.hasSuffix("_MODEL") && key.count > 24)
+        }.sorted()
     }
 
     private static func requireCompatible(_ document: [String: Any], env: [String: Any]) throws {

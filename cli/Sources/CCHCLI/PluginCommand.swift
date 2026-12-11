@@ -4,7 +4,8 @@ public enum PluginCommand: Equatable {
     case list
     case on(String, accountFlag: String?)
     case off(String, accountFlag: String?)
-    case use(String, accountFlag: String?)
+    /// `force` backs up and replaces a local address already set in the host settings.
+    case use(String, accountFlag: String?, force: Bool = false)
     case unuse
     case add(path: String)
     case remove(String)
@@ -36,14 +37,19 @@ public enum PluginCommand: Equatable {
                 return .success(.remove(id))
             }
             var accountFlag: String?
-            if parameters.count > 1 {
-                guard parameters[1] == "-a" else { return .failure(.unexpected(parameters[1])) }
-                guard parameters.count > 2 else { return .failure(.missingAccount("plugin \(raw) -a")) }
-                guard AccountID.isValid(parameters[2]) else { return .failure(.badAccount(parameters[2])) }
-                if parameters.count > 3 { return .failure(.unexpected(parameters[3])) }
-                accountFlag = parameters[2]
+            var force = false
+            var rest = parameters.dropFirst()
+            while let option = rest.popFirst() {
+                if option == "--force", verb == .use, !force {
+                    force = true
+                    continue
+                }
+                guard option == "-a", accountFlag == nil else { return .failure(.unexpected(option)) }
+                guard let account = rest.popFirst() else { return .failure(.missingAccount("plugin \(raw) -a")) }
+                guard AccountID.isValid(account) else { return .failure(.badAccount(account)) }
+                accountFlag = account
             }
-            if verb == .use { return .success(.use(id, accountFlag: accountFlag)) }
+            if verb == .use { return .success(.use(id, accountFlag: accountFlag, force: force)) }
             return .success(verb == .on ? .on(id, accountFlag: accountFlag) : .off(id, accountFlag: accountFlag))
         }
     }
@@ -53,7 +59,9 @@ public enum PluginCommand: Equatable {
         case .list: return .pluginList
         case .on(let id, let flag): return .pluginOn(id, .init(accountFlag: flag, envAccount: envAccount))
         case .off(let id, let flag): return .pluginOff(id, .init(accountFlag: flag, envAccount: envAccount))
-        case .use(let id, let flag): return .pluginUse(id, .init(accountFlag: flag, envAccount: envAccount))
+        case .use(let id, let flag, let force):
+            return .pluginUse(id, .init(accountFlag: flag, envAccount: envAccount),
+                              replaceLoopback: force ? PluginHostActivation.anyLoopback : nil)
         case .unuse: return .pluginUnuse
         case .remove(let id): return .pluginRemove(id)
         case .add(let path):
@@ -94,11 +102,13 @@ public enum PluginCommand: Equatable {
             guard response.plugin == id, let account = response.account.flatMap(AccountID.init),
                   response.pluginState == .stopped else { throw invalid }
             return "\(account.rawValue) 的 \(id) 已停用"
-        case .use(let id, _):
+        case .use(let id, _, _):
             guard response.plugin == id, let account = response.account.flatMap(AccountID.init),
                   let waiting = response.waitingForVM else { throw invalid }
             let notice = waiting ? "（开机后生效）" : ""
-            return "宿主 Claude Code 已配置为使用 \(account.rawValue) 的 \(id)\(notice)"
+            let summary = "宿主 Claude Code 已配置为使用 \(account.rawValue) 的 \(id)\(notice)"
+            guard let replaced = response.replacedLoopback else { return summary }
+            return summary + "\n已备份原 \(PluginHostActivation.Key.baseURL.rawValue)=\(replaced)，运行 cch plugin unuse 或停止使用时自动还原"
         case .unuse:
             guard let keptKeys = response.keptHostKeys else { throw invalid }
             return Self.unuseOutput(keptKeys: keptKeys)

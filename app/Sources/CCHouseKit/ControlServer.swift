@@ -380,9 +380,12 @@ final class ControlServer {
             case .pluginOff(let id, let selection):
                 let account = try await model.plugins.disable(id, selection: selection)
                 return ControlResponse.ok(["account": account.rawValue, "plugin": id, "state": PluginPhase.stopped.rawValue])
-            case .pluginUse(let id, let selection):
-                let result = try model.plugins.use(id, selection: selection)
-                return ControlResponse.ok(["account": result.account.rawValue, "plugin": id, "waiting_for_vm": result.waitingForVM])
+            case .pluginUse(let id, let selection, let expected):
+                let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
+                var fields: [String: Any] = ["account": result.account.rawValue, "plugin": id,
+                                             "waiting_for_vm": result.waitingForVM]
+                fields["replaced_loopback"] = result.replacedLoopback
+                return ControlResponse.ok(fields)
             case .pluginUnuse:
                 let result = try model.plugins.unuse()
                 return ControlResponse.ok(["kept_keys": result?.keptKeys ?? []])

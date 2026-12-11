@@ -255,7 +255,7 @@ enum PluginHTTP {
 
     static func validToken(_ token: String) -> Bool {
         let bytes = token.utf8
-        return bytes.count == 48 && token.hasPrefix("cchp_") && bytes.dropFirst(5).allSatisfy {
+        return bytes.count == 48 && token.hasPrefix(PluginHostActivation.tokenPrefix) && bytes.dropFirst(5).allSatisfy {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
         }
     }

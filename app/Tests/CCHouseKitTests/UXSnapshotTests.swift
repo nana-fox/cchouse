@@ -1715,8 +1715,7 @@ final class UXSnapshotTests: XCTestCase {
 
         备份并切换后，新开的 Claude Code 会话改用「Hello HTTP」；停止使用时自动还原原设置。
         以下设置仍会生效：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
-
-        """ + manual)
+        """ + "\n\n" + manual)
         XCTAssertFalse(confirmation.message.contains(credential.token))
         for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState] {
             let plain = HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id)

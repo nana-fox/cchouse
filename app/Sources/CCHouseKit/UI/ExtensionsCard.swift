@@ -210,12 +210,19 @@ private struct ExtensionRow: View {
         .frame(minHeight: 24)
         .padding(.vertical, 9)
         .onDisappear { feedbackReset?.cancel() }
-        .alert(DialogsModifier.errorTitle, isPresented: Binding(
+        .alert(manualConfiguration?.title ?? DialogsModifier.errorTitle, isPresented: Binding(
             get: { manualConfiguration != nil },
             set: { if !$0 { manualConfiguration = nil } }
         ), presenting: manualConfiguration) { configuration in
-            Button("复制连接配置") { copyConfiguration(configuration) }
-            Button("好", role: .cancel) {}
+            if let expected = configuration.replacingLoopback {
+                // After the alert has dismissed, so a refreshed confirmation is not cleared with it.
+                Button("备份并切换") { Task { @MainActor in use(replacingLoopback: expected) } }
+                Button("复制连接配置") { copyConfiguration(configuration) }
+                Button("取消", role: .cancel) {}
+            } else {
+                Button("复制连接配置") { copyConfiguration(configuration) }
+                Button("好", role: .cancel) {}
+            }
         } message: { configuration in
             Text(configuration.message)
         }
@@ -224,7 +231,7 @@ private struct ExtensionRow: View {
     @ViewBuilder private var hostAction: some View {
         switch spec.hostAction {
         case .use:
-            Button(spec.hostAction.rawValue, action: use)
+            Button(spec.hostAction.rawValue) { use() }
                 .buttonStyle(.cc)
                 .accessibilityLabel("使用 \(name)")
                 .disabled(!spec.toggleEnabled)
@@ -292,13 +299,14 @@ private struct ExtensionRow: View {
         }
     }
 
-    private func use() {
+    /// `expected` is the local address the user confirmed; the write is refused again if it changed meanwhile.
+    private func use(replacingLoopback expected: String? = nil) {
         guard model.runtime(rt.id) === rt else { return }
         do {
-            _ = try model.plugins.use(id, selection: selection)
+            _ = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
             flash("已设为本机 Claude Code 使用")
         } catch let failure as HostPluginActivation.UseFailure {
-            if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id) {
+            if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id, name: name) {
                 manualConfiguration = configuration
             } else {
                 model.dialog = .error("使用扩展失败：\(failure.reason)")
@@ -352,26 +360,53 @@ private struct ExtensionRow: View {
 }
 
 extension ExtensionsCard {
-    /// A rejected settings write can still offer the manual values, including while the VM is off.
-    /// Keep the token out of the alert and check the credential again before putting it on the clipboard.
+    /// A local address in the host settings asks to back it up and switch. Settings cchouse cannot
+    /// change still offer the manual values, including while the VM is off. Other failures get a
+    /// plain error (nil). Keep the token out of the alert and check the credential again before
+    /// putting it on the clipboard.
     struct ManualConfiguration {
+        let title: String
         let message: String
+        /// Set for the backup-and-switch confirmation: the address the user is shown.
+        let replacingLoopback: String?
         private let reference: PluginHostActivation.Reference
         private let port: UInt16
         private let tokenDigest: SHA256.Digest
 
-        init?(failure: HostPluginActivation.UseFailure, rt: AccountRuntime, id: String) {
+        init?(failure: HostPluginActivation.UseFailure, rt: AccountRuntime, id: String, name: String) {
             guard let credential = try? PluginSecrets(paths: rt.paths).load(rt.id, plugin: id),
                   credential.hostPort == failure.port else { return nil }
+            let base = PluginHostActivation.Key.baseURL.rawValue
+            let manual = """
+            也可复制连接配置手动设置：
+            \(base)=http://127.0.0.1:\(credential.hostPort)
+            ANTHROPIC_AUTH_TOKEN=<复制后粘贴>
+            """
+            switch failure.reason {
+            case .loopbackInUse(let current, let modelKeys):
+                title = "替换本机 Claude Code 的连接地址？"
+                replacingLoopback = current
+                var effect = "备份并切换后，新开的 Claude Code 会话改用「\(name)」；停止使用时自动还原原设置。"
+                if !modelKeys.isEmpty { effect += "\n" + HostPluginActivation.UseFailure.modelNotice(modelKeys) }
+                message = """
+                ~/.claude/settings.json 已设置本机地址：
+                \(base)=\(current)
+
+                \(effect)
+
+                \(manual)
+                """
+            case .conflict, .unsafeSettings:
+                title = "无法自动设置 Claude Code"
+                replacingLoopback = nil
+                message = "\(failure.reason)\n\n\(manual)"
+            default:
+                return nil
+            }
             port = credential.hostPort
             tokenDigest = SHA256.hash(data: Data(credential.token.utf8))
             reference = .init(account: rt.id, accountInstanceUUID: credential.accountInstanceUUID,
                               pluginID: id, tokenVersion: credential.tokenVersion)
-            message = """
-            使用扩展失败：\(failure.reason)
-            ANTHROPIC_BASE_URL=http://127.0.0.1:\(port)
-            ANTHROPIC_AUTH_TOKEN=<复制后粘贴>
-            """
         }
 
         @MainActor
