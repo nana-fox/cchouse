@@ -606,21 +606,26 @@ final class PluginHostActivationTests: XCTestCase {
         XCTAssertEqual(ControlResponse.parse(response)?.keptHostKeys, [auth])
         XCTAssertNil(ControlResponse.parse(replaced)?.stashedHostKeys)
         // Later releases may manage more settings, so names are only checked for shape.
-        let names = [auth, "model", "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", "unexpected"]
-        let manyNames = (0..<65).map { "KEY_\($0)" }
+        let names = [auth, "model", "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", "unexpected", String(repeating: "A", count: 128)]
+        let manyNames = (0..<513).map { "ANTHROPIC_DEFAULT_T\($0)_" + String(repeating: "X", count: 100) }
         for field in ["kept_keys", "stashed_keys"] {
             let parsed = ControlResponse.parse(ControlResponse.ok([field: names]))
             XCTAssertEqual(field == "kept_keys" ? parsed?.keptHostKeys : parsed?.stashedHostKeys, names, field)
             let empty = ControlResponse.parse(ControlResponse.ok([field: []]))
             XCTAssertEqual(field == "kept_keys" ? empty?.keptHostKeys : empty?.stashedHostKeys, [], field)
             let invalid: [Any] = ["model", [1], [auth, auth], ["model.name"], [""], ["_model"], ["1model"],
-                                  [String(repeating: "A", count: 65)], manyNames]
+                                  [String(repeating: "A", count: 129)], ["CLAUDE_CODE_MAX_CONTEXT_TO\u{212A}ENS"], ["mod\u{0435}l"],
+                                  manyNames]
             for value in invalid {
                 XCTAssertNil(ControlResponse.parse(ControlResponse.ok([field: value])), "\(field) \(value)")
             }
+            // Every name set an activation can report fits one response line.
+            let most = ControlResponse.ok([field: Array(manyNames.prefix(512))])
+            XCTAssertLessThan(most.count, 1 << 20, field)
+            let mostParsed = ControlResponse.parse(most)
+            XCTAssertEqual(field == "kept_keys" ? mostParsed?.keptHostKeys : mostParsed?.stashedHostKeys,
+                           Array(manyNames.prefix(512)), field)
         }
-        XCTAssertEqual(ControlResponse.parse(ControlResponse.ok(["stashed_keys": Array(manyNames.prefix(64))]))?.stashedHostKeys,
-                       Array(manyNames.prefix(64)))
     }
 
     // MARK: - Model settings stashed while the extension is in use
@@ -1040,6 +1045,218 @@ final class PluginHostActivationTests: XCTestCase {
                      "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
                      "ANTHROPIC_CUSTOM_MODEL_OPTION_LABEL", base, auth, api, "model", "PATH", ""] {
             XCTAssertFalse(PluginHostActivation.StashKey.isEnvName(name), name)
+        }
+    }
+
+    func testInterruptedRetakeOnTheSameEndpointKeepsNewlyStashedSettings() throws {
+        try withFixture { fixture in
+            let original: [String: Any] = ["env": [base: "original-host", auth: "original-token"], "modelPicker": picker(rows: 3)]
+            for renamed in [true, false] {
+                try fixture.writeSettings(original)
+                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+                var document = try fixture.readSettings()
+                document["model"] = "gateway/claude-sonnet"
+                try fixture.writeSettings(document)
+
+                var pending: Data?
+                let retaking = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                    pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+                    if !renamed { throw PluginHostActivation.Failure.io }
+                }
+                if renamed {
+                    XCTAssertEqual(try retaking.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)),
+                                   .init(replacedLoopback: nil, stashedKeys: ["model"]))
+                } else {
+                    XCTAssertThrowsError(try retaking.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)))
+                }
+                let captured = try XCTUnwrap(pending)
+                let state = try XCTUnwrap(JSONSerialization.jsonObject(with: captured) as? [String: Any])
+                XCTAssertEqual((state["pending"] as? [String: Any])?["stashed"] as? [String], ["model"])
+                // Stopped between the rename and the commit, then an editor saves the settings atomically
+                // with the same address and token.
+                try FileOps.writeAtomically(captured, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+                var edited = try fixture.readSettings()
+                edited["theme"] = "dark"
+                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: edited), to: fixture.settings, mode: 0o600)
+
+                XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first, "renamed \(renamed)")
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [], "renamed \(renamed)")
+                var expected = original
+                expected["model"] = "gateway/claude-sonnet"
+                expected["theme"] = "dark"
+                XCTAssertEqual(try fixture.readSettings() as NSDictionary, expected as NSDictionary, "renamed \(renamed)")
+            }
+        }
+    }
+
+    func testManagedKeyNamesAndCountFitTheControlResponse() throws {
+        func tier(_ length: Int) -> String {
+            "ANTHROPIC_DEFAULT_" + String(repeating: "X", count: length - 47) + "_MODEL_SUPPORTED_CAPABILITIES"
+        }
+        XCTAssertTrue(PluginHostActivation.StashKey.isEnvName(tier(72)))
+        XCTAssertTrue(PluginHostActivation.StashKey.isEnvName(tier(128)))
+        XCTAssertFalse(PluginHostActivation.StashKey.isEnvName(tier(129)))
+        try withFixture { fixture in
+            var env: [String: Any] = [base: "original-host", auth: "original-token", tier(72): "effort", tier(128): "effort",
+                                      tier(129): "kept"]
+            for index in 0..<65 { env["ANTHROPIC_DEFAULT_T\(index)_MODEL"] = "gateway/claude-\(index)" }
+            let original: [String: Any] = ["env": env, "model": "gateway/claude-sonnet"]
+            try fixture.writeSettings(original)
+            let stashed = try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)).stashedKeys
+            XCTAssertEqual(stashed.count, 68)
+            XCTAssertEqual(try fixture.readSettingsEnv()[tier(129)] as? String, "kept")
+            let used = ControlResponse.parse(ControlResponse.ok(["account": "first", "plugin": "hello-http",
+                                                                 "waiting_for_vm": false, "stashed_keys": stashed]))
+            XCTAssertEqual(used?.stashedHostKeys, stashed)
+
+            var document = try fixture.readSettings()
+            var current = try fixture.readSettingsEnv()
+            for name in stashed where name != "model" { current[name] = "edited" }
+            document["env"] = current
+            document["model"] = "edited"
+            try fixture.writeSettings(document)
+            let kept = try XCTUnwrap(fixture.activation.unuse()?.keptKeys)
+            XCTAssertEqual(Set(kept), Set(stashed))
+            XCTAssertEqual(ControlResponse.parse(ControlResponse.ok(["kept_keys": kept]))?.keptHostKeys, kept)
+
+            // More managed settings than a response reports are refused before anything is written.
+            var crowded = env
+            for index in 65..<253 { crowded["ANTHROPIC_DEFAULT_T\(index)_MODEL"] = "gateway/claude-\(index)" }
+            try fixture.writeSettings(["env": crowded, "model": "gateway/claude-sonnet"])
+            XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)).stashedKeys.count, 256)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            crowded["ANTHROPIC_DEFAULT_T253_MODEL"] = "gateway/claude-253"
+            try fixture.writeSettings(["env": crowded, "model": "gateway/claude-sonnet"])
+            try assertRefused(fixture, reason: .unsafeSettings)
+
+            // A record can't hold more either.
+            try fixture.writeSettings(original)
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            var state = try fixture.readState()
+            state["stash"] = ["env": Dictionary(uniqueKeysWithValues: (0..<257).map { ("ANTHROPIC_DEFAULT_T\($0)_MODEL", "x") }),
+                              "settings": [:]]
+            try writeState(fixture, state)
+            XCTAssertThrowsError(try fixture.activation.active(lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState)
+            }
+        }
+    }
+
+    func testPendingFallbackMustBeAnObject() throws {
+        try withFixture { fixture in
+            for stashing in [false, true] {
+                var original: [String: Any] = ["env": [base: "original-host", auth: "original-token"]]
+                if stashing { original["model"] = "gateway/claude-sonnet" }
+                try fixture.writeSettings(original)
+                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+                let captured = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
+                let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: captured) as? [String: Any])
+                XCTAssertEqual(valid["version"] as? Int, stashing ? 2 : 1)
+                let settings = try Data(contentsOf: fixture.settings)
+                func rejects(_ edit: (inout [String: Any], inout [String: Any]) -> Void, _ label: String) throws {
+                    var state = valid
+                    var pending = try XCTUnwrap(state["pending"] as? [String: Any])
+                    edit(&state, &pending)
+                    state["pending"] = pending
+                    let bytes = try JSONSerialization.data(withJSONObject: state)
+                    try FileOps.writeAtomically(bytes, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+                    XCTAssertThrowsError(try fixture.activation.active(lookup: endpoint(for:)), label) {
+                        XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState, label)
+                    }
+                    XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), bytes, label)
+                    XCTAssertEqual(try Data(contentsOf: fixture.settings), settings, label)
+                }
+                let emptyStash: [String: Any] = ["env": [:], "settings": [:]]
+                for bad in [NSNull(), false, [Any]()] as [Any] {
+                    let label = "stashing \(stashing) fallback \(bad)"
+                    try rejects({ _, pending in pending["fallback"] = bad }, label)
+                    if stashing {
+                        try rejects({ _, pending in
+                            pending["fallback"] = bad
+                            pending.removeValue(forKey: "fallback_stash")
+                        }, label + " without fallback_stash")
+                        try rejects({ state, pending in
+                            state["version"] = 1
+                            state.removeValue(forKey: "stash")
+                            pending["fallback"] = bad
+                        }, label + " version 1 with fallback_stash")
+                    } else {
+                        try rejects({ _, pending in
+                            pending["fallback"] = bad
+                            pending["fallback_stash"] = emptyStash
+                        }, label + " version 1 with fallback_stash")
+                    }
+                }
+                if !stashing {
+                    try rejects({ _, pending in pending["fallback_stash"] = emptyStash }, "version 1 with fallback_stash")
+                    try rejects({ _, pending in pending["stashed"] = ["model"] }, "version 1 with stashed")
+                } else {
+                    try rejects({ _, pending in pending["stashed"] = ["PATH"] }, "unmanaged stashed")
+                    try rejects({ _, pending in pending["stashed"] = ["model", "model"] }, "repeated stashed")
+                    try rejects({ _, pending in pending["stashed"] = "model" }, "stashed not a list")
+                    try rejects({ _, pending in pending["stashed"] = [opus] }, "stashed but not in the stash")
+                }
+
+                try FileOps.writeAtomically(captured, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+                XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
+            }
+        }
+    }
+
+    func testRefusedUseLeavesAPendingRecordUntouched() throws {
+        try withFixture { fixture in
+            let original: [String: Any] = ["env": [base: "original-host", auth: "original-token"], "model": "gateway/claude-sonnet"]
+            try fixture.writeSettings(original)
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let applied = try fixture.readSettings()
+            let pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
+            let foreign = "cchp_" + String(repeating: "C", count: 43)
+            let cases: [(String, [String: Any], [String: Any], PluginHostActivation.Failure)] = [
+                ("foreign token", [base: "http://127.0.0.1:41003", auth: foreign], [:], .foreignActivation),
+                ("loopback", [base: local, auth: "local-proxy-token"], [:], .loopbackInUse(local, stashKeys: [])),
+                ("conflict", [:], ["apiKeyHelper": "/bin/echo"], .conflict("apiKeyHelper")),
+            ]
+            for (label, envEdit, documentEdit, reason) in cases {
+                var document = applied.merging(documentEdit) { $1 }
+                document["env"] = (applied["env"] as? [String: Any] ?? [:]).merging(envEdit) { $1 }
+                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: document), to: fixture.settings, mode: 0o600)
+                try FileOps.writeAtomically(pending, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+                XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), pending, label)
+                try assertUnchanged(fixture, reason: reason)
+            }
+
+            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: applied), to: fixture.settings, mode: 0o600)
+            try FileOps.writeAtomically(pending, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, original as NSDictionary)
+        }
+    }
+
+    func testManagedNamesAreASCIIOnly() throws {
+        let kelvin = "CLAUDE_CODE_MAX_CONTEXT_TO\u{212A}ENS"
+        for name in [kelvin, "ANTHROPIC_DEFAULT_\u{212A}_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL\u{0301}"] {
+            XCTAssertFalse(PluginHostActivation.StashKey.isEnvName(name), name)
+        }
+        try withFixture { fixture in
+            let original: [String: Any] = ["env": [base: "original-host", auth: "original-token", kelvin: 400000]]
+            try fixture.writeSettings(original)
+            XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)).stashedKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv()[kelvin] as? Int, 400000)
+            XCTAssertEqual(try fixture.readState()["version"] as? Int, 1)
+
+            var state = try fixture.readState()
+            state["version"] = 2
+            state["stash"] = ["env": [kelvin: 400000], "settings": [:]]
+            try writeState(fixture, state)
+            XCTAssertThrowsError(try fixture.activation.active(lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState)
+            }
+            state["stash"] = ["env": [:], "settings": ["mod\u{0435}l": "x"]]
+            try writeState(fixture, state)
+            XCTAssertThrowsError(try fixture.activation.active(lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState)
+            }
         }
     }
 
