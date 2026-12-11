@@ -192,6 +192,7 @@ private struct ExtensionRow: View {
     @State private var feedback: String?
     @State private var feedbackReset: Task<Void, Never>?
     @State private var manualConfiguration: ExtensionsCard.ManualConfiguration?
+    @State private var checkboxRevision = 0
 
     var body: some View {
         let textLayout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
@@ -239,12 +240,17 @@ private struct ExtensionRow: View {
         HStack(spacing: 8) {
             Toggle(PluginRowSpec.HostCheckbox.title, isOn: Binding(
                 get: { checkbox.isOn },
-                set: { if $0 { use() } else { stopUse() } }
+                set: { isOn in
+                    let changed = isOn ? use() : stopUse()
+                    // Reset the native control when no confirmed change will drive a new projection.
+                    if !changed { checkboxRevision += 1 }
+                }
             ))
             .toggleStyle(.checkbox)
             .controlSize(.small)
             .disabled(!checkbox.isEnabled)
             .help(checkbox.disabledReason ?? "")
+            .id(checkboxRevision)
             if let otherAccount = checkbox.otherAccountLabel {
                 Text(otherAccount)
                     .font(.cc(.caption))
@@ -296,8 +302,8 @@ private struct ExtensionRow: View {
         Task {
             guard model.runtime(rt.id) === rt else { return }
             do {
-                _ = try await model.plugins.disable(id, selection: selection)
-                flash("已停止使用")
+                let result = try await model.plugins.disable(id, selection: selection)
+                if let message = PluginRowSpec.disconnectionFeedback(result.hostRestore) { flash(message) }
             } catch {
                 model.dialog = .error("停止扩展失败：\(PluginManager.errorMessage(error))")
             }
@@ -305,8 +311,8 @@ private struct ExtensionRow: View {
     }
 
     /// `expected` is the local address the user confirmed; the write is refused again if it changed meanwhile.
-    private func use(replacingLoopback expected: String? = nil) {
-        guard model.runtime(rt.id) === rt, model.canOpenExtensions, let entry else { return }
+    private func use(replacingLoopback expected: String? = nil) -> Bool {
+        guard model.runtime(rt.id) === rt, model.canOpenExtensions, let entry else { return false }
         let active = ExtensionsCard.activeReference(in: model.store)
         let switchedFrom = active.flatMap { reference -> String? in
             guard reference.account != rt.id else { return nil }
@@ -314,17 +320,18 @@ private struct ExtensionRow: View {
         }
         let facts = ExtensionsCard.facts(entry, rt: rt, active: active)
         guard let checkbox = PluginRowSpec.derive(facts, name: name).hostCheckbox,
-              checkbox.isEnabled, !checkbox.isOn else { return }
+              checkbox.isEnabled, !checkbox.isOn else { return false }
         do {
             let result = try model.plugins.use(id, selection: selection, replacingLoopback: expected)
             let feedback = HostConnectConfirmationSpec.feedback(switchedFrom: switchedFrom,
                                                                  backedUp: result.replacedLoopback != nil || !result.stashedKeys.isEmpty)
             flash(feedback.message, seconds: feedback.seconds)
+            return true
         } catch let failure as HostPluginActivation.UseFailure {
             if case .loopbackInUse(let currentAddress, let stashKeys) = failure.reason {
                 let spec = HostConnectConfirmationSpec(pluginName: name, currentAddress: currentAddress,
                                                         accountDisplayName: rt.config.displayName, stashCount: stashKeys.count)
-                model.sheet = .hostConnect(spec, entry, rt.paths, confirm: { use(replacingLoopback: currentAddress) })
+                model.sheet = .hostConnect(spec, entry, rt.paths, confirm: { _ = use(replacingLoopback: currentAddress) })
             } else if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id) {
                 manualConfiguration = configuration
             } else {
@@ -333,17 +340,20 @@ private struct ExtensionRow: View {
         } catch {
             model.dialog = .error("使用扩展失败：\(PluginManager.errorMessage(error))")
         }
+        return false
     }
 
-    private func stopUse() {
-        guard model.runtime(rt.id) === rt else { return }
+    private func stopUse() -> Bool {
+        guard model.runtime(rt.id) === rt else { return false }
         do {
             // Match the row under the activation lock in case the CLI has changed the target.
-            if let result = try model.store.hostActivation.unuse(if: { $0.account == rt.id && $0.pluginID == id }) {
-                flash(result.keptKeys.isEmpty ? "已断开接入，原设置已恢复" : "已断开接入，保留手动修改")
-            }
+            let result = try model.store.hostActivation.unuse { $0.account == rt.id && $0.pluginID == id }
+            guard let message = PluginRowSpec.disconnectionFeedback(.success(result)) else { return false }
+            flash(message)
+            return true
         } catch {
-            model.dialog = .error("停止使用失败：\(PluginManager.errorMessage(error))")
+            model.dialog = .error("断开接入失败：\(PluginManager.errorMessage(error))")
+            return false
         }
     }
 

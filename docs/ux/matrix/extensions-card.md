@@ -29,6 +29,7 @@
 | host-switch-off | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） | — |
 | host-use-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选 | — |
 | host-active-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 | — |
+| host-active-manifest-unavailable | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 | — |
 | host-use-running | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 | 复制地址、复制令牌 |
 | host-active-running | rows | 19 | 运行中 | 0 | — | 开 | 已勾选 | 复制地址、复制令牌 |
 | host-active-elsewhere | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 · 当前：cc02 | 复制地址、复制令牌 |

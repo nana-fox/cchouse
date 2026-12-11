@@ -55,15 +55,18 @@ enum HostPluginActivation {
 
     /// Cleanup errors must not prevent listener revocation or credential deletion. The state
     /// remains available for an explicit unuse after the host settings file has been repaired.
-    static func automaticRestore(_ restore: () throws -> PluginHostActivation.Restoration?) -> Error? {
+    typealias RestoreResult = Result<PluginHostActivation.Restoration?, PluginControlError>
+
+    static func automaticRestore(_ restore: () throws -> PluginHostActivation.Restoration?) -> RestoreResult {
         do {
-            if let result = try restore(), !result.keptKeys.isEmpty {
+            let restored = try restore()
+            if let result = restored, !result.keptKeys.isEmpty {
                 NSLog("cchouse: 宿主扩展设置已被手动修改，未还原：%@", result.keptKeys.joined(separator: "、"))
             }
-            return nil
+            return .success(restored)
         } catch {
             NSLog("cchouse: 无法还原宿主扩展设置，请检查 ~/.claude/settings.json 后运行 cch plugin unuse")
-            return PluginControlError.writeFailed
+            return .failure(.writeFailed)
         }
     }
 }

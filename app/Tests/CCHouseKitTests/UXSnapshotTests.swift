@@ -1147,6 +1147,8 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(card.contains(".accessibilityLabel(\"更多操作 \\(name)\")"))
         XCTAssertTrue(card.contains(".accessibilityLabel(\"启动 \\(name)\")"))
         XCTAssertTrue(card.contains(".toggleStyle(.checkbox)"))
+        XCTAssertFalse(card.contains("已停止使用"), "disconnect feedback should use the same wording for both controls")
+        XCTAssertTrue(card.contains(".id(checkboxRevision)"), "a refused checkbox click must reset the native control")
         XCTAssertTrue(card.contains("case .loopbackInUse"))
         XCTAssertTrue(card.contains("model.sheet = .hostConnect"))
         let confirmation = try source("UI/HostConnectConfirmationSheet.swift")
@@ -1897,7 +1899,7 @@ final class UXSnapshotTests: XCTestCase {
         (name: "Hello HTTP", spec: .derive(.init(phase: .running, enabled: true, toggleAllowed: true,
                                                 port: 43125, hostEligible: true, otherActiveAccount: "cc02"), name: "Hello HTTP")),
         (name: "Example Relay", spec: .derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
-                                                    hostEligible: true, hostActive: true), name: "Example Relay")),
+                                                    hostActive: true), name: "Example Relay")),
         (name: "Example Adapter", spec: .derive(.init(phase: .stopped, enabled: false, toggleAllowed: true,
                                                       hostEligible: true), name: "Example Adapter")),
     ])

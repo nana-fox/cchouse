@@ -782,6 +782,8 @@ final class UXMatrixTests: XCTestCase {
              .init(isOn: false), []),
             ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true, hostActive: true),
              .init(isOn: true), []),
+            ("host-active-manifest-unavailable", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostActive: true),
+             .init(isOn: true), []),
             ("host-use-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostEligible: true),
              .init(isOn: false), [.copyAddress, .copyToken]),
             ("host-active-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,

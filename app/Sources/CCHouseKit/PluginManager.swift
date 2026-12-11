@@ -95,6 +95,7 @@ final class PluginManager {
         let owner: AccountTxn.Permit
         let credential: PluginCredential?
         let initialState: AccountRuntime.VMState
+        let hostRestore: HostPluginActivation.RestoreResult
     }
 
     private func beginChange(_ id: String, selection: PluginAccountSelection, enabled: Bool, hostUse: Bool = false) throws -> Change {
@@ -143,14 +144,17 @@ final class PluginManager {
             }
             let initial = runtime.vmState
             runtime.plugins.configurationChanged()
-            if !enabled {
-                _ = HostPluginActivation.automaticRestore {
+            let hostRestore: HostPluginActivation.RestoreResult
+            if enabled {
+                hostRestore = .success(nil)
+            } else {
+                hostRestore = HostPluginActivation.automaticRestore {
                     try model.store.hostActivation.unuse {
                         $0.account == account && $0.pluginID == id
                     }
                 }
             }
-            return Change(runtime: runtime, owner: permit, credential: credential, initialState: initial)
+            return Change(runtime: runtime, owner: permit, credential: credential, initialState: initial, hostRestore: hostRestore)
         } catch {
             runtime.finishPluginEdit(permit)
             throw error
@@ -225,12 +229,13 @@ final class PluginManager {
         .seconds(vm == .running ? 10 : 30)
     }
 
-    func disable(_ id: String, selection: PluginAccountSelection) async throws -> AccountID {
+    func disable(_ id: String, selection: PluginAccountSelection) async throws
+        -> (account: AccountID, hostRestore: HostPluginActivation.RestoreResult) {
         let change = try beginChange(id, selection: selection, enabled: false)
         defer { change.runtime.finishPluginEdit(change.owner) }
         try await change.runtime.plugins.proveStopped(id, owner: change.owner,
                                                       timeout: Self.disableTimeout(vm: change.initialState))
-        return change.runtime.id
+        return (change.runtime.id, change.hostRestore)
     }
 
     /// The library's removing marker is the durable freeze. The artifact stays available until
@@ -338,7 +343,7 @@ final class PluginManager {
             // An unreadable library has its own overview projection. Ordinary accounts still load.
             store.pluginLibrary = nil
         }
-        if let failure = HostPluginActivation.automaticRestore({
+        if case .failure(let failure) = HostPluginActivation.automaticRestore({
             try store.hostActivation.unuseInvalid { reference in
                 if let library = store.pluginLibrary,
                    !library.plugins.contains(where: { $0.id == reference.pluginID && $0.state == .installed }) { return nil }

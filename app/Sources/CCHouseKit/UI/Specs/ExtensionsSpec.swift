@@ -284,10 +284,10 @@ struct PluginRowSpec: Encodable, Equatable {
         func row(_ n: Int, _ text: String, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
                  address: String? = nil) -> Self {
             let checkbox: HostCheckbox?
-            if !f.hostEligible {
-                checkbox = nil
-            } else if f.hostActive {
+            if f.hostActive {
                 checkbox = .init(isOn: true)
+            } else if !f.hostEligible {
+                checkbox = nil
             } else if !enabled || !on {
                 let reason = enabled ? "先启动 \(name)" : (help ?? text)
                 checkbox = .init(isOn: false, disabledReason: reason)
@@ -330,6 +330,14 @@ struct PluginRowSpec: Encodable, Equatable {
             return row(20, "正在启动…", on: true, enabled: true)
         case .removing, .settingsUnreadable, .notAllowed:
             return row(20, "正在启动…", on: true, enabled: true)
+        }
+    }
+
+    static func disconnectionFeedback(_ restoration: HostPluginActivation.RestoreResult) -> String? {
+        switch restoration {
+        case .success(nil): return nil
+        case .success(let restored?): return restored.keptKeys.isEmpty ? "已断开接入，原设置已恢复" : "已断开接入，保留手动修改"
+        case .failure: return "已停止扩展，原设置待恢复"
         }
     }
 

@@ -368,6 +368,24 @@
   },
   {
     "content" : "rows",
+    "id" : "host-active-manifest-unavailable",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
     "id" : "host-use-running",
     "spec" : {
       "address" : "127.0.0.1:43125",
