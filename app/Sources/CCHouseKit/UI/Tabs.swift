@@ -73,9 +73,9 @@ struct ClaudeCodeBanner: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(failed ? Palette.red : Palette.accent)
+            Image(systemName: icon).font(.cc(.control, weight: .semibold)).foregroundStyle(failed ? Palette.red : Palette.accent)
             VStack(alignment: .leading, spacing: 6) {
-                Text(text).font(.system(size: 12.5)).foregroundStyle(failed ? Palette.red : Palette.ink2)
+                Text(text).font(.cc(.footnote)).foregroundStyle(failed ? Palette.red : Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(failedDetail ?? "")
                 if case .working(_, _, let fraction?) = cache.state { WizardProgressBar(value: fraction) }
@@ -88,8 +88,8 @@ struct ClaudeCodeBanner: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.infoBg))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.infoBorder, lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Palette.infoBg))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.infoBorder)
     }
 
     private var failed: Bool { if case .failed = cache.state { return true }; return false }
@@ -117,7 +117,7 @@ struct Card<Content: View, Actions: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(label)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.cc(.footnote, weight: .medium))
                     .tracking(0.2)
                     .foregroundStyle(Palette.ink3)
                 Spacer()
@@ -133,10 +133,10 @@ struct Card<Content: View, Actions: View>: View {
         .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
         .padding(.horizontal, 22).padding(.vertical, 20)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .fill(Palette.cardSurface)
         )
-        .hairlineBorder(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 }
 
@@ -159,10 +159,10 @@ struct ClaudeCard: View {
         Card(label: "Claude 账号", fillHeight: compact) {
             if spec.body == .account, let s {
                 Text(Fmt.relative(s.fetchedAt) == "刚刚" ? "刚刚更新" : Fmt.relative(s.fetchedAt))
-                    .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    .font(.cc(.caption)).foregroundStyle(Palette.ink3)
             } else if let header = spec.header {
                 // Same place as the timestamp, so it reads as where this account comes from.
-                Text(header).font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
+                Text(header).font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
         } content: {
             switch spec.body {
@@ -170,7 +170,7 @@ struct ClaudeCard: View {
                 if let s {
                     HStack(alignment: .center, spacing: 8) {
                         Text(s.email ?? "已登录")
-                            .font(.system(size: compact ? 15.5 : 16, weight: .semibold))
+                            .font(.cc(.title, weight: .semibold))
                             .tracking(-0.2)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -198,7 +198,7 @@ struct ClaudeCard: View {
                 // Display only: Claude Code stays logged out, so nothing here prompts an authorization.
                 HStack(alignment: .center, spacing: 8) {
                     Text(spec.text)
-                        .font(.system(size: compact ? 15.5 : 16, weight: .semibold)).tracking(-0.2)
+                        .font(.cc(.title, weight: .semibold)).tracking(-0.2)
                         .foregroundStyle(Palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -210,7 +210,7 @@ struct ClaudeCard: View {
                 }
             case .note(let text):
                 // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
-                let note = Text(text).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
+                let note = Text(text).font(.cc(.emphasis)).foregroundStyle(Palette.ink2)
                 // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
                 let login = Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
                     .gated(.login, by: rt.overview)
@@ -239,7 +239,7 @@ struct PlanBadge: View {
     var plan: String
 
     var body: some View {
-        Text(plan).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.ink2)
+        Text(plan).font(.cc(.caption, weight: .semibold)).foregroundStyle(Palette.ink2)
             .padding(.horizontal, 8).frame(height: 20)
             .background(Capsule().fill(Palette.planBadge))
     }
@@ -254,19 +254,19 @@ struct QuotaBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(name).foregroundStyle(Palette.ink2).font(.system(size: 12, weight: .medium))
+                Text(name).foregroundStyle(Palette.ink2).font(.cc(.footnote, weight: .medium))
                 if compact {
                     Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .font(.cc(.numeral(.s), weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(Palette.ink)
                 }
                 Spacer(minLength: 8)
-                Text(Fmt.resetLabel(reset) ?? "").font(.system(size: 11.5)).foregroundStyle(Palette.ink3).lineLimit(1)
+                Text(Fmt.resetLabel(reset) ?? "").font(.cc(.caption)).foregroundStyle(Palette.ink3).lineLimit(1)
             }
             if !compact {
                 Text(pct.map { "\(Int($0.rounded()))%" } ?? "—")
-                    .font(.system(size: 22, weight: .medium, design: .monospaced))
+                    .font(.cc(.numeral(.m), weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(Palette.ink)
             }
@@ -303,7 +303,7 @@ struct NodeCard: View {
             Card(label: "网络出口", fillHeight: compact) {
                 ProgressView().controlSize(.small)
             } content: {
-                Text(AccountRuntime.fixedNodeBindingStatus).font(.system(size: 18, weight: .semibold))
+                Text(AccountRuntime.fixedNodeBindingStatus).font(.cc(.display, weight: .semibold))
             }
         } else {
             switch rt.mode {
@@ -335,7 +335,7 @@ struct NodeCard: View {
 
     private func shortCard(_ title: String, color: SwiftUI.Color) -> some View {
         let state = Text(title)
-            .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
+            .font(.cc(.display, weight: .semibold)).tracking(-0.27)
             .foregroundStyle(color)
         return Card(label: "网络出口", fillHeight: compact) {
             if !compact { networkButton }
@@ -360,7 +360,7 @@ struct NodeCard: View {
             HStack(spacing: 8) {
                 if !pending {
                     Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测")
-                        .font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                        .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
                     if rt.phase == .online { NodeProbeButton(rt: rt) }
                 }
                 networkButton
@@ -373,7 +373,7 @@ struct NodeCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(pending ? "待绑定代理" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                            .font(.system(size: pending ? 18 : 26, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                            .font(.cc(pending ? .display : .numeral(.l), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
                             .monospacedDigit()
                             .tracking(pending ? -0.27 : -0.7)
                             .lineLimit(1)
@@ -381,7 +381,7 @@ struct NodeCard: View {
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
                         Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
                             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
+                            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                             .lineLimit(1)
                     }
                     if !pending, let probe, !rt.showsDisconnect {
@@ -389,12 +389,12 @@ struct NodeCard: View {
                         Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.bottom, 12)
                         HStack(alignment: .center) {
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                Text("延迟").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                                Text("延迟").font(.cc(.caption)).foregroundStyle(Palette.ink3)
                                 Text("\(probe.latencyMs)")
-                                    .font(.system(size: 16, weight: .medium, design: .monospaced))
+                                    .font(.cc(.numeral(.s), weight: .medium, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
-                                Text("ms").font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
+                                Text("ms").font(.cc(.caption)).foregroundStyle(Palette.ink2)
                             }
                             Spacer(minLength: 8)
                             RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
@@ -406,24 +406,24 @@ struct NodeCard: View {
                 HStack(alignment: .center, spacing: 24) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(pending ? "待绑定代理" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
-                            .font(.system(size: pending ? 18 : 30, weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
+                            .font(.cc(pending ? .display : .numeral(.xl), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
                             .monospacedDigit()
                             .tracking(pending ? -0.27 : -0.8)
                             .foregroundStyle(pending || rt.phase == .stopped ? Palette.ink3 : Palette.ink)
                         Text(pending ? "绑定后即可启动" : [rt.city, probe?.isp, rt.isTwoHop ? "经中转" : nil]
                             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.system(size: 12.5)).foregroundStyle(Palette.ink2)
+                            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                     }
                     Spacer(minLength: 16)
                     if !pending, let probe, !rt.showsDisconnect {
                         VStack(alignment: .trailing, spacing: 8) {
                             HStack(alignment: .firstTextBaseline, spacing: 3) {
                                 Text("\(probe.latencyMs)")
-                                    .font(.system(size: 22, weight: .medium, design: .monospaced))
+                                    .font(.cc(.numeral(.m), weight: .medium, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
                                 Text("ms")
-                                    .font(.system(size: 12))
+                                    .font(.cc(.footnote))
                                     .foregroundStyle(Palette.ink2)
                             }
                             RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
@@ -459,7 +459,7 @@ private struct RouteHopsIndicator: View {
             HStack(spacing: twoHop ? 9 : 14) {
                 ForEach(stops, id: \.self) { label in
                     Text(label)
-                        .font(.system(size: 10))
+                        .font(.cc(.micro))
                         .foregroundStyle(Palette.ink3)
                 }
             }
@@ -489,7 +489,7 @@ struct FoldersCard: View {
         Card(label: "项目文件夹") {
             HStack(spacing: 14) {
                 Toggle(isOn: Binding(get: { rt.config.samePath }, set: { model.setSamePath($0, for: rt) })) {
-                    Text("Mac 同路径").font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    Text("Mac 同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 .toggleStyle(.checkbox).controlSize(.small)
                 .gated(.samePath, by: rt.overview, help: "在账号环境内使用与 Mac 相同的绝对路径（支持 Git worktree）")
@@ -503,7 +503,7 @@ struct FoldersCard: View {
                     ? "暂无文件夹"
                     : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))，可按需重新添加）"
                 Text(text)
-                    .font(.system(size: 12.5))
+                    .font(.cc(.footnote))
                     .foregroundStyle(Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 2)
@@ -547,29 +547,28 @@ struct FolderRow: View {
             HStack(spacing: 9) {
                 FolderIcon()
                 Text(hostDisplayPath)
-                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                    .font(.cc(.footnote, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.middle)
                     .help(hostDisplayPath)
                 Image(systemName: "arrow.right")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.cc(.inline, weight: .medium))
                     .foregroundStyle(Palette.ink3)
                 Text(guestPath)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.cc(.footnote, design: .monospaced))
                     .foregroundStyle(Palette.ink2)
                     .lineLimit(1).truncationMode(.middle)
                     .help(guestPath)
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.pillSurface))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Palette.hairline, lineWidth: 0.5))
+                    .background(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous).fill(Palette.pillSurface))
+                    .hairlineBorder(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
                 switch rt.folderUnavailable(folder) {
                 case .missing?:
-                    Text("已不存在").font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
+                    Text("已不存在").font(.cc(.caption)).foregroundStyle(Palette.amber).fixedSize()
                 case .needsReauthorization(let issue)?:
-                    Text("需重新授权").font(.system(size: 11)).foregroundStyle(Palette.red).help(issue).fixedSize()
+                    Text("需重新授权").font(.cc(.caption)).foregroundStyle(Palette.red).help(issue).fixedSize()
                 case .samePathPending(let issue?)?:
-                    Text("同路径未就绪").font(.system(size: 11)).foregroundStyle(Palette.amber).help(issue).fixedSize()
+                    Text("同路径未就绪").font(.cc(.caption)).foregroundStyle(Palette.amber).help(issue).fixedSize()
                 default:
                     EmptyView()
                 }
@@ -592,7 +591,7 @@ struct FolderRow: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8.5)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             .fill(hover ? Palette.controlSurface : .clear))
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.12), value: hover)
@@ -602,9 +601,9 @@ struct FolderRow: View {
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: symbol == "xmark" ? 11 : 11.5, weight: .medium))
+                .font(.cc(.control, weight: .medium))
                 .frame(width: 24, height: 24)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(
+                .background(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous).fill(
                     hovered.wrappedValue ? Palette.controlSurface : .clear))
                 .contentShape(Rectangle())
         }
@@ -645,7 +644,7 @@ private struct StoppedPageAction: ViewModifier {
         VStack(spacing: 14) {
             content
             Text(StoppedPage.title(needsBinding: pending))
-                .font(.system(size: 15, weight: .semibold))
+                .font(.cc(.title, weight: .semibold))
                 .foregroundStyle(titleColor)
             if pending {
                 Button(StoppedPage.bindTitle) { model.sheet = .replaceNode(rt) }
@@ -669,7 +668,7 @@ struct BrowserView: View {
         ZStack(alignment: .bottom) {
             if rt.vmState == .stopped {
                 Image(systemName: "power.circle")
-                    .font(.system(size: 32, weight: .light))
+                    .font(.cc(.hero, weight: .light))
                     .foregroundStyle(Palette.ink3)
                     .accessibilityHidden(true)
                     .stoppedPageAction(rt, model: model, titleColor: Palette.ink)
@@ -682,11 +681,11 @@ struct BrowserView: View {
             }
             if model.imeVisible, !rt.showsDisconnect, rt.vmState == .running { IMEBar().padding(.bottom, 70) }
             if rt.showsDisconnect {
-                Text(AccountPhase.pausedDisconnected.label).font(.system(size: 15.5, weight: .semibold))
+                Text(AccountPhase.pausedDisconnected.label).font(.cc(.title, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.ultraThinMaterial.opacity(0.6))
-                .background(SwiftUI.Color(red: 20 / 255, green: 22 / 255, blue: 27 / 255).opacity(0.78))
+                .background(Palette.displayVeil)
                 .allowsHitTesting(true)
             }
         }
@@ -698,7 +697,7 @@ struct BrowserView: View {
                     Text("点击页面后可粘贴")
                     Spacer()
                 }
-                .font(.system(size: 12))
+                .font(.cc(.footnote))
                 .foregroundStyle(Palette.amber)
                 .padding(.horizontal, 22).padding(.vertical, 6)
                 .background(Palette.amberSoft)
@@ -712,7 +711,7 @@ struct BrowserView: View {
                 HStack(spacing: 8) {
                     Toggle(isOn: Binding(get: { rt.clipboardSyncEnabled }, set: { rt.setClipboardSync($0) })) {
                         Text("剪贴板同步")
-                            .font(.system(size: 11.5))
+                            .font(.cc(.caption))
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .disabled(rt.legacyClipboardDisabled)
@@ -721,10 +720,10 @@ struct BrowserView: View {
                     .help("自动同步纯文本；外部终端按 Ctrl-V 粘贴图片需单独确认")
                     Button { model.toggleIME() } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "keyboard").font(.system(size: 11))
+                            Image(systemName: "keyboard").font(.cc(.control))
                             Text("中文输入").fixedSize(horizontal: true, vertical: false)
                         }
-                        .font(.system(size: 11.5))
+                        .font(.cc(.caption))
                         .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.ccLink)
@@ -753,8 +752,8 @@ private struct BrowserControlsPillModifier: ViewModifier {
         } else {
             content
                 .background(Capsule().fill(.regularMaterial))
-                .overlay(Capsule().strokeBorder(Palette.hairline2, lineWidth: 0.5))
-                .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.10), radius: 8, x: 0, y: 2)
+                .hairlineBorder(Capsule(), Palette.hairline2)
+                .shadow(color: Palette.workspaceControlShadow, radius: 8, x: 0, y: 2)
         }
     }
 }
@@ -794,11 +793,11 @@ struct IMEBar: View {
         HStack(spacing: 6) {
             TextField("", text: $text, prompt: Text("输入后回车").foregroundStyle(Palette.ink3))
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5))
+                .font(.cc(.emphasis))
                 .padding(.horizontal, 10)
                 .frame(height: 34)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.cardSurface))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.hairline2, lineWidth: 0.5))
+                .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Palette.cardSurface))
+                .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.hairline2)
                 .focused($focused)
                 .onSubmit {
                     let t = text.trimmingCharacters(in: .newlines)
@@ -807,7 +806,7 @@ struct IMEBar: View {
                 }
                 .onExitCommand { model.closeIME() }
             Button { model.closeIME() } label: {
-                Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+                Image(systemName: "xmark").font(.cc(.control, weight: .medium))
             }
             .buttonStyle(IconButtonStyle())
             .help("关闭 (Esc)")
@@ -816,11 +815,11 @@ struct IMEBar: View {
         .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 10)
         .frame(width: 480)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                 .fill(.regularMaterial)
         )
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Palette.accent, lineWidth: 1))
-        .shadow(color: Color(red: 15 / 255, green: 29 / 255, blue: 56 / 255).opacity(0.24), radius: 22, x: 0, y: 12)
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.field, style: .continuous), Palette.accent, width: 1)
+        .shadow(color: Palette.imeShadow, radius: 22, x: 0, y: 12)
         .onAppear { DispatchQueue.main.async { focused = true } }
     }
 }
@@ -848,12 +847,12 @@ struct TerminalTabView: View {
     /// Mirrors the browser's 已关机 page, on the terminal's dark canvas.
     private var stopped: some View {
         Image(systemName: "terminal")
-            .font(.system(size: 30, weight: .light))
+            .font(.cc(.hero, weight: .light))
             .foregroundStyle(Color.white.opacity(0.45))
             .accessibilityHidden(true)
-            .stoppedPageAction(rt, model: model, titleColor: Color(hex: 0xE5E7EB))
+            .stoppedPageAction(rt, model: model, titleColor: Palette.terminalInk)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(hex: 0x13161D))
+        .background(Palette.terminalCanvas)
     }
 
     private var terminal: some View {
@@ -863,18 +862,18 @@ struct TerminalTabView: View {
                 Spacer()
                 if rt.externalSessions > 0 {
                     Text("+\(rt.externalSessions) 外部会话")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color(hex: 0x9CA3AF))
+                        .font(.cc(.caption))
+                        .foregroundStyle(Palette.terminalInk2)
                 }
             }
             .padding(.horizontal, 18)
             .frame(height: 38)
-            .background(Color(hex: 0x191D26))
+            .background(Palette.terminalToolbar)
             .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5) }
             .environment(\.colorScheme, .dark)
             TerminalRepresentable(session: rt.terminal)
                 .padding(.horizontal, 18).padding(.vertical, 14)
-                .background(Color(hex: 0x13161D))
+                .background(Palette.terminalCanvas)
         }
         .onAppear {
             if rt.vmState == .running { rt.terminal.ensureOpen(cwd: rt.terminal.cwd ?? AppModel.defaultTerminalCwd(rt.config, isSamePathMounted: rt.isSamePathMounted)) }
@@ -904,16 +903,16 @@ private struct TerminalDirectoryMenu: View {
         Button { open.toggle() } label: {
             HStack(spacing: 6) {
                 Image(systemName: "folder")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.cc(.control, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.60))
                 Text(displayLabel)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(Color(hex: 0xE5E7EB))
+                    .font(.cc(.footnote, design: .monospaced))
+                    .foregroundStyle(Palette.terminalInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(displayLabel)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.cc(.inline, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.55))
             }
             .padding(.horizontal, 10)
@@ -922,10 +921,7 @@ private struct TerminalDirectoryMenu: View {
                 Capsule()
                     .fill(Color.white.opacity(hovered || open ? 0.12 : 0.07))
             )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(hovered || open ? 0.22 : 0.12), lineWidth: 0.75)
-            )
+            .hairlineBorder(Capsule(), Color.white.opacity(hovered || open ? 0.22 : 0.12), width: 0.75)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -976,18 +972,18 @@ private struct TerminalDirRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.cc(.inline, weight: .semibold))
                     .foregroundStyle(Palette.accent)
                     .opacity(selected ? 1 : 0)
                     .frame(width: 12)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(label)
-                        .font(.system(size: 12, design: detail == nil ? .monospaced : .default))
-                        .foregroundStyle(Color(hex: 0xE5E7EB))
+                        .font(.cc(.footnote, design: detail == nil ? .monospaced : .default))
+                        .foregroundStyle(Palette.terminalInk)
                     if let detail {
                         Text(detail)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color(hex: 0x9CA3AF))
+                            .font(.cc(.micro, design: .monospaced))
+                            .foregroundStyle(Palette.terminalInk2)
                     }
                 }
                 .lineLimit(1)
@@ -995,15 +991,15 @@ private struct TerminalDirRow: View {
                 .opacity(enabled ? 1 : 0.45)
                 Spacer(minLength: 8)
                 if let status {
-                    Text(status).font(.system(size: 11)).foregroundStyle(Palette.amber).fixedSize()
+                    Text(status).font(.cc(.caption)).foregroundStyle(Palette.amber).fixedSize()
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)
                     .fill(hovered && enabled ? Color.white.opacity(0.10) : .clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
@@ -1021,11 +1017,10 @@ struct TerminalRepresentable: NSViewRepresentable {
 
     func updateNSView(_ container: NSView, context: Context) {
         let v = session.view
-        // Align SwiftTerm canvas exactly with #13161D container background (no seam).
-        v.nativeBackgroundColor = NSColor(srgbRed: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1D / 255.0, alpha: 1)
-        v.nativeForegroundColor = NSColor(srgbRed: 0xE5 / 255.0, green: 0xE7 / 255.0, blue: 0xEB / 255.0, alpha: 1)
-        if v.font.pointSize != 12.5 {
-            v.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        v.nativeBackgroundColor = TerminalSession.background
+        v.nativeForegroundColor = Palette.terminalInkNS
+        if v.font.pointSize != CCType.body.size {
+            v.font = NSFont.monospacedSystemFont(ofSize: CCType.body.size, weight: .regular)
         }
         guard v.superview !== container else { return }
         v.removeFromSuperview()

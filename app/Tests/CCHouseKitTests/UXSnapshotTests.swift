@@ -370,10 +370,11 @@ final class UXSnapshotTests: XCTestCase {
 
     func testSourceLintSetupScreenSaysNoMoreThanTitleProgressAndButtons() throws {
         let src = try source("UI/BaseSetupView.swift")
+        let contentSource = src.replacingOccurrences(of: ".cc(.footnote", with: ".cc(")
         for gone in ["关闭此窗口", "断点继续", "不会改动现有数据", "SetupSteps", "NoteBox", "spec.intro", "footnote",
                      "高级选项", "恢复官方地址", "导入本地运行环境", "开始下载", "稍后在偏好设置中下载",
                      "SHA-256（可选）", "恢复默认", "NodeField("] {
-            XCTAssertFalse(src.contains(gone), gone)
+            XCTAssertFalse(contentSource.contains(gone), gone)
         }
         for removed in ["其他来源", "从文件导入…", "需要更新运行环境", "house.fill"] {
             XCTAssertFalse(src.contains(removed), removed)
@@ -907,6 +908,27 @@ final class UXSnapshotTests: XCTestCase {
             .appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
         return try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".swift") }.sorted()
             .map { ($0, try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8)) }
+    }
+
+    func testSourceLintDesignTokens() throws {
+        let rules = [
+            (#"\.system\s*\(\s*size\s*:\s*\d"#, "Use Font.cc with CCType or CCIcon"),
+            (#"cornerRadius\s*:\s*\d"#, "Use Radius"),
+            (#"\bstrokeBorder\s*\("#, "Use hairlineBorder"),
+            (#"\bColor\s*\(\s*(hex|red)\s*:"#, "Use Palette"),
+            (#"\bColor\.dynamic\s*\("#, "Use Palette"),
+        ]
+        let checks = try rules.map { (try NSRegularExpression(pattern: $0.0), $0.1) }
+        for (name, text) in try uiSources() where name != "Theme.swift" {
+            for (pattern, guidance) in checks {
+                let range = NSRange(text.startIndex..., in: text)
+                for match in pattern.matches(in: text, range: range) {
+                    let line = (text as NSString).substring(to: match.range.location)
+                        .reduce(1) { $1.isNewline ? $0 + 1 : $0 }
+                    XCTFail("\(name):\(line): \(guidance)")
+                }
+            }
+        }
     }
 
     /// Splits a file into its top-level `struct` bodies (name → text up to the next top-level declaration).

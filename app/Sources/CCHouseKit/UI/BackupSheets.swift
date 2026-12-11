@@ -96,7 +96,7 @@ struct ExportBackupSheet: View {
         switch phase {
         case .form:
             Text("账号：\(rt.config.displayName)（\(rt.id.rawValue)）")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
             NoteBox(tone: .neutral, text: Self.browserPauseNote)
@@ -142,7 +142,7 @@ struct ExportBackupSheet: View {
 
         case .working(let progress):
             Text(progress.label)
-                .font(.system(size: 13, weight: .medium))
+                .font(.cc(.body, weight: .medium))
                 .foregroundStyle(Palette.ink)
             WizardProgressBar(value: progress.fraction)
 
@@ -151,11 +151,11 @@ struct ExportBackupSheet: View {
 
         case .done(let url):
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
+                Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("备份导出成功").bold().foregroundStyle(Palette.ink)
                     Text(url.lastPathComponent)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.cc(.footnote, design: .monospaced))
                         .foregroundStyle(Palette.ink3)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -260,7 +260,7 @@ struct RestoreBackupSheet {
         case .pickFile:
             HStack(spacing: 8) {
                 Text(flow.selectedURL?.lastPathComponent ?? "尚未选择 .cchbackup 备份文件")
-                    .font(.system(size: 12.5, design: flow.selectedURL == nil ? .default : .monospaced))
+                    .font(.cc(.footnote, design: flow.selectedURL == nil ? .default : .monospaced))
                     .foregroundStyle(flow.selectedURL == nil ? Palette.ink3 : Palette.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -268,8 +268,8 @@ struct RestoreBackupSheet {
                 Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.controlSurface))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.5))
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.controlSurface))
+            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
 
             CCFormField("备份口令") {
                 CCTextField(text: $flow.passphrase, placeholder: "输入导出时设置的口令", style: .secure(reveal: $flow.showPassphrase))
@@ -277,7 +277,7 @@ struct RestoreBackupSheet {
 
         case .inspecting(let progress), .restoring(_, let progress):
             Text(progress.label)
-                .font(.system(size: 13, weight: .medium))
+                .font(.cc(.body, weight: .medium))
                 .foregroundStyle(Palette.ink)
             WizardProgressBar(value: progress.fraction)
 
@@ -290,13 +290,13 @@ struct RestoreBackupSheet {
         case .ready(let id, _):
             let rt = model.runtime(id)
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
+                Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(rt?.config.displayName ?? id.rawValue) 已恢复").bold().foregroundStyle(Palette.ink)
                     if let note = spec.browserNote {
-                        Text(note).font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                        Text(note).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                     }
-                    Text(DesktopAppUX.restoreNote).font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    Text(DesktopAppUX.restoreNote).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 Spacer()
             }
@@ -307,7 +307,7 @@ struct RestoreBackupSheet {
     private func previewContent(_ inspected: AccountBackupCoordinator.InspectedBackup) -> some View {
         let m = inspected.manifest
         Text(inspected.backupDetails)
-            .font(.system(size: 11.5))
+            .font(.cc(.caption))
             .foregroundStyle(Palette.ink2)
 
         CCFormField("账号名称") {
@@ -316,7 +316,7 @@ struct RestoreBackupSheet {
 
         if let id = flow.accountID {
             Text("账号 ID：\(id.rawValue)")
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(.cc(.caption, design: .monospaced))
                 .foregroundStyle(Palette.ink2)
         }
 
@@ -330,7 +330,7 @@ struct RestoreBackupSheet {
 
         if inspected.hasProxySecret {
             Text(flow.probeState.nodeLine(endpoint: inspected.endpointPreview))
-                .font(.system(size: 12, weight: .medium))
+                .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
                 .textSelection(.enabled)
             if let name = flow.duplicateAccountName {
@@ -364,7 +364,7 @@ struct RestoreBackupSheet {
 
         if !m.account.sharedFolderNames.isEmpty {
             Text("原共享项目文件夹：\(m.account.sharedFolderNames.joined(separator: "、"))（恢复后可按需重新添加）")
-                .font(.system(size: 11.5))
+                .font(.cc(.caption))
                 .foregroundStyle(Palette.ink3)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -373,7 +373,7 @@ struct RestoreBackupSheet {
     @ViewBuilder
     private func badge(_ title: String, included: Bool) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .medium))
+            .font(.cc(.caption, weight: .medium))
             .foregroundStyle(included ? Palette.greenText : Palette.ink3)
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(included ? Palette.green.opacity(0.12) : Palette.pillSurface))

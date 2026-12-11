@@ -88,9 +88,9 @@ struct PreferencesSheet: View {
         let failed: Bool = { if case .failed = claudeCache.state { return true }; return false }()
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Claude Code").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                Text("Claude Code").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
                 Text(Self.claudeSubtitle(claudeCache.state, installed: claudeCache.installedVersion))
-                    .font(.system(size: 12, design: claudeCache.state == .idle && claudeCache.isInstalled ? .monospaced : .default))
+                    .font(.cc(.footnote, design: claudeCache.state == .idle && claudeCache.isInstalled ? .monospaced : .default))
                     .foregroundStyle(failed ? Palette.red : Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
                 if case .working(_, _, let fraction?) = claudeCache.state {
@@ -134,11 +134,11 @@ struct PreferencesSheet: View {
     @ViewBuilder private var usageRow: some View {
         let u = usage
         VStack(alignment: .leading, spacing: 2) {
-            Text("磁盘占用").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-            Text(u.map { DiskUsage.format($0.total) } ?? "正在计算…").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+            Text("磁盘占用").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
+            Text(u.map { DiskUsage.format($0.total) } ?? "正在计算…").font(.cc(.footnote)).foregroundStyle(Palette.ink3)
             if let u {
                 Text(Self.usageBreakdown(u))
-                    .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    .font(.cc(.caption)).foregroundStyle(Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -156,7 +156,7 @@ struct PreferencesSheet: View {
         case .unavailable:
             CCSettingsRow(title: "终端命令 cch", subtitle: "仅在 cchouse.app 中可安装") {
                 HStack(spacing: 5) { StatusDot(color: Palette.grayDot); Text("不可用") }
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             }
         case .notInstalled:
             CCSettingsRow(title: "终端命令 cch", subtitle: "cch claude", mono: true) {
@@ -166,31 +166,31 @@ struct PreferencesSheet: View {
             CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                 HStack(spacing: 8) {
                     HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("需修复") }
-                        .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                        .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                     Button("修复") { model.installCLI() }.buttonStyle(.cc)
                 }
             }
         case .foreign(let at):
             CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                 HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("已被其他程序占用") }
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
             }
         case .installed(let at):
             VStack(alignment: .leading, spacing: 0) {
                 CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                     HStack(spacing: 8) {
                         HStack(spacing: 5) { StatusDot(color: Palette.green); Text("已安装") }
-                            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                         Button("移除") { model.uninstallCLI() }.buttonStyle(.cc)
                     }
                 }
                 if let hint = CLIInstaller.pathHint(for: at) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("找不到 cch？加入 ~/.zprofile：")
-                            .font(.system(size: 11.5)).foregroundStyle(Palette.ink2)
+                            .font(.cc(.caption)).foregroundStyle(Palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 6) {
-                            Text(hint).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink)
+                            Text(hint).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink)
                                 .textSelection(.enabled).lineLimit(1)
                             Spacer(minLength: 4)
                             Button("复制") {
@@ -203,8 +203,8 @@ struct PreferencesSheet: View {
                     }
                     .padding(.horizontal, 11).padding(.vertical, 9)
                     // A white inset, so it does not stack a second gray on the group's surface.
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.cardSurface))
-                    .hairlineBorder(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.cardSurface))
+                    .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                     .padding(.horizontal, 12).padding(.bottom, 10)
                 }
             }
@@ -223,8 +223,8 @@ struct TierPreferenceRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("新账号的配置").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-                Text("仅影响新账号").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                Text("新账号的配置").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
+                Text("仅影响新账号").font(.cc(.footnote)).foregroundStyle(Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)

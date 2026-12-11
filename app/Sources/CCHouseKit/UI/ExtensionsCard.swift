@@ -32,7 +32,7 @@ struct ExtensionsCard: View {
                 switch content {
                 case .unreadable:
                     Text(ExtensionsCardSpec.libraryUnreadable)
-                        .font(.system(size: 12)).foregroundStyle(Palette.red)
+                        .font(.cc(.footnote)).foregroundStyle(Palette.red)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .rows:
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
@@ -145,9 +145,9 @@ private struct DesktopExtensionRow: View {
             let layout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                               : AnyLayout(HStackLayout(spacing: 12))
             layout {
-                Text(name).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                Text(name).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(spec.text).font(.system(size: 12)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
+                Text(spec.text).font(.cc(.footnote)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(spec.help ?? "")
             }
@@ -192,10 +192,10 @@ private struct ExtensionRow: View {
             PluginIconView(name: name, artifact: entry, paths: rt.paths, size: 20)
             textLayout {
                 Text(name)
-                    .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                    .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                     .lineLimit(1).truncationMode(.tail)
                 Text(feedback ?? spec.text)
-                    .font(.system(size: 12)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
+                    .font(.cc(.footnote)).foregroundStyle(spec.red && feedback == nil ? Palette.red : Palette.ink2)
                     .lineLimit(1)
                     .layoutPriority(1)
                     .help(spec.help ?? "")
@@ -241,7 +241,7 @@ private struct ExtensionRow: View {
                 Image(systemName: "checkmark").accessibilityHidden(true)
                 Text(spec.hostAction.rawValue)
             }
-            .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+            .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
         case .unavailable:
             EmptyView()
         }
@@ -262,7 +262,7 @@ private struct ExtensionRow: View {
             }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .medium))
+                .font(.cc(.control, weight: .medium))
                 .foregroundStyle(Palette.ink2)
                 .frame(width: 22, height: 22)
         }

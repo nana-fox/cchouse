@@ -69,7 +69,7 @@ struct SidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Button { model.newAccount() } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "plus").font(.system(size: 12, weight: .medium))
+                    Image(systemName: "plus").font(.cc(.control, weight: .medium))
                     Text("新建账号")
                 }
             }
@@ -97,13 +97,13 @@ struct SidebarRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(rt.config.displayName)
-                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .font(.cc(.body, weight: active ? .semibold : .medium))
                         .tracking(-0.1)
                         .lineLimit(1)
                     if model.showsDefaultControls, model.isDefault(rt) { DefaultPill() }
                 }
                 Text(rt.workspaceSidebarStatus)
-                    .font(.system(size: 11.5))
+                    .font(.cc(.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -234,7 +234,7 @@ struct WorkspaceView: View {
             HStack(spacing: 6) {
                 if model.showsDefaultControls, model.isDefault(rt) {
                     Image(systemName: "star.fill")
-                        .font(.system(size: 11))
+                        .font(.cc(.control))
                         .foregroundStyle(Palette.accent)
                         .help("cch claude 使用此账号")
                 }
@@ -263,7 +263,7 @@ struct WorkspaceView: View {
 
     private func errorBanner<Action: View>(_ error: String, @ViewBuilder action: () -> Action) -> some View {
         HStack(spacing: 12) {
-            Text(error).font(.system(size: 12.5)).foregroundStyle(Palette.dangerText)
+            Text(error).font(.cc(.footnote)).foregroundStyle(Palette.dangerText)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             Spacer()
             action()
@@ -347,7 +347,7 @@ struct MoreMenu: View {
                 switch entry {
                 case .status(let text):
                     Text(text)
-                        .font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                        .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
                         .lineLimit(2)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                 case .separator:
@@ -402,22 +402,22 @@ private struct MoreMenuRow: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(.cc(.body))
                     .foregroundStyle(lit ? .white : (!isEnabled ? Palette.ink3 : (danger ? Palette.red : Palette.ink)))
                 Spacer(minLength: 8)
                 if let code {
                     Text(code)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.cc(.caption, design: .monospaced))
                         .foregroundStyle(lit ? Color.white.opacity(0.82) : Palette.ink3)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 6.5)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)
                     .fill(lit ? (danger ? Palette.red : Palette.accent) : .clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
@@ -440,7 +440,7 @@ struct DisconnectBanner: View {
                 Button("重试") { rt.reconnectNow() }.buttonStyle(.ccPrimary)
             }
         }
-        .font(.system(size: 12.5))
+        .font(.cc(.footnote))
         .foregroundStyle(Palette.dangerText)
         .workspaceBanner(background: Palette.dangerBg, divider: Palette.dangerBorder)
     }
@@ -461,7 +461,7 @@ struct OAuthBanner: View {
             if model.tab != .browser { Button("去授权") { model.setTab(.browser) }.buttonStyle(CCLinkButtonStyle(tint: Palette.infoText)) }
             Button("取消") { model.cancelOAuth() }.buttonStyle(.cc)
         }
-        .font(.system(size: 12.5))
+        .font(.cc(.footnote))
         .foregroundStyle(Palette.infoText)
         .workspaceBanner(background: Palette.infoBg, divider: Palette.infoBorder)
     }
@@ -481,7 +481,7 @@ struct BootOverlay: View {
     var body: some View {
         VStack(spacing: 10) {
             ProgressView().controlSize(.small)
-            Text(text).font(.system(size: 13)).foregroundStyle(Palette.ink2)
+            Text(text).font(.cc(.body)).foregroundStyle(Palette.ink2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial)
@@ -502,10 +502,10 @@ struct ToastView: View {
                         .background(Capsule().fill(Color.white.opacity(0.18)))
                 }
             }
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.cc(.footnote, weight: .medium))
             .foregroundStyle(.white)
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Capsule().fill(Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255).opacity(0.9)))
+            .background(Capsule().fill(Palette.toastSurface))
             .padding(.top, 12)
             .transition(.move(edge: .top).combined(with: .opacity))
             .id(t.id)
@@ -540,7 +540,7 @@ struct WelcomeView: View {
                     model.newAccount()
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "plus").font(.system(size: 11.5, weight: .semibold))
+                        Image(systemName: "plus").font(.cc(.control, weight: .semibold))
                         Text(OnboardingSpec.newAccountTitle)
                     }
                 }
