@@ -109,6 +109,62 @@ final class DesktopArtifactStoreTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testExtensionsListingRejectsVariantWithoutMatchingLocalDisk() throws {
+        XCTAssertFalse(try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: false).installable)
+    }
+
+    @MainActor
+    func testExtensionsListingAcceptsVariantMatchingLocalBase() throws {
+        XCTAssertTrue(try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false).installable)
+    }
+
+    @MainActor
+    func testExtensionsListingAcceptsVariantMatchingNonSelectedAccount() throws {
+        XCTAssertTrue(try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: true).installable)
+    }
+
+    @MainActor
+    private func extensionsListing(variantMatchesBase: Bool, variantMatchesOtherAccount: Bool) throws -> ExtensionsSheetSpec.IndexItem {
+        let root = URL(fileURLWithPath: "/tmp/cch-catalog-\(UUID().uuidString.prefix(8))")
+        roots.append(root)
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        let baseID = variantMatchesBase ? Self.base : String(repeating: "b", count: 64)
+        let selectedDiskID = String(repeating: "c", count: 64)
+        let otherDiskID = variantMatchesOtherAccount ? Self.base : String(repeating: "d", count: 64)
+        let media = Data("base fixture".utf8)
+        let sha256 = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+        try media.write(to: paths.baseDisk)
+        try media.write(to: paths.baseEFI)
+        try BaseManifest(version: "13.20261204.1", diskID: baseID, diskSHA256: sha256,
+                         diskSize: UInt64(media.count), efiSHA256: sha256).encoded().write(to: paths.baseManifest)
+        let selected = try XCTUnwrap(AccountID("selected"))
+        let other = try XCTUnwrap(AccountID("other"))
+        for (id, diskID) in [(selected, selectedDiskID), (other, otherDiskID)] {
+            try store.save(AccountConfig(id: id, displayName: id.rawValue, macAddress: "02:11:22:33:44:55",
+                                         cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil,
+                                         machineIdB64: "AAAA", baseDiskID: diskID))
+        }
+        let model = try AppModel(paths: paths, secrets: store.secrets)
+        defer { model.shutdownControl() }
+        model.selectedID = selected
+        XCTAssertEqual(model.baseInfo?.diskID, baseID)
+        XCTAssertEqual(model.selected?.config.baseDiskID, selectedDiskID)
+        XCTAssertEqual(model.runtimes.first { $0.id == other }?.config.baseDiskID, otherDiskID)
+
+        let index = try DesktopAppIndex.verify(signed(serial: 1, apps: true), keys: [signer.publicKey], now: Self.now)
+        let catalog = model.extensionsCatalog.applications
+        catalog.apply(index: index, hostVersion: "0.1.24")
+        guard case .loaded(let items) = catalog.listing else {
+            XCTFail("Expected a loaded desktop extensions listing")
+            throw DesktopAppError.unavailable
+        }
+        XCTAssertEqual(items.map(\.id), [DesktopGuest.appID])
+        return try XCTUnwrap(items.first)
+    }
+
     private final class ProgressSamples: @unchecked Sendable {
         private let lock = NSLock()
         private var samples: [DesktopArtifactStore.DownloadProgress] = []

@@ -31,21 +31,27 @@ final class DesktopExtensionsCatalog: ObservableObject {
             do {
                 let index = try await catalog.refresh()
                 guard !Task.isCancelled else { return }
-                let disk = [model.baseInfo?.diskID, model.selected?.config.baseDiskID,
-                            index.apps.first?.variants.first?.baseDiskID].compactMap { $0 }
-                selection = disk.lazy.compactMap { id in
-                    try? self.catalog.artifacts.selection(index: index, baseDiskID: id, hostVersion: ExtensionsCatalog.appVersion)
-                }.first
-                listing = .loaded(index.apps.map { app in
-                    .init(id: app.id, name: app.name, version: app.version, description: app.description,
-                          installable: self.selection != nil)
-                })
+                apply(index: index, hostVersion: ExtensionsCatalog.appVersion)
             } catch {
                 guard !Task.isCancelled else { return }
                 listing = .failed(DesktopAppUX.listingError(error))
             }
             loadTask = nil
         }
+    }
+
+    func apply(index: DesktopAppIndex, hostVersion: String) {
+        let diskIDs = [model.baseInfo?.diskID, model.selected?.config.baseDiskID]
+            + model.runtimes.map(\.config.baseDiskID)
+        var seen = Set<String>()
+        let localDiskIDs = diskIDs.compactMap { $0 }.filter { seen.insert($0).inserted }
+        selection = localDiskIDs.lazy.compactMap { id in
+            try? self.catalog.artifacts.selection(index: index, baseDiskID: id, hostVersion: hostVersion)
+        }.first
+        listing = .loaded(index.apps.map { app in
+            .init(id: app.id, name: app.name, version: app.version, description: app.description,
+                  installable: self.selection != nil)
+        })
     }
 
     func cancelLoad() {
