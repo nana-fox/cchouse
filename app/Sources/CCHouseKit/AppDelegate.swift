@@ -27,6 +27,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         environment[launchedByCLIKey] != "1"
     }
 
+    /// Automated live audits (`scripts/ux-live-audit.sh`) run an isolated `CCHOUSE_HOME` with `CCH_BACKGROUND=1`:
+    /// an accessory app whose window is ordered in behind everything, so captures never take the user's focus.
+    nonisolated static let backgroundKey = "CCH_BACKGROUND"
+    nonisolated static func isBackgroundAutomation(environment: [String: String]) -> Bool {
+        environment[backgroundKey] == "1" && !(environment["CCHOUSE_HOME"] ?? "").isEmpty
+    }
+    nonisolated static let runsInBackground = isBackgroundAutomation(environment: ProcessInfo.processInfo.environment)
+    private func activateUnlessBackground() {
+        if !Self.runsInBackground { NSApp.activate(ignoringOtherApps: true) }
+    }
+    private func activateOtherInstance() {
+        guard !Self.runsInBackground else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.cchouse.app")
+            .first { $0.processIdentifier != me }?.activate()
+    }
+
     /// `app/scripts/build-app.sh --dev` (scripts/dev-run.sh) renames the bundle; only the Dock badge and
     /// the menu bar title tell it apart from the release.
     nonisolated static func isDevBuild(bundleID: String? = Bundle.main.bundleIdentifier) -> Bool {
@@ -69,9 +86,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         // Single instance per CCHOUSE_HOME: a second copy would boot the same disk.raw twice.
         if ControlServer.isLive(paths.controlSocket.path) {
-            let me = ProcessInfo.processInfo.processIdentifier
-            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.cchouse.app")
-                .first { $0.processIdentifier != me }?.activate()
+            activateOtherInstance()
             NSApp.terminate(nil)
             return
         }
@@ -80,9 +95,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             model = try AppModel(paths: paths)
         } catch is InstanceLock.Busy {
             // Another cchouse owns this data root (raced past the control.sock check): hand over, touch nothing.
-            let me = ProcessInfo.processInfo.processIdentifier
-            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.cchouse.app")
-                .first { $0.processIdentifier != me }?.activate()
+            activateOtherInstance()
             NSApp.terminate(nil)
             return
         } catch {
@@ -112,7 +125,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func refuseDataRoot(_ paths: CCHPaths, _ error: Error) {
         NSLog("cchouse: refusing data root \(paths.root.path): \(error)")
-        NSApp.activate(ignoringOtherApps: true)
+        activateUnlessBackground()
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "无法使用数据目录"
@@ -248,8 +261,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     func showMainWindow() {
         guard let w = window else { return }
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if Self.runsInBackground {
+            w.orderBack(nil) // still created and rendered for window-ID captures, but never in front
+        } else {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         // A menu action can present its own sheet immediately after showing the window.
         DispatchQueue.main.async { [weak model] in model?.prepareRuntimeOnFirstWindow() }
         #if DEBUG
@@ -495,7 +512,7 @@ public func runCCHouse() {
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.regular)
+    app.setActivationPolicy(AppDelegate.runsInBackground ? .accessory : .regular)
     withExtendedLifetime(delegate) { app.run() }
 }
 
