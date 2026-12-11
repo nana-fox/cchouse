@@ -1048,44 +1048,128 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
-    func testInterruptedRetakeOnTheSameEndpointKeepsNewlyStashedSettings() throws {
+    func testRepeatedUseOfTheActiveEndpointChangesNothing() throws {
         try withFixture { fixture in
             let original: [String: Any] = ["env": [base: "original-host", auth: "original-token"], "modelPicker": picker(rows: 3)]
-            for renamed in [true, false] {
-                try fixture.writeSettings(original)
-                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
-                var document = try fixture.readSettings()
-                document["model"] = "gateway/claude-sonnet"
-                try fixture.writeSettings(document)
+            try fixture.writeSettings(original)
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            var document = try fixture.readSettings()
+            document["model"] = "gateway/claude-sonnet"
+            try fixture.writeSettings(document)
+            let settings = try Data(contentsOf: fixture.settings)
+            let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
 
-                var pending: Data?
-                let retaking = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
-                    pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
-                    if !renamed { throw PluginHostActivation.Failure.io }
-                }
-                if renamed {
-                    XCTAssertEqual(try retaking.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)),
-                                   .init(replacedLoopback: nil, stashedKeys: ["model"]))
-                } else {
-                    XCTAssertThrowsError(try retaking.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)))
-                }
-                let captured = try XCTUnwrap(pending)
-                let state = try XCTUnwrap(JSONSerialization.jsonObject(with: captured) as? [String: Any])
-                XCTAssertEqual((state["pending"] as? [String: Any])?["stashed"] as? [String], ["model"])
-                // Stopped between the rename and the commit, then an editor saves the settings atomically
-                // with the same address and token.
-                try FileOps.writeAtomically(captured, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
-                var edited = try fixture.readSettings()
-                edited["theme"] = "dark"
-                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: edited), to: fixture.settings, mode: 0o600)
-
-                XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first, "renamed \(renamed)")
-                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [], "renamed \(renamed)")
-                var expected = original
-                expected["model"] = "gateway/claude-sonnet"
-                expected["theme"] = "dark"
-                XCTAssertEqual(try fixture.readSettings() as NSDictionary, expected as NSDictionary, "renamed \(renamed)")
+            var wrote = false
+            let repeating = PluginHostActivation(paths: fixture.paths, home: fixture.home) { wrote = true }
+            for expected in [nil, "*"] {
+                XCTAssertEqual(try repeating.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), replacingLoopback: expected),
+                               .init(replacedLoopback: nil, stashedKeys: []))
             }
+            XCTAssertFalse(wrote)
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), settings)
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state)
+            // A confirmed address is not this root's own activation.
+            XCTAssertThrowsError(try repeating.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                   replacingLoopback: firstEndpoint.baseURL)) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state)
+
+            // An API key written during the activation is removed again, with the same record.
+            var env = try fixture.readSettingsEnv()
+            env[api] = "user-key"
+            document["env"] = env
+            try fixture.writeSettings(document)
+            XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)),
+                           .init(replacedLoopback: nil, stashedKeys: []))
+            XCTAssertNil(try fixture.readSettingsEnv()[api])
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, "gateway/claude-sonnet")
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state)
+
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            var expected = original
+            expected["model"] = "gateway/claude-sonnet"
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, expected as NSDictionary)
+        }
+    }
+
+    func testInterruptedSwitchStashingANewSettingIsKeptAfterTheAddressIsEdited() throws {
+        try withFixture { fixture in
+            let original: [String: Any] = ["env": [base: "original-host", auth: "original-token"], "modelPicker": picker(rows: 3)]
+            try fixture.writeSettings(original)
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            var document = try fixture.readSettings()
+            document["model"] = "gateway/claude-sonnet"
+            try fixture.writeSettings(document)
+
+            var pending: Data?
+            let switching = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            }
+            XCTAssertEqual(try switching.use(second, endpoint: secondEndpoint, lookup: endpoint(for:)),
+                           .init(replacedLoopback: nil, stashedKeys: ["model"]))
+            // Stopped between the rename and the commit, then an editor changes the address and keeps the token.
+            try FileOps.writeAtomically(XCTUnwrap(pending), to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            var edited = try fixture.readSettings()
+            var env = try fixture.readSettingsEnv()
+            env[base] = "http://127.0.0.1:41009"
+            edited["env"] = env
+            try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: edited), to: fixture.settings, mode: 0o600)
+
+            XCTAssertTrue(try fixture.activation.hasRecordedUse(of: second.pluginID))
+            XCTAssertEqual(try fixture.activation.unuse { $0 == second }?.keptKeys, [base])
+            var expected = original
+            expected["env"] = [base: "http://127.0.0.1:41009", auth: "original-token"]
+            expected["model"] = "gateway/claude-sonnet"
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, expected as NSDictionary)
+        }
+    }
+
+    func testRefusalAfterARetryLeavesThePendingStateBytes() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"], "model": "gateway/claude-sonnet"])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
+            try FileOps.writeAtomically(pending, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            var foreign = try fixture.readSettings()
+            foreign["env"] = [base: "http://127.0.0.1:41003", auth: "cchp_" + String(repeating: "C", count: 43)]
+            let foreignBytes = try JSONSerialization.data(withJSONObject: foreign)
+            var edits = 0
+            let racing = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                edits += 1
+                try FileOps.writeAtomically(foreignBytes, to: fixture.settings, mode: 0o600)
+            }
+            XCTAssertThrowsError(try racing.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .foreignActivation)
+            }
+            XCTAssertEqual(edits, 1)
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), pending)
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), foreignBytes)
+        }
+    }
+
+    func testKeysThatDifferOnlyByCanonicalEquivalenceAreRefused() throws {
+        try withFixture { fixture in
+            let kelvin = "CLAUDE_CODE_MAX_CONTEXT_TO\u{212A}ENS"
+            let colliding = "{\"env\":{\"\(base)\":\"original-host\",\"CLAUDE_CODE_MAX_CONTEXT_TOKENS\":1,\"\(kelvin)\":2}}"
+            try fixture.writeSettingsBytes(Data(colliding.utf8))
+            try assertRefused(fixture, reason: .unsafeSettings)
+            let nested = "{\"env\":{\"\(base)\":\"original-host\"},\"other\":[{\"\(kelvin)\":1,\"CLAUDE_CODE_MAX_CONTEXT_TOKENS\":2}]}"
+            try fixture.writeSettingsBytes(Data(nested.utf8))
+            try assertRefused(fixture, reason: .unsafeSettings)
+
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let edited = "{\"env\":{\"\(base)\":\"\(firstEndpoint.baseURL)\",\"\(auth)\":\"\(firstEndpoint.token)\","
+                + "\"CLAUDE_CODE_MAX_CONTEXT_TOKENS\":1,\"\(kelvin)\":2}}"
+            try fixture.writeSettingsBytes(Data(edited.utf8))
+            let settings = try Data(contentsOf: fixture.settings)
+            let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            XCTAssertThrowsError(try fixture.activation.unuse()) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .unsafeSettings)
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), settings)
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state)
         }
     }
 
@@ -1189,12 +1273,6 @@ final class PluginHostActivationTests: XCTestCase {
                 }
                 if !stashing {
                     try rejects({ _, pending in pending["fallback_stash"] = emptyStash }, "version 1 with fallback_stash")
-                    try rejects({ _, pending in pending["stashed"] = ["model"] }, "version 1 with stashed")
-                } else {
-                    try rejects({ _, pending in pending["stashed"] = ["PATH"] }, "unmanaged stashed")
-                    try rejects({ _, pending in pending["stashed"] = ["model", "model"] }, "repeated stashed")
-                    try rejects({ _, pending in pending["stashed"] = "model" }, "stashed not a list")
-                    try rejects({ _, pending in pending["stashed"] = [opus] }, "stashed but not in the stash")
                 }
 
                 try FileOps.writeAtomically(captured, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
