@@ -60,16 +60,20 @@ struct BaseSetupView: View {
         }
     }
 
-    @ViewBuilder private var appBrandIcon: some View {
-        let icon = Bundle.main.image(forResource: "AppIcon") ?? NSApp?.applicationIconImage
-        if let icon {
-            Image(nsImage: icon)
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
-                .frame(width: 30, height: 30)
-                .accessibilityHidden(true)
+    /// A fixed 30 × 30 slot even without an icon, so the title never shifts.
+    private var appBrandIcon: some View {
+        Group {
+            if let icon = AppBrandIcon.image {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else {
+                Color.clear
+            }
         }
+        .frame(width: 30, height: 30)
+        .accessibilityHidden(true)
     }
 
     @ViewBuilder private var pageSetupHeader: some View {
@@ -147,6 +151,32 @@ struct BaseSetupView: View {
             Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
                 .keyboardShortcut(.defaultAction)
         }
+    }
+}
+
+/// The app icon beside the setup page title. Resolved once per process: `body` re-evaluates on every
+/// download progress tick, and AppIcon.icns is 1.7 MB on disk.
+@MainActor
+enum AppBrandIcon {
+    private static var resolve: () -> NSImage? = { Bundle.main.image(forResource: "AppIcon") ?? NSApp?.applicationIconImage }
+    private static var cached: NSImage??
+
+    static var image: NSImage? {
+        if let cached { return cached }
+        let icon = resolve()
+        cached = .some(icon)
+        return icon
+    }
+
+    /// Tests: `swift test` has no app bundle. Runs `body` with `lookup` and an empty cache, then puts back the
+    /// lookup and cache from before, whether `body` returns or throws.
+    @discardableResult
+    static func withLoaderForTesting<T>(_ lookup: @escaping () -> NSImage?, body: () throws -> T) rethrows -> T {
+        let saved = (resolve, cached)
+        resolve = lookup
+        cached = nil
+        defer { (resolve, cached) = saved }
+        return try body()
     }
 }
 

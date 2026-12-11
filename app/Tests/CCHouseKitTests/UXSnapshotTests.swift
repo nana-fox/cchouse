@@ -110,6 +110,21 @@ final class UXSnapshotTests: XCTestCase {
         BaseSetupView(setup: model.baseSetup, inSheet: inSheet, preview: facts)
     }
 
+    private static let repoAppIcon = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../Resources/AppIcon.icns").standardizedFileURL
+
+    /// `swift test` runs without the app bundle, so Bundle.main has no AppIcon: draw the shipped app/Resources/AppIcon.icns.
+    @discardableResult
+    private func withRepoAppIcon<T>(_ body: () throws -> T) rethrows -> T {
+        try AppBrandIcon.withLoaderForTesting({ NSImage(contentsOf: Self.repoAppIcon) }, body: body)
+    }
+
+    private func setupPage(_ model: AppModel, _ facts: BaseSetupView.Facts, icon: NSImage?) throws -> NSBitmapImageRep {
+        try AppBrandIcon.withLoaderForTesting({ icon }) {
+            try renderFreshBitmap(setupView(model, facts), model: model, size: Self.pageCanvas)
+        }
+    }
+
     private let freshDownloading = BaseSetupView.Facts(
         state: .working(title: "正在下载运行环境…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
     private let freshInstalling = BaseSetupView.Facts(
@@ -365,6 +380,68 @@ final class UXSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(src.contains("applicationIconImage"))
         XCTAssertTrue(src.contains("清除未完成的下载"))
+    }
+
+    /// Issue #273: the setup page re-evaluates `body` on every progress tick; the 1.7 MB AppIcon.icns is read once.
+    func testAppBrandIconIsResolvedOnce() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        let before = AppBrandIcon.image
+        var reads = 0
+        try AppBrandIcon.withLoaderForTesting({ reads += 1; return NSImage(contentsOf: Self.repoAppIcon) }) {
+            let first = try XCTUnwrap(AppBrandIcon.image)
+            for _ in 0..<5 { XCTAssertTrue(AppBrandIcon.image === first) }
+            let h = host(setupView(model, freshDownloading), model: model)
+            h.rootView = AnyView(setupView(model, freshInstalling).environmentObject(model))
+            settle(h)
+        }
+        XCTAssertEqual(reads, 1, "progress updates reuse the cached icon")
+
+        var missing = 0
+        AppBrandIcon.withLoaderForTesting({ missing += 1; return nil }) {
+            XCTAssertNil(AppBrandIcon.image)
+            XCTAssertNil(AppBrandIcon.image)
+        }
+        XCTAssertEqual(missing, 1, "a missing icon is remembered too")
+
+        struct Thrown: Error {}
+        XCTAssertThrowsError(try AppBrandIcon.withLoaderForTesting({ missing += 1; return nil }) {
+            _ = AppBrandIcon.image
+            throw Thrown()
+        })
+        XCTAssertTrue(AppBrandIcon.image === before, "the test loader and its cache never outlive the scope")
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(missing, 2)
+    }
+
+    /// Issue #273: the page header draws the shipped AppIcon.icns (the warm honeycomb, not the generic blue app icon)
+    /// inside a fixed 30 × 30 slot, and a missing icon leaves the slot empty instead of pulling the title left.
+    func testSetupHeaderRendersRepoAppIconInFixedSlot() throws {
+        let (model, root) = try makeModel()
+        defer { dispose(model, root) }
+        let icon = try XCTUnwrap(NSImage(contentsOf: Self.repoAppIcon))
+        let blank = NSImage(size: icon.size, flipped: false) { _ in true }
+        let drawn = try rgba(setupPage(model, freshDownloading, icon: icon))
+        let emptyRep = try setupPage(model, freshDownloading, icon: blank)
+        let empty = try rgba(emptyRep)
+        XCTAssertEqual(try rgba(setupPage(model, freshDownloading, icon: nil)), empty,
+                       "no icon keeps the 30 × 30 slot: the title does not move")
+
+        let width = emptyRep.pixelsWide
+        let scale = CGFloat(width) / Self.pageCanvas.width
+        var minX = Int.max, maxX = -1, minY = Int.max, maxY = -1, warm = 0, cool = 0
+        for pixel in stride(from: 0, to: empty.count, by: 4) where drawn[pixel..<pixel + 4] != empty[pixel..<pixel + 4] {
+            let x = (pixel / 4) % width, y = (pixel / 4) / width
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+            let r = Int(drawn[pixel]), g = Int(drawn[pixel + 1]), b = Int(drawn[pixel + 2])
+            if r > b + 40, r >= g { warm += 1 } else if b > r + 20 { cool += 1 }
+        }
+        XCTAssertGreaterThanOrEqual(maxX, 0, "the icon draws something")
+        let slot = 30 * scale + 1
+        XCTAssertLessThanOrEqual(CGFloat(maxX - minX + 1), slot, "icon stays inside its 30 × 30 slot")
+        XCTAssertLessThanOrEqual(CGFloat(maxY - minY + 1), slot, "icon stays inside its 30 × 30 slot")
+        XCTAssertGreaterThan(CGFloat(maxX - minX + 1), 20 * scale, "icon fills its slot")
+        XCTAssertGreaterThan(warm, cool * 4, "AppIcon.icns is the orange-earth honeycomb, not a generic blue icon")
     }
 
     /// 新建账号 uses only the feedback specified by the wizard.
@@ -1344,10 +1421,14 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         if updatingShots { try FileManager.default.createDirectory(at: Self.shotsDir, withIntermediateDirectories: true) }
 
-        try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
-        try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
+        try withRepoAppIcon {
+            try shot("setup-page-fresh", setupView(model, freshDownloading), model: model, canvas: Self.pageCanvas)
+            try shot("setup-page-paused", setupView(model, freshPaused), model: model, canvas: Self.pageCanvas)
+        }
         try shot("setup-sheet-paused", setupView(model, freshPaused, inSheet: true), model: model)
-        try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
+        try withRepoAppIcon {
+            try shot("setup-page-installing", setupView(model, freshInstalling), model: model, canvas: Self.pageCanvas)
+        }
         try shot("setup-sheet-base-failed", setupView(model, failedUpdate, inSheet: true), model: model)
         let (ready, readyRoot) = try makeModel(readyBase: true)
         defer { dispose(ready, readyRoot) }
