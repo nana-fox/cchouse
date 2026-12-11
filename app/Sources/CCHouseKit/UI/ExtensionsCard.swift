@@ -140,7 +140,8 @@ private struct DesktopExtensionRow: View {
     let wrap: Bool
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(spacing: 10) {
+            PluginIconView(name: name, artifact: nil, paths: rt.paths, size: 20)
             let layout = wrap ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                               : AnyLayout(HStackLayout(spacing: 12))
             layout {
@@ -159,7 +160,7 @@ private struct DesktopExtensionRow: View {
                 case .progress:
                     ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
                 case .available, .disabled:
-                    Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLink)
+                    Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLinkQuiet)
                         .disabled(spec.exit == .disabled)
                         .accessibilityLabel("退出 \(name)")
                         .help(spec.exit == .disabled ? "暂不可用。确认连接后重试，或关闭账号环境。" : "")
