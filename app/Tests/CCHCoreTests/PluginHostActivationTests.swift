@@ -214,7 +214,73 @@ final class PluginHostActivationTests: XCTestCase {
                                                       replacingLoopback: local), local)
             XCTAssertEqual(try fixture.readSettingsEnv()[base] as? String, firstEndpoint.baseURL)
             XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
-            XCTAssertEqual(try fixture.readSettings() as NSDictionary, restored as NSDictionary)
+            // The API key is still absent as this root left it, so its original comes back as well.
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary,
+                           ["env": [base: local, auth: "local-proxy-token", api: "original-key", "KEEP": "1"]] as NSDictionary)
+        }
+    }
+
+    func testStaleRecordIsCheckedBeforeAnythingIsRestored() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token", api: "original-key"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let other = "http://127.0.0.1:41003"
+            try fixture.writeSettings(["env": [base: other, auth: "cchp_" + String(repeating: "D", count: 43)]])
+            for expected in [nil, "*", other] {
+                try assertUnchanged(fixture, reason: .foreignActivation, replacingLoopback: expected, lookup: { _ in nil })
+            }
+            XCTAssertNil(try fixture.readSettingsEnv()[api])
+
+            let local = "http://127.0.0.1:3425"
+            try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), replacingLoopback: local)
+            // Restoring the stale record first would put the confirmed address back and pass the check.
+            try assertUnchanged(fixture, reason: .changed, replacingLoopback: local, lookup: { _ in nil })
+        }
+    }
+
+    func testPartialEditsKeepTheOriginalApiKey() throws {
+        try withFixture { fixture in
+            let original = [base: "original-host", auth: "original-token", api: "original-key"]
+            let edits: [(String, String, [String: String])] = [
+                (base, "manual-host", [base: "manual-host", auth: "original-token", api: "original-key"]),
+                (auth, "manual-token", [base: "original-host", auth: "manual-token", api: "original-key"]),
+            ]
+            for (key, value, expected) in edits {
+                try fixture.writeSettings(["env": original])
+                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+                var env = try fixture.readSettingsEnv()
+                env[key] = value
+                try fixture.writeSettings(["env": env])
+                // The address still holds this root's applied value, so there is no user address to confirm.
+                try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [], key)
+                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], expected, key)
+            }
+        }
+    }
+
+    func testInterruptedConfirmedSwitchFallsBackToTheEarlierSnapshot() throws {
+        try withFixture { fixture in
+            let original = [base: "original-host", auth: "original-token", api: "original-key"]
+            try fixture.writeSettings(["env": original])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let local = "http://127.0.0.1:3425"
+            try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token"]])
+            let stateURL = fixture.paths.pluginHostActivationFile
+            var pending: Data?
+            let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                pending = try Data(contentsOf: stateURL)
+                throw PluginHostActivation.Failure.io
+            }
+            XCTAssertThrowsError(try interrupted.use(second, endpoint: secondEndpoint, lookup: endpoint(for:),
+                                                     replacingLoopback: local))
+            try FileOps.writeAtomically(XCTUnwrap(pending), to: stateURL, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            // An editor puts this root's values back; restoring must use the snapshot from before the switch.
+            try fixture.writeSettings(["env": [base: firstEndpoint.baseURL, auth: firstEndpoint.token]])
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], original)
         }
     }
 
@@ -473,10 +539,11 @@ final class PluginHostActivationTests: XCTestCase {
 
     /// Refused while this root's activation record exists: settings and record stay as they were.
     private func assertUnchanged(_ fixture: Fixture, reason: PluginHostActivation.Failure, replacingLoopback expected: String? = nil,
+                                 lookup: ((PluginHostActivation.Reference) -> PluginHostActivation.Endpoint?)? = nil,
                                  file: StaticString = #filePath, line: UInt = #line) throws {
         let settings = try Data(contentsOf: fixture.settings)
         let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
-        XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+        XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: lookup ?? endpoint(for:),
                                                         replacingLoopback: expected), file: file, line: line) {
             XCTAssertEqual($0 as? PluginHostActivation.Failure, reason, file: file, line: line)
         }
