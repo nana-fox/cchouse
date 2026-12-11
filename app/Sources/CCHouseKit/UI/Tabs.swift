@@ -210,13 +210,23 @@ struct ClaudeCard: View {
                 }
             case .note(let text):
                 // 未联网 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
-                HStack {
-                    Text(text).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
-                    Spacer()
-                    if spec.login {
-                        // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
-                        Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
-                            .gated(.login, by: rt.overview)
+                let note = Text(text).font(.system(size: 13.5)).foregroundStyle(Palette.ink2)
+                // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
+                let login = Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
+                    .gated(.login, by: rt.overview)
+                if compact, spec.login {
+                    VStack(alignment: .leading, spacing: 4) {
+                        note
+                        Spacer(minLength: 0)
+                        login.frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    // Give this spacer the card's extra height before the spacer after its content.
+                    .layoutPriority(1)
+                } else {
+                    HStack {
+                        note
+                        Spacer()
+                        if spec.login { login }
                     }
                 }
             }
@@ -315,23 +325,31 @@ struct NodeCard: View {
 
     /// Offline: the state in large type and one button.
     private var offlineCard: some View {
-        Card(label: "网络出口", fillHeight: compact) {
-            networkButton
-        } content: {
-            Text("未联网")
-                .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
-                .foregroundStyle(Palette.ink)
-        }
+        shortCard("未联网", color: Palette.ink)
     }
 
     /// 本机网络 (VZNAT): a neutral state, with 绑定节点 one click away.
     private var hostDirectCard: some View {
-        Card(label: "网络出口", fillHeight: compact) {
-            networkButton
+        shortCard("本机网络", color: rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+    }
+
+    private func shortCard(_ title: String, color: SwiftUI.Color) -> some View {
+        let state = Text(title)
+            .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
+            .foregroundStyle(color)
+        return Card(label: "网络出口", fillHeight: compact) {
+            if !compact { networkButton }
         } content: {
-            Text("本机网络")
-                .font(.system(size: 18, weight: .semibold)).tracking(-0.27)
-                .foregroundStyle(rt.phase == .stopped ? Palette.ink3 : Palette.ink)
+            if compact {
+                VStack(alignment: .leading, spacing: 4) {
+                    state
+                    Spacer(minLength: 0)
+                    networkButton.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .layoutPriority(1)
+            } else {
+                state
+            }
         }
     }
 
