@@ -1856,28 +1856,29 @@ final class UXSnapshotTests: XCTestCase {
                                                            port: credential.hostPort, plugin: id, account: rt.id)
             return try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: loopback, rt: rt, id: id, name: "Hello HTTP"))
         }
-        let heading = """
-        ~/.claude/settings.json 已设置本机地址：
-        ANTHROPIC_BASE_URL=\(local)
-
-        备份并切换后，新开的 Claude Code 会话改用「Hello HTTP」；停止使用时自动还原原设置。
-        """
         let few = try confirmation(["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
         XCTAssertEqual(few.title, "替换本机 Claude Code 的连接地址？")
         XCTAssertEqual(few.replacingLoopback, local)
-        XCTAssertEqual(few.message, heading + """
+        XCTAssertEqual(few.message, """
+        ~/.claude/settings.json 已指向 \(local)。
 
-        同时暂存，停止使用时还原：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
-        """ + "\n\n" + manual)
+        切换后新会话将改用「Hello HTTP」，并暂存现有 2 项模型设置；停止使用时自动还原。
+        """)
         XCTAssertFalse(few.message.contains(credential.token))
-        // The alert names at most five settings.
+        XCTAssertFalse(few.message.contains("ANTHROPIC_DEFAULT_SONNET_MODEL"))
+        XCTAssertFalse(few.message.contains("<复制后粘贴>"))
         let many = try confirmation(["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                                      "ANTHROPIC_MODEL", "model", "modelOverrides", "modelPicker"])
-        XCTAssertEqual(many.message, heading + """
+        XCTAssertEqual(many.message, """
+        ~/.claude/settings.json 已指向 \(local)。
 
-        同时暂存，停止使用时还原：ANTHROPIC_DEFAULT_HAIKU_MODEL、ANTHROPIC_DEFAULT_OPUS_MODEL、ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_MODEL、model 等 7 项
-        """ + "\n\n" + manual)
-        XCTAssertEqual(try confirmation([]).message, heading + "\n\n" + manual)
+        切换后新会话将改用「Hello HTTP」，并暂存现有 7 项模型设置；停止使用时自动还原。
+        """)
+        XCTAssertEqual(try confirmation([]).message, """
+        ~/.claude/settings.json 已指向 \(local)。
+
+        切换后新会话将改用「Hello HTTP」；停止使用时自动还原原设置。
+        """)
         XCTAssertTrue(ExtensionsCard.useFeedback(stashedKeys: []) == ("已设为本机 Claude Code 使用", 1.5))
         XCTAssertTrue(ExtensionsCard.useFeedback(stashedKeys: ["model", "modelPicker"]) == ("已设为本机使用，暂存 2 项模型设置", 3))
         for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState] {

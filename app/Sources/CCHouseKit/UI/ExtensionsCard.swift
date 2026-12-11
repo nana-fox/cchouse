@@ -393,15 +393,13 @@ extension ExtensionsCard {
             case .loopbackInUse(let current, let stashKeys):
                 title = "替换本机 Claude Code 的连接地址？"
                 replacingLoopback = current
-                var effect = "备份并切换后，新开的 Claude Code 会话改用「\(name)」；停止使用时自动还原原设置。"
-                if !stashKeys.isEmpty { effect += "\n" + HostPluginActivation.UseFailure.stashNotice(stashKeys, limit: 5) }
+                let effect = stashKeys.isEmpty
+                    ? "切换后新会话将改用「\(name)」；停止使用时自动还原原设置。"
+                    : "切换后新会话将改用「\(name)」，并暂存现有 \(stashKeys.count) 项模型设置；停止使用时自动还原。"
                 message = """
-                ~/.claude/settings.json 已设置本机地址：
-                \(base)=\(current)
+                ~/.claude/settings.json 已指向 \(current)。
 
                 \(effect)
-
-                \(manual)
                 """
             case .conflict, .unsafeSettings:
                 title = "无法自动设置 Claude Code"
