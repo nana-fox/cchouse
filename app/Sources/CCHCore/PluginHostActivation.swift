@@ -178,6 +178,9 @@ public struct PluginHostActivation {
                     }
                     previous = snapshot
                 }
+                let before = try Dictionary(uniqueKeysWithValues: Self.evidence.map { key in
+                    (key.rawValue, try Self.digestValue(env[key.rawValue]))
+                })
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
                 env.removeValue(forKey: Key.apiKey.rawValue)
@@ -192,7 +195,7 @@ public struct PluginHostActivation {
 
                 // Publish the recovery information before settings can contain the new token.
                 // The staged inode identifies the rename even if an editor then changes the file in place.
-                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old))
+                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old, before: before))
                 var renamed = false
                 do {
                     try beforeCompare()
@@ -299,7 +302,7 @@ public struct PluginHostActivation {
                   let tokenVersion = fields["token_version"].flatMap({ SendableJSON($0).uint64 }), tokenVersion > 0,
                   let applied = fields["applied"] as? [String: String],
                   Set(applied.keys) == Set(Key.allCases.map(\.rawValue)),
-                  applied.values.allSatisfy({ $0.hasPrefix("sha256:") && PluginRules.validDigest(String($0.dropFirst(7))) }),
+                  validDigests(applied),
                   applied[Key.apiKey.rawValue] == absentDigest else { throw Failure.invalidState }
             self.init(reference: Reference(account: account, accountInstanceUUID: instance, pluginID: plugin,
                                            tokenVersion: tokenVersion), applied: applied)
@@ -319,12 +322,15 @@ public struct PluginHostActivation {
 
     /// `fallback` is the whole earlier record: a switch can take a new `previous` snapshot, and the
     /// earlier target must keep its own. Older files without `fallback_previous` share the top-level one.
+    /// `before` holds digests of what the settings contained just before the write. `previous` can
+    /// differ from that, because keys that still held the earlier applied value inherit its original.
     private struct Pending {
         let file: Identity
         let fallback: Record?
+        let before: [String: String]
 
         var fields: [String: Any] {
-            var fields: [String: Any] = ["device": file.device, "inode": file.inode]
+            var fields: [String: Any] = ["device": file.device, "inode": file.inode, "before": before]
             fields["fallback"] = fallback?.target.fields
             fields["fallback_previous"] = fallback.map { PluginHostActivation.encodePrevious($0.previous) }
             return fields
@@ -351,15 +357,19 @@ public struct PluginHostActivation {
               fields["fallback_previous"] == nil || fields["fallback"] != nil else { throw Failure.invalidState }
         let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
         let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
+        let before = try fields["before"].map { raw -> [String: String] in
+            guard let before = raw as? [String: String], Set(before.keys) == Set(Self.evidence.map(\.rawValue)),
+                  Self.validDigests(before) else { throw Failure.invalidState }
+            return before
+        }
         let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
-        // Before the rename each key held the fallback's value or the one saved in `previous`. Only a
-        // key that differs from both can show the rename happened, even if an editor replaced the file.
-        let installed = try [Key.baseURL, .authToken].contains { key in
+        // A key shows the rename happened, even after an editor replaced the file, when it now holds
+        // the target value and held something else before the write. Older states compare the fallback.
+        let installed = try Self.evidence.contains { key in
             let name = key.rawValue
-            return try target.applied[name] != fallback?.applied[name]
-                && Self.digestValue(previous[name]) != target.applied[name]
-                && Self.digestValue(env[name]) == target.applied[name]
+            let prior = before.map { $0[name] } ?? fallback?.applied[name]
+            return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
         }
         if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
             try writeRecord(record, in: directory)
@@ -407,6 +417,13 @@ public struct PluginHostActivation {
             previous[key] = entry["value"]
         }
         return previous
+    }
+
+    /// Keys whose digests can show that a settings rename took effect.
+    private static let evidence: [Key] = [.baseURL, .authToken]
+
+    private static func validDigests(_ digests: [String: String]) -> Bool {
+        digests.values.allSatisfy { $0.hasPrefix("sha256:") && PluginRules.validDigest(String($0.dropFirst(7))) }
     }
 
     /// Whether the settings still hold the value `record` applied for `key`.

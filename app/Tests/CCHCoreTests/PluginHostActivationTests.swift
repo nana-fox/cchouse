@@ -313,6 +313,59 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
+    func testCompletedSwitchIsKeptAfterAnEditorReplacesTheSettings() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: secondEndpoint.baseURL, auth: "original-token", api: "original-key"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), replacingLoopback: secondEndpoint.baseURL)
+            // The saved original address equals the target, but the settings held this root's address before the switch.
+            try fixture.writeSettings(["env": [base: firstEndpoint.baseURL, auth: "manual-token", api: "manual-key"]])
+            var pending: Data?
+            let switching = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            }
+            try switching.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            // Interrupted before the pending state was cleared; an editor then saves a new inode.
+            try FileOps.writeAtomically(XCTUnwrap(pending), to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            let edited = try JSONSerialization.data(withJSONObject: ["env": [base: secondEndpoint.baseURL, auth: "editor-token"]])
+            try FileOps.writeAtomically(edited, to: fixture.settings, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), second)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [auth])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String],
+                           [base: secondEndpoint.baseURL, auth: "editor-token", api: "manual-key"])
+        }
+    }
+
+    func testPendingPreWriteDigestsAreValidatedAndOptional() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let captured = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
+            let stateURL = fixture.paths.pluginHostActivationFile
+            func replay(_ change: (inout [String: Any]) -> Void) throws {
+                var state = try XCTUnwrap(JSONSerialization.jsonObject(with: captured) as? [String: Any])
+                var pending = try XCTUnwrap(state["pending"] as? [String: Any])
+                XCTAssertNotNil(pending["before"] as? [String: String])
+                change(&pending)
+                state["pending"] = pending
+                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: state), to: stateURL, mode: 0o600)
+            }
+            let digest = "sha256:" + String(repeating: "a", count: 64)
+            let invalid: [Any] = ["sha256:x", [base: digest], [base: digest, auth: "plain"],
+                                  [base: digest, auth: digest, api: digest], [base: 1, auth: digest]]
+            for value in invalid {
+                try replay { $0["before"] = value }
+                XCTAssertThrowsError(try fixture.activation.active(lookup: endpoint(for:)), "\(value)") {
+                    XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState)
+                }
+            }
+            // Pending states written before this field existed still reconcile.
+            try replay { $0.removeValue(forKey: "before") }
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], [base: "original-host", auth: "original-token"])
+        }
+    }
+
     func testCchouseTokenIsNeverReplacedEvenWhenForced() throws {
         try withFixture { fixture in
             let token = "cchp_" + String(repeating: "C", count: 43)
@@ -568,7 +621,7 @@ final class PluginHostActivationTests: XCTestCase {
 
     /// The state written just before the settings rename, captured from a use that stops there.
     private func interruptedPending(_ fixture: Fixture, _ reference: PluginHostActivation.Reference,
-                                    _ target: PluginHostActivation.Endpoint, replacingLoopback expected: String) throws -> Data {
+                                    _ target: PluginHostActivation.Endpoint, replacingLoopback expected: String?) throws -> Data {
         var pending: Data?
         let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
             pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
