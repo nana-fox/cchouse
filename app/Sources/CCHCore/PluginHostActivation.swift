@@ -338,7 +338,7 @@ public struct PluginHostActivation {
                 }
                 try writeRecord(record, in: state)
                 // The committed record no longer names a file an earlier interrupted write left behind.
-                if let leftover = reconciled.leftover { settings.discard(leftover); try? settings.sync() }
+                if let leftover = reconciled.leftover { remove(leftover, in: settings) }
                 return Activation(replacedLoopback: replaced, stashedKeys: stashing.map(\.name))
             }
             throw Failure.changed
@@ -526,12 +526,16 @@ public struct PluginHostActivation {
         if reconciled.pending {
             if let record = reconciled.record { try writeRecord(record, in: directory) }
             else { try clearRecord(directory) }
-            if let leftover = reconciled.leftover, let settings = try settingsDirectory(create: false) {
-                settings.discard(leftover)
-                try? settings.sync()
-            }
+            if let leftover = reconciled.leftover { try remove(leftover, in: settingsDirectory(create: false)) }
         }
         return reconciled.record
+    }
+
+    /// Only the file the pending record named, in case another took its name since.
+    private func remove(_ leftover: Directory.Staged, in settings: Directory?) {
+        guard let settings, (try? settings.identity(of: leftover.name, stat: statEntry)) == .present(leftover.identity) else { return }
+        settings.discard(leftover)
+        try? settings.sync()
     }
 
     /// Leaves the state file as it is.
@@ -576,15 +580,22 @@ public struct PluginHostActivation {
         let settings = try settingsDirectory(create: false)
         let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
-        let staged = stagedName.flatMap { name in
-            settings?.identity(of: name, stat: statEntry) == identity ? Directory.Staged(name: name, identity: identity) : nil
-        }
+        var staged: Directory.Staged?
         let installed: Bool
-        if staged != nil {
-            installed = false
-        } else if current?.fingerprint.identity == identity || stagedName != nil {
-            // Only the rename consumes the staged file: `use` removes it after putting the state back.
+        if current?.fingerprint.identity == identity {
             installed = true
+        } else if let stagedName, let settings {
+            // Only the rename consumes the staged file: `use` removes it after putting the state back.
+            // Anything that can't confirm either case leaves the pending record for a later attempt.
+            switch try settings.identity(of: stagedName, stat: statEntry) {
+            case .absent:
+                installed = true
+            case .present(identity):
+                installed = false
+                staged = Directory.Staged(name: stagedName, identity: identity)
+            case .present:
+                throw Failure.invalidState
+            }
         } else {
             // A key shows the rename happened, even after an editor replaced the file, when it now holds
             // the target value and held something else before the write. Older states compare the fallback.
@@ -811,6 +822,10 @@ public struct PluginHostActivation {
         "sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    private enum Entry: Equatable {
+        case present(Identity), absent
+    }
+
     private struct Identity: Equatable {
         let device: Int32
         let inode: UInt64
@@ -937,10 +952,12 @@ public struct PluginHostActivation {
 
         func discard(_ temp: Staged) { unlinkat(fd, temp.name, 0) }
 
-        /// Without following a symbolic link.
-        func identity(of name: String, stat entry: StatEntry) -> Identity? {
+        /// Without following a symbolic link. Errors other than a missing entry are thrown.
+        func identity(of name: String, stat entry: StatEntry) throws -> Entry {
             var info = stat()
-            return entry(fd, name, &info) == 0 ? Identity(info) : nil
+            if entry(fd, name, &info) == 0 { return .present(Identity(info)) }
+            guard errno == ENOENT else { throw Failure.io }
+            return .absent
         }
 
         func publish(_ temp: Staged, as name: String, exclusively: Bool = false) throws {
