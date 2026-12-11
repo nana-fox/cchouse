@@ -61,7 +61,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
             header.reportHeight($headerHeight)
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: bodySpacing) { content }
-                    .font(.system(size: 13)).foregroundStyle(Palette.ink2)
+                    .font(.cc(.body)).foregroundStyle(Palette.ink2)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .padding(.horizontal, SheetLayout.horizontalPadding).padding(.top, 4).padding(.bottom, 20)
                     .reportHeight($bodyHeight)
@@ -83,7 +83,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
         .frame(width: SheetLayout.standardWidth)
         // While the window catches up with a shorter body, the content stays pinned to the top.
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Palette.sheetSurface)
         .background(SheetWindowSizer(height: shownBodyHeight.map { headerHeight + $0 + footerHeight } ?? 0,
                                      onLimit: { windowLimit = $0 }))
         .interactiveDismissDisabled(dismissDisabled)
@@ -98,7 +98,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
         HStack(spacing: 8) {
             leadingAccessory
             Text(title)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.cc(.title, weight: .semibold))
                 .tracking(-0.2)
                 .foregroundStyle(Palette.ink)
                 .accessibilityAddTraits(.isHeader)
@@ -112,7 +112,7 @@ struct CCSheet<Content: View, Footer: View, Leading: View, Trailing: View>: View
 
     @ViewBuilder private var closeButton: some View {
         let button = Button(action: onClose) {
-            Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+            Image(systemName: "xmark").font(.ccIcon(.control, weight: .medium))
         }
         .buttonStyle(IconButtonStyle())
         .disabled(closeDisabled)
@@ -254,8 +254,8 @@ struct CCGroupBox<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.controlSurface))
-            .hairlineBorder(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Radius.field.fill(Palette.controlSurface))
+            .hairlineBorder(Radius.field)
     }
 }
 
@@ -276,9 +276,9 @@ struct CCSettingsRow<Trailing: View>: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                Text(title).font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
                 if let subtitle {
-                    Text(subtitle).font(.system(size: 12, design: mono ? .monospaced : .default)).foregroundStyle(Palette.ink3)
+                    Text(subtitle).font(.cc(.supporting, design: mono ? .monospaced : .default)).foregroundStyle(Palette.ink3)
                 }
             }
             Spacer(minLength: 12)
@@ -303,7 +303,7 @@ struct CCFormField<Control: View, Trailing: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                Text(label).font(.cc(.supporting, weight: .medium)).foregroundStyle(Palette.ink2)
                 Spacer(minLength: 4)
                 // A link's hover inset hangs outside so its text lines up with the field's edge.
                 trailing.padding(.trailing, -5)
@@ -381,16 +381,16 @@ struct CCTextField: View {
             }
             .padding(.leading, 11).padding(.trailing, trailingPadding).padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                Radius.field
                     .fill(Palette.cardSurface)
                     .shadow(color: isFocused ? Palette.accent.opacity(0.14) : .clear, radius: 4)
             )
-            .hairlineBorder(RoundedRectangle(cornerRadius: 10, style: .continuous),
+            .hairlineBorder(Radius.field,
                             isFocused ? Palette.accent.opacity(0.85) : (error != nil ? Palette.red.opacity(0.6) : Palette.hairline2),
                             width: isFocused ? 1.5 : 0.5)
             .animation(.easeOut(duration: 0.12), value: isFocused)
             if let error {
-                Text(error).font(.system(size: 12)).foregroundStyle(Palette.red)
+                Text(error).font(.cc(.supporting)).foregroundStyle(Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -410,8 +410,8 @@ struct CCTextField: View {
 
     private var font: Font {
         switch style {
-        case .text: return .system(size: 13)
-        case .mono, .secure: return .system(size: 12.5, design: .monospaced)
+        case .text: return .cc(.body)
+        case .mono, .secure: return .cc(.callout, design: .monospaced)
         }
     }
 
@@ -443,13 +443,13 @@ struct CCSegmented<Value: Hashable>: View {
 
     static func segmentLabel(_ title: String, active: Bool, size: Size) -> some View {
         Text(title)
-            .font(.system(size: size == .regular30 ? 11.5 : 12, weight: active ? .semibold : .medium))
+            .font(.cc(size == .regular30 ? .caption : .supporting, weight: active ? .semibold : .medium))
             .lineLimit(1).truncationMode(.tail)
             .padding(.horizontal, size == .regular30 ? 6 : 12)
     }
 
     var body: some View {
-        let radius: CGFloat = size == .regular30 ? 7 : 5
+        let segmentShape = size == .regular30 ? Radius.control : Radius.inline
         let segments = HStack(spacing: 2) {
             ForEach(options, id: \.value) { option in
                 let active = selection == option.value
@@ -463,16 +463,16 @@ struct CCSegmented<Value: Hashable>: View {
                         .background {
                             if active {
                                 if #available(macOS 26.0, *) {
-                                    Capsule()
+                                    Radius.capsule
                                         .fill(Palette.cardSurface)
                                         .shadow(color: Palette.hairline, radius: 1.5, x: 0, y: 1)
-                                        .hairlineBorder(Capsule())
+                                        .hairlineBorder(Radius.capsule)
                                         .matchedGeometryEffect(id: "segment", in: ns)
                                 } else {
-                                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                    segmentShape
                                         .fill(Palette.cardSurface)
                                         .shadow(color: Palette.hairline, radius: 1.25, x: 0, y: 1)
-                                        .hairlineBorder(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                                        .hairlineBorder(segmentShape)
                                         .matchedGeometryEffect(id: "segment", in: ns)
                                 }
                             }
@@ -489,9 +489,10 @@ struct CCSegmented<Value: Hashable>: View {
 
         Group {
             if #available(macOS 26.0, *) {
-                segments.background(Capsule().fill(Palette.segmentedTrack))
+                segments.background(Radius.capsule.fill(Palette.segmentedTrack))
             } else {
-                segments.background(RoundedRectangle(cornerRadius: radius + 2, style: .continuous).fill(Palette.segmentedTrack))
+                let trackShape = size == .regular30 ? Radius.field : Radius.control
+                segments.background(trackShape.fill(Palette.segmentedTrack))
             }
         }
         .accessibilityElement(children: .contain)

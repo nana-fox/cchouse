@@ -33,12 +33,12 @@ struct OnboardingGuide: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(spec.headline)
-                    .font(.system(size: 15.5, weight: .semibold))
+                    .font(.cc(.title, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(spec.lead)
-                    .font(.system(size: 12.5))
+                    .font(.cc(.callout))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -48,20 +48,20 @@ struct OnboardingGuide: View {
                     ForEach(Array(spec.bullets.enumerated()), id: \.offset) { _, bullet in
                         HStack(alignment: .top, spacing: 10) {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                Radius.control
                                     .fill(Palette.accentSoft)
                                 Image(systemName: bullet.icon)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.ccIcon(.control, weight: .semibold))
                                     .foregroundStyle(Palette.accent)
                             }
                             .frame(width: 28, height: 28)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(bullet.title)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.cc(.body, weight: .semibold))
                                     .foregroundStyle(Palette.ink)
                                 Text(bullet.detail)
-                                    .font(.system(size: 12))
+                                    .font(.cc(.supporting))
                                     .foregroundStyle(Palette.ink2)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -77,20 +77,20 @@ struct OnboardingGuide: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Text(card.title)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.cc(.body, weight: .semibold))
                                     .foregroundStyle(Palette.ink)
                                 Text(card.badge)
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.cc(.caption, weight: .semibold))
                                     .foregroundStyle(card.recommended ? Palette.accent : Palette.ink2)
                                     .padding(.horizontal, 6.5)
                                     .frame(height: 18)
                                     .background(
-                                        Capsule()
+                                        Radius.capsule
                                             .fill(card.recommended ? Palette.accentSoft : Palette.planBadge)
                                     )
                             }
                             Text(card.detail)
-                                .font(.system(size: 12))
+                                .font(.cc(.supporting))
                                 .foregroundStyle(Palette.ink2)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -98,17 +98,14 @@ struct OnboardingGuide: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                         .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            Radius.field
                                 .fill(Palette.controlSurface)
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(Palette.hairline, lineWidth: 0.5)
-                        )
+                        .hairlineBorder(Radius.field, Palette.hairline)
                     }
                     if let footnote = spec.footnote {
                         Text(footnote)
-                            .font(.system(size: 12))
+                            .font(.cc(.supporting))
                             .foregroundStyle(Palette.ink3)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 1)
@@ -148,13 +145,10 @@ struct OnboardingCardContainer<Content: View>: View {
         .padding(24)
         .frame(width: OnboardingSpec.pageCardWidth)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            Radius.card
                 .fill(Palette.cardSurface)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Palette.hairline, lineWidth: 0.5)
-        )
+        .hairlineBorder(Radius.card, Palette.hairline)
     }
 }
 
@@ -172,7 +166,7 @@ struct GuideSheet: View {
                 HStack(spacing: 3) {
                     Text(OnboardingSpec.fullDocsTitle)
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.ccIcon(.small, weight: .semibold))
                 }
             }
             .buttonStyle(.ccLink)

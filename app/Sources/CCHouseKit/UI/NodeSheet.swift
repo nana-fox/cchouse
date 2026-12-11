@@ -394,7 +394,7 @@ struct NodeSheetPage {
                     ModeTabs(selection: $wizard.netMode)
                     if let desc = wizard.spec.modeDescription {
                         Text(desc)
-                            .font(.system(size: 12))
+                            .font(.cc(.supporting))
                             .foregroundStyle(Palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -419,7 +419,7 @@ struct NodeSheetPage {
             WizardProgressBar(value: p)
         case .ready(let id):
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(Palette.green)
+                Image(systemName: "checkmark.circle.fill").font(.ccIcon(.status)).foregroundStyle(Palette.green)
                 Text("\(model.runtime(id)?.config.displayName ?? id.rawValue) 已就绪").bold().foregroundStyle(Palette.ink)
                 Spacer()
             }
@@ -443,7 +443,7 @@ struct NodeSheetPage {
                         HStack(spacing: 3) {
                             Text(title)
                             Image(systemName: "arrow.up.right")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.ccIcon(.small, weight: .semibold))
                         }
                     }
                     .buttonStyle(.ccLink)
@@ -466,7 +466,7 @@ struct NodeSheetPage {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: wizard.isRelayVisible ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.ccIcon(.small, weight: .semibold))
                         Text(wizard.usesRelay && !wizard.isRelayVisible ? "高级：经中转连接（已启用）" : "高级：经中转连接")
                     }
                 }
@@ -497,14 +497,14 @@ struct NodeSheetPage {
                     ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
                 }
                 Text("连接顺序：本机 → 中转代理 → 代理链接（最终 IP）")
-                    .font(.system(size: 12))
+                    .font(.cc(.supporting))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let note = wizard.spec.duplicateNote { NoteBox(tone: .amber, text: note) }
             if let inline = inlineValidationNotice {
                 Text(inline.text)
-                    .font(.system(size: 12))
+                    .font(.cc(.supporting))
                     .foregroundStyle(inline.tone == .warning ? Palette.amber : Palette.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -632,7 +632,7 @@ private struct ProxyConversionBox: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(conversion.hint)
-                .font(.system(size: 12))
+                .font(.cc(.supporting))
                 .foregroundStyle(Palette.natText)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
@@ -644,8 +644,8 @@ private struct ProxyConversionBox: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 11).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.natBg))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.natBorder, lineWidth: 0.5))
+        .background(Radius.control.fill(Palette.natBg))
+        .hairlineBorder(Radius.control, Palette.natBorder)
     }
 }
 
@@ -675,15 +675,15 @@ private struct DialIPBox: View {
             HStack(alignment: .top, spacing: 8) {
                 Text("找不到服务器 \(host)")
                     .help(message)
-                    .font(.system(size: 12)).foregroundStyle(Palette.dangerText)
+                    .font(.cc(.supporting)).foregroundStyle(Palette.dangerText)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("重试", action: retry).buttonStyle(.cc)
             }
             .padding(.horizontal, 11).padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.dangerBg))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.dangerBorder, lineWidth: 0.5))
+            .background(Radius.control.fill(Palette.dangerBg))
+            .hairlineBorder(Radius.control, Palette.dangerBorder)
         }
     }
 }
@@ -694,8 +694,8 @@ struct WizardProgressBar: View {
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Capsule().fill(Palette.hairline)
-                Capsule()
+                Radius.capsule.fill(Palette.hairline)
+                Radius.capsule
                     .fill(Palette.accent)
                     .frame(width: g.size.width * CGFloat(min(max(value, 0), 1)))
                     .animation(.easeOut(duration: 0.35), value: value)
@@ -727,18 +727,18 @@ struct StepRow: View {
                         .monospacedDigit()
                         .foregroundStyle(Palette.greenText)
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13))
+                        .font(.ccIcon(.row))
                         .foregroundStyle(Palette.green)
                 }
             case .failed:
                 Text(state.label).monospacedDigit()
             }
         }
-        .font(.system(size: 12.5))
+        .font(.cc(.callout))
         .foregroundStyle(failed ? Palette.dangerText : Palette.ink)
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            Radius.control
                 .fill(failed ? Palette.dangerBg : (passed ? Palette.green.opacity(0.10) : Palette.controlSurface))
         )
         .animation(.easeOut(duration: 0.15), value: state.label)

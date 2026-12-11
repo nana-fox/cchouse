@@ -114,9 +114,9 @@ flowchart TD
 
 Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue #161）。离线或待绑定代理时一律只显示「绑定代理后可登录」（13.5pt `ink2`），无按钮。其后 Claude Code 已登录显示邮箱（16pt semibold，缺省「已登录」）、套餐胶囊、5h/7d 额度与更新时间；已关机（含停机后仍缓存着浏览器会话）显示「已关机」与主按钮「登录」（兼作启动）。运行中：读取中为「正在读取…」或错误；均未登录为「未登录」（13.5pt `ink2`）与主按钮「登录」。启动/关机过渡沿用「已关机」。
 
-仅浏览器有未过期 `claude.ai` 会话（`!loggedIn && browserLoggedIn`）时为浏览器登录态，客机离线只读核验得到的邮箱/档位（Issue #169，见 [guest-vsock §2.1](../contracts/guest-vsock.md)）按以下 4 个子状态展示；主行一律 `compact ? 15.5 : 16` pt semibold `ink`、单行；所有子状态都**无额度条、无时间戳、无任何按钮**，纯状态展示、不催授权，也不触发登录等待回终端：
+仅浏览器有未过期 `claude.ai` 会话（`!loggedIn && browserLoggedIn`）时为浏览器登录态，客机离线只读核验得到的邮箱/档位（Issue #169，见 [guest-vsock §2.1](../contracts/guest-vsock.md)）按以下 4 个子状态展示；主行一律 `title`（16pt）semibold `ink`、单行；所有子状态都**无额度条、无时间戳、无任何按钮**，纯状态展示、不催授权，也不触发登录等待回终端：
 
-| 子状态 | 右上角（与「刚刚更新」同位，11.5pt `ink3`） | 主行 | 档位胶囊（11pt semibold `ink2` + `Capsule().fill(planBadge)`） |
+| 子状态 | 右上角（与「刚刚更新」同位，11.5pt `ink3`） | 主行 | 档位胶囊（`caption` semibold `ink2` + `Radius.capsule.fill(Palette.planBadge)`） |
 |---|---|---|---|
 | 有邮箱 + 有档位 | 「已在浏览器登录」 | 邮箱（中间省略） | 有；窄宽度下胶囊保持完整（`layoutPriority(1)`），只截断邮箱 |
 | 只有邮箱 | 「已在浏览器登录」 | 邮箱（中间省略） | 无 |
@@ -165,6 +165,9 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 
 - 一个弹窗的正文与底栏合计最多 1 个 `.ccPrimary`（通常是底栏「完成」）；正文行内动作一律 `.cc`（`testSourceLintPreferencesSinglePrimary` 锁定偏好设置）。
 - 细描边统一用 `hairlineBorder(shape, color, width:)`（`Theme.swift`，偶奇填充环），不用 `.overlay(shape.strokeBorder(...))`：后者在离屏 `cacheDisplay` 渲染时沿形状外接矩形多画出竖线（`testCapsuleEdgesLeaveNoOffscreenLines` 锁定）。`.cc` 不带外溢阴影。
+- 字体用 `Font.cc` 和 `CCType`。`micro` 10pt、`caption` 11.5pt、`supporting` 12pt、`callout` 12.5pt、`body` 13pt、`emphasis` 13.5pt、`title` 16pt、`display` 18pt。等宽大数字沿用 22 / 26 / 30pt 三档。SF Symbol 用 `Font.ccIcon` 和 `CCIcon` 的 10 / 11.5 / 12 / 13 / 15 / 32pt 阶梯。
+- 圆角形状用 `Radius.inline`（6pt）、`control`（8pt）、`field`（10pt）、`card`（14pt）和 `capsule`。`testSourceLintDesignTokens` 锁定圆角、字体、颜色构造和细描边的用法。
+- 明暗表面色由 `Palette` 提供。暗色 `canvas` 为 `#141518`，`cardSurface` 为 `#24262B`，明度差约 8 L*。终端使用深色 `terminalCanvas`。
 - 隐藏标题的开关（`labelsHidden()`）必须带 `.accessibilityLabel`，例如工具栏电源开关读作「启动 / 关机」。
 
 - 不再有 ghost、danger、amber 实底样式。破坏性动作走原生确认框（`Dialogs.swift`，`role: .destructive`）。
@@ -285,8 +288,8 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
   - 安装中按钮位置显示带量纲的进度（`已下载 / 总量 MB`），完成后变为「移除」。
   - 需要更高 App 版本的条目按钮禁用并提示「需要更新 cchouse」。
   - 已安装的官方扩展若有兼容且制品不同的更高版本，第二行显示「版本 <旧版> → <新版>」，右侧依次显示 `.ccLinkQuiet`「移除」和 `.cc`「更新」。更新中按钮位置显示「正在更新 x / y MB」。
-  - 已安装但不在索引结果中的官方扩展名称后附 11pt `ink3`「已下架」，只提供「移除」。
-  - 本地安装（`cch plugin add`）的扩展名称后附 11pt `ink3`「本地」，只提供「移除」。
+  - 已安装但不在索引结果中的官方扩展名称后附 `caption` `ink3`「已下架」，只提供「移除」。
+  - 本地安装（`cch plugin add`）的扩展名称后附 `caption` `ink3`「本地」，只提供「移除」。
   - 正在移除的条目按钮位置显示「正在移除…」。
 - 用户点「安装」或「更新」时若索引已变化，提示「扩展列表已更新」。下载校验过程中列表过期，提示「扩展列表已过期」。两种情况都自动重新读取索引。安装或更新进行中，新的列表读取等待操作完成。
 - 「移除」弹原生确认框（`role: .destructive`）：标题「移除「<名称>」？」，正文「所有账号将停止使用此扩展。账号环境内的扩展数据会保留。」，按钮「移除」「取消」。

@@ -309,17 +309,17 @@ struct ExtensionsSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
                 if let title {
-                    Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Text(title).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .accessibilityAddTraits(.isHeader)
                 }
                 Text(note)
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    .font(.cc(.supporting)).foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                 if let status = spec.status {
                     HStack(spacing: 8) {
                         if !spec.statusIsError { ProgressView().controlSize(.small) }
                         Text(status)
-                            .font(.system(size: 12))
+                            .font(.cc(.supporting))
                             .foregroundStyle(spec.statusIsError ? Palette.red : Palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
@@ -332,7 +332,7 @@ struct ExtensionsSheet: View {
                     }
                 }
                 if !spec.libraryUnreadable, let notice {
-                    Text(notice).font(.system(size: 12)).foregroundStyle(Palette.amber)
+                    Text(notice).font(.cc(.supporting)).foregroundStyle(Palette.amber)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -366,14 +366,14 @@ private struct ExtensionsSheetRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(row.name)
-                        .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                        .font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                         .lineLimit(1).truncationMode(.tail)
                     if let badge = row.badge {
-                        Text(badge).font(.system(size: 11)).foregroundStyle(Palette.ink3).fixedSize()
+                        Text(badge).font(.cc(.caption)).foregroundStyle(Palette.ink3).fixedSize()
                     }
                 }
                 Text(row.detail)
-                    .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                    .font(.cc(.supporting)).foregroundStyle(Palette.ink2)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -396,13 +396,13 @@ private struct ExtensionsSheetRow: View {
             }
         case .updateRequired:
             HStack(spacing: 8) {
-                Text(ExtensionsSheetSpec.updateRequired).font(.system(size: 11)).foregroundStyle(Palette.ink3).fixedSize()
+                Text(ExtensionsSheetSpec.updateRequired).font(.cc(.caption)).foregroundStyle(Palette.ink3).fixedSize()
                 Button("安装", action: install).buttonStyle(.cc).disabled(true)
             }
             .help(ExtensionsSheetSpec.updateRequired)
         case .installing, .removing, .updating:
             Text(row.actionTitle)
-                .font(.system(size: 12)).monospacedDigit().foregroundStyle(Palette.ink2)
+                .font(.cc(.supporting)).monospacedDigit().foregroundStyle(Palette.ink2)
                 .fixedSize()
         }
     }

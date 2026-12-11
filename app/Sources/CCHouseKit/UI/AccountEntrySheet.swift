@@ -49,7 +49,7 @@ struct AccountEntrySheet: View {
         } leadingAccessory: {
             if let backLabel = spec.backLabel {
                 Button { switchMode(to: .new) } label: {
-                    Image(systemName: "arrow.left").font(.system(size: 12, weight: .medium))
+                    Image(systemName: "arrow.left").font(.ccIcon(.control, weight: .medium))
                 }
                 .buttonStyle(IconButtonStyle())
                 .help(backLabel)

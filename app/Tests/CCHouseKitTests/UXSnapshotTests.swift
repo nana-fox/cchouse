@@ -1506,10 +1506,11 @@ final class UXSnapshotTests: XCTestCase {
         try shot("preferences-runtime", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
                                                          previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture),
                  model: workspace)
-        try shot("preferences-cli-hint", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
-                                                          previewCLIStatus: .installed(CLIInstaller.userLink),
-                                                          previewUsage: Self.usageFixture),
-                 model: workspace)
+        let cliPreferences = PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+                                              previewCLIStatus: .installed(CLIInstaller.userLink),
+                                              previewUsage: Self.usageFixture)
+        try shot("preferences-cli-hint", cliPreferences, model: workspace)
+        try shot("preferences-cli-hint-dark", cliPreferences, model: workspace, dark: true)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
         let busy = account
         let busyPermit = try XCTUnwrap(busy.beginOperation(.restart))
