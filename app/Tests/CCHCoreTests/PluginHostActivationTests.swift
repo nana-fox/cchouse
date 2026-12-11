@@ -272,14 +272,8 @@ final class PluginHostActivationTests: XCTestCase {
             let local = "http://127.0.0.1:3425"
             try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token"]])
             let stateURL = fixture.paths.pluginHostActivationFile
-            var pending: Data?
-            let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
-                pending = try Data(contentsOf: stateURL)
-                throw PluginHostActivation.Failure.io
-            }
-            XCTAssertThrowsError(try interrupted.use(second, endpoint: secondEndpoint, lookup: endpoint(for:),
-                                                     replacingLoopback: local))
-            try FileOps.writeAtomically(XCTUnwrap(pending), to: stateURL, mode: 0o600)
+            let pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: local)
+            try FileOps.writeAtomically(pending, to: stateURL, mode: 0o600)
             XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
             // An editor puts this root's values back; restoring must use the snapshot from before the switch.
             try fixture.writeSettings(["env": [base: firstEndpoint.baseURL, auth: firstEndpoint.token]])
@@ -544,12 +538,7 @@ final class PluginHostActivationTests: XCTestCase {
             try fixture.writeSettings(["env": original])
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
             let stateURL = fixture.paths.pluginHostActivationFile
-            var pending: Data?
-            let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
-                pending = try Data(contentsOf: stateURL)
-                throw PluginHostActivation.Failure.io
-            }
-            XCTAssertThrowsError(try interrupted.use(second, endpoint: secondEndpoint, lookup: endpoint(for:)))
+            var pending: Data? = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
             try FileOps.writeAtomically(XCTUnwrap(pending), to: stateURL, mode: 0o600)
             XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
 
@@ -885,10 +874,9 @@ final class PluginHostActivationTests: XCTestCase {
                 var pending: Data?
                 let switching = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
                     pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
-                    if !committed { throw PluginHostActivation.Failure.io }
                 }
                 if committed { try switching.use(second, endpoint: secondEndpoint, lookup: endpoint(for:)) }
-                else { XCTAssertThrowsError(try switching.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))) }
+                else { pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil) }
                 let captured = try XCTUnwrap(pending)
                 let fields = try XCTUnwrap((JSONSerialization.jsonObject(with: captured) as? [String: Any])?["pending"] as? [String: Any])
                 XCTAssertEqual(fields["fallback_stash"] as? NSDictionary, stash)
@@ -1170,6 +1158,110 @@ final class PluginHostActivationTests: XCTestCase {
             }
             XCTAssertEqual(try Data(contentsOf: fixture.settings), settings)
             XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state)
+        }
+    }
+
+    func testStagedSettingsFileShowsWhetherTheRenameRan() throws {
+        try withFixture { fixture in
+            let original = [base: "original-host", auth: "original-token"]
+            let stateURL = fixture.paths.pluginHostActivationFile
+            // Repeating use on the active endpoint with an API key added since: address and token were
+            // already the target before the write, so they can't show whether the rename ran.
+            func prepare() throws {
+                try fixture.writeSettings(["env": original])
+                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+                var env = try fixture.readSettingsEnv()
+                env[api] = "user-key"
+                try fixture.writeSettings(["env": env])
+            }
+            // An editor then saves the same settings to a new inode.
+            func editorSave() throws {
+                try FileOps.writeAtomically(Data(contentsOf: fixture.settings), to: fixture.settings, mode: 0o600)
+            }
+            func stagedName(_ pending: Data) throws -> String {
+                let fields = (try JSONSerialization.jsonObject(with: pending) as? [String: Any])?["pending"] as? [String: Any]
+                return try XCTUnwrap(fields?["staged_name"] as? String)
+            }
+
+            // H1: renamed, then stopped before the commit. The rename consumed the staged file.
+            try prepare()
+            var captured: Data?
+            let renaming = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                captured = try Data(contentsOf: stateURL)
+            }
+            try renaming.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let renamed = try XCTUnwrap(captured)
+            XCTAssertFalse(try stagedName(renamed).isEmpty)
+            XCTAssertEqual(try stagedFiles(fixture), [])
+            try FileOps.writeAtomically(renamed, to: stateURL, mode: 0o600)
+            try editorSave()
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            XCTAssertNil(try fixture.readState()["pending"])
+            XCTAssertNil(try fixture.readSettingsEnv()[api])
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, ["env": original] as NSDictionary)
+
+            // H2: stopped before the rename. The staged file is still there and is removed only after
+            // the state is rolled back.
+            for retry in [false, true] {
+                try prepare()
+                let pending = try stopBeforeRename(fixture) { try $0.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)) }
+                let name = try stagedName(pending)
+                XCTAssertEqual(try stagedFiles(fixture), [name])
+                try FileOps.writeAtomically(pending, to: stateURL, mode: 0o600)
+                try editorSave()
+                if retry {
+                    // use reconciles in memory and removes the leftover once its own record is committed.
+                    XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:)),
+                                   .init(replacedLoopback: nil, stashedKeys: []))
+                    XCTAssertNil(try fixture.readSettingsEnv()[api])
+                } else {
+                    XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+                    XCTAssertEqual(try fixture.readSettingsEnv()[api] as? String, "user-key")
+                }
+                XCTAssertNil(try fixture.readState()["pending"], "retry \(retry)")
+                XCTAssertEqual(try stagedFiles(fixture), [], "retry \(retry)")
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, retry ? [] : [api])
+            }
+        }
+    }
+
+    func testStagedNameMustNameAStagedFile() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let captured = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
+            let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: captured) as? [String: Any])
+            let name = try XCTUnwrap((valid["pending"] as? [String: Any])?["staged_name"] as? String)
+            let uuid = String(name.dropFirst(".host-activation-".count).dropLast(".tmp".count))
+            let settings = try Data(contentsOf: fixture.settings)
+            for bad in ["../" + name, "sub/" + name, "/tmp/" + name, ".host-activation-not-a-uuid.tmp", "x" + name, name + ".x",
+                        name.replacingOccurrences(of: ".tmp", with: ""), ".host-activation-\(uuid).tmp/..", "",
+                        ".host-activation-" + uuid.replacingOccurrences(of: "-", with: "_") + ".tmp",
+                        ".host-activation-\u{0661}" + uuid.dropFirst() + ".tmp", "settings.json"] as [Any] + [1, NSNull()] {
+                var state = valid
+                var pending = try XCTUnwrap(state["pending"] as? [String: Any])
+                pending["staged_name"] = bad
+                state["pending"] = pending
+                let bytes = try JSONSerialization.data(withJSONObject: state)
+                try FileOps.writeAtomically(bytes, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+                XCTAssertThrowsError(try fixture.activation.active(lookup: endpoint(for:)), "\(bad)") {
+                    XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState, "\(bad)")
+                }
+                XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), bytes, "\(bad)")
+                XCTAssertEqual(try Data(contentsOf: fixture.settings), settings, "\(bad)")
+                XCTAssertEqual(try stagedFiles(fixture), [name], "\(bad)")
+            }
+            // Older pending records without the name still reconcile by the settings themselves.
+            var state = valid
+            var pending = try XCTUnwrap(state["pending"] as? [String: Any])
+            pending.removeValue(forKey: "staged_name")
+            state["pending"] = pending
+            try writeState(fixture, state)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            try FileOps.writeAtomically(captured, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            XCTAssertEqual(try stagedFiles(fixture), [])
         }
     }
 
@@ -1460,13 +1552,38 @@ final class PluginHostActivationTests: XCTestCase {
     /// The state written just before the settings rename, captured from a use that stops there.
     private func interruptedPending(_ fixture: Fixture, _ reference: PluginHostActivation.Reference,
                                     _ target: PluginHostActivation.Endpoint, replacingLoopback expected: String?) throws -> Data {
+        try stopBeforeRename(fixture) {
+            try $0.use(reference, endpoint: target, lookup: endpoint(for:), replacingLoopback: expected)
+        }
+    }
+
+    /// Stops a use just before the settings rename, as a crash would: the staged settings file stays
+    /// behind with its inode, and the pending state written before it is returned.
+    private func stopBeforeRename(_ fixture: Fixture, _ use: (PluginHostActivation) throws -> Void,
+                                  file: StaticString = #filePath, line: UInt = #line) throws -> Data {
+        let directory = fixture.settings.deletingLastPathComponent()
         var pending: Data?
+        var staged: String?
         let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
-            pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            let data = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            let fields = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["pending"] as? [String: Any]
+            let name = try XCTUnwrap(fields?["staged_name"] as? String, file: file, line: line)
+            XCTAssertEqual(link(directory.appendingPathComponent(name).path, directory.appendingPathComponent(name + ".kept").path), 0,
+                           file: file, line: line)
+            pending = data
+            staged = name
             throw PluginHostActivation.Failure.io
         }
-        XCTAssertThrowsError(try interrupted.use(reference, endpoint: target, lookup: endpoint(for:), replacingLoopback: expected))
-        return try XCTUnwrap(pending)
+        XCTAssertThrowsError(try use(interrupted), file: file, line: line)
+        let name = try XCTUnwrap(staged, file: file, line: line)
+        XCTAssertEqual(rename(directory.appendingPathComponent(name + ".kept").path, directory.appendingPathComponent(name).path), 0,
+                       file: file, line: line)
+        return try XCTUnwrap(pending, file: file, line: line)
+    }
+
+    private func stagedFiles(_ fixture: Fixture) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: fixture.settings.deletingLastPathComponent().path)
+            .filter { $0.hasPrefix(".host-activation-") }
     }
 
     /// Refused while this root's activation record exists: settings and record stay as they were.
