@@ -96,16 +96,19 @@ final class PeriodicRecheckTests: XCTestCase {
         let rt = AccountRuntime(config: config, store: store)
         defer { rt.teardown(error: nil) }
         let beforeGen = try store.load(config.id).generation
-        // Same IP/location/ISP with new latency: updates in-memory state, no disk write.
+        // Same IP/location/ISP with new latency: updates displayedProbe in memory while keeping config == disk.
         rt.recordProbe(.init(ip: "203.0.113.10", location: "Boston, US", isp: "ExampleISP", latencyMs: 1234))
-        XCTAssertEqual(rt.config.lastProbe?.latencyMs, 1234)
+        XCTAssertEqual(rt.displayedProbe?.latencyMs, 1234)
         XCTAssertEqual(try store.load(config.id).generation, beforeGen)
+        XCTAssertEqual(rt.config, try store.load(config.id), "config must stay equal to disk for bindingRetry")
 
         // Changed location/ISP: persists to disk and bumps generation.
         rt.recordProbe(.init(ip: "203.0.113.10", location: "New York, US", isp: "ExampleISP", latencyMs: 800))
         let after = try store.load(config.id)
         XCTAssertEqual(after.generation, beforeGen + 1)
         XCTAssertEqual(after.lastProbe?.location, "New York, US")
+        XCTAssertEqual(rt.displayedProbe?.location, "New York, US")
+        XCTAssertEqual(rt.config, after)
     }
 
     func testNetworkEventLogAppendsAcrossInstancesAndCapsSize() throws {
@@ -126,12 +129,26 @@ final class PeriodicRecheckTests: XCTestCase {
         let perms = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
         XCTAssertEqual(perms, 0o600)
 
-        // Bounded growth: many writes stay within cap and keep latest events.
+        // Bounded growth: many writes stay within cap, keep latest events, and preserve 0600 permissions.
         for _ in 0..<40 { log2.record(.periodicRecheckFailed) }
         log2.record(.manualRetry)
         let capped = try Data(contentsOf: url)
         XCTAssertLessThanOrEqual(capped.count, 512)
         XCTAssertTrue(String(decoding: capped, as: UTF8.self).contains("net: manual_retry"))
+        let postTruncPerms = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(postTruncPerms, 0o600)
+    }
+
+    func testNetworkEventLogRejectsSymlinksForWriteAndRead() throws {
+        let target = dir.appendingPathComponent("victim.txt")
+        try Data("untouched\n".utf8).write(to: target)
+        let link = dir.appendingPathComponent("network.log")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let log = NetworkEventLog(url: link, maxBytes: 512)
+        log.record(.connected)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "untouched\n")
+        XCTAssertNil(NetworkEventLog.readSanitized(at: link))
     }
 
     func testNetworkEventLogSanitizerDropsInjectedLines() {

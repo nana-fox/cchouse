@@ -336,7 +336,7 @@ struct NodeCard: View {
     }
 
     private var fixedCard: some View {
-        let probe = rt.config.lastProbe
+        let probe = rt.displayedProbe
         let pending = NodeWizard.needsBinding(rt)
         return Card(label: "网络出口", fillHeight: compact) {
             HStack(spacing: 8) {

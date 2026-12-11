@@ -227,6 +227,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     @Published var lastError: String?
     @Published private(set) var externalSessions = 0
     @Published private(set) var checking = false
+    /// Volatile live probe telemetry (latency / checkedAt) kept out of `config.json` when IP/location/ISP are unchanged,
+    /// so `config` remains strictly synchronized with disk for `bindingRetry` and optimistic generation locking.
+    @Published private(set) var liveProbe: AccountConfig.Probe?
+    var displayedProbe: AccountConfig.Probe? { liveProbe ?? config.lastProbe }
     /// Shared folders refused at the last boot / hot-mount (folder id → reason); need re-authorization.
     @Published private(set) var folderIssues: [String: String] = [:]
     /// Open fds of the folders currently shared with the VM (see VMFactory.share).
@@ -950,6 +954,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         transferShare = nil
         netConnected = false
         reconnecting = false
+        liveProbe = nil
         clearRecheck()
         pendingHostPath = nil
         arming.reset()
@@ -1475,16 +1480,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func recordProbe(_ p: ProxyProbe.Result) {
         guard !admissionClosed else { return }
         let next = AccountConfig.Probe(ip: p.ip, location: p.location, isp: p.isp, latencyMs: p.latencyMs, checkedAt: Date())
+        liveProbe = next
         let metadataChanged = config.lastProbe?.ip != next.ip
             || config.lastProbe?.location != next.location
             || config.lastProbe?.isp != next.isp
+        guard metadataChanged else { return }
         var updated = config
         updated.lastProbe = next
-        if metadataChanged {
-            if let saved = try? store.save(updated, owner: operation) { config = saved }
-        } else {
-            config = updated
-        }
+        if let saved = try? store.save(updated, owner: operation) { config = saved }
     }
 
     /// 检测 button and periodic exit-IP check: probe through the live upstream.
@@ -1513,6 +1516,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     self.networkLog.record(.recheckNeedsAction)
                     self.lastError = "检测失败：\(reason)"
                     self.holdForUser = true
+                    self.reconnecting = false
                     self.pauseNetwork()
                     completion?(self.lastError)
                 case .reconnect(let reason):

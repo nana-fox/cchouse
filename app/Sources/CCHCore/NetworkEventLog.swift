@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Bounded, append-only network state transition log (`accounts/<id>/logs/network.log`).
@@ -45,36 +46,71 @@ public final class NetworkEventLog: @unchecked Sendable {
         let dir = url.deletingLastPathComponent()
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        var existing = (try? Data(contentsOf: url)) ?? Data()
-        existing.append(line)
-        if existing.count > maxBytes {
-            // Keep the newest half aligned to a line boundary.
-            let targetKeep = max(maxBytes / 2, line.count)
-            let dropCount = max(0, existing.count - targetKeep)
-            var slice = existing.subdata(in: dropCount..<existing.count)
-            if let nl = slice.firstIndex(of: UInt8(ascii: "\n")), slice.index(after: nl) < slice.endIndex {
-                slice = slice.subdata(in: slice.index(after: nl)..<slice.endIndex)
-            }
-            existing = slice
-            if existing.count > maxBytes {
-                existing = line.count <= maxBytes ? line : Data(line.suffix(maxBytes))
-            }
-            try? existing.write(to: url, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // Reject symlinks and non-regular files before any read or write.
+        let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == Darwin.getuid() else {
+            Darwin.close(fd)
+            return
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+
+        let currentSize = max(0, Int(st.st_size))
+        if currentSize + line.count <= maxBytes {
+            writeAll(fd: fd, data: line)
+            Darwin.close(fd)
             return
         }
 
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: existing, attributes: [.posixPermissions: 0o600])
-            return
+        // Bounded truncation: read only up to maxBytes tail from the validated fd, then atomically replace with 0600.
+        let tailLen = min(currentSize, maxBytes)
+        let startOffset = off_t(currentSize - tailLen)
+        var tail = Data(count: tailLen)
+        var readBytes = 0
+        if tailLen > 0 {
+            readBytes = tail.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return 0 }
+                var total = 0
+                while total < tailLen {
+                    let n = Darwin.pread(fd, base.advanced(by: total), tailLen - total, startOffset + off_t(total))
+                    if n <= 0 { break }
+                    total += n
+                }
+                return total
+            }
         }
-        if let fh = try? FileHandle(forWritingTo: url) {
-            defer { try? fh.close() }
-            _ = try? fh.seekToEnd()
-            try? fh.write(contentsOf: line)
-        } else {
-            try? existing.write(to: url, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        Darwin.close(fd)
+        tail.count = readBytes
+
+        if !tail.isEmpty, tail.last != UInt8(ascii: "\n") {
+            tail.append(UInt8(ascii: "\n"))
+        }
+        tail.append(line)
+
+        let targetKeep = max(maxBytes / 2, line.count)
+        let dropCount = max(0, tail.count - targetKeep)
+        var slice = tail.subdata(in: dropCount..<tail.count)
+        if let nl = slice.firstIndex(of: UInt8(ascii: "\n")), slice.index(after: nl) < slice.endIndex {
+            slice = slice.subdata(in: slice.index(after: nl)..<slice.endIndex)
+        }
+        if slice.count > maxBytes {
+            slice = line.count <= maxBytes ? line : Data(line.suffix(maxBytes))
+        }
+        try? FileOps.writeAtomically(slice, to: url, mode: 0o600)
+    }
+
+    private func writeAll(fd: Int32, data: Data) {
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n <= 0 { break }
+                written += n
+            }
         }
     }
 
@@ -94,11 +130,38 @@ public final class NetworkEventLog: @unchecked Sendable {
                 dropped += 1
                 continue
             }
-            kept.append(line)
+            kept.append("\(parts[0]) net: \(parts[2])")
         }
         if dropped > 0 {
             kept.append("# （已省略 \(dropped) 行非标准网络事件日志）")
         }
         return kept.joined(separator: "\n") + (kept.isEmpty ? "" : "\n")
+    }
+
+    /// Reads at most `maxBytes` from the tail of `url` without following symlinks, then allowlist-filters.
+    public static func readSanitized(at url: URL, maxBytes: Int = 64 * 1024) -> String? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let size = max(0, Int(st.st_size))
+        let len = min(size, max(maxBytes, 1))
+        var data = Data(count: len)
+        if len > 0 {
+            let offset = off_t(size - len)
+            let readBytes = data.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return 0 }
+                var total = 0
+                while total < len {
+                    let n = Darwin.pread(fd, base.advanced(by: total), len - total, offset + off_t(total))
+                    if n <= 0 { break }
+                    total += n
+                }
+                return total
+            }
+            data.count = readBytes
+        }
+        return sanitizedLog(String(decoding: data, as: UTF8.self))
     }
 }
