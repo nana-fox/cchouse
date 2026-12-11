@@ -82,7 +82,7 @@ struct BaseSetupView: View {
                 appBrandIcon
 
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.cc(.title, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1)
@@ -105,12 +105,12 @@ struct BaseSetupView: View {
                 else { ProgressView().progressViewStyle(.linear) }
                 HStack(spacing: 8) {
                     Text(stepTitle)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.cc(.body, weight: .medium))
                         .foregroundStyle(Palette.ink)
                     Spacer(minLength: 8)
                     if let detail {
                         Text(detail)
-                            .font(.system(size: 12))
+                            .font(.cc(.footnote))
                             .foregroundStyle(Palette.ink2)
                             .monospacedDigit()
                     }
@@ -128,10 +128,10 @@ struct BaseSetupView: View {
         VStack(alignment: .leading, spacing: 12) {
             switch facts.state {
             case .working(let stepTitle, let detail, let fraction):
-                Text(stepTitle).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+                Text(stepTitle).font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
                 if let fraction { WizardProgressBar(value: fraction) }
                 else { ProgressView().progressViewStyle(.linear) }
-                if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Palette.ink2).monospacedDigit() }
+                if let detail { Text(detail).font(.cc(.footnote)).foregroundStyle(Palette.ink2).monospacedDigit() }
                 Button(SetupScreenSpec.cancelTitle) { setup.cancel() }
                     .buttonStyle(.cc).disabled(facts.cancelling)
             case .idle, .failed:
@@ -191,11 +191,11 @@ struct FailureNote: View {
             ErrorNote(text: message)
             if let detail, !detail.isEmpty {
                 DisclosureGroup(isExpanded: $open) {
-                    Text(detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
+                    Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink3)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } label: {
-                    Text("详细原因").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+                    Text("详细原因").font(.cc(.caption)).foregroundStyle(Palette.ink3)
                 }
                 .tint(Palette.ink3)
             }

@@ -3,6 +3,53 @@ import CCHCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct CCType {
+    enum Numeral: CGFloat {
+        case s = 16
+        case m = 22
+        case l = 26
+        case xl = 30
+    }
+
+    let size: CGFloat
+
+    private init(size: CGFloat) { self.size = size }
+
+    static let micro = Self(size: 10)
+    static let caption = Self(size: 11.5)
+    static let footnote = Self(size: 12)
+    static let body = Self(size: 13)
+    static let emphasis = Self(size: 13.5)
+    static let title = Self(size: 16)
+    static let display = Self(size: 18)
+
+    static func numeral(_ size: Numeral) -> Self { Self(size: size.rawValue) }
+}
+
+enum CCIcon: CGFloat {
+    case inline = 10.5
+    case control = 11.5
+    case status = 15
+    case hero = 32
+}
+
+extension Font {
+    static func cc(_ type: CCType, weight: Weight = .regular, design: Design = .default) -> Font {
+        .system(size: type.size, weight: weight, design: design)
+    }
+
+    static func cc(_ icon: CCIcon, weight: Weight = .regular) -> Font {
+        .system(size: icon.rawValue, weight: weight)
+    }
+}
+
+enum Radius {
+    static let inline: CGFloat = 6
+    static let control: CGFloat = 8
+    static let field: CGFloat = 10
+    static let card: CGFloat = 14
+}
+
 /// Adaptive macOS design tokens (Light / Dark).
 enum Palette {
     static let ink = Color(nsColor: .labelColor)
@@ -21,11 +68,21 @@ enum Palette {
     static let amber = Color.dynamic(light: 0xB45309, dark: 0xFBBF24)
     static let amberSoft = Color.dynamic(light: 0xF59E0B, lightAlpha: 0.12, dark: 0xF59E0B, darkAlpha: 0.18)
     static let grayDot = Color(nsColor: .tertiaryLabelColor)
-    static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x151619)
-    static let cardSurface = Color.dynamic(light: 0xFFFFFF, dark: 0x1D1F24)
+    static let canvas = Color.dynamic(light: 0xF7F7F8, dark: 0x141518)
+    static let cardSurface = Color.dynamic(light: 0xFFFFFF, dark: 0x24262B)
     static let controlSurface = Color.dynamic(light: 0x0F172A, lightAlpha: 0.045, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let pillSurface = Color.dynamic(light: 0xF1F5F9, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let sidebar = Color(red: 236 / 255, green: 241 / 255, blue: 249 / 255).opacity(0.68)
+    static let toastSurface = Color(hex: 0x18181B).opacity(0.9)
+    static let displayVeil = Color(hex: 0x14161B).opacity(0.78)
+    static let workspaceControlShadow = Color(hex: 0x0F172A).opacity(0.10)
+    static let imeShadow = Color(hex: 0x0F1D38).opacity(0.24)
+
+    @MainActor static let terminalCanvas = Color(nsColor: TerminalSession.background)
+    static let terminalToolbar = Color(hex: 0x191D26)
+    static let terminalInkNS = NSColor(srgbRed: 0xE5 / 255, green: 0xE7 / 255, blue: 0xEB / 255, alpha: 1)
+    static let terminalInk = Color(nsColor: terminalInkNS)
+    static let terminalInk2 = Color(hex: 0x9CA3AF)
     static let warn = Color(hex: 0xF59E0B)
     /// `--amber-dot`: host_direct (本机网络) status dot.
     static let amberDot = Color(hex: 0xF59E0B)
@@ -157,7 +214,6 @@ private struct CCButtonBody: View {
     var body: some View {
         let activeHover = hovered && isEnabled
         let pressed = configuration.isPressed && isEnabled
-        let radius: CGFloat = large ? 8 : 6
         let bg: Color
         let fg: Color
         let shadowColor: Color
@@ -175,7 +231,7 @@ private struct CCButtonBody: View {
 
         let label = configuration.label
             .labelStyle(CCButtonLabelStyle())
-            .font(.system(size: large ? 13 : 12, weight: .medium))
+            .font(.cc(large ? .body : .footnote, weight: .medium))
             .foregroundStyle(fg)
             .lineLimit(1)
             .frame(height: large ? 36 : 26)
@@ -195,13 +251,13 @@ private struct CCButtonBody: View {
                 label
                     .padding(.horizontal, large ? 14 : 11)
                     .background(
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                             .fill(bg)
                             .shadow(color: shadowColor, radius: 1.5, x: 0, y: 0.5)
                     )
-                    .hairlineBorder(RoundedRectangle(cornerRadius: radius, style: .continuous),
+                    .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
                                     kind == .normal ? Palette.hairline2 : Color.white.opacity(0.10))
-                    .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             }
         }
         .scaleEffect(pressed ? 0.98 : 1)
@@ -214,7 +270,7 @@ private struct CCButtonBody: View {
 private struct CCButtonLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 5) {
-            configuration.icon.font(.system(size: 11, weight: .medium))
+            configuration.icon.font(.cc(.control, weight: .medium))
             configuration.title
         }
     }
@@ -241,17 +297,17 @@ private struct CCLinkButtonBody: View {
         let lit = hovered && isEnabled
         configuration.label
             .labelStyle(CCLinkLabelStyle())
-            .font(.system(size: 12, weight: .medium))
+            .font(.cc(.footnote, weight: .medium))
             .foregroundStyle(tint)
             .lineLimit(1)
             .padding(.horizontal, 5)
             .frame(minHeight: 22)
             .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.inline, style: .continuous)
                     .fill(tint.opacity(configuration.isPressed && isEnabled ? 0.16 : (lit ? 0.09 : 0)))
             )
             .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.42)
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inline, style: .continuous))
             .onHover { inside in
                 hovered = inside
                 setCursor(inside && isEnabled)
@@ -271,7 +327,7 @@ private struct CCLinkButtonBody: View {
 private struct CCLinkLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 3) {
-            configuration.icon.font(.system(size: 10.5, weight: .semibold))
+            configuration.icon.font(.cc(.inline, weight: .semibold))
             configuration.title
         }
     }
@@ -292,7 +348,7 @@ private struct SidebarAddButtonBody: View {
     var body: some View {
         let activeHover = hovered && isEnabled
         let label = configuration.label
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.cc(.footnote, weight: .medium))
             .foregroundStyle(Palette.ink)
             .frame(maxWidth: .infinity)
             .frame(height: 32)
@@ -308,10 +364,7 @@ private struct SidebarAddButtonBody: View {
                         Capsule()
                             .fill(configuration.isPressed || activeHover ? AnyShapeStyle(Palette.controlSurface) : AnyShapeStyle(.regularMaterial))
                     )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Palette.hairline, lineWidth: 0.5)
-                    )
+                    .hairlineBorder(Capsule())
                     .contentShape(Capsule())
             }
         }
@@ -355,10 +408,10 @@ private struct IconButtonBody: View {
                 icon
                     .frame(width: 28, height: 28)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                             .fill(lit || configuration.isPressed ? Palette.controlSurface : .clear)
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             }
         }
         .opacity(isEnabled ? 1 : 0.4)
@@ -399,7 +452,7 @@ struct NoteBox: View {
         HStack(alignment: .top, spacing: 8) {
             switch tone {
             case .amber: WarnIcon().padding(.top, 2)
-            case .neutral: Image(systemName: "lock").font(.system(size: 11.5, weight: .medium)).padding(.top, 2)
+            case .neutral: Image(systemName: "lock").font(.cc(.control, weight: .medium)).padding(.top, 2)
             case .red: EmptyView()
             }
             Group { if let attributed { Text(attributed) } else { Text(text) } }
@@ -407,12 +460,12 @@ struct NoteBox: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.system(size: 12.5))
+        .font(.cc(.footnote))
         .lineSpacing(2)
         .foregroundStyle(c.fg)
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(c.bg))
-        .hairlineBorder(RoundedRectangle(cornerRadius: 8, style: .continuous), c.border)
+        .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(c.bg))
+        .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous), c.border)
     }
 }
 
@@ -440,7 +493,7 @@ extension View {
 struct WarnIcon: View {
     var body: some View {
         Image(systemName: "exclamationmark.triangle")
-            .font(.system(size: 11.5, weight: .medium))
+            .font(.cc(.control, weight: .medium))
             .foregroundStyle(Palette.amberButton)
     }
 }
@@ -449,7 +502,7 @@ struct WarnIcon: View {
 struct DefaultPill: View {
     var body: some View {
         Text("默认")
-            .font(.system(size: 10, weight: .semibold))
+            .font(.cc(.micro, weight: .semibold))
             .foregroundStyle(Palette.accent)
             .padding(.horizontal, 5.5)
             .frame(height: 16)
@@ -466,7 +519,7 @@ struct ErrorNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(text)
-                .font(.system(size: 12.5))
+                .font(.cc(.footnote))
                 .foregroundStyle(Palette.dangerText)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -483,7 +536,7 @@ struct ErrorNote: View {
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Palette.dangerBg))
+        .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.dangerBg))
         .onChange(of: text) { copied = false }
     }
 }

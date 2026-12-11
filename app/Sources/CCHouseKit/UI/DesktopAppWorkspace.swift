@@ -41,13 +41,13 @@ struct DesktopAppWorkspace: View {
                 VStack(spacing: 14) {
                     if rt.vmState == .stopped {
                         Image(systemName: "power.circle")
-                            .font(.system(size: 32, weight: .light)).foregroundStyle(Palette.ink3)
+                            .font(.cc(.hero, weight: .light)).foregroundStyle(Palette.ink3)
                             .accessibilityHidden(true)
                     }
                     Text(rt.vmState == .stopped ? StoppedPage.title : row.name)
-                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.ink)
+                        .font(.cc(.title, weight: .semibold)).foregroundStyle(Palette.ink)
                     if rt.vmState != .stopped {
-                        Text(row.spec.text).font(.system(size: 12))
+                        Text(row.spec.text).font(.cc(.footnote))
                             .foregroundStyle(row.spec.red ? Palette.red : Palette.ink2)
                     }
                     DesktopAppOpenButton(name: row.name, spec: row.spec) { model.requestDesktopOpen(rt) }
