@@ -468,7 +468,14 @@ final class PluginArtifactStoreTests: XCTestCase {
             else { try FileManager.default.removeItem(at: settingsURL) }
             let detached = try await manager.disable(entry.id, selection: selection)
             XCTAssertEqual(PluginRowSpec.disconnectionFeedback(detached.hostRestore), "已断开接入，保留手动修改")
-            XCTAssertEqual(try? Data(contentsOf: settingsURL), external)
+            if external != nil {
+                var expected = original
+                expected["env"] = ["ANTHROPIC_DEFAULT_OPUS_MODEL": "gateway/claude-opus"]
+                expected["editor"] = true
+                XCTAssertEqual(try settings(), expected as NSDictionary)
+            } else {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: settingsURL.path))
+            }
             XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
         }
 

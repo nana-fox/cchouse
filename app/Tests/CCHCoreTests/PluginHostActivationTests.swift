@@ -215,26 +215,29 @@ final class PluginHostActivationTests: XCTestCase {
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
             let external = [base: local, auth: "local-proxy-token", "KEEP": "1"]
             try fixture.writeSettings(["env": external])
-            let edited = try Data(contentsOf: fixture.settings)
             XCTAssertThrowsError(try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:),
                                                             replacingLoopback: local)) {
                 XCTAssertEqual($0 as? PluginHostActivation.Failure, .detached)
             }
-            XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+            var expected = external
+            expected[api] = "original-key"
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], expected)
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, "original-model")
             XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
 
-            try assertRefused(fixture, reason: .loopbackInUse(local, stashKeys: []))
+            try assertRefused(fixture, reason: .loopbackInUse(local, stashKeys: ["model"]))
             let activation = try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:),
                                                         replacingLoopback: local)
             XCTAssertEqual(activation.replacedLoopback, local)
             XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
-            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], external)
-            XCTAssertNil(try fixture.readSettings()["model"])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], expected)
+            XCTAssertEqual(try fixture.readSettings()["model"] as? String, "original-model")
         }
     }
 
     func testRefusesToDetachWhenEditorReinstatesTheRecordedConnection() throws {
         try withFixture { fixture in
+            try fixture.writeSettings(["model": "original-model"])
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
             let applied = try Data(contentsOf: fixture.settings)
             let record = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
@@ -622,21 +625,24 @@ final class PluginHostActivationTests: XCTestCase {
     func testExternalTakeoverClearsOnUnuseAndLaunchEvenWithValidCredential() throws {
         for launch in [false, true] {
             try withFixture { fixture in
-                try fixture.writeSettings(["env": [api: "original-key"], "model": "original-model"])
+                try fixture.writeSettings(["env": [api: "original-key", opus: "original-opus"],
+                                           "model": "original-model", "advisorModel": "original-advisor"])
                 try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
-                try fixture.writeSettings(["env": [base: "https://example.invalid/edited", auth: "editor-token"]])
-                let edited = try Data(contentsOf: fixture.settings)
+                let external = [base: "https://example.invalid/edited", auth: "editor-token"]
+                try fixture.writeSettings(["env": external, "advisorModel": "edited-advisor"])
                 let result = try launch
                     ? fixture.activation.unuseInvalid(lookup: endpoint(for:))
                     : fixture.activation.unuse()
-                XCTAssertEqual(result?.keptKeys, [base, auth])
-                XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+                XCTAssertEqual(result?.keptKeys, [base, auth, "advisorModel"])
+                let expected = external.merging([api: "original-key", opus: "original-opus"]) { _, original in original }
+                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], expected)
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "original-model")
+                XCTAssertEqual(try fixture.readSettings()["advisorModel"] as? String, "edited-advisor")
                 XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
                 try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
                 XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
-                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String],
-                               [base: "https://example.invalid/edited", auth: "editor-token"])
-                XCTAssertNil(try fixture.readSettings()["model"])
+                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], expected)
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, "original-model")
             }
         }
     }
@@ -1272,11 +1278,11 @@ final class PluginHostActivationTests: XCTestCase {
                 XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), renamed ? second : first, "renamed \(renamed)")
                 XCTAssertNil(try fixture.readState()["pending"], "renamed \(renamed)")
                 XCTAssertEqual(try stagedFiles(fixture), [], "renamed \(renamed)")
-                let edited = try Data(contentsOf: fixture.settings)
                 guard case .detached? = try fixture.activation.unuse() else {
                     return XCTFail("Stale recovered record was not detached")
                 }
-                XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], editedConnection)
+                XCTAssertEqual(try fixture.readSettings()["model"] as? String, renamed ? "gateway/claude-sonnet" : nil)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
             }
         }

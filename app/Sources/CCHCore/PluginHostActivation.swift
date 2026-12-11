@@ -104,13 +104,12 @@ public struct PluginHostActivation {
 
     public enum Restoration {
         case restored(keptKeys: [String])
-        /// The connection settings had already been removed or replaced. Only the record was cleared.
-        case detached
+        /// The connection settings were left alone when releasing a stale record.
+        case detached(keptKeys: [String])
 
         public var keptKeys: [String] {
             switch self {
-            case .restored(let keys): return keys
-            case .detached: return evidence.map(\.rawValue)
+            case .restored(let keys), .detached(let keys): return keys
             }
         }
     }
@@ -149,7 +148,7 @@ public struct PluginHostActivation {
             case .unsafeSettings: return "无法安全改写 ~/.claude/settings.json，请检查文件类型、属主、大小和 JSON 格式"
             case .invalidState: return "无法安全读取宿主扩展激活记录"
             case .changed: return "~/.claude/settings.json 已发生变化，请核对本机 Claude Code 的设置后重试"
-            case .detached: return "旧接入记录已解除，本机 Claude Code 的设置保持原样。请重新发起接入"
+            case .detached: return "旧接入记录已解除，当前连接地址和令牌已保留。请重新发起接入"
             case .io: return "无法保存或还原宿主扩展设置"
             case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
             case .loopbackInUse(let url, _): return "~/.claude/settings.json 已设置 \(Key.baseURL.rawValue)=\(url)"
@@ -226,7 +225,7 @@ public struct PluginHostActivation {
             guard let settings = try settingsDirectory(create: initial == nil) else {
                 guard initial != nil else { throw Failure.io }
                 _ = try reconcile(file: initial)
-                try clearDetachedRecord(state, settings: nil, current: nil)
+                try clearRecordWithMissingSettings(state, settings: nil)
                 throw Failure.detached
             }
             // Competing data roots each have their own state lock but share this directory.
@@ -238,8 +237,13 @@ public struct PluginHostActivation {
             let current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
             var (document, env) = try Self.settings(current)
             let ownership = try old.map { try current == nil ? .detached : $0.target.ownership(of: env) }
-            if ownership == .detached {
-                try clearDetachedRecord(state, settings: settings, current: current)
+            if let old, ownership == .detached {
+                if let current {
+                    try restore(old, current: current, contents: (document, env), settings: settings, state: state,
+                                preservingConnection: true)
+                } else {
+                    try clearRecordWithMissingSettings(state, settings: settings)
+                }
                 if let leftover = reconciled.leftover { remove(leftover, in: settings) }
                 throw Failure.detached
             }
@@ -371,35 +375,33 @@ public struct PluginHostActivation {
                 return nil
             }
             guard matches(record.target.reference) else { return nil }
-            let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
-            let contents = try Self.settings(current)
-            let ownership: Ownership = try current == nil ? .detached : record.target.ownership(of: contents.1)
             let result: Restoration
-            switch ownership {
-            case .detached:
-                try clearDetachedRecord(state, settings: settings, current: current)
-                result = .detached
-            case .partial:
-                throw Failure.changed
-            case .owned:
-                guard let settings, let current else { throw Failure.changed }
-                guard try shouldRestore(record.target) else { return nil }
-                result = try restore(record, current: current, contents: contents, settings: settings, state: state)
+            if let settings, let current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) {
+                let contents = try Self.settings(current)
+                let ownership = try record.target.ownership(of: contents.1)
+                guard ownership != .partial else { throw Failure.changed }
+                if ownership == .owned, try !shouldRestore(record.target) { return nil }
+                result = try restore(record, current: current, contents: contents, settings: settings, state: state,
+                                     preservingConnection: ownership == .detached)
+            } else {
+                try clearRecordWithMissingSettings(state, settings: settings)
+                result = .detached(keptKeys: Self.evidence.map(\.rawValue))
             }
             if let leftover = reconciled.leftover { remove(leftover, in: settings) }
             return result
         }
     }
 
+    @discardableResult
     private func restore(_ record: Record, current: Snapshot, contents: ([String: Any], [String: Any]),
-                         settings: Directory, state: Directory) throws -> Restoration {
+                         settings: Directory, state: Directory, preservingConnection: Bool) throws -> Restoration {
         let name = settingsURL.lastPathComponent
         var (document, env) = contents
         var kept: [String] = []
         var changed = false
         for key in Key.allCases {
             let name = key.rawValue
-            if key == .apiKey, env[name] != nil {
+            if (preservingConnection && Self.evidence.contains(key)) || (key == .apiKey && env[name] != nil) {
                 kept.append(name)
             } else if try Self.digestValue(record.previous[name]) != record.target.applied[name] {
                 env[name] = record.previous[name]
@@ -426,7 +428,7 @@ public struct PluginHostActivation {
         if let temp { try settings.publish(temp, as: name) }
         try settings.sync()
         try clearRecord(state)
-        return .restored(keptKeys: kept)
+        return preservingConnection ? .detached(keptKeys: kept) : .restored(keptKeys: kept)
     }
 
     private enum Ownership { case owned, partial, detached }
@@ -695,10 +697,10 @@ public struct PluginHostActivation {
         digests.values.allSatisfy { $0.hasPrefix("sha256:") && PluginRules.validDigest(String($0.dropFirst(7))) }
     }
 
-    private func clearDetachedRecord(_ state: Directory, settings: Directory?, current: Snapshot?) throws {
+    private func clearRecordWithMissingSettings(_ state: Directory, settings: Directory?) throws {
         // An editor can restore the recorded connection while we are examining the stale record.
         try beforeCompare()
-        if let settings { try verify(current, in: settings) }
+        if let settings { try verify(nil, in: settings) }
         else if try settingsDirectory(create: false) != nil { throw Failure.changed }
         try clearRecord(state)
     }
