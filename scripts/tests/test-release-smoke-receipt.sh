@@ -61,9 +61,12 @@ else:
     # A full smoke is a true cold start: nothing is seeded into the fresh root.
     assert not list(home.iterdir())
     if os.getenv("FAIL_SETUP"):
-        print("cchouse: runtime preparation failed: fixture source unreachable", flush=True)
-        while True:
-            time.sleep(0.1)
+        print("2026-12-11 10:53:09.000 cchouse[1:2] cchouse: runtime preparation failed: fixture source unreachable", flush=True)
+        time.sleep(0.35)
+        print("  second source: HTTP 404", flush=True)
+        print("  snapshot source: timed out", flush=True)
+        print("2026-12-11 10:53:09.350 cchouse[1:2] unrelated message", flush=True)
+        sys.exit(23)
     if os.getenv("HANG_APP"):
         (fixture / "app.pid").write_text(str(os.getpid()))
         while True:
@@ -132,7 +135,10 @@ expect_fail smoke --mode quick --dmg candidate.dmg --receipt evidence/bad-mode.j
 expect_fail smoke --mode --dmg candidate.dmg --receipt evidence/missing-mode.json
 expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/changed-old-layout.json
 expect_fail env CHANGE_OLD=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/changed-old.json
-expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json
+expect_fail env FAIL_SETUP=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/setup-failed.json 2>setup-failed.err
+printf '%s\n' 'runtime preparation failed: fixture source unreachable' \
+  '  second source: HTTP 404' '  snapshot source: timed out' >setup-failed.expected
+diff -u setup-failed.expected setup-failed.err
 expect_fail env WRONG_CLAUDE=1 bash "$ROOT/scripts/release-smoke.sh" --dmg candidate.dmg --receipt evidence/wrong-claude.json
 printf 'broken' >fixture.app/Contents/Resources/guest/cch-guestd
 expect_fail bash "$ROOT/scripts/release-smoke.sh" --mode layout-only --dmg candidate.dmg --receipt evidence/wrong-guest.json
