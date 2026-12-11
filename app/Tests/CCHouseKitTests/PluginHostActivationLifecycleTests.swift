@@ -8,6 +8,12 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
     private let account = AccountID("fixture")!
     private let plugin = "hello-http"
     private let bearer = PluginHostActivation.Key.authToken.rawValue
+    /// Host settings before activation: model settings are stashed while the extension is in use.
+    private let hostSettings: [String: Any] = [
+        "env": ["ANTHROPIC_AUTH_TOKEN": "original", "ANTHROPIC_DEFAULT_OPUS_MODEL": "gateway/claude-opus"],
+        "model": "gateway/claude-sonnet",
+        "modelPicker": ["options": [["model": "gateway/claude-opus", "label": "Gateway Opus"]]],
+    ]
 
     @MainActor
     func testEligibilityMatchesTheGatewayPolicy() async throws {
@@ -26,6 +32,10 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             let instance = try installFixture(in: store)
             let credential = try activate(in: store, instance: instance, settingsURL: settingsURL)
             let activation = store.hostActivation
+            let activated = try settingsDocument(settingsURL)
+            XCTAssertNil(activated["model"])
+            XCTAssertNil(activated["modelPicker"])
+            XCTAssertNil((activated["env"] as? [String: Any])?["ANTHROPIC_DEFAULT_OPUS_MODEL"])
             let settingsBefore = try Data(contentsOf: settingsURL)
             var failures: [Error] = []
             PluginManager.recoverAtLaunch(store: store, failures: &failures)
@@ -41,7 +51,7 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             XCTAssertNil(try activation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) })
             PluginManager.recoverAtLaunch(store: store, failures: &failures)
             XCTAssertTrue(failures.isEmpty)
-            XCTAssertEqual(try restoredToken(settingsURL), "original")
+            XCTAssertEqual(try settingsDocument(settingsURL) as NSDictionary, hostSettings as NSDictionary)
             XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.pluginHostActivationFile.path))
         }
     }
@@ -59,7 +69,7 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             var failures: [Error] = []
             PluginManager.recoverAtLaunch(store: store, failures: &failures)
             XCTAssertTrue(failures.isEmpty)
-            XCTAssertEqual(try restoredToken(settingsURL), "original")
+            XCTAssertEqual(try settingsDocument(settingsURL) as NSDictionary, hostSettings as NSDictionary)
             XCTAssertNotNil(try PluginSecrets(paths: store.paths).load(account, plugin: plugin))
         }
     }
@@ -69,7 +79,7 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             let instance = try installFixture(in: store)
             _ = try activate(in: store, instance: instance, settingsURL: settingsURL)
             try store.delete(account)
-            XCTAssertEqual(try restoredToken(settingsURL), "original")
+            XCTAssertEqual(try settingsDocument(settingsURL) as NSDictionary, hostSettings as NSDictionary)
             XCTAssertFalse(FileManager.default.fileExists(atPath: store.paths.pluginHostActivationFile.path))
             XCTAssertNil(try PluginSecrets(paths: store.paths).load(account, plugin: plugin))
         }
@@ -77,13 +87,26 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
 
     func testUseFailureMessagesNameTheSettingsFileWithoutTokens() throws {
         let local = "http://127.0.0.1:3425"
+        let refusal = "~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。"
         let loopback = HostPluginActivation.UseFailure(
-            reason: .loopbackInUse(local, modelKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
+            reason: .loopbackInUse(local, stashKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
             port: 41001, plugin: plugin, account: account)
-        XCTAssertEqual(loopback.message, """
-        ~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。
-        以下设置仍会生效：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
+        XCTAssertEqual(loopback.message, refusal + """
+
+        同时暂存，停止使用时还原：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
         """)
+        // The CLI names every stashed setting.
+        let many = ["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_MODEL", "model", "modelOverrides", "modelPicker"]
+        let all = HostPluginActivation.UseFailure(reason: .loopbackInUse(local, stashKeys: many), port: 41001, plugin: plugin,
+                                                  account: account)
+        XCTAssertEqual(all.message, refusal + "\n同时暂存，停止使用时还原：" + many.joined(separator: "、"))
+        XCTAssertEqual(HostPluginActivation.UseFailure(reason: .loopbackInUse(local, stashKeys: []), port: 41001, plugin: plugin,
+                                                       account: account).message, refusal)
+        XCTAssertEqual(HostPluginActivation.UseFailure.stashNotice(many, limit: 5),
+                       "同时暂存，停止使用时还原：ANTHROPIC_DEFAULT_HAIKU_MODEL、ANTHROPIC_DEFAULT_OPUS_MODEL、ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_MODEL、model 等 7 项")
+        XCTAssertEqual(HostPluginActivation.UseFailure.stashNotice(Array(many.prefix(5)), limit: 5),
+                       "同时暂存，停止使用时还原：" + many.prefix(5).joined(separator: "、"))
         let foreign = HostPluginActivation.UseFailure(reason: .foreignActivation, port: 41001, plugin: plugin, account: account)
         XCTAssertEqual(foreign.message, PluginHostActivation.Failure.foreignActivation.description)
         XCTAssertFalse(foreign.message.contains("ANTHROPIC_BASE_URL"))
@@ -103,7 +126,9 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
     func testInvalidatedActivationRestoresTheReplacedLoopback() async throws {
         try withStore { store, settingsURL in
             let instance = try installFixture(in: store)
-            let original = ["env": ["ANTHROPIC_BASE_URL": "http://localhost:3425", bearer: "local-proxy-token"]]
+            let original: [String: Any] = ["env": ["ANTHROPIC_BASE_URL": "http://localhost:3425", bearer: "local-proxy-token",
+                                                   "ANTHROPIC_DEFAULT_OPUS_MODEL": "gateway/claude-opus"],
+                                           "model": "gateway/claude-sonnet"]
             try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: original), to: settingsURL, mode: 0o600)
             let credential = try PluginSecrets(paths: store.paths).create(account, plugin: plugin, instance: instance)
             let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: instance,
@@ -111,9 +136,12 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
             let endpoint = PluginHostActivation.Endpoint(port: credential.hostPort, token: credential.token)
             let lookup = { HostPluginActivation.endpoint(for: $0, in: store.paths) }
             XCTAssertThrowsError(try store.hostActivation.use(reference, endpoint: endpoint, lookup: lookup)) {
-                XCTAssertEqual($0 as? PluginHostActivation.Failure, .loopbackInUse("http://localhost:3425", modelKeys: []))
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .loopbackInUse("http://localhost:3425",
+                                                                                         stashKeys: ["ANTHROPIC_DEFAULT_OPUS_MODEL", "model"]))
             }
-            try store.hostActivation.use(reference, endpoint: endpoint, lookup: lookup, replacingLoopback: "http://localhost:3425")
+            XCTAssertEqual(try store.hostActivation.use(reference, endpoint: endpoint, lookup: lookup,
+                                                        replacingLoopback: "http://localhost:3425").stashedKeys,
+                           ["ANTHROPIC_DEFAULT_OPUS_MODEL", "model"])
             XCTAssertEqual(try restoredToken(settingsURL), credential.token)
 
             try PluginSecrets(paths: store.paths).uninstall(account, plugin: plugin)
@@ -170,7 +198,7 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
     }
 
     private func activate(in store: AccountStore, instance: UUID, settingsURL: URL) throws -> PluginCredential {
-        let previous = try JSONSerialization.data(withJSONObject: ["env": [bearer: "original"]])
+        let previous = try JSONSerialization.data(withJSONObject: hostSettings)
         try FileOps.writeAtomically(previous, to: settingsURL, mode: 0o600)
         let credential = try PluginSecrets(paths: store.paths).create(account, plugin: plugin, instance: instance)
         let reference = PluginHostActivation.Reference(account: account, accountInstanceUUID: instance,
@@ -182,7 +210,10 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
     }
 
     private func restoredToken(_ url: URL) throws -> String? {
-        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String: String]])
-        return document["env"]?[bearer]
+        try (settingsDocument(url)["env"] as? [String: Any])?[bearer] as? String
+    }
+
+    private func settingsDocument(_ url: URL) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
     }
 }

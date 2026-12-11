@@ -380,6 +380,8 @@ public enum ControlResponse {
         public var pendingAccounts: [AccountID]?
         public var waitingForVM: Bool?
         public var keptHostKeys: [String]?
+        /// `plugin_use`: model settings stashed until unuse. Nil from an App that predates the field.
+        public var stashedHostKeys: [String]?
         /// `plugin_use`: the local address that was backed up and replaced.
         public var replacedLoopback: String?
     }
@@ -421,6 +423,6 @@ public enum ControlResponse {
                       listening: obj["listening"] as? Bool, version: obj["version"] as? String,
                       sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String],
                       pendingAccounts: pending, waitingForVM: obj["waiting_for_vm"].flatMap { SendableJSON($0).bool },
-                      keptHostKeys: kept, replacedLoopback: obj["replaced_loopback"] as? String)
+                      keptHostKeys: kept, stashedHostKeys: obj["stashed_keys"] as? [String], replacedLoopback: obj["replaced_loopback"] as? String)
     }
 }

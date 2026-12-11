@@ -35,8 +35,19 @@ public struct PluginHostActivation {
         }
     }
 
+    public enum StashKey {
+        public static func isEnvName(_ name: String) -> Bool { false }
+    }
+
     public struct Restoration {
         public let keptKeys: [String]
+    }
+
+    public struct Activation: Equatable {
+        /// The confirmed local address that was backed up and replaced.
+        public let replacedLoopback: String?
+        /// Model settings moved out of the settings file by this call, by name.
+        public let stashedKeys: [String]
     }
 
     public struct Endpoint {
@@ -55,9 +66,9 @@ public struct PluginHostActivation {
         case unsafeSettings, invalidState, changed, io
         /// Settings that cannot coexist with the extension, such as `apiKeyHelper`.
         case conflict(String)
-        /// The user's own local address (`scheme://host[:port]` only). `modelKeys` names the model
-        /// settings that stay in effect after a confirmed switch; their values are never included.
-        case loopbackInUse(String, modelKeys: [String])
+        /// The user's own local address (`scheme://host[:port]` only). `stashKeys` names the model
+        /// settings a confirmed switch also stashes; their values are never included.
+        case loopbackInUse(String, stashKeys: [String])
         /// Another data root's activation. Replacing it would lose that root's restore snapshot.
         case foreignActivation
 
@@ -129,7 +140,7 @@ public struct PluginHostActivation {
     /// longer finds is checked like any other before either file is changed.
     @discardableResult
     public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
-                    replacingLoopback expected: String? = nil) throws -> String? {
+                    replacingLoopback expected: String? = nil) throws -> Activation {
         guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
         return try withLock(create: true) { state in
             guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
@@ -161,7 +172,7 @@ public struct PluginHostActivation {
                     if try !Self.holds(.baseURL, in: env, of: old),
                        let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
                         guard let expected, expected == Self.anyLoopback || expected == current else {
-                            throw Failure.loopbackInUse(current, modelKeys: Self.modelKeys(env))
+                            throw Failure.loopbackInUse(current, stashKeys: Self.modelKeys(env))
                         }
                         replaced = current
                     } else if confirmed != nil {
@@ -212,7 +223,7 @@ public struct PluginHostActivation {
                     throw error
                 }
                 try writeRecord(record, in: state)
-                return replaced
+                return Activation(replacedLoopback: replaced, stashedKeys: [])
             }
             throw Failure.changed
         }

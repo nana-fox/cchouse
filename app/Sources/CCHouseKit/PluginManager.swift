@@ -167,7 +167,7 @@ final class PluginManager {
 
     /// `replacingLoopback` confirms replacing the user's local address (see `PluginHostActivation.use`).
     func use(_ id: String, selection: PluginAccountSelection, replacingLoopback expected: String? = nil) throws
-        -> (account: AccountID, waitingForVM: Bool, replacedLoopback: String?) {
+        -> (account: AccountID, waitingForVM: Bool, replacedLoopback: String?, stashedKeys: [String]) {
         let change = try beginChange(id, selection: selection, enabled: true, hostUse: true)
         defer { change.runtime.finishPluginEdit(change.owner) }
         guard let credential = change.credential else { throw PluginControlError.writeFailed }
@@ -175,9 +175,9 @@ final class PluginManager {
                                                        accountInstanceUUID: credential.accountInstanceUUID,
                                                        pluginID: id, tokenVersion: credential.tokenVersion)
         let paths = model.store.paths
-        let replaced: String?
+        let activation: PluginHostActivation.Activation
         do {
-            replaced = try model.store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
+            activation = try model.store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
                                                           lookup: { active in
                 guard let library, library.plugins.contains(where: { entry in
                     entry.id == active.pluginID && entry.state == .installed
@@ -188,7 +188,7 @@ final class PluginManager {
             throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
                                                       account: change.runtime.id)
         }
-        return (change.runtime.id, change.initialState != .running, replaced)
+        return (change.runtime.id, change.initialState != .running, activation.replacedLoopback, activation.stashedKeys)
     }
 
     func unuse() throws -> PluginHostActivation.Restoration? {

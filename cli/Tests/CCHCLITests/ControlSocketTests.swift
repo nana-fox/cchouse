@@ -70,6 +70,22 @@ final class ControlSocketTests: XCTestCase {
                                         reply: ControlResponse.error(refusal, code: "state_write_failed"))
             XCTAssertEqual(refused.status, 1)
             XCTAssertTrue(refused.error.contains("--force"), refused.error)
+
+            let stashed = try runPlugin(root, ["plugin", "use", "hello-http", "--force", "-a", "chosen"],
+                                        request: .pluginUse("hello-http", .init(accountFlag: "chosen"), replaceLoopback: "*"),
+                                        reply: ControlResponse.ok(["account": "chosen", "plugin": "hello-http", "waiting_for_vm": false,
+                                                                   "replaced_loopback": local,
+                                                                   "stashed_keys": ["ANTHROPIC_DEFAULT_OPUS_MODEL", "model"]]))
+            XCTAssertEqual(stashed.status, 0, stashed.error)
+            XCTAssertTrue(stashed.output.hasSuffix("""
+            已备份原 ANTHROPIC_BASE_URL=\(local)，运行 cch plugin unuse 或停止使用时自动还原
+            已暂存 2 项模型设置，停止使用时自动还原：ANTHROPIC_DEFAULT_OPUS_MODEL、model
+
+            """), stashed.output)
+            let unused = try runPlugin(root, ["plugin", "unuse"], request: .pluginUnuse,
+                                       reply: ControlResponse.ok(["kept_keys": ["ANTHROPIC_AUTH_TOKEN", "model"]]))
+            XCTAssertEqual(unused.status, 0, unused.error)
+            XCTAssertTrue(unused.output.contains("已被手动修改，未还原：ANTHROPIC_AUTH_TOKEN、model"), unused.output)
         }
     }
 

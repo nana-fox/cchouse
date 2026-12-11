@@ -13,10 +13,10 @@ enum HostPluginActivation {
         /// The CLI text. Only settings that cchouse cannot change get the manual values.
         var message: String {
             switch reason {
-            case .loopbackInUse(let url, let modelKeys):
+            case .loopbackInUse(let url, let stashKeys):
                 let base = PluginHostActivation.Key.baseURL.rawValue
                 let line = "~/.claude/settings.json 已设置 \(base)=\(url)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。"
-                return modelKeys.isEmpty ? line : line + "\n" + Self.modelNotice(modelKeys)
+                return stashKeys.isEmpty ? line : line + "\n" + Self.stashNotice(stashKeys)
             case .conflict, .unsafeSettings:
                 return """
                 \(reason)
@@ -30,7 +30,7 @@ enum HostPluginActivation {
             }
         }
 
-        static func modelNotice(_ keys: [String]) -> String {
+        static func stashNotice(_ keys: [String], limit: Int? = nil) -> String {
             "以下设置仍会生效：\(keys.joined(separator: "、"))"
         }
     }
