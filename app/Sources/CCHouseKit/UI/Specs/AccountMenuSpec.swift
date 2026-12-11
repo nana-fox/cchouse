@@ -1,3 +1,4 @@
+import CCHCore
 import CoreGraphics
 
 /// 账号「…」菜单 (Issue #150 T3 / n): every applicable row is always listed. A row that cannot run right
@@ -6,7 +7,24 @@ struct MoreMenuSpec: Encodable, Equatable {
     /// Fixed: the menu never jumps wider when 复制命令 appears.
     static let width: CGFloat = 248
 
-    enum Action: String, Encodable { case copyCommand, setDefault, restart, exportBackup, extensions, preferences, reset, delete }
+    enum Action: String, Encodable {
+        case copyCommand, setDefault, restart, exportBackup, extensions, preferences, reset, delete
+
+        var title: String {
+            switch self {
+            case .copyCommand: "复制命令"
+            case .setDefault: "设为默认"
+            case .restart: "重启账号"
+            case .exportBackup: "导出备份…"
+            case .extensions: ExtensionsEntrySpec.title
+            case .preferences: "偏好设置…"
+            case .reset: "重置账号…"
+            case .delete: "删除账号…"
+            }
+        }
+    }
+
+    static let mainMenuActions: [Action] = [.restart, .exportBackup, .reset, .delete]
 
     struct Item: Encodable, Equatable {
         let action: Action
@@ -41,14 +59,13 @@ struct MoreMenuSpec: Encodable, Equatable {
         let resetReason = lifecycleRefusal ?? (!baseAvailable ? "运行环境未就绪" : (baseWorking ? "运行环境准备中" : nil))
 
         var account: [Item] = []
-        if cliInstalled { account.append(Item(action: .copyCommand, title: "复制命令")) }
-        if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: "设为默认")) }
-        account.append(Item(action: .restart, title: "重启账号", disabledReason: restartReason))
-        account.append(Item(action: .exportBackup, title: "导出备份…", disabledReason: exportReason))
-        let global = [Item(action: .extensions, title: ExtensionsEntrySpec.title),
-                      Item(action: .preferences, title: "偏好设置…")]
-        let destructive = [Item(action: .reset, title: "重置账号…", disabledReason: resetReason),
-                           Item(action: .delete, title: "删除账号…", disabledReason: lifecycleRefusal, danger: true)]
+        if cliInstalled { account.append(Item(action: .copyCommand, title: Action.copyCommand.title)) }
+        if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: Action.setDefault.title)) }
+        account.append(Item(action: .restart, title: Action.restart.title, disabledReason: restartReason))
+        account.append(Item(action: .exportBackup, title: Action.exportBackup.title, disabledReason: exportReason))
+        let global = [Action.extensions, .preferences].map { Item(action: $0, title: $0.title) }
+        let destructive = [Item(action: .reset, title: Action.reset.title, disabledReason: resetReason),
+                           Item(action: .delete, title: Action.delete.title, disabledReason: lifecycleRefusal, danger: true)]
 
         var entries: [Entry] = (operationStatus ?? lifecycleRefusal).map { [.status($0)] } ?? []
         entries += join([account, global, destructive])
@@ -68,6 +85,33 @@ struct MoreMenuSpec: Encodable, Equatable {
         guard let first = kinds.first, let last = kinds.last else { return true }
         if first == .separator || last == .separator { return false }
         return !zip(kinds, kinds.dropFirst()).contains { $0 == .separator && $1 == .separator }
+    }
+}
+
+extension AppModel {
+    func moreMenuSpec(for rt: AccountRuntime, cliInstalled override: Bool? = nil) -> MoreMenuSpec {
+        let cliInstalled = override ?? self.cliInstalled
+        return .derive(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal,
+                       operationStatus: rt.operation?.kind.status, cliInstalled: cliInstalled,
+                       showsDefaultControls: Self.showsDefaultControls(accounts: runtimes.count, cliInstalled: cliInstalled),
+                       isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseSetup.isWorking)
+    }
+
+    func performMoreMenuAction(_ action: MoreMenuSpec.Action, for rt: AccountRuntime) {
+        switch action {
+        case .copyCommand:
+            let command = rt.id.cliAttachCommand
+            if CCCopyLink.copyText(command) {
+                showToast("已复制 \(command.count > 28 ? String(command.prefix(28)) + "…" : command)")
+            }
+        case .setDefault: setDefault(rt)
+        case .restart: restart(rt)
+        case .exportBackup: sheet = .exportBackup(rt)
+        case .reset: dialog = .reset(rt)
+        case .extensions: presentGlobalSheet(.extensions)
+        case .preferences: presentGlobalSheet(.preferences)
+        case .delete: dialog = .delete(rt)
+        }
     }
 }
 

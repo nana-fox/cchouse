@@ -738,7 +738,7 @@ final class AccountSafetyTests: XCTestCase {
         let permit = try XCTUnwrap(runtime.beginOperation(.bind))
         var deadline: (@MainActor () -> Void)?
         runtime.finishFixedNodeBinding(secret: secret, node: node, probe: nil, permit: permit,
-                                       restarted: { NodeWizard.reportNodeRestart($0, model: model) }) { completion in
+                                       restarted: { NodeWizard.reportNodeRestart($0, replacing: false, model: model) }) { completion in
             let instance = runtime.beginStartAttempt(mode: .fixedNode, bootLabel: nil, completion: completion)
             runtime.didStartMachine(for: instance, timeout: .boundFixedNode,
                                     scheduleDeadline: { deadline = $0 }, connectGuest: {})
@@ -752,7 +752,7 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertNil(model.toast)
 
         try XCTUnwrap(deadline)()
-        XCTAssertEqual(model.toast?.message, "已绑定代理，账号环境未响应")
+        XCTAssertNil(model.toast, "The persistent workspace banner carries the startup error")
         XCTAssertNil(model.dialog, "The committed binding must not produce a binding-failed dialog")
         XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定代理，账号环境未响应") == true)
         XCTAssertEqual(runtime.vmState, .running)
@@ -776,7 +776,7 @@ final class AccountSafetyTests: XCTestCase {
         let secret = ProxySecret(exit: "socks5://192.0.2.1:1080")
         runtime.finishFixedNodeBinding(secret: secret, node: try NodeURI.parse(secret.exit).get(),
                                        probe: nil, permit: permit,
-                                       restarted: { NodeWizard.reportNodeRestart($0, model: model) }) { _ in
+                                       restarted: { NodeWizard.reportNodeRestart($0, replacing: false, model: model) }) { _ in
             XCTFail("No new VM may start before binding commits")
         }
         guard case .error(let message)? = model.dialog else { return XCTFail("Expected binding failure") }
@@ -806,8 +806,8 @@ final class AccountSafetyTests: XCTestCase {
         XCTAssertFalse(runtime.guiReady)
         XCTAssertNotNil(runtime.bootText, "The desktop overlay may still be in use")
         XCTAssertNil(runtime.startupStatusLabel)
-        XCTAssertEqual(runtime.workspaceSidebarStatus, "已就绪 · 未联网")
-        XCTAssertEqual(runtime.workspaceToolbarStatus, "已就绪 · 未联网")
+        XCTAssertEqual(runtime.workspaceSidebarStatus, "已就绪 · 离线")
+        XCTAssertEqual(runtime.workspaceToolbarStatus, "已就绪 · 离线")
 
         let reply = try await Self.control(.start(id), socket: store.paths.controlSocket.path)
         XCTAssertTrue(reply.ok)
@@ -931,7 +931,7 @@ final class AccountSafetyTests: XCTestCase {
                 let response = try await Self.control(request, socket: socket)
                 XCTAssertFalse(response.ok)
                 XCTAssertEqual(response.code, "busy", "\(phase): \(request.cmd)")
-                XCTAssertEqual(response.error, "正在重置账号环境", "\(phase): \(request.cmd)")
+                XCTAssertEqual(response.error, "正在重置账号环境…", "\(phase): \(request.cmd)")
             }
             XCTAssertEqual(try Data(contentsOf: store.paths.configFile(id)), configAtPhase)
             XCTAssertEqual(rt.vmState, .stopped)

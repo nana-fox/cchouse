@@ -27,8 +27,8 @@
 | replace | fixed_node | fixed_node | edit | 0 | 1 | 更换代理 | 0 | — | 更换地区可能触发风控 | 与「已有账号」IP 相同 | — | — | — | 仍然检测 | — | — | — | — |
 | replace | fixed_node | fixed_node | checking | 0 | 0 | 更换代理 | 0 | — | — | — | — | — | — | — | — | 取消 | — | — |
 | replace | fixed_node | fixed_node | failed | 0 | 0 | 更换代理 | 0 | — | — | — | — | — | — | — | — | — | — | — |
-| replace | fixed_node | fixed_node | passed | 0 | 0 | 更换代理 | 0 | — | — | — | — | — | — | — | 应用 | 返回 | — | — |
-| replace | fixed_node | fixed_node | passed | 0 | 0 | 更换代理 | 0 | — | — | 与「已有账号」IP 相同 | — | — | — | — | 应用 | 返回 | — | — |
+| replace | fixed_node | fixed_node | passed | 0 | 0 | 更换代理 | 0 | — | — | — | — | — | — | — | 更换 | 返回 | — | — |
+| replace | fixed_node | fixed_node | passed | 0 | 0 | 更换代理 | 0 | — | — | 与「已有账号」IP 相同 | — | — | — | — | 更换 | 返回 | — | — |
 | upgrade | fixed_node | host_direct | edit | 0 | 0 | 绑定代理 | 0 | — | 绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。 | — | — | — | 获取独享代理 | 检测 | — | — | — | — |
 | upgrade | fixed_node | host_direct | edit | 0 | 1 | 绑定代理 | 0 | — | 绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。 | — | — | — | — | 检测 | — | — | — | — |
 | upgrade | fixed_node | host_direct | edit | 0 | 1 | 绑定代理 | 0 | — | 绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。 | 与「已有账号」IP 相同 | — | — | — | 仍然检测 | — | — | — | — |

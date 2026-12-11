@@ -1,6 +1,6 @@
 # cchouse
 
-[Website (cchouse.app)](https://cchouse.app) · [中文](README.md)
+[Website (cchouse.app)](https://cchouse.app) · [Chinese](README.md)
 
 **Run multiple Claude accounts side-by-side on your Mac — each in its own clean, isolated room with its own browser, terminal, and IP.**
 
@@ -67,6 +67,24 @@ Use pipe mode with `--output-format json` or `stream-json` to keep stdout and st
 
 In Ghostty, iTerm2, WezTerm, or kitty, press `Ctrl-V` in an interactive `cch claude` or `cch-claude` session to paste a screenshot or image from the Mac clipboard. cchouse names the target account and asks for confirmation, with an option to approve future pastes for that session. Images are sent as PNG up to 3 MiB, subject to the account’s clipboard sync setting.
 
+### CLI commands
+
+| Command | Purpose |
+|---|---|
+| `cch help` / `cch --help` | Show usage |
+| `cch list` / `cch ls` | List accounts and their status |
+| `cch start <account>` / `cch stop <account>` | Start or shut down an account |
+| `cch <account> [-- command args…]` / `cch attach <account> [-- command args…]` | Open the account terminal or run a command. Use `attach` if its name matches a subcommand |
+| `cch use [<account>]` | Show or set the default account |
+| `cch claude [args…]` / `cch-claude [args…]` | Run Claude Code in the selected account |
+| `cch ssh-proxy <account>` | Provide the byte stream for SSH `ProxyCommand` |
+| `cch plugin ls` | List installed extensions and their status |
+| `cch plugin on <extension> [-a <account>]` / `cch plugin off <extension> [-a <account>]` | Start or stop an extension |
+| `cch plugin use <extension> [-a <account>] [--force]` / `cch plugin unuse` | Connect host Claude Code to an extension or restore its settings |
+| `cch plugin add <archive.tar.gz>` / `cch plugin rm <extension>` | Install a local extension package or remove an extension |
+
+`cch p` is shorthand for `cch plugin`.
+
 ### Connect a host AI client
 
 Set the custom Claude executable in Orca, Paseo, or T3 Code to `~/.local/bin/cch-claude` or `/usr/local/bin/cch-claude`. Set `CCH_ACCOUNT=<account-id>` per workspace or agent to run multiple isolated accounts concurrently. The host CLI consumes the override for that invocation and leaves the global default and guest environment unchanged.
@@ -79,9 +97,11 @@ When the app or target guest is stopped, `cch-claude --version` reads the verifi
 
 Enable **Mac Same-Path** in the account’s Project Folders card to use matching `/Users/<user>/…` or `/Volumes/…` absolute paths inside the guest. For external Git worktrees in Orca, Paseo, or T3 Code, share both the worktree and the main repository with the selected account. Shares must be disjoint, and a single parent share can cover both locations.
 
-### Extensions
+### Desktop apps and extensions
 
-Open **扩展管理…** (Manage Extensions) to install or update an official service extension, then turn on its switch in a Dedicated Proxy account’s Overview. For compatible extensions, select **接入本机 Claude Code** (Connect Claude Code on this Mac). While the extension is running, you can copy its local address and token from the **···** menu for manual setup.
+Download the official Claude Desktop package from **Manage Extensions…** and choose **Open** from the account’s Overview. Once the app is installed in that account, the **Apps** tab appears and is available via `⌘4`. The app runs inside the selected account environment.
+
+Open **Manage Extensions…** to install or update an official service extension, then turn on its switch in a Dedicated Proxy account’s Overview. For compatible extensions, select **Connect Claude Code on this Mac**. While the extension is running, you can copy its local address and token from the **···** menu for manual setup.
 See the [user guide](docs/plugins-user-guide.md) and [developer guide](docs/plugins-dev-guide.md) (both in Chinese).
 
 ---
@@ -115,18 +135,18 @@ See the [user guide](docs/plugins-user-guide.md) and [developer guide](docs/plug
 
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
-| **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | macOS native Liquid Glass single-window UI (`Overview \| Browser \| Terminal`), VM lifecycle, VirtioFS folder sharing, clipboard & IME bridge |
+| **macOS App** | SwiftUI / AppKit + `Virtualization.framework` | macOS native Liquid Glass single-window UI (`Overview \| Browser \| Terminal \| Apps when installed`), VM lifecycle, VirtioFS folder sharing, clipboard & IME bridge |
 | **Zero-Direct Gateway** | Rust `libcch_gateway.a` (in-process C ABI) + `cch-nethelper` | User-space TCP/DNS stack (adapted from Apache-2.0 `cm-netstack`), single `VZFileHandleNetworkDeviceAttachment` NIC, controlled flow teardown |
-| **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
+| **Proxy Engine** | Pinned `Xray-core` (MPL-2.0 subprocess) | SOCKS5, HTTP, VLESS, Trojan, Shadowsocks, and two-hop encrypted chains |
 | **Guest OS** | Debian 13 ARM64 + Chromium | Per-account APFS `clonefile` VM; public base image contains zero proprietary binaries |
 | **Host CLI** | Swift `cch` / `cch-claude` | Local Unix-socket client (`cch use`, `cch claude`, `cch ssh-proxy`). Both command names link to the same executable. |
 
 ### Security & Isolation Boundaries
 
 - **Local Secret Storage (`0600`)**: Proxy URIs and credentials are written atomically with `0600` permissions to `$CCHOUSE_HOME/secrets/<account-id>.json`. They are never written to `config.json`, logs, `argv`, diagnostic bundles, or guest disks.
-- **Fixed Node vs. Local Network (`VZNAT`)**:
-  - **Fixed Node** enforces zero direct egress via `libcch_gateway.a` and pins domain `dial_ip` at setup (zero host DNS at runtime). Guest DNS and health checks use the bound node, with standard DNS over TCP 443 available when TCP 53 is blocked. Explicit disconnect, proxy process exit, or node switch tears down flows within one second. While traffic is awaiting a response, the gateway detects silent loss within 20 seconds and tears down flows within one second of confirmation.
-  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Fixed Node at any time). Accounts using Local Network share the same macOS NAT subnet and can reach each other’s listening services.
+- **Dedicated Proxy and Local Network (`VZNAT`)**:
+  - **Dedicated Proxy** enforces zero direct egress via `libcch_gateway.a` and pins domain `dial_ip` at setup (zero host DNS at runtime). Guest DNS and health checks use the bound node, with standard DNS over TCP 443 available when TCP 53 is blocked. Explicit disconnect, proxy process exit, or node switch tears down flows within one second. While traffic is awaiting a response, the gateway detects silent loss within 20 seconds and tears down flows within one second of confirmation.
+  - **Local Network** explicitly uses macOS `VZNAT` and **does not isolate your exit IP** (clearly shown on the Overview Network card; upgradeable to Dedicated Proxy at any time). Accounts using Local Network share the same macOS NAT subnet and can reach each other’s listening services.
 - **Writable Shared Folders** let the guest change files on the Mac. Files written by the guest, such as `.git/hooks`, `.envrc`, and `.vscode/tasks.json`, may run on the host when you use Git, load the directory environment, or run IDE tasks there.
 - **External terminal escapes**. TTY sessions strip guest-emitted `OSC 52`, kitty clipboard sequences (`OSC 5522` / `?5522`), `OSC 1337`, and `DCS` passthrough sequences. Non-TTY pipe mode forwards stdout and stderr bytes untouched.
 - **Live SQLite Databases**: Keep live SQLite databases on the guest's local disk (`~`) rather than a VirtioFS shared mount (`~/share/`) to avoid cross-VM file-locking issues.

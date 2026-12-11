@@ -69,6 +69,24 @@ cch -T claude -p "概括这个项目" --output-format json
 
 在 Ghostty、iTerm2、WezTerm 或 kitty 中通过 `cch claude` 或 `cch-claude` 打开交互会话后，按 `Ctrl-V` 可粘贴 Mac 剪贴板里的截图或图片。cchouse 会显示目标账号并请求确认，可选择本次会话不再询问。图片以 PNG 发送，最大 3 MiB，受该账号的「剪贴板同步」开关控制。
 
+### CLI 命令
+
+| 命令 | 用途 |
+|---|---|
+| `cch help` / `cch --help` | 查看用法 |
+| `cch list` / `cch ls` | 列出账号及状态 |
+| `cch start <account>` / `cch stop <account>` | 启动或关机 |
+| `cch <account> [-- command args…]` / `cch attach <account> [-- command args…]` | 打开账号终端或执行命令。账号 ID 与子命令重名时使用 `attach` |
+| `cch use [<account>]` | 查看或设置默认账号 |
+| `cch claude [args…]` / `cch-claude [args…]` | 在选定账号内运行 Claude Code |
+| `cch ssh-proxy <account>` | 为 SSH `ProxyCommand` 提供字节通道 |
+| `cch plugin ls` | 列出已安装扩展及状态 |
+| `cch plugin on <extension> [-a <account>]` / `cch plugin off <extension> [-a <account>]` | 启动或停止扩展 |
+| `cch plugin use <extension> [-a <account>] [--force]` / `cch plugin unuse` | 让本机 Claude Code 接入扩展或还原设置 |
+| `cch plugin add <archive.tar.gz>` / `cch plugin rm <extension>` | 安装本地扩展包或移除扩展 |
+
+`cch p` 是 `cch plugin` 的简写。
+
 ### 接入宿主机 AI 客户端
 
 在 Orca、Paseo 或 T3 Code 的自定义 Claude 可执行文件设置里填写 `~/.local/bin/cch-claude` 或 `/usr/local/bin/cch-claude`。可为每个工作区或 agent 设置 `CCH_ACCOUNT=<account-id>`，并行使用不同的隔离账号。该变量仅由宿主 CLI 读取，默认账号不变，也不会传入客机。
@@ -81,7 +99,9 @@ CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
 
 在所选账号的「项目文件夹」卡片勾选 **Mac 同路径**，即可在账号环境中使用相同的 `/Users/<user>/…` 或 `/Volumes/…` 绝对路径。使用 Orca、Paseo 或 T3 Code 的外部 Git worktree 时，请同时共享 worktree 和主仓库所在的目录。共享目录必须互不重叠，可由同一个父目录覆盖两个位置。
 
-### 扩展
+### 桌面应用与扩展
+
+在「扩展管理…」下载官方 Claude Desktop，再从对应账号的概览页点「打开」。装入该账号后显示「应用」页签，可用 `⌘4` 切换。桌面应用在所选账号环境中运行。
 
 从菜单打开「扩展管理…」安装或更新官方服务扩展。在独立代理账号的概览页打开扩展行的开关。支持宿主接入的扩展可勾选「接入本机 Claude Code」，也可在运行时从「···」菜单复制地址与令牌，供客户端连接。
 详见[扩展使用指南](docs/plugins-user-guide.md)和[扩展开发指南](docs/plugins-dev-guide.md)。
@@ -121,18 +141,18 @@ CCH_ACCOUNT=work ~/.local/bin/cch-claude --version
 
 | 模块 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | macOS 原生 Liquid Glass 单窗口界面（`概览 \| 浏览器 \| 终端`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
+| **macOS 客户端** | SwiftUI / AppKit + `Virtualization.framework` | macOS 原生 Liquid Glass 单窗口界面（`概览 \| 浏览器 \| 终端 \| 已装入时显示应用`）、VM 生命周期、VirtioFS 共享、剪贴板与中文输入桥接 |
 | **零直连网关** | Rust `libcch_gateway.a`（进程内 C ABI）+ `cch-nethelper` | 用户态 TCP/DNS 协议栈（基于 Apache-2.0 `cm-netstack` 裁剪）、唯一 `VZFileHandleNetworkDeviceAttachment` 网卡、受控撤流 |
-| **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
+| **代理内核** | 固定版本 `Xray-core`（MPL-2.0 子进程） | 支持 SOCKS5、HTTP、VLESS、Trojan、Shadowsocks 与两跳加密前置链路 |
 | **客机环境** | Debian 13 ARM64 + Chromium | 每账号独立 APFS `clonefile` VM；公共运行环境不含任何专有软件或凭据 |
 | **宿主机 CLI** | Swift `cch` / `cch-claude` | 本地 Unix Socket 控制端（`cch use`、`cch claude`、`cch ssh-proxy`），两个入口链接到同一份可执行文件 |
 
 ### 安全与隔离边界
 
 - **本地 `0600` 密钥存储**：代理链接与凭据仅以 `0600` 权限原子写入 `$CCHOUSE_HOME/secrets/<账号ID>.json`，绝不写入 `config.json`、日志、`argv`、诊断包或客机磁盘。
-- **固定节点 vs. 本机网络（`VZNAT`）**：
-  - **固定节点**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS）。客机 DNS 和链路健康检查都经绑定节点，优先使用 TCP 53，受限时也可使用 TCP 443 上的标准 DNS。显式断网、代理进程退出或换节点在 1 秒内撤流。业务等待回包时，静默失联在 20 秒内判定，判定后在 1 秒内撤流。
-  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可升级为固定节点）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
+- **独立代理与本机网络（`VZNAT`）**：
+  - **独立代理**经 `libcch_gateway.a` 强制零直连隔离，配置时锁定域名 `dial_ip`（运行时零宿主 DNS）。客机 DNS 和链路健康检查都经绑定节点，优先使用 TCP 53，受限时也可使用 TCP 443 上的标准 DNS。显式断网、代理进程退出或换节点在 1 秒内撤流。业务等待回包时，静默失联在 20 秒内判定，判定后在 1 秒内撤流。
+  - **本机网络**显式走 macOS `VZNAT`，**不隔离出口 IP**（概览页「网络」卡片标明，随时可绑定独立代理）。使用本机网络的账号同在 macOS NAT 子网，可互访对方客机上监听的服务。
 - **读写共享目录**允许客机改动宿主文件。客机写入的 `.git/hooks`、`.envrc` 或 `.vscode/tasks.json` 等文件，可能在宿主运行 Git、加载目录环境或运行 IDE 任务时被执行。
 - **外部终端转义序列**在 TTY 模式下过滤客机输出中的 `OSC 52`、kitty 剪贴板序列（`OSC 5522` / `?5522`）、`OSC 1337` 和 `DCS` 透传序列。非 TTY 管道模式原样传递 stdout 和 stderr 字节。
 - **SQLite 活库位置**：活跃的 SQLite 数据库请保留在客机本地盘（`~`），勿直接放在 VirtioFS 共享目录（`~/share/`）中，避免跨虚拟机文件锁冲突。

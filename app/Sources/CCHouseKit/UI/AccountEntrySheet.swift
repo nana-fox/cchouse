@@ -24,28 +24,20 @@ struct AccountEntrySheet: View {
         let restore = RestoreBackupSheet(flow: restoreFlow)
         let spec = AccountEntrySpec.derive(mode: mode, nodePhase: wizard.phase, restore: restoreFlow.spec)
         let isWorking = mode == .new ? node.isBuilding : restoreFlow.spec.isWorking
-        let footerHasCancel = mode == .new ? wizard.phase == .checking : restoreFlow.spec.hasCancel
-        CCSheet(spec.title, closeDisabled: isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: isWorking,
+        let newFooter = node.footer(leading: spec.restoreLink.map { title in
+            .init(title: title, symbol: "arrow.counterclockwise", disabled: !model.canCreateAccount) {
+                switchMode(to: .restore)
+            }
+        })
+        let footer = mode == .new ? newFooter : restore.footer
+        CCSheet(spec.title, closeDisabled: isWorking, closeBindsEscape: !footer.bindsEscape, dismissDisabled: isWorking,
                 bodySpacing: mode == .new ? 14 : 12, onClose: { model.sheet = nil }) {
             switch mode {
             case .new: node.content.transition(.opacity)
             case .restore: restore.content.transition(.opacity)
             }
         } footer: {
-            switch mode {
-            case .new:
-                if let restoreLink = spec.restoreLink {
-                    Button { switchMode(to: .restore) } label: {
-                        Label(restoreLink, systemImage: "arrow.counterclockwise")
-                    }
-                    .buttonStyle(.cc)
-                    .disabled(!model.canCreateAccount)
-                    .transition(.opacity)
-                }
-                node.footer.transition(.opacity)
-            case .restore:
-                restore.footer.transition(.opacity)
-            }
+            footer.transition(.opacity)
         } leadingAccessory: {
             if let backLabel = spec.backLabel {
                 Button { switchMode(to: .new) } label: {

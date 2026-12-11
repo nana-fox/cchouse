@@ -9,13 +9,13 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "重启",
-    "status" : "正在重启账号环境"
+    "status" : "正在重启账号环境…"
   },
   {
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "重置",
-    "status" : "正在重置账号环境"
+    "status" : "正在重置账号环境…"
   },
   {
     "canBeginAnotherOperation" : false,
@@ -39,7 +39,7 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "删除",
-    "status" : "正在删除账号"
+    "status" : "正在删除账号…"
   },
   {
     "canBeginAnotherOperation" : true,

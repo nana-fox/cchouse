@@ -340,7 +340,7 @@
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
-        "applyTitle" : "应用",
+        "applyTitle" : "更换",
         "secondaryTitle" : "返回",
         "showModePicker" : false,
         "title" : "更换代理"
@@ -355,7 +355,7 @@
       "netMode" : "fixed_node",
       "phase" : "passed",
       "spec" : {
-        "applyTitle" : "应用",
+        "applyTitle" : "更换",
         "duplicateNote" : "与「已有账号」IP 相同",
         "secondaryTitle" : "返回",
         "showModePicker" : false,

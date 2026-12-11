@@ -12,6 +12,71 @@ enum SheetLayout {
     static let footerBackground = Palette.controlSurface
 }
 
+/// Left-side navigation and right-side cancel/primary actions for workflow sheets.
+struct CCSheetFooter: View {
+    struct Action {
+        var title: String
+        var symbol: String? = nil
+        var disabled = false
+        var cancels = false
+        var perform: () -> Void
+
+        @ViewBuilder func button(primary: Bool = false) -> some View {
+            let button = Button(action: perform) {
+                if let symbol { Label(title, systemImage: symbol) }
+                else { Text(title) }
+            }
+            .disabled(disabled)
+            if primary {
+                button.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
+            } else if cancels {
+                button.buttonStyle(.cc).keyboardShortcut(.cancelAction)
+            } else {
+                button.buttonStyle(.cc)
+            }
+        }
+    }
+
+    var leading: Action? = nil
+    var secondary: Action? = nil
+    var primary: Action? = nil
+
+    var bindsEscape: Bool { secondary?.cancels == true }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            leading?.button()
+            Spacer(minLength: 8)
+            secondary?.button()
+            primary?.button(primary: true)
+        }
+    }
+}
+
+struct CCCopyLink: View {
+    let title: String
+    var copiedTitle = "已复制"
+    let copy: () -> Bool
+    @State private var confirmation: UUID?
+
+    var body: some View {
+        Button(confirmation == nil ? title : copiedTitle) {
+            if copy() { confirmation = UUID() }
+        }
+        .buttonStyle(.ccLink)
+        .task(id: confirmation) {
+            guard confirmation != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            confirmation = nil
+        }
+    }
+
+    static func copyText(_ text: String) -> Bool {
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
 /// The one sheet shell (docs/ux/README.md §6): header with title, optional accessory and ×; a top-aligned
 /// body that scrolls past `SheetLayout.maxHeight`; an optional fixed footer. The window follows the
 /// content's height both ways (`SheetWindowSizer`), its top edge staying put.

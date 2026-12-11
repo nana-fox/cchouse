@@ -11,7 +11,7 @@
 | 3-offline-or-pending | rows | 3 | 绑定代理后可用 | 0 | — | 关、禁用 | — | — |
 | 4-host-direct | rows | 4 | 本机网络不可用 | 0 | — | 关、禁用 | — | — |
 | 5-exporting | rows | 5 | 正在导出备份 | 0 | — | 开、禁用 | — | — |
-| 6-operation | rows | 6 | 正在重启账号环境 | 0 | — | 开、禁用 | — | — |
+| 6-operation | rows | 6 | 正在重启账号环境… | 0 | — | 开、禁用 | — | — |
 | 7-stopped | rows | 7 | 未启动 | 0 | — | 关 | — | — |
 | 8-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | — | — |
 | 9-vm-starting | rows | 9 | 正在启动… | 0 | — | 开 | — | — |
@@ -33,10 +33,10 @@
 | host-use-running | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 | 复制地址、复制令牌 |
 | host-active-running | rows | 19 | 运行中 | 0 | — | 开 | 已勾选 | 复制地址、复制令牌 |
 | host-active-elsewhere | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 · 当前：cc02 | 复制地址、复制令牌 |
-| host-gated | rows | 6 | 正在重启账号环境 | 0 | — | 开、禁用 | 未勾选、禁用（正在重启账号环境） | — |
+| host-gated | rows | 6 | 正在重启账号环境… | 0 | — | 开、禁用 | 未勾选、禁用（正在重启账号环境…） | — |
 | live-fixed-stopped | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） | — |
 | live-fixed-exporting | rows | 5 | 正在导出备份 | 0 | — | 关、禁用 | 未勾选、禁用（正在导出备份） | — |
-| live-fixed-restarting | rows | 6 | 正在重启账号环境 | 0 | — | 关、禁用 | 未勾选、禁用（正在重启账号环境） | — |
+| live-fixed-restarting | rows | 6 | 正在重启账号环境… | 0 | — | 关、禁用 | 未勾选、禁用（正在重启账号环境…） | — |
 | live-offline | rows | 3 | 绑定代理后可用 | 0 | — | 关、禁用 | 未勾选、禁用（绑定代理后可用） | — |
 | live-pending | rows | 3 | 绑定代理后可用 | 0 | — | 关、禁用 | 未勾选、禁用（绑定代理后可用） | — |
 | live-host-direct | rows | 4 | 本机网络不可用 | 0 | — | 关、禁用 | 未勾选、禁用（本机网络不可用） | — |

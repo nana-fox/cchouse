@@ -19,7 +19,8 @@ struct ExportBackupSheet: View {
     @State private var passphrase = ""
     @State private var confirmPassphrase = ""
     @State private var showPassphrase = false
-    @State private var copiedPassphrase = false
+    @State private var passphraseCopyID = UUID()
+    @State private var passphraseError: String?
     @State private var phase: Phase
     @State private var activeTask: Task<Void, Never>?
 
@@ -78,8 +79,8 @@ struct ExportBackupSheet: View {
     }
 
     var body: some View {
-        let footerHasCancel = spec.hasCancel
-        CCSheet("导出账号备份", closeDisabled: spec.isWorking, closeBindsEscape: !footerHasCancel, dismissDisabled: spec.isWorking,
+        let footer = self.footer
+        CCSheet("导出账号备份", closeDisabled: spec.isWorking, closeBindsEscape: !footer.bindsEscape, dismissDisabled: spec.isWorking,
                 bodySpacing: 12, onClose: { model.sheet = nil }) {
             content
         } footer: {
@@ -89,6 +90,7 @@ struct ExportBackupSheet: View {
             activeTask?.cancel()
             activeTask = nil
         }
+        .onChange(of: normalizedPassphrase) { passphraseCopyID = UUID() }
     }
 
     @ViewBuilder
@@ -119,9 +121,9 @@ struct ExportBackupSheet: View {
                         passphrase = generated
                         confirmPassphrase = generated
                         showPassphrase = true
-                        copiedPassphrase = false
+                        passphraseError = nil
                     } catch {
-                        model.showToast("\(error)")
+                        passphraseError = "生成口令失败：\(error)"
                     }
                 }
                 .buttonStyle(.ccLink)
@@ -133,12 +135,13 @@ struct ExportBackupSheet: View {
             } trailing: {
                 if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
                    normalizedPassphrase == normalizedConfirm {
-                    Button(copiedPassphrase ? "已复制口令" : "复制口令") {
-                        copiedPassphrase = BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
+                    CCCopyLink(title: "复制口令", copiedTitle: "已复制口令") {
+                        BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
                     }
-                    .buttonStyle(.ccLink)
+                    .id(passphraseCopyID)
                 }
             }
+            if let passphraseError { ErrorNote(text: passphraseError) }
 
         case .working(let progress):
             Text(progress.label)
@@ -165,34 +168,23 @@ struct ExportBackupSheet: View {
         }
     }
 
-    @ViewBuilder
-    private var footer: some View {
+    private var footer: CCSheetFooter {
+        let cancel = CCSheetFooter.Action(title: "取消", cancels: true) { model.sheet = nil }
         switch phase {
         case .form:
-            Spacer()
-            Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            Button(spec.primaryTitle ?? "导出…") { chooseDestinationAndExport() }
-                .buttonStyle(.ccPrimary)
-                .disabled(!canStartExport)
-                .keyboardShortcut(.defaultAction)
-
+            return CCSheetFooter(secondary: cancel,
+                                 primary: .init(title: spec.primaryTitle ?? "导出…", disabled: !canStartExport) {
+                chooseDestinationAndExport()
+            })
         case .working:
-            Spacer()
-            Button("取消") { cancelExport() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-
+            return CCSheetFooter(secondary: .init(title: "取消", cancels: true) { cancelExport() })
         case .failed:
-            Spacer()
-            Button(spec.primaryTitle ?? "返回") { phase = .form }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-
+            return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "返回") { phase = .form },
+                                 secondary: cancel)
         case .done(let url):
-            Button(spec.secondaryTitle ?? "在访达中显示") {
+            return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "在访达中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
-            .buttonStyle(.cc)
-            Spacer()
-            Button(spec.primaryTitle ?? "完成") { model.sheet = nil }
-                .buttonStyle(.ccPrimary)
-                .keyboardShortcut(.defaultAction)
+            }, primary: .init(title: spec.primaryTitle ?? "完成") { model.sheet = nil })
         }
     }
 
@@ -296,7 +288,6 @@ struct RestoreBackupSheet {
                     if let note = spec.browserNote {
                         Text(note).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                     }
-                    Text(DesktopAppUX.restoreNote).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 Spacer()
             }
@@ -379,46 +370,31 @@ struct RestoreBackupSheet {
             .background(Capsule().fill(included ? Palette.green.opacity(0.12) : Palette.pillSurface))
     }
 
-    @ViewBuilder
-    var footer: some View {
+    var footer: CCSheetFooter {
+        let cancel = CCSheetFooter.Action(title: "取消", cancels: true) { model.sheet = nil }
         switch flow.phase {
         case .pickFile:
-            Spacer()
-            Button("取消") { model.sheet = nil }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-            Button(spec.primaryTitle ?? "继续") { flow.inspectSelected() }
-                .buttonStyle(.ccPrimary)
-                .disabled(!flow.canInspect)
-                .keyboardShortcut(.defaultAction)
-
+            return CCSheetFooter(secondary: cancel,
+                                 primary: .init(title: spec.primaryTitle ?? "继续", disabled: !flow.canInspect) {
+                flow.inspectSelected()
+            })
         case .inspecting, .restoring:
-            Spacer()
-            Button("取消") { flow.cancelActive() }.buttonStyle(.cc).keyboardShortcut(.cancelAction)
-
+            return CCSheetFooter(secondary: .init(title: "取消", cancels: true) { flow.cancelActive() })
         case .preview(let inspected):
-            Button(spec.secondaryTitle ?? "返回") { flow.reselectFile(inspected) }
-            .buttonStyle(.cc)
-            Spacer()
-            Button(spec.primaryTitle ?? "恢复") { flow.startRestore(inspected) }
-                .buttonStyle(.ccPrimary)
-                .disabled(!flow.canRestore(inspected))
-                .keyboardShortcut(.defaultAction)
-
+            return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "返回") { flow.reselectFile(inspected) },
+                                 secondary: cancel,
+                                 primary: .init(title: spec.primaryTitle ?? "恢复", disabled: !flow.canRestore(inspected)) {
+                flow.startRestore(inspected)
+            })
         case .failed(_, let inspected):
-            Spacer()
-            Button(spec.primaryTitle ?? "返回") { flow.returnFromFailure(inspected) }
-                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-
+            return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "返回") { flow.returnFromFailure(inspected) },
+                                 secondary: cancel)
         case .createdIncomplete(let id, _):
-            Spacer()
-            Button(spec.primaryTitle ?? "前往账号") { finish(id) }
-                .buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
-
+            return CCSheetFooter(primary: .init(title: spec.primaryTitle ?? "前往账号") { finish(id) })
         case .ready(let id, _):
-            Spacer()
-            if let secondary = spec.secondaryTitle {
-                Button(secondary) { finish(id) }.buttonStyle(.cc)
-            }
-            Button(spec.primaryTitle ?? "完成") {
+            return CCSheetFooter(leading: spec.secondaryTitle.map { title in
+                .init(title: title) { finish(id) }
+            }, primary: .init(title: spec.primaryTitle ?? "完成") {
                 if let rt = model.runtime(id), NodeWizard.needsBinding(rt) {
                     model.selectedID = id
                     model.tab = .overview
@@ -427,14 +403,11 @@ struct RestoreBackupSheet {
                     finish(id)
                     model.setTab(.browser)
                 }
-            }
-            .buttonStyle(.ccPrimary)
-            .keyboardShortcut(.defaultAction)
+            })
         }
     }
 
     private func finish(_ id: AccountID) {
-        model.markDesktopReinstall(id)
         model.selectedID = id
         model.tab = .overview
         model.sheet = nil

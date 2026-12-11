@@ -9,7 +9,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
     @Published private(set) var listing: ExtensionsSheetSpec.Listing = .loading
     @Published private(set) var progress: DesktopArtifactStore.DownloadProgress?
     @Published private(set) var removing = false
-    @Published private(set) var notice: String?
+    @Published private(set) var notice: ExtensionsSheetNotice?
     private unowned let model: AppModel
     private var loadTask: Task<Void, Never>?
     private var selection: DesktopArtifactStore.Selection?
@@ -92,12 +92,12 @@ final class DesktopExtensionsCatalog: ObservableObject {
                 switch error as? DesktopAppError {
                 case .authorizationChanged:
                     load()
-                    notice = "应用列表已更新"
+                    notice = .advisory("应用列表已更新")
                 case .expired:
                     load()
-                    notice = "应用列表已过期"
+                    notice = .advisory("应用列表已过期")
                 default:
-                    notice = "安装失败：\(DesktopAppUX.actionError(error))"
+                    notice = .failure("安装失败：\(DesktopAppUX.actionError(error))")
                 }
             }
         }
@@ -111,7 +111,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
             guard let self else { return }
             defer { removing = false }
             do { try await catalog.remove(using: model.runtimes) }
-            catch { notice = "移除失败：\(DesktopAppUX.actionError(error))" }
+            catch { notice = .failure("移除失败：\(DesktopAppUX.actionError(error))") }
         }
     }
 
@@ -127,7 +127,7 @@ final class DesktopExtensionsCatalog: ObservableObject {
             }
         }
         let spec = Self.spec(listing: listing, library: library, progress: progress)
-        return spec.showsApplications(installing: progress != nil, notice: notice) ? spec : nil
+        return spec.showsApplications(installing: progress != nil, notice: notice?.text) ? spec : nil
     }
 
     static func spec(listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]?,

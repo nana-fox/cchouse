@@ -48,8 +48,8 @@ struct DesktopAppRowSpec: Equatable, Codable {
         }
         if f.removing { return row("正在移除…") }
         if f.work == .exiting { return row("正在退出…") }
-        if f.failure == .stopUnverified { return row("无法确认已退出", red: true, help: "确认连接后重试，或关闭账号环境。") }
-        if f.failure == .exit { return row("退出失败", red: true, help: "可重试退出，或关闭账号环境。") }
+        if f.failure == .stopUnverified { return row("无法确认已退出", red: true, help: "确认连接后重试，或关机。") }
+        if f.failure == .exit { return row("退出失败", red: true, help: "可重试退出，或关机。") }
         if f.work == .installing { return row("正在装入…", .progress) }
         if f.work == .upgrading { return row("正在更新…", .progress) }
         if f.libraryUnreadable { return row("应用库无法读取", red: true) }
@@ -89,8 +89,7 @@ enum DesktopAppUX {
     static let name = "Claude Desktop"
     static let downloadNote = "下载到本机，首次打开时装入账号。"
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
-    static let permissionNote = "应用可读取此账号环境内已授权文件与登录状态，包括浏览器、Claude Code 数据及已授权的项目文件夹。"
-    static let restoreNote = "扩展与桌面应用需在恢复后重新启用或登录"
+    static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
 
     static func exportRefusal(runningVM: Bool, installed: Bool, active: Bool, canExit: Bool, hasControl: Bool,
                               stopUnverified: Bool) -> String? {

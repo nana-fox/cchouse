@@ -2,6 +2,19 @@ import AppKit
 import CCHCore
 import SwiftUI
 
+enum ExtensionsSheetNotice {
+    case advisory(String)
+    case failure(String)
+
+    var text: String {
+        switch self { case .advisory(let text), .failure(let text): text }
+    }
+
+    var color: Color {
+        switch self { case .advisory: Palette.amber; case .failure: Palette.red }
+    }
+}
+
 /// The model owns store operations so they continue after the 「扩展」 sheet closes.
 @MainActor
 final class ExtensionsCatalog: ObservableObject {
@@ -11,7 +24,7 @@ final class ExtensionsCatalog: ObservableObject {
     @Published private(set) var updating: [String: String] = [:]
     @Published private(set) var removing: Set<String> = []
     /// An index notice or store operation failure, until the next action.
-    @Published private(set) var notice: String?
+    @Published private(set) var notice: ExtensionsSheetNotice?
     let applications: DesktopExtensionsCatalog
 
     private unowned let model: AppModel
@@ -95,15 +108,15 @@ final class ExtensionsCatalog: ObservableObject {
             if let failure {
                 switch failure as? PluginStoreError {
                 case .indexUpdated?:
-                    self.notice = ExtensionsSheetSpec.indexUpdated
+                    self.notice = .advisory(ExtensionsSheetSpec.indexUpdated)
                     self.reloadAfterDownload = true
                 case .indexExpired?:
-                    self.notice = ExtensionsSheetSpec.indexExpired
+                    self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
                     self.reloadAfterDownload = true
                 case .alreadyInstalled?:
                     break
                 default:
-                    self.notice = "安装失败：\(Self.installFailure(failure))"
+                    self.notice = .failure("安装失败：\(Self.installFailure(failure))")
                 }
             }
             self.downloadFinished()
@@ -140,19 +153,19 @@ final class ExtensionsCatalog: ObservableObject {
                     self.updating[id] = ExtensionsSheetSpec.progress(received: total, total: total)
                 }
             } catch PluginStoreError.indexUpdated {
-                self.notice = ExtensionsSheetSpec.indexUpdated
+                self.notice = .advisory(ExtensionsSheetSpec.indexUpdated)
                 self.reloadAfterDownload = true
             } catch PluginStoreError.indexExpired {
-                self.notice = ExtensionsSheetSpec.indexExpired
+                self.notice = .advisory(ExtensionsSheetSpec.indexExpired)
                 self.reloadAfterDownload = true
             } catch PluginManager.UpdateFailure.accountBusy {
-                self.notice = "\(ExtensionsSheetSpec.updateFailed)。账号正在执行其他操作。"
+                self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。账号正在执行其他操作。")
             } catch PluginManager.UpdateFailure.retainedOldVersion {
-                self.notice = ExtensionsSheetSpec.updateFailed
+                self.notice = .failure(ExtensionsSheetSpec.updateFailed)
             } catch PluginManager.UpdateFailure.activeHostInterfaceUnavailable {
-                self.notice = "\(ExtensionsSheetSpec.updateFailed)。新版不兼容 Mac 上的 Claude Code，请先运行 cch plugin unuse 再更新。"
+                self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。新版不兼容 Mac 上的 Claude Code，请先运行 cch plugin unuse 再更新。")
             } catch {
-                self.notice = "更新失败：\(Self.installFailure(error))"
+                self.notice = .failure("更新失败：\(Self.installFailure(error))")
             }
             self.updating[id] = nil
             self.downloadFinished()
@@ -187,7 +200,7 @@ final class ExtensionsCatalog: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do { try await self.model.plugins.remove(id) } catch {
-                self.notice = "移除失败：\(PluginManager.errorMessage(error))"
+                self.notice = .failure("移除失败：\(PluginManager.errorMessage(error))")
             }
             self.removing.remove(id)
             self.refreshLibrary()
@@ -305,7 +318,7 @@ struct ExtensionsSheet: View {
     }
 
     private func group(_ title: String?, note: String, spec: ExtensionsSheetSpec,
-                       notice: String?, application: Bool) -> some View {
+                       notice: ExtensionsSheetNotice?, application: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
                 if let title {
@@ -332,7 +345,7 @@ struct ExtensionsSheet: View {
                     }
                 }
                 if !spec.libraryUnreadable, let notice {
-                    Text(notice).font(.cc(.footnote)).foregroundStyle(Palette.amber)
+                    Text(notice.text).font(.cc(.footnote)).foregroundStyle(notice.color)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

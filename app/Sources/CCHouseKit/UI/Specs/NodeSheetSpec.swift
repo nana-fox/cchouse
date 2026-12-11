@@ -90,7 +90,7 @@ struct NodeSheetSpec: Equatable, Encodable {
             if bindsExisting {
                 action = snapshot.willRestart ? "重启并绑定" : "绑定"
             } else {
-                action = snapshot.flavor == .new ? "创建" : "应用"
+                action = snapshot.flavor == .new ? "创建" : "更换"
             }
             let latencyNote: String?
             if let ms = snapshot.latencyMs, ms >= highLatencyThresholdMs {
@@ -104,7 +104,7 @@ struct NodeSheetSpec: Equatable, Encodable {
         case .checking:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil, secondaryTitle: "取消")
-        case .failed, .building:
+        case .failed, .building, .createdIncomplete:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: nil, readySecondaryTitle: nil)
         }

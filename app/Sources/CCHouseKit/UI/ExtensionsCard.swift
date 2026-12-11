@@ -171,7 +171,7 @@ private struct DesktopExtensionRow: View {
                     Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLinkQuiet)
                         .disabled(spec.exit == .disabled)
                         .accessibilityLabel("退出 \(name)")
-                        .help(spec.exit == .disabled ? "暂不可用。确认连接后重试，或关闭账号环境。" : "")
+                        .help(spec.exit == .disabled ? "暂不可用。确认连接后重试，或关机。" : "")
                 }
             }
             .fixedSize()
@@ -360,13 +360,13 @@ private struct ExtensionRow: View {
     private func copyAddress() {
         guard let address = spec.address,
               BackupPassphraseClipboard.copy(address, to: .general, marker: BackupPassphraseClipboard.pluginMarker) else { return }
-        flash("已复制地址")
+        model.showToast("已复制地址")
     }
 
     /// The token goes through the private marker: never synced into an account, cleared after 60 seconds.
     private func copyToken() {
         guard let entry, rt.plugins.copyToken(for: entry) else { return }
-        flash("已复制令牌")
+        model.showToast("已复制令牌")
     }
 
     private func copyConfiguration(_ configuration: ExtensionsCard.ManualConfiguration) {
@@ -374,7 +374,7 @@ private struct ExtensionRow: View {
             model.dialog = .error("复制连接配置失败：扩展连接信息已变更，请重试。")
             return
         }
-        flash("已复制连接配置")
+        model.showToast("已复制连接配置")
     }
 
     private func flash(_ message: String, seconds: Double = 1.5) {
