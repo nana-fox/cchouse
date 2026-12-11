@@ -169,7 +169,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 
 - 不再有 ghost、danger、amber 实底样式。破坏性动作走原生确认框（`Dialogs.swift`，`role: .destructive`）。
 - 文本按钮不直接用 `.buttonStyle(.plain)`；只有自绘状态的行、分段控件与图标按钮例外（白名单见 `testSourceLintButtonHierarchy`）。
-- 分段控件统一用 `CCSegmented`（`.regular30` 30pt，`.compact24` 24pt），每段自带 `.isSelected` 无障碍特征；工作区页签 `LiquidGlassSegmentedControl` 同样标记选中段（源码门禁 6、7）。
+- 分段控件统一用 `CCSegmented`（`.regular30` 30pt，`.compact24` 24pt），每段自带 `.isSelected` 无障碍特征（源码门禁 6、7）。
 
 ## 6. 弹窗外壳与自适应高度（`CCSheet`）
 
@@ -391,7 +391,9 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 
 ### 11.5 应用工作区与快捷键
 
-**[待作者批准 #223]** 第四项仅用于 §10.1 现行原生工具栏。保留现有 `ToolbarView`、`LiquidGlassSegmentedControl` 三段行为、选中态无障碍特征与源码门禁。PR-D 给旧控件明确传入现有三项，避免新增枚举项自动改变该控件。旧控件若将来退役，单独审批。
+**[待作者批准 #223]** 第四项仅用于 §10.1 现行原生工具栏。
+
+经作者批准，已退役并删除无调用点的 `ToolbarView` 和 `LiquidGlassSegmentedControl`（#223）。
 
 - 继续使用原生工具栏 `Picker(.segmented)`。当前账号已核验装入至少一个应用时，末尾追加固定标签「应用」，顺序为「概览 | 浏览器 | 终端 | 应用」。未装、仅缓存、已移除末项或重置/恢复后均只有原三段。保留原尺寸策略与系统的选中态，第四项没有下拉、split 模式或自定义宽度。首发单应用直达，后续多应用沿用概览的「打开」与既有「视图」菜单选择。
 - 以同一个当前账号可见项投影驱动 `RootView`、`AppDelegate` 视图菜单和 `GuestDisplayView.hostKeys`。有第四项且命令可用时，精确的 ⌘4 由宿主菜单切到「应用」。无第四项且客机 Chromium 为首响应者时，⌘4 按既有映射作为 Ctrl+4 发送。其他修饰键组合照常路由。有第四项但菜单被弹窗、账号操作或关机过渡门控时，禁止穿透到应用。按下时固定归属，重复和抬起同路由。失焦、切账号、第四项删除时清理旧路由的已按下键，抬起不串到新客机。

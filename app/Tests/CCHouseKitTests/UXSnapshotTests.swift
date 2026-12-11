@@ -846,7 +846,7 @@ final class UXSnapshotTests: XCTestCase {
     /// 1. Three button levels only: no ghost / danger / amber, no bare `.plain` text buttons.
     func testSourceLintButtonHierarchy() throws {
         // Custom-chromed rows, segments and icon buttons draw their own states.
-        let plainAllowed: Set = ["SidebarRow", "LiquidGlassSegmentedControl", "MoreMenuRow", "ToastView", "CCSegmented",
+        let plainAllowed: Set = ["SidebarRow", "MoreMenuRow", "ToastView", "CCSegmented",
                                  "FolderRow", "TerminalDirectoryMenu", "TerminalDirRow"]
         for (name, text) in try uiSources() {
             for gone in [".ccGhost", ".ccDanger", ".ccAmber", "kind: .ghost", "kind: .danger", "kind: .amber"] {
@@ -1133,7 +1133,7 @@ final class UXSnapshotTests: XCTestCase {
                               "\(s.name): segments need .accessibilityAddTraits(.isSelected)")
             }
         }
-        XCTAssertEqual(Set(controls), ["LiquidGlassSegmentedControl", "CCSegmented"])
+        XCTAssertEqual(Set(controls), ["CCSegmented"])
     }
 
     /// 8. Native macOS 26/27 adaptive chrome & SDK stamping (docs/ux/README.md §10).
@@ -1194,8 +1194,10 @@ final class UXSnapshotTests: XCTestCase {
         let rootView = try source("UI/RootView.swift")
         let rootBody = rootView.components(separatedBy: "struct SidebarView: View").first ?? ""
         XCTAssertFalse(rootBody.contains(".toolbar { workspaceToolbar }"), "RootView must not host rt-dependent toolbar outside WorkspaceView")
-        let workspaceSection = rootView.components(separatedBy: "struct WorkspaceView: View").last?
-            .components(separatedBy: "struct ToolbarView: View").first ?? ""
+        let workspaceTail = try XCTUnwrap(rootView.components(separatedBy: "struct WorkspaceView: View").dropFirst().first)
+        let workspaceBounds = workspaceTail.components(separatedBy: "struct WorkspaceTabPicker: View")
+        XCTAssertEqual(workspaceBounds.count, 2, "WorkspaceTabPicker bounds the WorkspaceView source checks")
+        let workspaceSection = workspaceBounds[0]
         XCTAssertTrue(workspaceSection.contains(".navigationTitle(rt.config.displayName)"))
         XCTAssertTrue(workspaceSection.contains(".navigationSubtitle(rt.workspaceToolbarStatus)"))
         XCTAssertTrue(workspaceSection.contains(".toolbar { workspaceToolbar }"))
