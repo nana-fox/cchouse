@@ -1226,6 +1226,79 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
+    func testStagedFileDecidesAnInterruptedSwitchAfterAnEditorReplacesTheConnection() throws {
+        for renamed in [true, false] {
+            try withFixture { fixture in
+                try interruptedSwitch(fixture, renamed: renamed)
+                XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), renamed ? second : first, "renamed \(renamed)")
+                XCTAssertNil(try fixture.readState()["pending"], "renamed \(renamed)")
+                XCTAssertEqual(try stagedFiles(fixture), [], "renamed \(renamed)")
+                // The switch stashed the model setting; the first activation never did.
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [base, auth], "renamed \(renamed)")
+                var expected: [String: Any] = ["env": editedConnection]
+                if renamed { expected["model"] = "gateway/claude-sonnet" }
+                XCTAssertEqual(try fixture.readSettings() as NSDictionary, expected as NSDictionary, "renamed \(renamed)")
+            }
+        }
+    }
+
+    func testStagedFileLookupErrorKeepsThePendingSwitch() throws {
+        try withFixture { fixture in
+            let pending = try interruptedSwitch(fixture, renamed: false)
+            let name = try stagedName(of: pending)
+            let settings = try Data(contentsOf: fixture.settings)
+            let failing = PluginHostActivation(paths: fixture.paths, home: fixture.home, beforeCompare: {}) { _, _, _ in
+                errno = EIO
+                return -1
+            }
+            for (label, call) in [("active", { _ = try failing.active(lookup: self.endpoint(for:)) }),
+                                  ("recorded", { _ = try failing.hasRecordedUse(of: self.second.pluginID) }),
+                                  ("unuse", { _ = try failing.unuse() }),
+                                  ("use", { _ = try failing.use(self.first, endpoint: self.firstEndpoint, lookup: self.endpoint(for:)) })]
+                as [(String, () throws -> Void)] {
+                XCTAssertThrowsError(try call(), label) { XCTAssertEqual($0 as? PluginHostActivation.Failure, .io, label) }
+                XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), pending, label)
+                XCTAssertEqual(try Data(contentsOf: fixture.settings), settings, label)
+                XCTAssertEqual(try stagedFiles(fixture), [name], label)
+            }
+            // Once the staged file can be looked up, the switch rolls back and the file is removed.
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+            XCTAssertNil(try fixture.readState()["pending"])
+            XCTAssertEqual(try stagedFiles(fixture), [])
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [base, auth])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, ["env": editedConnection] as NSDictionary)
+        }
+    }
+
+    func testStagedNameHeldByAnotherFileKeepsThePendingSwitch() throws {
+        for symlink in [false, true] {
+            try withFixture { fixture in
+                let pending = try interruptedSwitch(fixture, renamed: false)
+                let name = try stagedName(of: pending)
+                let staged = fixture.settings.deletingLastPathComponent().appendingPathComponent(name)
+                try FileManager.default.removeItem(at: staged)
+                if symlink { try FileManager.default.createSymbolicLink(at: staged, withDestinationURL: fixture.settings) }
+                else { try Data("foreign".utf8).write(to: staged) }
+                let settings = try Data(contentsOf: fixture.settings)
+                for (label, call) in [("active", { _ = try fixture.activation.active(lookup: self.endpoint(for:)) }),
+                                      ("unuse", { _ = try fixture.activation.unuse() }),
+                                      ("use", { _ = try fixture.activation.use(self.first, endpoint: self.firstEndpoint,
+                                                                               lookup: self.endpoint(for:)) })]
+                    as [(String, () throws -> Void)] {
+                    let context = "symlink \(symlink) \(label)"
+                    XCTAssertThrowsError(try call(), context) {
+                        XCTAssertEqual($0 as? PluginHostActivation.Failure, .invalidState, context)
+                    }
+                    XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), pending, context)
+                    XCTAssertEqual(try Data(contentsOf: fixture.settings), settings, context)
+                    let kind = try FileManager.default.attributesOfItem(atPath: staged.path)[.type] as? FileAttributeType
+                    XCTAssertEqual(kind, symlink ? .typeSymbolicLink : .typeRegular, context)
+                    if !symlink { XCTAssertEqual(try Data(contentsOf: staged), Data("foreign".utf8), context) }
+                }
+            }
+        }
+    }
+
     func testStagedNameMustNameAStagedFile() throws {
         try withFixture { fixture in
             try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
@@ -1579,6 +1652,45 @@ final class PluginHostActivationTests: XCTestCase {
         XCTAssertEqual(rename(directory.appendingPathComponent(name + ".kept").path, directory.appendingPathComponent(name).path), 0,
                        file: file, line: line)
         return try XCTUnwrap(pending, file: file, line: line)
+    }
+
+    private let editedConnection = [PluginHostActivation.Key.baseURL.rawValue: "http://127.0.0.1:41009",
+                                    PluginHostActivation.Key.authToken.rawValue: "manual-token"]
+
+    /// Switches from `first` to `second`, stashing a model setting added during the first activation, and
+    /// stops before or after the settings rename with the pending state left behind. An editor then
+    /// replaces both connection keys and deletes the model setting.
+    @discardableResult
+    private func interruptedSwitch(_ fixture: Fixture, renamed: Bool) throws -> Data {
+        try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
+        try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+        var document = try fixture.readSettings()
+        document["model"] = "gateway/claude-sonnet"
+        try fixture.writeSettings(document)
+        let pending: Data
+        if renamed {
+            var captured: Data?
+            let switching = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                captured = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            }
+            XCTAssertEqual(try switching.use(second, endpoint: secondEndpoint, lookup: endpoint(for:)).stashedKeys, ["model"])
+            pending = try XCTUnwrap(captured)
+            XCTAssertEqual(try stagedFiles(fixture), [])
+        } else {
+            pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
+            XCTAssertEqual(try stagedFiles(fixture), [try stagedName(of: pending)])
+        }
+        try FileOps.writeAtomically(pending, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+        var edited = try fixture.readSettings()
+        edited["env"] = editedConnection
+        edited.removeValue(forKey: "model")
+        try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: edited), to: fixture.settings, mode: 0o600)
+        return pending
+    }
+
+    private func stagedName(of pending: Data) throws -> String {
+        let fields = (try JSONSerialization.jsonObject(with: pending) as? [String: Any])?["pending"] as? [String: Any]
+        return try XCTUnwrap(fields?["staged_name"] as? String)
     }
 
     private func stagedFiles(_ fixture: Fixture) throws -> [String] {

@@ -163,6 +163,7 @@ public struct PluginHostActivation {
     private let settingsURL: URL
     private let settingsAccessAllowed: Bool
     private let beforeCompare: () throws -> Void
+    private let statEntry: StatEntry
 
     public init(paths: CCHPaths, home: URL? = nil) {
         let settingsAccessAllowed = home != nil || !SecretStorePolicy.isUnderTest
@@ -174,7 +175,12 @@ public struct PluginHostActivation {
     }
 
     // The test seam exercises changes made by editors that don't hold the activation lock.
-    init(paths: CCHPaths, home: URL, settingsAccessAllowed: Bool = true, beforeCompare: @escaping () throws -> Void) {
+    /// `fstatat` without following a symbolic link. Tests replace it to inject errors.
+    typealias StatEntry = (Int32, String, inout stat) -> Int32
+
+    init(paths: CCHPaths, home: URL, settingsAccessAllowed: Bool = true, beforeCompare: @escaping () throws -> Void,
+         statEntry: @escaping StatEntry = { fstatat($0, $1, &$2, AT_SYMLINK_NOFOLLOW) }) {
+        self.statEntry = statEntry
         self.paths = paths
         self.settingsAccessAllowed = settingsAccessAllowed
         self.beforeCompare = beforeCompare
@@ -571,7 +577,7 @@ public struct PluginHostActivation {
         let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
         let staged = stagedName.flatMap { name in
-            settings?.identity(of: name) == identity ? Directory.Staged(name: name, identity: identity) : nil
+            settings?.identity(of: name, stat: statEntry) == identity ? Directory.Staged(name: name, identity: identity) : nil
         }
         let installed: Bool
         if staged != nil {
@@ -932,9 +938,9 @@ public struct PluginHostActivation {
         func discard(_ temp: Staged) { unlinkat(fd, temp.name, 0) }
 
         /// Without following a symbolic link.
-        func identity(of name: String) -> Identity? {
+        func identity(of name: String, stat entry: StatEntry) -> Identity? {
             var info = stat()
-            return fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? Identity(info) : nil
+            return entry(fd, name, &info) == 0 ? Identity(info) : nil
         }
 
         func publish(_ temp: Staged, as name: String, exclusively: Bool = false) throws {
