@@ -212,7 +212,8 @@ public struct PluginHostActivation {
             // A refusal leaves both files as they were, so an interrupted write is only reconciled in
             // memory here and the record is put back byte for byte. The pending record written below replaces it.
             let initial = try stateFile(state)
-            let old = try readRecord(state, file: initial, commitPending: false)
+            let reconciled = try reconcile(state, file: initial)
+            let old = reconciled.record
             for attempt in 0...1 {
                 let current: Snapshot?
                 do { current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) }
@@ -299,13 +300,17 @@ public struct PluginHostActivation {
                 let record = Record(target: Target(reference: reference, applied: applied), previous: previous, stash: stash)
                 let data = try Self.encodeSettings(document)
                 let temp = try settings.stage(data, mode: (current?.mode ?? 0o600) & ~0o077)
-                defer { settings.discard(temp) }
+                // While a pending record names the staged file, its presence shows the rename never ran.
+                var keepStaged = false
+                defer { if !keepStaged { settings.discard(temp) } }
+                try settings.sync()
 
                 // Publish the recovery information before settings can contain the new token.
                 // The staged inode identifies the rename even if an editor then changes the file in place.
-                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old, before: before))
                 var renamed = false
                 do {
+                    try writeRecord(record, in: state, pending: Pending(file: temp.identity, staged: temp.name,
+                                                                        fallback: old, before: before))
                     try beforeCompare()
                     try verify(current, in: settings)
                     try settings.publish(temp, as: settingsURL.lastPathComponent, exclusively: current == nil)
@@ -313,13 +318,21 @@ public struct PluginHostActivation {
                     try settings.sync()
                 } catch {
                     if !renamed {
-                        if let initial { try publishState(initial.data, in: state) }
-                        else { try clearRecord(state) }
+                        // The state goes back before the staged file is removed.
+                        do {
+                            if let initial { try publishState(initial.data, in: state) }
+                            else { try clearRecord(state) }
+                        } catch {
+                            keepStaged = true
+                            throw error
+                        }
                         if case Failure.changed = error, attempt == 0 { continue }
                     }
                     throw error
                 }
                 try writeRecord(record, in: state)
+                // The committed record no longer names a file an earlier interrupted write left behind.
+                if let leftover = reconciled.leftover { settings.discard(leftover); try? settings.sync() }
                 return Activation(replacedLoopback: replaced, stashedKeys: stashing.map(\.name))
             }
             throw Failure.changed
@@ -475,13 +488,16 @@ public struct PluginHostActivation {
     /// settings that an interrupted first stash never removed.
     /// `before` holds digests of what the settings contained just before the write. `previous` can
     /// differ from that, because keys that still held the earlier applied value inherit its original.
+    /// `staged_name` is the staged settings file in the settings directory. Only the rename removes it
+    /// while the record is pending, so a file still there with the same inode shows the rename never ran.
     private struct Pending {
         let file: Identity
+        let staged: String
         let fallback: Record?
         let before: [String: String]
 
         func fields(version2: Bool) -> [String: Any] {
-            var fields: [String: Any] = ["device": file.device, "inode": file.inode, "before": before]
+            var fields: [String: Any] = ["device": file.device, "inode": file.inode, "staged_name": staged, "before": before]
             fields["fallback"] = fallback?.target.fields
             fields["fallback_previous"] = fallback.map { PluginHostActivation.encodePrevious($0.previous) }
             if version2 { fields["fallback_stash"] = fallback?.stash.fields }
@@ -489,9 +505,32 @@ public struct PluginHostActivation {
         }
     }
 
-    /// With `commitPending` false an interrupted write is reconciled without changing the state file.
-    private func readRecord(_ directory: Directory?, file: Snapshot?? = nil, commitPending: Bool = true) throws -> Record? {
-        guard let directory, let file = try file ?? stateFile(directory) else { return nil }
+    /// A record with any interrupted write reconciled in memory.
+    private struct Reconciled {
+        var record: Record?
+        /// Whether the state file still holds the interrupted write.
+        var pending = false
+        /// The staged settings file that write left behind, removed once the state no longer names it.
+        var leftover: Directory.Staged?
+    }
+
+    private func readRecord(_ directory: Directory?) throws -> Record? {
+        guard let directory else { return nil }
+        let reconciled = try reconcile(directory, file: stateFile(directory))
+        if reconciled.pending {
+            if let record = reconciled.record { try writeRecord(record, in: directory) }
+            else { try clearRecord(directory) }
+            if let leftover = reconciled.leftover, let settings = try settingsDirectory(create: false) {
+                settings.discard(leftover)
+                try? settings.sync()
+            }
+        }
+        return reconciled.record
+    }
+
+    /// Leaves the state file as it is.
+    private func reconcile(_ directory: Directory, file: Snapshot?) throws -> Reconciled {
+        guard let file else { return Reconciled() }
         guard let fields = try? Self.object(file.data),
               let version = fields["version"].flatMap({ SendableJSON($0).uint64 }), version == 1 || version == 2,
               fields["settings_path"] as? String == settingsURL.path else { throw Failure.invalidState }
@@ -506,7 +545,7 @@ public struct PluginHostActivation {
         let target = try Target(fields)
         let previous = try Self.decodePrevious(fields["previous"])
         let record = Record(target: target, previous: previous, stash: try stash(fields["stash"]))
-        guard let raw = fields["pending"] else { return record }
+        guard let raw = fields["pending"] else { return Reconciled(record: record) }
         // Version 2 writes `fallback_stash` exactly when there is a fallback; version 1 never does.
         guard let fields = raw as? [String: Any], let device = fields["device"] as? Int32,
               let inode = fields["inode"] as? UInt64,
@@ -522,26 +561,42 @@ public struct PluginHostActivation {
                   Self.validDigests(before) else { throw Failure.invalidState }
             return before
         }
-        let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+        // Older pending records have no staged name.
+        let stagedName = try fields["staged_name"].map { raw -> String in
+            guard let name = raw as? String, Self.isStagedName(name) else { throw Failure.invalidState }
+            return name
+        }
+        let identity = Identity(device: device, inode: inode)
+        let settings = try settingsDirectory(create: false)
+        let current = try settings?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
-        // A key shows the rename happened, even after an editor replaced the file, when it now holds
-        // the target value and held something else before the write. Older states compare the fallback.
-        let installed = try Self.evidence.contains { key in
-            let name = key.rawValue
-            let prior = before.map { $0[name] } ?? fallback?.applied[name]
-            return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
+        let staged = stagedName.flatMap { name in
+            settings?.identity(of: name) == identity ? Directory.Staged(name: name, identity: identity) : nil
         }
-        let reconciled: Record?
-        if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
-            reconciled = record
+        let installed: Bool
+        if staged != nil {
+            installed = false
+        } else if current?.fingerprint.identity == identity || stagedName != nil {
+            // Only the rename consumes the staged file: `use` removes it after putting the state back.
+            installed = true
         } else {
-            reconciled = fallback.map { Record(target: $0, previous: fallbackPrevious, stash: fallbackStash) }
+            // A key shows the rename happened, even after an editor replaced the file, when it now holds
+            // the target value and held something else before the write. Older states compare the fallback.
+            installed = try Self.evidence.contains { key in
+                let name = key.rawValue
+                let prior = before.map { $0[name] } ?? fallback?.applied[name]
+                return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
+            }
         }
-        if commitPending {
-            if let reconciled { try writeRecord(reconciled, in: directory) }
-            else { try clearRecord(directory) }
-        }
-        return reconciled
+        let reconciled = installed ? record : fallback.map { Record(target: $0, previous: fallbackPrevious, stash: fallbackStash) }
+        return Reconciled(record: reconciled, pending: true, leftover: staged)
+    }
+
+    /// The name `Directory.stage` gives a staged file, so it can only refer to a file in the settings directory.
+    private static func isStagedName(_ name: String) -> Bool {
+        name.utf8.allSatisfy { $0 < 0x80 } && name.range(
+            of: #"^\.host-activation-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\.tmp\z"#,
+            options: .regularExpression) != nil
     }
 
     /// Without anything stashed the record keeps the version 1 layout, which earlier releases read.
@@ -606,7 +661,8 @@ public struct PluginHostActivation {
     }
 
     private func clearRecord(_ directory: Directory) throws {
-        guard unlinkat(directory.fd, paths.pluginHostActivationFile.lastPathComponent, 0) == 0 else { throw Failure.io }
+        guard unlinkat(directory.fd, paths.pluginHostActivationFile.lastPathComponent, 0) == 0 || errno == ENOENT
+        else { throw Failure.io }
         try directory.sync()
     }
 
@@ -874,6 +930,12 @@ public struct PluginHostActivation {
         }
 
         func discard(_ temp: Staged) { unlinkat(fd, temp.name, 0) }
+
+        /// Without following a symbolic link.
+        func identity(of name: String) -> Identity? {
+            var info = stat()
+            return fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? Identity(info) : nil
+        }
 
         func publish(_ temp: Staged, as name: String, exclusively: Bool = false) throws {
             let result = exclusively
