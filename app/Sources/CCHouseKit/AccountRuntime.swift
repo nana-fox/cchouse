@@ -8,8 +8,8 @@ import Foundation
 /// One account: VM + in-process gateway + Xray upstream + guest control channel.
 ///
 /// Network invariant (`fixed_node` / `offline`): the guest's only NIC is the gateway; the gateway
-/// starts paused and is only pointed at the account's own upstream. Any failure → `pause()` and retry
-/// the same node. There is no code path that hands the guest any other route. `offline` never arms it.
+/// starts paused and is only pointed at the account's own upstream. Recoverable failures pause it
+/// and retry the same node. A failed reset flush keeps it paused until shutdown. `offline` never arms it.
 /// Only an explicit `host_direct` account boots with a VZNAT NIC instead (VMFactory), and upgrading it
 /// to `fixed_node` restarts the VM.
 /// What a host path change revokes, usable from any thread (#135). The main actor publishes whether a
@@ -45,9 +45,10 @@ final class HostRevocationHandle: @unchecked Sendable {
         gatewayArming = (vm, epoch, generation)
     }
 
-    func gatewayPaused(vm: UUID, epoch: UInt64) {
+    func gatewayPaused(vm: UUID, epoch: UInt64? = nil) {
         dispatchPrecondition(condition: .onQueue(gatewayQueue))
-        guard let arming = gatewayArming, arming.vm == vm, arming.epoch == epoch else { return }
+        guard let arming = gatewayArming, arming.vm == vm,
+              epoch.map({ arming.epoch == $0 }) ?? true else { return }
         netGate.revokeForwarding(ifCurrent: arming.generation)
     }
 
@@ -322,6 +323,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private let netGate: NetGate
     private var netGeneration: Int { netGate.current }
     private var pendingHostPath: NetworkChangeFilter.Signature?
+    private var gatewayFlushFailed = false
     private var recheckRequest: UUID?
     private var reconnectBackoff = ReconnectBackoff()
     private var stabilityCheck: Task<Void, Never>?
@@ -345,7 +347,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private(set) var pluginStoreUnavailable = false
     var pluginDeviceAttached: Bool { pluginShareRoot != nil }
     var pluginAdmissionClosed: Bool { admissionClosed }
-    var pluginNetworkPaused: Bool { pendingHostPath != nil || holdForUser || reconnectBackoff.attempts > 0 }
+    var pluginNetworkPaused: Bool { gatewayFlushFailed || pendingHostPath != nil || holdForUser || reconnectBackoff.attempts > 0 }
     lazy var plugins = AccountPlugins(runtime: self, gate: netGate)
     lazy var desktopApps = AccountDesktopApps(runtime: self)
     @Published var desktopAppProjection = DesktopAppProjection()
@@ -517,6 +519,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guestBuild = nil
         vmState = .starting
         pendingHostPath = nil
+        gatewayFlushFailed = false
         netGate.open()
         guiReady = false
         claude = nil
@@ -608,11 +611,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             }
             // fixed_node and offline: the paused gateway is the only NIC (offline simply never arms it).
             let instance = UUID()
-            let revocation = hostRevocation
-            let gw: Gateway? = mode == .hostDirect || desktopMaintenance ? nil : try Gateway(callbackQueue: gatewayQueue) { [weak self] state, epoch in
-                if state == .pausedDisconnected { revocation.gatewayPaused(vm: instance, epoch: epoch) }
-                DispatchQueue.main.async { [weak self] in self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
-            }
+            let gw: Gateway? = mode == .hostDirect || desktopMaintenance ? nil : try makeGateway(for: instance)
             let directory = paths.accountDir(id)
             let media = try? DesktopDiskIdentity(disk: paths.disk(id))
             var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
@@ -957,6 +956,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         liveProbe = nil
         clearRecheck()
         pendingHostPath = nil
+        gatewayFlushFailed = false
         arming.reset()
         cancelReconnectStability()
         bootText = nil
@@ -1057,6 +1057,31 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     // MARK: network (zero direct)
 
+    func makeGateway(for instance: UUID) throws -> Gateway {
+        let revocation = hostRevocation
+        return try Gateway(callbackQueue: gatewayQueue, onFlushFailure: { [weak self] in
+            revocation.gatewayPaused(vm: instance)
+            DispatchQueue.main.async { [weak self] in self?.recordGatewayFlushFailure(for: instance) }
+        }) { [weak self] state, epoch in
+            if state == .pausedDisconnected { revocation.gatewayPaused(vm: instance, epoch: epoch) }
+            DispatchQueue.main.async { [weak self] in self?.gatewayStateChanged(state, epoch: epoch, instance: instance) }
+        }
+    }
+
+    func recordGatewayFlushFailure(for instance: UUID?) {
+        // This failure belongs to the VM's sole NIC, even if its arming or host path changed.
+        guard let instance, instance == readyVM, vmState == .starting || vmState == .running,
+              !gatewayFlushFailed else { return }
+        gatewayFlushFailed = true
+        netGate.close()
+        bindingRetry = nil
+        upstream = nil
+        pauseNetwork(pauseGateway: false)
+        reconnecting = false
+        networkLog.record(.gatewayPaused)
+        lastError = Self.gatewayFlushFailure
+    }
+
     func gatewayStateChanged(_ state: Gateway.State, epoch: UInt64, instance: UUID) {
         guard instance == readyVM, netGate.acceptsTraffic, pendingHostPath == nil else { return }
         handle(arming.callback(state, epoch: epoch))
@@ -1095,6 +1120,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     static let gatewayProbeFailure = "经代理的连接检查未通过（超时或无响应，可能是代理延迟过高或已断开），已暂停联网并自动重试。"
+    static let gatewayFlushFailure = "网关未能向客机送达连接重置，已暂停联网。请关机后重新启动账号环境。"
 
     private func startReconnectStabilityCheck() {
         guard stabilityCheck == nil, reconnectBackoff.attempts > 0, let epoch = arming.armedEpoch else { return }
@@ -1142,9 +1168,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         cancelReconnectStability()
         netConnected = false
         clearRecheck()
-        guard pauseGateway, let gateway else { return }
+        guard pauseGateway, !gatewayFlushFailed, let gateway else { return }
         if waitForGateway {
-            gatewayQueue.sync { _ = gateway.pause() }
+            if gatewayQueue.sync(execute: { gateway.pause() }) == .flushFailed {
+                recordGatewayFlushFailure(for: readyVM)
+            }
         } else {
             gatewayQueue.async { _ = gateway.pause() }
         }
@@ -1174,9 +1202,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             guard let revoked = gate.advance(ifCurrent: gen) else { return }
             commands.async { [weak self] in
                 do { try gate.admit(revoked) } catch { return }
-                gw.pause()
+                let failure = gw.pause()
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.netGeneration == revoked else { return }
+                    guard let self else { return }
+                    if failure == .flushFailed {
+                        self.recordGatewayFlushFailure(for: vmID)
+                        return
+                    }
+                    guard self.netGeneration == revoked else { return }
                     self.networkLog.record(.xrayExited)
                     self.netConnected = false
                     self.scheduleReconnect(reason: "xray 退出（\(code)）")
@@ -1230,8 +1263,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                             // The superseding attempt owns the pause; this arm never entered setProxy.
                             return
                         } catch {
-                            gw.pause()
+                            let flushFailed = (error as? Gateway.Failure) == .flushFailed || gw.pause() == .flushFailed
                             DispatchQueue.main.async {
+                                if flushFailed {
+                                    self.recordGatewayFlushFailure(for: vmID)
+                                    return
+                                }
                                 guard self.netGeneration == gen else { return }
                                 self.networkLog.record(.connectSetProxyFailed)
                                 self.lastError = "\(error)"
@@ -1247,6 +1284,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private func scheduleReconnect(reason: String) {
         guard netGate.acceptsTraffic, hasLiveFixedNetwork, pendingHostPath == nil, !holdForUser else { return }
         pauseNetwork()
+        guard !gatewayFlushFailed else { return }
         reconnecting = true
         let delay = reconnectBackoff.failed()
         retryCount = reconnectBackoff.attempts
@@ -1272,6 +1310,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func networkRetrySecret(userInitiated: Bool) -> ProxySecret? {
+        guard !gatewayFlushFailed else { return nil }
         if let pendingHostPath {
             guard userInitiated else { return nil }
             guard pendingHostPath.satisfied else {
@@ -1404,7 +1443,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         pauseNetwork()
         upstream = nil
         reconnecting = false
-        if captureOriginal, let vmID = readyVM, vmState == .running, store.isFixedNodeLocked(id) {
+        if !gatewayFlushFailed, captureOriginal, let vmID = readyVM, vmState == .running, store.isFixedNodeLocked(id) {
             bindingRetry = (try? store.secrets.load(id)).map { (netGeneration, vmID, config, $0) }
         } else if bindingRetry?.generation == priorGeneration {
             bindingRetry?.generation = netGeneration
@@ -1414,6 +1453,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         try persistNodeBinding(secret: secret, node: node, probe: probe, owner: permit)
         guard vmState == .running || vmState == .starting else { return }
         if bootedMode == .offline { bootedMode = .fixedNode }
+        guard !gatewayFlushFailed else { return }
         netGate.open()
         resetReconnectBackoff()
         holdForUser = false

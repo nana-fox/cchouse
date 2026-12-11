@@ -29,7 +29,7 @@ public final class Gateway: @unchecked Sendable {
             switch self {
             case .invalid: return "gateway: invalid argument"
             case .io: return "gateway: I/O error"
-            case .flushFailed: return "gateway: guest reset flush failed (still paused)"
+            case .flushFailed: return "gateway: guest reset flush failed (paused until recreated)"
             case .stopped: return "gateway: stopped"
             case .code(let c): return "gateway: error \(c)"
             }
@@ -40,9 +40,14 @@ public final class Gateway: @unchecked Sendable {
     private final class Context {
         let queue: DispatchQueue
         let handler: (State, UInt64) -> Void
+        let onFlushFailure: (() -> Void)?
         private let lock = NSLock()
         private var _epoch: UInt64 = 0
-        init(queue: DispatchQueue, handler: @escaping (State, UInt64) -> Void) { self.queue = queue; self.handler = handler }
+        init(queue: DispatchQueue, handler: @escaping (State, UInt64) -> Void, onFlushFailure: (() -> Void)?) {
+            self.queue = queue
+            self.handler = handler
+            self.onFlushFailure = onFlushFailure
+        }
         var epoch: UInt64 { lock.withLock { _epoch } }
         func advance() -> UInt64 { lock.withLock { _epoch &+= 1; return _epoch } }
     }
@@ -57,16 +62,22 @@ public final class Gateway: @unchecked Sendable {
         try self.init(callbackQueue: callbackQueue, onStateEpoch: { s, _ in onState(s) })
     }
 
-    /// Same, with the arming epoch of each state change (see the type comment).
-    public init(callbackQueue: DispatchQueue = .main, onStateEpoch: @escaping (State, UInt64) -> Void) throws {
+    /// A flush failure is permanent for this handle, regardless of arming epoch. Callers without
+    /// a terminal failure handler still observe the gateway as paused.
+    public init(callbackQueue: DispatchQueue = .main, onFlushFailure: (() -> Void)? = nil,
+                onStateEpoch: @escaping (State, UInt64) -> Void) throws {
         var fds: [Int32] = [-1, -1]
         let rc = fds.withUnsafeMutableBufferPointer { cch_gateway_socketpair($0.baseAddress) }
         guard rc == Int32(CCH_GATEWAY_OK) else { throw Failure(rc) }
-        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateEpoch))
+        let ctx = Unmanaged.passRetained(Context(queue: callbackQueue, handler: onStateEpoch, onFlushFailure: onFlushFailure))
         var out: OpaquePointer?
         let callback: CchGatewayStateCallback = { state, raw in
             guard let raw else { return }
             let ctx = Unmanaged<Context>.fromOpaque(raw).takeUnretainedValue()
+            if state == Int32(CCH_GATEWAY_FLUSH_FAILED), let failed = ctx.onFlushFailure {
+                ctx.queue.async { failed() }
+                return
+            }
             let s = State(rawValue: state) ?? .pausedDisconnected
             let epoch = ctx.epoch // read on the Rust thread, at emission time
             ctx.queue.async { ctx.handler(s, epoch) }
@@ -95,7 +106,8 @@ public final class Gateway: @unchecked Sendable {
             // Revoke under a throw-away epoch so the resulting PAUSED callback is never mistaken for
             // this arming's probe failure; set_proxy then starts from paused and emits nothing itself.
             _ = context.takeUnretainedValue().advance()
-            _ = cch_gateway_pause(h)
+            let paused = cch_gateway_pause(h)
+            guard paused == Int32(CCH_GATEWAY_OK) else { throw Failure(paused) }
             let epoch = context.takeUnretainedValue().advance()
             let rc: Int32
             if let user, let pass {
