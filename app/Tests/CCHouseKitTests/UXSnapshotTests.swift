@@ -1123,11 +1123,11 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertTrue(lines[index].contains("keyEquivalent: \"\""), "扩展管理… has no shortcut")
             XCTAssertTrue(lines[index - 1].contains("\"偏好设置…\""), "扩展管理… sits right below 偏好设置…")
         }
-        XCTAssertTrue(appDelegate.contains("return model?.canOpenExtensions == true"))
+        XCTAssertTrue(appDelegate.contains("return model?.canPresentGlobalSheet == true"))
         let root = try source("UI/RootView.swift")
-        XCTAssertTrue(root.contains("case .extensions: model.showExtensions()"))
-        XCTAssertTrue(root.contains("case .preferences: model.sheet = .preferences"))
-        XCTAssertTrue(root.contains("case .extensions, .preferences: model.canOpenExtensions"))
+        XCTAssertTrue(root.contains("case .extensions: model.presentGlobalSheet(.extensions)"))
+        XCTAssertTrue(root.contains("case .preferences: model.presentGlobalSheet(.preferences)"))
+        XCTAssertTrue(root.contains("case .extensions, .preferences: model.canPresentGlobalSheet"))
         XCTAssertTrue(root.contains("item.action == .copyCommand ? rt.id.cliAttachCommand"))
         XCTAssertEqual(ExtensionsEntrySpec.title, "扩展管理…")
         let preferences = try source("UI/PreferencesSheet.swift")
@@ -1164,14 +1164,14 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(model.runtimes.isEmpty)
         XCTAssertTrue(model.canOpenExtensions)
         model.sheet = .preferences
-        model.showExtensions()
+        XCTAssertFalse(model.presentGlobalSheet(.extensions))
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.preferences.id)
         model.sheet = nil
         model.dialog = .error("示例错误")
-        model.showExtensions()
+        XCTAssertFalse(model.presentGlobalSheet(.extensions))
         XCTAssertNil(model.sheet)
         model.dialog = nil
-        model.showExtensions()
+        XCTAssertTrue(model.presentGlobalSheet(.extensions))
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.extensions.id)
         XCTAssertFalse(model.canOpenExtensions)
     }
