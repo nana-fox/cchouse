@@ -402,11 +402,17 @@ public enum ControlResponse {
             guard !accounts.isEmpty, accounts.count == names.count, accounts == Set(accounts).sorted() else { return nil }
             return accounts
         }
-        let kept = (obj["kept_keys"] as? [String]).flatMap { names -> [String]? in
-            guard Set(names).count == names.count, names.allSatisfy({ PluginHostActivation.Key(rawValue: $0) != nil }) else { return nil }
+        // Setting names are only checked for shape, so a later App can manage more settings.
+        func settingNames(_ field: String) -> [String]? {
+            guard let names = obj[field] as? [String], names.count <= 64, Set(names).count == names.count,
+                  names.allSatisfy({ $0.range(of: #"^[A-Za-z][A-Za-z0-9_]{0,63}\z"#, options: .regularExpression) != nil })
+            else { return nil }
             return names
         }
-        guard obj["pending_accounts"] == nil || pending != nil, obj["kept_keys"] == nil || kept != nil else { return nil }
+        let kept = settingNames("kept_keys")
+        let stashed = settingNames("stashed_keys")
+        guard obj["pending_accounts"] == nil || pending != nil, obj["kept_keys"] == nil || kept != nil,
+              obj["stashed_keys"] == nil || stashed != nil else { return nil }
         return Parsed(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String, code: obj["code"] as? String,
                       state: (obj["state"] as? String).flatMap(AccountPhase.init(rawValue:)),
                       accounts: accounts, account: obj["account"] as? String, displayName: obj["display_name"] as? String,
@@ -423,6 +429,6 @@ public enum ControlResponse {
                       listening: obj["listening"] as? Bool, version: obj["version"] as? String,
                       sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String],
                       pendingAccounts: pending, waitingForVM: obj["waiting_for_vm"].flatMap { SendableJSON($0).bool },
-                      keptHostKeys: kept, stashedHostKeys: obj["stashed_keys"] as? [String], replacedLoopback: obj["replaced_loopback"] as? String)
+                      keptHostKeys: kept, stashedHostKeys: stashed, replacedLoopback: obj["replaced_loopback"] as? String)
     }
 }

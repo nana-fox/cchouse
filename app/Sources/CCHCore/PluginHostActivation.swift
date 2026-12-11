@@ -35,8 +35,55 @@ public struct PluginHostActivation {
         }
     }
 
+    /// Claude Code settings that pick a model, a `/model` picker row or a route for the previous
+    /// endpoint. `use` stashes every one that is present and `unuse` puts each back (plugin.md §8.4).
     public enum StashKey {
-        public static func isEnvName(_ name: String) -> Bool { false }
+        case env(String), setting(String)
+
+        static let envNames: Set<String> = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+                                            "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL",
+                                            "CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+        /// Top-level settings, in the order they are reported.
+        static let settingNames = ["model", "modelPicker", "modelOverrides", "fallbackModel", "advisorModel"]
+
+        /// Also every `ANTHROPIC_DEFAULT_<TIER>_MODEL` and `ANTHROPIC_CUSTOM_MODEL_OPTION`, each with its
+        /// `_NAME`, `_DESCRIPTION` and `_SUPPORTED_CAPABILITIES` variables, so later tiers are included.
+        public static func isEnvName(_ name: String) -> Bool {
+            if envNames.contains(name) { return true }
+            let stem = ["_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"].first(where: name.hasSuffix)
+                .map { name.dropLast($0.count) } ?? Substring(name)
+            if stem == "ANTHROPIC_CUSTOM_MODEL_OPTION" { return true }
+            let prefix = "ANTHROPIC_DEFAULT_", suffix = "_MODEL"
+            guard stem.hasPrefix(prefix), stem.hasSuffix(suffix), stem.count > prefix.count + suffix.count else { return false }
+            return stem.dropFirst(prefix.count).dropLast(suffix.count).allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+        }
+
+        /// The name shown to the user. Env variables and top-level settings never share one.
+        public var name: String {
+            switch self {
+            case .env(let name), .setting(let name): return name
+            }
+        }
+
+        /// The managed settings present, env names sorted before top-level settings.
+        static func present(in document: [String: Any], env: [String: Any]) -> [StashKey] {
+            env.keys.filter(isEnvName).sorted().map(StashKey.env) + settingNames.filter { document[$0] != nil }.map(StashKey.setting)
+        }
+
+        func value(in document: [String: Any], env: [String: Any]) -> Any? {
+            switch self {
+            case .env(let name): return env[name]
+            case .setting(let name): return document[name]
+            }
+        }
+
+        /// A nil `value` removes the setting.
+        func set(_ value: Any?, in document: inout [String: Any], env: inout [String: Any]) {
+            switch self {
+            case .env(let name): env[name] = value
+            case .setting(let name): document[name] = value
+            }
+        }
     }
 
     public struct Restoration {
@@ -160,9 +207,17 @@ public struct PluginHostActivation {
                 let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
                 var replaced: String?
                 let previous: [String: Any]
+                // Model settings that only fit the previous endpoint. Present ones are stashed and removed.
+                let present = StashKey.present(in: document, env: env)
+                var stash: Stash
+                let stashing: [StashKey]
                 if let old, ownActive {
                     if confirmed != nil { throw Failure.changed }
                     previous = old.previous
+                    // A setting written during the activation is stashed as well. One already stashed
+                    // keeps its original; the new value stays in place and unuse reports it.
+                    stash = old.stash
+                    stashing = present.filter { old.stash[$0] == nil }
                 } else {
                     if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix),
                        try !Self.holds(.authToken, in: env, of: old) {
@@ -172,7 +227,7 @@ public struct PluginHostActivation {
                     if try !Self.holds(.baseURL, in: env, of: old),
                        let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
                         guard let expected, expected == Self.anyLoopback || expected == current else {
-                            throw Failure.loopbackInUse(current, stashKeys: Self.modelKeys(env))
+                            throw Failure.loopbackInUse(current, stashKeys: present.map(\.name))
                         }
                         replaced = current
                     } else if confirmed != nil {
@@ -188,10 +243,22 @@ public struct PluginHostActivation {
                         }
                     }
                     previous = snapshot
+                    // Like the API key, a stashed setting that is still absent keeps its original.
+                    stash = Stash()
+                    if let old {
+                        for key in old.stash.keys where key.value(in: document, env: env) == nil {
+                            stash[key] = old.stash[key]
+                        }
+                    }
+                    stashing = present
                 }
                 let before = try Dictionary(uniqueKeysWithValues: Self.evidence.map { key in
                     (key.rawValue, try Self.digestValue(env[key.rawValue]))
                 })
+                for key in stashing {
+                    stash[key] = key.value(in: document, env: env)
+                    key.set(nil, in: &document, env: &env)
+                }
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
                 env.removeValue(forKey: Key.apiKey.rawValue)
@@ -199,7 +266,7 @@ public struct PluginHostActivation {
                 let applied = try Dictionary(uniqueKeysWithValues: Key.allCases.map { key in
                     (key.rawValue, try Self.digestValue(env[key.rawValue]))
                 })
-                let record = Record(target: Target(reference: reference, applied: applied), previous: previous)
+                let record = Record(target: Target(reference: reference, applied: applied), previous: previous, stash: stash)
                 let data = try Self.encodeSettings(document)
                 let temp = try settings.stage(data, mode: (current?.mode ?? 0o600) & ~0o077)
                 defer { settings.discard(temp) }
@@ -223,7 +290,7 @@ public struct PluginHostActivation {
                     throw error
                 }
                 try writeRecord(record, in: state)
-                return Activation(replacedLoopback: replaced, stashedKeys: [])
+                return Activation(replacedLoopback: replaced, stashedKeys: stashing.map(\.name))
             }
             throw Failure.changed
         }
@@ -278,7 +345,18 @@ public struct PluginHostActivation {
                     kept.append(name)
                 }
             }
-            if changed { document["env"] = env }
+            // A stashed setting was applied by removing it, so only an absent one is put back.
+            for key in record.stash.keys {
+                let original = record.stash[key]
+                let currentValue = key.value(in: document, env: env)
+                if currentValue == nil {
+                    key.set(original, in: &document, env: &env)
+                    changed = true
+                } else if try Self.digestValue(currentValue) != Self.digestValue(original) {
+                    kept.append(key.name)
+                }
+            }
+            if changed, document["env"] != nil || !env.isEmpty { document["env"] = env }
             let temp = try changed ? settings.stage(Self.encodeSettings(document), mode: current.mode & ~0o077) : nil
             defer { if let temp { settings.discard(temp) } }
             try beforeCompare()
@@ -326,13 +404,43 @@ public struct PluginHostActivation {
         }
     }
 
+    /// Original values of the model settings a `use` removed, as the JSON it read. A setting that
+    /// was absent is not listed: restoring it means leaving it absent.
+    private struct Stash {
+        private var env: [String: Any] = [:]
+        private var settings: [String: Any] = [:]
+
+        var isEmpty: Bool { env.isEmpty && settings.isEmpty }
+        var keys: [StashKey] { StashKey.present(in: settings, env: env) }
+        var fields: [String: Any] { ["env": env, "settings": settings] }
+
+        subscript(key: StashKey) -> Any? {
+            get { key.value(in: settings, env: env) }
+            set { key.set(newValue, in: &settings, env: &env) }
+        }
+
+        init() {}
+
+        init(_ raw: Any?) throws {
+            guard let fields = raw as? [String: Any], Set(fields.keys) == ["env", "settings"],
+                  let env = fields["env"] as? [String: Any], env.keys.allSatisfy(StashKey.isEnvName),
+                  let settings = fields["settings"] as? [String: Any],
+                  settings.keys.allSatisfy(StashKey.settingNames.contains) else { throw Failure.invalidState }
+            self.env = env
+            self.settings = settings
+        }
+    }
+
     private struct Record {
         let target: Target
         let previous: [String: Any]
+        let stash: Stash
     }
 
     /// `fallback` is the whole earlier record: a switch can take a new `previous` snapshot, and the
     /// earlier target must keep its own. Older files without `fallback_previous` share the top-level one.
+    /// `fallback_stash` is always written with version 2: sharing the top-level stash would restore
+    /// settings that an interrupted first stash never removed.
     /// `before` holds digests of what the settings contained just before the write. `previous` can
     /// differ from that, because keys that still held the earlier applied value inherit its original.
     private struct Pending {
@@ -340,10 +448,11 @@ public struct PluginHostActivation {
         let fallback: Record?
         let before: [String: String]
 
-        var fields: [String: Any] {
+        func fields(stashed: Bool) -> [String: Any] {
             var fields: [String: Any] = ["device": file.device, "inode": file.inode, "before": before]
             fields["fallback"] = fallback?.target.fields
             fields["fallback_previous"] = fallback.map { PluginHostActivation.encodePrevious($0.previous) }
+            if stashed { fields["fallback_stash"] = fallback?.stash.fields }
             return fields
         }
     }
@@ -357,17 +466,27 @@ public struct PluginHostActivation {
         } catch { throw Failure.invalidState }
         guard let file else { return nil }
         guard let fields = try? Self.object(file.data),
-              fields["version"].flatMap({ SendableJSON($0).uint64 }) == 1,
+              let version = fields["version"].flatMap({ SendableJSON($0).uint64 }), version == 1 || version == 2,
               fields["settings_path"] as? String == settingsURL.path else { throw Failure.invalidState }
+        // Version 1 predates stashing. A stash in it is refused rather than dropped.
+        func stash(_ raw: Any?) throws -> Stash {
+            guard version == 2 else {
+                if raw != nil { throw Failure.invalidState }
+                return Stash()
+            }
+            return try Stash(raw)
+        }
         let target = try Target(fields)
         let previous = try Self.decodePrevious(fields["previous"])
-        let record = Record(target: target, previous: previous)
+        let record = Record(target: target, previous: previous, stash: try stash(fields["stash"]))
         guard let raw = fields["pending"] else { return record }
         guard let fields = raw as? [String: Any], let device = fields["device"] as? Int32,
               let inode = fields["inode"] as? UInt64,
-              fields["fallback_previous"] == nil || fields["fallback"] != nil else { throw Failure.invalidState }
+              fields["fallback_previous"] == nil || fields["fallback"] != nil,
+              fields["fallback_stash"] == nil || fields["fallback"] != nil else { throw Failure.invalidState }
         let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
         let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
+        let fallbackStash = try fallback.map { _ in try stash(fields["fallback_stash"]) } ?? Stash()
         let before = try fields["before"].map { raw -> [String: String] in
             guard let before = raw as? [String: String], Set(before.keys) == Set(Self.evidence.map(\.rawValue)),
                   Self.validDigests(before) else { throw Failure.invalidState }
@@ -387,7 +506,7 @@ public struct PluginHostActivation {
             return record
         }
         if let fallback {
-            let prior = Record(target: fallback, previous: fallbackPrevious)
+            let prior = Record(target: fallback, previous: fallbackPrevious, stash: fallbackStash)
             try writeRecord(prior, in: directory)
             return prior
         }
@@ -395,12 +514,15 @@ public struct PluginHostActivation {
         return nil
     }
 
+    /// Without anything stashed the record keeps the version 1 layout, which earlier releases read.
     private func writeRecord(_ record: Record, in directory: Directory, pending: Pending? = nil) throws {
+        let stashed = !record.stash.isEmpty || pending?.fallback?.stash.isEmpty == false
         var fields = record.target.fields
-        fields["version"] = 1
+        fields["version"] = stashed ? 2 : 1
         fields["settings_path"] = settingsURL.path
         fields["previous"] = Self.encodePrevious(record.previous)
-        fields["pending"] = pending?.fields
+        if stashed { fields["stash"] = record.stash.fields }
+        fields["pending"] = pending?.fields(stashed: stashed)
         let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
         guard data.count <= Self.stateLimit else { throw Failure.invalidState }
         let temp = try directory.stage(data, mode: 0o600)
@@ -551,13 +673,6 @@ public struct PluginHostActivation {
         guard ["127.0.0.1", "::1", "localhost"].contains(host) else { return nil }
         let shown = host == "::1" ? "[::1]" : host
         return "\(scheme)://\(shown)" + (address.port.map { ":\($0)" } ?? "")
-    }
-
-    private static func modelKeys(_ env: [String: Any]) -> [String] {
-        env.keys.filter { key in
-            key == "ANTHROPIC_SMALL_FAST_MODEL"
-                || (key.hasPrefix("ANTHROPIC_DEFAULT_") && key.hasSuffix("_MODEL") && key.count > 24)
-        }.sorted()
     }
 
     private static func requireCompatible(_ document: [String: Any], env: [String: Any]) throws {

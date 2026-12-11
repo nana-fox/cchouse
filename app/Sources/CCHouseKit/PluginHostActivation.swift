@@ -30,8 +30,11 @@ enum HostPluginActivation {
             }
         }
 
+        /// Names only, never values. `limit` shortens the list for the alert; the CLI names every setting.
         static func stashNotice(_ keys: [String], limit: Int? = nil) -> String {
-            "以下设置仍会生效：\(keys.joined(separator: "、"))"
+            let shown = limit.map { Array(keys.prefix($0)) } ?? keys
+            let more = shown.count < keys.count ? " 等 \(keys.count) 项" : ""
+            return "同时暂存，停止使用时还原：" + shown.joined(separator: "、") + more
         }
     }
 

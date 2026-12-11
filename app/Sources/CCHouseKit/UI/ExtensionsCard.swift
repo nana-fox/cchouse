@@ -361,9 +361,9 @@ private struct ExtensionRow: View {
 }
 
 extension ExtensionsCard {
-    /// The row text after「使用」succeeds and how long it stays.
+    /// The row text after「使用」succeeds and how long it stays. Stashed settings get a longer notice.
     static func useFeedback(stashedKeys: [String]) -> (message: String, seconds: Double) {
-        ("已设为本机 Claude Code 使用", 1.5)
+        stashedKeys.isEmpty ? ("已设为本机 Claude Code 使用", 1.5) : ("已设为本机使用，暂存 \(stashedKeys.count) 项模型设置", 3)
     }
 
     /// A local address in the host settings asks to back it up and switch. Settings cchouse cannot
@@ -393,7 +393,7 @@ extension ExtensionsCard {
                 title = "替换本机 Claude Code 的连接地址？"
                 replacingLoopback = current
                 var effect = "备份并切换后，新开的 Claude Code 会话改用「\(name)」；停止使用时自动还原原设置。"
-                if !stashKeys.isEmpty { effect += "\n" + HostPluginActivation.UseFailure.stashNotice(stashKeys) }
+                if !stashKeys.isEmpty { effect += "\n" + HostPluginActivation.UseFailure.stashNotice(stashKeys, limit: 5) }
                 message = """
                 ~/.claude/settings.json 已设置本机地址：
                 \(base)=\(current)
