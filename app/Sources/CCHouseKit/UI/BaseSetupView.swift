@@ -1,3 +1,4 @@
+import AppKit
 import CCHCore
 import SwiftUI
 
@@ -59,18 +60,22 @@ struct BaseSetupView: View {
         }
     }
 
+    @ViewBuilder private var appBrandIcon: some View {
+        let icon = Bundle.main.image(forResource: "AppIcon") ?? NSApp?.applicationIconImage
+        if let icon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 30, height: 30)
+                .accessibilityHidden(true)
+        }
+    }
+
     @ViewBuilder private var pageSetupHeader: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(LinearGradient(colors: [Color(hex: 0x2B8FFF), Color(hex: 0x0066D6)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: "house.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 26, height: 26)
+                appBrandIcon
 
                 Text(title)
                     .font(.system(size: 16, weight: .semibold))
