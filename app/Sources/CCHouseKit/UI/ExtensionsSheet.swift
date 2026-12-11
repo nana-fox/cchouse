@@ -339,7 +339,8 @@ struct ExtensionsSheet: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
             ForEach(spec.rows, id: \.id) { row in
                 CCGroupDivider()
-                ExtensionsSheetRow(row: row, showsPluginIcon: !application, install: {
+                let artifact = application ? nil : model.store.pluginLibrary?.plugins.first { $0.id == row.id }
+                ExtensionsSheetRow(row: row, artifact: artifact, install: {
                     if application { applications.install() } else { catalog.install(row.id) }
                 }, remove: { confirmation = .remove(row, application: application) }, update: {
                     if catalog.isRunning(row.id) { confirmation = .update(row) }
@@ -353,17 +354,15 @@ struct ExtensionsSheet: View {
 private struct ExtensionsSheetRow: View {
     @EnvironmentObject private var model: AppModel
     var row: ExtensionsSheetSpec.Row
-    var showsPluginIcon: Bool
+    var artifact: PluginLibrary.Entry?
     var install: () -> Void
     var remove: () -> Void
     var update: () -> Void
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            if showsPluginIcon {
-                PluginIconView(name: row.name, artifact: model.store.pluginLibrary?.plugins.first { $0.id == row.id },
-                               paths: model.store.paths, size: 24)
-            }
+            PluginIconView(name: row.name, artifact: artifact,
+                           paths: model.store.paths, size: 24)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(row.name)
