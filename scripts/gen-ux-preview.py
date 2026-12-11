@@ -165,7 +165,7 @@ SHOTS = [
     {"shot": "preferences-update-rate-limited", "label": "偏好设置 · 检查更新受限", "group": "已有账号",
      "check": ["副标题显示大致等待时长", "按钮为发布页"]},
     {"shot": "preferences-cli-hint", "label": "偏好设置 · cch 路径提示", "group": "已有账号",
-     "check": ["路径以 ~/ 显示", "复制 / 管理员安装为蓝字链接"]},
+     "check": ["路径以 ~/ 显示", "复制 / 管理员安装为蓝字链接", "复制成功后按钮短暂显示「已复制」"]},
     {"shot": "preferences-appearance-custom", "label": "偏好设置 · 外观与自定义终端配色", "group": "已有账号",
      "check": ["外观：跟随系统 / 浅色 / 深色，文字不截断", "终端配色为菜单，选「自定义」后出现背景、文字两个取色器", "高度 ≤ 700pt"]},
     {"shot": "preferences-appearance-custom-dark", "label": "偏好设置 · 外观（深色）", "group": "已有账号",

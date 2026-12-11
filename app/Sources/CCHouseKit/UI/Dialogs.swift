@@ -86,7 +86,7 @@ struct DialogsModifier: ViewModifier {
         case .activeTerminal(let rt, let action)?: return Self.confirmationTitle(action.rawValue, rt.config.displayName)
         case .reset(let rt)?: return Self.confirmationTitle("重置", rt.config.displayName)
         case .delete(let rt)?: return Self.confirmationTitle("删除", rt.config.displayName)
-        case .folderWarning?: return Self.confirmationTitle("共享", "敏感目录")
+        case .folderWarning?: return "共享敏感目录？"
         case .error?: return Self.errorTitle
         case .recoveryError?: return "需要恢复账号"
         case .desktopOpen(let prompt)?: return prompt.title

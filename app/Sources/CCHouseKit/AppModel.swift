@@ -1105,7 +1105,7 @@ final class AppModel: ObservableObject {
             return false
         }
         guard rt.terminal.changeDirectory(projectGuestPath(folder, in: rt)) else {
-            showToast("无法进入「\(name)」，终端仍在原目录")
+            dialog = .error("无法进入「\(name)」，终端仍在原目录")
             return false
         }
         return true
@@ -1634,7 +1634,7 @@ final class AppModel: ObservableObject {
         rt.guest.send(.pasteText(text)) { [weak self] r in
             guard let self, self.selected === rt, self.visibleTab == .browser || self.visibleTab == .application,
                   rt.lifecycleRefusal == nil else { return }
-            if case .failure(let e) = r { self.showToast("输入失败：\(e)") }
+            if case .failure(let e) = r { self.dialog = .error("输入失败：\(e)") }
             if let v = rt.vmView { v.window?.makeFirstResponder(v) }
         }
     }

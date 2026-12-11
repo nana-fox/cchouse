@@ -155,7 +155,9 @@ final class TerminalFolderMenuTests: XCTestCase {
         _ = pty.frames(1) // open
 
         XCTAssertFalse(model.openTerminalProject(odd, in: rt))
-        XCTAssertEqual(model.toast?.message, "无法进入「odd」，终端仍在原目录")
+        guard case .error(let message)? = model.dialog else { return XCTFail("Expected a persistent directory error") }
+        XCTAssertEqual(message, "无法进入「odd」，终端仍在原目录")
+        XCTAssertNil(model.toast)
         for path in ["/home/claude/share/a\rb", "/home/claude/share/a\u{0}b"] {
             XCTAssertFalse(rt.terminal.changeDirectory(path))
         }

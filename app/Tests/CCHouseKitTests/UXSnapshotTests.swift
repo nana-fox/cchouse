@@ -545,6 +545,19 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testIMEBarSendFailureShowsAnErrorDialog() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        model.tab = .browser
+        model.imeVisible = true
+        model.sendIME("输入示例")
+
+        guard case .error(let message)? = model.dialog else { return XCTFail("Expected a persistent input error") }
+        XCTAssertEqual(message, "输入失败：账号环境尚未就绪")
+        XCTAssertFalse(model.imeVisible)
+        XCTAssertNil(model.toast)
+    }
+
     func testPowerActionsWaitForConfirmationWithAnActiveTerminal() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.offline))
         defer { dispose(model, root) }
