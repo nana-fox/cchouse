@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Capture clean 2240x1460 showcase PNGs (docs/screenshots/{overview,terminal}.png) from the real
+# Capture 2240px-wide showcase PNGs (docs/screenshots/{overview,terminal}.png) from the real
 # cchouse-dev.app window inside an isolated synthetic preview home (zero real accounts or secrets).
-# Usage: bash scripts/capture-showcase.sh [--no-build]
+# Usage: bash scripts/capture-showcase.sh [--no-build] [--overview-only]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NO_BUILD=0
+OVERVIEW_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --no-build) NO_BUILD=1 ;;
-    -h|--help) echo "usage: capture-showcase.sh [--no-build]"; exit 0 ;;
+    --overview-only) OVERVIEW_ONLY=1 ;;
+    -h|--help) echo "usage: capture-showcase.sh [--no-build] [--overview-only]"; exit 0 ;;
     *) echo "capture-showcase: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -261,18 +263,20 @@ capture_and_frame() {
     exit 1
   }
 
-  swift - "$LAUNCHED_PID" "$raw_png" "$out_file" <<'SWIFT'
+  swift - "$LAUNCHED_PID" "$raw_png" "$out_file" "$tab" <<'SWIFT'
+import ApplicationServices
 import Cocoa
 import CoreGraphics
 import Quartz
 
-guard CommandLine.arguments.count >= 4, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
+guard CommandLine.arguments.count == 5, let pid = Int32(CommandLine.arguments[1]) else { exit(1) }
 let rawPath = CommandLine.arguments[2]
 let outPath = CommandLine.arguments[3]
+let overview = CommandLine.arguments[4] == "overview"
 
 NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
 
-func findMainWindow() -> Int? {
+func findMainWindow() -> (id: Int, size: CGSize)? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     for w in list {
         guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
@@ -281,28 +285,55 @@ func findMainWindow() -> Int? {
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
         let width = (b["Width"] as? Double) ?? 0
         let height = (b["Height"] as? Double) ?? 0
-        if width > 800, height > 500 { return wid }
+        if width > 800, height > 500 { return (wid, CGSize(width: width, height: height)) }
     }
     return nil
 }
 
-var wid: Int?
+var window: (id: Int, size: CGSize)?
 for _ in 0..<25 {
     Thread.sleep(forTimeInterval: 0.2)
     if let candidate = findMainWindow() {
         Thread.sleep(forTimeInterval: 0.35)
-        wid = findMainWindow() ?? candidate
+        window = findMainWindow() ?? candidate
         break
     }
 }
-guard let winId = wid else {
+guard let window else {
     fputs("capture-showcase: main window not found\n", stderr)
     exit(1)
 }
 
+if overview {
+    guard AXIsProcessTrusted() else {
+        fputs("capture-showcase: Accessibility access is required to resize the preview window\n", stderr)
+        exit(1)
+    }
+    let app = AXUIElementCreateApplication(pid)
+    var mainWindow: CFTypeRef?
+    var size = CGSize(width: window.size.width, height: 640)
+    guard AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &mainWindow) == .success,
+          let mainWindow, CFGetTypeID(mainWindow) == AXUIElementGetTypeID(),
+          let axSize = AXValueCreate(.cgSize, &size),
+          AXUIElementSetAttributeValue(mainWindow as! AXUIElement, kAXSizeAttribute as CFString, axSize) == .success else {
+        fputs("capture-showcase: could not resize the overview window\n", stderr)
+        exit(1)
+    }
+    Thread.sleep(forTimeInterval: 0.35)
+    let updated = findMainWindow()
+    // The native toolbar can raise the minimum frame height a little above the requested size.
+    guard let resized = updated, resized.id == window.id, resized.size.width == size.width,
+          abs(resized.size.height - size.height) <= 16 else {
+        let actualSize = updated.map { String(describing: $0.size) } ?? "no window"
+        fputs("capture-showcase: overview resize to \(size) returned \(actualSize)\n", stderr)
+        exit(1)
+    }
+    print("capture-showcase: overview window \(Int(resized.size.width))×\(Int(resized.size.height))pt")
+}
+
 let p = Process()
 p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-p.arguments = ["-x", "-o", "-l", "\(winId)", rawPath]
+p.arguments = ["-x", "-o", "-l", "\(window.id)", rawPath]
 try p.run()
 p.waitUntilExit()
 guard p.terminationStatus == 0,
@@ -312,9 +343,9 @@ guard p.terminationStatus == 0,
     exit(1)
 }
 
-// Frame exact 2240x1460 light studio backdrop matching website/README container.
+// Keep the studio margins around each window's aspect ratio.
 let canvasW = 2240
-let canvasH = 1460
+let canvasH = overview ? 1280 : 1460
 let padX = 96.0
 let padY = 82.0
 let maxW = Double(canvasW) - padX * 2.0
@@ -367,7 +398,11 @@ try pngData.write(to: URL(fileURLWithPath: outPath))
 SWIFT
 }
 
-capture_and_frame overview "$ROOT/docs/screenshots/overview.png"
-capture_and_frame terminal "$ROOT/docs/screenshots/terminal.png"
-sips -g pixelWidth -g pixelHeight "$ROOT/docs/screenshots/overview.png" "$ROOT/docs/screenshots/terminal.png"
-ls -lh "$ROOT/docs/screenshots/overview.png" "$ROOT/docs/screenshots/terminal.png"
+shots=("$ROOT/docs/screenshots/overview.png")
+capture_and_frame overview "${shots[0]}"
+if [ "$OVERVIEW_ONLY" -eq 0 ]; then
+  shots+=("$ROOT/docs/screenshots/terminal.png")
+  capture_and_frame terminal "${shots[1]}"
+fi
+sips -g pixelWidth -g pixelHeight "${shots[@]}"
+ls -lh "${shots[@]}"

@@ -1450,6 +1450,63 @@ final class UXSnapshotTests: XCTestCase {
     private static let usageFixture = MaintenanceCenter.DiskReport(
         base: 2_400_000_000, downloads: 718_000_000, accounts: [(name: "示例账号", bytes: 1_200_000_000)])
 
+    func testOverviewShortCardActionsFollowColumnLayout() throws {
+        let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        let valueSelector = NSSelectorFromString("accessibilityValue")
+        _ = NSApplication.shared.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+
+        func actionOffset(account: AccountConfig, width: CGFloat, status: String, action: String) throws -> CGFloat {
+            let (model, root) = try makeModel(readyBase: true, account: account)
+            defer { dispose(model, root) }
+            let overview = OverviewView(rt: try XCTUnwrap(model.selected))
+            let view = host(overview, model: model)
+            let bounds = CGRect(x: 0, y: 0, width: width, height: 600)
+            let window = NSWindow(contentRect: bounds.offsetBy(dx: -10_000, dy: -10_000),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            defer { window.contentView = nil; window.close() }
+            view.frame = bounds
+            settle(view, seconds: 0.3)
+
+            var statusFrame: CGRect?
+            var actionFrame: CGRect?
+            func visit(_ node: AnyObject, depth: Int) {
+                guard depth < 40 else { return }
+                let label = node.accessibilityLabel?() ?? node.accessibilityTitle?()
+                if node.accessibilityRole?() == .button, label == action {
+                    actionFrame = node.accessibilityFrame?()
+                }
+                if node.accessibilityRole?() == .staticText {
+                    let value = (node as? NSObject)?.perform(valueSelector)?.takeUnretainedValue() as? String
+                    if value == status || label == status { statusFrame = node.accessibilityFrame?() }
+                }
+                for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+            }
+            visit(view, depth: 0)
+            let button = try XCTUnwrap(actionFrame, action)
+            let text = try XCTUnwrap(statusFrame, status)
+            XCTAssertGreaterThan(button.midX, text.midX, action)
+            return text.midY - button.midY
+        }
+
+        var fixed = fixtureAccount(.fixedNode)
+        fixed.proxy = .init(mode: "single", proto: "socks5", endpointLabel: "192.0.2.10:1080",
+                            keychainRef: AccountConfig.keychainRef(for: fixed.id))
+        fixed.lastProbe = BackupUXFixture.probe
+        for (account, status, action) in [
+            (fixed, "已关机", "登录"),
+            (fixtureAccount(.offline), "未联网", "绑定代理"),
+            (fixtureAccount(.hostDirect), "本机网络", "绑定代理"),
+        ] {
+            let wide = try actionOffset(account: account, width: 760, status: status, action: action)
+            let narrow = try actionOffset(account: account, width: 759, status: status, action: action)
+            XCTAssertGreaterThan(wide, 12, "\(status): the action sits below the text in two columns")
+            XCTAssertLessThan(narrow, 4, "\(status): the action stays in the heading or text row in one column")
+        }
+    }
+
     /// 概览 for a bound fixed node, its browser-only Claude session (with the account guestd read offline, #169),
     /// and one still waiting for its node (Issue #150 O1, #161).
     func testRenderOverviewShots() throws {
@@ -1459,11 +1516,11 @@ final class UXSnapshotTests: XCTestCase {
         fixed.lastProbe = BackupUXFixture.probe
         let (model, root) = try makeModel(readyBase: true, account: fixed)
         defer { dispose(model, root) }
-        try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: Self.pageCanvas)
+        let wide = CGSize(width: 900, height: 600)
+        try shot("overview-fixed", OverviewView(rt: try XCTUnwrap(model.selected)), model: model, canvas: wide)
         // Issues #161 / #169: Claude Code logged out while the account's browser holds a claude.ai session, in the
         // wide 2+1 layout so the browser card is shown at equal height beside the node card.
         let browser = ClaudeStatus(loggedIn: false, browserLoggedIn: true, browserEmail: "alice@example.invalid", browserPlan: "Max")
-        let wide = CGSize(width: 900, height: 600)
         XCTAssertGreaterThanOrEqual(wide.width, OverviewView.twoColumnMinWidth)
         try shot("overview-browser-session",
                  OverviewView(rt: try XCTUnwrap(model.selected), claudePreview: .init(vmState: .running, status: browser)),
