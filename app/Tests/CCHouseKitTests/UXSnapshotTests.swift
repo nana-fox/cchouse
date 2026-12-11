@@ -360,9 +360,10 @@ final class UXSnapshotTests: XCTestCase {
                      "SHA-256（可选）", "恢复默认", "NodeField("] {
             XCTAssertFalse(src.contains(gone), gone)
         }
-        for removed in ["其他来源", "从文件导入…", "需要更新运行环境"] {
+        for removed in ["其他来源", "从文件导入…", "需要更新运行环境", "house.fill"] {
             XCTAssertFalse(src.contains(removed), removed)
         }
+        XCTAssertTrue(src.contains("applicationIconImage"))
         XCTAssertTrue(src.contains("清除未完成的下载"))
     }
 
