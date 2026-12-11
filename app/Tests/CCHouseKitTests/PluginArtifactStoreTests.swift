@@ -431,11 +431,15 @@ final class PluginArtifactStoreTests: XCTestCase {
         let applied = try Data(contentsOf: settingsURL)
         let stateURL = paths.pluginHostActivationFile
         let state = try Data(contentsOf: stateURL)
-        let edited = Data(#"{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid/edited"}}"#.utf8)
+        var partial = try XCTUnwrap(JSONSerialization.jsonObject(with: applied) as? [String: Any])
+        var env = try XCTUnwrap(partial["env"] as? [String: Any])
+        env[PluginHostActivation.Key.baseURL.rawValue] = "https://example.invalid/edited"
+        partial["env"] = env
+        let edited = try JSONSerialization.data(withJSONObject: partial)
         var record = try XCTUnwrap(JSONSerialization.jsonObject(with: state) as? [String: Any])
         record["token_version"] = 2
         let mismatched = try JSONSerialization.data(withJSONObject: record)
-        for (hostBytes, stateBytes) in [(edited, state), (applied, mismatched)] {
+        for (hostBytes, stateBytes) in [(edited, state), (Data("{".utf8), state), (applied, mismatched)] {
             try FileOps.writeAtomically(hostBytes, to: settingsURL, mode: 0o600)
             try FileOps.writeAtomically(stateBytes, to: stateURL, mode: 0o600)
             do {
@@ -458,6 +462,17 @@ final class PluginArtifactStoreTests: XCTestCase {
         XCTAssertEqual(PluginRowSpec.disconnectionFeedback(retried.hostRestore), "已断开接入，原设置已恢复")
         XCTAssertEqual(try settings(), original as NSDictionary)
 
+        for external: Data? in [Data(#"{"env":{},"editor":true}"#.utf8), nil] {
+            _ = try manager.use(entry.id, selection: selection)
+            if let external { try FileOps.writeAtomically(external, to: settingsURL, mode: 0o600) }
+            else { try FileManager.default.removeItem(at: settingsURL) }
+            let detached = try await manager.disable(entry.id, selection: selection)
+            XCTAssertEqual(PluginRowSpec.disconnectionFeedback(detached.hostRestore), "已断开接入，保留手动修改")
+            XCTAssertEqual(try? Data(contentsOf: settingsURL), external)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
+        }
+
+        try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: original), to: settingsURL, mode: 0o600)
         XCTAssertEqual(try manager.use(entry.id, selection: selection).stashedKeys, ["ANTHROPIC_DEFAULT_OPUS_MODEL", "modelPicker"])
         _ = try await manager.remove(entry.id)
         XCTAssertEqual(try settings(), original as NSDictionary)

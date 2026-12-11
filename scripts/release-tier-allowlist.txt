@@ -18,8 +18,6 @@ app/Sources/CCHouseKit/UI/AccountEntrySheet.swift
 app/Sources/CCHouseKit/UI/DesktopAppWorkspace.swift
 app/Sources/CCHouseKit/UI/DesktopExtensionsCatalog.swift
 app/Sources/CCHouseKit/UI/DesktopUXPreview.swift
-app/Sources/CCHouseKit/UI/ExtensionsCard.swift
-app/Sources/CCHouseKit/UI/ExtensionsSheet.swift
 app/Sources/CCHouseKit/UI/HostConnectConfirmationSheet.swift
 app/Sources/CCHouseKit/UI/OnboardingGuide.swift
 app/Sources/CCHouseKit/UI/Specs/*

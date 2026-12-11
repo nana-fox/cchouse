@@ -191,44 +191,62 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
-    func testActiveRootRefusesAnotherRootsTokenWrittenOverIt() throws {
+    func testStaleRecordClearsWithoutTakingOverAnotherDataRootsToken() throws {
         try withFixture { fixture in
-            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
             let other = "http://127.0.0.1:41003"
-            try fixture.writeSettings(["env": [base: other, auth: "cchp_" + String(repeating: "D", count: 43)]])
+            try fixture.writeSettings(["env": [base: other, auth: secondEndpoint.token]])
+            let edited = try Data(contentsOf: fixture.settings)
+            XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                            replacingLoopback: "*")) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .detached)
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
             for expected in [nil, "*", other] {
-                try assertUnchanged(fixture, reason: .foreignActivation, replacingLoopback: expected)
+                try assertRefused(fixture, reason: .foreignActivation, replacingLoopback: expected)
             }
         }
     }
 
-    func testExistingRecordPreventsReplacingALoopbackTheUserRestored() throws {
+    func testUseClearsStaleRecordBeforeAllowingASeparateLoopbackTakeover() throws {
         try withFixture { fixture in
-            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token", api: "original-key"]])
+            try fixture.writeSettings(["env": [api: "original-key"], "model": "original-model"])
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
-            try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token", "KEEP": "1"]])
-            for expected in [nil, "*", local] {
-                try assertUnchanged(fixture, reason: .changed, replacingLoopback: expected)
+            let external = [base: local, auth: "local-proxy-token", "KEEP": "1"]
+            try fixture.writeSettings(["env": external])
+            let edited = try Data(contentsOf: fixture.settings)
+            XCTAssertThrowsError(try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:),
+                                                            replacingLoopback: local)) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .detached)
             }
-            try assertRestoreRefused(fixture)
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+
+            try assertRefused(fixture, reason: .loopbackInUse(local, stashKeys: []))
+            let activation = try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:),
+                                                        replacingLoopback: local)
+            XCTAssertEqual(activation.replacedLoopback, local)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], external)
+            XCTAssertNil(try fixture.readSettings()["model"])
         }
     }
 
-    func testStaleRecordIsCheckedBeforeAnythingIsRestored() throws {
+    func testRefusesToDetachWhenEditorReinstatesTheRecordedConnection() throws {
         try withFixture { fixture in
-            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token", api: "original-key"]])
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
-            let other = "http://127.0.0.1:41003"
-            try fixture.writeSettings(["env": [base: other, auth: "cchp_" + String(repeating: "D", count: 43)]])
-            for expected in [nil, "*", other] {
-                try assertUnchanged(fixture, reason: .foreignActivation, replacingLoopback: expected, lookup: { _ in nil })
+            let applied = try Data(contentsOf: fixture.settings)
+            let record = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            try fixture.writeSettings(["env": [:]])
+            let racing = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                try fixture.writeSettingsBytes(applied)
             }
-            XCTAssertNil(try fixture.readSettingsEnv()[api])
-
-            let local = "http://127.0.0.1:3425"
-            try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token"]])
-            try assertUnchanged(fixture, reason: .changed, replacingLoopback: local, lookup: { _ in nil })
+            XCTAssertThrowsError(try racing.unuse()) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.settings), applied)
+            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), record)
         }
     }
 
@@ -573,15 +591,53 @@ final class PluginHostActivationTests: XCTestCase {
     }
 
     func testDeletedSettingsAreLeftMissing() throws {
+        for removeDirectory in [false, true] {
+            try withFixture { fixture in
+                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+                let removed = removeDirectory ? fixture.settings.deletingLastPathComponent() : fixture.settings
+                try FileManager.default.removeItem(at: removed)
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [base, auth])
+                XCTAssertFalse(FileManager.default.fileExists(atPath: removed.path))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+                try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            }
+        }
+    }
+
+    func testUseDetachesBeforeRecreatingAMissingSettingsDirectory() throws {
         try withFixture { fixture in
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
-            let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
-            try FileManager.default.removeItem(at: fixture.settings)
-            XCTAssertThrowsError(try fixture.activation.unuse()) {
-                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            let directory = fixture.settings.deletingLastPathComponent()
+            try FileManager.default.removeItem(at: directory)
+            XCTAssertThrowsError(try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .detached)
             }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.settings.path))
-            XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+            try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+            XCTAssertEqual(try fixture.readSettingsEnv()[auth] as? String, secondEndpoint.token)
+        }
+    }
+
+    func testExternalTakeoverClearsOnUnuseAndLaunchEvenWithValidCredential() throws {
+        for launch in [false, true] {
+            try withFixture { fixture in
+                try fixture.writeSettings(["env": [api: "original-key"], "model": "original-model"])
+                try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+                try fixture.writeSettings(["env": [base: "https://example.invalid/edited", auth: "editor-token"]])
+                let edited = try Data(contentsOf: fixture.settings)
+                let result = try launch
+                    ? fixture.activation.unuseInvalid(lookup: endpoint(for:))
+                    : fixture.activation.unuse()
+                XCTAssertEqual(result?.keptKeys, [base, auth])
+                XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+                try fixture.activation.use(second, endpoint: secondEndpoint, lookup: endpoint(for:))
+                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+                XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String],
+                               [base: "https://example.invalid/edited", auth: "editor-token"])
+                XCTAssertNil(try fixture.readSettings()["model"])
+            }
         }
     }
 
@@ -815,7 +871,7 @@ final class PluginHostActivationTests: XCTestCase {
                                            "model": "gateway/claude-sonnet"]
             try fixture.writeSettings(original)
             try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
-            try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token", sonnet: "gateway/claude-sonnet-next"]])
+            try fixture.writeSettings(["env": [base: local, auth: firstEndpoint.token, sonnet: "gateway/claude-sonnet-next"]])
             try assertUnchanged(fixture, reason: .changed, replacingLoopback: local)
             try assertRestoreRefused(fixture)
 
@@ -1216,13 +1272,12 @@ final class PluginHostActivationTests: XCTestCase {
                 XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), renamed ? second : first, "renamed \(renamed)")
                 XCTAssertNil(try fixture.readState()["pending"], "renamed \(renamed)")
                 XCTAssertEqual(try stagedFiles(fixture), [], "renamed \(renamed)")
-                try assertRestoreRefused(fixture)
-                let endpoint = renamed ? secondEndpoint : firstEndpoint
-                try fixture.writeSettings(["env": [base: endpoint.baseURL, auth: endpoint.token]])
-                XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
-                var expected: [String: Any] = ["env": [base: "original-host", auth: "original-token"]]
-                if renamed { expected["model"] = "gateway/claude-sonnet" }
-                XCTAssertEqual(try fixture.readSettings() as NSDictionary, expected as NSDictionary, "renamed \(renamed)")
+                let edited = try Data(contentsOf: fixture.settings)
+                guard case .detached? = try fixture.activation.unuse() else {
+                    return XCTFail("Stale recovered record was not detached")
+                }
+                XCTAssertEqual(try Data(contentsOf: fixture.settings), edited)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
             }
         }
     }
@@ -1250,7 +1305,7 @@ final class PluginHostActivationTests: XCTestCase {
             XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
             XCTAssertNil(try fixture.readState()["pending"])
             XCTAssertEqual(try stagedFiles(fixture), [])
-            try assertRestoreRefused(fixture)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [base, auth])
             XCTAssertEqual(try fixture.readSettings() as NSDictionary, ["env": editedConnection] as NSDictionary)
         }
     }
@@ -1441,8 +1496,8 @@ final class PluginHostActivationTests: XCTestCase {
             let pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: nil)
             let foreign = "cchp_" + String(repeating: "C", count: 43)
             let cases: [(String, [String: Any], [String: Any], PluginHostActivation.Failure)] = [
-                ("foreign token", [base: "http://127.0.0.1:41003", auth: foreign], [:], .foreignActivation),
-                ("loopback", [base: local, auth: "local-proxy-token"], [:], .changed),
+                ("foreign token", [auth: foreign], [:], .foreignActivation),
+                ("loopback", [base: local], [:], .changed),
                 ("conflict", [:], ["apiKeyHelper": "/bin/echo"], .conflict("apiKeyHelper")),
             ]
             for (label, envEdit, documentEdit, reason) in cases {
