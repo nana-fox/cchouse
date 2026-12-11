@@ -164,6 +164,60 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
+    func testConfirmedLoopbackThatDisappearedIsNotOverwritten() throws {
+        try withFixture { fixture in
+            let local = "http://127.0.0.1:3425"
+            for document in [["env": [auth: "local-proxy-token"]],
+                             ["env": [base: "https://example.invalid/fixture", auth: "local-proxy-token"]]] {
+                try fixture.writeSettings(document)
+                try assertRefused(fixture, reason: .changed, replacingLoopback: local)
+            }
+            try FileManager.default.removeItem(at: fixture.settings)
+            XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                            replacingLoopback: local)) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.settings.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+
+            // The confirmed address is gone when the settings already hold this root's activation.
+            try fixture.writeSettings(["env": [base: local, auth: "local-proxy-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:), replacingLoopback: local)
+            try assertUnchanged(fixture, reason: .changed, replacingLoopback: local)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], [base: local, auth: "local-proxy-token"])
+        }
+    }
+
+    func testActiveRootRefusesAnotherRootsTokenWrittenOverIt() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let other = "http://127.0.0.1:41003"
+            try fixture.writeSettings(["env": [base: other, auth: "cchp_" + String(repeating: "D", count: 43)]])
+            for expected in [nil, "*", other] {
+                try assertUnchanged(fixture, reason: .foreignActivation, replacingLoopback: expected)
+            }
+        }
+    }
+
+    func testActiveRootAsksBeforeReplacingALoopbackTheUserRestored() throws {
+        try withFixture { fixture in
+            try fixture.writeSettings(["env": [base: "original-host", auth: "original-token", api: "original-key"]])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            let local = "http://127.0.0.1:3425"
+            let restored: [String: Any] = ["env": [base: local, auth: "local-proxy-token", "KEEP": "1"]]
+            try fixture.writeSettings(restored)
+            try assertUnchanged(fixture, reason: .loopbackInUse(local, modelKeys: []))
+            try assertUnchanged(fixture, reason: .loopbackInUse(local, modelKeys: []), replacingLoopback: "http://127.0.0.1:3426")
+            XCTAssertEqual(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                      replacingLoopback: local), local)
+            XCTAssertEqual(try fixture.readSettingsEnv()[base] as? String, firstEndpoint.baseURL)
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettings() as NSDictionary, restored as NSDictionary)
+        }
+    }
+
     func testCchouseTokenIsNeverReplacedEvenWhenForced() throws {
         try withFixture { fixture in
             let token = "cchp_" + String(repeating: "C", count: 43)
@@ -415,6 +469,19 @@ final class PluginHostActivationTests: XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf: fixture.settings), before, file: file, line: line)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path), file: file, line: line)
+    }
+
+    /// Refused while this root's activation record exists: settings and record stay as they were.
+    private func assertUnchanged(_ fixture: Fixture, reason: PluginHostActivation.Failure, replacingLoopback expected: String? = nil,
+                                 file: StaticString = #filePath, line: UInt = #line) throws {
+        let settings = try Data(contentsOf: fixture.settings)
+        let state = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+        XCTAssertThrowsError(try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:),
+                                                        replacingLoopback: expected), file: file, line: line) {
+            XCTAssertEqual($0 as? PluginHostActivation.Failure, reason, file: file, line: line)
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.settings), settings, file: file, line: line)
+        XCTAssertEqual(try Data(contentsOf: fixture.paths.pluginHostActivationFile), state, file: file, line: line)
     }
 
     private func mode(_ url: URL) throws -> mode_t {

@@ -185,7 +185,8 @@ final class PluginManager {
                 return HostPluginActivation.endpoint(for: active, in: paths)
             }, replacingLoopback: expected)
         } catch let reason as PluginHostActivation.Failure {
-            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id)
+            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
+                                                      account: change.runtime.id)
         }
         return (change.runtime.id, change.initialState != .running, replaced)
     }

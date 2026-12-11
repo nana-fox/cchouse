@@ -1695,7 +1695,8 @@ final class UXSnapshotTests: XCTestCase {
         ANTHROPIC_BASE_URL=http://127.0.0.1:\(credential.hostPort)
         ANTHROPIC_AUTH_TOKEN=<复制后粘贴>
         """
-        let failure = HostPluginActivation.UseFailure(reason: .conflict("apiKeyHelper"), port: credential.hostPort, plugin: id)
+        let failure = HostPluginActivation.UseFailure(reason: .conflict("apiKeyHelper"), port: credential.hostPort, plugin: id,
+                                                          account: rt.id)
         let fallback = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id, name: "Hello HTTP"))
         XCTAssertEqual(fallback.title, "无法自动设置 Claude Code")
         XCTAssertNil(fallback.replacingLoopback)
@@ -1705,7 +1706,8 @@ final class UXSnapshotTests: XCTestCase {
         let local = "http://127.0.0.1:3425"
         let loopback = HostPluginActivation.UseFailure(
             reason: .loopbackInUse(local, modelKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
-            port: credential.hostPort, plugin: id)
+            port: credential.hostPort, plugin: id,
+                                                          account: rt.id)
         let confirmation = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: loopback, rt: rt, id: id, name: "Hello HTTP"))
         XCTAssertEqual(confirmation.title, "替换本机 Claude Code 的连接地址？")
         XCTAssertEqual(confirmation.replacingLoopback, local)
@@ -1718,7 +1720,8 @@ final class UXSnapshotTests: XCTestCase {
         """ + "\n\n" + manual)
         XCTAssertFalse(confirmation.message.contains(credential.token))
         for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState] {
-            let plain = HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id)
+            let plain = HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
+                                                          account: rt.id)
             XCTAssertNil(ExtensionsCard.ManualConfiguration(failure: plain, rt: rt, id: id, name: "Hello HTTP"))
         }
 

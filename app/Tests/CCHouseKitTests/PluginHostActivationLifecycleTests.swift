@@ -79,22 +79,22 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
         let local = "http://127.0.0.1:3425"
         let loopback = HostPluginActivation.UseFailure(
             reason: .loopbackInUse(local, modelKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
-            port: 41001, plugin: plugin)
+            port: 41001, plugin: plugin, account: account)
         XCTAssertEqual(loopback.message, """
-        ~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use \(plugin) --force；停止使用时会自动还原。
+        ~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。
         以下设置仍会生效：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
         """)
-        let foreign = HostPluginActivation.UseFailure(reason: .foreignActivation, port: 41001, plugin: plugin)
+        let foreign = HostPluginActivation.UseFailure(reason: .foreignActivation, port: 41001, plugin: plugin, account: account)
         XCTAssertEqual(foreign.message, PluginHostActivation.Failure.foreignActivation.description)
         XCTAssertFalse(foreign.message.contains("ANTHROPIC_BASE_URL"))
         for reason in [PluginHostActivation.Failure.conflict("apiKeyHelper"), .unsafeSettings] {
-            let message = HostPluginActivation.UseFailure(reason: reason, port: 41001, plugin: plugin).message
+            let message = HostPluginActivation.UseFailure(reason: reason, port: 41001, plugin: plugin, account: account).message
             XCTAssertTrue(message.hasPrefix(reason.description + "\n\n"), message)
             XCTAssertTrue(message.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:41001\n"), message)
             XCTAssertFalse(message.contains("cchp_"), message)
         }
         for reason in [PluginHostActivation.Failure.changed, .io, .invalidState] {
-            XCTAssertEqual(HostPluginActivation.UseFailure(reason: reason, port: 41001, plugin: plugin).message,
+            XCTAssertEqual(HostPluginActivation.UseFailure(reason: reason, port: 41001, plugin: plugin, account: account).message,
                            reason.description)
         }
     }

@@ -146,9 +146,23 @@ public struct PluginHostActivation {
                 catch Failure.changed where attempt == 0 { continue }
                 var (document, env) = try Self.settings(current)
                 try Self.requireCompatible(document, env: env)
+                // The record only describes the settings while they still hold the applied address and
+                // token. Anything else was written later, by the user or by another data root.
+                let ownActive = try old.map { record in
+                    try [Key.baseURL, .authToken].allSatisfy { key in
+                        try Self.digestValue(env[key.rawValue]) == record.target.applied[key.rawValue]
+                    }
+                } ?? false
+                // A concrete address confirms replacing that user setting, not whatever is there now.
+                let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
                 var replaced: String?
-                if old == nil {
-                    if (env[Key.authToken.rawValue] as? String)?.hasPrefix(Self.tokenPrefix) == true {
+                let previous: [String: Any]
+                if let old, ownActive {
+                    if confirmed != nil { throw Failure.changed }
+                    previous = old.previous
+                } else {
+                    if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix),
+                       try Self.digestValue(token) != old?.target.applied[Key.authToken.rawValue] {
                         throw Failure.foreignActivation
                     }
                     if let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
@@ -156,9 +170,20 @@ public struct PluginHostActivation {
                             throw Failure.loopbackInUse(current, modelKeys: Self.modelKeys(env))
                         }
                         replaced = current
+                    } else if confirmed != nil {
+                        throw Failure.changed
                     }
+                    // Snapshot the settings as they are now. A key that still holds this root's applied
+                    // value keeps its earlier original, so an own token never becomes the value to restore.
+                    var snapshot = env.filter { Key(rawValue: $0.key) != nil }
+                    if let old {
+                        for key in [Key.baseURL, .authToken]
+                        where try Self.digestValue(env[key.rawValue]) == old.target.applied[key.rawValue] {
+                            snapshot[key.rawValue] = old.previous[key.rawValue]
+                        }
+                    }
+                    previous = snapshot
                 }
-                let previous = old?.previous ?? env.filter { Key(rawValue: $0.key) != nil }
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
                 env.removeValue(forKey: Key.apiKey.rawValue)

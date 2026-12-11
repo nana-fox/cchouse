@@ -65,7 +65,7 @@ final class ControlSocketTests: XCTestCase {
             XCTAssertTrue(forced.output.contains("已备份原 ANTHROPIC_BASE_URL=\(local)"), forced.output)
             XCTAssertTrue(forced.output.contains("cch plugin unuse"), forced.output)
 
-            let refusal = "~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use hello-http --force；停止使用时会自动还原。"
+            let refusal = "~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use hello-http -a chosen --force；停止使用时会自动还原。"
             let refused = try runPlugin(root, ["plugin", "use", "hello-http"], request: .pluginUse("hello-http", .init()),
                                         reply: ControlResponse.error(refusal, code: "state_write_failed"))
             XCTAssertEqual(refused.status, 1)

@@ -7,13 +7,15 @@ enum HostPluginActivation {
         let reason: PluginHostActivation.Failure
         let port: UInt16
         let plugin: String
+        /// Named in the CLI hint so `--force` reaches the same account again.
+        let account: AccountID
 
         /// The CLI text. Only settings that cchouse cannot change get the manual values.
         var message: String {
             switch reason {
             case .loopbackInUse(let url, let modelKeys):
                 let base = PluginHostActivation.Key.baseURL.rawValue
-                let line = "~/.claude/settings.json 已设置 \(base)=\(url)。如要备份并切换，请运行 cch plugin use \(plugin) --force；停止使用时会自动还原。"
+                let line = "~/.claude/settings.json 已设置 \(base)=\(url)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。"
                 return modelKeys.isEmpty ? line : line + "\n" + Self.modelNotice(modelKeys)
             case .conflict, .unsafeSettings:
                 return """
