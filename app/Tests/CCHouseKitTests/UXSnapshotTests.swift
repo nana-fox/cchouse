@@ -921,6 +921,37 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     /// 1. Three button levels only: no ghost / danger / amber, no bare `.plain` text buttons.
+    func testSourceLintDesignTokens() throws {
+        let uiDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CCHouseKit/UI").standardizedFileURL
+        let files = try FileManager.default.contentsOfDirectory(at: uiDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" && $0.lastPathComponent != "Theme.swift" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        XCTAssertFalse(files.isEmpty, "Design token lint must scan the UI sources")
+        let forbidden = [
+            #"\.\s*system\s*\(\s*size\s*:"#,
+            #"\bcornerRadius\s*:"#,
+            #"\bstrokeBorder\s*\("#,
+            #"\bColor\s*\(\s*hex\s*:"#,
+            #"\bColor\s*\.\s*dynamic\s*\("#,
+        ]
+        let pattern = try NSRegularExpression(pattern: forbidden.joined(separator: "|"))
+        var violations: [String] = []
+        for file in files {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            for match in pattern.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+                guard let range = Range(match.range, in: source) else { continue }
+                let line = source[..<range.lowerBound].filter(\.isNewline).count + 1
+                let expression = source[range].split(whereSeparator: \.isWhitespace).joined()
+                violations.append("\(file.lastPathComponent):\(line): \(expression)")
+            }
+        }
+        XCTAssertTrue(violations.isEmpty, """
+            Use Theme.swift design tokens and hairlineBorder in UI sources:
+            \(violations.joined(separator: "\n"))
+            """)
+    }
+
     func testSourceLintButtonHierarchy() throws {
         // Custom-chromed rows, segments and icon buttons draw their own states.
         let plainAllowed: Set = ["SidebarRow", "MoreMenuRow", "ToastView", "CCSegmented",
