@@ -31,10 +31,7 @@ printf '%s|%s\\n' "$DBUS_SESSION_BUS_ADDRESS" "$*" >> "$TEST_LOG"
 exit "${TEST_DCONF_EXIT:-0}"
 ''')
     (stubs / 'timeout').write_text('#!/bin/sh\nshift\nexec "$@"\n')
-    # The browser the helper may restart: a real process the test owns, of a pretended age.
-    (stubs / 'pgrep').write_text('#!/bin/sh\n[ -n "${TEST_BROWSER_PID:-}" ] || exit 1\necho "$TEST_BROWSER_PID"\n')
-    (stubs / 'ps').write_text('#!/bin/sh\necho "  ${TEST_BROWSER_AGE:-0}"\n')
-    for stub in ('dconf', 'timeout', 'pgrep', 'ps'):
+    for stub in ('dconf', 'timeout'):
         (stubs / stub).chmod(0o755)
     home = tmp / 'home'
     runtime = tmp / 'run'
@@ -100,32 +97,22 @@ exit "${TEST_DCONF_EXIT:-0}"
     assert ini.is_symlink() and os.readlink(ini) == '../../dotfiles/gtk.ini'
     assert (dotfiles / 'gtk.ini').read_text() == '[Settings]\ngtk-font-name=Noto Sans 10\ngtk-application-prefer-dark-theme=0\n'
     assert list(ini.parent.glob('.settings.*')) == [] and list(dotfiles.glob('.settings.*')) == []
+    # A link to a directory or to nothing (even beside an existing file) is refused and nothing written.
+    (dotfiles / 'gtk-dir').mkdir()
+    for dangling in (dotfiles / 'gtk-dir', dotfiles / 'missing' / 'gtk.ini', dotfiles / 'new.ini'):
+        ini.unlink()
+        ini.symlink_to(dangling)
+        assert run('dark') != 0, dangling
+        assert ini.is_symlink() and os.readlink(ini) == str(dangling)
+    assert list((dotfiles / 'gtk-dir').iterdir()) == []
+    assert not (dotfiles / 'missing').exists() and not (dotfiles / 'new.ini').exists()
     ini.unlink()
-    ini.write_text('[Settings]\ngtk-application-prefer-dark-theme=1\n')
-
-    # Without the portal a running Chromium keeps the scheme it started with: one that has only just
-    # started (it raced the scheme at boot) is stopped so cch-chromium starts it again; one in use is not.
-    def browser(scheme, age, expect_stopped):
-        process = subprocess.Popen(['sleep', '30'])
-        try:
-            assert run(scheme, TEST_BROWSER_PID=str(process.pid), TEST_BROWSER_AGE=str(age)) == 0
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-            assert (process.poll() is not None) == expect_stopped, (scheme, age)
-        finally:
-            process.kill()
-            process.wait()
-
-    browser('light', 3, True)
-    browser('light', 3, False)    # unchanged scheme: nothing to restart for
-    browser('dark', 120, False)   # in use: switches at its next start
-    browser('light', 29, True)
-    ini.unlink()
-    browser('light', 3, False)    # no settings.ini yet is GTK's default, light
-    ini.unlink()
-    browser('dark', 3, True)
+    # So is a directory in the file's place: mv would move the new file into it.
+    ini.mkdir()
+    assert run('dark') != 0
+    assert list(ini.iterdir()) == []
+    ini.rmdir()
+    assert list(ini.parent.glob('.settings.*')) == [] and list(dotfiles.glob('.settings.*')) == []
 
     # A dconf that never answers (dconf-service stuck) is cut off by a real, enforcing timeout.
     hang = tmp / 'hang'
@@ -162,5 +149,5 @@ except subprocess.TimeoutExpired:
         assert run(invalid) == 2, invalid
     assert run() == 2
     assert ini.read_text() == before
-print('guest color scheme: settings.ini merge through symlinks, dconf with a real timeout, fresh-browser restart, cchbin-only delivery')
+print('guest color scheme: settings.ini merge through symlinks (directories and dangling links refused), dconf with a real timeout, cchbin-only delivery')
 PY
