@@ -165,7 +165,9 @@ final class PluginManager {
         let listening: Bool
     }
 
-    func use(_ id: String, selection: PluginAccountSelection) throws -> (account: AccountID, waitingForVM: Bool) {
+    /// `replacingLoopback` confirms replacing the user's local address (see `PluginHostActivation.use`).
+    func use(_ id: String, selection: PluginAccountSelection, replacingLoopback expected: String? = nil) throws
+        -> (account: AccountID, waitingForVM: Bool, replacedLoopback: String?) {
         let change = try beginChange(id, selection: selection, enabled: true, hostUse: true)
         defer { change.runtime.finishPluginEdit(change.owner) }
         guard let credential = change.credential else { throw PluginControlError.writeFailed }
@@ -173,17 +175,20 @@ final class PluginManager {
                                                        accountInstanceUUID: credential.accountInstanceUUID,
                                                        pluginID: id, tokenVersion: credential.tokenVersion)
         let paths = model.store.paths
+        let replaced: String?
         do {
-            try model.store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) { active in
+            replaced = try model.store.hostActivation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token),
+                                                          lookup: { active in
                 guard let library, library.plugins.contains(where: { entry in
                     entry.id == active.pluginID && entry.state == .installed
                 }) else { return nil }
                 return HostPluginActivation.endpoint(for: active, in: paths)
-            }
+            }, replacingLoopback: expected)
         } catch let reason as PluginHostActivation.Failure {
-            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort)
+            throw HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
+                                                      account: change.runtime.id)
         }
-        return (change.runtime.id, change.initialState != .running)
+        return (change.runtime.id, change.initialState != .running, replaced)
     }
 
     func unuse() throws -> PluginHostActivation.Restoration? {

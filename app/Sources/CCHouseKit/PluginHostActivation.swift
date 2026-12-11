@@ -2,17 +2,36 @@ import CCHCore
 import Foundation
 
 enum HostPluginActivation {
+    /// `reason` is the structured cause for the card and the CLI. No case carries a token.
     struct UseFailure: Error {
         let reason: PluginHostActivation.Failure
         let port: UInt16
+        let plugin: String
+        /// Named in the CLI hint so `--force` reaches the same account again.
+        let account: AccountID
 
+        /// The CLI text. Only settings that cchouse cannot change get the manual values.
         var message: String {
-            guard reason == .unsafeSettings else { return reason.description }
-            return """
-            \(reason)
-            ANTHROPIC_BASE_URL=http://127.0.0.1:\(port)
-            ANTHROPIC_AUTH_TOKEN=<在 cchouse 扩展卡片复制令牌后粘贴>
-            """
+            switch reason {
+            case .loopbackInUse(let url, let modelKeys):
+                let base = PluginHostActivation.Key.baseURL.rawValue
+                let line = "~/.claude/settings.json 已设置 \(base)=\(url)。如要备份并切换，请运行 cch plugin use \(plugin) -a \(account.rawValue) --force；停止使用时会自动还原。"
+                return modelKeys.isEmpty ? line : line + "\n" + Self.modelNotice(modelKeys)
+            case .conflict, .unsafeSettings:
+                return """
+                \(reason)
+
+                也可手动配置：
+                ANTHROPIC_BASE_URL=http://127.0.0.1:\(port)
+                ANTHROPIC_AUTH_TOKEN=<在 cchouse 扩展卡片复制令牌后粘贴>
+                """
+            default:
+                return reason.description
+            }
+        }
+
+        static func modelNotice(_ keys: [String]) -> String {
+            "以下设置仍会生效：\(keys.joined(separator: "、"))"
         }
     }
 

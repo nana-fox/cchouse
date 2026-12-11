@@ -24,7 +24,7 @@ struct PluginCredential: Codable, Equatable, Sendable {
         accountInstanceUUID = instance
         pluginID = plugin
         hostPort = port
-        token = "cchp_" + random.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+        token = PluginHostActivation.tokenPrefix + random.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         tokenVersion = 1
     }

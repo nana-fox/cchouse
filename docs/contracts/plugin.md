@@ -751,7 +751,7 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 | `plugin_list` | 无 | `{plugins:[{id, name, version, source, state:"installed"\|"removing", accounts:[{account, enabled, state, active:bool}]}]}`，**不含**端口与令牌 |
 | `plugin_on` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state, host:"127.0.0.1", port, listening:bool}`，不含令牌 |
 | `plugin_off` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state:"stopped"}` |
-| `plugin_use` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, waiting_for_vm:bool}` |
+| `plugin_use` | `plugin`、`account_flag?`、`env_account?`、`replace_loopback?`（确认替换的本机地址，`*` 表示任意；省略或 `null` 为不替换） | `{account, plugin, waiting_for_vm:bool, replaced_loopback?}`，`replaced_loopback` 为已备份并替换的本机地址 |
 | `plugin_unuse` | 无 | `{kept_keys:[…]}`，只列保留的手动修改键名 |
 | `plugin_add` | `path`（本机绝对路径，由宿主以 `O_NOFOLLOW` 打开） | `{plugin, version, sha256}` |
 | `plugin_rm` | `plugin` | `{plugin, pending_accounts?}` |
@@ -847,12 +847,14 @@ cch plugin rm <扩展>                   全局卸载
 
 ### 8.4 宿主 Claude Code 激活
 
-- `cch plugin use <id> [-a <account>]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
+- `cch plugin use <id> [-a <account>] [--force]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
 - 配置目标为宿主的 `~/.claude/settings.json`。此版本按 home 定位，忽略 `CLAUDE_CONFIG_DIR`。拒绝符号链接、非普通文件、非当前 UID 所有的文件、大于 1 MiB 的文件，以及包含注释、尾逗号或其他格式错误的 JSON。发生文件安全错误时，CLI 提示手动配置的回环地址和从 App 复制令牌的位置。
-- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示用户先移除对应配置。当前数据根没有激活记录且设置已指向 `127.0.0.1` 或 `[::1]` 的 HTTP 回环地址时，拒绝覆盖。激活和还原改写时保留其他 JSON 键值，去除组和其他用户的权限，并重新输出为带缩进、按键名排序且以换行结尾的多行 JSON。新文件为 `0600`。
+- 命令设置 `env.ANTHROPIC_BASE_URL`（`http://127.0.0.1:<port>`）和 `env.ANTHROPIC_AUTH_TOKEN`，并暂时移除 `env.ANTHROPIC_API_KEY`。发现顶层 `apiKeyHelper` 或为真的 `env.CLAUDE_CODE_USE_BEDROCK` / `env.CLAUDE_CODE_USE_VERTEX` 时，提示 `~/.claude/settings.json` 中的对应配置与扩展冲突，请用户先移除，并附手动配置的回环地址。当前数据根没有激活记录，或设置中的地址与令牌已不是本数据根应用的值（被用户或其他数据根改写）时：
+  - `env.ANTHROPIC_AUTH_TOKEN` 以 `cchp_` 开头且不是本数据根应用的令牌，说明另一个数据根正在使用扩展。始终拒绝（含 `--force`），提示先在那边停止使用或运行它的 `cch plugin unuse`，避免两个数据根的还原快照互相覆盖。
+  - `env.ANTHROPIC_BASE_URL` 是 `http` 或 `https` 的本机地址（`127.0.0.1`、`[::1]` 或 `localhost`）时，默认拒绝并提示 `cch plugin use <id> -a <account> --force`，只展示清洗后的 `scheme://host[:port]`（不含用户信息、路径、查询、片段与令牌），同时列出仍会生效的 `ANTHROPIC_DEFAULT_*_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` 键名（不含值）。App 弹窗确认「备份并切换」时以展示的地址作为 `replace_loopback`，CLI `--force` 传 `*`。宿主在同一把锁内重读设置：换成另一个本机地址时再次拒绝并返回新地址；确认的地址已被删除、改为非本机地址或已是本数据根的激活时返回「正在被其他程序修改」。以上检查都在改写设置或激活记录之前完成，激活记录所指的扩展已失效时也不预先还原。确认后按当前设置重新记录 `previous` 快照（仍为本数据根应用值的键沿用原快照，含仍处于移除状态的 `ANTHROPIC_API_KEY`），备份原地址、令牌与 API Key，停止使用时逐键还原。设置仍保持本数据根应用的地址与令牌时，切换扩展或账号沿用原快照，无需确认。激活和还原改写时保留其他 JSON 键值，去除组和其他用户的权限，并重新输出为带缩进、按键名排序且以换行结尾的多行 JSON。新文件为 `0600`。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键，成功时只提示键名。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
 - `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。
-- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态，后提交目标，以便处理两个文件写入之间的进程中断。
+- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时重读后重试一次。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。
 - `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。逐键对比当前值与 `applied`，相同则还原原值或删除原先不存在的键。已被外部改写的键保留并报告键名。用户删除的地址和令牌保持缺失。若 API Key 仍处于 cchouse 主动移除后的缺失状态，则恢复快照中的原值。完成后移除激活记录并保留设置文件。
 - 「使用中」要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。还原遇到不安全的宿主文件时留待用户修复后运行 `unuse`，扩展撤流照常进行。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
 

@@ -42,7 +42,8 @@ public enum ControlRequest: Equatable, Sendable {
     case pluginList
     case pluginOn(String, PluginAccountSelection)
     case pluginOff(String, PluginAccountSelection)
-    case pluginUse(String, PluginAccountSelection)
+    /// `replaceLoopback` confirms replacing a local address in the host settings (`*` for any).
+    case pluginUse(String, PluginAccountSelection, replaceLoopback: String? = nil)
     case pluginUnuse
     case pluginAdd(path: String)
     case pluginRemove(String)
@@ -113,10 +114,11 @@ public enum ControlRequest: Equatable, Sendable {
         if case .guestClipboardSet(_, let text) = self { obj["text"] = text }
         if case .guestClipboardWait(_, let ms) = self { obj["timeout_ms"] = ms }
         switch self {
-        case .pluginOn(let plugin, let selection), .pluginOff(let plugin, let selection), .pluginUse(let plugin, let selection):
+        case .pluginOn(let plugin, let selection), .pluginOff(let plugin, let selection), .pluginUse(let plugin, let selection, _):
             obj["plugin"] = plugin
             obj["account_flag"] = selection.accountFlag
             obj["env_account"] = selection.envAccount
+            if case .pluginUse(_, _, let expected?) = self { obj["replace_loopback"] = expected }
         case .pluginRemove(let plugin): obj["plugin"] = plugin
         case .pluginAdd(let path): obj["path"] = path
         default: break
@@ -204,7 +206,14 @@ public enum ControlRequest: Equatable, Sendable {
         default:
             guard let id = obj["plugin"] as? String, AccountID.isValid(id) else { return invalid }
             if cmd == "plugin_rm" { return obj.count == 2 ? .success(.pluginRemove(id)) : invalid }
-            guard Set(obj.keys).isSubset(of: ["cmd", "plugin", "account_flag", "env_account"]) else { return invalid }
+            var keys: Set<String> = ["cmd", "plugin", "account_flag", "env_account"]
+            if cmd == "plugin_use" { keys.insert("replace_loopback") }
+            guard Set(obj.keys).isSubset(of: keys) else { return invalid }
+            var expected: String?
+            if let value = obj["replace_loopback"], !(value is NSNull) {
+                guard let raw = value as? String, !raw.isEmpty, raw.utf8.count <= 512, !raw.utf8.contains(0) else { return invalid }
+                expected = raw
+            }
             for key in ["account_flag", "env_account"] {
                 if let value = obj[key], !(value is NSNull) {
                     guard let raw = value as? String, AccountID.isValid(raw) else { return invalid }
@@ -214,7 +223,7 @@ public enum ControlRequest: Equatable, Sendable {
                                                     envAccount: obj["env_account"] as? String)
             switch cmd {
             case "plugin_on": return .success(.pluginOn(id, selection))
-            case "plugin_use": return .success(.pluginUse(id, selection))
+            case "plugin_use": return .success(.pluginUse(id, selection, replaceLoopback: expected))
             default: return .success(.pluginOff(id, selection))
             }
         }
@@ -371,6 +380,8 @@ public enum ControlResponse {
         public var pendingAccounts: [AccountID]?
         public var waitingForVM: Bool?
         public var keptHostKeys: [String]?
+        /// `plugin_use`: the local address that was backed up and replaced.
+        public var replacedLoopback: String?
     }
 
     public static func parse(_ line: Data) -> Parsed? {
@@ -410,6 +421,6 @@ public enum ControlResponse {
                       listening: obj["listening"] as? Bool, version: obj["version"] as? String,
                       sha256: obj["sha256"] as? String, ambiguousAccounts: extra?["accounts"] as? [String],
                       pendingAccounts: pending, waitingForVM: obj["waiting_for_vm"].flatMap { SendableJSON($0).bool },
-                      keptHostKeys: kept)
+                      keptHostKeys: kept, replacedLoopback: obj["replaced_loopback"] as? String)
     }
 }

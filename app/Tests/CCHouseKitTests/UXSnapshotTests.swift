@@ -1690,10 +1690,40 @@ final class UXSnapshotTests: XCTestCase {
         try settings.write(rt.id, in: rt.paths)
         let secrets = PluginSecrets(paths: rt.paths)
         let credential = try secrets.create(rt.id, plugin: id, instance: settings.accountInstanceUUID)
-        let failure = HostPluginActivation.UseFailure(reason: .conflict("apiKeyHelper"), port: credential.hostPort)
-        let fallback = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id))
-        XCTAssertTrue(fallback.message.contains("apiKeyHelper"))
+        let manual = """
+        也可复制连接配置手动设置：
+        ANTHROPIC_BASE_URL=http://127.0.0.1:\(credential.hostPort)
+        ANTHROPIC_AUTH_TOKEN=<复制后粘贴>
+        """
+        let failure = HostPluginActivation.UseFailure(reason: .conflict("apiKeyHelper"), port: credential.hostPort, plugin: id,
+                                                          account: rt.id)
+        let fallback = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id, name: "Hello HTTP"))
+        XCTAssertEqual(fallback.title, "无法自动设置 Claude Code")
+        XCTAssertNil(fallback.replacingLoopback)
+        XCTAssertEqual(fallback.message, "~/.claude/settings.json 中的 apiKeyHelper 与扩展冲突，请先移除\n\n" + manual)
         XCTAssertFalse(fallback.message.contains(credential.token))
+
+        let local = "http://127.0.0.1:3425"
+        let loopback = HostPluginActivation.UseFailure(
+            reason: .loopbackInUse(local, modelKeys: ["ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"]),
+            port: credential.hostPort, plugin: id,
+                                                          account: rt.id)
+        let confirmation = try XCTUnwrap(ExtensionsCard.ManualConfiguration(failure: loopback, rt: rt, id: id, name: "Hello HTTP"))
+        XCTAssertEqual(confirmation.title, "替换本机 Claude Code 的连接地址？")
+        XCTAssertEqual(confirmation.replacingLoopback, local)
+        XCTAssertEqual(confirmation.message, """
+        ~/.claude/settings.json 已设置本机地址：
+        ANTHROPIC_BASE_URL=\(local)
+
+        备份并切换后，新开的 Claude Code 会话改用「Hello HTTP」；停止使用时自动还原原设置。
+        以下设置仍会生效：ANTHROPIC_DEFAULT_SONNET_MODEL、ANTHROPIC_SMALL_FAST_MODEL
+        """ + "\n\n" + manual)
+        XCTAssertFalse(confirmation.message.contains(credential.token))
+        for reason in [PluginHostActivation.Failure.foreignActivation, .changed, .io, .invalidState] {
+            let plain = HostPluginActivation.UseFailure(reason: reason, port: credential.hostPort, plugin: id,
+                                                          account: rt.id)
+            XCTAssertNil(ExtensionsCard.ManualConfiguration(failure: plain, rt: rt, id: id, name: "Hello HTTP"))
+        }
 
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }

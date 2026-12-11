@@ -54,6 +54,25 @@ final class ControlSocketTests: XCTestCase {
         }
     }
 
+    func testPluginUseForceSendsWildcardAndReportsTheBackup() throws {
+        try withSocketRoot { root in
+            let local = "http://127.0.0.1:3425"
+            let forced = try runPlugin(root, ["plugin", "use", "hello-http", "--force", "-a", "chosen"],
+                                       request: .pluginUse("hello-http", .init(accountFlag: "chosen"), replaceLoopback: "*"),
+                                       reply: ControlResponse.ok(["account": "chosen", "plugin": "hello-http",
+                                                                  "waiting_for_vm": false, "replaced_loopback": local]))
+            XCTAssertEqual(forced.status, 0, forced.error)
+            XCTAssertTrue(forced.output.contains("已备份原 ANTHROPIC_BASE_URL=\(local)"), forced.output)
+            XCTAssertTrue(forced.output.contains("cch plugin unuse"), forced.output)
+
+            let refusal = "~/.claude/settings.json 已设置 ANTHROPIC_BASE_URL=\(local)。如要备份并切换，请运行 cch plugin use hello-http -a chosen --force；停止使用时会自动还原。"
+            let refused = try runPlugin(root, ["plugin", "use", "hello-http"], request: .pluginUse("hello-http", .init()),
+                                        reply: ControlResponse.error(refusal, code: "state_write_failed"))
+            XCTAssertEqual(refused.status, 1)
+            XCTAssertTrue(refused.error.contains("--force"), refused.error)
+        }
+    }
+
     func testPluginAddSendsAnAbsoluteLocalPath() throws {
         try withSocketRoot { root in
             let absolute = root.path + "/hello-http.tar.gz"
@@ -97,6 +116,8 @@ final class ControlSocketTests: XCTestCase {
                 ["add"], ["add", ""], ["add", "--remote"], ["add", "hello-http.tar.gz", "-a", "chosen"],
                 ["add", "/" + String(repeating: "a", count: 4095)],
                 ["rm"], ["rm", "hello-http", "-a", "chosen"], ["rm", "Bad"],
+                ["on", "hello-http", "--force"], ["use", "hello-http", "--force", "--force"],
+                ["use", "hello-http", "-a", "chosen", "--force", "-a", "fixture"], ["use", "hello-http", "--forced"],
             ]
             for args in cases {
                 let result = try capture(process(root, ["plugin"] + args))

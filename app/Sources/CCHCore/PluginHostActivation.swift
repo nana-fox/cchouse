@@ -53,7 +53,13 @@ public struct PluginHostActivation {
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case unsafeSettings, invalidState, changed, io
+        /// Settings that cannot coexist with the extension, such as `apiKeyHelper`.
         case conflict(String)
+        /// The user's own local address (`scheme://host[:port]` only). `modelKeys` names the model
+        /// settings that stay in effect after a confirmed switch; their values are never included.
+        case loopbackInUse(String, modelKeys: [String])
+        /// Another data root's activation. Replacing it would lose that root's restore snapshot.
+        case foreignActivation
 
         public var description: String {
             switch self {
@@ -61,10 +67,18 @@ public struct PluginHostActivation {
             case .invalidState: return "无法安全读取宿主扩展激活记录"
             case .changed: return "~/.claude/settings.json 正在被其他程序修改，请重试"
             case .io: return "无法保存或还原宿主扩展设置"
-            case .conflict(let name): return "请先移除 \(name)"
+            case .conflict(let name): return "~/.claude/settings.json 中的 \(name) 与扩展冲突，请先移除"
+            case .loopbackInUse(let url, _): return "~/.claude/settings.json 已设置 \(Key.baseURL.rawValue)=\(url)"
+            case .foreignActivation:
+                return "~/.claude/settings.json 已由另一个 cchouse 数据目录设为使用扩展。请先在那边停止使用（或运行它的 cch plugin unuse），再回来重试。"
             }
         }
     }
+
+    /// Accepted as `replacingLoopback` to replace whatever local address is configured (CLI `--force`).
+    public static let anyLoopback = "*"
+    /// Every extension token starts with this prefix (plugin.md §6.2).
+    public static let tokenPrefix = "cchp_"
 
     private static let settingsLimit = 1024 * 1024
     // Escaping old values can expand the serialized snapshot beyond the settings file limit.
@@ -109,31 +123,64 @@ public struct PluginHostActivation {
         }
     }
 
-    public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?) throws {
+    /// Returns the replaced local address when `expected` confirmed one. `expected` must equal the
+    /// address from `loopbackInUse`, or be `anyLoopback`, as read again under the settings lock.
+    /// Ownership is decided from the settings themselves, so a record whose endpoint `lookup` no
+    /// longer finds is checked like any other before either file is changed.
+    @discardableResult
+    public func use(_ reference: Reference, endpoint: Endpoint, lookup: (Reference) -> Endpoint?,
+                    replacingLoopback expected: String? = nil) throws -> String? {
         guard AccountID.isValid(reference.pluginID), reference.tokenVersion > 0, endpoint.port > 0 else { throw Failure.invalidState }
-        try withLock(create: true) { state in
+        return try withLock(create: true) { state in
             guard let state, let settings = try settingsDirectory(create: true) else { throw Failure.io }
             // Competing data roots each have their own state lock but share this directory.
             try Self.lockExclusive(settings.fd)
-            var old = try readRecord(state)
-            if let record = old, try !record.target.matches(lookup) {
-                let (document, env) = try Self.settings(settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit))
-                try Self.requireCompatible(document, env: env)
-                _ = try restore(record, settings: settings, state: state)
-                old = nil
-            }
+            let old = try readRecord(state)
             for attempt in 0...1 {
                 let current: Snapshot?
                 do { current = try settings.read(settingsURL.lastPathComponent, limit: Self.settingsLimit) }
                 catch Failure.changed where attempt == 0 { continue }
                 var (document, env) = try Self.settings(current)
                 try Self.requireCompatible(document, env: env)
-                if old == nil, let baseURL = env[Key.baseURL.rawValue] as? String,
-                   let address = URLComponents(string: baseURL), address.scheme?.lowercased() == "http",
-                   address.host == "127.0.0.1" || address.host == "[::1]" {
-                    throw Failure.conflict(Key.baseURL.rawValue)
+                // The record only describes the settings while they still hold the applied address and
+                // token. Anything else was written later, by the user or by another data root.
+                let ownActive = try Self.holds(.baseURL, in: env, of: old) && Self.holds(.authToken, in: env, of: old)
+                // A concrete address confirms replacing that user setting, not whatever is there now.
+                let confirmed = expected.flatMap { $0 == Self.anyLoopback ? nil : $0 }
+                var replaced: String?
+                let previous: [String: Any]
+                if let old, ownActive {
+                    if confirmed != nil { throw Failure.changed }
+                    previous = old.previous
+                } else {
+                    if let token = env[Key.authToken.rawValue] as? String, token.hasPrefix(Self.tokenPrefix),
+                       try !Self.holds(.authToken, in: env, of: old) {
+                        throw Failure.foreignActivation
+                    }
+                    // This root's own applied address is not a user setting to confirm.
+                    if try !Self.holds(.baseURL, in: env, of: old),
+                       let current = (env[Key.baseURL.rawValue] as? String).flatMap(Self.loopback) {
+                        guard let expected, expected == Self.anyLoopback || expected == current else {
+                            throw Failure.loopbackInUse(current, modelKeys: Self.modelKeys(env))
+                        }
+                        replaced = current
+                    } else if confirmed != nil {
+                        throw Failure.changed
+                    }
+                    // Snapshot the settings as they are now. A key that still holds this root's applied
+                    // value keeps its earlier original, so an own token never becomes the value to restore.
+                    var snapshot = env.filter { Key(rawValue: $0.key) != nil }
+                    // This includes an API key that is still absent because this root removed it.
+                    if let old {
+                        for key in Key.allCases where try Self.holds(key, in: env, of: old) {
+                            snapshot[key.rawValue] = old.previous[key.rawValue]
+                        }
+                    }
+                    previous = snapshot
                 }
-                let previous = old?.previous ?? env.filter { Key(rawValue: $0.key) != nil }
+                let before = try Dictionary(uniqueKeysWithValues: Self.evidence.map { key in
+                    (key.rawValue, try Self.digestValue(env[key.rawValue]))
+                })
                 env[Key.baseURL.rawValue] = endpoint.baseURL
                 env[Key.authToken.rawValue] = endpoint.token
                 env.removeValue(forKey: Key.apiKey.rawValue)
@@ -148,7 +195,7 @@ public struct PluginHostActivation {
 
                 // Publish the recovery information before settings can contain the new token.
                 // The staged inode identifies the rename even if an editor then changes the file in place.
-                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old?.target))
+                try writeRecord(record, in: state, pending: Pending(file: temp.identity, fallback: old, before: before))
                 var renamed = false
                 do {
                     try beforeCompare()
@@ -165,8 +212,9 @@ public struct PluginHostActivation {
                     throw error
                 }
                 try writeRecord(record, in: state)
-                return
+                return replaced
             }
+            throw Failure.changed
         }
     }
 
@@ -254,7 +302,7 @@ public struct PluginHostActivation {
                   let tokenVersion = fields["token_version"].flatMap({ SendableJSON($0).uint64 }), tokenVersion > 0,
                   let applied = fields["applied"] as? [String: String],
                   Set(applied.keys) == Set(Key.allCases.map(\.rawValue)),
-                  applied.values.allSatisfy({ $0.hasPrefix("sha256:") && PluginRules.validDigest(String($0.dropFirst(7))) }),
+                  validDigests(applied),
                   applied[Key.apiKey.rawValue] == absentDigest else { throw Failure.invalidState }
             self.init(reference: Reference(account: account, accountInstanceUUID: instance, pluginID: plugin,
                                            tokenVersion: tokenVersion), applied: applied)
@@ -272,13 +320,19 @@ public struct PluginHostActivation {
         let previous: [String: Any]
     }
 
+    /// `fallback` is the whole earlier record: a switch can take a new `previous` snapshot, and the
+    /// earlier target must keep its own. Older files without `fallback_previous` share the top-level one.
+    /// `before` holds digests of what the settings contained just before the write. `previous` can
+    /// differ from that, because keys that still held the earlier applied value inherit its original.
     private struct Pending {
         let file: Identity
-        let fallback: Target?
+        let fallback: Record?
+        let before: [String: String]
 
         var fields: [String: Any] {
-            var fields: [String: Any] = ["device": file.device, "inode": file.inode]
-            fields["fallback"] = fallback?.fields
+            var fields: [String: Any] = ["device": file.device, "inode": file.inode, "before": before]
+            fields["fallback"] = fallback?.target.fields
+            fields["fallback_previous"] = fallback.map { PluginHostActivation.encodePrevious($0.previous) }
             return fields
         }
     }
@@ -293,33 +347,36 @@ public struct PluginHostActivation {
         guard let file else { return nil }
         guard let fields = try? Self.object(file.data),
               fields["version"].flatMap({ SendableJSON($0).uint64 }) == 1,
-              fields["settings_path"] as? String == settingsURL.path,
-              let saved = fields["previous"] as? [String: [String: Any]],
-              Set(saved.keys) == Set(Key.allCases.map(\.rawValue)) else { throw Failure.invalidState }
+              fields["settings_path"] as? String == settingsURL.path else { throw Failure.invalidState }
         let target = try Target(fields)
-        var previous: [String: Any] = [:]
-        for (key, entry) in saved {
-            guard let present = entry["present"].flatMap({ SendableJSON($0).bool }),
-                  present == (entry["value"] != nil) else { throw Failure.invalidState }
-            previous[key] = entry["value"]
-        }
+        let previous = try Self.decodePrevious(fields["previous"])
         let record = Record(target: target, previous: previous)
         guard let raw = fields["pending"] else { return record }
         guard let fields = raw as? [String: Any], let device = fields["device"] as? Int32,
-              let inode = fields["inode"] as? UInt64 else { throw Failure.invalidState }
+              let inode = fields["inode"] as? UInt64,
+              fields["fallback_previous"] == nil || fields["fallback"] != nil else { throw Failure.invalidState }
         let fallback = try (fields["fallback"] as? [String: Any]).map(Target.init)
+        let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
+        let before = try fields["before"].map { raw -> [String: String] in
+            guard let before = raw as? [String: String], Set(before.keys) == Set(Self.evidence.map(\.rawValue)),
+                  Self.validDigests(before) else { throw Failure.invalidState }
+            return before
+        }
         let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
-        let installed = try [Key.baseURL, .authToken].contains { key in
+        // A key shows the rename happened, even after an editor replaced the file, when it now holds
+        // the target value and held something else before the write. Older states compare the fallback.
+        let installed = try Self.evidence.contains { key in
             let name = key.rawValue
-            return try target.applied[name] != fallback?.applied[name] && Self.digestValue(env[name]) == target.applied[name]
+            let prior = before.map { $0[name] } ?? fallback?.applied[name]
+            return try target.applied[name] != prior && Self.digestValue(env[name]) == target.applied[name]
         }
         if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
             try writeRecord(record, in: directory)
             return record
         }
         if let fallback {
-            let prior = Record(target: fallback, previous: previous)
+            let prior = Record(target: fallback, previous: fallbackPrevious)
             try writeRecord(prior, in: directory)
             return prior
         }
@@ -331,11 +388,7 @@ public struct PluginHostActivation {
         var fields = record.target.fields
         fields["version"] = 1
         fields["settings_path"] = settingsURL.path
-        fields["previous"] = Dictionary(uniqueKeysWithValues: Key.allCases.map { key -> (String, [String: Any]) in
-            let name = key.rawValue
-            if let value = record.previous[name] { return (name, ["present": true, "value": value]) }
-            return (name, ["present": false])
-        })
+        fields["previous"] = Self.encodePrevious(record.previous)
         fields["pending"] = pending?.fields
         let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
         guard data.count <= Self.stateLimit else { throw Failure.invalidState }
@@ -343,6 +396,40 @@ public struct PluginHostActivation {
         defer { directory.discard(temp) }
         try directory.publish(temp, as: paths.pluginHostActivationFile.lastPathComponent)
         try directory.sync()
+    }
+
+    /// Every key is listed with `present`, so an absent original is restored by removing the key.
+    private static func encodePrevious(_ previous: [String: Any]) -> [String: [String: Any]] {
+        Dictionary(uniqueKeysWithValues: Key.allCases.map { key -> (String, [String: Any]) in
+            let name = key.rawValue
+            if let value = previous[name] { return (name, ["present": true, "value": value]) }
+            return (name, ["present": false])
+        })
+    }
+
+    private static func decodePrevious(_ raw: Any?) throws -> [String: Any] {
+        guard let saved = raw as? [String: [String: Any]],
+              Set(saved.keys) == Set(Key.allCases.map(\.rawValue)) else { throw Failure.invalidState }
+        var previous: [String: Any] = [:]
+        for (key, entry) in saved {
+            guard let present = entry["present"].flatMap({ SendableJSON($0).bool }),
+                  present == (entry["value"] != nil) else { throw Failure.invalidState }
+            previous[key] = entry["value"]
+        }
+        return previous
+    }
+
+    /// Keys whose digests can show that a settings rename took effect.
+    private static let evidence: [Key] = [.baseURL, .authToken]
+
+    private static func validDigests(_ digests: [String: String]) -> Bool {
+        digests.values.allSatisfy { $0.hasPrefix("sha256:") && PluginRules.validDigest(String($0.dropFirst(7))) }
+    }
+
+    /// Whether the settings still hold the value `record` applied for `key`.
+    private static func holds(_ key: Key, in env: [String: Any], of record: Record?) throws -> Bool {
+        guard let record else { return false }
+        return try digestValue(env[key.rawValue]) == record.target.applied[key.rawValue]
     }
 
     private func clearRecord(_ directory: Directory) throws {
@@ -442,6 +529,24 @@ public struct PluginHostActivation {
         case nil, is NSNull: return false
         default: return true
         }
+    }
+
+    /// `scheme://host[:port]` of an HTTP(S) loopback address, without credentials, path, query or fragment.
+    static func loopback(_ value: String) -> String? {
+        guard let address = URLComponents(string: value.trimmingCharacters(in: .whitespaces)),
+              let scheme = address.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              var host = address.host?.lowercased() else { return nil }
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        guard ["127.0.0.1", "::1", "localhost"].contains(host) else { return nil }
+        let shown = host == "::1" ? "[::1]" : host
+        return "\(scheme)://\(shown)" + (address.port.map { ":\($0)" } ?? "")
+    }
+
+    private static func modelKeys(_ env: [String: Any]) -> [String] {
+        env.keys.filter { key in
+            key == "ANTHROPIC_SMALL_FAST_MODEL"
+                || (key.hasPrefix("ANTHROPIC_DEFAULT_") && key.hasSuffix("_MODEL") && key.count > 24)
+        }.sorted()
     }
 
     private static func requireCompatible(_ document: [String: Any], env: [String: Any]) throws {
