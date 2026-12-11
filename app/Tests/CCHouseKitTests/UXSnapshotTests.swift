@@ -884,8 +884,10 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    /// Renders `view` padded on white and checks the columns `outside` pixels beyond its left and right
-    /// edges at 20 / 30 / 70 / 80 % of its height are background.
+    /// Renders `view` padded on white, at the window's scale and at 1x (non-Retina runners), and checks the
+    /// columns `outside` pixels beyond its left and right edges are background on the rows where a capsule's
+    /// arc has turned at least 2px inward: clear of the arc's own antialiasing, inside the band the stray
+    /// `strokeBorder` line covered.
     private func assertEdgeColumns<V: View>(_ view: V, name: String, outside: Int) throws {
         _ = NSApplication.shared
         let pad: CGFloat = 20
@@ -899,20 +901,29 @@ final class UXSnapshotTests: XCTestCase {
         defer { window.contentView = nil; window.close() }
         host.frame = CGRect(origin: .zero, size: size)
         settle(host, seconds: 0.2)
-        let rep = try renderBitmap(host)
-        let scale = CGFloat(rep.pixelsWide) / size.width
-        let left = Int((pad * scale).rounded()) - outside
-        let right = Int(((size.width - pad) * scale).rounded()) - 1 + outside
-        let top = pad * scale, height = (size.height - 2 * pad) * scale
-        func gray(_ x: Int, _ y: Int) throws -> CGFloat {
-            let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
-            return (c.redComponent + c.greenComponent + c.blueComponent) / 3
-        }
-        let background = try gray(2, 2)
-        for fraction in [0.2, 0.3, 0.7, 0.8] {
-            let y = Int((top + height * fraction).rounded())
-            for x in [left, right] {
-                XCTAssertEqual(try gray(x, y), background, accuracy: 1.5 / 255, "\(name): edge column x=\(x) y=\(y) is not background")
+        let oneX = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width.rounded(.up)),
+                                                  pixelsHigh: Int(size.height.rounded(.up)), bitsPerSample: 8,
+                                                  samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        oneX.size = host.bounds.size
+        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: oneX) }
+        for rep in [try renderBitmap(host), oneX] {
+            let scale = CGFloat(rep.pixelsWide) / size.width
+            let left = Int((pad * scale).rounded()) - outside
+            let right = Int(((size.width - pad) * scale).rounded()) - 1 + outside
+            let radius = (size.height - 2 * pad) * scale / 2
+            let center = pad * scale + radius
+            let rise = (radius * radius - (radius - 2) * (radius - 2)).squareRoot().rounded(.up)
+            func gray(_ x: Int, _ y: Int) throws -> CGFloat {
+                let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+            }
+            let background = try gray(2, 2)
+            for y in [Int((center - rise).rounded()), Int((center + rise).rounded())] {
+                for x in [left, right] {
+                    XCTAssertEqual(try gray(x, y), background, accuracy: 1.5 / 255,
+                                   "\(name) @\(scale)x: edge column x=\(x) y=\(y) is not background")
+                }
             }
         }
     }
