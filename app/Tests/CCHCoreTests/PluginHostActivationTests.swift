@@ -284,6 +284,35 @@ final class PluginHostActivationTests: XCTestCase {
         }
     }
 
+    func testInterruptedSwitchToAnAddressAlreadyInTheSettingsKeepsTheEarlierRecord() throws {
+        try withFixture { fixture in
+            let original = [base: "original-host", auth: "original-token", api: "original-key"]
+            try fixture.writeSettings(["env": original])
+            try fixture.activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            // The address the switch will apply is already there; only the rename would change the token.
+            try fixture.writeSettings(["env": [base: secondEndpoint.baseURL, auth: firstEndpoint.token]])
+            let pending = try interruptedPending(fixture, second, secondEndpoint, replacingLoopback: secondEndpoint.baseURL)
+            try FileOps.writeAtomically(pending, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            XCTAssertEqual(try fixture.activation.active(lookup: endpoint(for:)), first)
+
+            try fixture.writeSettings(["env": [base: firstEndpoint.baseURL, auth: firstEndpoint.token]])
+            XCTAssertEqual(try fixture.activation.unuse()?.keptKeys, [])
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], original)
+        }
+    }
+
+    func testInterruptedFirstUseOfAnAddressAlreadyInTheSettingsIsDropped() throws {
+        try withFixture { fixture in
+            let local = [base: firstEndpoint.baseURL, auth: "local-proxy-token"]
+            try fixture.writeSettings(["env": local])
+            let pending = try interruptedPending(fixture, first, firstEndpoint, replacingLoopback: firstEndpoint.baseURL)
+            try FileOps.writeAtomically(pending, to: fixture.paths.pluginHostActivationFile, mode: 0o600)
+            XCTAssertNil(try fixture.activation.active(lookup: endpoint(for:)))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path))
+            XCTAssertEqual(try fixture.readSettingsEnv() as? [String: String], local)
+        }
+    }
+
     func testCchouseTokenIsNeverReplacedEvenWhenForced() throws {
         try withFixture { fixture in
             let token = "cchp_" + String(repeating: "C", count: 43)
@@ -535,6 +564,18 @@ final class PluginHostActivationTests: XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf: fixture.settings), before, file: file, line: line)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.pluginHostActivationFile.path), file: file, line: line)
+    }
+
+    /// The state written just before the settings rename, captured from a use that stops there.
+    private func interruptedPending(_ fixture: Fixture, _ reference: PluginHostActivation.Reference,
+                                    _ target: PluginHostActivation.Endpoint, replacingLoopback expected: String) throws -> Data {
+        var pending: Data?
+        let interrupted = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+            pending = try Data(contentsOf: fixture.paths.pluginHostActivationFile)
+            throw PluginHostActivation.Failure.io
+        }
+        XCTAssertThrowsError(try interrupted.use(reference, endpoint: target, lookup: endpoint(for:), replacingLoopback: expected))
+        return try XCTUnwrap(pending)
     }
 
     /// Refused while this root's activation record exists: settings and record stay as they were.

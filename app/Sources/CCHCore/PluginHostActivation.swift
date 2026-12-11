@@ -353,9 +353,13 @@ public struct PluginHostActivation {
         let fallbackPrevious = try fields["fallback_previous"].map(Self.decodePrevious) ?? previous
         let current = try settingsDirectory(create: false)?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
         let (_, env) = try Self.settings(current)
+        // Before the rename each key held the fallback's value or the one saved in `previous`. Only a
+        // key that differs from both can show the rename happened, even if an editor replaced the file.
         let installed = try [Key.baseURL, .authToken].contains { key in
             let name = key.rawValue
-            return try target.applied[name] != fallback?.applied[name] && Self.digestValue(env[name]) == target.applied[name]
+            return try target.applied[name] != fallback?.applied[name]
+                && Self.digestValue(previous[name]) != target.applied[name]
+                && Self.digestValue(env[name]) == target.applied[name]
         }
         if current?.fingerprint.identity == Identity(device: device, inode: inode) || installed {
             try writeRecord(record, in: directory)
