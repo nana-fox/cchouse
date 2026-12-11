@@ -14,20 +14,30 @@ struct PreferencesSheet: View {
     var previewUsage: MaintenanceCenter.DiskReport? = nil
 
     var body: some View {
-        CCSheet("偏好设置", bodySpacing: 16, onClose: { model.sheet = nil }) {
-            TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
-            row("运行环境", baseSubtitle, mono: false) {
-                if setup.isWorking || setup.needsAttention || model.showsSetupPage {
-                    Button(setup.isWorking ? "查看进度" : "准备…") { model.sheet = .baseSetup }.buttonStyle(.cc)
-                } else if model.baseUpdateAvailable {
-                    Button("更新") { model.updateBase() }.buttonStyle(.ccPrimary)
-                        .disabled(model.claudeCache.isWorking)
-                }
+        CCSheet("偏好设置", bodySpacing: 12, onClose: { model.sheet = nil }) {
+            CCGroupBox {
+                TierPreferenceRow(selection: Binding(get: { model.global.defaultTier }, set: { model.setTier($0) }))
+                    .padding(.horizontal, 12).padding(.vertical, 10)
             }
-            if !model.baseNeedsSetup { claudeRow }
-            cliRow
-            updateRow
-            usageRow
+            CCGroupBox {
+                CCSettingsRow(title: "运行环境", subtitle: baseSubtitle) {
+                    if setup.isWorking || setup.needsAttention || model.showsSetupPage {
+                        Button(setup.isWorking ? "查看进度" : "准备…") { model.sheet = .baseSetup }.buttonStyle(.cc)
+                    } else if model.baseUpdateAvailable {
+                        Button("更新") { model.updateBase() }.buttonStyle(.cc)
+                            .disabled(model.claudeCache.isWorking)
+                    }
+                }
+                if !model.baseNeedsSetup {
+                    CCGroupDivider()
+                    claudeRow
+                }
+                CCGroupDivider()
+                cliRow
+                CCGroupDivider()
+                updateRow
+            }
+            CCGroupBox { usageRow }
         } footer: {
             Spacer()
             Button("完成") { model.sheet = nil }.buttonStyle(.ccPrimary).keyboardShortcut(.defaultAction)
@@ -93,18 +103,19 @@ struct PreferencesSheet: View {
             } else if claudeCache.isInstalled {
                 Button("检查更新") { model.downloadClaudeCode() }.buttonStyle(.cc).disabled(setup.isWorking)
             } else {
-                Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.ccPrimary)
+                Button(failed ? "重试" : "下载") { model.downloadClaudeCode() }.buttonStyle(.cc)
                     .help(ClaudeCodeText.size).disabled(setup.isWorking)
             }
         }
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     @ViewBuilder private var updateRow: some View {
         let state = previewUpdate ?? model.maintenance.update
-        row(Self.appUpdateTitle, Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
+        CCSettingsRow(title: Self.appUpdateTitle, subtitle: Self.updateSubtitle(state, current: MaintenanceCenter.appVersion)) {
             switch state {
             case .available(_, let page):
-                Button("下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.ccPrimary)
+                Button("下载") { model.maintenance.openReleasePage(page) }.buttonStyle(.cc)
             case .checking:
                 ProgressView().controlSize(.small)
             case .upToDate:
@@ -123,13 +134,16 @@ struct PreferencesSheet: View {
     @ViewBuilder private var usageRow: some View {
         let u = usage
         VStack(alignment: .leading, spacing: 2) {
-            row("磁盘占用", u.map { DiskUsage.format($0.total) } ?? "正在计算…") { EmptyView() }
+            Text("磁盘占用").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
+            Text(u.map { DiskUsage.format($0.total) } ?? "正在计算…").font(.system(size: 12)).foregroundStyle(Palette.ink3)
             if let u {
                 Text(Self.usageBreakdown(u))
                     .font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     static func usageBreakdown(_ u: MaintenanceCenter.DiskReport) -> String {
@@ -140,30 +154,30 @@ struct PreferencesSheet: View {
     @ViewBuilder private var cliRow: some View {
         switch previewCLIStatus ?? model.cliStatus {
         case .unavailable:
-            row("终端命令 cch", "仅在 cchouse.app 中可安装") {
+            CCSettingsRow(title: "终端命令 cch", subtitle: "仅在 cchouse.app 中可安装") {
                 HStack(spacing: 5) { StatusDot(color: Palette.grayDot); Text("不可用") }
                     .font(.system(size: 12)).foregroundStyle(Palette.ink2)
             }
         case .notInstalled:
-            row("终端命令 cch", "cch claude", mono: true) {
-                Button("启用") { model.installCLI() }.buttonStyle(.ccPrimary)
+            CCSettingsRow(title: "终端命令 cch", subtitle: "cch claude", mono: true) {
+                Button("启用") { model.installCLI() }.buttonStyle(.cc)
             }
         case .stale(let at):
-            row("终端命令 cch", Self.displayPath(at), mono: true) {
+            CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                 HStack(spacing: 8) {
                     HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("需修复") }
                         .font(.system(size: 12)).foregroundStyle(Palette.ink2)
-                    Button("修复") { model.installCLI() }.buttonStyle(.ccPrimary)
+                    Button("修复") { model.installCLI() }.buttonStyle(.cc)
                 }
             }
         case .foreign(let at):
-            row("终端命令 cch", Self.displayPath(at), mono: true) {
+            CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                 HStack(spacing: 5) { StatusDot(color: Palette.amber); Text("已被其他程序占用") }
                     .font(.system(size: 12)).foregroundStyle(Palette.ink2)
             }
         case .installed(let at):
-            VStack(alignment: .leading, spacing: 8) {
-                row("终端命令 cch", Self.displayPath(at), mono: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                CCSettingsRow(title: "终端命令 cch", subtitle: Self.displayPath(at), mono: true) {
                     HStack(spacing: 8) {
                         HStack(spacing: 5) { StatusDot(color: Palette.green); Text("已安装") }
                             .font(.system(size: 12)).foregroundStyle(Palette.ink2)
@@ -188,7 +202,10 @@ struct PreferencesSheet: View {
                         Button("管理员安装") { model.installCLIAsAdmin() }.buttonStyle(.ccLink)
                     }
                     .padding(.horizontal, 11).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.controlSurface))
+                    // A white inset, so it does not stack a second gray on the group's surface.
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.cardSurface))
+                    .hairlineBorder(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 12).padding(.bottom, 10)
                 }
             }
         }
@@ -196,17 +213,6 @@ struct PreferencesSheet: View {
 
     /// `~/…` instead of the full home path.
     static func displayPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
-
-    private func row<C: View>(_ title: String, _ sub: String, mono: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink)
-                Text(sub).font(.system(size: 12, design: mono ? .monospaced : .default)).foregroundStyle(Palette.ink3)
-            }
-            Spacer()
-            c()
-        }
-    }
 }
 
 /// 偏好设置「新账号的配置」: title and description on top, the tiers full width below, so

@@ -861,6 +861,93 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(theme.contains("static var ccLink: CCLinkButtonStyle"))
     }
 
+    /// §5: a sheet's body and footer share one `.ccPrimary`; row actions in 偏好设置 are `.cc`.
+    func testSourceLintPreferencesSinglePrimary() throws {
+        let preferences = try source("UI/PreferencesSheet.swift")
+        XCTAssertEqual(preferences.components(separatedBy: ".ccPrimary").count - 1, 1, "偏好设置 keeps only 完成 as .ccPrimary")
+        let theme = try source("UI/Theme.swift")
+        XCTAssertTrue(theme.contains("static var ccLinkQuiet: CCLinkButtonStyle"), "neutral inline link for quiet actions")
+    }
+
+    /// Offscreen `cacheDisplay` drew a `strokeBorder` capsule's bounding-box edges as vertical lines beside
+    /// the curve. The column at the capsule's left and right extremes stays background where the curve
+    /// has turned inward: always for an explicit `hairlineBorder(Capsule())`, and for `.cc` on macOS 26+,
+    /// where it is a capsule. Older systems draw `.cc` as a rounded rectangle with straight sides, so there
+    /// the column just outside it stays background.
+    func testCapsuleEdgesLeaveNoOffscreenLines() throws {
+        let capsule = Capsule().fill(Palette.cardSurface).hairlineBorder(Capsule(), Palette.hairline2)
+            .frame(width: 80, height: 26)
+        try assertEdgeColumns(capsule, name: "hairlineBorder(Capsule())", outside: 0)
+        if #available(macOS 26.0, *) {
+            try assertEdgeColumns(Button("恢复备份") {}.buttonStyle(.cc), name: ".cc", outside: 0)
+        } else {
+            try assertEdgeColumns(Button("恢复备份") {}.buttonStyle(.cc), name: ".cc", outside: 1)
+        }
+    }
+
+    /// Renders `view` padded on white, at the window's scale and at 1x (non-Retina runners), and checks the
+    /// columns `outside` pixels beyond its left and right edges are background on the rows where a capsule's
+    /// arc has turned at least 2px inward: clear of the arc's own antialiasing, inside the band the stray
+    /// `strokeBorder` line covered.
+    private func assertEdgeColumns<V: View>(_ view: V, name: String, outside: Int) throws {
+        _ = NSApplication.shared
+        let pad: CGFloat = 20
+        let host = NSHostingView(rootView: view.padding(pad).background(Color.white).environment(\.colorScheme, .light))
+        host.appearance = NSAppearance(named: .aqua)
+        let size = host.fittingSize
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        host.frame = CGRect(origin: .zero, size: size)
+        settle(host, seconds: 0.2)
+        let oneX = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width.rounded(.up)),
+                                                  pixelsHigh: Int(size.height.rounded(.up)), bitsPerSample: 8,
+                                                  samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        oneX.size = host.bounds.size
+        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: oneX) }
+        for rep in [try renderBitmap(host), oneX] {
+            let scale = CGFloat(rep.pixelsWide) / size.width
+            let left = Int((pad * scale).rounded()) - outside
+            let right = Int(((size.width - pad) * scale).rounded()) - 1 + outside
+            let radius = (size.height - 2 * pad) * scale / 2
+            let center = pad * scale + radius
+            let rise = (radius * radius - (radius - 2) * (radius - 2)).squareRoot().rounded(.up)
+            func gray(_ x: Int, _ y: Int) throws -> CGFloat {
+                let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+            }
+            let background = try gray(2, 2)
+            for y in [Int((center - rise).rounded()), Int((center + rise).rounded())] {
+                for x in [left, right] {
+                    XCTAssertEqual(try gray(x, y), background, accuracy: 1.5 / 255,
+                                   "\(name) @\(scale)x: edge column x=\(x) y=\(y) is not background")
+                }
+            }
+        }
+    }
+
+    /// 偏好设置 in its tallest states still fits the sheet limit.
+    func testPreferencesFitSheetLimit() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)
+        defer { dispose(model, root) }
+        let states: [(String, CLIInstaller.Status, UpdateChecker.State?)] = [
+            ("cli-hint", .installed(CLIInstaller.userLink), nil),
+            ("not-installed", .notInstalled, nil),
+            ("stale", .stale(CLIInstaller.userLink), .available(version: "9.9.9", page: UpdateChecker.releasesPageURL)),
+            ("rate-limited", .notInstalled, .rateLimited(UpdateChecker.releasesPageURL, retryAfterSeconds: 60)),
+        ]
+        for (name, cli, update) in states {
+            let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache, previewUpdate: update,
+                                         previewCLIStatus: cli, previewUsage: Self.usageFixture)
+            let size = fitting(sheet, model: model)
+            XCTAssertEqual(size.width, 456, accuracy: 0.5, name)
+            XCTAssertLessThanOrEqual(size.height, Self.sheetLimit, "\(name): \(size.height)pt")
+        }
+    }
+
     /// 2. Every sheet is a CCSheet; no Spacer / fixedSize stretching or pinning its height.
     func testSourceLintSheetsUseCCSheet() throws {
         var sheets: [String] = []

@@ -160,9 +160,11 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 |---|---|---|
 | Primary | `.ccPrimary` | 系统强调色实底（macOS 26+ 为胶囊，旧版圆角矩形）。每个区域（底栏、卡片、横幅）最多 1 个，放在最右，绑定 `.keyboardShortcut(.defaultAction)` |
 | Secondary | `.cc` | 自适应表面色 + 柔和细描边（macOS 26+ 为胶囊），高 26pt。底栏与卡片的次要动作，例如「恢复备份」「取消」「好」「返回」「在访达中显示」 |
-| Inline Link | `.ccLink` | 系统 `Palette.accent` 蓝字，可带 SF Symbol（`Label(title, systemImage:)`），无边框，悬停出现浅底与手形光标，禁用时降透明度。就地轻动作，例如「生成随机口令」「复制口令」「复制」「显示 / 隐藏」「检测」「+ 添加」「管理员安装」 |
+| Inline Link | `.ccLink` / `.ccLinkQuiet` | `.ccLink` 为系统 `Palette.accent` 蓝字，可带 SF Symbol（`Label(title, systemImage:)`），无边框，悬停出现浅底与手形光标，禁用时降透明度。就地轻动作，例如「生成随机口令」「复制口令」「复制」「显示 / 隐藏」「检测」「+ 添加」「管理员安装」。`.ccLinkQuiet` 为中性 `Palette.ink2` 灰字变体，用于不鼓励的弱动作，例如扩展行「更新」旁的「移除」 |
 | Icon | `IconButtonStyle` | 28×28 图标按钮。必须带 `.help(...)` 与 `.accessibilityLabel(...)`；始终可见，**禁止** `.opacity(hover ? 1 : 0)` 一类悬停才出现的隐藏写法 |
 
+- 一个弹窗的正文与底栏合计最多 1 个 `.ccPrimary`（通常是底栏「完成」）；正文行内动作一律 `.cc`（`testSourceLintPreferencesSinglePrimary` 锁定偏好设置）。
+- 细描边统一用 `hairlineBorder(shape, color, width:)`（`Theme.swift`，偶奇填充环），不用 `.overlay(shape.strokeBorder(...))`：后者在离屏 `cacheDisplay` 渲染时沿形状外接矩形多画出竖线（`testCapsuleEdgesLeaveNoOffscreenLines` 锁定）。`.cc` 不带外溢阴影。
 - 隐藏标题的开关（`labelsHidden()`）必须带 `.accessibilityLabel`，例如工具栏电源开关读作「启动 / 关机」。
 
 - 不再有 ghost、danger、amber 实底样式。破坏性动作走原生确认框（`Dialogs.swift`，`role: .destructive`）。
@@ -181,6 +183,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
 - **高度跟随内容双向变化**：`SheetWindowSizer` 读取内容的理想高度，保持窗口顶边 `maxY` 不动，平滑调整窗口高度（变化超过 1pt 才动），并同步 `contentMinSize` / `contentMaxSize`。限高为 `min(700pt, 屏幕可见高度 − 60pt)`，弹窗拖到其他显示器或显示器参数变化时重新计算。同一弹窗内从「独立代理」切到「本机网络」或「离线」时，窗口真实缩回，不留上下空白（`testSheetShrinksInPlace` 锁定）。实测 macOS 27.0.1（26A434）上，系统把弹窗居中显示在主窗口上，调整后由系统重新居中，顶边随之移动半个高度差，属系统行为。系统开启「减少动态效果」时窗口直接跳到新高度，不做动画。正文是否显示滚动条按窗口实际限高判断，短屏同样可滚。
 - 表单输入统一用 `CCTextField`：`.text`（比例字体，账号名称）、`.mono`（等宽，节点链接与账号 ID）、`.secure`（等宽，口令，可带行内「显示 / 隐藏」）。圆角 10，聚焦时柔和强调色描边，错误提示在下方，12pt `Palette.red`。
 - 分段控件 `CCSegmented` 在 macOS 26+ 采用同心胶囊造型，跟随深浅色自适应。
+- **设置类列表**（偏好设置、扩展）统一用 `CCGroupBox`（`Palette.controlSurface` 底、圆角 10、`hairlineBorder`）分组，组内行用 `CCSettingsRow`（13pt medium `ink` 标题、可选 12pt `ink3` 副标题，可等宽；内边距水平 12 / 垂直 10），行间用 `CCGroupDivider`（0.5pt `Palette.hairline`，左缩进 12）。组之间间距 12，不加组标题；组内不再叠一层 `controlSurface` 灰底，需要内嵌框时用 `cardSurface`。偏好设置分三组：「新账号的配置」；运行环境 / Claude Code / 终端命令 `cch` / `cchouse`；磁盘占用。
 
 ## 7. 新建与恢复账号（Direction B）
 
@@ -280,7 +283,7 @@ Claude Code 优先，内置浏览器会话只作运行中的回退展示（Issue
   - 服务行左侧显示 24pt 图标，优先使用已安装制品的 `icon.png`。未安装、图标缺失或无法显示时使用名称首字。
   - 安装中按钮位置显示带量纲的进度（`已下载 / 总量 MB`），完成后变为「移除」。
   - 需要更高 App 版本的条目按钮禁用并提示「需要更新 cchouse」。
-  - 已安装的官方扩展若有兼容且制品不同的更高版本，第二行显示「版本 <旧版> → <新版>」，右侧依次显示 `.ccLink`「移除」和 `.cc`「更新」。更新中按钮位置显示「正在更新 x / y MB」。
+  - 已安装的官方扩展若有兼容且制品不同的更高版本，第二行显示「版本 <旧版> → <新版>」，右侧依次显示 `.ccLinkQuiet`「移除」和 `.cc`「更新」。更新中按钮位置显示「正在更新 x / y MB」。
   - 已安装但不在索引结果中的官方扩展名称后附 11pt `ink3`「已下架」，只提供「移除」。
   - 本地安装（`cch plugin add`）的扩展名称后附 11pt `ink3`「本地」，只提供「移除」。
   - 正在移除的条目按钮位置显示「正在移除…」。
