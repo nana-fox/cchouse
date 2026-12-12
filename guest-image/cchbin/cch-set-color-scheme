@@ -1,64 +1,288 @@
-#!/bin/sh
-# Mirrors the Mac's light / dark appearance into GTK and Chromium (#288). guestd runs it as the desktop user
-# from /mnt/cchbin: the App ships it, so disks provisioned before it existed have it too.
-# GTK reads settings.ini when a program starts, so Chromium opens in the right scheme without a white flash.
-# When xdg-desktop-portal-gtk is installed, it relays the dconf key and Chromium switches while running.
-set -eu
-umask 077
+#!/usr/bin/python3 -I
+"""Apply one guestd appearance revision as the desktop user, including on older disks."""
 
-case "${1:-}" in
-    dark) prefer=1 scheme="'prefer-dark'" ;;
-    light) prefer=0 scheme="'default'" ;;
-    *) exit 2 ;;
-esac
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
 
-key=gtk-application-prefer-dark-theme
 
-ini="$HOME/.config/gtk-3.0/settings.ini"
-mkdir -p "${ini%/*}"
-# The user's own symlink (dotfiles) stays a symlink: the new file replaces its target instead. Only a
-# link to an existing regular file is followed; one to a directory or to nothing is left alone, so no
-# file or directory is created through someone else's link.
-if [ -L "$ini" ]; then
-    [ -f "$ini" ] || exit 1
-    target=$(readlink -f -- "$ini") || exit 1
-    [ -f "$target" ] || exit 1
-    ini=$target
-fi
-# A directory in the file's place would swallow the new file (mv moves into it); write nothing.
-[ ! -d "$ini" ] || exit 1
+HOME = Path.home()
+STATE = HOME / ".local/state/cchouse"
+CONFIG = STATE / "xsettingsd.conf"
+RECEIPT = STATE / "xsettingsd.applied"
+SECOND_THEME = 10
+THEME_FAILED = 11
 
-tmp=$(mktemp "${ini%/*}/.settings.XXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
-if [ -f "$ini" ]; then
-    # Replace (or add) the key in [Settings]; every other line stays as it was.
-    awk -v key="$key" -v value="$prefer" '
-        /^[[:space:]]*\[/ {
-            if (in_settings && !done) { print key "=" value; done = 1 }
-            in_settings = ($0 ~ /^[[:space:]]*\[Settings\][[:space:]]*$/)
-            if (in_settings) seen = 1
-        }
-        in_settings && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
-            if (!done) { print key "=" value; done = 1 }
-            next
-        }
-        { print }
-        END {
-            if (!done) {
-                if (!seen) print "[Settings]"
-                print key "=" value
-            }
-        }' "$ini" > "$tmp"
-else
-    printf '[Settings]\n%s=%s\n' "$key" "$prefer" > "$tmp"
-fi
-mv -f -- "$tmp" "$ini"
-trap - EXIT
 
-# Before the desktop session exists there is no bus; guestd applies the scheme again once X is up.
-bus="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
-if [ -S "$bus" ] && command -v dconf >/dev/null 2>&1; then
-    DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" timeout 2 \
-        dconf write /org/gnome/desktop/interface/color-scheme "$scheme" >/dev/null 2>&1 || :
-fi
-exit 0
+def check(condition):
+    if not condition:
+        raise ValueError("appearance state unavailable")
+
+
+def read(path):
+    try:
+        check(stat.S_ISREG(path.lstat().st_mode))
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def write(path, data):
+    if read(path) == data:
+        return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return True
+
+
+def gtk_startup(dark):
+    ini = HOME / ".config/gtk-3.0/settings.ini"
+    ini.parent.mkdir(parents=True, exist_ok=True)
+    if ini.is_symlink():
+        ini = ini.resolve(strict=True)
+    key = b"gtk-application-prefer-dark-theme"
+    setting = key + (b"=1\n" if dark else b"=0\n")
+    result = []
+    inside = done = False
+    for line in read(ini).splitlines(keepends=True):
+        if line.lstrip().startswith(b"["):
+            if inside and not done:
+                result.append(setting)
+                done = True
+            inside = line.strip() == b"[Settings]"
+        if inside and line.partition(b"=")[0].strip() == key:
+            if not done:
+                result.append(setting)
+                done = True
+        else:
+            result.append(line)
+    if not done:
+        if result and not result[-1].endswith(b"\n"):
+            result.append(b"\n")
+        if not inside:
+            result.append(b"[Settings]\n")
+        result.append(setting)
+    write(ini, b"".join(result))
+
+
+def theme_files(theme, dark):
+    # GTK 3 ships the resources without an Adwaita-dark theme directory. Track the
+    # inode we installed so an edited stylesheet can be repaired without replacing
+    # an unrelated file, directory or symlink occupying one of our names.
+    variant = "-dark" if dark else ""
+    css = f'@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk{variant}.css");\n'.encode()
+    root = HOME / ".local/share/themes"
+    root.mkdir(parents=True, exist_ok=True)
+    repaired = False
+    for name in (theme, theme + "-sync"):
+        directory = root / name
+        marker = directory / ".cchouse"
+        if not directory.exists():
+            directory.mkdir()
+            write(marker, b"new")
+        check(not directory.is_symlink() and directory.is_dir() and directory.stat().st_uid == os.getuid())
+        gtk = directory / "gtk-3.0"
+        check(not gtk.is_symlink())
+        path = gtk / "gtk.css"
+        owned = read(marker)
+        if path.exists():
+            info = path.lstat()
+            check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid())
+            if read(path) == css:
+                continue
+            check(owned == str(info.st_ino).encode())
+        else:
+            check((owned == b"new" or owned.isdigit()) and not path.is_symlink())
+        gtk.mkdir(exist_ok=True)
+        write(path, css)
+        write(marker, str(path.stat().st_ino).encode())
+        repaired = True
+    return repaired
+
+
+def merge(updates):
+    # The baked-in --serve waits only one second for this lock. No X calls,
+    # subprocesses or sleeps inside the read/merge/rename critical section.
+    fd = os.open(STATE / "display-scale.lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb"):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lines = read(CONFIG).splitlines(keepends=True)
+        kept = [line for line in lines if (line.split(None, 1) or [b""])[0] not in updates]
+        if kept and not kept[-1].endswith(b"\n"):
+            kept.append(b"\n")
+        kept.extend(key + b" " + value + b"\n" for key, value in updates.items())
+        write(CONFIG, b"".join(kept))
+
+
+def run(*args, data=None, timeout=1):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=timeout).stdout
+
+
+def selection():
+    # The X11 selection can change independently of both the config and the PID file.
+    x = ctypes.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    display = ctypes.c_void_p(x.XOpenDisplay(None))
+    check(display.value)
+    try:
+        atom = x.XInternAtom(display, b"_XSETTINGS_S0", 0)
+        window = x.XGetSelectionOwner(display, atom)
+        check(window)
+        return window
+    finally:
+        x.XCloseDisplay(display)
+
+
+def owner():
+    pid = int(read(STATE / "xsettingsd.pid"))
+    check(pid > 1)
+    proc = Path("/proc") / str(pid)
+    check(proc.stat().st_uid == os.getuid())
+    check(os.readlink(proc / "exe") == "/usr/bin/xsettingsd")
+    check((proc / "cmdline").read_bytes() == b"/usr/bin/xsettingsd\0-c\0" + bytes(CONFIG) + b"\0")
+    mask = re.search(rb"^SigCgt:\s+([0-9a-fA-F]+)$", (proc / "status").read_bytes(), re.M)
+    check(mask and int(mask[1], 16) & 1)
+    start = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19]
+    return pid, start, selection(), Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+
+
+def live():
+    return dict(line.split(None, 1) for line in run("dump_xsettings").splitlines() if line.strip())
+
+
+def reload_settings(identity, expected):
+    fd = os.pidfd_open(identity[0])
+    try:
+        check(owner() == identity)
+        signal.pidfd_send_signal(fd, signal.SIGHUP)
+    finally:
+        os.close(fd)
+    for _ in range(12):
+        values = live()
+        check(owner() == identity)
+        if expected.items() <= values.items():
+            return
+        time.sleep(0.025)
+    raise ValueError("XSettings readback failed")
+
+
+def apply(scheme, scale, finish):
+    STATE.mkdir(parents=True, exist_ok=True)
+    theme = None if scheme == "-" else "cchouse-" + scheme
+    dark = scheme == "dark"
+    repaired = False
+    if theme:
+        try:
+            gtk_startup(dark)
+            repaired = theme_files(theme, dark)
+        except (OSError, ValueError, RuntimeError):
+            # A user-owned GTK path can remain unavailable across retries.
+            # Confirm DPI separately, without publishing the rejected theme.
+            # A failed second phase must restart from the latest revision.
+            if finish:
+                raise
+            if scale:
+                publish(None, scale, finish=False, repaired=False)
+            return THEME_FAILED
+    return publish(theme, scale, finish, repaired)
+
+
+def publish(theme, scale, finish, repaired):
+    values = {}
+    if scale:
+        dpi = int(scale) * 96
+        values[b"Xft/DPI"] = str(dpi * 1024).encode()
+    if theme:
+        values[b"Net/ThemeName"] = f'"{theme}"'.encode()
+
+    # A PID file survives reboot. Stage the initial DPI for --serve even
+    # when its predecessor is gone. Never signal an unverified process.
+    try:
+        identity = owner()
+    except (OSError, ValueError):
+        check(not finish)
+        if scale or CONFIG.exists():
+            merge(values)
+        check(not os.environ.get("DISPLAY") or not Path("/tmp/.X11-unix/X0").exists())
+        return 0
+
+    if scale and not re.search(rb"^Xft\.dpi:\s*" + str(dpi).encode() + rb"\s*$", run("xrdb", "-query"), re.M):
+        run("xrdb", "-merge", data=f"Xft.dpi: {dpi}\n".encode())
+    observed = live()
+    check(owner() == identity)
+    receipt = repr((identity, theme)).encode()
+    previous = read(RECEIPT)
+    confirmed = previous == receipt
+    if finish:
+        check(theme and not repaired and previous == b"sync " + receipt)
+        check(observed.get(b"Net/ThemeName") == f'"{theme}-sync"'.encode())
+    # Chromium 156 samples the previous GTK colors on a theme-name change.
+    # Publish an alias of the new theme first, then let guestd wait off-lock.
+    if theme and not finish and (repaired or not confirmed or
+                                 observed.get(b"Net/ThemeName") != values[b"Net/ThemeName"]):
+        values[b"Net/ThemeName"] = f'"{theme}-sync"'.encode()
+        merge(values)
+        RECEIPT.unlink(missing_ok=True)
+        reload_settings(identity, values)
+        write(RECEIPT, b"sync " + receipt)
+        return SECOND_THEME
+    merge(values)
+    if finish or not confirmed or not values.items() <= observed.items():
+        RECEIPT.unlink(missing_ok=True)
+        reload_settings(identity, values)
+        write(RECEIPT, receipt)
+    return 0
+
+
+def dconf(scheme):
+    bus = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "bus"
+    if scheme != "-" and bus.is_socket() and shutil.which("dconf"):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bus)
+        key = "/org/gnome/desktop/interface/color-scheme"
+        target = "'prefer-dark'" if scheme == "dark" else "'default'"
+        if run("dconf", "read", key).strip() != target.encode():
+            run("dconf", "write", key, target, timeout=2)
+
+
+def main(args):
+    os.umask(0o077)
+    finish = args[-1:] == ["--finish"]
+    if finish:
+        args = args[:-1]
+    if not 1 <= len(args) <= 2 or args[0] not in ("dark", "light", "-"):
+        return 2
+    scheme = args[0]
+    scale = args[1] if len(args) == 2 else None
+    if (scale is not None and scale not in ("1", "2")) or scheme == "-" and not scale:
+        return 2
+    result = apply(scheme, scale, finish)
+    # The portal can follow the requested scheme even if GTK paths conflict.
+    # For two-stage changes only the verified final phase may notify it.
+    if result in (0, THEME_FAILED):
+        try:
+            dconf(scheme)
+        except (OSError, subprocess.SubprocessError):
+            return THEME_FAILED
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        sys.exit(1)

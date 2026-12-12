@@ -1,18 +1,13 @@
 //! #288: the Mac's light / dark appearance for GTK and Chromium.
 //!
-//! `cch-set-color-scheme` (the App's copy in /mnt/cchbin, run as the desktop user) writes GTK's
-//! settings.ini, which Chromium reads when it starts, and the dconf key that xdg-desktop-portal-gtk
-//! relays to a running Chromium. Chromium starts with the desktop session, in parallel with guestd, so
-//! the scheme at boot comes from the VM itself: the App attaches the `cchdark` virtiofs tag when it is
-//! dark, and guestd applies that scheme as it starts, before the host connects. That is early, not
-//! ordered: Chromium usually reads settings.ini afterwards, but nothing waits for it, and a Chromium that
-//! started first (without the portal) picks the scheme up at its next start. The host's later
-//! `color_scheme` ops, and the desktop becoming ready (the session bus exists only then), apply the
-//! latest scheme again.
+//! The App ships `cch-set-color-scheme` in /mnt/cchbin. It sets GTK's startup preference and
+//! notifies running clients through xsettingsd and, when installed, the desktop portal via dconf.
+//! Chromium and guestd start in parallel. The `cchdark` virtiofs tag lets us apply the boot scheme
+//! before the host connects. Desktop readiness and the host's later `color_scheme` ops replay the
+//! latest scheme once the desktop services are available.
 //!
-//! The helper runs on a worker task, never on the control connection: `color_scheme` only records the
-//! latest scheme, so a slow helper cannot hold up `ping` or the share fence, and changes that arrive
-//! while it runs collapse into one run with the newest scheme.
+//! One watch channel coalesces scale and theme together. Scale requests await an actual
+//! application result off the control lane. Scheme requests only acknowledge admission.
 
 use std::{
     fs, io,
@@ -21,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::{sync::watch, time::timeout};
 
 use super::{
     desktop::Geometry,
@@ -35,10 +30,23 @@ const HELPER: &str = "/mnt/cchbin/cch-set-color-scheme";
 const VIRTIOFS: &str = "/sys/fs/virtiofs";
 const DARK_TAG: &str = "cchdark";
 
+const RETRIES: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+];
+
+#[derive(Clone, Default)]
+struct Desired {
+    scheme: Option<ColorScheme>,
+    scale: Option<u8>,
+    // Shared with subsequent color-only updates until a scale replaces this one.
+    reply: Option<watch::Sender<Option<bool>>>,
+}
+
 pub(crate) struct Appearance {
     helper: PathBuf,
-    /// The latest scheme; the worker applies it, and exits once this is dropped.
-    scheme: watch::Sender<Option<ColorScheme>>,
+    desired: watch::Sender<Desired>,
 }
 
 impl Appearance {
@@ -52,9 +60,12 @@ impl Appearance {
         helper: PathBuf,
         boot: Option<ColorScheme>,
     ) -> Self {
-        let (scheme, latest) = watch::channel(boot);
+        let (desired, latest) = watch::channel(Desired {
+            scheme: boot,
+            ..Desired::default()
+        });
         tokio::spawn(apply_latest(user, helper.clone(), latest, ready));
-        Self { helper, scheme }
+        Self { helper, desired }
     }
 
     /// Records the scheme and returns at once; the worker applies it.
@@ -62,8 +73,34 @@ impl Appearance {
         if !self.helper.is_file() {
             return Err(invalid("color scheme helper unavailable"));
         }
-        self.scheme.send_replace(Some(scheme));
+        self.desired
+            .send_modify(|value| value.scheme = Some(scheme));
         Ok(())
+    }
+
+    pub(crate) fn replay(&self) {
+        self.desired.send_modify(|_| {});
+    }
+
+    pub(crate) async fn scale(&self, scale: u8) -> io::Result<()> {
+        if !self.helper.is_file() {
+            return Err(invalid("display scale helper unavailable"));
+        }
+        let (tx, mut rx) = watch::channel(None);
+        self.desired.send_modify(|value| {
+            value.scale = Some(scale);
+            value.reply = Some(tx);
+        });
+        // If coalesced away before application, the sender closes without a success.
+        if matches!(
+            timeout(Duration::from_secs(3), rx.changed()).await,
+            Ok(Ok(()))
+        ) && *rx.borrow() == Some(true)
+        {
+            Ok(())
+        } else {
+            Err(invalid("could not update display scale"))
+        }
     }
 }
 
@@ -84,49 +121,108 @@ fn boot_scheme(virtiofs: &Path) -> Option<ColorScheme> {
 async fn apply_latest(
     user: Arc<GuestUser>,
     helper: PathBuf,
-    mut scheme: watch::Receiver<Option<ColorScheme>>,
+    mut desired: watch::Receiver<Desired>,
     mut ready: watch::Receiver<Option<Geometry>>,
 ) {
     let mut desktop = true;
+    let mut retry = 0;
     loop {
-        let latest = *scheme.borrow_and_update();
-        if let Some(latest) = latest
-            && let Err(error) = apply(&user, &helper, latest).await
-        {
-            eprintln!("cch-guestd: color scheme {}: {error}", latest.as_str());
+        let value = desired.borrow_and_update().clone();
+        let mut delay = None;
+        if value.scheme.is_some() || value.scale.is_some() {
+            let result = apply(&user, &helper, &value, &desired).await;
+            let Ok(changed) = desired.has_changed() else {
+                return;
+            };
+            if changed {
+                retry = 0;
+                continue;
+            }
+            if let Some(reply) = &value.reply {
+                reply.send_if_modified(|status| {
+                    if status.is_some() {
+                        return false;
+                    }
+                    *status = Some(result.is_ok());
+                    true
+                });
+            }
+            let error = match result {
+                Ok(Applied::Complete) => None,
+                Ok(Applied::ThemeFailed) => Some(invalid("could not update GTK theme or dconf")),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                eprintln!("cch-guestd: appearance: {error}");
+                delay = RETRIES.get(retry).copied();
+            }
         }
-        // Wait for a newer scheme, or for the desktop to become ready.
+        drop(value);
         loop {
             tokio::select! {
-                changed = scheme.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
+                biased;
+                changed = desired.changed() => {
+                    if changed.is_err() { return; }
+                    retry = 0;
                     break;
                 }
                 changed = ready.changed(), if desktop => match changed {
-                    Ok(()) if ready.borrow_and_update().is_some() => break,
+                    Ok(()) if ready.borrow_and_update().is_some() => {
+                        retry = 0;
+                        break;
+                    }
                     Ok(()) => {}
                     Err(_) => desktop = false,
                 },
+                () = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => {
+                    retry += 1;
+                    break;
+                }
             }
         }
     }
 }
 
-async fn apply(user: &GuestUser, helper: &Path, scheme: ColorScheme) -> io::Result<()> {
-    if !helper.is_file() {
-        return Err(invalid("color scheme helper unavailable"));
+enum Applied {
+    Complete,
+    // The scale has been confirmed. Retry the scheme without failing that request.
+    ThemeFailed,
+}
+
+// The helper exits between the two GTK notifications. No guest lock or subprocess
+// survives the wait. A newer watch revision invalidates the pending second publish.
+async fn apply(
+    user: &GuestUser,
+    helper: &Path,
+    value: &Desired,
+    desired: &watch::Receiver<Desired>,
+) -> io::Result<Applied> {
+    const NEEDS_SECOND_THEME: i32 = 10;
+    const THEME_FAILED: i32 = 11;
+    for finish in [false, true] {
+        let mut command = user.command(helper, Spawn::default())?;
+        command.arg(value.scheme.map_or("-", ColorScheme::as_str));
+        if let Some(scale) = value.scale {
+            command.arg(scale.to_string());
+        }
+        if finish {
+            command.arg("--finish");
+        }
+        let (status, _) = bounded_output(command, 4096, Duration::from_secs(5))
+            .await
+            .map_err(|_| invalid("appearance helper unavailable"))?;
+        match status.code() {
+            Some(0) => return Ok(Applied::Complete),
+            Some(THEME_FAILED) => return Ok(Applied::ThemeFailed),
+            Some(NEEDS_SECOND_THEME) if !finish => {}
+            _ => break,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if desired.has_changed().unwrap_or(true) {
+            return Err(invalid("appearance superseded"));
+        }
     }
-    let mut command = user.command(helper, Spawn::default())?;
-    command.arg(scheme.as_str());
-    let (status, _) = bounded_output(command, 4096, Duration::from_secs(5))
-        .await
-        .map_err(|_| invalid("color scheme helper unavailable"))?;
-    if !status.success() {
-        return Err(invalid("could not update color scheme"));
-    }
-    Ok(())
+    Err(invalid("could not update guest appearance"))
 }
 
 #[cfg(test)]
@@ -182,6 +278,100 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         applied(scratch)
+    }
+
+    #[tokio::test]
+    async fn transient_failure_retries_without_another_host_message() {
+        let scratch = Scratch::new("appearance-retry");
+        let helper = recorder(&scratch, "helper", 1);
+        let (_ready, appearance) = appearance(&scratch, helper, None);
+        appearance.set(ColorScheme::Dark).unwrap();
+        assert_eq!(until_applied(&scratch, 1).await, ["helper dark"]);
+        recorder(&scratch, "helper", 0);
+        assert_eq!(
+            until_applied(&scratch, 2).await,
+            ["helper dark", "helper dark"]
+        );
+    }
+
+    #[tokio::test]
+    async fn scale_reports_first_application_and_replays_both_fields() {
+        let scratch = Scratch::new("appearance-scale");
+        let helper = scratch.0.join("helper");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{0}/applied'\nexit $(cat '{0}/status')\n",
+                scratch.0.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let status = scratch.0.join("status");
+        let (ready, appearance) = appearance(&scratch, helper, None);
+        fs::write(&status, "1").unwrap();
+        assert!(appearance.scale(2).await.is_err());
+        fs::write(&status, "11").unwrap();
+        appearance.set(ColorScheme::Dark).unwrap();
+        appearance.scale(1).await.unwrap();
+        // A GTK or dconf failure retries even though XSettings already confirmed DPI.
+        assert_eq!(
+            until_applied(&scratch, 3).await,
+            ["- 2", "dark 1", "dark 1"]
+        );
+        fs::write(&status, "0").unwrap();
+        appearance.set(ColorScheme::Light).unwrap();
+        assert_eq!(until_applied(&scratch, 4).await.last().unwrap(), "light 1");
+        appearance.replay();
+        assert_eq!(until_applied(&scratch, 5).await.last().unwrap(), "light 1");
+        ready.send_replace(Some(Geometry {
+            width: 1280,
+            height: 800,
+        }));
+        assert_eq!(until_applied(&scratch, 6).await.last().unwrap(), "light 1");
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        assert_eq!(
+            applied(&scratch).len(),
+            6,
+            "stale retries must be cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_revision_discards_the_pending_second_theme() {
+        let scratch = Scratch::new("appearance-finish");
+        let helper = scratch.0.join("helper");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}/applied'\n[ \"$2\" = --finish ] || exit 10\n",
+                scratch.0.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let (_ready, appearance) = appearance(&scratch, helper, Some(ColorScheme::Dark));
+        assert_eq!(until_applied(&scratch, 1).await, ["dark"]);
+        appearance.set(ColorScheme::Light).unwrap();
+        assert_eq!(
+            until_applied(&scratch, 3).await,
+            ["dark", "light", "light --finish"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_persistent_failure_stops_after_three_retries() {
+        let scratch = Scratch::new("appearance-budget");
+        let begin = std::time::Instant::now();
+        let (_ready, _appearance) = appearance(
+            &scratch,
+            recorder(&scratch, "helper", 1),
+            Some(ColorScheme::Dark),
+        );
+        assert_eq!(until_applied(&scratch, 4).await.len(), 4);
+        assert!(begin.elapsed() >= Duration::from_millis(4250));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(applied(&scratch).len(), 4);
     }
 
     #[tokio::test]

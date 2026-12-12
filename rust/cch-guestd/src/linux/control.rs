@@ -90,6 +90,7 @@ impl Control {
         let (reader, writer) = split(stream);
         let (responses, rx) = mpsc::channel(8);
         let desktop = desktop_apps::Connection::new(Arc::clone(&self.apps))?;
+        self.appearance.replay();
         let output = write_output(
             writer,
             rx,
@@ -129,6 +130,7 @@ impl Control {
         let mut bytes = Vec::new();
         // Dropping the connection's tasks cancels both running and queued status requests.
         let mut status_tasks = JoinSet::new();
+        let mut scale_reply: Option<(String, std::pin::Pin<Box<Response>>)> = None;
         let desktop = desktop.map(|connection| {
             let (sender, mut inbox) = mpsc::channel::<DesktopRequest>(4);
             let responses = responses.clone();
@@ -152,7 +154,31 @@ impl Control {
             });
             DesktopLane { sender, connection }
         });
-        while read_line(&mut reader, &mut bytes, MAX_LINE).await? {
+        loop {
+            // Poll the scale request in wire order, but keep reading controls while
+            // it awaits application. Keep a partial read alive across a reply.
+            let has_line = {
+                let read = read_line(&mut reader, &mut bytes, MAX_LINE);
+                tokio::pin!(read);
+                if let Some((_, reply)) = &mut scale_reply {
+                    tokio::select! {
+                        biased;
+                        value = reply => {
+                            scale_reply = None;
+                            responses.send(line(&value, MAX_LINE)).await.map_err(|_| {
+                                io::Error::new(io::ErrorKind::BrokenPipe, "control channel closed")
+                            })?;
+                            read.await?
+                        }
+                        result = &mut read => result?,
+                    }
+                } else {
+                    read.await?
+                }
+            };
+            if !has_line {
+                break;
+            }
             let message: Value =
                 serde_json::from_slice(&bytes).map_err(|_| invalid("invalid request JSON"))?;
             let id = message["id"]
@@ -223,6 +249,13 @@ impl Control {
                     }
                     json!({"id": id, "ok": false, "error": "claude_status busy"})
                 }
+                Ok(request) if matches!(request.operation, Operation::DisplayScale { .. }) => {
+                    let next = (id, Box::pin(respond(request)));
+                    let Some((previous, _)) = scale_reply.replace(next) else {
+                        continue;
+                    };
+                    json!({"id": previous, "ok": false, "error": "display_scale superseded"})
+                }
                 Ok(request) => respond(request).await,
                 Err(_) => json!({"id": id, "ok": false, "error": "invalid operation or arguments"}),
             };
@@ -272,19 +305,7 @@ impl Control {
                     .ok_or_else(|| invalid("scroll unavailable"))?;
                 wheel.scroll(dx, dy)?;
             }
-            Operation::DisplayScale { scale } => {
-                let mut command = self
-                    .desktop
-                    .user
-                    .command("/usr/local/bin/cch-set-display-scale", Spawn::default())?;
-                command.arg(scale.to_string());
-                let (status, _) = bounded_output(command, 4096, Duration::from_secs(3))
-                    .await
-                    .map_err(|_| invalid("display scale helper unavailable"))?;
-                if !status.success() {
-                    return Err(invalid("could not update display scale"));
-                }
-            }
+            Operation::DisplayScale { scale } => self.appearance.scale(scale).await?,
             Operation::ColorScheme { scheme } => self.appearance.set(scheme)?,
             Operation::SyncTime { unix_secs } => {
                 return Ok(json!({"adjusted": clock::sync_time(unix_secs)?}));
@@ -748,6 +769,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_burst_of_display_scales_retains_the_last_request() {
+        let mut connection = Connection::start(
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
+            |request| async move {
+                if matches!(request.operation, Operation::DisplayScale { scale: 2 }) {
+                    return std::future::pending().await;
+                }
+                json!({"id": request.id, "ok": true})
+            },
+        );
+        for i in 0..12 {
+            connection
+                .send(json!({"id": i.to_string(), "op":"display_scale","scale":2}))
+                .await;
+        }
+        connection
+            .send(json!({"id":"last","op":"display_scale","scale":1}))
+            .await;
+        for i in 0..12 {
+            let reply = connection.receive().await;
+            assert_eq!(reply["id"], i.to_string());
+            assert_eq!(reply["ok"], false);
+        }
+        connection.expect_ok("last").await;
+        connection.finish().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_slow_color_scheme_helper_does_not_delay_ping() {
         let scratch = state::tests::Scratch::new("color-scheme-lane");
         let helper = scratch.0.join("slow-helper");
@@ -768,6 +818,7 @@ mod tests {
                 async move {
                     let result = match request.operation {
                         Operation::ColorScheme { scheme } => appearance.set(scheme),
+                        Operation::DisplayScale { scale } => appearance.scale(scale).await,
                         _ => Ok(()),
                     };
                     json!({"id": request.id, "ok": result.is_ok()})
@@ -775,6 +826,13 @@ mod tests {
             },
         );
         // Each response is due within RESPONSE_TIMEOUT, while the helper is still running.
+        connection
+            .send(json!({"id":"scale","op":"display_scale","scale":2}))
+            .await;
+        connection
+            .send(json!({"id":"input","op":"ime_reset","generation":1}))
+            .await;
+        connection.expect_ok("input").await;
         for scheme in ["dark", "light", "dark"] {
             connection
                 .send(json!({"id":"scheme","op":"color_scheme","scheme":scheme}))

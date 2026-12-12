@@ -3,10 +3,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
 import os
+import fcntl
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
+from unittest.mock import Mock, patch
 
 files = Path(sys.argv[1]) / 'files'
 with tempfile.TemporaryDirectory() as directory:
@@ -78,5 +81,134 @@ cat "$2" >> "$TEST_LOG"
     for invalid in ('', '0', '3', '1.0', '02'):
         assert scale(invalid) == 2
     assert config.read_text() == 'Xft/DPI 98304\n'
-print('guest display: DRM updates, Chromium native scale, 96/192 DPI, and scale received before X11')
+
+    # Host display_scale now goes through the App helper. Only --serve is baked in.
+    helper = files.parent / 'cchbin/cch-set-color-scheme'
+    with patch.dict(os.environ, environment):
+        apply = runpy.run_path(str(helper))['main']
+    scope = apply.__globals__
+    # A previous boot left its PID file. Before X exists, --serve must still
+    # consume the new DPI on its first start, without signalling that PID.
+    pidfile = config.parent / 'xsettingsd.pid'
+    pidfile.write_text('999999\n')
+    reload = Mock()
+    with patch.dict(scope, owner=Mock(side_effect=ProcessLookupError), reload_settings=reload):
+        with patch.dict(os.environ, DISPLAY=''):
+            assert apply(['dark', '2']) == 0
+        log.write_text('')
+        assert scale('--serve') == 0
+        assert log.read_text().splitlines()[:2] == ['Xft.dpi: 192', 'Xft/DPI 196608']
+        # Once X exists, a missing owner must not be acknowledged as live.
+        with patch.dict(os.environ, DISPLAY=':0'), patch.object(Path, 'exists', return_value=True):
+            try:
+                apply(['-', '2'])
+                raise AssertionError('acknowledged an unavailable daemon')
+            except ValueError:
+                pass
+    reload.assert_not_called()
+    observed = {}
+    publications = []
+    xft = []
+    writes = []
+
+    def unlocked():
+        with (config.parent / 'display-scale.lock').open('a') as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def run(*args, data=None, **kwargs):
+        unlocked()
+        if args[0] == 'dconf':
+            assert args[2] == '/org/gnome/desktop/interface/color-scheme'
+            if args[1] == 'read':
+                return writes[-1].encode()
+            assert args[1] == 'write'
+            writes.append(args[3])
+            return b''
+        assert args[0] == 'xrdb'
+        if args[1] == '-query':
+            return xft[-1] if xft else b''
+        assert args[1] == '-merge'
+        xft.append(data)
+
+    def reload_settings(identity, expected):
+        unlocked()
+        publications.append(config.read_bytes())
+        observed.update(expected)
+
+    scope.update(run=run, owner=lambda: (42, 1, 1, 1), live=lambda: dict(observed),
+                 reload_settings=reload_settings)
+    os.environ['XDG_RUNTIME_DIR'] = str(root / 'no-bus')
+    config.write_bytes(b'Xft/Antialias 1\nXft/DPI 196608\n')
+    # Scheme first, with unknown scale. Preserve the existing 2x setting.
+    assert apply(['dark']) == 10
+    unlocked()
+    assert apply(['dark', '--finish']) == 0
+    assert b'Xft/DPI 196608\n' in config.read_bytes()
+    for factor in [1, 2, 1]:
+        assert apply(['dark', str(factor)]) == 0
+        assert xft[-1] == f'Xft.dpi: {96 * factor}\n'.encode()
+        assert config.read_text().splitlines() == [
+            'Xft/Antialias 1', f'Xft/DPI {98304 * factor}', 'Net/ThemeName "cchouse-dark"']
+    assert len(publications) == 5 and len(xft) == 3
+    assert apply(['dark', '1']) == 0
+    assert len(publications) == 5 and len(xft) == 3
+    # Scale first. It must keep the theme, then publish the new scheme and DPI together.
+    assert apply(['-', '2']) == 0
+    assert 'Net/ThemeName "cchouse-dark"' in config.read_text()
+    assert apply(['light', '2']) == 10
+    assert apply(['light', '2', '--finish']) == 0
+    assert config.read_text().endswith('Xft/DPI 196608\nNet/ThemeName "cchouse-light"\n')
+    # Theme preparation can fail indefinitely. Keep the confirmed theme and
+    # report partial success only after the scale itself has been applied.
+    ini = home / '.config/gtk-3.0/settings.ini'
+    css = home / '.local/share/themes/cchouse-dark/gtk-3.0/gtk.css'
+    for conflict, factor in [(ini, 1), (css, 2)]:
+        saved = conflict.with_suffix('.saved')
+        conflict.rename(saved)
+        if conflict == css:
+            conflict.write_bytes(b'/* user */')
+        else:
+            conflict.mkdir()
+        with patch.object(Path, 'is_socket', return_value=True), patch.object(scope['shutil'], 'which', return_value='dconf'):
+            writes[:] = ["'default'"]
+            before = dict(observed)
+            assert apply(['dark']) == 11
+            assert observed == before and writes == ["'default'", "'prefer-dark'"]
+            writes[:] = ["'default'"]
+            with patch.dict(scope, reload_settings=Mock(side_effect=OSError)):
+                try:
+                    apply(['dark', str(factor)])
+                    raise AssertionError('acknowledged a failed scale reload')
+                except OSError:
+                    pass
+            assert apply(['dark', str(factor)]) == 11
+            count = len(publications)
+            assert apply(['dark', str(factor)]) == 11 and len(publications) == count
+            assert writes == ["'default'", "'prefer-dark'"]
+        assert observed[b'Xft/DPI'] == str(98304 * factor).encode()
+        assert observed[b'Net/ThemeName'] == b'"cchouse-light"'
+        assert xft[-1] == f'Xft.dpi: {96 * factor}\n'.encode()
+        if conflict == css:
+            assert conflict.read_bytes() == b'/* user */'
+            conflict.unlink()
+        else:
+            conflict.rmdir()
+        saved.rename(conflict)
+    with patch.object(Path, 'is_socket', return_value=True), patch.object(scope['shutil'], 'which', return_value='dconf'):
+        writes[:] = ["'default'"]
+        assert apply(['dark', '2']) == 10
+        assert writes == ["'default'"]
+        with patch.dict(scope, theme_files=Mock(side_effect=ValueError)):
+            try:
+                apply(['dark', '2', '--finish'])
+                raise AssertionError('accepted a failed second phase')
+            except ValueError:
+                pass
+        assert writes == ["'default'"]
+        assert apply(['dark', '2', '--finish']) == 0
+        assert writes == ["'default'", "'prefer-dark'"]
+    assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
+    for invalid in ('0', '02', '3'):
+        assert apply(['light', invalid]) == 2
+print('guest display: DRM updates, native scale, startup, merged Xft and XSettings in either order')
 PY
