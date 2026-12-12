@@ -110,6 +110,8 @@ enum DesktopAppUX {
     }
 
     static func actionError(_ error: Error) -> String {
+        if error is URLError { return "网络传输失败，请检查网络后重试" }
+        if error as? PluginStoreError == .invalidDownload { return "下载响应异常，请重试" }
         if error is DesktopArtifactStore.InsufficientSpace { return "空间不足" }
         if let code = error as? DesktopGuest.Code {
             switch code {
@@ -126,6 +128,7 @@ enum DesktopAppUX {
         case .busy: return "账号操作进行中"
         case .corruptState: return "应用状态无法读取"
         case .expired: return "应用列表已过期"
+        case .invalidArtifact: return "安装包校验失败，请重试"
         case .authorizationChanged: return "应用列表已更新"
         default: return "应用暂不可用"
         }

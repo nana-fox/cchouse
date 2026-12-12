@@ -5,6 +5,17 @@ struct PluginHTTPS: Sendable {
     // Tests inject a URLProtocol while exercising the same HTTPS request and response policy.
     var testProtocol: URLProtocol.Type? = nil
 
+    var desktopRequestTimeout: TimeInterval = 45
+
+    struct Diagnostics {
+        var status: Int?
+        var declaredLength: Int64?
+        var received = 0
+        var reason = "response"
+    }
+
+    private typealias Completion = CheckedContinuation<(Result<Data, Error>, Diagnostics), Never>
+
     static func validURL(_ raw: String) -> URL? {
         guard raw.utf8.count <= 2048, raw.hasPrefix("https://"),
               raw.utf8.allSatisfy({ (33...126).contains($0) && $0 != 92 }),
@@ -36,17 +47,15 @@ struct PluginHTTPS: Sendable {
     }
 
     func desktop(url: URL, limit: Int, file: FileHandle? = nil, offset: Int = 0,
-                 deadline: ContinuousClock.Instant) async throws -> Data {
+                 deadline: ContinuousClock.Instant, report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
         let duration = ContinuousClock.now.duration(to: deadline).components
         let remaining = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
         guard remaining > 0 else { throw DesktopAppError.expired }
         return try await fetch(url: url, limit: limit, file: file, offset: offset,
-                               desktop: true, timeout: remaining)
+                               desktop: true, timeout: remaining, report: report)
     }
 
-    private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int,
-                       desktop: Bool = false, timeout: TimeInterval = 10 * 60) async throws -> Data {
-        guard Self.validURL(url.absoluteString) != nil else { throw PluginStoreError.invalidDownload }
+    func configuration(desktop: Bool, timeout: TimeInterval) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -55,21 +64,32 @@ struct PluginHTTPS: Sendable {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForResource = timeout
-        if desktop { config.timeoutIntervalForRequest = timeout }
+        if desktop { config.timeoutIntervalForRequest = min(timeout, desktopRequestTimeout) }
         if let testProtocol { config.protocolClasses = [testProtocol] }
+        return config
+    }
 
+    private func fetch(url: URL, limit: Int, file: FileHandle?, offset: Int,
+                       desktop: Bool = false, timeout: TimeInterval = 10 * 60,
+                       report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
+        guard Self.validURL(url.absoluteString) != nil else { throw PluginStoreError.invalidDownload }
+        let config = configuration(desktop: desktop, timeout: timeout)
         let transfer = TransferState()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+        let (result, diagnostics) = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
                 let delegate = Download(limit: limit, file: file, offset: offset, desktopURL: desktop ? url : nil,
                                         completion: continuation)
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-                let task = session.dataTask(with: Download.request(url, offset: offset, desktop: desktop))
+                var request = Download.request(url, offset: offset, desktop: desktop)
+                if desktop { request.timeoutInterval = config.timeoutIntervalForRequest }
+                let task = session.dataTask(with: request)
                 transfer.start(task)
             }
         } onCancel: {
             transfer.cancel()
         }
+        report(diagnostics)
+        return try result.get()
     }
 
     private final class TransferState: @unchecked Sendable {
@@ -98,14 +118,14 @@ struct PluginHTTPS: Sendable {
         private let file: FileHandle?
         private let offset: Int
         private let desktopURL: URL?
-        private let completion: CheckedContinuation<Data, Error>
-        private var received = 0
+        private let completion: Completion
+        private var diagnostics = Diagnostics()
         private var hops = 0
         private var responseAccepted = false
         private var bytes = Data()
         private var failure: Error?
 
-        init(limit: Int, file: FileHandle?, offset: Int, desktopURL: URL?, completion: CheckedContinuation<Data, Error>) {
+        init(limit: Int, file: FileHandle?, offset: Int, desktopURL: URL?, completion: Completion) {
             self.limit = limit
             self.file = file
             self.offset = offset
@@ -130,6 +150,8 @@ struct PluginHTTPS: Sendable {
                   rawLocation.string == location,
                   PluginHTTPS.validURLPath(rawLocation.percentEncodedPath),
                   URL(string: location, relativeTo: response.url)?.absoluteURL.absoluteString == url.absoluteString else {
+                diagnostics.status = response.statusCode
+                diagnostics.reason = "redirect"
                 failure = PluginStoreError.invalidDownload
                 completionHandler(nil)
                 task.cancel()
@@ -147,14 +169,19 @@ struct PluginHTTPS: Sendable {
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard failure == nil else { completionHandler(.cancel); return }
+            diagnostics.status = (response as? HTTPURLResponse)?.statusCode
             do {
-                guard failure == nil, let http = response as? HTTPURLResponse,
+                guard let http = response as? HTTPURLResponse,
                       let url = http.url, PluginHTTPS.validURL(url.absoluteString) != nil,
                       desktopURL.map({ url.absoluteString == $0.absoluteString })
-                          ?? (file != nil || url.absoluteString == PluginIndex.officialURL.absoluteString),
-                      (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
+                          ?? (file != nil || url.absoluteString == PluginIndex.officialURL.absoluteString)
+                else { throw PluginStoreError.invalidDownload }
+                diagnostics.reason = "encoding"
+                guard (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
                 else { throw PluginStoreError.invalidDownload }
 
+                diagnostics.reason = "range"
                 let acceptedOffset: Int
                 switch http.statusCode {
                 case 200:
@@ -166,15 +193,20 @@ struct PluginHTTPS: Sendable {
                     guard http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(limit - 1)/\(limit)"
                     else { throw PluginStoreError.invalidDownload }
                     acceptedOffset = offset
-                default: throw PluginStoreError.invalidDownload
+                default:
+                    diagnostics.reason = "status"
+                    throw PluginStoreError.invalidDownload
                 }
+                diagnostics.reason = "length"
                 let length = http.expectedContentLength
+                if length >= 0 { diagnostics.declaredLength = length }
                 guard length < 0 || (file == nil ? length <= limit : length == limit - acceptedOffset) else {
                     throw PluginStoreError.invalidDownload
                 }
+                diagnostics.reason = "write"
                 if acceptedOffset == 0 { try file?.truncate(atOffset: 0) }
                 try file?.seek(toOffset: UInt64(acceptedOffset))
-                received = acceptedOffset
+                diagnostics.received = acceptedOffset
                 responseAccepted = true
                 completionHandler(.allow)
             } catch {
@@ -186,9 +218,12 @@ struct PluginHTTPS: Sendable {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard failure == nil else { return }
             do {
-                guard responseAccepted, data.count <= limit - received else { throw PluginStoreError.invalidDownload }
+                guard responseAccepted, data.count <= limit - diagnostics.received else {
+                    diagnostics.reason = "bodySize"
+                    throw PluginStoreError.invalidDownload
+                }
                 if let file { try file.write(contentsOf: data) } else { bytes.append(data) }
-                received += data.count
+                diagnostics.received += data.count
             } catch {
                 failure = error
                 dataTask.cancel()
@@ -197,13 +232,20 @@ struct PluginHTTPS: Sendable {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             session.finishTasksAndInvalidate()
-            if let error = failure ?? error {
-                completion.resume(throwing: error)
-            } else if responseAccepted && (file == nil || received == limit) {
-                completion.resume(returning: bytes)
+            let result: Result<Data, Error>
+            if let failure {
+                result = .failure(failure)
+            } else if let error {
+                diagnostics.reason = "transport"
+                result = .failure(error)
+            } else if responseAccepted && (file == nil || diagnostics.received == limit) {
+                diagnostics.reason = "complete"
+                result = .success(bytes)
             } else {
-                completion.resume(throwing: PluginStoreError.invalidDownload)
+                diagnostics.reason = "incomplete"
+                result = .failure(PluginStoreError.invalidDownload)
             }
+            completion.resume(returning: (result, diagnostics))
         }
     }
 }
