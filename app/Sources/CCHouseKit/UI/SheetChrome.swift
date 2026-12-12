@@ -39,6 +39,7 @@ struct CCSheetFooter: View {
 
     var leading: Action? = nil
     var secondary: Action? = nil
+    var extra: Action? = nil
     var primary: Action? = nil
 
     var bindsEscape: Bool { secondary?.cancels == true }
@@ -48,6 +49,7 @@ struct CCSheetFooter: View {
             leading?.button()
             Spacer(minLength: 8)
             secondary?.button()
+            extra?.button()
             primary?.button(primary: true)
         }
     }

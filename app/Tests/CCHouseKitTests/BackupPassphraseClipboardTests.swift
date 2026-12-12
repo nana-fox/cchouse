@@ -56,6 +56,22 @@ final class BackupPassphraseClipboardTests: XCTestCase {
         try assertClipboardPush([backup], sends: nil)
     }
 
+    func testBackupLinkURLCopyUsesPrivateMarkerAndSkipsGuestClipboardSync() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let link = "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv"
+        var expire: (@MainActor () -> Void)?
+        XCTAssertTrue(BackupPassphraseClipboard.copy(link, to: pasteboard) { delay, action in
+            XCTAssertEqual(delay, 60)
+            expire = action
+        })
+        let item = try XCTUnwrap(pasteboard.pasteboardItems?.first)
+        XCTAssertTrue(item.types.contains(backupMarker))
+        try assertClipboardPush([makeItem(link, marker: backupMarker)], sends: nil)
+        try XCTUnwrap(expire)()
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
+
     func testPluginMarkerSkipsClipboardSetAndUsesPrivateExpiry() throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }

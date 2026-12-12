@@ -47,6 +47,7 @@ enum AccountBackupCoordinator {
             case resumingBrowser
             case stoppingTempVM
             case encrypting(completedBytes: UInt64, totalBytes: UInt64)
+            case uploading(completedBytes: UInt64, totalBytes: UInt64)
         }
 
         var stage: Stage
@@ -63,6 +64,11 @@ enum AccountBackupCoordinator {
                     return String(format: "正在加密备份… %.1f / %.1f MB", Double(done) / 1_048_576, Double(total) / 1_048_576)
                 }
                 return "正在加密备份…"
+            case .uploading(let done, let total):
+                if total > 0 {
+                    return "正在上传 \(BackupLinkError.formatMB(done)) / \(BackupLinkError.formatMB(total))"
+                }
+                return "正在上传…"
             }
         }
 
@@ -76,6 +82,9 @@ enum AccountBackupCoordinator {
             case .encrypting(let done, let total):
                 guard total > 0 else { return 0.85 }
                 return 0.70 + 0.30 * min(1, Double(done) / Double(total))
+            case .uploading(let done, let total):
+                guard total > 0 else { return 0.75 }
+                return 0.25 + 0.75 * min(1, Double(done) / Double(total))
             }
         }
     }
@@ -243,6 +252,48 @@ enum AccountBackupCoordinator {
         let trimmed = commit.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "dev" else { return nil }
         return trimmed
+    }
+
+    @MainActor
+    static func exportAccountToLink(
+        host: any BackupAccountHost,
+        store: AccountStore,
+        passphrase rawPassphrase: String,
+        includeProxySecret: Bool,
+        client: BackupLinkClient = BackupLinkClient(),
+        appVersion: String? = nil,
+        expectedGuestBuild: String? = expectedGuestBuild(),
+        onProgress: @escaping @MainActor (ExportProgress) -> Void = { _ in }
+    ) async throws -> BackupLinkReceipt {
+        // P1-4: Use host-private upload staging dir (`run/backup-link-up-<uuid>/`), never mounted into guest VMs.
+        let uploadDir = try store.prepareBackupLinkUploadDir(opID: UUID())
+        defer { try? FileManager.default.removeItem(at: uploadDir) }
+        let archiveURL = uploadDir.appendingPathComponent("archive.cchbackup")
+
+        try await exportAccount(
+            host: host,
+            store: store,
+            passphrase: rawPassphrase,
+            includeProxySecret: includeProxySecret,
+            destinationURL: archiveURL,
+            appVersion: appVersion,
+            expectedGuestBuild: expectedGuestBuild,
+            onProgress: onProgress
+        )
+
+        onProgress(.init(stage: .uploading(completedBytes: 0, totalBytes: 0)))
+        return try await client.uploadAndActivate(
+            fileURL: archiveURL,
+            accountID: host.id,
+            accountGeneration: host.config.generation,
+            accountMachineIDB64: host.config.machineIdB64,
+            store: store,
+            onProgress: { done, total in
+                Task { @MainActor in
+                    onProgress(.init(stage: .uploading(completedBytes: done, totalBytes: total)))
+                }
+            }
+        )
     }
 
     @MainActor
@@ -684,6 +735,7 @@ enum AccountBackupCoordinator {
         let host = makeRuntime(config)
         guard needsGuestRestore else {
             inspected.cleanup()
+            BackupLinkDownloadStore(paths: store.paths).removeAllCompleteCopies()
             return config
         }
 
@@ -832,6 +884,7 @@ enum AccountBackupCoordinator {
                 try store.clearRestorePending(config.id)
                 await cleanupGuestPhase()
                 inspected.cleanup()
+                BackupLinkDownloadStore(paths: store.paths).removeAllCompleteCopies()
                 return config
             } catch {
                 await cleanupGuestPhase()

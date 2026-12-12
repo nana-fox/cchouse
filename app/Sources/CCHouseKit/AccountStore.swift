@@ -849,6 +849,7 @@ final class AccountStore {
     static let restorePendingFileName = ".restore-pending"
     static let restoredFoldersFileName = ".restored-folders.json"
     static let backupStagingPrefix = "backup-stage-"
+    static let backupLinkUploadPrefix = "backup-link-up-"
 
     func restorePendingFile(_ id: AccountID) -> URL {
         paths.accountDir(id).appendingPathComponent(Self.restorePendingFileName)
@@ -902,14 +903,31 @@ final class AccountStore {
         return url
     }
 
+    /// Host-private upload staging directory (0700, never mounted into guest VMs).
+    func prepareBackupLinkUploadDir(opID: UUID) throws -> URL {
+        try ensureLayout()
+        try requireWritesOpen()
+        var url = paths.runDir.appendingPathComponent("\(Self.backupLinkUploadPrefix)\(opID.uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard chmod(url.path, 0o700) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? url.setResourceValues(rv)
+        return url
+    }
+
     func cleanBackupStaging() {
         guard DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.runDir.path) else {
             return
         }
-        for name in names where name.hasPrefix(Self.backupStagingPrefix) {
+        for name in names where name.hasPrefix(Self.backupStagingPrefix) || name.hasPrefix(Self.backupLinkUploadPrefix) {
             try? FileManager.default.removeItem(at: paths.runDir.appendingPathComponent(name, isDirectory: true))
         }
+        BackupLinkDownloadStore(paths: paths).cleanOnStartup()
+        BackupLinkStore(paths: paths).sweepExpired()
     }
 
     private func renameExclusively(_ source: URL, to destination: URL) throws {
@@ -1552,6 +1570,7 @@ final class AccountStore {
             diskCheckpoint("delete.pluginSecrets")
         }
         if aliases[id] == nil, try isDefinitelyAbsent(paths.accountDir(id)) {
+            try? BackupLinkStore(paths: paths).deleteIfMatches(id, generation: before.generation, machineIdB64: before.machineIdB64)
             _ = HostPluginActivation.automaticRestore {
                 try hostActivation.unuse {
                     $0.account == id && (record.artifacts.pluginInstance == nil || $0.accountInstanceUUID == record.artifacts.pluginInstance)

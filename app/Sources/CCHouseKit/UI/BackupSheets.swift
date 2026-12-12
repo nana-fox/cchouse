@@ -11,23 +11,30 @@ struct ExportBackupSheet: View {
 
     enum Phase: Equatable {
         case form
-        case working(AccountBackupCoordinator.ExportProgress)
+        case working(AccountBackupCoordinator.ExportProgress, isLink: Bool = false)
         case failed(String)
         case done(URL)
+        case linkCreated(BackupLinkReceipt, randomPassword: String?, revokeNotice: String? = nil, isRevoked: Bool = false)
     }
 
     @State private var passphrase = ""
     @State private var confirmPassphrase = ""
+    @State private var isRandomPassword = false
     @State private var showPassphrase = false
     @State private var passphraseCopyID = UUID()
     @State private var passphraseError: String?
+    @State private var revokeError: String?
+    @State private var isRevoking = false
     @State private var phase: Phase
     @State private var activeTask: Task<Void, Never>?
 
+    private let linkClient: BackupLinkClient
+
     /// `previewPhase`: offscreen snapshots (UXSnapshotTests) start on a later page.
-    init(rt: AccountRuntime, previewPhase: Phase? = nil) {
+    init(rt: AccountRuntime, previewPhase: Phase? = nil, linkClient: BackupLinkClient = BackupLinkClient()) {
         self.rt = rt
         self._phase = State(initialValue: previewPhase ?? .form)
+        self.linkClient = linkClient
     }
 
     /// The form's standing note (docs/ux/README.md §8).
@@ -90,7 +97,9 @@ struct ExportBackupSheet: View {
             activeTask?.cancel()
             activeTask = nil
         }
-        .onChange(of: normalizedPassphrase) { passphraseCopyID = UUID() }
+        .onChange(of: normalizedPassphrase) {
+            passphraseCopyID = UUID()
+        }
     }
 
     @ViewBuilder
@@ -112,7 +121,13 @@ struct ExportBackupSheet: View {
             }
 
             CCFormField("加密密码") {
-                CCTextField(text: $passphrase, placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符",
+                CCTextField(text: Binding(
+                    get: { passphrase },
+                    set: { newValue in
+                        if newValue != passphrase { isRandomPassword = false }
+                        passphrase = newValue
+                    }
+                ), placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符",
                             style: .secure(reveal: $showPassphrase))
             } trailing: {
                 Button("生成随机密码") {
@@ -120,6 +135,7 @@ struct ExportBackupSheet: View {
                         let generated = try BackupContainer.generateRecoveryPassphrase()
                         passphrase = generated
                         confirmPassphrase = generated
+                        isRandomPassword = true
                         showPassphrase = true
                         passphraseError = nil
                     } catch {
@@ -143,11 +159,17 @@ struct ExportBackupSheet: View {
             }
             if let passphraseError { ErrorNote(text: passphraseError) }
 
-        case .working(let progress):
+        case .working(let progress, let isLink):
             Text(progress.label)
                 .font(.cc(.body, weight: .medium))
                 .foregroundStyle(Palette.ink)
             WizardProgressBar(value: progress.fraction)
+            if isLink {
+                Text(ExportSheetSpec.uploadingNote)
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
         case .failed(let message):
             ErrorNote(text: message)
@@ -165,17 +187,82 @@ struct ExportBackupSheet: View {
                 }
                 Spacer()
             }
+
+        case .linkCreated(let receipt, let randomPassword, let revokeNotice, let isRevoked):
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
+                Text("备份链接已生成").bold().foregroundStyle(Palette.ink)
+                Spacer()
+            }
+
+            // P0-2: Non-selectable text, copyable ONLY via button using BackupPassphraseClipboard private marker.
+            CCFormField("链接") {
+                nonSelectableValueBox(receipt.url, dimmed: isRevoked)
+            } trailing: {
+                if !isRevoked {
+                    CCCopyLink(title: "复制", copiedTitle: "已复制") {
+                        BackupPassphraseClipboard.copy(receipt.url, to: .general)
+                    }
+                }
+            }
+
+            Text(revokeNotice ?? "只能使用一次，\(Self.formatExpiryDate(receipt.expiresAt))前有效。")
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink3)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let randomPassword {
+                CCFormField("备份密码") {
+                    nonSelectableValueBox(randomPassword, dimmed: false)
+                } trailing: {
+                    CCCopyLink(title: "复制", copiedTitle: "已复制") {
+                        BackupPassphraseClipboard.copy(randomPassword, to: .general)
+                    }
+                }
+                Text("关闭后将无法再查看密码，请先保存。")
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("在其他设备的 cchouse 中选择「从备份恢复」，粘贴链接并输入密码。")
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let revokeError {
+                ErrorNote(text: revokeError)
+            }
         }
+    }
+
+    private func nonSelectableValueBox(_ text: String, dimmed: Bool) -> some View {
+        Text(text)
+            .font(.cc(.footnote, design: .monospaced))
+            .foregroundStyle(dimmed ? Palette.ink3 : Palette.ink)
+            .strikethrough(dimmed)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 11)
+            .frame(height: 34)
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.controlSurface))
+            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
     }
 
     private var footer: CCSheetFooter {
         let cancel = CCSheetFooter.Action(title: "取消", cancels: true) { model.sheet = nil }
         switch phase {
         case .form:
-            return CCSheetFooter(secondary: cancel,
-                                 primary: .init(title: spec.primaryTitle ?? "导出…", disabled: !canStartExport) {
-                chooseDestinationAndExport()
-            })
+            return CCSheetFooter(
+                secondary: cancel,
+                extra: .init(title: spec.extraTitle ?? "生成备份链接", symbol: "link", disabled: !canStartExport) {
+                    startExportLink()
+                },
+                primary: .init(title: spec.primaryTitle ?? "保存到本机…", disabled: !canStartExport) {
+                    chooseDestinationAndExport()
+                }
+            )
         case .working:
             return CCSheetFooter(secondary: .init(title: "取消", cancels: true) { cancelExport() })
         case .failed:
@@ -185,6 +272,13 @@ struct ExportBackupSheet: View {
             return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "在访达中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }, primary: .init(title: spec.primaryTitle ?? "完成") { model.sheet = nil })
+        case .linkCreated(let receipt, let randomPassword, _, let isRevoked):
+            return CCSheetFooter(
+                leading: .init(title: "撤销链接", disabled: isRevoked || isRevoking) {
+                    revokeCurrentLink(receipt, randomPassword: randomPassword)
+                },
+                primary: .init(title: spec.primaryTitle ?? "完成") { model.sheet = nil }
+            )
         }
     }
 
@@ -208,7 +302,7 @@ struct ExportBackupSheet: View {
         let includeSecret = hasExportableSecret
         let secretPassphrase = normalizedPassphrase
         let store = model.store
-        phase = .working(.init(stage: .preparingVM))
+        phase = .working(.init(stage: .preparingVM), isLink: false)
         activeTask = Task { @MainActor in
             defer { activeTask = nil }
             do {
@@ -220,7 +314,7 @@ struct ExportBackupSheet: View {
                     destinationURL: url
                 ) { progress in
                     if case .working = phase {
-                        phase = .working(progress)
+                        phase = .working(progress, isLink: false)
                     }
                 }
                 phase = .done(url)
@@ -233,7 +327,96 @@ struct ExportBackupSheet: View {
         }
     }
 
+    private func startExportLink() {
+        guard activeTask == nil, canStartExport else { return }
+        let includeSecret = hasExportableSecret
+        let secretPassphrase = normalizedPassphrase
+        let randomPw = isRandomPassword ? secretPassphrase : nil
+        let store = model.store
+        let client = linkClient
+        revokeError = nil
+        phase = .working(.init(stage: .preparingVM), isLink: true)
+        activeTask = Task { @MainActor in
+            defer { activeTask = nil }
+            do {
+                let receipt = try await AccountBackupCoordinator.exportAccountToLink(
+                    host: rt,
+                    store: store,
+                    passphrase: secretPassphrase,
+                    includeProxySecret: includeSecret,
+                    client: client
+                ) { progress in
+                    if case .working = phase {
+                        phase = .working(progress, isLink: true)
+                    }
+                }
+                phase = .linkCreated(receipt, randomPassword: randomPw)
+            } catch is CancellationError {
+                // P1-D: If complete was already issued (activation_pending exists), close sheet without clearing it
+                // and do not claim "not generated".
+                if BackupLinkStore(paths: store.paths).load(rt.id)?.activationPending != nil {
+                    model.sheet = nil
+                } else {
+                    phase = .form
+                    model.showToast("已取消导出")
+                }
+            } catch let err as BackupLinkError {
+                phase = .failed(err.userMessage)
+            } catch {
+                phase = .failed(Self.exportError(error))
+            }
+        }
+    }
+
+    private func revokeCurrentLink(_ receipt: BackupLinkReceipt, randomPassword: String?) {
+        guard !isRevoking else { return }
+        isRevoking = true
+        revokeError = nil
+        let store = model.store
+        let accountID = rt.id
+        let client = linkClient
+        activeTask = Task { @MainActor in
+            defer {
+                isRevoking = false
+                activeTask = nil
+            }
+            do {
+                _ = try await client.reconcilePendingActivationIfNeeded(accountID: accountID, store: store)
+                let outcome = try await client.revokeLink(linkID: receipt.linkID, revokeToken: receipt.revokeToken)
+                clearLocalActiveLink(accountID: accountID, linkID: receipt.linkID, store: store)
+                let notice = outcome == .revoked ? "链接已撤销。" : "链接已过期或已失效。"
+                phase = .linkCreated(receipt, randomPassword: randomPassword, revokeNotice: notice, isRevoked: true)
+            } catch let err as BackupLinkError where err == .revokeUsed {
+                clearLocalActiveLink(accountID: accountID, linkID: receipt.linkID, store: store)
+                phase = .linkCreated(receipt, randomPassword: randomPassword, revokeNotice: err.userMessage, isRevoked: true)
+            } catch let err as BackupLinkError {
+                revokeError = err.userMessage
+            } catch {
+                revokeError = BackupLinkError.revokeFailed(category: "unreachable").userMessage
+            }
+        }
+    }
+
+    private func clearLocalActiveLink(accountID: AccountID, linkID: String, store: AccountStore) {
+        let linkStore = BackupLinkStore(paths: store.paths)
+        guard var rec = linkStore.load(accountID) else { return }
+        if rec.active?.linkID == linkID {
+            rec.active = nil
+            try? linkStore.save(rec, for: accountID, store: store)
+        }
+    }
+
+    static func formatExpiryDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M 月 d 日"
+        return formatter.string(from: date)
+    }
+
     static func exportError(_ error: Error) -> String {
+        if let linkErr = error as? BackupLinkError {
+            return linkErr.userMessage
+        }
         if case .guestFailed("账号环境未返回有效的浏览器暂停令牌") = error as? AccountBackupCoordinator.BackupError {
             return "未能确认浏览器已暂停，请重试导出。"
         }
@@ -241,6 +424,12 @@ struct ExportBackupSheet: View {
     }
 
     private func cancelExport() {
+        // P1-D: If complete was already issued, cancel closes the sheet without clearing activation_pending.
+        if BackupLinkStore(paths: model.store.paths).load(rt.id)?.activationPending != nil {
+            activeTask?.cancel()
+            model.sheet = nil
+            return
+        }
         activeTask?.cancel()
     }
 }
@@ -257,22 +446,61 @@ struct RestoreBackupSheet {
     var content: some View {
         switch flow.phase {
         case .pickFile:
-            HStack(spacing: 8) {
-                Text(flow.selectedURL?.lastPathComponent ?? "尚未选择 .cchbackup 备份文件")
-                    .font(.cc(.footnote, design: flow.selectedURL == nil ? .default : .monospaced))
-                    .foregroundStyle(flow.selectedURL == nil ? Palette.ink3 : Palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
+            CCFormField("备份") {
+                HStack(spacing: 8) {
+                    CCTextField(
+                        text: Binding(
+                            get: { flow.sourceInput },
+                            set: { flow.setSourceInput($0) }
+                        ),
+                        placeholder: "粘贴备份链接，或选择备份文件",
+                        error: flow.sourceError
+                    )
+                    Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
+                }
+                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                    handleFileDrop(providers)
+                }
             }
-            .padding(.horizontal, 11).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.controlSurface))
-            .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
 
             CCFormField("备份密码") {
-                CCTextField(text: $flow.passphrase, placeholder: "输入导出时设置的密码", style: .secure(reveal: $flow.showPassphrase))
+                CCTextField(
+                    text: Binding(
+                        get: { flow.passphrase },
+                        set: { newValue in
+                            flow.passphrase = newValue
+                            flow.passphraseError = nil
+                        }
+                    ),
+                    placeholder: "输入备份时设置的密码",
+                    style: .secure(reveal: $flow.showPassphrase),
+                    error: flow.passphraseError
+                )
             }
+
+        case .verifyingLink:
+            Text("正在验证密码…")
+                .font(.cc(.body, weight: .medium))
+                .foregroundStyle(Palette.ink)
+            WizardProgressBar(value: 0.08)
+
+        case .downloading(let received, let total):
+            Text(total > 0
+                 ? "正在下载 \(BackupLinkError.formatMB(received)) / \(BackupLinkError.formatMB(total))"
+                 : "正在下载…")
+                .font(.cc(.body, weight: .medium))
+                .foregroundStyle(Palette.ink)
+            WizardProgressBar(value: total > 0 ? min(1, Double(received) / Double(total)) : 0.1)
+            Text(RestoreSheetSpec.downloadingNote)
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink3)
+
+        case .downloadInterrupted(let received, let total):
+            Text(BackupLinkError.downloadInterrupted(receivedBytes: received, totalBytes: total).userMessage)
+                .font(.cc(.body, weight: .medium))
+                .foregroundStyle(Palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            WizardProgressBar(value: total > 0 ? min(1, Double(received) / Double(total)) : 0)
 
         case .inspecting(let progress), .restoring(_, let progress):
             Text(progress.label)
@@ -385,8 +613,13 @@ struct RestoreBackupSheet {
                                  primary: .init(title: spec.primaryTitle ?? "继续", disabled: !flow.canInspect) {
                 flow.inspectSelected()
             })
-        case .inspecting, .restoring:
+        case .verifyingLink, .downloading, .inspecting, .restoring:
             return CCSheetFooter(secondary: .init(title: "取消", cancels: true) { flow.cancelActive() })
+        case .downloadInterrupted:
+            return CCSheetFooter(secondary: cancel,
+                                 primary: .init(title: spec.primaryTitle ?? "继续下载") {
+                flow.inspectSelected()
+            })
         case .preview(let inspected):
             return CCSheetFooter(leading: .init(title: spec.secondaryTitle ?? "返回") { flow.reselectFile(inspected) },
                                  secondary: cancel,
@@ -432,6 +665,27 @@ struct RestoreBackupSheet {
             flow.selectedURL = url
         }
     }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let url else { return }
+            Task { @MainActor in
+                flow.selectedURL = url
+            }
+        }
+        return true
+    }
 }
 
 @MainActor
@@ -441,6 +695,9 @@ final class RestoreFlow: ObservableObject {
 
     enum Phase {
         case pickFile
+        case verifyingLink
+        case downloading(receivedBytes: UInt64, totalBytes: UInt64)
+        case downloadInterrupted(receivedBytes: UInt64, totalBytes: UInt64)
         case inspecting(AccountBackupCoordinator.RestoreProgress)
         case preview(InspectedBackup)
         case restoring(InspectedBackup, AccountBackupCoordinator.RestoreProgress)
@@ -477,8 +734,18 @@ final class RestoreFlow: ObservableObject {
     }
 
     unowned let model: AppModel
-    @Published var selectedURL: URL?
+    @Published var sourceInput = ""
+    @Published var selectedURL: URL? {
+        didSet {
+            if let url = selectedURL {
+                sourceInput = url.path
+                sourceError = nil
+            }
+        }
+    }
+    @Published var sourceError: String?
     @Published var passphrase = ""
+    @Published var passphraseError: String?
     @Published var showPassphrase = false
     @Published var displayName = ""
     @Published var allowHostDirect = false
@@ -487,16 +754,30 @@ final class RestoreFlow: ObservableObject {
     @Published private(set) var probeState: ProbeState
 
     private let probeNode: ProbeNode
+    private let linkClient: BackupLinkClient
     private var activeTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
     private var isDismissed = false
 
     init(model: AppModel, phase: Phase = .pickFile, probeState: ProbeState = .idle,
-         probeNode: @escaping ProbeNode = AccountBackupCoordinator.probeRestoreNode) {
+         probeNode: @escaping ProbeNode = AccountBackupCoordinator.probeRestoreNode,
+         linkClient: BackupLinkClient = BackupLinkClient()) {
         self.model = model
         self.phase = phase
         self.probeState = probeState
         self.probeNode = probeNode
+        self.linkClient = linkClient
+    }
+
+    func setSourceInput(_ value: String) {
+        sourceInput = value
+        sourceError = nil
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if BackupLinkURL.isLinkCandidate(trimmed) || trimmed.isEmpty {
+            if selectedURL != nil { selectedURL = nil }
+        } else if selectedURL?.path != trimmed {
+            selectedURL = URL(fileURLWithPath: trimmed)
+        }
     }
 
     var skipBackupNode: Bool { probeState.failed }
@@ -508,7 +789,11 @@ final class RestoreFlow: ObservableObject {
         return .derive(phase: phase, pendingNode: pending)
     }
 
-    var canInspect: Bool { selectedURL != nil && !passphrase.isEmpty && model.canCreateAccount }
+    var canInspect: Bool {
+        let hasSource = selectedURL != nil || !sourceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasSource && !passphrase.isEmpty && model.canCreateAccount
+    }
+
     private var existingNames: [String] { model.runtimes.map(\.config.displayName) }
     private var trimmedName: String { displayName.trimmingCharacters(in: .whitespacesAndNewlines) }
     var nameError: String? { NodeWizard.nameError(typed: displayName, existing: existingNames) }
@@ -534,15 +819,96 @@ final class RestoreFlow: ObservableObject {
     }
 
     func inspectSelected() {
-        guard activeTask == nil, canInspect, let url = selectedURL else { return }
+        guard activeTask == nil, canInspect else { return }
+        sourceError = nil
+        passphraseError = nil
+        let trimmedSource = sourceInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let inputPassphrase = passphrase
         let store = model.store
+
+        if BackupLinkURL.isLinkCandidate(trimmedSource) {
+            let allowLoopback: String? = {
+                #if DEBUG
+                return linkClient.allowsLoopbackHTTPForTesting ? "127.0.0.1" : nil
+                #else
+                return nil
+                #endif
+            }()
+            guard let parsed = BackupLinkURL.parse(trimmedSource, allowLoopbackHost: allowLoopback) else {
+                // Invalid link format -> inline error without any network request.
+                sourceError = BackupLinkError.invalidLink.userMessage
+                phase = .pickFile
+                return
+            }
+            phase = .verifyingLink
+            let client = linkClient
+            activeTask = Task {
+                defer { activeTask = nil }
+                do {
+                    let localArchive = try await client.downloadAndVerify(
+                        linkID: parsed.linkID,
+                        passphrase: inputPassphrase,
+                        paths: store.paths
+                    ) { dlPhase in
+                        Task { @MainActor [self] in
+                            guard !self.isDismissed else { return }
+                            switch dlPhase {
+                            case .verifyingPassword:
+                                self.phase = .verifyingLink
+                            case .downloading(let received, let total):
+                                self.phase = .downloading(receivedBytes: received, totalBytes: total)
+                            }
+                        }
+                    }
+                    guard !Task.isCancelled else {
+                        if !isDismissed { phase = .pickFile }
+                        return
+                    }
+                    phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
+                    let inspected = try await AccountBackupCoordinator.inspectBackup(
+                        archiveURL: localArchive, passphrase: inputPassphrase, store: store
+                    ) { [self] progress in
+                        if !isDismissed { phase = .inspecting(progress) }
+                    }
+                    guard !Task.isCancelled else {
+                        inspected.cleanup()
+                        if !isDismissed { phase = .pickFile }
+                        return
+                    }
+                    preparePreview(inspected)
+                } catch is CancellationError {
+                    if !isDismissed { phase = .pickFile }
+                } catch let err as BackupLinkError {
+                    guard !isDismissed else { return }
+                    switch err {
+                    case .wrongPassword:
+                        passphraseError = err.userMessage
+                        phase = .pickFile
+                    case .downloadInterrupted(let received, let total):
+                        phase = .downloadInterrupted(receivedBytes: received, totalBytes: total)
+                    default:
+                        sourceError = err.userMessage
+                        phase = .pickFile
+                    }
+                } catch BackupContainer.Error.corruptOrWrongPassphrase {
+                    if !isDismissed {
+                        passphraseError = BackupLinkError.wrongPassword.userMessage
+                        phase = .pickFile
+                    }
+                } catch {
+                    if !isDismissed { phase = .failed("\(error)", nil) }
+                }
+            }
+            return
+        }
+
+        let fileURL = selectedURL ?? URL(fileURLWithPath: trimmedSource)
         phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
         activeTask = Task {
             defer { activeTask = nil }
             do {
                 let inspected = try await AccountBackupCoordinator.inspectBackup(
-                    archiveURL: url, passphrase: inputPassphrase, store: store
+                    archiveURL: fileURL, passphrase: inputPassphrase, store: store
                 ) { [self] progress in
                     if !isDismissed { phase = .inspecting(progress) }
                 }
@@ -554,6 +920,11 @@ final class RestoreFlow: ObservableObject {
                 preparePreview(inspected)
             } catch is CancellationError {
                 if !isDismissed { phase = .pickFile }
+            } catch BackupContainer.Error.corruptOrWrongPassphrase {
+                if !isDismissed {
+                    passphraseError = BackupLinkError.wrongPassword.userMessage
+                    phase = .pickFile
+                }
             } catch {
                 if !isDismissed { phase = .failed("\(error)", nil) }
             }
