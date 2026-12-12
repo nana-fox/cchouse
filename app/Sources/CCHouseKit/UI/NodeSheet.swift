@@ -388,6 +388,7 @@ struct NodeSheet: View {
 struct NodeSheetPage {
     @ObservedObject var wizard: NodeWizard
     var afterDismiss: Binding<(() -> Void)?> = .constant(nil)
+    var pickFolder: @MainActor (AppModel, AccountRuntime) -> Void = { $0.pickFolder(for: $1) }
     private var model: AppModel { wizard.model }
 
     var isBuilding: Bool { if case .building = wizard.phase { return true }; return false }
@@ -601,12 +602,13 @@ struct NodeSheetPage {
             )
         case .ready(let id):
             return CCSheetFooter(leading: .init(title: wizard.spec.readySecondaryTitle ?? "添加文件夹…") {
-                guard let rt = model.runtime(id), model.selected === rt, model.dialog == nil,
+                guard let rt = model.runtime(id), !model.isQuitting, model.dialog == nil,
                       case .accountEntry? = model.sheet else { return }
-                afterDismiss.wrappedValue = { [model, weak rt] in
+                model.selectedID = id
+                afterDismiss.wrappedValue = { [model, weak rt, pickFolder] in
                     guard let rt, model.selected === rt, model.canPresentGlobalSheet,
                           !model.isQuitting else { return }
-                    model.pickFolder(for: rt)
+                    pickFolder(model, rt)
                 }
                 model.sheet = nil
             }, primary: .init(title: wizard.spec.readyPrimaryTitle ?? "完成") {

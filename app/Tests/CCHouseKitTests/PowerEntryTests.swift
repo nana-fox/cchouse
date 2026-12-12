@@ -130,6 +130,59 @@ final class PowerEntryTests: XCTestCase {
         XCTAssertFalse(PowerControlSpec(vmState: .stopped).isOn)
     }
 
+    func testReadyFolderActionReselectsCreatedAccountAfterStatusMenuSwitch() throws {
+        let (model, created) = try fixture()
+        let other = model.added(AccountConfig(id: try XCTUnwrap(AccountID("other")), displayName: "其他",
+                                             macAddress: "02:11:22:33:44:66", cpus: 2, memoryMiB: 2048,
+                                             network: .offline, proxy: nil, machineIdB64: "AAAA"))
+        model.selectedID = created.id
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        wizard.phase = .ready(created.id)
+        model.sheet = .accountEntry(.new, prefill: nil)
+        let delegate = AppDelegate(model: model) { _ in }
+        let menu = NSMenu()
+        delegate.menuNeedsUpdate(menu)
+        let item = try XCTUnwrap(menu.items.first { $0.representedObject as? String == other.id.rawValue })
+        let open = try XCTUnwrap(item.action)
+        _ = delegate.perform(open, with: item)
+        XCTAssertTrue(model.selected === other)
+        guard case .accountEntry? = model.sheet else { return XCTFail() }
+
+        var pending: [() -> Void] = []
+        var opened: [AccountRuntime] = []
+        let page = NodeSheetPage(wizard: wizard, afterDismiss: Binding(
+            get: { pending.first }, set: { if let action = $0 { pending.append(action) } }
+        ), pickFolder: { _, rt in opened.append(rt) })
+        let add = try XCTUnwrap(page.footer().leading)
+        add.perform()
+        XCTAssertTrue(model.selected === created)
+        XCTAssertNil(model.sheet)
+        add.perform()
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertTrue(opened.isEmpty)
+        try XCTUnwrap(pending.first)()
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertTrue(opened.first === created)
+
+        model.sheet = .accountEntry(.new, prefill: nil)
+        add.perform()
+        _ = delegate.perform(open, with: item)
+        XCTAssertTrue(model.selected === other)
+        XCTAssertEqual(pending.count, 2)
+        try XCTUnwrap(pending.last)()
+        XCTAssertEqual(opened.count, 1)
+
+        model.sheet = .accountEntry(.new, prefill: nil)
+        add.perform()
+        model.delete(created)
+        XCTAssertNil(model.runtime(created.id))
+        let replacement = model.added(created.config)
+        XCTAssertTrue(model.selected === replacement)
+        XCTAssertEqual(pending.count, 3)
+        try XCTUnwrap(pending.last)()
+        XCTAssertEqual(opened.count, 1)
+    }
+
     func testFolderChooserWaitsForDismissalAndRechecksSelectionAndModals() throws {
         let (model, rt) = try fixture()
         let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
