@@ -24,6 +24,7 @@ struct DesktopOpenPrompt {
 }
 
 struct DesktopAppAction {
+    let id = UUID()
     var work: DesktopAppRowSpec.Work?
     var failure: DesktopAppRowSpec.Failure?
 }
@@ -79,9 +80,10 @@ struct DesktopAppOpenButton: View {
         if spec.open == .progress {
             ProgressView().controlSize(.small).accessibilityLabel("正在打开 \(name)")
         } else {
-            Button("打开", action: action).buttonStyle(.cc)
+            let title = spec.open == .reconnect ? "重新连接" : "打开"
+            Button(title, action: action).buttonStyle(.cc)
                 .disabled(spec.open == .disabled)
-                .accessibilityLabel("打开 \(name)")
+                .accessibilityLabel("\(title) \(name)")
                 .help(spec.open == .disabled ? spec.help ?? spec.text : "")
         }
     }

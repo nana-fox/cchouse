@@ -313,6 +313,52 @@
         "action" : "继续移除",
         "actionEnabled" : true,
         "badge" : "已下架",
+        "detail" : "移除未完成。点「继续移除」重试。",
+        "id" : "claude-desktop",
+        "name" : "Claude Desktop"
+      }
+    ],
+    "applicationRetry" : false,
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-resume-uninstall",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+
+    ],
+    "applicationRetry" : false,
+    "applicationStatus" : "正在读取扩展列表…",
+    "applicationStatusIsError" : false,
+    "applicationVisible" : true,
+    "id" : "apps-removed-loading",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+      {
+        "action" : "继续移除",
+        "actionEnabled" : true,
+        "badge" : "已下架",
         "detail" : "移除未完成。点「继续移除」清理本机安装包。",
         "id" : "claude-desktop",
         "name" : "Claude Desktop"

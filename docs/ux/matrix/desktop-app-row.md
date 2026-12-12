@@ -28,6 +28,9 @@
 | legacy | 请更新运行环境后新建账号 | disabled | hidden | 0 |
 | keyring | 登录钥匙环不可用 | disabled | hidden | 0 |
 | resource-unverified | 应用暂不可用 | disabled | hidden | 0 |
+| reconnect | 桌面连接失败 | reconnect | hidden | 1 |
+| reconnect-unknown | 桌面连接失败 · 退出暂不可用 | reconnect | disabled | 1 |
+| reconnect-busy | 正在导出备份 | disabled | hidden | 0 |
 | control-disconnected | 正在连接… · 退出暂不可用 | disabled | disabled | 0 |
 | checking-capability | 正在准备… | disabled | hidden | 0 |
 | space-first-install | 空间不足（需 2.1 GB） | disabled | hidden | 1 |

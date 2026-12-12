@@ -1273,6 +1273,9 @@ final class UXMatrixTests: XCTestCase {
             ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
             ("keyring", .init(environment: "登录钥匙环不可用"), .disabled, .hidden),
             ("resource-unverified", .init(environment: "应用暂不可用"), .disabled, .hidden),
+            ("reconnect", .init(reconnect: true, installed: true), .reconnect, .hidden),
+            ("reconnect-unknown", .init(reconnect: true, knownActive: true, failure: .stopUnverified), .reconnect, .disabled),
+            ("reconnect-busy", .init(reconnect: true, operation: "正在导出备份"), .disabled, .hidden),
             ("control-disconnected", .init(knownActive: true, waiting: "正在连接…"), .disabled, .disabled),
             ("checking-capability", .init(waiting: "正在准备…"), .disabled, .hidden),
             ("space-first-install", .init(failure: .space(2_100_000_000)), .disabled, .hidden),
@@ -1332,8 +1335,8 @@ final class UXMatrixTests: XCTestCase {
         let download = DesktopArtifactStore.DownloadProgress(receivedBytes: 47_200_000, totalBytes: 121_000_000)
         let available = ExtensionsSheetSpec.derive(listing: .loaded([service]), library: [])
         func row(_ id: String, _ a: ExtensionsSheetSpec, _ s: ExtensionsSheetSpec,
-                 installing: Bool = false, notice: String? = nil) -> Row {
-            let visible = a.showsApplications(installing: installing, notice: notice)
+                 installing: Bool = false, notice: String? = nil, afterRemoval: Bool = false) -> Row {
+            let visible = a.showsApplications(installing: installing, notice: notice, afterRemoval: afterRemoval)
             return Row(id: id, applicationVisible: visible, application: visible ? a.rows : [], service: s.rows,
                        applicationStatus: visible ? a.status : nil, applicationStatusIsError: visible && a.statusIsError,
                        serviceStatus: s.status, applicationRetry: visible && a.retry, serviceRetry: s.retry)
@@ -1363,6 +1366,9 @@ final class UXMatrixTests: XCTestCase {
             row("apps-delisted", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [cached]), available),
             row("apps-removing", removal(.active), available),
             row("apps-resume-accounts", removal(.pendingAccounts), available),
+            row("apps-resume-uninstall", removal(.pendingUninstall), available),
+            row("apps-removed-loading", DesktopExtensionsCatalog.spec(listing: .loading, library: []), available,
+                afterRemoval: true),
             row("apps-resume-cleanup", removal(.pendingCleanup), available),
             row("apps-installing", DesktopExtensionsCatalog.spec(listing: .loading, library: [], progress: download),
                 available, installing: true),
@@ -1386,8 +1392,10 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
         XCTAssertEqual(byID["apps-delisted"]?.application.first?.badge, ExtensionsSheetSpec.delisted)
         XCTAssertEqual(byID["apps-removing"]?.application.first?.action, .removing)
-        for id in ["apps-resume-accounts", "apps-resume-cleanup"] {
+        XCTAssertEqual(byID["apps-removed-loading"]?.applicationStatus, ExtensionsSheetSpec.loading)
+        for id in ["apps-resume-accounts", "apps-resume-uninstall", "apps-resume-cleanup"] {
             let item = try XCTUnwrap(byID[id]?.application.first)
+            XCTAssertEqual(item.detail.contains("退出 Claude Desktop"), id == "apps-resume-accounts")
             XCTAssertEqual(item.action, .resumeRemoval)
             XCTAssertTrue(item.actionEnabled)
         }

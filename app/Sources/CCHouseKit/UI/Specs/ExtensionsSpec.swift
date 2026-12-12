@@ -44,7 +44,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     struct InstalledItem: Equatable {
-        enum Removal { case active, pendingAccounts, pendingCleanup }
+        enum Removal { case active, pendingAccounts, pendingUninstall, pendingCleanup }
 
         let id: String
         let name: String
@@ -114,8 +114,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     let rows: [Row]
 
     /// Application rows represent listed apps and local records, including cached apps during an index failure.
-    func showsApplications(installing: Bool = false, notice: String? = nil) -> Bool {
-        statusIsError || !rows.isEmpty || installing || notice != nil
+    func showsApplications(installing: Bool = false, notice: String? = nil, afterRemoval: Bool = false) -> Bool {
+        statusIsError || !rows.isEmpty || installing || notice != nil || (afterRemoval && status == Self.loading)
     }
 
     /// `library == nil` means 扩展库无法读取. `installing` maps an id to its progress text.
@@ -135,9 +135,11 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             if item.removal == .active || removing.contains(item.id) {
                 (action, version) = (.removing, item.version)
             } else if let removal = item.removal {
-                let message = removal == .pendingCleanup
-                    ? "移除未完成。点「继续移除」清理本机安装包。"
-                    : "移除未完成。请在相关账号中退出 \(DesktopAppUX.name)，再点「继续移除」。"
+                let message = switch removal {
+                case .pendingCleanup: "移除未完成。点「继续移除」清理本机安装包。"
+                case .pendingAccounts: "移除未完成。请在相关账号中退出 \(DesktopAppUX.name)，再点「继续移除」。"
+                default: "移除未完成。点「继续移除」重试。"
+                }
                 return Row(id: item.id, name: item.name, detail: message, badge: badge, action: .resumeRemoval)
             } else if let progress = updating[item.id] {
                 (action, version) = (.updating(progress), updateVersion.map { "\(item.version) → \($0)" } ?? item.version)

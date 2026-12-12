@@ -2,7 +2,7 @@ import CCHCore
 import Foundation
 
 struct DesktopAppRowSpec: Equatable, Codable {
-    enum Open: String, Codable { case disabled, progress, current, firstInstall, chooseUpdate }
+    enum Open: String, Codable { case disabled, progress, reconnect, current, firstInstall, chooseUpdate }
     enum Exit: String, Codable { case hidden, disabled, available, progress }
     enum Work: String { case opening, installing, upgrading, exiting }
     enum Failure: Equatable {
@@ -10,6 +10,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
     }
 
     struct Facts {
+        var reconnect = false
         var removing = false
         var installed = false
         var knownActive = false
@@ -46,6 +47,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             let status = exit == .disabled ? "\(text) · 退出暂不可用" : text
             return .init(text: status, open: open, exit: exit, red: red, help: help)
         }
+        if f.reconnect, f.operation == nil { return row("桌面连接失败", .reconnect, red: true) }
         if f.removing { return row("正在移除…") }
         if f.work == .exiting { return row("正在退出…") }
         if f.failure == .stopUnverified { return row("无法确认已退出", red: true, help: "确认连接后重试，或关机。") }

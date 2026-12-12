@@ -135,6 +135,9 @@ final class PluginLoopbackProxy: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    #if DEBUG
+    @MainActor var connectForTests: Connect?
+    #endif
     private let connect: Connect
     private var listeners: [String: Listener] = [:]
     private var network: Int?
@@ -151,6 +154,20 @@ final class PluginLoopbackProxy: @unchecked Sendable {
             guard generation != network else { return }
             if network != nil { for listener in listeners.values { revoke(listener) } }
             network = generation
+        }
+    }
+
+    /// An optional control redial must not cut a live request, including its dial
+    /// or SSE response. Withdraw admission under the same lock as accept. The next
+    /// plugin sync will publish fresh routes through setGuests as on any disconnect.
+    func withdrawGuestsIfIdle() -> Bool {
+        lock.withLock {
+            guard !listeners.values.contains(where: { listener in
+                listener.sessions.values.contains { $0.ticket != nil }
+            }) else { return false }
+            for listener in listeners.values { listener.guest = nil }
+            guests.removeAll()
+            return true
         }
     }
 
@@ -259,7 +276,12 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.lock.withLock({ self.current(id, session) != nil && session.upstream === dial }),
                   !dial.isCancelled else { dial.cancel(); return }
-            self.connect { [weak self] descriptor in
+            #if DEBUG
+            let connect = self.connectForTests ?? self.connect
+            #else
+            let connect = self.connect
+            #endif
+            connect { [weak self] descriptor in
                 guard let self else { descriptor?.discard(); return }
                 self.lock.withLock {
                     guard self.current(id, session) != nil, session.upstream === dial else {

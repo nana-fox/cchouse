@@ -458,6 +458,13 @@ final class AppModel: ObservableObject {
             self.programmaticFocus(rt)
             self.setTab(stage == .browserOpened ? .browser : .application, byUser: false, focusGuest: false)
         }
+        rt.desktopApps.onExitInvalidated = { [weak self, weak rt] stillUnverified in
+            guard let self, let rt else { return }
+            let key = ObjectIdentifier(rt)
+            guard let action = self.desktopActions[key], action.work == .exiting ||
+                    action.failure == .exit || action.failure == .stopUnverified else { return }
+            self.desktopActions[key] = stillUnverified ? .init(failure: .stopUnverified) : nil
+        }
         rt.desktopApps.onFocus = { [weak self, weak rt] focus in
             guard let self, let rt, self.selected === rt else { return }
             self.followDesktopFocus(focus, in: rt)
@@ -476,8 +483,11 @@ final class AppModel: ObservableObject {
                   rt.vmState == .starting || rt.vmState == .running else { return }
             self?.gatewayRestartRequired.insert(rt.id)
         }
-        let power = rt.$vmState.sink { [weak self, id = rt.id] state in
-            if state == .stopped { self?.gatewayRestartRequired.remove(id) }
+        let power = rt.$vmState.sink { [weak self, weak rt] state in
+            if state == .stopped, let rt {
+                self?.gatewayRestartRequired.remove(rt.id)
+                self?.desktopActions[ObjectIdentifier(rt)] = nil
+            }
         }
         bag[rt.id] = [updates, gateway, power]
     }
@@ -818,6 +828,8 @@ final class AppModel: ObservableObject {
         } ?? false
         let pending = presentation.pending
         var facts = DesktopAppRowSpec.Facts()
+        facts.reconnect = rt.desktopApps.handshakeFailed && rt.allowsDesktopControl &&
+            rt.guest.isConnected && !presentation.legacy && rt.operation == nil
         facts.installed = installed != nil
         facts.knownActive = active
         facts.hasWindow = entry?.hasWindow == true
@@ -830,7 +842,7 @@ final class AppModel: ObservableObject {
         }
         if entry?.run == .stopping { facts.work = .exiting }
         if facts.work == nil, entry?.run == .starting { facts.work = .opening }
-        if facts.failure == nil, entry?.code == .stopUnverified { facts.failure = .stopUnverified }
+        if active, facts.failure == nil, entry?.code == .stopUnverified { facts.failure = .stopUnverified }
         if facts.failure == nil, entry?.run == .failed { facts.failure = active ? .exit : .open }
         if pending == .install || pending == .upgrade {
             let upgrading = pending == .upgrade
@@ -884,6 +896,10 @@ final class AppModel: ObservableObject {
               let row = desktopRow(for: rt) else { return }
         switch row.spec.open {
         case .disabled, .progress: break
+        case .reconnect:
+            let key = ObjectIdentifier(rt)
+            if desktopActions[key]?.work == .opening { desktopActions[key] = nil }
+            rt.desktopApps.retryHandshake()
         case .current: openDesktop(rt, replacing: nil)
         case .firstInstall, .chooseUpdate:
             guard let selection = desktopSelection(for: rt) else { return }
@@ -919,9 +935,10 @@ final class AppModel: ObservableObject {
         let wasInstalled = desktopPresentation(for: rt).installed != nil
         let navigation = UUID()
         desktopLaunchNavigation = navigation
-        desktopActions[key] = .init(work: .opening)
+        let action = DesktopAppAction(work: .opening)
+        desktopActions[key] = action
         Task { [weak self, weak rt] in
-            guard let self, let rt else { return }
+            guard let self, let rt, desktopActions[key]?.id == action.id else { return }
             var packageFailure: DesktopAppRowSpec.Failure? = selection.map { _ in wasInstalled ? .upgrade : .install }
             do {
                 if rt.vmState == .stopped {
@@ -930,33 +947,39 @@ final class AppModel: ObservableObject {
                     }
                 }
                 let vm = rt.readyVM
-                let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-                while rt.readyVM == vm, rt.vmState == .running, rt.lifecycleRefusal == nil,
+                let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+                while rt.readyVM == vm, rt.allowsDesktopControl, rt.lifecycleRefusal == nil,
+                      !rt.desktopApps.handshakeFailed, desktopActions[key]?.id == action.id,
                       ContinuousClock.now < deadline {
                     let projection = rt.desktopAppProjection
                     if projection.admission == .available || projection.admission == .revoked ||
                         projection.admission == .memoryRequired || projection.admission == .restartRequired ||
-                        rt.desktopApps.presentation.legacy || projection.guest?.session == .keyringUnavailable {
+                        rt.desktopApps.legacy || projection.guest?.session == .keyringUnavailable {
                         break
                     }
                     try await Task.sleep(for: .milliseconds(150))
                 }
-                guard vm != nil, rt.readyVM == vm, rt.vmState == .running, rt.lifecycleRefusal == nil,
-                      desktopActions[key]?.work == .opening
+                guard vm != nil, rt.readyVM == vm, rt.allowsDesktopControl, rt.lifecycleRefusal == nil,
+                      desktopActions[key]?.id == action.id, rt.desktopApps.hasControl,
+                      ContinuousClock.now < deadline
                 else { throw DesktopGuest.Code.notAllowed }
                 if let selection {
-                    desktopActions[key] = .init(work: wasInstalled ? .upgrading : .installing)
+                    desktopActions[key]?.work = wasInstalled ? .upgrading : .installing
                     try await rt.desktopApps.install(selection)
+                    guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
                     packageFailure = nil
                     desktopCapacity[key] = nil
                     desktopReinstallAccounts.remove(rt.id)
-                    desktopActions[key] = .init(work: .opening)
+                    desktopActions[key]?.work = .opening
                 }
                 if rt.desktopAppProjection.installed?.hasWindow == true {
                     do { try await rt.desktopApps.activateApp() }
-                    catch DesktopGuest.Code.noWindow { try await rt.desktopApps.open() }
+                    catch DesktopGuest.Code.noWindow {
+                        guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
+                        try await rt.desktopApps.open()
+                    }
                 } else { try await rt.desktopApps.open() }
-                guard desktopActions[key]?.work == .opening else { return }
+                guard desktopActions[key]?.id == action.id, rt.readyVM == vm else { return }
                 desktopActions[key] = nil
                 if selected === rt, desktopLaunchNavigation == navigation, oauthPending != rt.id,
                    visibleTabs.contains(.application) {
@@ -964,7 +987,11 @@ final class AppModel: ObservableObject {
                     setTab(.application, byUser: false, focusGuest: false)
                 }
             } catch {
-                guard desktopActions[key]?.work != .exiting else { return }
+                guard desktopActions[key]?.id == action.id else { return }
+                if rt.desktopApps.handshakeFailed {
+                    desktopActions[key] = nil
+                    return
+                }
                 if let space = error as? DesktopArtifactStore.InsufficientSpace {
                     desktopCapacity[key] = space
                     desktopActions[key] = nil
@@ -976,17 +1003,20 @@ final class AppModel: ObservableObject {
     }
 
     func exitDesktop(_ rt: AccountRuntime) {
-        guard selected === rt, desktopRow(for: rt)?.spec.exit == .available else { return }
+        guard selected === rt, desktopRow(for: rt)?.spec.exit == .available,
+              let target = rt.desktopApps.exitTarget else { return }
         let key = ObjectIdentifier(rt)
-        desktopActions[key] = .init(work: .exiting)
+        let action = DesktopAppAction(work: .exiting)
+        desktopActions[key] = action
         Task { [weak self, weak rt] in
-            guard let self, let rt else { return }
+            guard let self, let rt, desktopActions[key]?.id == action.id else { return }
             do {
-                try await rt.desktopApps.exit()
-                desktopActions[key] = nil
+                try await rt.desktopApps.exit(target)
+                if desktopActions[key]?.id == action.id { desktopActions[key] = nil }
             } catch {
+                guard desktopActions[key]?.id == action.id else { return }
                 let unknown = (error as? DesktopGuest.Code) == .stopUnverified ||
-                    (error as? DesktopAppError) == .stopUnverified || !rt.desktopApps.presentation.hasControl
+                    (error as? DesktopAppError) == .stopUnverified || !rt.desktopApps.hasControl
                 desktopActions[key] = .init(failure: unknown ? .stopUnverified : .exit)
             }
         }

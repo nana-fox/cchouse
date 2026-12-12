@@ -1952,6 +1952,27 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testRenderDesktopRecoveryShots() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let item = ExtensionsSheetSpec.InstalledItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
+                                                    version: "1.0.0", description: nil, local: false,
+                                                    removal: .pendingUninstall)
+        let pending = DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [item])
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : ""
+            let row = DesktopAppRowSpec.derive(.init(reconnect: true, installed: true, knownActive: dark))
+            try shot("desktop-reconnect" + suffix,
+                     ExtensionsCard(rt: rt, preview: Self.runningCard, application: (DesktopAppUX.name, row))
+                        .padding(12).frame(width: 473).fixedSize(horizontal: false, vertical: true),
+                     model: model, dark: dark)
+            try shot("desktop-resume-stopped" + suffix,
+                     ExtensionsSheet(catalog: model.extensionsCatalog, preview: Self.extensionsSheetFixture,
+                                     applicationPreview: pending), model: model, dark: dark)
+        }
+    }
+
     func testRenderDesktopExtensionGroupShots() throws {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }

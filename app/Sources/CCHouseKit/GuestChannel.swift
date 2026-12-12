@@ -161,9 +161,14 @@ final class GuestChannel {
     private(set) var isConnected = false
 
     init(writer: SerialFDWriter? = nil) {
+        if let writer { adopt(writer: writer) }
+    }
+
+    func adopt(writer: SerialFDWriter) {
+        precondition(!isConnected)
         self.writer = writer
-        generation = writer?.generation ?? 0
-        isConnected = writer != nil
+        generation = writer.generation
+        isConnected = true
     }
 
     struct GuestError: Error, CustomStringConvertible {
@@ -234,14 +239,12 @@ final class GuestChannel {
 
     private func adopt(_ conn: VZVirtioSocketConnection) {
         dropConnection() // never two live connections
-        generation += 1
         connection = conn
         splitter = LineSplitter()
-        isConnected = true
         let fd = conn.fileDescriptor
         let attachment = self.attachment
-        let w = SerialFDWriter(fd: fd, generation: generation, label: "cchouse.guest.write")
-        writer = w
+        let w = SerialFDWriter(fd: fd, generation: generation + 1, label: "cchouse.guest.write")
+        adopt(writer: w)
         // The read source cancels itself on EOF (M0 learning: no EOF event flood while main is busy,
         // e.g. inside NSApp.terminate); dropConnection waits for it to unregister before the close.
         let reader = FDReadSource(fd: fd, label: "cchouse.guest.read.\(generation)", onData: { [weak self] data in
@@ -308,13 +311,17 @@ final class GuestChannel {
         dropConnection()
     }
 
+    var hasPendingRequests: Bool { !pending.isEmpty }
+
     /// Drop any unacknowledged desktop policy with its connection. A new peer starts
     /// closed and must complete its own handshake before application requests resume.
-    func reconnect() {
-        guard !closed, vm != nil else { return }
+    @discardableResult
+    func reconnect(ifAdmitted admit: () -> Bool = { true }) -> Bool {
+        guard !closed, isConnected, admit() else { return false }
         attachment = UUID()
         dropConnection()
         dial(for: attachment)
+        return true
     }
 
     func setInteractionsAllowed(_ allowed: Bool) {

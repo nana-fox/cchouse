@@ -220,6 +220,33 @@
     }
   },
   {
+    "id" : "reconnect",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "reconnect",
+      "red" : true,
+      "text" : "桌面连接失败"
+    }
+  },
+  {
+    "id" : "reconnect-unknown",
+    "spec" : {
+      "exit" : "disabled",
+      "open" : "reconnect",
+      "red" : true,
+      "text" : "桌面连接失败 · 退出暂不可用"
+    }
+  },
+  {
+    "id" : "reconnect-busy",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在导出备份"
+    }
+  },
+  {
     "id" : "control-disconnected",
     "spec" : {
       "exit" : "disabled",

@@ -55,6 +55,14 @@ final class AccountDesktopApps {
     private var acknowledgedPolicy: UInt64?
     private var policyRevision = UUID()
     private var helloTask: Task<Void, Never>?
+    private let helloGate = Gate()
+    private var pendingHello: DesktopGuest.Context?
+    private var needsRedial = false
+    private var attempts = 0
+    private var deferredReconcile = false
+    private(set) var handshakeFailed = false {
+        didSet { if oldValue != handshakeFailed { runtime?.objectWillChange.send() } }
+    }
     private var updateTask: Task<Void, Never>?
     private var revocationTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
@@ -67,6 +75,8 @@ final class AccountDesktopApps {
     private var knownActiveVersion: String?
     private var knownInstance: String?
     private var focusRequest: (id: String, current: @Sendable () -> Bool)?
+    /// The same runtime can outlive both the VM and the instance targeted by Exit.
+    var onExitInvalidated: ((_ stillUnverified: Bool) -> Void)?
     var onFocus: ((DesktopGuest.Focus) -> Void)?
     var onOAuth: ((DesktopGuest.OAuthStage) -> Void)?
 
@@ -82,17 +92,25 @@ final class AccountDesktopApps {
         var legacy = false
     }
 
+    var hasControl: Bool {
+        guard let runtime else { return false }
+        return runtime.allowsDesktopControl && context != nil && binding?.vm == runtime.readyVM && runtime.guest.isConnected
+    }
+
+    var legacy: Bool {
+        guard let runtime, runtime.guest.isConnected else { return false }
+        return peer?.capabilities.contains(DesktopGuest.controlCapability) == false ||
+            runtime.guestBuild.map { Self.knownLegacyGuestBuilds.contains($0) } == true
+    }
+
     /// The persisted record is bound to the current disk, including while the VM is off.
     /// Losing the control socket does not prove that the previous instance stopped.
     var presentation: Presentation {
         var result = Presentation(knownActiveVersion: knownActiveVersion)
         guard let runtime else { return result }
-        result.hasControl = context != nil && binding?.vm == runtime.readyVM && runtime.guest.isConnected
+        result.hasControl = hasControl
         result.canExit = result.hasControl && knownInstance != nil
-        result.legacy = runtime.guest.isConnected && (
-            peer?.capabilities.contains(DesktopGuest.controlCapability) == false ||
-            runtime.guestBuild.map { Self.knownLegacyGuestBuilds.contains($0) } == true
-        )
+        result.legacy = legacy
         do {
             if let record = try DesktopAppRegistration.read(in: runtime.paths.accountDir(runtime.id), root: runtime.paths.root) {
                 guard try DesktopDiskIdentity(disk: runtime.paths.disk(runtime.id)) == record.disk else {
@@ -115,6 +133,8 @@ final class AccountDesktopApps {
 
     func endVM() {
         binding = nil
+        attempts = 0
+        handshakeFailed = false
         backup = nil
         backupLeaseID = nil
         packageLease = nil
@@ -122,6 +142,7 @@ final class AccountDesktopApps {
         packageRevoked = false
         knownActiveVersion = nil
         knownInstance = nil
+        onExitInvalidated?(false)
         revocationTask?.cancel()
         revocationTask = nil
         recoveryTask?.cancel()
@@ -131,6 +152,7 @@ final class AccountDesktopApps {
 
     func disconnected() {
         gate.invalidate()
+        if knownInstance != nil { onExitInvalidated?(true) }
         connection = UUID()
         context = nil
         peer = nil
@@ -141,6 +163,10 @@ final class AccountDesktopApps {
         state = nil
         focus = .none
         focusRequest = nil
+        pendingHello = nil
+        needsRedial = false
+        deferredReconcile = false
+        helloGate.invalidate()
         helloTask?.cancel()
         helloTask = nil
         updateTask?.cancel()
@@ -149,34 +175,102 @@ final class AccountDesktopApps {
     }
 
     func receivePing(_ ping: GuestChannel.Body, vm: UUID) {
-        guard binding?.vm == vm, let boot = ping["guestd_boot_id"]?.string, DesktopGuest.validID(boot) else { return }
-        if peer?.boot != nil, peer?.boot != boot { disconnected() }
+        guard binding?.vm == vm, runtime?.readyVM == vm, runtime?.allowsDesktopControl == true,
+              runtime?.guest.isConnected == true, let boot = ping["guestd_boot_id"]?.string,
+              DesktopGuest.validID(boot) else { return }
         let capabilities = Set(ping["capabilities"]?.strings ?? [])
         let changed = peer?.capabilities != capabilities
-        peer = Peer(boot: boot, build: ping["build"]?.string, capabilities: capabilities)
-        guard capabilities.contains(DesktopGuest.controlCapability), context == nil, helloTask == nil else {
+        if let peer, peer.boot != boot || (peer.capabilities.contains(DesktopGuest.controlCapability) &&
+                                          !capabilities.contains(DesktopGuest.controlCapability)) {
+            // A changed ping cannot prove this transport has never accepted Hello.
+            disconnected()
+            needsRedial = true
+        }
+        let peer = Peer(boot: boot, build: ping["build"]?.string, capabilities: capabilities)
+        self.peer = peer
+        guard capabilities.contains(DesktopGuest.controlCapability), !legacy, context == nil, helloTask == nil,
+              !handshakeFailed else {
             if changed { permissionChanged() } else { publish() }
             return
         }
-        let requested = DesktopGuest.EventName.allCases.filter { $0 != .oauth || capabilities.contains(DesktopGuest.oauthCapability) }
+        startHandshake(peer, vm: vm)
+    }
+
+    func retryHandshake() {
+        guard handshakeFailed, let runtime, runtime.allowsDesktopControl, runtime.guest.isConnected,
+              let vm = binding?.vm, vm == runtime.readyVM, let peer,
+              peer.capabilities.contains(DesktopGuest.controlCapability), helloTask == nil,
+              runtime.lifecycleRefusal == nil else { return }
+        attempts = 0
+        handshakeFailed = false
+        startHandshake(peer, vm: vm)
+    }
+
+    private func startHandshake(_ peer: Peer, vm: UUID) {
         let epoch = connection
         helloTask = Task { [weak self] in
-            guard let self, let runtime = self.runtime else { return }
+            guard let self else { return }
             defer { if self.connection == epoch { self.helloTask = nil } }
+            await self.handshake(peer, vm: vm, epoch: epoch)
+        }
+    }
+
+    /// Attempts belong to the VM, including across redials. Only a completed snapshot
+    /// publishes the context to commands, policy sync and event handlers.
+    private func handshake(_ peer: Peer, vm: UUID, epoch: UUID) async {
+        guard let runtime else { return }
+        let channel = runtime.guest
+        let ticket = helloGate.ticket()
+        func current() -> Bool {
+            !Task.isCancelled && binding?.vm == vm && runtime.readyVM == vm && runtime.allowsDesktopControl &&
+                channel.isConnected && connection == epoch && self.peer?.boot == peer.boot
+        }
+        while current(), attempts < 3 {
+            if needsRedial {
+                guard runtime.canRedialDesktop, backupLeaseID == nil, packageLease == nil,
+                      channel.reconnect(ifAdmitted: runtime.plugins.proxy.withdrawGuestsIfIdle) else { break }
+                return
+            }
+            attempts += 1
             do {
-                let frame = DesktopGuest.Request.hello(boot: boot, client: DesktopGuest.newID(), events: requested)
-                let reply = try await runtime.guest.desktop(frame, timeout: 3)
-                guard self.connection == epoch, self.binding?.vm == vm, self.peer?.boot == boot,
-                      case .hello(let events) = reply.payload else { return }
-                self.context = reply.context
-                self.sessionEvents = Set(events)
-                _ = try await self.status(nil)
-                self.catalogChanged()
-                self.reconcileAfterReconnect()
+                if pendingHello == nil {
+                    let events = DesktopGuest.EventName.allCases.filter {
+                        $0 != .oauth || peer.capabilities.contains(DesktopGuest.oauthCapability)
+                    }
+                    let frame = DesktopGuest.Request.hello(boot: peer.boot, client: DesktopGuest.newID(), events: events)
+                    let reply = try await channel.desktop(frame, timeout: 3, admit: ticket)
+                    guard current(), case .hello(let accepted) = reply.payload else { return }
+                    pendingHello = reply.context
+                    sessionEvents = Set(accepted)
+                }
+                guard let pendingHello else { return }
+                let reply = try await channel.desktop(.command(pendingHello, .status()), timeout: 3, admit: ticket)
+                guard current() else { return }
+                guard case .status(let snapshot) = reply.payload, snapshot.state.policy <= policy,
+                      !stopsOtherInstance(snapshot.state) else {
+                    throw DesktopGuest.Code.staleGeneration
+                }
+                self.pendingHello = nil
+                context = reply.context
+                attempts = 0
+                apply(snapshot)
+                catalogChanged()
+                reconcileAfterReconnect()
+                return
             } catch {
-                if self.connection == epoch { self.publish() }
+                guard current() else { return }
+                // Only a frame cancelled before the writer commits is safe to resend.
+                // After an acknowledged Hello, retry the read using its original client.
+                let failure = error as? GuestChannel.DesktopRequestFailure
+                needsRedial = pendingHello == nil ? failure != .notSent :
+                    failure == .rejected(.staleGeneration) || error as? DesktopGuest.Code == .staleGeneration
+                if attempts < 3 {
+                    do { try await Task.sleep(for: attempts == 1 ? .milliseconds(500) : .seconds(2)) }
+                    catch { return }
+                }
             }
         }
+        if current() { handshakeFailed = true }
     }
 
     func receive(_ event: DesktopGuest.Event) {
@@ -184,7 +278,7 @@ final class AccountDesktopApps {
               event.isCurrent(for: context, events: sessionEvents) else { return }
         switch event.payload {
         case .state(let state):
-            guard state.policy >= (acknowledgedPolicy ?? 0), state.policy <= policy else { return }
+            guard state.policy >= (acknowledgedPolicy ?? 0), state.policy <= policy, !stopsOtherInstance(state) else { return }
             if event.context != context {
                 self.context = event.context
                 focus = .none
@@ -226,9 +320,16 @@ final class AccountDesktopApps {
         publish()
     }
 
+    private func stopsOtherInstance(_ state: DesktopGuest.State) -> Bool {
+        guard let knownInstance, let entry = state.entry, entry.run == .stopped,
+              let instance = entry.instance else { return false }
+        return knownInstance != instance
+    }
+
     private func updateState(_ state: DesktopGuest.State) {
         let wasReady = self.state?.device == .ready && self.state?.session == .ready && self.state?.resource == .ready
         let previousVersion = self.state?.entry?.version
+        let previousInstance = knownInstance
         self.state = state
         if state.entry?.run == .stopped || state.entry?.install == .absent {
             knownActiveVersion = nil
@@ -237,6 +338,7 @@ final class AccountDesktopApps {
             knownActiveVersion = version
             knownInstance = instance
         }
+        if previousInstance != knownInstance { onExitInvalidated?(false) }
         if case .app(let instance) = focus, instance != state.entry?.instance { focus = .none }
         let ready = state.device == .ready && state.session == .ready && state.resource == .ready
         if wasReady != ready || previousVersion != state.entry?.version { permissionChanged() }
@@ -278,6 +380,10 @@ final class AccountDesktopApps {
     }
 
     func permissionChanged() {
+        if runtime?.allowsDesktopControl != true {
+            helloGate.invalidate()
+            helloTask?.cancel()
+        }
         policyRevision = UUID()
         gate.invalidate()
         publish()
@@ -315,13 +421,19 @@ final class AccountDesktopApps {
         let vm = binding?.vm
         revocationTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.revocationTask = nil }
+            defer {
+                if self.binding?.vm == vm {
+                    self.revocationTask = nil
+                    if self.knownInstance != instance { self.stopRevokedInstance() }
+                }
+            }
             do {
                 await self.updateTask?.value
+                guard self.binding?.vm == vm, !Task.isCancelled else { return }
                 try await self.stopInstance(instance)
             }
             catch {
-                guard self.binding?.vm == vm, let runtime = self.runtime else { return }
+                guard self.binding?.vm == vm, self.knownInstance == instance, let runtime = self.runtime else { return }
                 _ = runtime.stop(force: true)
             }
         }
@@ -335,19 +447,26 @@ final class AccountDesktopApps {
     }
 
     private func status(_ query: DesktopGuest.StatusQuery?, timeout: TimeInterval = 10) async throws -> DesktopGuest.Status {
+        let instance = knownInstance
         let reply = try await send(.status(query), timeout: timeout)
-        guard case .status(let status) = reply.payload, status.state.policy <= policy else {
+        // A newer instance event may already have run while the reply was queued.
+        guard instance == knownInstance, case .status(let status) = reply.payload,
+              status.state.policy <= policy, !stopsOtherInstance(status.state) else {
             throw DesktopGuest.Code.staleGeneration
         }
         if context != reply.context {
             context = reply.context
             gate.invalidate()
         }
+        apply(status)
+        return status
+    }
+
+    private func apply(_ status: DesktopGuest.Status) {
         updateState(status.state)
         focus = status.focus
         if let observed = status.job { job = observed }
         publish()
-        return status
     }
 
     private func send(_ command: DesktopGuest.Command, timeout: TimeInterval = 10,
@@ -376,7 +495,7 @@ final class AccountDesktopApps {
             throw DesktopGuest.Code.stopUnverified
         }
         guard epoch == connection, binding.vm == self.binding?.vm, binding.vm == runtime.readyVM,
-              self.context == context else { throw DesktopGuest.Code.staleGeneration }
+              runtime.guest.isConnected, self.context == context else { throw DesktopGuest.Code.staleGeneration }
         return reply
     }
 
@@ -442,15 +561,20 @@ final class AccountDesktopApps {
         return { permission() && network?() == true }
     }
 
+    private func refreshCapabilities(_ runtime: AccountRuntime, vm: UUID) async throws {
+        guard peer?.capabilities.contains(DesktopGuest.appsCapability) == false else { return }
+        let epoch = connection
+        let ping = try await runtime.guest.sendAsync(.ping, timeout: 3)
+        guard binding?.vm == vm, epoch == connection else { throw DesktopGuest.Code.staleGeneration }
+        receivePing(ping, vm: vm)
+    }
+
     func open() async throws {
         guard let runtime, let catalog, let vm = binding?.vm, runtime.operation == nil else { throw DesktopAppError.busy }
         await catalog.refreshBeforeOpen()
         try Task.checkCancellation()
         guard vm == binding?.vm, runtime.operation == nil else { throw DesktopAppError.busy }
-        if peer?.capabilities.contains(DesktopGuest.appsCapability) == false {
-            let ping = try await runtime.guest.sendAsync(.ping, timeout: 3)
-            receivePing(ping, vm: vm)
-        }
+        try await refreshCapabilities(runtime, vm: vm)
         let observed = try await status(nil)
         guard observed.state.entry?.install == .installed, admission == .available,
               let permit = runtime.beginOperation(.desktopApps) else { throw DesktopGuest.Code.notAllowed }
@@ -468,21 +592,37 @@ final class AccountDesktopApps {
         _ = try await send(.launch(policy: policy), admit: launchTicket())
     }
 
-    func exit() async throws {
+    struct ExitTarget: Equatable {
+        let vm: UUID
+        let connection: UUID
+        let context: DesktopGuest.Context
+        let instance: String
+    }
+
+    var exitTarget: ExitTarget? {
+        guard hasControl, let vm = binding?.vm, let context, let instance = knownInstance else { return nil }
+        return ExitTarget(vm: vm, connection: connection, context: context, instance: instance)
+    }
+
+    func exit(_ target: ExitTarget) async throws {
+        guard exitTarget == target else { throw DesktopGuest.Code.stopUnverified }
         let current = try await status(nil)
-        guard let instance = current.state.entry?.instance else {
-            if knownInstance != nil { throw DesktopGuest.Code.stopUnverified }
-            return
+        if knownInstance == nil { return }
+        guard exitTarget == target, current.state.entry?.instance == target.instance else {
+            throw DesktopGuest.Code.stopUnverified
         }
-        try await stopInstance(instance)
+        try await stopInstance(target.instance)
     }
 
     private func stopInstance(_ instance: String) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        guard let target = exitTarget, target.instance == instance else { throw DesktopGuest.Code.stopUnverified }
         _ = try await send(.exit(instance: instance), timeout: 3)
         while let remaining = Self.remaining(until: deadline) {
-            let current = try await status(nil, timeout: min(remaining, 2))
-            if let entry = current.state.entry, entry.run == .stopped { return }
+            if knownInstance == nil { return }
+            guard exitTarget == target else { throw DesktopGuest.Code.stopUnverified }
+            _ = try await status(nil, timeout: min(remaining, 2))
+            if knownInstance == nil { return }
             let nextCheck = ContinuousClock.now.advanced(by: .milliseconds(150))
             try await Task.sleep(until: min(deadline, nextCheck), clock: .continuous)
         }
@@ -615,9 +755,7 @@ final class AccountDesktopApps {
             try await reconcile()
             guard binding?.vm == vm, runtime.operation == nil else { throw DesktopAppError.busy }
         }
-        if peer?.capabilities.contains(DesktopGuest.appsCapability) == false {
-            receivePing(try await runtime.guest.sendAsync(.ping, timeout: 3), vm: vm)
-        }
+        try await refreshCapabilities(runtime, vm: vm)
         let observed = try await status(nil)
         let app = observed.state.entry
         let kind: DesktopGuest.Kind
@@ -659,12 +797,20 @@ final class AccountDesktopApps {
         try await reconcilePending(owner: permit)
     }
 
+    func operationFinished() {
+        guard deferredReconcile else { return }
+        deferredReconcile = false
+        reconcileAfterReconnect()
+    }
+
     private func reconcileAfterReconnect() {
-        guard recoveryTask == nil, runtime?.operation == nil,
+        guard let vm = binding?.vm, context != nil, recoveryTask == nil,
               packageLease != nil || (try? registration())?.pending != nil else { return }
+        guard runtime?.operation == nil else { deferredReconcile = true; return }
         recoveryTask = Task { [weak self] in
-            guard let self else { return }
-            defer { self.recoveryTask = nil }
+            guard let self, self.binding?.vm == vm, !Task.isCancelled else { return }
+            defer { if self.binding?.vm == vm { self.recoveryTask = nil } }
+            guard self.runtime?.operation == nil else { self.deferredReconcile = true; return }
             try? await self.reconcile()
         }
     }
