@@ -62,6 +62,8 @@ enum Palette {
     static let accent = Color.accentColor
     static let accentHover = Color.accentColor.opacity(0.86)
     static let accentSoft = Color.accentColor.opacity(0.14)
+    static let defaultPillDarkInk = Color(hex: 0xD5E9FF)
+    static let defaultPillDarkSurface = Color(hex: 0x244568)
     static let green = Color(nsColor: .systemGreen)
     static let greenText = Color.dynamic(light: 0x15803D, dark: 0x4ADE80)
     static let red = Color(nsColor: .systemRed)
@@ -494,13 +496,15 @@ struct WarnIcon: View {
 
 /// `.default-pill` 「默认」 in the sidebar row.
 struct DefaultPill: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         Text("默认")
             .font(.cc(.micro, weight: .semibold))
-            .foregroundStyle(Palette.accent)
+            .foregroundStyle(colorScheme == .dark ? Palette.defaultPillDarkInk : Palette.accent)
             .padding(.horizontal, 5.5)
             .frame(height: 16)
-            .background(Capsule().fill(Palette.accentSoft))
+            .background(Capsule().fill(colorScheme == .dark ? Palette.defaultPillDarkSurface : Palette.accentSoft))
             .fixedSize()
     }
 }

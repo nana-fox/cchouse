@@ -149,5 +149,52 @@ except subprocess.TimeoutExpired:
         assert run(invalid) == 2, invalid
     assert run() == 2
     assert ini.read_text() == before
-print('guest color scheme: settings.ini merge through symlinks (directories and dangling links refused), dconf with a real timeout, cchbin-only delivery')
+
+    # Model the disk's xsettingsd on macOS too. Record what each HUP would load, without
+    # ever signalling a host process. Chromium 156 samples the preceding GTK theme.
+    state = home / '.local/state/cchouse'
+    state.mkdir(parents=True)
+    conf = state / 'xsettingsd.conf'
+    pid = state / 'xsettingsd.pid'
+    pid.write_text('42\n')
+    proc = tmp / 'proc/42'
+    proc.mkdir(parents=True)
+    daemon = stubs / 'xsettingsd'
+    daemon.write_text('#!/bin/sh\nexit 1\n')
+    daemon.chmod(0o755)
+    (proc / 'cmdline').write_bytes(f'{daemon}\0-c\0{conf}\0'.encode())
+    (proc / 'status').write_text('SigCgt:\t0000000000000001\n')
+    (stubs / 'flock').write_text('#!/bin/sh\nexit 0\n')
+    (stubs / 'flock').chmod(0o755)
+    reloads = tmp / 'reloads'
+    probe = tmp / 'probe'
+    probe.write_text(f'''kill() {{
+    [ "$*" = "-HUP 42" ] || exit 1
+    cat "{conf}" >> "{reloads}"
+}}
+''' + helper.read_text().replace('/proc/', f'{tmp}/proc/'))
+    helper = probe
+    for mode, dpi in [('dark', 196608), ('light', 98304)]:
+        other = f'Xft/DPI {dpi}\nXft/Antialias 1\n'
+        conf.write_text(other + 'Net/ThemeName "old"\n')
+        reloads.write_text('')
+        assert run(mode) == 0
+        theme = f'cchouse-{mode}'
+        final = other + f'Net/ThemeName "{theme}"\n'
+        assert conf.read_text() == final
+        assert reloads.read_text() == other + f'Net/ThemeName "{theme}-sync"\n' + final
+        for name in (theme, theme + '-sync'):
+            css = home / '.local/share/themes' / name / 'gtk-3.0/gtk.css'
+            variant = '-dark' if mode == 'dark' else ''
+            assert css.read_text() == f'@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk{variant}.css");\n'
+        reloads.write_text('')
+        assert run(mode) == 0 and not reloads.read_text()
+
+    # A stale PID, or a daemon still starting without its HUP handler, must not be signalled.
+    (proc / 'status').write_text('SigCgt:\t0000000000000000\n')
+    assert run('dark') == 0 and not reloads.read_text()
+    (proc / 'status').write_text('SigCgt:\t0000000000000001\n')
+    (proc / 'cmdline').write_bytes(b'unrelated\0')
+    assert run('light') == 0 and not reloads.read_text()
+print('guest color scheme: settings.ini merge, bounded dconf, GTK themes, live XSettings reload and DPI preservation')
 PY

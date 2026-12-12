@@ -1,14 +1,13 @@
 #!/bin/sh
 # Mirrors the Mac's light / dark appearance into GTK and Chromium (#288). guestd runs it as the desktop user
 # from /mnt/cchbin: the App ships it, so disks provisioned before it existed have it too.
-# GTK reads settings.ini when a program starts, so Chromium opens in the right scheme without a white flash.
-# When xdg-desktop-portal-gtk is installed, it relays the dconf key and Chromium switches while running.
+# GTK reads settings.ini at startup. XSettings reaches a running Chromium even without a desktop portal.
 set -eu
 umask 077
 
 case "${1:-}" in
-    dark) prefer=1 scheme="'prefer-dark'" ;;
-    light) prefer=0 scheme="'default'" ;;
+    dark) prefer=1 scheme="'prefer-dark'" variant=-dark ;;
+    light) prefer=0 scheme="'default'" variant= ;;
     *) exit 2 ;;
 esac
 
@@ -55,10 +54,63 @@ fi
 mv -f -- "$tmp" "$ini"
 trap - EXIT
 
+# Share the disk's display-scale lock and retain its DPI. Before Openbox starts there may be
+# no config yet. The host sends the scheme after display scale, and guestd replays it on X startup.
+apply_xsettings() (
+    state="$HOME/.local/state/cchouse"
+    config="$state/xsettingsd.conf"
+    [ -f "$config" ] || exit 0
+    exec 9>>"$state/display-scale.lock"
+    flock -w 1.5 9
+    theme="cchouse-$1"
+    if grep -Fxq "Net/ThemeName \"$theme\"" "$config"; then exit 0; fi
+
+    # GTK 3 on the base disk has Adwaita's CSS resources but no Adwaita-dark theme directory.
+    # Chromium 156 samples the previous GTK colors on a theme-name change. Publish two names
+    # for the same colors, allowing GTK to finish restyling before the second notification.
+    for name in "$theme-sync" "$theme"; do
+        dir="$HOME/.local/share/themes/$name/gtk-3.0"
+        mkdir -p "$dir"
+        tmp=$(mktemp "$dir/.gtk.XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        printf '@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk%s.css");\n' "$variant" > "$tmp"
+        [ ! -d "$dir/gtk.css" ] || exit 1
+        mv -f -- "$tmp" "$dir/gtk.css"
+        trap - EXIT
+    done
+
+    publish() {
+        tmp=$(mktemp "$state/.theme.XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        awk '$1 != "Net/ThemeName"' "$config" > "$tmp"
+        printf 'Net/ThemeName "%s"\n' "$1" >> "$tmp"
+        mv -f -- "$tmp" "$config"
+        trap - EXIT
+    }
+
+    # As in cch-set-display-scale, never HUP a reused PID or a daemon without its handler.
+    reload() {
+        [ -f "$state/xsettingsd.pid" ] || return 1
+        read -r pid < "$state/xsettingsd.pid" || return 1
+        case "$pid" in ''|*[!0-9]*|0*|1) return 1 ;; esac
+        daemon=$(command -v xsettingsd) || return 1
+        [ -r "/proc/$pid/status" ] || return 1
+        args=$(tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline") || return 1
+        [ "$args" = "$(printf '%s\n-c\n%s' "$daemon" "$config")" ] || return 1
+        grep -Eq '^SigCgt:[[:space:]]+[[:xdigit:]]*[13579bBdDfF]$' "/proc/$pid/status" || return 1
+        kill -HUP "$pid" 2>/dev/null
+    }
+
+    publish "$theme-sync"
+    if reload; then sleep 0.5; fi
+    publish "$theme"
+    reload || :
+)
 # Before the desktop session exists there is no bus; guestd applies the scheme again once X is up.
 bus="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
 if [ -S "$bus" ] && command -v dconf >/dev/null 2>&1; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" timeout 2 \
         dconf write /org/gnome/desktop/interface/color-scheme "$scheme" >/dev/null 2>&1 || :
 fi
-exit 0
+
+apply_xsettings "$1"

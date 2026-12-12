@@ -1,14 +1,10 @@
 //! #288: the Mac's light / dark appearance for GTK and Chromium.
 //!
-//! `cch-set-color-scheme` (the App's copy in /mnt/cchbin, run as the desktop user) writes GTK's
-//! settings.ini, which Chromium reads when it starts, and the dconf key that xdg-desktop-portal-gtk
-//! relays to a running Chromium. Chromium starts with the desktop session, in parallel with guestd, so
-//! the scheme at boot comes from the VM itself: the App attaches the `cchdark` virtiofs tag when it is
-//! dark, and guestd applies that scheme as it starts, before the host connects. That is early, not
-//! ordered: Chromium usually reads settings.ini afterwards, but nothing waits for it, and a Chromium that
-//! started first (without the portal) picks the scheme up at its next start. The host's later
-//! `color_scheme` ops, and the desktop becoming ready (the session bus exists only then), apply the
-//! latest scheme again.
+//! The App ships `cch-set-color-scheme` in /mnt/cchbin. It sets GTK's startup preference and
+//! notifies running clients through xsettingsd and, when installed, the desktop portal via dconf.
+//! Chromium and guestd start in parallel. The `cchdark` virtiofs tag lets us apply the boot scheme
+//! before the host connects. Desktop readiness and the host's later `color_scheme` ops replay the
+//! latest scheme once the desktop services are available.
 //!
 //! The helper runs on a worker task, never on the control connection: `color_scheme` only records the
 //! latest scheme, so a slow helper cannot hold up `ping` or the share fence, and changes that arrive
