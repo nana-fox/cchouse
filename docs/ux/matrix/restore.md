@@ -15,6 +15,6 @@
 | failed-inspect | — | 返回 | 1 | — | — | — | — |
 | failed-before-create | — | 返回 | 1 | — | — | — | — |
 | failed-after-create | 前往账号 | — | 0 | — | — | — | — |
-| done-pending | 绑定代理 | — | 0 | — | — | — | Google 等站点可能需要重新确认一次登录。 |
+| done-pending | 绑定网络 | — | 0 | — | — | — | Google 等站点可能需要重新确认一次登录。 |
 | done-browser | 打开 | 完成 | 0 | — | — | — | Google 等站点可能需要重新确认一次登录。 |
 | done-claude-only | 打开 | 完成 | 0 | — | — | — | — |

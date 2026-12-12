@@ -182,7 +182,7 @@ enum AccountBackupCoordinator {
         var description: String {
             switch self {
             case .passphraseTooShort:
-                return "备份口令至少需要 \(BackupContainer.minPassphraseLength) 个字符"
+                return "备份密码至少需要 \(BackupContainer.minPassphraseLength) 个字符"
             case .busy(let reason):
                 return reason
             case .staleGuestService:

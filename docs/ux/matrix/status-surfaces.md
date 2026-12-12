@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | stopped-proxy | 东京 · 已关机 | 已关机 | 东京 · 已关机 | 0 个账号在线 | neutral | 0 |
 | stopped-unprobed | 未检测 · 已关机 | 已关机 | 未检测 · 已关机 | 0 个账号在线 | neutral | 0 |
-| stopped-pending | 待绑定代理 · 已关机 | 已关机 | 待绑定代理 · 已关机 | 0 个账号在线 | neutral | 0 |
+| stopped-pending | 待绑定网络 · 已关机 | 已关机 | 待绑定网络 · 已关机 | 0 个账号在线 | neutral | 0 |
 | stopped-local | 本机网络 · 已关机 | 已关机 | 本机网络 · 已关机 | 0 个账号在线 | neutral | 0 |
 | stopped-offline | 离线 · 已关机 | 已关机 | 离线 · 已关机 | 0 个账号在线 | neutral | 0 |
 | starting | 正在启动… | 正在启动… | 正在启动… | 0 个账号在线 | neutral | 0 |

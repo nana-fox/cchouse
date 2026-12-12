@@ -8,7 +8,7 @@
 | library-unreadable | unreadable | — | 扩展库无法读取 | — | — | — | — | — |
 | 1-removing | rows | 1 | 正在移除… | 0 | — | 开、禁用 | — | — |
 | 2-settings-unreadable | rows | 2 | 扩展设置无法读取 | 1 | — | 关、禁用 | — | — |
-| 3-offline-or-pending | rows | 3 | 绑定代理后可用 | 0 | — | 关、禁用 | — | — |
+| 3-offline-or-pending | rows | 3 | 绑定网络后可用 | 0 | — | 关、禁用 | — | — |
 | 4-host-direct | rows | 4 | 此服务需要独立代理 | 0 | — | 关、禁用 | — | — |
 | 5-exporting | rows | 5 | 正在导出备份 | 0 | — | 开、禁用 | — | — |
 | 6-operation | rows | 6 | 正在重启账号环境… | 0 | — | 开、禁用 | — | — |
@@ -50,6 +50,6 @@
 | live-fixed-stopped | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） | — |
 | live-fixed-exporting | rows | 5 | 正在导出备份 | 0 | — | 关、禁用 | 未勾选、禁用（正在导出备份） | — |
 | live-fixed-restarting | rows | 6 | 正在重启账号环境… | 0 | — | 关、禁用 | 未勾选、禁用（正在重启账号环境…） | — |
-| live-offline | rows | 3 | 绑定代理后可用 | 0 | — | 关、禁用 | 未勾选、禁用（绑定代理后可用） | — |
-| live-pending | rows | 3 | 绑定代理后可用 | 0 | — | 关、禁用 | 未勾选、禁用（绑定代理后可用） | — |
+| live-offline | rows | 3 | 绑定网络后可用 | 0 | — | 关、禁用 | 未勾选、禁用（绑定网络后可用） | — |
+| live-pending | rows | 3 | 绑定网络后可用 | 0 | — | 关、禁用 | 未勾选、禁用（绑定网络后可用） | — |
 | live-host-direct | rows | 4 | 此服务需要独立代理 | 0 | — | 关、禁用 | 未勾选、禁用（此服务需要独立代理） | — |

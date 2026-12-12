@@ -47,7 +47,7 @@
       "red" : false,
       "row" : 3,
       "state" : "not_allowed",
-      "text" : "绑定代理后可用",
+      "text" : "绑定网络后可用",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -804,7 +804,7 @@
     "id" : "live-offline",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "绑定代理后可用",
+        "disabledReason" : "绑定网络后可用",
         "isOn" : false
       },
       "menu" : [
@@ -813,7 +813,7 @@
       "red" : false,
       "row" : 3,
       "state" : "not_allowed",
-      "text" : "绑定代理后可用",
+      "text" : "绑定网络后可用",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -823,7 +823,7 @@
     "id" : "live-pending",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "绑定代理后可用",
+        "disabledReason" : "绑定网络后可用",
         "isOn" : false
       },
       "menu" : [
@@ -832,7 +832,7 @@
       "red" : false,
       "row" : 3,
       "state" : "not_allowed",
-      "text" : "绑定代理后可用",
+      "text" : "绑定网络后可用",
       "toggleEnabled" : false,
       "toggleOn" : false
     }

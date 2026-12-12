@@ -855,7 +855,7 @@ private final class ComponentTransfer: NSObject, URLSessionDataDelegate, @unchec
                 reason = "SHA-256 校验失败"
                 category = .checksumMismatch
             case .transport(let code):
-                reason = "网络连接失败（\(code)）"
+                reason = "下载中断（\(code)）"
                 category = .transientNetwork
             }
             return .init(host: source.host?.lowercased() ?? "未知主机", statusOrReason: reason, category: category)

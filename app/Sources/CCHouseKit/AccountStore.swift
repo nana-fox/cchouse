@@ -40,15 +40,15 @@ final class AccountStore {
             case .lockViolation(let id, _):
                 return "账号 \(id) 已锁定使用独立代理。当前网络设置与锁定状态不一致，请恢复为独立代理"
             case .resetPending(let id): return "账号 \(id) 有未完成的重置，暂不可用"
-            case .bindingPending(let id): return "账号 \(id) 有未完成的代理绑定，暂不可用"
+            case .bindingPending(let id): return "账号 \(id) 有未完成的网络绑定，暂不可用"
             case .legacyOperationPending: return "账号目录含旧版（v0.1.7 及更早）未完成操作的残留，已拒绝加载并保留原件"
-            case .bindingRequired: return "请通过绑定代理完成这次网络切换"
+            case .bindingRequired: return "请先绑定网络以完成切换"
             case .accountDirectoryAlias(let name, let id):
                 return "账号目录 \(name) 的大小写与 \(id) 不一致，请在访达中改为 \(id)。"
             case .accountDirectoryConflict(let name, let id):
                 return "账号目录 \(name) 与 \(id) 的归属有冲突。请在访达中保留原件，确认后仅保留正确的 \(id) 目录。"
             case .illegalTransition: return "当前网络模式只允许切换到独立代理"
-            case .missingNode: return "使用独立代理前须绑定代理"
+            case .missingNode: return "使用独立代理前须绑定网络"
             case .baseMissing: return "未找到运行环境，请先在 cchouse 中获取运行环境（首页或偏好设置 → 运行环境）"
             case .exists(let id): return "账号 \(id) 已存在"
             case .transactionPending(let id): return "账号 \(id) 有未完成的事务，暂无法操作"

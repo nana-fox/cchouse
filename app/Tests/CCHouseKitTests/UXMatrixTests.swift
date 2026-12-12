@@ -131,7 +131,7 @@ final class UXMatrixTests: XCTestCase {
 
         let options = NodeSheetSpec.modeOptions.map(\.title).joined(separator: " → ")
         var markdown = """
-        # 代理与账号向导矩阵
+        # 网络与账号向导矩阵
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
@@ -224,7 +224,7 @@ final class UXMatrixTests: XCTestCase {
         let checking = OverviewSpec.derive(lifecycleRefusal: nil, checking: true)
         let refusing = OverviewSpec.derive(lifecycleRefusal: try XCTUnwrap(runtime.lifecycleRefusal), checking: true)
         XCTAssertFalse(checking.isEnabled(.probe))
-        XCTAssertEqual(checking.disabledReason(.probe), "正在检测代理")
+        XCTAssertEqual(checking.disabledReason(.probe), "正在检测网络")
         XCTAssertTrue(checking.isEnabled(.network))
         XCTAssertEqual(refusing.disabledReason(.probe), runtime.lifecycleRefusal)
         overview.append(("检测中", checking))
@@ -463,7 +463,7 @@ final class UXMatrixTests: XCTestCase {
                   nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
                   duplicateNote: NodeSheetSpec.duplicateNote("已有账号")),
             .init(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
-            .init(id: "failed-inspect", spec: .derive(phase: .failed("口令错误或备份文件已损坏", nil))),
+            .init(id: "failed-inspect", spec: .derive(phase: .failed("密码错误或备份文件已损坏", nil))),
             .init(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
             .init(id: "failed-after-create", spec: .derive(phase: .createdIncomplete(BackupUXFixture.id, "恢复未完成"))),
             .init(id: "done-pending", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true), pendingNode: true)),
@@ -563,7 +563,7 @@ final class UXMatrixTests: XCTestCase {
         }
         let cases: [(String, PowerControlSpec)] = [
             ("已关机", .init(vmState: .stopped)),
-            ("待绑定代理", .init(vmState: .stopped, needsBinding: true)),
+            ("待绑定网络", .init(vmState: .stopped, needsBinding: true)),
             ("准备运行环境", .init(vmState: .stopped, preparing: true)),
             ("启动中", .init(vmState: .starting)),
             ("运行中", .init(vmState: .running)),
@@ -1097,14 +1097,14 @@ final class UXMatrixTests: XCTestCase {
                        stoppedPage: "\(StoppedPage.title(needsBinding: needsBinding)) · \(StoppedPage.button(needsBinding: needsBinding))")
         }
         for row in rows {
-            // §9: wherever a proxy is still missing the button reads 绑定代理 and opens 绑定代理.
+            // §9: wherever a proxy is still missing the button reads 绑定网络 and opens 绑定网络.
             let binds = row.id != "fixedNode"
-            XCTAssertEqual(row.action.title, binds ? "绑定代理" : "更换", row.id)
-            XCTAssertEqual(row.wizardTitle, binds ? "绑定代理" : "更换代理", row.id)
+            XCTAssertEqual(row.action.title, binds ? "绑定网络" : "更换", row.id)
+            XCTAssertEqual(row.wizardTitle, binds ? "绑定网络" : "更换网络", row.id)
             XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
-            // A pending proxy account cannot start or log in: every page points at 绑定代理 instead.
+            // A pending proxy account cannot start or log in: every page points at 绑定网络 instead.
             let pending = row.id.hasPrefix("pendingFixedNode")
-            XCTAssertEqual(row.stoppedPage, pending ? "待绑定代理 · 绑定代理" : "环境已关机 · 启动", row.id)
+            XCTAssertEqual(row.stoppedPage, pending ? "待绑定网络 · 绑定网络" : "环境已关机 · 启动", row.id)
             XCTAssertEqual(row.claudeCard == "登录", !(pending || row.mode == .offline), row.id)
             // 未联网 is said once, on the 网络 card.
             XCTAssertFalse(row.claudeCard.contains("未联网"), row.id)
@@ -1214,21 +1214,25 @@ final class UXMatrixTests: XCTestCase {
         }
         let paused = AccountPhase.pausedDisconnected.label
         let rows = [
-            Row(concept: "独立代理失联", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
-            Row(concept: "独立代理失联", surface: "浏览器遮罩", text: paused),
-            Row(concept: "独立代理失联", surface: "工作区横幅", text: DisconnectBanner.title),
+            Row(concept: "备份加密用的字串", surface: "导出备份", text: ExportSheetSpec.nodeSecretNote),
+            Row(concept: "账号的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
+            Row(concept: "账号网络断开", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
+            Row(concept: "账号网络断开", surface: "浏览器遮罩", text: paused),
+            Row(concept: "账号网络断开", surface: "工作区横幅", text: DisconnectBanner.title),
             Row(concept: "账号关机", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
             Row(concept: "账号关机", surface: "未响应横幅", text: PowerControlSpec.title(.running)),
             Row(concept: "账号关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
             Row(concept: "账号环境已关机", surface: "浏览器 / 终端", text: StoppedPage.title),
-            Row(concept: "给账号加代理", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
-            Row(concept: "给账号加代理", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
+            Row(concept: "给账号绑定网络", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
+            Row(concept: "给账号绑定网络", surface: "绑定向导", text: NodeSheetSpec.derive(.init(flavor: .configure, netMode: .fixedNode, phase: .edit)).title),
+            Row(concept: "更换已绑定的网络", surface: "更换向导", text: NodeSheetSpec.derive(.init(flavor: .replace, netMode: .fixedNode, phase: .edit)).title),
+            Row(concept: "给账号绑定网络", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
             Row(concept: "通用错误", surface: "错误弹窗标题", text: DialogsModifier.errorTitle),
         ]
         XCTAssertEqual(paused, "已暂停联网")
         XCTAssertTrue(DisconnectBanner.title.hasSuffix(paused))
         XCTAssertEqual(Set(rows.filter { $0.concept == "账号关机" }.map(\.text)), ["关机"])
-        XCTAssertEqual(Set(rows.filter { $0.concept == "给账号加代理" }.map(\.text)), ["绑定代理"])
+        XCTAssertEqual(Set(rows.filter { $0.concept == "给账号绑定网络" }.map(\.text)), ["绑定网络"])
         try assertSheetMatrix("terminology", title: "术语一致性", rows: rows, headers: ["概念", "界面", "用语"]) {
             [$0.concept, $0.surface, $0.text]
         }
@@ -1296,7 +1300,7 @@ final class UXMatrixTests: XCTestCase {
             ("restart", .init(knownActive: true, canExit: true, restartRequired: true), .disabled, .available),
             ("memory", .init(knownActive: true, canExit: true, memoryRequired: true), .disabled, .available),
             ("offline", .init(knownActive: true, canExit: true, network: "联网后可用", update: true), .disabled, .available),
-            ("not-bound", .init(network: "绑定代理后可用"), .disabled, .hidden),
+            ("not-bound", .init(network: "绑定网络后可用"), .disabled, .hidden),
             ("connecting", .init(network: "正在连接…"), .disabled, .hidden),
             ("network-paused", .init(knownActive: true, canExit: true, network: AccountPhase.pausedDisconnected.label), .disabled, .available),
             ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
@@ -1527,10 +1531,10 @@ final class UXInvariantTests: XCTestCase {
     }
 
     func testNodeSheetCopyAcrossMatrix() throws {
-        let titles = ["new": "新建账号", "replace": "更换代理", "upgrade": "绑定代理",
-                      "configure": "绑定代理", "pending-fixed-node": "绑定代理"]
-        let lockWarning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
-        let configureWarning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
+        let titles = ["new": "新建账号", "replace": "更换网络", "upgrade": "绑定网络",
+                      "configure": "绑定网络", "pending-fixed-node": "绑定网络"]
+        let lockWarning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回本机网络。"
+        let configureWarning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回离线或本机网络。"
         let warnings = ["replace": "切换地区后，可能需要重新验证登录", "upgrade": lockWarning,
                         "configure": configureWarning, "pending-fixed-node": configureWarning]
         for row in UXMatrix.node {
@@ -1680,7 +1684,8 @@ enum BackupUXFixture {
                                                     network: .fixedNode, fixedNodeLocked: true, clipboardSync: false,
                                                     sharedFolderNames: ["notes", "workspace"]),
                                      contents: .init(hasProxySecret: true, hasClaudeState: browser, hasBrowserState: browser)),
-                     createdAt: Date(timeIntervalSinceNow: -3 * 86_400),
+                     // Keep the displayed date stable across snapshot runs in different time zones.
+                     createdAt: Calendar.current.date(from: DateComponents(year: 2025, month: 12, day: 8, hour: 23))!,
                      secret: .init(exit: "socks5://preview-user:preview-password@192.0.2.10:1080"),
                      stagingDir: staging, claudeArchiveURL: browser ? staging.appendingPathComponent("claude-home.tgz") : nil,
                      browserArchiveURL: browser ? staging.appendingPathComponent("chromium-profile.tgz") : nil)

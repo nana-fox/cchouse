@@ -117,7 +117,7 @@ enum DesktopAppUX {
 
     static func actionError(_ error: Error) -> String {
         if error is DesktopArtifactStore.DownloadTimeout { return "下载超时，请重试" }
-        if error is URLError { return "网络传输失败，请检查网络后重试" }
+        if error is URLError { return "无法联网，请确认这台 Mac 已联网后重试" }
         if error as? PluginStoreError == .invalidDownload { return "下载响应异常，请重试" }
         if error is DesktopArtifactStore.InsufficientSpace { return "空间不足" }
         if let code = error as? DesktopGuest.Code {
