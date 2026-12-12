@@ -272,7 +272,7 @@ final class ControlServer {
         default: break
         }
         if case .list = req {
-            finish(fd, ControlResponse.list(model.runtimes.map { AccountSummary(id: $0.id.rawValue, displayName: $0.config.displayName, state: $0.phase) }))
+            finish(fd, ControlResponse.list(model.runtimes.map(Self.summary)))
             return
         }
         if case .getDefault = req {
@@ -299,6 +299,11 @@ final class ControlServer {
         }
         switch req {
         case .start:
+            // An in-flight start keeps its existing readiness waiter.
+            if rt.vmState == .stopped, let refusal = rt.powerControl.startRefusal {
+                finish(fd, ControlResponse.error(refusal, code: "start_failed"))
+                return
+            }
             rt.start { r in
                 switch r {
                 case .success: self.finish(fd, ControlResponse.ok(["state": rt.phase.rawValue]))
@@ -307,7 +312,7 @@ final class ControlServer {
             }
         case .stop:
             let accepted = rt.stop { self.finish(fd, ControlResponse.ok(["state": "stopped"])) }
-            if !accepted { finish(fd, ControlResponse.error(rt.lifecycleRefusal ?? "正在升级环境", code: "busy")) }
+            if !accepted { finish(fd, ControlResponse.error(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成", code: "busy")) }
         case .attach(_, let cols, let rows, let cwd, let exec, let share):
             let guestCwd: String?, notice: String?
             switch resolveCwd(cwd, share: share, rt: rt, model: model) {
@@ -542,7 +547,13 @@ final class ControlServer {
     }
 
     private static func summary(_ rt: AccountRuntime) -> AccountSummary {
-        AccountSummary(id: rt.id.rawValue, displayName: rt.config.displayName, state: rt.phase)
+        let lifecycle = switch rt.vmState {
+        case .starting: "starting"
+        case .running: "running"
+        case .stopping: "stopping"
+        case .stopped: "stopped"
+        }
+        return AccountSummary(id: rt.id.rawValue, displayName: rt.config.displayName, state: rt.phase, lifecycle: lifecycle)
     }
 
     struct Refusal: Error { let data: Data }

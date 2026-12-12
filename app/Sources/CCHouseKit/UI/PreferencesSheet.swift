@@ -8,6 +8,7 @@ struct PreferencesSheet: View {
     @ObservedObject var setup: BaseSetup
     /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
     @ObservedObject var claudeCache: ClaudeCache
+    @State private var updateRefusal: String?
     var previewUpdate: UpdateChecker.State? = nil
     /// Offscreen snapshots pin the machine-dependent rows.
     var previewCLIStatus: CLIInstaller.Status? = nil
@@ -26,7 +27,9 @@ struct PreferencesSheet: View {
                         Button(setup.isWorking ? "查看进度" : "准备…") { model.sheet = .baseSetup }.buttonStyle(.cc)
                     } else if model.baseUpdateAvailable {
                         Button("更新") { model.updateBase() }.buttonStyle(.cc)
-                            .disabled(model.claudeCache.isWorking)
+                            .disabled(model.claudeCache.isWorking || updateRefusal != nil)
+                            .onAppear { updateRefusal = model.runtimeUpdateRefusal }
+                            .onReceive(model.anyChange) { updateRefusal = model.runtimeUpdateRefusal }
                     }
                 }
                 if !model.baseNeedsSetup {
@@ -55,6 +58,7 @@ struct PreferencesSheet: View {
         let version = model.baseVersion ?? "未安装"
         let cache = usage.map { DiskUsage.format($0.downloads) } ?? "正在计算…"
         let update = model.baseUpdateAvailable ? " · 有新版运行环境" : ""
+        if model.baseUpdateAvailable, let updateRefusal { return "版本 \(version) · \(updateRefusal)" }
         return "版本 \(version) · 下载缓存 \(cache)\(update)"
     }
 

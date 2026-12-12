@@ -1,0 +1,62 @@
+[
+  {
+    "condition" : "已关机",
+    "isOn" : false,
+    "restartRefusal" : "已关机",
+    "title" : "启动",
+    "value" : "已关机"
+  },
+  {
+    "condition" : "待绑定代理",
+    "isOn" : false,
+    "restartRefusal" : "需先绑定代理",
+    "title" : "启动",
+    "toggleRefusal" : "需先绑定代理",
+    "value" : "已关机"
+  },
+  {
+    "condition" : "准备运行环境",
+    "isOn" : false,
+    "restartRefusal" : "已关机",
+    "title" : "启动",
+    "toggleRefusal" : "正在准备运行环境，请等待完成",
+    "value" : "已关机"
+  },
+  {
+    "condition" : "启动中",
+    "isOn" : true,
+    "restartRefusal" : "正在启动…",
+    "title" : "关机",
+    "value" : "正在启动…"
+  },
+  {
+    "condition" : "运行中",
+    "isOn" : true,
+    "title" : "关机",
+    "value" : "已开机"
+  },
+  {
+    "condition" : "编辑扩展",
+    "isOn" : true,
+    "restartRefusal" : "正在更新扩展…",
+    "title" : "关机",
+    "toggleRefusal" : "正在更新扩展…",
+    "value" : "已开机"
+  },
+  {
+    "condition" : "导出中",
+    "isOn" : true,
+    "restartRefusal" : "正在导出备份…",
+    "title" : "关机",
+    "toggleRefusal" : "正在导出备份…",
+    "value" : "已开机"
+  },
+  {
+    "condition" : "关机中",
+    "isOn" : true,
+    "restartRefusal" : "正在关机…",
+    "title" : "关机",
+    "toggleRefusal" : "正在关机…",
+    "value" : "正在关机…"
+  }
+]

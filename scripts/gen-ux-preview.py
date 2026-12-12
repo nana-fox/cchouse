@@ -162,6 +162,8 @@ SHOTS = [
      "check": ["提示先按 Ctrl+C 结束等待授权码，再输入 claude 重试"]},
     {"shot": "preferences-runtime", "label": "偏好设置 · 运行环境", "group": "已有账号",
      "check": ["显示当前版本、下载缓存和新版运行环境入口", "App 一行标题为 cchouse", "磁盘占用分项直接可见", "外观分组位于新账号配置之后"]},
+    {"shot": "preferences-runtime-busy", "label": "偏好设置 · 账号操作进行中", "group": "已有账号",
+     "check": ["更新按钮禁用，运行环境一行提示「请等待账号操作完成」"]},
     {"shot": "preferences-update-rate-limited", "label": "偏好设置 · 检查更新受限", "group": "已有账号",
      "check": ["副标题显示大致等待时长", "按钮为发布页"]},
     {"shot": "preferences-cli-hint", "label": "偏好设置 · cch 路径提示", "group": "已有账号",

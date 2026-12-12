@@ -350,9 +350,9 @@ final class UXSnapshotTests: XCTestCase {
         // 视图 menu checkmark and the segmented control follow the tab on screen, not the remembered one.
         XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: "正在重置账号环境…"), .overview)
         XCTAssertEqual(AppModel.visibleTab(.terminal, lifecycleRefusal: nil), .terminal)
-        XCTAssertNil(PowerControlSpec.disabledReason(vmState: .running, lifecycleRefusal: nil))
-        XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopping, lifecycleRefusal: nil), "正在关机…")
-        XCTAssertEqual(PowerControlSpec.disabledReason(vmState: .stopped, lifecycleRefusal: "cchouse 正在退出"), "cchouse 正在退出")
+        XCTAssertNil(PowerControlSpec(vmState: .running, lifecycleRefusal: nil).toggleRefusal)
+        XCTAssertEqual(PowerControlSpec(vmState: .stopping, lifecycleRefusal: nil).toggleRefusal, "正在关机…")
+        XCTAssertEqual(PowerControlSpec(vmState: .stopped, lifecycleRefusal: "cchouse 正在退出").toggleRefusal, "cchouse 正在退出")
         XCTAssertEqual(PowerControlSpec.title(.stopped), "启动")
         XCTAssertEqual(PowerControlSpec.title(.starting), "关机")
     }
@@ -570,14 +570,14 @@ final class UXSnapshotTests: XCTestCase {
         rt.externalSessionOpened()
 
         model.powerToggle(rt)
-        guard case .activeTerminal(let target, .shutdown)? = model.dialog else {
+        guard case .activeTerminal(let target, .shutdown, attempt)? = model.dialog else {
             return XCTFail("Expected shutdown confirmation")
         }
         XCTAssertTrue(target === rt)
         XCTAssertEqual(rt.vmState, .running)
         model.dialog = nil
         model.restart(rt)
-        guard case .activeTerminal(let restartTarget, .restart)? = model.dialog else {
+        guard case .activeTerminal(let restartTarget, .restart, attempt)? = model.dialog else {
             return XCTFail("Expected restart confirmation")
         }
         XCTAssertTrue(restartTarget === rt)
@@ -1403,11 +1403,11 @@ final class UXSnapshotTests: XCTestCase {
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
         XCTAssertEqual(rt.workspaceToolbarStatus, "已关机")
-        XCTAssertNil(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal))
+        XCTAssertNil(rt.powerControl.toggleRefusal)
 
         let permit = try XCTUnwrap(rt.beginOperation(.reset))
         defer { rt.finishOperation(permit) }
-        XCTAssertNotNil(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal))
+        XCTAssertNotNil(rt.powerControl.toggleRefusal)
         XCTAssertFalse(AppModel.canSelectTab(.browser, hasAccount: true, lifecycleRefusal: rt.lifecycleRefusal, sheetOpen: false))
     }
 
@@ -1465,7 +1465,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     func testNativeMoreMenuSubtitlesAndDisabledReasons() {
-        let stoppedIdle = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
+        let stoppedIdle = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: nil), operationStatus: nil,
                                               cliInstalled: false,
                                               showsDefaultControls: true, isDefault: false,
                                               baseAvailable: true, baseWorking: false)
@@ -1475,7 +1475,7 @@ final class UXSnapshotTests: XCTestCase {
         }.first
         XCTAssertEqual(restartIdle.flatMap(MoreMenu.menuSubtitle(for:)), "已关机")
 
-        let busy = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: "正在重置账号环境…", operationStatus: "正在重置…",
+        let busy = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: "正在重置账号环境…"), operationStatus: "正在重置…",
                                        cliInstalled: false,
                                        showsDefaultControls: true, isDefault: false,
                                        baseAvailable: true, baseWorking: false)
@@ -1485,7 +1485,7 @@ final class UXSnapshotTests: XCTestCase {
         }.first
         XCTAssertEqual(deleteItem.flatMap(MoreMenu.menuSubtitle(for:)), "正在重置账号环境…")
 
-        let cliReady = MoreMenuSpec.derive(vmState: .stopped, lifecycleRefusal: nil, operationStatus: nil,
+        let cliReady = MoreMenuSpec.derive(power: .init(vmState: .stopped, lifecycleRefusal: nil), operationStatus: nil,
                                            cliInstalled: true,
                                            showsDefaultControls: false, isDefault: false,
                                            baseAvailable: true, baseWorking: false)
@@ -1498,6 +1498,17 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
+
+    func testRenderPowerRefusals() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)
+        defer { dispose(model, root) }
+        let account = try XCTUnwrap(model.selected)
+        let permit = try XCTUnwrap(account.beginOperation(.exportBackup))
+        defer { account.finishOperation(permit) }
+        try shot("preferences-runtime-busy",
+                 PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
+                                  previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture), model: model)
+    }
 
     func testRenderPreferencesUpdateRateLimited() throws {
         let (model, root) = try makeModel(readyBase: true)

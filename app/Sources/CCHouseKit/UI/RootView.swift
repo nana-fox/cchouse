@@ -5,7 +5,7 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject var model: AppModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    // A changed loopback address can require a new confirmation after this sheet closes.
+    // A follow-up panel must wait until the current sheet has actually closed.
     @State private var afterSheetDismiss: (() -> Void)?
 
     var body: some View {
@@ -24,7 +24,8 @@ struct RootView: View {
             action?()
         }) { sheet in
             switch sheet {
-            case .accountEntry(let mode, let prefill): AccountEntrySheet(model: model, mode: mode, prefill: prefill)
+            case .accountEntry(let mode, let prefill):
+                AccountEntrySheet(model: model, mode: mode, prefill: prefill, afterDismiss: $afterSheetDismiss)
             case .replaceNode(let rt): NodeSheet(wizard: NodeWizard(model: model, kind: .replace(rt), prefill: nil))
             case .exportBackup(let rt): ExportBackupSheet(rt: rt)
             case .preferences: PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache)
@@ -125,7 +126,7 @@ struct SidebarRow: View {
         .accessibilityAddTraits(Self.accessibilityTraits(active: active))
         .accessibilityIdentifier(Self.accessibilityIdentifier(rt.id))
         .contextMenu {
-            let powerRefusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
+            let powerRefusal = rt.powerControl.toggleRefusal
             Button(PowerControlSpec.title(rt.vmState)) { model.powerToggle(rt) }
                 .disabled(powerRefusal != nil)
             if let powerRefusal { Text(powerRefusal) }
@@ -181,8 +182,10 @@ struct WorkspaceView: View {
                 case .startupError(let err)?:
                     // The button is the hint: 关机, then start again.
                     errorBanner(err) {
+                        let refusal = rt.powerControl.shutdownRefusal
                         Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
-                            .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
+                            .disabled(refusal != nil)
+                            .help(refusal ?? "关机")
                     }
                 case .error(let err)?:
                     errorBanner(err) {
@@ -270,8 +273,9 @@ private struct WorkspacePowerSwitch: View {
 
     var body: some View {
         let title = PowerControlSpec.title(rt.vmState)
-        let refusal = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
-        let isOn = rt.vmState == .running || rt.vmState == .starting
+        let power = rt.powerControl
+        let refusal = power.toggleRefusal
+        let isOn = power.isOn
         // Only a confirmed VM transition can change the switch appearance.
         Button { model.powerToggle(rt) } label: {
             ZStack {
@@ -288,6 +292,7 @@ private struct WorkspacePowerSwitch: View {
         .buttonStyle(.plain)
         .accessibilityRepresentation {
             Toggle(title, isOn: Binding(get: { isOn }, set: { _ in model.powerToggle(rt) }))
+                .accessibilityValue(power.accessibilityValue)
         }
         .disabled(refusal != nil)
         .help(refusal ?? title)
@@ -454,8 +459,10 @@ struct DisconnectBanner: View {
             }
             Spacer()
             if restartRequired {
+                let refusal = rt.powerControl.shutdownRefusal
                 Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
-                    .disabled(PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) != nil)
+                    .disabled(refusal != nil)
+                    .help(refusal ?? "关机")
             } else {
                 HStack(spacing: 7) {
                     Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)

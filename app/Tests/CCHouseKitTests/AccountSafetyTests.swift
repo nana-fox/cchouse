@@ -657,6 +657,49 @@ final class AccountSafetyTests: XCTestCase {
         }
     }
 
+    func testControlPowerRefusalsMatchTheCurrentAccount() async throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        var pending = config(.fixedNode)
+        pending.proxy = .pendingBinding(for: id)
+        try store.save(pending)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let socket = store.paths.controlSocket.path
+        let start = try await Self.control(.start(id), socket: socket)
+        XCTAssertEqual(start.code, "start_failed")
+        XCTAssertEqual(start.error, "需先绑定代理")
+        let stopped = try await Self.control(.stop(id), socket: socket)
+        XCTAssertEqual(stopped.state, .stopped)
+        let edit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        defer { rt.finishPluginEdit(edit) }
+        let denied = try await Self.control(.stop(id), socket: socket)
+        XCTAssertEqual(denied.code, "busy")
+        XCTAssertEqual(denied.error, AccountTxn.Kind.configurePlugin.status)
+    }
+
+    func testControlListKeepsPhaseAndReportsVMState() async throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try store.save(config(.offline))
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        defer { rt.teardown(error: nil) }
+        func check(_ phase: AccountPhase, _ vmState: String) async throws {
+            let response = try await Self.control(.list, socket: store.paths.controlSocket.path)
+            let row = try XCTUnwrap(response.accounts.first)
+            XCTAssertEqual(row.state, phase)
+            XCTAssertEqual(row.lifecycle, vmState)
+        }
+        try await check(.stopped, "stopped")
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        try await check(.stopped, "starting")
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        try await check(.offline, "running")
+    }
+
     func testControlStartFailsWhenVZStartsButGuestNeverAnswers() async throws {
         _ = NSApplication.shared
         let store = try fixture()

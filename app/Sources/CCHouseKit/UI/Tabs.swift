@@ -660,10 +660,11 @@ private struct StoppedPageAction: ViewModifier {
                     .buttonStyle(.ccPrimary)
                     .gated(.network, by: rt.overview)
             } else {
+                let refusal = rt.powerControl.startRefusal
                 Button("启动") { model.powerToggle(rt) }
                     .buttonStyle(.ccPrimary)
-                    .disabled(rt.lifecycleRefusal != nil)
-                    .help(rt.lifecycleRefusal ?? "")
+                    .disabled(refusal != nil)
+                    .help(refusal ?? "")
             }
         }
     }

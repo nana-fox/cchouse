@@ -167,7 +167,7 @@ App 在与 `base/` 同卷的暂存目录离线装盘，验证介质的 SHA-256 �
 ## 4. `cch` CLI ↔ 宿主 App 本地控制协议（`run/control.sock`）
 - 权限：`0600`（仅当前 macOS 用户可访问）。
 - 协议：单连接首行 JSON 请求 + 响应（若命令是 `attach`、`attach_v2` 或 `ssh_proxy`，响应 `{ok:true}` 后同一条 socket 直接升级为与 vsock `1025` / `1026` 相同的二进制透传流）：
-  - `{"cmd":"list"}` → 返回所有账号 `id`、`display_name`、三态（`online` / `stopped` / `paused_disconnected`）。
+  - `{"cmd":"list"}` → 返回所有账号的 `id`、`display_name`、`state`（`online` / `offline` / `stopped` / `paused_disconnected`）和可选的 `lifecycle`（`starting` / `running` / `stopping` / `stopped`）。为兼容旧客户端，启停过渡期的 `state` 仍为 `stopped`。新 CLI 优先显示「启动中」「关机中」，其余情况（包括缺失或未知值）按 `state` 显示。
   - `{"cmd":"start","account":"work"}` / `{"cmd":"stop","account":"work"}`
   - `{"cmd":"attach","account":"work","cols":120,"rows":36,"cwd":null,"exec":[]}` → 若账号已关机则自动拉起（等待就绪），成功后同 socket 走 PTY 帧协议（同 `guest-vsock.md` §3）。
   - `attach_v2` 的交互会话成功后返回仅供本次会话使用的 `paste_token`。终端检测到实际的 Ctrl-V 按键后，在另一连接发送 `paste_clipboard_image`，携带 `account` 和该令牌。响应 `disposition` 为 `passthrough`、`ready` 或 `cancelled`，可附 `notice`。图片经用户确认后由 App 直接发送给客机，控制 socket 只传递令牌和结果。

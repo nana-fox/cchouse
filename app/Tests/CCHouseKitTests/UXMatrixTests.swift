@@ -552,6 +552,35 @@ final class UXMatrixTests: XCTestCase {
 
     /// 账号「…」菜单: every state keeps the same rows, disables what cannot run with a reason, and never
     /// starts, ends or doubles a separator (Issue #150 n: the dangling line under 删除…).
+    func testPowerControlMatrix() throws {
+        struct Row: Encodable {
+            let condition: String
+            let title: String
+            let isOn: Bool
+            let value: String
+            let toggleRefusal: String?
+            let restartRefusal: String?
+        }
+        let cases: [(String, PowerControlSpec)] = [
+            ("已关机", .init(vmState: .stopped)),
+            ("待绑定代理", .init(vmState: .stopped, needsBinding: true)),
+            ("准备运行环境", .init(vmState: .stopped, preparing: true)),
+            ("启动中", .init(vmState: .starting)),
+            ("运行中", .init(vmState: .running)),
+            ("编辑扩展", .init(vmState: .running, editingPlugin: true)),
+            ("导出中", .init(vmState: .running, lifecycleRefusal: AccountTxn.Kind.exportBackup.status)),
+            ("关机中", .init(vmState: .stopping))
+        ]
+        let rows = cases.map { condition, power in
+            Row(condition: condition, title: PowerControlSpec.title(power.vmState), isOn: power.isOn,
+                value: power.accessibilityValue, toggleRefusal: power.toggleRefusal, restartRefusal: power.restartRefusal)
+        }
+        try assertSheetMatrix("power-control", title: "账号电源", rows: rows,
+                              headers: ["条件", "动作", "开关", "辅助功能值", "电源禁用原因", "重启禁用原因"]) { row in
+            [row.condition, row.title, row.isOn ? "开" : "关", row.value, row.toggleRefusal ?? "—", row.restartRefusal ?? "—"]
+        }
+    }
+
     func testMoreMenuMatrix() throws {
         struct Row: Encodable {
             let id: String
@@ -570,7 +599,7 @@ final class UXMatrixTests: XCTestCase {
                 for cliInstalled in [false, true] {
                     for isDefault in [false, true] {
                         // 设为默认 needs the cch command (and 2+ accounts, assumed here).
-                        let spec = MoreMenuSpec.derive(vmState: vmState, lifecycleRefusal: lifecycleRefusal,
+                        let spec = MoreMenuSpec.derive(power: .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal),
                                                        operationStatus: lifecycleRefusal, cliInstalled: cliInstalled,
                                                        showsDefaultControls: cliInstalled,
                                                        isDefault: isDefault)

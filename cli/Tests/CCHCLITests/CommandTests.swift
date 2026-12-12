@@ -201,6 +201,21 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(s, "cc01  在线\nwork  已暂停联网  工作号")
     }
 
+    func testListTransitionsAndLegacyFallback() throws {
+        let response = Data(#"""
+        {"ok":true,"accounts":[
+          {"id":"aa","state":"stopped","lifecycle":"starting","display_name":"工作"},
+          {"id":"bb","state":"stopped","lifecycle":"stopping"},
+          {"id":"cc","state":"stopped"},
+          {"id":"dd","state":"paused_disconnected","lifecycle":"running"},
+          {"id":"ee","state":"offline","lifecycle":"future"}
+        ]}
+        """#.utf8)
+        let rows = try XCTUnwrap(ControlResponse.parse(response)).accounts
+        XCTAssertEqual(rows.map(\.state), [.stopped, .stopped, .stopped, .pausedDisconnected, .offline])
+        XCTAssertEqual(ListFormat.render(rows), "aa  启动中  工作\nbb  关机中\ncc  已关机\ndd  已暂停联网\nee  离线")
+    }
+
     /// End-to-end against a fake control.sock: request line, OK, then PTY frames on the same socket.
     func testControlConnectionUpgrade() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cch-\(UUID().uuidString.prefix(8))")

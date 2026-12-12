@@ -37,7 +37,7 @@ final class AppModel: ObservableObject {
     }
 
     enum Dialog: Identifiable {
-        case activeTerminal(AccountRuntime, ActiveTerminalAction)
+        case activeTerminal(AccountRuntime, ActiveTerminalAction, vm: UUID)
         case reset(AccountRuntime)
         case delete(AccountRuntime)
         case folderWarning(AccountRuntime, snapshot: FolderSnapshot, warning: FolderPolicy.Warning, alias: String?)
@@ -47,7 +47,7 @@ final class AppModel: ObservableObject {
 
         var id: String {
             switch self {
-            case .activeTerminal(let r, let action): return "\(action)-\(r.id)"
+            case .activeTerminal(let r, let action, let vm): return "\(action)-\(r.id)-\(vm)"
             case .reset(let r): return "reset-\(r.id)"
             case .delete(let r): return "delete-\(r.id)"
             case .folderWarning(let r, let p, _, _): return "warn-\(r.id)-\(p.realPath)"
@@ -565,12 +565,18 @@ final class AppModel: ObservableObject {
         showAccountEntry(.restore)
     }
 
+    func canShowAccountEntry(_ mode: AccountEntryMode) -> Bool {
+        guard canCreateAccount, dialog == nil else { return false }
+        if case .accountEntry? = sheet { return mode == .restore }
+        return sheet == nil
+    }
+
     private func showAccountEntry(_ mode: AccountEntryMode, prefill: String? = nil) {
-        guard canCreateAccount else { return }
+        guard canShowAccountEntry(mode) else { return }
         // The presented sheet owns the mode and both drafts until it closes; ⇧⌘R on its 新建 page
         // asks it to switch to 恢复 in place (it ignores the request on any later page).
         if case .accountEntry? = sheet {
-            if mode == .restore { accountEntryRestoreRequest += 1 }
+            accountEntryRestoreRequest += 1
             return
         }
         sheet = .accountEntry(mode, prefill: prefill)
@@ -586,18 +592,21 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var accountsPreventRuntimeUpdate: Bool {
-        runtimes.contains { $0.vmState != .stopped || $0.operation != nil }
+    var runtimeUpdateRefusal: String? {
+        if runtimes.contains(where: { $0.operation != nil || $0.pluginBeingEdited != nil }) {
+            return "请等待账号操作完成"
+        }
+        return runtimes.contains { $0.vmState != .stopped } ? "请先将所有账号关机" : nil
     }
 
     func startRuntimePreparation() {
         guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
-        guard !accountsPreventRuntimeUpdate else { showToast("请先将所有账号关机，再准备运行环境"); return }
+        if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
         baseSetup.start()
     }
 
     func updateBase() {
-        guard !accountsPreventRuntimeUpdate else { showToast("请先将所有账号关机，再更新运行环境"); return }
+        if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
         sheet = .baseSetup
         startRuntimePreparation()
     }
@@ -750,11 +759,11 @@ final class AppModel: ObservableObject {
         let request = DesktopFocusRequest()
         desktopFocusRequest = request
         Task { [weak self, weak rt] in
-            guard let self, let rt, selected === rt, visibleTab == target else { return }
             defer {
                 request.cancel()
-                if desktopFocusRequest === request { desktopFocusRequest = nil }
+                if self?.desktopFocusRequest === request { self?.desktopFocusRequest = nil }
             }
+            guard let self, let rt, request.isCurrent, selected === rt, visibleTab == target else { return }
             let current: @Sendable () -> Bool = { request.isCurrent }
             if target == .browser { try? await rt.desktopApps.activateBrowser(while: current) }
             else { try? await rt.desktopApps.focusApp(while: current) }
@@ -1105,36 +1114,49 @@ final class AppModel: ObservableObject {
     }
 
     func powerToggle(_ rt: AccountRuntime) {
-        guard dialog == nil, lifecycleAllowed(rt) else { return }
-        switch rt.vmState {
-        case .running, .starting:
-            requestPowerAction(.shutdown, for: rt)
-        case .stopped:
-            rt.start { [weak self] r in
-                if case .success = r { self?.showToast("\(rt.config.displayName) 已就绪") }
+        guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
+        if rt.vmState != .stopped { requestPowerAction(.shutdown, for: rt); return }
+        if let reason = rt.powerControl.startRefusal { showToast(reason); return }
+        rt.start { [weak self, weak rt] result in
+            guard let self, let rt, !isQuitting, runtime(rt.id) === rt else { return }
+            switch result {
+            case .success: showToast("\(rt.config.displayName) 已就绪")
+            case .failure(let error):
+                // Startup errors and guest timeouts already have a persistent workspace banner.
+                if rt.lastError == nil, rt.guestStartupError == nil, rt.vmState == .stopped {
+                    showToast("\(error)")
+                }
             }
-        case .stopping:
-            break
         }
     }
 
     func restart(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt), rt.vmState == .running else { return }
         requestPowerAction(.restart, for: rt)
     }
 
     private func requestPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {
-        guard dialog == nil else { return }
-        if rt.hasActiveTerminal { dialog = .activeTerminal(rt, action) }
-        else { performPowerAction(action, for: rt) }
+        guard canPresentGlobalSheet, runtime(rt.id) === rt else { return }
+        if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
+        guard let vm = rt.readyVM else { showToast("账号状态已变化，请重试"); return }
+        if rt.hasActiveTerminal { dialog = .activeTerminal(rt, action, vm: vm) }
+        else { performPowerAction(action, for: rt, vm: vm) }
     }
 
-    func performPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime) {
-        guard runtime(rt.id) === rt, lifecycleAllowed(rt),
-              rt.vmState == .running || (action == .shutdown && rt.vmState == .starting) else { return }
+    func performPowerAction(_ action: ActiveTerminalAction, for rt: AccountRuntime, vm: UUID) {
+        guard sheet == nil else { return }
+        if let dialog {
+            guard case .activeTerminal(let target, let pending, let original) = dialog,
+                  target === rt, pending == action, original == vm else { return }
+        }
+        guard runtime(rt.id) === rt, rt.readyVM == vm else {
+            showToast("账号状态已变化，请重试")
+            return
+        }
+        if let reason = rt.powerControl.refusal(for: action) { showToast(reason); return }
         switch action {
         case .shutdown:
-            rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+            let accepted = rt.stop { [weak self] in self?.showToast("\(rt.config.displayName) 已关机") }
+            if !accepted { showToast(rt.powerControl.shutdownRefusal ?? "请等待账号操作完成") }
         case .restart:
             restartConfirmed(rt)
         }
@@ -1142,7 +1164,7 @@ final class AppModel: ObservableObject {
 
     private func restartConfirmed(_ rt: AccountRuntime) {
         let label = "正在重启 \(rt.config.displayName)…"
-        rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
+        let accepted = rt.runStoppedOperation(.restart, onFailure: { [weak self] error in
             self?.dialog = .error("重启失败：\(error)")
         }) { [weak self, weak rt] _ in
             guard let self, let rt, !self.isQuitting else { return }
@@ -1155,6 +1177,7 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        guard accepted else { showToast(rt.powerControl.restartRefusal ?? "请等待账号操作完成"); return }
         if rt.operation?.kind == .restart, rt.vmState == .stopping { rt.bootText = label }
     }
 

@@ -28,9 +28,9 @@ struct DialogsModifier: ViewModifier {
     func body(content: Content) -> some View {
         content.alert(title, isPresented: Binding(get: { model.dialog != nil }, set: { if !$0 { dismiss() } }), presenting: model.dialog) { d in
             switch d {
-            case .activeTerminal(let rt, let action):
+            case .activeTerminal(let rt, let action, let vm):
                 Button("取消", role: .cancel) {}
-                Button(action.rawValue) { model.performPowerAction(action, for: rt) }
+                Button(action.rawValue) { model.performPowerAction(action, for: rt, vm: vm) }
             case .reset(let rt):
                 Button("取消", role: .cancel) {}
                 Button("重置", role: .destructive) { model.reset(rt) }
@@ -83,7 +83,7 @@ struct DialogsModifier: ViewModifier {
 
     private var title: String {
         switch model.dialog {
-        case .activeTerminal(let rt, let action)?: return Self.confirmationTitle(action.rawValue, rt.config.displayName)
+        case .activeTerminal(let rt, let action, _)?: return Self.confirmationTitle(action.rawValue, rt.config.displayName)
         case .reset(let rt)?: return Self.confirmationTitle("重置", rt.config.displayName)
         case .delete(let rt)?: return Self.confirmationTitle("删除", rt.config.displayName)
         case .folderWarning?: return "共享敏感目录？"

@@ -299,9 +299,17 @@ public struct AccountSummary: Codable, Equatable, Sendable {
     public var displayName: String
     public var state: AccountPhase
 
-    public init(id: String, displayName: String, state: AccountPhase) { self.id = id; self.displayName = displayName; self.state = state }
+    /// Optional on old hosts. Unknown lifecycle values must not hide an otherwise usable row.
+    public var lifecycle: String?
 
-    enum CodingKeys: String, CodingKey { case id, displayName = "display_name", state }
+    public init(id: String, displayName: String, state: AccountPhase, lifecycle: String? = nil) {
+        self.id = id
+        self.displayName = displayName
+        self.state = state
+        self.lifecycle = lifecycle
+    }
+
+    enum CodingKeys: String, CodingKey { case id, displayName = "display_name", state, lifecycle }
 }
 
 public enum ControlResponse {
@@ -325,7 +333,11 @@ public enum ControlResponse {
     }
 
     public static func list(_ accounts: [AccountSummary]) -> Data {
-        let arr = accounts.map { ["id": $0.id, "display_name": $0.displayName, "state": $0.state.rawValue] }
+        let arr = accounts.map { account in
+            var row = ["id": account.id, "display_name": account.displayName, "state": account.state.rawValue]
+            row["lifecycle"] = account.lifecycle
+            return row
+        }
         return ok(["accounts": arr])
     }
 
@@ -391,7 +403,8 @@ public enum ControlResponse {
         var accounts: [AccountSummary] = []
         for a in obj["accounts"] as? [[String: Any]] ?? [] {
             if let id = a["id"] as? String, let s = a["state"] as? String, let st = AccountPhase(rawValue: s) {
-                accounts.append(AccountSummary(id: id, displayName: a["display_name"] as? String ?? id, state: st))
+                accounts.append(AccountSummary(id: id, displayName: a["display_name"] as? String ?? id,
+                                               state: st, lifecycle: a["lifecycle"] as? String))
             }
         }
         let pluginList = obj["plugins"].flatMap { try? JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed) }
