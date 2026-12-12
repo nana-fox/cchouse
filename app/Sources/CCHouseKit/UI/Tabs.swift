@@ -20,7 +20,7 @@ struct OverviewView: View {
         let twoColumn = canvasWidth >= Self.twoColumnMinWidth
         ScrollView {
             VStack(spacing: 16) {
-                if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseSetup.isWorking {
+                if model.baseAvailable, !model.claudeCache.isInstalled, !model.baseBlocksAccountActions {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
                 if rt.restorePending {

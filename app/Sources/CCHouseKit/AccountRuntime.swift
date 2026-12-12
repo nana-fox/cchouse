@@ -564,6 +564,30 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     var preparationBlocksStart: () -> Bool = { false }
+    /// Returns true when background base provisioning must yield and release its VM before
+    /// this account boots. Wired by `AppModel`.
+    var needsYieldBeforeStartVM: () -> Bool = { false }
+    /// Cancels unfinished background provisioning and waits until its VM is released.
+    var yieldBeforeStartVM: () async -> Void = {}
+
+    private struct PendingStartYield {
+        let id: UUID
+        let bootNetworkOverride: NetworkMode?
+        let task: Task<Void, Never>
+        var waiters: [(Result<Void, Error>) -> Void]
+    }
+    private var pendingStartYield: PendingStartYield?
+
+    private func cancelPendingStartYield(error: Error) {
+        guard let pending = pendingStartYield else { return }
+        pendingStartYield = nil
+        pending.task.cancel()
+        if vm == nil && vmState == .starting {
+            vmState = .stopped
+            bootText = nil
+        }
+        pending.waiters.forEach { $0(.failure(error)) }
+    }
 
     /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
@@ -583,6 +607,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             completion?(.failure(RuntimeError(refusal)))
             return
         }
+        if let pending = pendingStartYield {
+            if let bootNetworkOverride, pending.bootNetworkOverride != bootNetworkOverride {
+                completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
+                return
+            }
+            if let completion { pendingStartYield?.waiters.append(completion) }
+            return
+        }
         if vmState == .starting || vmState == .running, let readyVM {
             if let bootNetworkOverride, bootedMode != bootNetworkOverride {
                 completion?(.failure(RuntimeError("账号环境当前运行模式与所需模式不一致")))
@@ -599,6 +631,34 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
         if pluginEdit != nil {
             completion?(.failure(RuntimeError(AccountTxn.Kind.configurePlugin.status)))
+            return
+        }
+        if needsYieldBeforeStartVM() {
+            lastError = nil
+            bootText = bootLabel ?? "正在启动…"
+            vmState = .starting
+            let yieldID = UUID()
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.yieldBeforeStartVM()
+                guard !Task.isCancelled, let pending = self.pendingStartYield, pending.id == yieldID else { return }
+                self.pendingStartYield = nil
+                self.vmState = .stopped
+                self.bootText = nil
+                let waiters = pending.waiters
+                let fanout: (Result<Void, Error>) -> Void = { result in
+                    waiters.forEach { $0(result) }
+                }
+                if let refusal = self.lifecycleRefusal(for: owner) {
+                    fanout(.failure(RuntimeError(refusal)))
+                    return
+                }
+                self.start(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
+                           bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,
+                           completion: fanout)
+            }
+            pendingStartYield = PendingStartYield(id: yieldID, bootNetworkOverride: bootNetworkOverride,
+                                                  task: task, waiters: completion.map { [$0] } ?? [])
             return
         }
         lastError = nil
@@ -709,6 +769,11 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return false
         }
         onExternalSessionsRevoked?()
+        if pendingStartYield != nil {
+            cancelPendingStartYield(error: RuntimeError("账号环境已停止"))
+            completion?()
+            return true
+        }
         if vmState == .stopping { if let completion { stopWaiters.append(completion) }; return true }
         var next = vmState
         guard let machine = vm, let disposition = Self.beginStopping(&next) else { completion?(); return true }
@@ -780,6 +845,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     func closeAdmission() {
         admissionClosed = true
+        cancelPendingStartYield(error: RuntimeError("cchouse 正在退出"))
         plugins.configurationChanged()
         desktopApps.permissionChanged()
         onExternalSessionsRevoked?()

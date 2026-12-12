@@ -265,11 +265,16 @@ def generate(args):
     manifest["packages_index"] = {
         "resource": "Packages.gz", "sha256": hashlib.sha256(index_bytes).hexdigest(),
     }
-    # Bump the base version when its guest recipe changes. Claude, the space budget and mirror
-    # selection are independent of the installed system disk.
+    # Bump the base version when its guest recipe changes. Claude, the space budget, mirror
+    # selection and supersedes_disk_ids are independent of the installed system disk.
     disk_inputs = {key: manifest[key] for key in ("manifest_version", "debian_image", "packages_index", "deb_packages")}
     contents = json.dumps(disk_inputs, sort_keys=True, separators=(",", ":")).encode()
     manifest["disk_id"] = hashlib.sha256(contents).hexdigest()
+    supersedes = list(dict.fromkeys(args.supersedes_disk_id))
+    if supersedes:
+        if manifest["disk_id"] in supersedes:
+            raise SystemExit("supersedes_disk_ids must not include the generated disk_id")
+        manifest["supersedes_disk_ids"] = supersedes
     (args.out / "Packages.gz").write_bytes(index_bytes)
     (args.out / "runtime-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -285,11 +290,18 @@ def main():
     parser.add_argument("--build-script", type=Path, default=GUEST_IMAGE / "build.sh")
     parser.add_argument("--packages", type=Path, default=GUEST_IMAGE / "files/cch-packages")
     parser.add_argument("--reuse-debs", type=Path, help="reuse previously downloaded debs after SHA-256 verification")
+    parser.add_argument(
+        "--supersedes-disk-id", action="append", default=[],
+        help="explicit same-version predecessor disk_id allowed for automatic forward upgrade (repeatable)",
+    )
     args = parser.parse_args()
     if (not re.fullmatch(r"\d{8}T\d{6}Z", args.snapshot)
             or not re.fullmatch(r"[a-f0-9]{64}", args.image_sha256)
             or args.image_size <= 0 or args.required_free_bytes <= 0):
         parser.error("invalid snapshot timestamp, image hash or size")
+    for disk_id in args.supersedes_disk_id:
+        if not re.fullmatch(r"[a-f0-9]{64}", disk_id):
+            parser.error(f"invalid --supersedes-disk-id: {disk_id}")
     generate(args)
 
 

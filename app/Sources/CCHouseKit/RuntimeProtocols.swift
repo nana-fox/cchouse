@@ -54,6 +54,8 @@ enum ProvisioningStage: Equatable, Sendable {
     case creatingSeed
     case installingPackages
     case shuttingDown
+    /// Provisioning VM has stopped and released; only hashing and staging remain.
+    case verifying
 }
 
 struct ProvisioningProgress: Equatable, Sendable {

@@ -9,19 +9,23 @@ struct LocalProvisioner: LocalProvisionerProtocol {
     let paths: CCHPaths
     let manifest: RuntimeManifest
     let guestFilesDir: URL
+    let beforeVMStart: (@Sendable () async throws -> Void)?
 
-    init(paths: CCHPaths, manifest: RuntimeManifest, guestFilesDir: URL) {
+    init(paths: CCHPaths, manifest: RuntimeManifest, guestFilesDir: URL,
+         beforeVMStart: (@Sendable () async throws -> Void)? = nil) {
         self.paths = paths
         self.manifest = manifest
         self.guestFilesDir = guestFilesDir
+        self.beforeVMStart = beforeVMStart
     }
 
     /// The signed app will place guest-files alongside the manifest and package index.
-    init(paths: CCHPaths, manifest: RuntimeManifest, bundle: Bundle = .main) throws {
+    init(paths: CCHPaths, manifest: RuntimeManifest, bundle: Bundle = .main,
+         beforeVMStart: (@Sendable () async throws -> Void)? = nil) throws {
         guard let files = bundle.resourceURL?.appendingPathComponent("guest-files", isDirectory: true) else {
             throw ProvisioningError.invalidComponents
         }
-        self.init(paths: paths, manifest: manifest, guestFilesDir: files)
+        self.init(paths: paths, manifest: manifest, guestFilesDir: files, beforeVMStart: beforeVMStart)
     }
 
     func provision(
@@ -66,6 +70,7 @@ struct LocalProvisioner: LocalProvisionerProtocol {
         _ = try VZEFIVariableStore(creatingVariableStoreAt: efi)
         let seed = try await createSeed(in: scratch, guestBinDir: guestBinDir)
         try Task.checkCancellation()
+        if let beforeVMStart { try await beforeVMStart() }
 
         progress(.init(stage: .installingPackages, fractionCompleted: 0.45))
         let vm = await ProvisioningVM()
@@ -80,6 +85,7 @@ struct LocalProvisioner: LocalProvisionerProtocol {
         }
         guard result.succeeded else { return result }
         try Task.checkCancellation()
+        progress(.init(stage: .verifying, fractionCompleted: 0.92))
 
         let diskHash = try ProvisioningMedia.sha256(disk)
         let efiHash = try ProvisioningMedia.sha256(efi)

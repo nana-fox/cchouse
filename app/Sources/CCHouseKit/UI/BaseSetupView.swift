@@ -21,11 +21,13 @@ struct BaseSetupView: View {
         var downloadPaused = false
         var hasPartial = false
         var cancelling = false
+        var hasActiveWork = false
     }
 
     private var facts: Facts {
         preview ?? Facts(updating: model.baseAvailable && model.baseUpdateAvailable, state: setup.state,
-                         downloadPaused: setup.downloadPaused, hasPartial: setup.hasPartial, cancelling: setup.cancelling)
+                         downloadPaused: setup.downloadPaused, hasPartial: setup.hasPartial,
+                         cancelling: setup.cancelling, hasActiveWork: setup.hasActiveWork)
     }
 
     private var spec: SetupScreenSpec {
@@ -153,7 +155,7 @@ struct BaseSetupView: View {
             })
         }
         return CCSheetFooter(
-            leading: facts.hasPartial ? .init(title: "清除未完成的下载") { setup.discardResume() } : nil,
+            leading: facts.hasPartial ? .init(title: "清除未完成的下载", disabled: facts.hasActiveWork) { setup.discardResume() } : nil,
             secondary: .init(title: "取消", cancels: true) { model.sheet = nil },
             primary: .init(title: spec.primaryTitle) { model.startRuntimePreparation() }
         )
@@ -164,6 +166,7 @@ struct BaseSetupView: View {
         HStack(spacing: 8) {
             if facts.hasPartial {
                 Button("清除未完成的下载") { setup.discardResume() }.buttonStyle(.cc)
+                    .disabled(facts.hasActiveWork)
             }
             Button(spec.primaryTitle) { model.startRuntimePreparation() }.buttonStyle(.ccPrimary)
                 .keyboardShortcut(.defaultAction)

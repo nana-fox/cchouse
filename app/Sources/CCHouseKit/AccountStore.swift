@@ -269,16 +269,40 @@ final class AccountStore {
     }
 
     /// After relaunch, establish the local base fingerprint once, outside the clone's locks.
+    /// If a concurrent `commitBaseStaging` atomically swaps in a freshly verified base mid-hash,
+    /// accept the already-verified successor or retry once; genuine corruption of an unchanged base
+    /// is still rejected.
     private func verifyLocalBaseForClone() throws {
-        let candidate = try baseLock.withLock {
-            let current = try LocalBaseSnapshot.read(paths.baseDir)
-            return current == verifiedLocalBase ? nil : current
-        }
-        guard let candidate else { return }
-        try candidate.verify(in: paths.baseDir)
-        try baseLock.withLock {
-            guard try LocalBaseSnapshot.read(paths.baseDir) == candidate else { throw ProvisioningError.invalidComponents }
-            verifiedLocalBase = candidate
+        enum Outcome { case done, retry }
+        for attempt in 0..<2 {
+            let candidate = try baseLock.withLock {
+                let current = try LocalBaseSnapshot.read(paths.baseDir)
+                return current == verifiedLocalBase ? nil : current
+            }
+            guard let candidate else { return }
+            diskCheckpoint("base.beforeVerify")
+            let verified: Bool
+            do {
+                try candidate.verify(in: paths.baseDir)
+                verified = true
+            } catch ProvisioningError.invalidComponents {
+                verified = false
+            }
+            let outcome: Outcome = try baseLock.withLock {
+                let current = try LocalBaseSnapshot.read(paths.baseDir)
+                if verified, current == candidate {
+                    verifiedLocalBase = candidate
+                    return .done
+                }
+                if let current, current != candidate, current == verifiedLocalBase {
+                    return .done
+                }
+                if attempt == 0, let current, current != candidate {
+                    return .retry
+                }
+                throw ProvisioningError.invalidComponents
+            }
+            if outcome == .done { return }
         }
     }
 

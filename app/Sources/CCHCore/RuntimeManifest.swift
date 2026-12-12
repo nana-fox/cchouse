@@ -7,6 +7,9 @@ public struct RuntimeManifest: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let manifestVersion: String
     public let diskID: String
+    /// Optional earlier disk IDs from which this manifest is a known forward upgrade
+    /// (used when two revisions share the same `manifest_version`).
+    public let supersedesDiskIDs: [String]?
     public let requiredFreeBytes: UInt64
     public let mirrors: Mirrors
     public let debianImage: DebianCloudImage
@@ -18,6 +21,7 @@ public struct RuntimeManifest: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version"
         case manifestVersion = "manifest_version"
         case diskID = "disk_id"
+        case supersedesDiskIDs = "supersedes_disk_ids"
         case requiredFreeBytes = "required_free_bytes"
         case mirrors
         case debianImage = "debian_image"
@@ -47,6 +51,11 @@ public struct RuntimeManifest: Codable, Equatable, Sendable {
             throw ValidationError.unsupportedSchemaVersion(schemaVersion)
         }
         try Self.validateSHA256(diskID, field: "disk_id")
+        if let supersedesDiskIDs {
+            for (index, id) in supersedesDiskIDs.enumerated() {
+                try Self.validateSHA256(id, field: "supersedes_disk_ids[\(index)]")
+            }
+        }
         try Self.validateSize(requiredFreeBytes, field: "required_free_bytes")
         for (field, sources) in [("mirrors.debian_cloud", mirrors.debianCloud),
                                  ("mirrors.debian_main", mirrors.debianMain),
