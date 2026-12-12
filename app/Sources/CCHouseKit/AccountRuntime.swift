@@ -576,7 +576,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         if preparationBlocksStart() {
-            completion?(.failure(RuntimeError("正在准备运行环境，请等待完成")))
+            completion?(.failure(RuntimeError("正在准备，请稍候")))
             return
         }
         if let refusal = lifecycleRefusal(for: owner) {
@@ -1410,7 +1410,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         waiters.forEach { $0(text) }
     }
 
-    static let fixedNodeBindingStatus = "正在切换到独立网络…"
+    static let fixedNodeBindingStatus = "正在切换网络…"
 
     nonisolated static func canResumeBindingVM(expected: UUID, current: UUID?, running: Bool, fixedNodeLocked: Bool) -> Bool {
         expected == current && running && fixedNodeLocked

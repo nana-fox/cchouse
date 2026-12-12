@@ -200,7 +200,7 @@ enum AccountBackupCoordinator {
             case .exportStopUnconfirmed:
                 return "未能确认临时账号环境已关机，导出已中止，账号操作仍被锁定。"
             case .chromiumDowngrade(let sourceMajor, let targetMajor):
-                return "当前运行环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），无法直接恢复浏览器登录态；可改选仅恢复 Claude 登录态与配置，或先更新运行环境。"
+                return "当前浏览器版本（Chromium \(targetMajor)）低于备份来源（\(sourceMajor)），无法恢复浏览器登录；可改选仅恢复 Claude 登录。"
             case .invalidAccountID:
                 return "账号 ID 格式无效，只能包含小写字母、数字和连字符。"
             case .duplicateAccountID(let id):

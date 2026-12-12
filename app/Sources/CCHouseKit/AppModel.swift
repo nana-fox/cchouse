@@ -539,10 +539,10 @@ final class AppModel: ObservableObject {
     var welcomeDisabledReason: String? {
         guard !canCreateAccount else { return nil }
         if isQuitting { return "cchouse 正在退出" }
-        if baseSetup.isWorking { return "正在准备运行环境，完成后可用" }
+        if baseSetup.isWorking { return "正在准备，完成后可用" }
         if claudeCache.isWorking { return "正在下载 Claude Code，完成后可用" }
-        if baseNeedsSetup { return "运行环境未就绪，完成准备后可用" }
-        if !claudeCache.isInstalled { return "Claude Code 未下载，完成准备后可用" }
+        if baseNeedsSetup { return "准备未完成" }
+        if !claudeCache.isInstalled { return "Claude Code 未下载" }
         return nil
     }
 
@@ -561,9 +561,9 @@ final class AppModel: ObservableObject {
                                              baseWorking: Bool, claudeWorking: Bool) -> String {
         let verb = mode == .restore ? "恢复" : "新建"
         if quitting { return "cchouse 正在退出" }
-        if baseWorking { return "正在准备运行环境，完成后可\(verb)" }
+        if baseWorking { return "正在准备，完成后可\(verb)" }
         if claudeWorking { return "正在下载 Claude Code，完成后可\(verb)" }
-        if baseNeedsSetup { return "运行环境未就绪，完成准备后可\(verb)" }
+        if baseNeedsSetup { return "准备未完成" }
         if claudeMissing { return "Claude Code 未下载，完成准备后可\(verb)" }
         return mode == .restore ? "从备份恢复账号（⇧⌘R）" : "新建账号（⌘N）"
     }
@@ -627,7 +627,7 @@ final class AppModel: ObservableObject {
         refreshDiskUsage()
         guard ok, !isQuitting else { return }
         if sheet?.id == Sheet.baseSetup.id { sheet = nil }
-        showToast("运行环境已就绪")
+        showToast("准备完成")
     }
 
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
@@ -1733,9 +1733,9 @@ final class AppModel: ObservableObject {
             if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
         }
         if selectedID == id, selected?.terminal.isLive == true {
-            showToast("已取消登录。如需重试，请按 Ctrl+C 后重新输入 claude。", duration: 6)
+            showToast("已取消登录，按 Ctrl+C 后输入 claude 可重试", duration: 6)
         } else {
-            showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
+            showToast("已取消登录，可在终端输入 claude 重试")
         }
     }
 

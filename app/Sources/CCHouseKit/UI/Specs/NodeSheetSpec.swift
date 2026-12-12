@@ -29,8 +29,8 @@ struct NodeSheetSpec: Equatable, Encodable {
     static func modeDescription(for mode: NetworkMode) -> String {
         switch mode {
         case .fixedNode: return "仅通过此网络上网，断开时暂停联网。"
-        case .hostDirect: return "直接用这台 Mac 的网络，多个账号共用同一 IP。"
-        case .offline: return "不联网，之后可随时绑定独立网络。"
+        case .hostDirect: return "直接用这台 Mac 的网络，多账号共用同一 IP。"
+        case .offline: return "不联网，稍后可随时绑定网络。"
         }
     }
 
@@ -63,10 +63,10 @@ struct NodeSheetSpec: Equatable, Encodable {
             warning = "切换地区后，可能需要重新验证登录"
         case .upgrade:
             title = "绑定独立网络"
-            warning = "绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。"
+            warning = "绑定后无法改回本机网络。"
         case .configure:
             title = "绑定独立网络"
-            warning = "绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。"
+            warning = "绑定后无法改回离线或本机网络。"
         }
 
         let duplicate = snapshot.duplicateName.map(duplicateNote)
@@ -95,7 +95,7 @@ struct NodeSheetSpec: Equatable, Encodable {
             }
             let latencyNote: String?
             if let ms = snapshot.latencyMs, ms >= highLatencyThresholdMs {
-                latencyNote = "延迟较高（\(ms)ms），使用中可能容易断线；如经中转连接，建议换用更近的中转网络。"
+                latencyNote = "延迟较高（\(ms)ms），使用中可能容易断线。"
             } else {
                 latencyNote = nil
             }

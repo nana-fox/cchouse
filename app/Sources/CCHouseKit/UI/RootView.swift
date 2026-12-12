@@ -487,7 +487,7 @@ struct DisconnectBanner: View {
     }
 
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
-    static let restartMessage = "网络异常，" + AccountPhase.pausedDisconnected.label + "。保存工作后请重启此账号。"
+    static let restartMessage = "网络异常，" + AccountPhase.pausedDisconnected.label + "，请重启账号。"
     static let title = "网络已断开，" + AccountPhase.pausedDisconnected.label
 }
 

@@ -126,12 +126,12 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private let freshDownloading = BaseSetupView.Facts(
-        state: .working(title: "正在下载运行环境…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
+        state: .working(title: "正在下载…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
     private let freshInstalling = BaseSetupView.Facts(
-        state: .working(title: "正在安装运行环境…", detail: nil, fraction: 0.6))
+        state: .working(title: "正在安装…", detail: nil, fraction: 0.6))
     private let freshPaused = BaseSetupView.Facts(downloadPaused: true, hasPartial: true)
     private let failedUpdate = BaseSetupView.Facts(updating: true,
-        state: .failed("下载未完成，请稍后重试。已下载的部分已保留。", detail: "snapshot.debian.org（HTTP 503）"))
+        state: .failed("下载未完成，请稍后重试。", detail: "snapshot.debian.org（HTTP 503）"))
 
     func testBindingConfirmationReflectsSourceAndStoppedVM() throws {
         let (model, root) = try makeModel(readyBase: true)
@@ -141,11 +141,11 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertNil(offline.spec.warning)
         offline.phase = .passed
         XCTAssertTrue(offline.spec.warning?.contains("离线") == true)
-        XCTAssertTrue(offline.spec.warning?.contains("仅通过此网络上网") == true)
+        XCTAssertTrue(offline.spec.warning?.contains("无法改回") == true)
         let host = NodeWizard(model: model, kind: .replace(AccountRuntime(config: fixtureAccount(.hostDirect), store: store)), prefill: nil)
         XCTAssertNil(host.spec.warning)
         host.phase = .passed
-        XCTAssertTrue(host.spec.warning?.contains("仅通过此网络上网") == true)
+        XCTAssertTrue(host.spec.warning?.contains("无法改回本机网络") == true)
         XCTAssertEqual(offline.spec.applyTitle, "绑定")
         XCTAssertEqual(host.spec.applyTitle, "绑定")
         XCTAssertEqual(NodeSheetSpec.derive(.init(flavor: .upgrade, netMode: .fixedNode, phase: .passed,
@@ -268,9 +268,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1)
         ready.newAccount()
         XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1, "⌘N on an open sheet asks for nothing")
-        XCTAssertEqual(fresh.newAccountHelp, "运行环境未就绪，完成准备后可新建")
+        XCTAssertEqual(fresh.newAccountHelp, "准备未完成")
         XCTAssertEqual(ready.newAccountHelp, "新建账号（⌘N）")
-        XCTAssertEqual(fresh.restoreBackupHelp, "运行环境未就绪，完成准备后可恢复")
+        XCTAssertEqual(fresh.restoreBackupHelp, "准备未完成")
         XCTAssertEqual(ready.restoreBackupHelp, "从备份恢复账号（⇧⌘R）")
     }
 
@@ -766,7 +766,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertEqual(wizard.title, "绑定独立网络")
             XCTAssertNil(wizard.spec.warning)
             wizard.phase = .passed
-            XCTAssertEqual(wizard.spec.warning, "绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。")
+            XCTAssertEqual(wizard.spec.warning, "绑定后无法改回离线或本机网络。")
         }
     }
 
@@ -1300,7 +1300,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(StoppedPage.pendingTitle, "待绑定网络")
         XCTAssertEqual(RestoreFlow.ProbeState.idle.nodeLine(endpoint: nil), "备份中的网络")
         XCTAssertEqual(RestoreSheetSpec.failedNodeNote, "备份中的网络不可用，恢复后需重新绑定。")
-        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("不含桌面应用及扩展数据"))
+        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("不含桌面应用和扩展数据"))
         XCTAssertTrue(try source("UI/BackupSheets.swift").contains(#"badge("需重绑网络""#))
         XCTAssertTrue(try source("UI/NodeSheet.swift").contains(#"CCFormField("网络地址")"#))
         for (name, text) in presentationSources {
@@ -1313,7 +1313,7 @@ final class UXSnapshotTests: XCTestCase {
                 XCTAssertFalse(literals.contains { $0.contains(word) }, "\(name): \(word)")
             }
         }
-        XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原共享项目文件夹："))
+        XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原项目文件夹："))
         // 已暂停联网 has one source (AccountPhase.pausedDisconnected.label): no copy that could drift.
         for (name, text) in try uiSources() {
             XCTAssertFalse(text.contains("\"已暂停联网\"") || text.contains("\"已暂停\""), "\(name): use AccountPhase.pausedDisconnected.label")

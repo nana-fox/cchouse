@@ -110,18 +110,17 @@
   {
     "id" : "done-pending",
     "spec" : {
-      "browserNote" : "Google 等站点可能需要重新确认一次登录。",
       "canGoToNew" : false,
       "hasCancel" : false,
       "isWorking" : false,
-      "pendingNote" : "备份中的网络不可用，绑定独立网络后即可启动。",
+      "pendingNote" : "绑定独立网络后即可启动。",
       "primaryTitle" : "绑定网络"
     }
   },
   {
     "id" : "done-browser",
     "spec" : {
-      "browserNote" : "Google 等站点可能需要重新确认一次登录。",
+      "browserNote" : "Google 等站点可能需要重新登录。",
       "canGoToNew" : false,
       "hasCancel" : false,
       "isWorking" : false,

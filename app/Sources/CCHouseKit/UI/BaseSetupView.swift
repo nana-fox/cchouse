@@ -123,13 +123,7 @@ struct BaseSetupView: View {
             case .failed(let message, let detail):
                 FailureNote(message: message, detail: detail)
             case .idle:
-                if facts.downloadPaused {
-                    Text(facts.hasPartial ? "已保留已下载部分，可随时继续下载。" : "下载已暂停，可随时重新下载。")
-                        .font(.cc(.footnote))
-                        .foregroundStyle(Palette.ink2)
-                } else {
-                    EmptyView()
-                }
+                EmptyView()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -146,13 +140,7 @@ struct BaseSetupView: View {
             case .failed(let message, let detail):
                 FailureNote(message: message, detail: detail)
             case .idle:
-                if facts.downloadPaused {
-                    Text(facts.hasPartial ? "已保留已下载部分，可随时继续下载。" : "下载已暂停，可随时重新下载。")
-                        .font(.cc(.footnote))
-                        .foregroundStyle(Palette.ink2)
-                } else {
-                    EmptyView()
-                }
+                EmptyView()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

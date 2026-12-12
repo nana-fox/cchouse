@@ -333,7 +333,7 @@ struct RestoreBackupSheet {
         }
 
         if m.account.network == .hostDirect, !inspected.restoresFixedNode {
-            Toggle("恢复为本机网络（多个账号共用这台 Mac 的 IP；不勾选则先离线恢复）", isOn: $flow.allowHostDirect)
+            Toggle("恢复为本机网络（不勾选则离线恢复）", isOn: $flow.allowHostDirect)
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
         }
@@ -344,7 +344,7 @@ struct RestoreBackupSheet {
            dstMajor < srcMajor {
             NoteBox(
                 tone: .red,
-                text: "当前运行环境的 Chromium（\(dstMajor)）低于备份来源（\(srcMajor)），禁止降级导入浏览器配置。"
+                text: "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），无法恢复浏览器数据。"
             )
             if m.contents.hasClaudeState {
                 Toggle("仅恢复 Claude 登录与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
@@ -354,7 +354,7 @@ struct RestoreBackupSheet {
         }
 
         if !m.account.sharedFolderNames.isEmpty {
-            Text("原共享项目文件夹：\(m.account.sharedFolderNames.joined(separator: "、"))（恢复后可按需重新添加）")
+            Text("原项目文件夹：\(m.account.sharedFolderNames.joined(separator: "、"))")
                 .font(.cc(.caption))
                 .foregroundStyle(Palette.ink3)
                 .fixedSize(horizontal: false, vertical: true)

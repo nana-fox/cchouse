@@ -6,7 +6,7 @@
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "备份包含登录状态与网络配置，不含桌面应用及扩展数据；导出期间浏览器会短暂暂停。",
+      "nodeNote" : "包含登录状态和网络配置，不含桌面应用和扩展数据。",
       "primaryTitle" : "导出…"
     }
   },
@@ -17,7 +17,7 @@
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "备份包含登录状态与网络配置，不含桌面应用及扩展数据；导出期间浏览器会短暂暂停。",
+      "nodeNote" : "包含登录状态和网络配置，不含桌面应用和扩展数据。",
       "primaryTitle" : "导出…",
       "refusal" : "正在重置"
     }
@@ -29,7 +29,7 @@
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "备份包含登录状态与网络配置，不含桌面应用及扩展数据；导出期间浏览器会短暂暂停。",
+      "nodeNote" : "包含登录状态和网络配置，不含桌面应用和扩展数据。",
       "primaryTitle" : "导出…",
       "refusal" : "账号正在关机，请稍候。"
     }

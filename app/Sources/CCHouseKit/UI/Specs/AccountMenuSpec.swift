@@ -49,7 +49,7 @@ struct MoreMenuSpec: Encodable, Equatable {
                        baseAvailable: Bool = true, baseWorking: Bool = false) -> Self {
         let lifecycleRefusal = power.lifecycleRefusal
         let exportReason = lifecycleRefusal ?? (power.vmState == .stopping ? "正在关机…" : nil)
-        let resetReason = lifecycleRefusal ?? (!baseAvailable ? "运行环境未就绪" : (baseWorking ? "运行环境准备中" : nil))
+        let resetReason = lifecycleRefusal ?? (!baseAvailable ? "准备未完成" : (baseWorking ? "正在准备…" : nil))
 
         var account: [Item] = []
         if cliInstalled { account.append(Item(action: .copyCommand, title: Action.copyCommand.title)) }
@@ -144,7 +144,7 @@ struct PowerControlSpec {
 
     var startRefusal: String? {
         if let conflict { return conflict }
-        if preparing { return "正在准备运行环境，请等待完成" }
+        if preparing { return "正在准备，请稍候" }
         return needsBinding ? "需先绑定网络" : nil
     }
 

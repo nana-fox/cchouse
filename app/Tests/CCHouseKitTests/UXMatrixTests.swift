@@ -1528,8 +1528,8 @@ final class UXInvariantTests: XCTestCase {
     func testNodeSheetCopyAcrossMatrix() throws {
         let titles = ["new": "新建账号", "replace": "更换网络", "upgrade": "绑定独立网络",
                       "configure": "绑定独立网络", "pending-fixed-node": "绑定独立网络"]
-        let lockWarning = "绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。"
-        let configureWarning = "绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。"
+        let lockWarning = "绑定后无法改回本机网络。"
+        let configureWarning = "绑定后无法改回离线或本机网络。"
         let warnings = ["replace": "切换地区后，可能需要重新验证登录", "upgrade": lockWarning,
                         "configure": configureWarning, "pending-fixed-node": configureWarning]
         for row in UXMatrix.node {
@@ -1602,7 +1602,7 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(rows.compactMap(\.latencyMs), [2499, 2500])
         XCTAssertNil(rows.first?.spec.latencyNote)
         XCTAssertEqual(rows.last?.spec.latencyNote,
-                       "延迟较高（2500ms），使用中可能容易断线；如经中转连接，建议换用更近的中转网络。")
+                       "延迟较高（2500ms），使用中可能容易断线。")
         for phase: NodeWizard.Phase in [.edit, .checking, .failed("检查失败")] {
             XCTAssertNil(NodeSheetSpec.derive(.init(flavor: .new, netMode: .fixedNode, phase: phase,
                                                    latencyMs: 2500)).latencyNote)
