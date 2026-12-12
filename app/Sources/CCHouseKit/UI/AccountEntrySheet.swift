@@ -6,21 +6,24 @@ struct AccountEntrySheet: View {
     @StateObject private var wizard: NodeWizard
     @StateObject private var restoreFlow: RestoreFlow
     @State private var mode: AccountEntryMode
+    @Binding private var afterDismiss: (() -> Void)?
 
-    init(model: AppModel, mode: AccountEntryMode, prefill: String?) {
+    init(model: AppModel, mode: AccountEntryMode, prefill: String?, afterDismiss: Binding<(() -> Void)?> = .constant(nil)) {
+        _afterDismiss = afterDismiss
         _wizard = StateObject(wrappedValue: NodeWizard(model: model, kind: .new, prefill: prefill))
         _restoreFlow = StateObject(wrappedValue: RestoreFlow(model: model))
         _mode = State(initialValue: mode)
     }
 
     init(wizard: NodeWizard, restoreFlow: RestoreFlow, mode: AccountEntryMode = .new) {
+        _afterDismiss = .constant(nil)
         _wizard = StateObject(wrappedValue: wizard)
         _restoreFlow = StateObject(wrappedValue: restoreFlow)
         _mode = State(initialValue: mode)
     }
 
     var body: some View {
-        let node = NodeSheetPage(wizard: wizard)
+        let node = NodeSheetPage(wizard: wizard, afterDismiss: $afterDismiss)
         let restore = RestoreBackupSheet(flow: restoreFlow)
         let spec = AccountEntrySpec.derive(mode: mode, nodePhase: wizard.phase, restore: restoreFlow.spec)
         let isWorking = mode == .new ? node.isBuilding : restoreFlow.spec.isWorking

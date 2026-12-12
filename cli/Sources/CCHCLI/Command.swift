@@ -141,7 +141,12 @@ public enum ListFormat {
         let w = max(accounts.map { $0.id.count }.max() ?? 0, 2)
         return accounts.map { a in
             let name = a.displayName == a.id ? "" : "  \(a.displayName)"
-            return a.id.padding(toLength: w, withPad: " ", startingAt: 0) + "  " + a.state.label + name
+            let label = switch a.lifecycle {
+            case "starting": "启动中"
+            case "stopping": "关机中"
+            default: a.state.label
+            }
+            return a.id.padding(toLength: w, withPad: " ", startingAt: 0) + "  " + label + name
         }.joined(separator: "\n")
     }
 }

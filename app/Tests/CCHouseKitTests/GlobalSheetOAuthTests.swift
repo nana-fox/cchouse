@@ -1,10 +1,56 @@
 import AppKit
 import CCHCore
+import CryptoKit
 import XCTest
 @testable import CCHouseKit
 
 @MainActor
 final class GlobalSheetOAuthTests: XCTestCase {
+    func testAccountShortcutsCannotReplaceExportOrDialogAndRestoreKeepsWizardDraft() throws {
+        _ = NSApplication.shared
+        try withModel(ready: true) { model in
+            let account = try addAccount("cc01", to: model)
+            let delegate = AppDelegate(model: model) { _ in }
+            let menu = NSMenu()
+            let create = menu.addItem(withTitle: "新建账号…", action: NSSelectorFromString("newAccount"), keyEquivalent: "n")
+            let restore = menu.addItem(withTitle: "从备份恢复账号…", action: NSSelectorFromString("restoreBackup"), keyEquivalent: "r")
+            restore.keyEquivalentModifierMask = [.command, .shift]
+            for item in menu.items { item.target = delegate }
+            menu.update()
+            XCTAssertTrue(create.isEnabled && restore.isEnabled)
+            let permit = try XCTUnwrap(account.beginOperation(.exportBackup))
+            for item in menu.items {
+                model.sheet = .exportBackup(account)
+                menu.update()
+                XCTAssertFalse(item.isEnabled)
+                _ = delegate.perform(try XCTUnwrap(item.action))
+                XCTAssertEqual(model.sheet?.id, AppModel.Sheet.exportBackup(account).id)
+                XCTAssertEqual(account.operation, permit)
+            }
+            account.finishOperation(permit)
+            model.sheet = nil
+            model.dialog = .error("示例错误")
+            menu.update()
+            for item in menu.items {
+                XCTAssertFalse(item.isEnabled)
+                _ = delegate.perform(try XCTUnwrap(item.action))
+                XCTAssertNil(model.sheet)
+            }
+            model.dialog = nil
+            model.newAccount(prefill: "draft")
+            menu.update()
+            XCTAssertFalse(create.isEnabled)
+            XCTAssertTrue(restore.isEnabled)
+            let before = model.accountEntryRestoreRequest
+            _ = delegate.perform(try XCTUnwrap(restore.action))
+            guard case .accountEntry(.new, "draft")? = model.sheet else { return XCTFail("Draft replaced") }
+            XCTAssertEqual(model.accountEntryRestoreRequest, before + 1)
+            model.dialog = .error("示例错误")
+            model.restoreBackup()
+            XCTAssertEqual(model.accountEntryRestoreRequest, before + 1)
+        }
+    }
+
     func testGlobalMenuItemsRespectAnActiveSheet() throws {
         _ = NSApplication.shared
         try withModel { model in
@@ -105,10 +151,24 @@ final class GlobalSheetOAuthTests: XCTestCase {
         }
     }
 
-    private func withModel(_ test: (AppModel) throws -> Void) throws {
+    private func withModel(ready: Bool = false, _ test: (AppModel) throws -> Void) throws {
         let root = URL(fileURLWithPath: "/tmp/cch290-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = try AppModel(paths: CCHPaths(root: root))
+        let paths = CCHPaths(root: root)
+        if ready {
+            try AccountStore(paths: paths).prepareDirectories()
+            let media = Data("fixture".utf8)
+            let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+            try media.write(to: paths.baseDisk)
+            try media.write(to: paths.baseEFI)
+            try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash,
+                             diskSize: UInt64(media.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
+            let directory = paths.claudeVersionsDir.appendingPathComponent("2.1.1")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileOps.writeAtomically(media, to: directory.appendingPathComponent("claude"), mode: 0o700)
+            try Data("2.1.1\n".utf8).write(to: paths.claudeCurrentFile)
+        }
+        let model = try AppModel(paths: paths)
         defer { model.shutdownControl() }
         try test(model)
     }

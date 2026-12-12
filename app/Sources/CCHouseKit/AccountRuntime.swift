@@ -773,7 +773,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     typealias OperationPermit = AccountTxn.Permit
 
     @Published private(set) var operation: OperationPermit?
-    private var pluginEdit: (id: String, permit: OperationPermit)?
+    @Published private var pluginEdit: (id: String, permit: OperationPermit)?
     var pluginBeingEdited: String? { pluginEdit?.id }
     private var admissionClosed = false { didSet { publishHostRevocation() } }
 

@@ -44,24 +44,17 @@ struct MoreMenuSpec: Encodable, Equatable {
 
     var items: [Item] { entries.compactMap { if case .item(let item) = $0 { return item }; return nil } }
 
-    static func derive(vmState: AccountRuntime.VMState, lifecycleRefusal: String?, operationStatus: String? = nil,
+    static func derive(power: PowerControlSpec, operationStatus: String? = nil,
                        cliInstalled: Bool, showsDefaultControls: Bool, isDefault: Bool,
                        baseAvailable: Bool = true, baseWorking: Bool = false) -> Self {
-        let restartReason: String? = lifecycleRefusal ?? {
-            switch vmState {
-            case .running: return nil
-            case .stopped: return "已关机"
-            case .starting: return "正在启动…"
-            case .stopping: return "正在关机…"
-            }
-        }()
-        let exportReason = lifecycleRefusal ?? (vmState == .stopping ? "正在关机…" : nil)
+        let lifecycleRefusal = power.lifecycleRefusal
+        let exportReason = lifecycleRefusal ?? (power.vmState == .stopping ? "正在关机…" : nil)
         let resetReason = lifecycleRefusal ?? (!baseAvailable ? "运行环境未就绪" : (baseWorking ? "运行环境准备中" : nil))
 
         var account: [Item] = []
         if cliInstalled { account.append(Item(action: .copyCommand, title: Action.copyCommand.title)) }
         if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: Action.setDefault.title)) }
-        account.append(Item(action: .restart, title: Action.restart.title, disabledReason: restartReason))
+        account.append(Item(action: .restart, title: Action.restart.title, disabledReason: power.restartRefusal))
         account.append(Item(action: .exportBackup, title: Action.exportBackup.title, disabledReason: exportReason))
         let global = [Action.extensions, .preferences].map { Item(action: $0, title: $0.title) }
         let destructive = [Item(action: .reset, title: Action.reset.title, disabledReason: resetReason),
@@ -91,7 +84,7 @@ struct MoreMenuSpec: Encodable, Equatable {
 extension AppModel {
     func moreMenuSpec(for rt: AccountRuntime, cliInstalled override: Bool? = nil) -> MoreMenuSpec {
         let cliInstalled = override ?? self.cliInstalled
-        return .derive(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal,
+        return .derive(power: rt.powerControl,
                        operationStatus: rt.operation?.kind.status, cliInstalled: cliInstalled,
                        showsDefaultControls: Self.showsDefaultControls(accounts: runtimes.count, cliInstalled: cliInstalled),
                        isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseSetup.isWorking)
@@ -126,11 +119,64 @@ extension MoreMenuSpec.Entry: Encodable {
     }
 }
 
-/// 启动 / 关机 from the sidebar's context menu and the toolbar switch: one gate, one reason.
-enum PowerControlSpec {
-    static func title(_ vmState: AccountRuntime.VMState) -> String { vmState == .stopped ? "启动" : "关机" }
+/// Power changes have stricter admission than browsing or using an existing terminal.
+struct PowerControlSpec {
+    let vmState: AccountRuntime.VMState
+    var lifecycleRefusal: String?
+    var editingPlugin = false
+    var needsBinding = false
+    var preparing = false
 
-    static func disabledReason(vmState: AccountRuntime.VMState, lifecycleRefusal: String?) -> String? {
-        lifecycleRefusal ?? (vmState == .stopping ? "正在关机…" : nil)
+    static func title(_ vmState: AccountRuntime.VMState) -> String { vmState == .stopped ? "启动" : "关机" }
+    var isOn: Bool { vmState != .stopped }
+    var accessibilityValue: String {
+        switch vmState {
+        case .starting: "正在启动…"
+        case .stopping: "正在关机…"
+        case .running: "已开机"
+        case .stopped: "已关机"
+        }
+    }
+
+    private var conflict: String? {
+        lifecycleRefusal ?? (editingPlugin ? AccountTxn.Kind.configurePlugin.status : nil)
+    }
+
+    var startRefusal: String? {
+        if let conflict { return conflict }
+        if preparing { return "正在准备运行环境，请等待完成" }
+        return needsBinding ? "需先绑定代理" : nil
+    }
+
+    var shutdownRefusal: String? {
+        if let conflict { return conflict }
+        switch vmState {
+        case .stopped: return "已关机"
+        case .stopping: return "正在关机…"
+        case .starting, .running: return nil
+        }
+    }
+
+    var toggleRefusal: String? { isOn ? shutdownRefusal : startRefusal }
+
+    func refusal(for action: AppModel.ActiveTerminalAction) -> String? {
+        action == .shutdown ? shutdownRefusal : restartRefusal
+    }
+
+    var restartRefusal: String? {
+        if let conflict { return conflict }
+        switch vmState {
+        case .stopped: return needsBinding ? "需先绑定代理" : "已关机"
+        case .starting: return "正在启动…"
+        case .stopping: return "正在关机…"
+        case .running: return startRefusal
+        }
+    }
+}
+
+extension AccountRuntime {
+    var powerControl: PowerControlSpec {
+        .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal, editingPlugin: pluginBeingEdited != nil,
+              needsBinding: NodeWizard.needsBinding(self), preparing: preparationBlocksStart())
     }
 }

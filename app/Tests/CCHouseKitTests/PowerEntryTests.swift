@@ -1,0 +1,190 @@
+import AppKit
+@testable import CCHCore
+import SwiftUI
+import XCTest
+@testable import CCHouseKit
+
+@MainActor
+final class PowerEntryTests: XCTestCase {
+    private func fixture(pending: Bool = false) throws -> (AppModel, AccountRuntime) {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/cch-power-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths)
+        try store.prepareDirectories()
+        let id = try XCTUnwrap(AccountID("fixture"))
+        try store.save(AccountConfig(id: id, displayName: "示例", macAddress: "02:11:22:33:44:55",
+                                     cpus: 2, memoryMiB: 2048, network: pending ? .fixedNode : .offline,
+                                     proxy: pending ? .pendingBinding(for: id) : nil, machineIdB64: "AAAA"))
+        let model = try AppModel(paths: paths)
+        let rt = try XCTUnwrap(model.selected)
+        addTeardownBlock { @MainActor in
+            model.shutdownControl()
+            rt.teardown(error: nil)
+            try? FileManager.default.removeItem(at: root)
+        }
+        return (model, rt)
+    }
+
+    private func boot(_ rt: AccountRuntime) {
+        let vm = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: vm, desktopReady: true)
+    }
+
+    func testPendingBindingBlocksPowerWithoutAttemptingToStart() throws {
+        let (model, rt) = try fixture(pending: true)
+        let delegate = AppDelegate(model: model) { _ in }
+        let item = NSMenuItem(title: "", action: NSSelectorFromString("accountPower"), keyEquivalent: "")
+        XCTAssertFalse(delegate.validateMenuItem(item))
+        XCTAssertEqual(item.toolTip, "需先绑定代理")
+        model.powerToggle(rt)
+        XCTAssertEqual(model.toast?.message, "需先绑定代理")
+        XCTAssertNil(rt.lastError)
+        XCTAssertEqual(rt.vmState, .stopped)
+    }
+
+    func testPluginEditRefusesPowerButLeavesWorkspacesAvailable() throws {
+        let (model, rt) = try fixture()
+        boot(rt)
+        let permit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        defer { rt.finishPluginEdit(permit) }
+        let reason = AccountTxn.Kind.configurePlugin.status
+        XCTAssertNil(rt.lifecycleRefusal)
+        XCTAssertTrue(model.canSelectWorkspaceTab(.browser))
+        XCTAssertTrue(model.canSelectWorkspaceTab(.terminal))
+        let delegate = AppDelegate(model: model) { _ in }
+        let item = NSMenuItem(title: "", action: NSSelectorFromString("accountPower"), keyEquivalent: "")
+        XCTAssertFalse(delegate.validateMenuItem(item))
+        XCTAssertEqual(item.toolTip, reason)
+        XCTAssertEqual(model.moreMenuSpec(for: rt).items.first { $0.action == .restart }?.disabledReason, reason)
+        model.powerToggle(rt)
+        XCTAssertEqual(model.toast?.message, reason)
+        model.toast = nil
+        model.restart(rt)
+        XCTAssertEqual(model.toast?.message, reason)
+        XCTAssertNil(model.dialog)
+        XCTAssertEqual(rt.vmState, .running)
+    }
+
+    func testPowerConfirmationRejectsReplacedVMAndLateEdit() throws {
+        for action in [AppModel.ActiveTerminalAction.shutdown, .restart] {
+            let (model, rt) = try fixture()
+            boot(rt)
+            rt.externalSessionOpened()
+            if action == .shutdown { model.powerToggle(rt) } else { model.restart(rt) }
+            guard case .activeTerminal(let target, let confirmed, let original)? = model.dialog else { return XCTFail() }
+            XCTAssertEqual(action, confirmed)
+            rt.teardown(error: nil)
+            boot(rt)
+            var revoked = 0
+            rt.onExternalSessionsRevoked = { revoked += 1 }
+            model.performPowerAction(confirmed, for: target, vm: original)
+            XCTAssertEqual(revoked, 0)
+            model.dialog = nil
+            model.toast = nil
+            if action == .shutdown { model.powerToggle(rt) } else { model.restart(rt) }
+            guard case .activeTerminal(let current, let requested, let vm)? = model.dialog else { return XCTFail() }
+            let edit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+            var feedback: [String] = []
+            let sink = model.$toast.compactMap { $0?.message }.sink { feedback.append($0) }
+            model.performPowerAction(requested, for: current, vm: vm)
+            XCTAssertEqual(feedback, [AccountTxn.Kind.configurePlugin.status])
+            XCTAssertEqual(revoked, 0)
+            sink.cancel()
+            rt.finishPluginEdit(edit)
+        }
+    }
+
+    func testConfirmationOnlyReachesCurrentVMWithoutAnotherDialog() throws {
+        for action in [AppModel.ActiveTerminalAction.shutdown, .restart] {
+            let (model, rt) = try fixture()
+            boot(rt)
+            rt.externalSessionOpened()
+            if action == .shutdown { model.powerToggle(rt) } else { model.restart(rt) }
+            let pending = model.dialog
+            guard case .activeTerminal(let target, let requested, let vm)? = pending else { return XCTFail() }
+            XCTAssertEqual(vm, rt.readyVM)
+            var revoked = 0
+            rt.onExternalSessionsRevoked = { revoked += 1 }
+            model.dialog = .error("其他提示")
+            model.performPowerAction(requested, for: target, vm: vm)
+            XCTAssertEqual(revoked, 0)
+            guard case .error("其他提示")? = model.dialog else { return XCTFail() }
+            model.dialog = pending
+            model.performPowerAction(requested, for: target, vm: vm)
+            // The fixture has no VZ machine. Count entry into the real stop / restart path.
+            XCTAssertGreaterThan(revoked, 0)
+        }
+    }
+
+    func testStoppingKeepsSwitchOnUntilTeardown() {
+        var state = AccountRuntime.VMState.running
+        XCTAssertEqual(AccountRuntime.beginStopping(&state), .requestGraceful)
+        let power = PowerControlSpec(vmState: state)
+        let status = AccountStatusSpec.derive(vmState: state, phase: .stopped, mode: .offline)
+        XCTAssertTrue(power.isOn)
+        XCTAssertEqual(power.toggleRefusal, "正在关机…")
+        XCTAssertEqual(power.accessibilityValue, status.short)
+        XCTAssertEqual(status.long, status.short)
+        XCTAssertFalse(PowerControlSpec(vmState: .stopped).isOn)
+    }
+
+    func testFolderChooserWaitsForDismissalAndRechecksSelectionAndModals() throws {
+        let (model, rt) = try fixture()
+        let wizard = NodeWizard(model: model, kind: .new, prefill: nil)
+        wizard.phase = .ready(rt.id)
+        var action: (() -> Void)?
+        let page = NodeSheetPage(wizard: wizard, afterDismiss: Binding(get: { action }, set: { action = $0 }))
+        model.sheet = .accountEntry(.new, prefill: nil)
+        try XCTUnwrap(page.footer().leading).perform()
+        XCTAssertNil(model.sheet)
+        let afterDismiss = try XCTUnwrap(action)
+        // Let the existing chooser admission act as a spy without opening a native panel.
+        let permit = try XCTUnwrap(rt.beginOperation(.reset))
+        defer { rt.finishOperation(permit) }
+        model.selectedID = nil
+        afterDismiss()
+        XCTAssertNil(model.toast)
+        model.selectedID = rt.id
+        model.sheet = .preferences
+        afterDismiss()
+        XCTAssertNil(model.toast)
+        model.sheet = nil
+        model.dialog = .error("示例")
+        afterDismiss()
+        XCTAssertNil(model.toast)
+        model.dialog = nil
+        afterDismiss()
+        XCTAssertEqual(model.toast?.message, AccountTxn.Kind.reset.status)
+    }
+
+    func testUpdateRefusalDistinguishesOperationFromLiveVM() throws {
+        let (model, rt) = try fixture()
+        model.sheet = .preferences
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        model.updateBase()
+        XCTAssertEqual(model.toast?.message, "请等待账号操作完成")
+        XCTAssertEqual(model.sheet?.id, AppModel.Sheet.preferences.id)
+        rt.finishOperation(permit)
+        boot(rt)
+        model.updateBase()
+        XCTAssertEqual(model.toast?.message, "请先将所有账号关机")
+    }
+
+    func testEarlyTabChangeReleasesDesktopFocusRequest() async throws {
+        let (model, rt) = try fixture()
+        boot(rt)
+        model.desktopPreview = .init(account: rt.id, installed: true, window: true)
+        rt.desktopAppProjection.guest = try DesktopGuest.State(.init([
+            "policy_generation": .unsigned(0), "device": .string("ready"), "resource": .string("ready"),
+            "session": .string("ready"), "entries": .array([])
+        ]))
+        model.setTab(.application)
+        XCTAssertEqual(model.tab, .application)
+        model.setTab(.browser, focusGuest: false)
+        await Task { @MainActor in }.value
+        rt.desktopApps.onFocus?(.app(instance: DesktopGuest.newID()))
+        XCTAssertEqual(model.tab, .application)
+    }
+}

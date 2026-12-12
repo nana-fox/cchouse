@@ -187,8 +187,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let model else { NSApp.terminate(nil); return }
         model.stopAll { [self] in
             quitDrained = true
-            if appKitQuitPending { NSApp.reply(toApplicationShouldTerminate: true) }
-            else { NSApp.terminate(nil) }
+            if appKitQuitPending {
+                NSApp.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            // AppKit can ignore terminate while Preferences is still attached. Only cancel
+            // that sheet, after the signal-driven shutdown has actually finished draining.
+            if case .preferences? = model.sheet, let window, let sheet = window.attachedSheet,
+               sheet.attachedSheet == nil {
+                window.endSheet(sheet, returnCode: .cancel)
+            }
+            NSApp.terminate(nil)
         }
     }
 
@@ -418,25 +427,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard model?.presentGlobalSheet(.extensions) == true else { return }
         showMainWindow()
     }
-    @objc private func newAccount() { showMainWindow(); model.newAccount() }
+    @objc private func newAccount() {
+        guard model?.canShowAccountEntry(.new) == true else { return }
+        showMainWindow()
+        model.newAccount()
+    }
     @objc private func selectTab(_ sender: NSMenuItem) {
         guard let tab = (sender.representedObject as? String).flatMap(AppModel.Tab.init(rawValue:)),
               model.canSelectWorkspaceTab(tab) else { return }
         showMainWindow()
         model.setTab(tab)
     }
-    @objc private func restoreBackup() { showMainWindow(); model.restoreBackup() }
+    @objc private func restoreBackup() {
+        guard model?.canShowAccountEntry(.restore) == true else { return }
+        showMainWindow()
+        model.restoreBackup()
+    }
 
     @objc private func accountPower() {
-        guard let rt = model.selected, model.canPresentGlobalSheet,
-              PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal) == nil else { return }
+        guard let rt = model.selected, model.canPresentGlobalSheet else { return }
         showMainWindow()
         model.powerToggle(rt)
     }
 
     @objc private func performAccountAction(_ sender: NSMenuItem) {
         guard let rt = model.selected, model.canPresentGlobalSheet,
-              let item = accountMenuItem(sender), item.isEnabled else { return }
+              let item = accountMenuItem(sender), item.isEnabled || item.action == .restart else { return }
         showMainWindow()
         model.performMoreMenuAction(item.action, for: rt)
     }
@@ -463,7 +479,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// ⌘N stays off until a runtime environment is installed (P0-2).
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(newAccount) || item.action == #selector(restoreBackup) {
-            return model?.canCreateAccount ?? false
+            return model?.canShowAccountEntry(item.action == #selector(newAccount) ? .new : .restore) == true
         }
         if item.action == #selector(preferences) || item.action == #selector(extensions)
             || item.action == #selector(checkUpdates) || item.action == #selector(openGuide)
@@ -478,7 +494,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if item.action == #selector(accountPower) {
             guard let rt = model.selected else { return false }
             item.title = PowerControlSpec.title(rt.vmState)
-            let reason = PowerControlSpec.disabledReason(vmState: rt.vmState, lifecycleRefusal: rt.lifecycleRefusal)
+            let reason = rt.powerControl.toggleRefusal
             item.toolTip = reason
             return model.canPresentGlobalSheet && reason == nil
         }
