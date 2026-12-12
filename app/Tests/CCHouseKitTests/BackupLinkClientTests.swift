@@ -46,11 +46,14 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     // Server state
     var now: () -> Date = { Date() }
     var maxSizeBytes: UInt64 = 512 * 1024 * 1024
+    var uploadChunkSize: UInt64? = 8 * 1024 * 1024
+    var uploadReturn204OnEvenChunks = false
     var links: [String: LinkRecord] = [:]
     var observedRequests: [ObservedRequest] = []
     var totalPayloadBytesSent: Int = 0
     var payloadRequestCount: Int = 0
     var claimRequestCount: Int = 0
+    private var putChunkSuccessCount: Int = 0
 
     // Fault injection knobs
     var redirectNextPath: String?
@@ -67,11 +70,14 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     var forceStatusOnComplete: Int?
     var completeStatusQueue: [(Int, String)] = []
     var forceCompleteErrorCode: String?
+    var requireValidReplacesToken = false
     var dropResponseOnFirstComplete = false
     private var droppedFirstComplete = false
     var forceStatusOnRevoke: Int?
     var force403OnPayloadCount = 0
     var delayPayloadMs: Int = 0
+    var putUploadActions: [(status: Int, code: String?, uploadedBytes: UInt64?, retryAfter: Int?, location: String?, advanceChunk: Bool)] = []
+    var getUploadActions: [(status: Int, code: String?, location: String?)] = []
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
 
@@ -197,7 +203,14 @@ final class LocalBackupLinkServer: @unchecked Sendable {
         // PUT /upload/<id>
         if method == "PUT", path.hasPrefix("/upload/") {
             let id = String(path.dropFirst("/upload/".count))
-            handlePutUpload(conn: conn, linkID: id, body: body)
+            handlePutUpload(conn: conn, linkID: id, headers: headers, body: body)
+            return
+        }
+
+        // GET /upload/<id> (breakpoint query)
+        if method == "GET", path.hasPrefix("/upload/") {
+            let id = String(path.dropFirst("/upload/".count))
+            handleGetUpload(conn: conn, linkID: id)
             return
         }
 
@@ -277,7 +290,7 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             uploadHeaders[extra.0] = extra.1
         }
         let iso = ISO8601DateFormatter()
-        sendJSON(conn, status: 201, object: [
+        var responseObj: [String: Any] = [
             "link_id": id,
             "upload_url": "http://127.0.0.1:\(port)/upload/\(id)",
             "upload_method": "PUT",
@@ -285,22 +298,137 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             "upload_expires_at": iso.string(from: Date().addingTimeInterval(3600)),
             "revoke_token": revokeToken,
             "max_size_bytes": maxBytes
-        ])
+        ]
+        if let chunkSize = lock.withLock({ uploadChunkSize }) {
+            responseObj["upload_chunk_size"] = chunkSize
+        }
+        sendJSON(conn, status: 201, object: responseObj)
     }
 
-    private func handlePutUpload(conn: NWConnection, linkID: String, body: Data) {
-        let ok: Bool = lock.withLock {
-            guard var rec = links[linkID], rec.status == .uploading else { return false }
-            rec.payload = body
-            links[linkID] = rec
-            return true
-        }
-        if !ok {
-            sendJSON(conn, status: 404, object: ["error": ["code": "link_not_found", "message": "missing"]])
+    private func handlePutUpload(conn: NWConnection, linkID: String, headers: [String: String], body: Data) {
+        if let injected = lock.withLock({ () -> (status: Int, code: String?, uploadedBytes: UInt64?, retryAfter: Int?, location: String?, advanceChunk: Bool)? in
+            guard !putUploadActions.isEmpty else { return nil }
+            return putUploadActions.removeFirst()
+        }) {
+            if injected.advanceChunk {
+                lock.withLock {
+                    if var rec = links[linkID], rec.status == .uploading {
+                        var current = rec.payload ?? Data()
+                        current.append(body)
+                        rec.payload = current
+                        links[linkID] = rec
+                    }
+                }
+            }
+            if (300...399).contains(injected.status) {
+                let loc = injected.location ?? "https://backup.cchouse.app/redirected"
+                let resp = "HTTP/1.1 \(injected.status) Found\r\nLocation: \(loc)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                sendAndClose(conn, Data(resp.utf8))
+                return
+            }
+            var errObj: [String: Any] = ["code": injected.code ?? "service_unavailable", "message": "injected"]
+            if let ub = injected.uploadedBytes { errObj["uploaded_bytes"] = ub }
+            if let ra = injected.retryAfter { errObj["retry_after_seconds"] = ra }
+            let json = (try? JSONSerialization.data(withJSONObject: ["error": errObj])) ?? Data()
+            var head = "HTTP/1.1 \(injected.status) Error\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(json.count)\r\n"
+            if let ra = injected.retryAfter { head += "Retry-After: \(ra)\r\n" }
+            head += "Connection: close\r\n\r\n"
+            var out = Data(head.utf8)
+            out.append(json)
+            sendAndClose(conn, out)
             return
         }
-        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        sendAndClose(conn, Data(resp.utf8))
+
+        guard let rangeHeader = headers["content-range"],
+              rangeHeader.hasPrefix("bytes ") else {
+            sendJSON(conn, status: 400, object: ["error": ["code": "invalid_request", "message": "missing Content-Range"]])
+            return
+        }
+        let spec = rangeHeader.dropFirst("bytes ".count)
+        let parts = spec.split(separator: "/")
+        guard parts.count == 2,
+              let total = UInt64(parts[1]),
+              case let bounds = parts[0].split(separator: "-"),
+              bounds.count == 2,
+              let start = UInt64(bounds[0]),
+              let end = UInt64(bounds[1]),
+              start <= end,
+              end < total,
+              UInt64(body.count) == (end - start + 1) else {
+            sendJSON(conn, status: 400, object: ["error": ["code": "invalid_request", "message": "bad Content-Range"]])
+            return
+        }
+
+        enum PutResult {
+            case ok(UInt64, Bool)
+            case mismatch(UInt64)
+            case missing
+        }
+        let result: PutResult = lock.withLock {
+            guard var rec = links[linkID], rec.status == .uploading, rec.expectedSize == total else {
+                return .missing
+            }
+            var current = rec.payload ?? Data()
+            let currentLen = UInt64(current.count)
+            if start != currentLen {
+                return .mismatch(currentLen)
+            }
+            current.append(body)
+            rec.payload = current
+            links[linkID] = rec
+            putChunkSuccessCount += 1
+            let use204 = uploadReturn204OnEvenChunks && (putChunkSuccessCount % 2 == 0)
+            return .ok(UInt64(current.count), use204)
+        }
+        switch result {
+        case .missing:
+            sendJSON(conn, status: 404, object: ["error": ["code": "link_not_found", "message": "missing"]])
+        case .mismatch(let uploaded):
+            sendJSON(conn, status: 409, object: [
+                "error": [
+                    "code": "upload_offset_mismatch",
+                    "message": "offset mismatch",
+                    "uploaded_bytes": uploaded
+                ]
+            ])
+        case .ok(let uploaded, let use204):
+            if use204 {
+                let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                sendAndClose(conn, Data(resp.utf8))
+            } else {
+                sendJSON(conn, status: 200, object: ["uploaded_bytes": uploaded])
+            }
+        }
+    }
+
+    private func handleGetUpload(conn: NWConnection, linkID: String) {
+        if let injected = lock.withLock({ () -> (status: Int, code: String?, location: String?)? in
+            guard !getUploadActions.isEmpty else { return nil }
+            return getUploadActions.removeFirst()
+        }) {
+            if (300...399).contains(injected.status) {
+                let loc = injected.location ?? "https://backup.cchouse.app/redirected"
+                let resp = "HTTP/1.1 \(injected.status) Found\r\nLocation: \(loc)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                sendAndClose(conn, Data(resp.utf8))
+                return
+            }
+            sendJSON(conn, status: injected.status, object: ["error": ["code": injected.code ?? "service_unavailable", "message": "injected"]])
+            return
+        }
+        let info: (UInt64, UInt64, Date)? = lock.withLock {
+            guard let rec = links[linkID], rec.status == .uploading else { return nil }
+            return (UInt64(rec.payload?.count ?? 0), rec.expectedSize, rec.expiresAt)
+        }
+        guard let (uploaded, size, expiresAt) = info else {
+            sendJSON(conn, status: 410, object: ["error": ["code": "upload_expired", "message": "gone"]])
+            return
+        }
+        let iso = ISO8601DateFormatter()
+        sendJSON(conn, status: 200, object: [
+            "uploaded_bytes": uploaded,
+            "size": size,
+            "upload_expires_at": iso.string(from: expiresAt)
+        ])
     }
 
     private func handleCompleteUpload(conn: NWConnection, linkID: String, headers: [String: String], body: Data) {
@@ -341,6 +469,12 @@ final class LocalBackupLinkServer: @unchecked Sendable {
                 let actualSHA = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
                 guard actualSHA == rec.expectedSHA256 else {
                     return (400, ["error": ["code": "checksum_mismatch", "message": "bad sha"]])
+                }
+                if let replaces, requireValidReplacesToken {
+                    let matched = links.values.contains(where: { $0.linkID != linkID && $0.revokeToken == replaces })
+                    if !matched {
+                        return (403, ["error": ["code": "invalid_revoke_token", "message": "replaces mismatch"]])
+                    }
                 }
                 rec.status = .active
                 links[linkID] = rec
@@ -1722,5 +1856,304 @@ final class BackupLinkClientTests: XCTestCase {
         let bytesDownloaded = server.totalPayloadBytesSent - bytesBefore
         XCTAssertLessThanOrEqual(bytesDownloaded, BackupContainer.defaultProbeByteCount)
         XCTAssertFalse(recorder.sawDownloading, "must never enter .downloading phase on wrong password")
+    }
+
+    // MARK: - Chunked Upload & Backup Subdomain Contract Tests
+
+    private func makeTestAccount(rawID: String, machineID: String) throws -> (AccountID, AccountConfig) {
+        let id = AccountID(rawID)!
+        let acc = AccountConfig(
+            id: id,
+            displayName: rawID,
+            macAddress: "02:11:22:33:44:55",
+            cpus: 2,
+            memoryMiB: 2048,
+            network: .offline,
+            proxy: nil,
+            machineIdB64: machineID
+        )
+        try store.save(acc)
+        return (id, acc)
+    }
+
+    private func makeRandomBytes(_ count: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        _ = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        return Data(bytes)
+    }
+
+    func testProductionBaseURLUsesBackupSubdomainWhileShareLinkStaysApex() {
+        XCTAssertEqual(BackupLinkClient.productionBaseURL.absoluteString, "https://backup.cchouse.app")
+        XCTAssertEqual(BackupLinkClient.productionBaseURL.host, "backup.cchouse.app")
+        XCTAssertEqual(BackupLinkClient.productionBaseURL.scheme, "https")
+        XCTAssertEqual(BackupLinkURL.productionHost, "cchouse.app")
+
+        // Share link must stay https://cchouse.app/b/<id> and reject backup.cchouse.app/b/<id>.
+        XCTAssertEqual(
+            BackupLinkURL.parse("https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv")?.canonicalURL,
+            "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv"
+        )
+        XCTAssertNil(BackupLinkURL.parse("https://backup.cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv"))
+    }
+
+    func testCreateUploadRejectsMissingOrOutOfRangeUploadChunkSize() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "chunksize1", machineID: "MACH-CS1")
+        let file = tmpRoot.appendingPathComponent("chunk-size-check.cchbackup")
+        try makeRandomBytes(16_384).write(to: file)
+        let client = makeClient()
+
+        for badSize in [nil, UInt64(512 * 1024), UInt64(64 * 1024 * 1024 + 1)] as [UInt64?] {
+            server.uploadChunkSize = badSize
+            do {
+                _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+                XCTFail("expected protocol_violation for upload_chunk_size=\(String(describing: badSize))")
+            } catch let err as BackupLinkError {
+                XCTAssertEqual(err, .serviceUnavailable(category: "protocol_violation"))
+            }
+        }
+    }
+
+    func testChunkedUploadMultiChunkSuccessAndMonotonicProgress() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "multichunk1", machineID: "MACH-MC1")
+        let uploadDir = tmpRoot.appendingPathComponent("up-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: uploadDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = uploadDir.appendingPathComponent("archive.cchbackup")
+        let data = makeRandomBytes(2_600_000)
+        try data.write(to: file)
+
+        server.uploadChunkSize = 1_048_576 // 1 MiB -> 3 chunks
+        server.uploadReturn204OnEvenChunks = true // verify both 200 {"uploaded_bytes": N} and 204
+        let client = makeClient()
+
+        final class ProgressTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [(UInt64, UInt64)] = []
+            func append(_ done: UInt64, _ total: UInt64) { lock.withLock { values.append((done, total)) } }
+            var snapshot: [(UInt64, UInt64)] { lock.withLock { values } }
+        }
+        let tracker = ProgressTracker()
+        let receipt = try await client.uploadAndActivate(
+            fileURL: file,
+            accountID: id,
+            accountMachineIDB64: acc.machineIdB64,
+            store: store,
+            onProgress: { done, total in tracker.append(done, total) }
+        )
+
+        let putReqs = server.observedRequests.filter { $0.method == "PUT" && $0.path.hasPrefix("/upload/") }
+        XCTAssertEqual(putReqs.count, 3)
+        XCTAssertEqual(putReqs[0].headers["content-range"], "bytes 0-1048575/\(data.count)")
+        XCTAssertEqual(putReqs[1].headers["content-range"], "bytes 1048576-2097151/\(data.count)")
+        XCTAssertEqual(putReqs[2].headers["content-range"], "bytes 2097152-\(data.count - 1)/\(data.count)")
+        XCTAssertEqual(server.links[receipt.linkID]?.payload, data)
+
+        // Progress must be monotonic in 50%..100% and end at 100%.
+        let pts = tracker.snapshot
+        XCTAssertFalse(pts.isEmpty)
+        var lastFraction = 0.50
+        for (done, total) in pts {
+            let f = AccountBackupCoordinator.ExportProgress(stage: .uploading(completedBytes: done, totalBytes: total), isLinkExport: true).fraction
+            XCTAssertGreaterThanOrEqual(f, lastFraction)
+            XCTAssertLessThanOrEqual(f, 1.0)
+            lastFraction = f
+        }
+        XCTAssertEqual(lastFraction, 1.0, accuracy: 0.0001)
+        // Upload state file must be cleared after completion.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uploadDir.appendingPathComponent("upload-state.json").path))
+    }
+
+    func testChunkedUploadBreakpointResumeOn503And524HalvingDownTo1MiB() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "halving524", machineID: "MACH-524")
+        let uploadDir = tmpRoot.appendingPathComponent("up-524-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: uploadDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = uploadDir.appendingPathComponent("archive.cchbackup")
+        // > 4 MiB so initial 4 MiB chunk halves 4 MiB -> 2 MiB -> 1 MiB.
+        let data = makeRandomBytes(4_300_000)
+        try data.write(to: file)
+
+        server.uploadChunkSize = 4 * 1_048_576 // 4 MiB
+        // 1st PUT (4 MiB) -> 524, client GETs breakpoint (0) and halves to 2 MiB.
+        // 2nd PUT (2 MiB) -> 503 with Retry-After, client GETs breakpoint (0) and halves to 1 MiB.
+        // 3rd PUT (1 MiB) -> succeeds! Subsequent 1 MiB chunks succeed!
+        server.putUploadActions = [
+            (status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false),
+            (status: 503, code: "service_unavailable", uploadedBytes: nil, retryAfter: 1, location: nil, advanceChunk: false),
+        ]
+        let client = makeClient()
+        client.uploadRetryDelayNanosecondsForTesting = 1_000_000 // 1 ms
+
+        let receipt = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+        XCTAssertEqual(server.links[receipt.linkID]?.payload, data)
+
+        let putSizes = server.observedRequests.filter { $0.method == "PUT" && $0.path.hasPrefix("/upload/") }.map(\.bodyLength)
+        XCTAssertGreaterThanOrEqual(putSizes.count, 5)
+        XCTAssertEqual(putSizes[0], 4 * 1_048_576)
+        XCTAssertEqual(putSizes[1], 2 * 1_048_576)
+        XCTAssertEqual(putSizes[2], 1 * 1_048_576)
+        let getCount = server.observedRequests.filter { $0.method == "GET" && $0.path.hasPrefix("/upload/") }.count
+        XCTAssertGreaterThanOrEqual(getCount, 2)
+
+        // Now verify: if 1 MiB ALSO fails with 524, upload fails with .uploadInterrupted.
+        server.observedRequests.removeAll()
+        server.putUploadActions = [
+            (status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false), // 4 MiB fails
+            (status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false), // 2 MiB fails
+            (status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false), // 1 MiB fails -> stop
+        ]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected uploadInterrupted when 1 MiB chunk fails")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .uploadInterrupted)
+        }
+    }
+
+    func testChunkedUploadThree409VariantsOffsetMismatchInProgressAndConflict() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "three409", machineID: "MACH-409")
+        let uploadDir = tmpRoot.appendingPathComponent("up-409-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: uploadDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = uploadDir.appendingPathComponent("archive.cchbackup")
+        let data = makeRandomBytes(2_300_000)
+        try data.write(to: file)
+
+        server.uploadChunkSize = 1_048_576 // 1 MiB
+        let client = makeClient()
+        client.uploadRetryDelayNanosecondsForTesting = 1_000_000
+
+        // Case 1 & 2: First PUT receives 409 upload_offset_mismatch (server already stored chunk 0 -> uploaded_bytes = 1 MiB),
+        // second PUT receives 409 upload_in_progress -> backoff + GET breakpoint -> resume and succeed!
+        server.putUploadActions = [
+            (status: 409, code: "upload_offset_mismatch", uploadedBytes: 1_048_576, retryAfter: nil, location: nil, advanceChunk: true),
+            (status: 409, code: "upload_in_progress", uploadedBytes: nil, retryAfter: 1, location: nil, advanceChunk: false),
+        ]
+        let receipt = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+        XCTAssertEqual(server.links[receipt.linkID]?.payload, data)
+        XCTAssertTrue(server.observedRequests.contains(where: { $0.method == "GET" && $0.path.hasPrefix("/upload/") }))
+
+        // Case 3: 409 upload_conflict -> stop, send DELETE with this session's revoke_token, clear upload-state.json, throw uploadInterrupted.
+        server.observedRequests.removeAll()
+        server.putUploadActions = [
+            (status: 409, code: "upload_conflict", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false),
+        ]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected uploadInterrupted on upload_conflict")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .uploadInterrupted)
+        }
+        let deleteReqs = server.observedRequests.filter { $0.method == "DELETE" && $0.path.hasPrefix("/api/v1/backup-links/") }
+        XCTAssertEqual(deleteReqs.count, 1, "upload_conflict must DELETE unactivated link with session revoke_token")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uploadDir.appendingPathComponent("upload-state.json").path))
+        // Previous active link must remain intact.
+        XCTAssertEqual(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.active?.linkID, receipt.linkID)
+    }
+
+    func testChunkedUploadGetBreakpoint403And410ClearState3xxFailsAnd5xxPreservesState() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "getbp1", machineID: "MACH-GBP")
+        let uploadDir = tmpRoot.appendingPathComponent("up-get-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: uploadDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = uploadDir.appendingPathComponent("archive.cchbackup")
+        let data = makeRandomBytes(1_200_000)
+        try data.write(to: file)
+
+        server.uploadChunkSize = 1_048_576
+        let client = makeClient()
+        client.uploadRetryDelayNanosecondsForTesting = 1_000_000
+
+        // Seed an active link first so we verify 403/410 leave active untouched.
+        let initialReceipt = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+
+        // GET returns 403 and 410 after PUT 524 -> clears upload-state.json, throws .uploadInterrupted, keeps active.
+        for status in [403, 410] {
+            server.putUploadActions = [(status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false)]
+            server.getUploadActions = [(status: status, code: status == 403 ? "invalid_revoke_token" : "upload_expired", location: nil)]
+            do {
+                _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+                XCTFail("expected uploadInterrupted on GET \(status)")
+            } catch let err as BackupLinkError {
+                XCTAssertEqual(err, .uploadInterrupted)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: uploadDir.appendingPathComponent("upload-state.json").path))
+            XCTAssertEqual(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.active?.linkID, initialReceipt.linkID)
+        }
+
+        // GET returns 5xx repeatedly after PUT 524 -> preserves upload-state.json with 0600 permissions.
+        server.putUploadActions = [(status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false)]
+        server.getUploadActions = [
+            (status: 503, code: "service_unavailable", location: nil),
+            (status: 503, code: "service_unavailable", location: nil),
+            (status: 503, code: "service_unavailable", location: nil),
+        ]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected uploadInterrupted on GET 503")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .uploadInterrupted)
+        }
+        let statePath = uploadDir.appendingPathComponent("upload-state.json").path
+        var st = stat()
+        XCTAssertEqual(lstat(statePath, &st), 0, "GET 5xx must preserve local upload breakpoint state")
+        XCTAssertEqual(st.st_mode & 0o777, 0o600, "upload-state.json must be 0600")
+    }
+
+    func testChunkedUploadRejects3xxRedirectOnPutAndGet() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "redirchunk", machineID: "MACH-RC")
+        let file = tmpRoot.appendingPathComponent("redirect-chunk.cchbackup")
+        try makeRandomBytes(16_384).write(to: file)
+
+        server.uploadChunkSize = 1_048_576
+        let client = makeClient()
+        client.uploadRetryDelayNanosecondsForTesting = 1_000_000
+
+        // PUT 302 -> fail immediately with redirect_rejected, do not follow.
+        server.putUploadActions = [(status: 302, code: nil, uploadedBytes: nil, retryAfter: nil, location: "https://example.invalid/evil", advanceChunk: false)]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected redirect_rejected on PUT 302")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .serviceUnavailable(category: "redirect_rejected"))
+        }
+
+        // PUT 524 -> GET 302 -> fail immediately with redirect_rejected, do not follow.
+        server.putUploadActions = [(status: 524, code: "service_unavailable", uploadedBytes: nil, retryAfter: nil, location: nil, advanceChunk: false)]
+        server.getUploadActions = [(status: 302, code: nil, location: "https://example.invalid/evil")]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected redirect_rejected on GET 302")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .serviceUnavailable(category: "redirect_rejected"))
+        }
+    }
+
+    func testCompleteUpload403InvalidRevokeTokenClearsPendingAndPreservesActive() async throws {
+        let (id, acc) = try makeTestAccount(rawID: "replaces403", machineID: "MACH-R403")
+        let file = tmpRoot.appendingPathComponent("replaces-403.cchbackup")
+        try makeRandomBytes(16_384).write(to: file)
+        let client = makeClient()
+
+        // Seed an active link in store with a mismatched revoke_token so /complete gets 403 invalid_revoke_token.
+        let seededActive = BackupLinkRecord.ActiveLink(
+            linkID: "SeededActive12345678",
+            url: "https://cchouse.app/b/SeededActive12345678",
+            revokeToken: "rev_stale_mismatched_token",
+            createdAt: Date(),
+            expiresAt: Date().addingTimeInterval(86400)
+        )
+        try store.saveBackupLinkRecord(
+            BackupLinkRecord(accountMachineIDB64: acc.machineIdB64, active: seededActive, activationPending: nil),
+            for: id
+        )
+
+        server.requireValidReplacesToken = true
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected uploadInterrupted on 403 invalid_revoke_token")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .uploadInterrupted)
+        }
+
+        let after = store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)
+        XCTAssertNil(after?.activationPending, "403 invalid_revoke_token must clear activation_pending")
+        XCTAssertEqual(after?.active?.linkID, seededActive.linkID, "403 invalid_revoke_token must preserve prior active")
     }
 }

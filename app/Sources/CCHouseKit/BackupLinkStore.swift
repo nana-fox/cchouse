@@ -559,3 +559,90 @@ struct BackupLinkDownloadStore: Sendable {
         }
     }
 }
+
+// MARK: - Host-Only Upload Breakpoint Store
+
+struct BackupLinkUploadState: Codable, Equatable, Sendable {
+    var linkID: String
+    var uploadURL: String
+    var size: UInt64
+    var sha256: String
+    var uploadedBytes: UInt64
+    var chunkSize: UInt64
+    var uploadExpiresAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case linkID = "link_id"
+        case uploadURL = "upload_url"
+        case size
+        case sha256
+        case uploadedBytes = "uploaded_bytes"
+        case chunkSize = "chunk_size"
+        case uploadExpiresAt = "upload_expires_at"
+    }
+}
+
+/// Persists chunked-upload breakpoint state in the host-only upload staging directory (`0600`, `O_NOFOLLOW`).
+/// Never stores `revoke_token` (credentials stay strictly in `$CCHOUSE_HOME/secrets/`).
+enum BackupLinkUploadStore {
+    static let stateFileName = "upload-state.json"
+
+    private static func makeEncoder() -> JSONEncoder {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return enc
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return dec
+    }
+
+    static func stateURL(in dir: URL) -> URL {
+        dir.appendingPathComponent(stateFileName)
+    }
+
+    static func save(_ state: BackupLinkUploadState, in dir: URL) throws {
+        var dirStat = stat()
+        guard lstat(dir.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw POSIXError(.ENOTDIR)
+        }
+        let dest = stateURL(in: dir)
+        var existing = stat()
+        if lstat(dest.path, &existing) == 0, (existing.st_mode & S_IFMT) != S_IFREG {
+            throw POSIXError(.ELOOP)
+        }
+        let data = try makeEncoder().encode(state)
+        try FileOps.writeAtomically(data, to: dest, mode: 0o600)
+    }
+
+    static func load(in dir: URL) -> BackupLinkUploadState? {
+        let url = stateURL(in: dir)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let len = Int(min(st.st_size, 1_048_576))
+        guard len > 0 else { return nil }
+        var buf = [UInt8](repeating: 0, count: len)
+        var total = 0
+        while total < len {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress!.advanced(by: total), len - total)
+            }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            total += n
+        }
+        guard total == len else { return nil }
+        return try? makeDecoder().decode(BackupLinkUploadState.self, from: Data(buf))
+    }
+
+    static func clear(in dir: URL) {
+        let dest = stateURL(in: dir)
+        _ = unlink(dest.path)
+    }
+}

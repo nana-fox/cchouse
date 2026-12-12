@@ -11,10 +11,10 @@
   - 禁用凭据存储（`urlCredentialStorage = nil`）；
   - 不附加任何设备、账号、安装实例或统计标识头，不附带额外查询参数。
 - **HTTPS 与禁止一切重定向**：
-  - 协议端点基址固定为 `https://cchouse.app/api/v1/backup-links`。
+  - 协议端点基址固定为 `https://backup.cchouse.app/api/v1/backup-links`。
   - **所有接口均禁止跟随重定向**：控制接口、同源载荷接口及 `upload_url` 在收到任何 `3xx` 响应时一律不跟随并直接判失败。
   - `upload_url` 允许指向其他 `https://` 来源，但必须满足：协议为 `https`、主机小写、无 userinfo、无 fragment、路径无 `.`/`..` 段、长度 ≤ 2048 字节。
-  - 载荷下载路径固定为同源的 `/api/v1/backup-links/<link_id>/payload`，不接受外域下载地址。
+  - 载荷下载路径固定为同源的 `https://backup.cchouse.app/api/v1/backup-links/<link_id>/payload`，不接受外域下载地址。
 - **不引入账号体系**：所有写操作与下载续传仅通过高熵令牌（`revoke_token`、`download_token`）鉴权，不要求注册或登录任何云端账号。
 
 ## 2. 链接文本格式
@@ -63,7 +63,7 @@ https://cchouse.app/b/<link_id>
 
 ```http
 POST /api/v1/backup-links HTTP/1.1
-Host: cchouse.app
+Host: backup.cchouse.app
 Content-Type: application/json
 
 {
@@ -80,11 +80,12 @@ Content-Type: application/json
 ```json
 {
   "link_id": "AbCdEfGhIjKlMnOpQrStUv",
-  "upload_url": "https://...",
+  "upload_url": "https://backup.cchouse.app/api/v1/backup-links/AbCdEfGhIjKlMnOpQrStUv/upload",
   "upload_method": "PUT",
   "upload_headers": {
     "Content-Type": "application/octet-stream"
   },
+  "upload_chunk_size": 8388608,
   "upload_expires_at": "2026-12-12T11:00:00Z",
   "revoke_token": "<high-entropy opaque token>",
   "max_size_bytes": 536870912
@@ -94,28 +95,42 @@ Content-Type: application/json
 - `upload_url`：本次上传的目标 `https://` 地址，须满足 §1 约束，且不跟随重定向。
 - `upload_method`：固定为 `"PUT"`。
 - `upload_headers`：可选的字符串键值映射；客户端**仅接受严格白名单内的头**（`Content-Type`、`Content-Length`、`Content-MD5`），值不得含 CR/LF，出现任何非白名单头一律拒绝请求。
+- `upload_chunk_size`（必返，uint64）：单块上传字节上限，服务端保证范围为 `1048576`（1 MiB）至 `67108864`（64 MiB），默认 `8388608`（8 MiB）。缺失或越界按协议错误处理。
 - `upload_expires_at`：本次上传会话截止时间；超时未激活则作废。
 - `revoke_token`：用于激活本次上传与后续撤销该链接的高熵不透明令牌（至少 128 位熵）。
 - `max_size_bytes`：服务端当前的单文件大小上限（uint64）。
 
-### 4.2 上传密文
+### 4.2 分块上传密文
+
+所有文件（包括仅有一块的小文件）统一走单一路径分块上传，每块携带精确的 `Content-Range`：
 
 ```http
 PUT <upload_url> HTTP/1.1
 Content-Type: application/octet-stream
-Content-Length: 123731968
+Content-Length: 8388608
+Content-Range: bytes 0-8388607/123731968
 
-<CCHBK01 密文字节流>
+<CCHBK01 密文分块字节流>
 ```
 
-- 客户端以流式方式上传本机 `.cchbackup` 文件，并按已发送字节数更新进度。
-- 收到 `200` 或 `204` 视为上传成功；收到 `3xx` 直接失败。上传未激活前，链接不可被下载端访问。
+- 每块长度须在 `1` 至 `upload_chunk_size` 字节之间，允许小于上限（例如最后一块或降速后的分块）。
+- 收到 `200 OK`（返回 `{"uploaded_bytes": N}`）或 `204 No Content` 视为本块上传成功；收到任何 `3xx` 直接失败（不跟随重定向）。上传未激活前，链接不可被下载端访问。
+- **断点查询**：客户端可向 `GET <upload_url>` 查询服务端已接收字节数：
+  - `200 OK` 返回 `{"uploaded_bytes": N, "size": S, "upload_expires_at": "..."}`；
+  - `403` 或 `410` 为明确拒绝：清掉本机本次上传断点状态，报上传中断，原有效链接不动；
+  - 任何 `3xx` 直接失败；
+  - `5xx` 或网络错误：保留本机上传断点状态，稍后重试。
+- **超时与服务端临时错误处理**：遇到 `524`、其他 `5xx`（含 `503` 及 `Retry-After`）、超时或断连时，先执行 `GET <upload_url>` 查断点再从服务端断点续传；同一块连续失败时块大小减半，下限为 `1 MiB`（`1048576` 字节）；若 `1 MiB` 仍无法上传，则按上传中断处理。
+- **`409 Conflict` 分流**：
+  - `upload_offset_mismatch`（附带 `uploaded_bytes`）：对齐到服务端返回的 `uploaded_bytes` 继续上传；
+  - `upload_in_progress`：退避后通过 `GET <upload_url>` 查询断点再续传；
+  - `upload_conflict`：不可修复终态。停止上传，使用本次 `revoke_token` 发送 `DELETE /api/v1/backup-links/<link_id>` 作废未激活链接（`DELETE` 失败不影响后续），清掉本机上传断点状态，按上传中断处理。
 
 ### 4.3 幂等激活并替换旧链接
 
 ```http
 POST /api/v1/backup-links/<link_id>/complete HTTP/1.1
-Host: cchouse.app
+Host: backup.cchouse.app
 Authorization: Bearer <revoke_token>
 Content-Type: application/json
 
@@ -124,7 +139,7 @@ Content-Type: application/json
 }
 ```
 
-- `replaces_revoke_token`（可选）：同一账号原有有效链接的 `revoke_token`。服务端先校验新上传，校验通过后先让旧链接不可再读（包括终止其续传宽限期），再激活新链接；任何时刻新旧两条链接不会同时可读。若新上传校验失败或旧令牌不匹配，旧链接不受影响、保持有效。若服务端已撤销旧链接但激活尚未确认（返回 `5xx` 或响应丢失），客户端保留 `activation_pending` 并按本节幂等重放，直到返回 `200`。旧链接已使用且宽限期已结束、已过期或已撤销，不影响新链接激活。
+- `replaces_revoke_token`（可选）：同一账号原有有效链接的 `revoke_token`。服务端先校验新上传，校验通过后先让旧链接不可再读（包括终止其续传宽限期），再激活新链接；任何时刻新旧两条链接不会同时可读。若新上传校验失败或旧令牌不匹配（返回 `403 invalid_revoke_token`），旧链接不受影响、保持有效，客户端清除 `activation_pending` 并按上传中断处理。若服务端已撤销旧链接但激活尚未确认（返回 `5xx` 或响应丢失），客户端保留 `activation_pending` 并按本节幂等重放，直到返回 `200`。旧链接已使用且宽限期已结束、已过期或已撤销，不影响新链接激活。
 - **严格幂等**：若激活已成功但响应在传输中丢失，客户端用相同的 `link_id`、`revoke_token` 与 `replaces_revoke_token` 重试本请求时，服务端必须返回与首次成功相同的 `200 OK` 响应体。
 
 **响应 `200 OK`**：
@@ -157,7 +172,7 @@ Content-Type: application/json
 
 ```http
 POST /api/v1/backup-links/<link_id>/download-session HTTP/1.1
-Host: cchouse.app
+Host: backup.cchouse.app
 Content-Type: application/json
 
 {
@@ -196,11 +211,11 @@ Content-Type: application/json
 
 ### 5.2 同源带令牌 Range 预读验密与断点续传
 
-载荷地址固定为同源路径 `/api/v1/backup-links/<link_id>/payload`，禁止跟随重定向：
+载荷地址固定为同源路径 `https://backup.cchouse.app/api/v1/backup-links/<link_id>/payload`，禁止跟随重定向：
 
 ```http
 GET /api/v1/backup-links/<link_id>/payload HTTP/1.1
-Host: cchouse.app
+Host: backup.cchouse.app
 Authorization: Bearer <download_token>
 Range: bytes=0-1114143
 If-Range: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -221,7 +236,7 @@ If-Range: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 ```http
 POST /api/v1/backup-links/<link_id>/complete-download HTTP/1.1
-Host: cchouse.app
+Host: backup.cchouse.app
 Authorization: Bearer <download_token>
 Content-Type: application/json
 
@@ -236,7 +251,7 @@ Content-Type: application/json
 
 ```http
 DELETE /api/v1/backup-links/<link_id> HTTP/1.1
-Host: cchouse.app
+Host: backup.cchouse.app
 Authorization: Bearer <revoke_token>
 ```
 
@@ -258,10 +273,13 @@ Authorization: Bearer <revoke_token>
 | `400` | `invalid_request` | 请求参数格式错误 | 视为调用失败，提示重试 |
 | `400` | `upload_incomplete` | 激活时密文尚未上传完整 | 按上传中断处理 |
 | `400` | `checksum_mismatch` | 上传密文 SHA-256 与声明不符 | 按上传中断处理 |
-| `403` | `invalid_revoke_token` | 撤销或激活令牌无效 | 撤销/激活失败 |
+| `403` | `invalid_revoke_token` | 撤销令牌、激活令牌或 `replaces_revoke_token` 无效/不匹配 | 撤销失败；激活时清除 `activation_pending`、保留原 `active` 并按上传中断处理 |
 | `403` | `invalid_download_token` | 缺少或无效/已超时的下载会话令牌 | 丢弃失效令牌；**例外**：若本机状态含 `corrupt: true`（已损坏重下），直接提示「下载的备份已损坏，请在原设备上重新生成链接。」（优先于通用处理）；否则未收齐时尝试重新认领，若返回 `410` 按失效处理 |
 | `404` | `link_not_found` | 链接 ID 不存在 | 若本机状态含 `corrupt: true`，提示「下载的备份已损坏，请在原设备上重新生成链接。」；否则恢复页报「链接不完整或有误，请重新复制。」 |
 | `409` | `link_in_use` | 另一活跃下载会话正在进行（仅用于尚未 `used` 的链接；`used` 后新认领优先返回 `410`） | 恢复页报「这个链接正在其他设备上下载，请稍后再试。」 |
+| `409` | `upload_offset_mismatch` | 分块上传起始偏移与服务端已接收字节数不一致（附带 `uploaded_bytes`） | 对齐到服务端返回的 `uploaded_bytes` 后继续上传 |
+| `409` | `upload_in_progress` | 同一上传会话已有并发分块写入进行中 | 退避后通过 `GET upload_url` 查询断点再续传 |
+| `409` | `upload_conflict` | 上传会话状态冲突，无法修复 | 停止上传，使用本次 `revoke_token` 发送 `DELETE` 作废未激活链接，清理本机上传断点，按上传中断处理 |
 | `410` | `link_used` | 链接已被使用（已送出末字节或已确认；新认领 `410` 优先于 `409`） | **例外**：若本机状态含 `corrupt: true`，直接提示「下载的备份已损坏，请在原设备上重新生成链接。」；否则恢复页报「链接已被使用或已过期，请在原设备上重新生成。」；撤销页报「这个链接已经被使用，无法撤销。」 |
 | `410` | `link_expired` | 链接已过期 | 若本机状态含 `corrupt: true`，提示「下载的备份已损坏，请在原设备上重新生成链接。」；否则恢复页报「链接已被使用或已过期，请在原设备上重新生成。」；清理未完成断点 |
 | `410` | `link_revoked` | 链接已被撤销 | 若本机状态含 `corrupt: true`，提示「下载的备份已损坏，请在原设备上重新生成链接。」；否则恢复页报「链接已被使用或已过期，请在原设备上重新生成。」；撤销页视为已撤销 |
