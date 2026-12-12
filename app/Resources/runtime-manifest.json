@@ -2405,5 +2405,8 @@
     "resource": "Packages.gz",
     "sha256": "1e8e27cb37d7c20a67f19c6967181057a82a6fb1f331f51d6818fc878ca3d663"
   },
-  "disk_id": "21ca8e032fc871eee0b098649ee62f9b8035fb3f11546b785dcde6244d45d5e6"
+  "disk_id": "21ca8e032fc871eee0b098649ee62f9b8035fb3f11546b785dcde6244d45d5e6",
+  "supersedes_disk_ids": [
+    "f1b81ff37878789b1f55de70f5d52b1cb47fa9414c7e185ff1af23aa129b10c4"
+  ]
 }

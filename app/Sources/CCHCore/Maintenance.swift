@@ -43,6 +43,21 @@ public enum RuntimeFreshness {
         guard let installedDiskID, let bundledDiskID else { return false }
         return installedDiskID != bundledDiskID
     }
+
+    /// Automatic background replacement only moves forward: either `bundled` explicitly lists
+    /// `installed.diskID` as a known predecessor (for same-version revisions) or `bundled.manifestVersion`
+    /// is strictly newer than `installed.version`. Downgrades and unknown directions stay manual.
+    public static func canAutoUpgrade(installed: BaseManifest?, to bundled: RuntimeManifest?) -> Bool {
+        guard let installed, let bundled, installed.diskID != bundled.diskID else { return false }
+        if let supersedes = bundled.supersedesDiskIDs, supersedes.contains(installed.diskID) {
+            return true
+        }
+        guard let current = ReleaseVersion(installed.version),
+              let target = ReleaseVersion(bundled.manifestVersion) else {
+            return false
+        }
+        return current < target
+    }
 }
 
 /// Scrubs free text (logs, error strings, routing tables) for the diagnostics bundle: proxy links,

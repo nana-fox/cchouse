@@ -24,6 +24,7 @@ final class BaseSetup: ObservableObject {
     nonisolated static let defaultBackgroundRetryDelays: [Duration] = [
         .seconds(15), .seconds(30), .seconds(60), .seconds(120), .seconds(300)
     ]
+    nonisolated static let defaultIdleGraceDelay: Duration = .seconds(2)
 
     private enum Prepared: Sendable {
         case system
@@ -35,12 +36,16 @@ final class BaseSetup: ObservableObject {
     @Published private(set) var downloadPaused: Bool
     @Published private(set) var hasPartial = false
     private(set) var cancelling = false
+    private var stopped = false
     private var installFraction: Double?
     private var claudeDownloading = false
     private var work: Task<Void, Never>?
     private var backgroundTask: Task<Void, Never>?
     private var backgroundTaskID: UUID?
+    private var idleGraceTask: Task<Void, Never>?
     private var backgroundGeneration = UUID()
+    private var backgroundProvisioningVMReleased = false
+    private var backgroundFailureRetryableOnNetwork = false
     private var preparedSystemComponents: PreparedSystemComponents?
     private var backgroundRetryAttempt = 0
     private var generation = UUID()
@@ -66,7 +71,8 @@ final class BaseSetup: ObservableObject {
             self.freeBytes = freeBytes
         }
 
-        static func bundled(in paths: CCHPaths, bundle: Bundle) throws -> Self {
+        static func bundled(in paths: CCHPaths, bundle: Bundle,
+                            beforeVMStart: (@Sendable () async throws -> Void)? = nil) throws -> Self {
             guard let resources = bundle.resourceURL,
                   let url = bundle.url(forResource: "runtime-manifest", withExtension: "json"),
                   let guestBin = try GuestBinStore.bundled(in: paths, bundle: bundle) else {
@@ -79,7 +85,8 @@ final class BaseSetup: ObservableObject {
             }
             return Self(manifest: manifest, indexSize: UInt64(size),
                         downloader: ComponentDownloader(paths: paths, resources: resources),
-                        provisioner: try LocalProvisioner(paths: paths, manifest: manifest, bundle: bundle),
+                        provisioner: try LocalProvisioner(paths: paths, manifest: manifest, bundle: bundle,
+                                                          beforeVMStart: beforeVMStart),
                         guestBin: guestBin)
         }
 
@@ -99,6 +106,7 @@ final class BaseSetup: ObservableObject {
     private let inputs: Inputs?
     private let canProvisionNow: @MainActor () -> Bool
     private let retryDelays: [Duration]
+    private let idleGraceDelay: Duration
     private let onFinished: (Bool) -> Void
     private let onBackgroundFinished: ((Bool) -> Void)?
     var manifest: RuntimeManifest? { inputs?.manifest }
@@ -106,16 +114,18 @@ final class BaseSetup: ObservableObject {
     convenience init(store: AccountStore, claudeCache: ClaudeCache, bundle: Bundle = .main,
                      canProvisionNow: @escaping @MainActor () -> Bool = { true },
                      retryDelays: [Duration] = BaseSetup.defaultBackgroundRetryDelays,
+                     idleGraceDelay: Duration = .zero,
                      onBackgroundFinished: ((Bool) -> Void)? = nil,
                      onFinished: @escaping (Bool) -> Void) {
         self.init(store: store, claudeCache: claudeCache, inputs: try? .bundled(in: store.paths, bundle: bundle),
-                  canProvisionNow: canProvisionNow, retryDelays: retryDelays,
+                  canProvisionNow: canProvisionNow, retryDelays: retryDelays, idleGraceDelay: idleGraceDelay,
                   onBackgroundFinished: onBackgroundFinished, onFinished: onFinished)
     }
 
     init(store: AccountStore, claudeCache: ClaudeCache, inputs: Inputs?,
          canProvisionNow: @escaping @MainActor () -> Bool = { true },
          retryDelays: [Duration] = BaseSetup.defaultBackgroundRetryDelays,
+         idleGraceDelay: Duration = .zero,
          onBackgroundFinished: ((Bool) -> Void)? = nil,
          onFinished: @escaping (Bool) -> Void) {
         self.store = store
@@ -123,6 +133,7 @@ final class BaseSetup: ObservableObject {
         self.inputs = inputs
         self.canProvisionNow = canProvisionNow
         self.retryDelays = retryDelays
+        self.idleGraceDelay = idleGraceDelay
         self.onBackgroundFinished = onBackgroundFinished
         self.onFinished = onFinished
         downloadPaused = FileManager.default.fileExists(atPath: store.paths.runDir.appendingPathComponent("base-paused").path)
@@ -144,8 +155,14 @@ final class BaseSetup: ObservableObject {
         case .idle, .pausedInsufficientDiskSpace, .failed: return false
         }
     }
-    /// Any live task (foreground or background) that quit must cancel and drain.
-    var hasActiveWork: Bool { work != nil || backgroundTask != nil }
+    /// Any live task (foreground or background) that quit must cancel and drain, and that
+    /// `discardResume()` must not race against.
+    var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil }
+    /// True when background provisioning is active (or about to start) and its VM has not yet
+    /// been released, so an account start request must preempt and wait for release first.
+    var needsYieldForAccountStart: Bool {
+        (backgroundPhase == .provisioning && !backgroundProvisioningVMReleased) || idleGraceTask != nil
+    }
     var needsAttention: Bool {
         if case .failed = state { return true }
         return downloadPaused
@@ -153,7 +170,7 @@ final class BaseSetup: ObservableObject {
     private var pauseFile: URL { store.paths.runDir.appendingPathComponent("base-paused") }
 
     func start() {
-        guard work == nil, !claudeCache.isWorking else { return }
+        guard !stopped, work == nil, !claudeCache.isWorking else { return }
         guard let inputs else {
             state = .failed("应用内置的运行环境文件缺失或无效。请重新安装 cchouse。已下载的部分已保留。", detail: nil)
             return
@@ -221,50 +238,72 @@ final class BaseSetup: ObservableObject {
         showProgress(total: total)
     }
 
-    /// Starts silent background download + idle provisioning when an older usable base exists
-    /// and the bundled manifest targets a newer diskID.
+    /// Starts silent background download + idle provisioning when an older usable base exists,
+    /// automatic download is not paused, and the bundled manifest is a proven forward upgrade.
     func startBackgroundIfNeeded() {
-        guard work == nil, backgroundTask == nil, let inputs else { return }
-        guard let installedDiskID = store.baseInfo?.diskID, installedDiskID != inputs.manifest.diskID else {
+        guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, let inputs else { return }
+        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
             preparedSystemComponents = nil
             backgroundPhase = .idle
             return
         }
         if backgroundPhase == .waitingForIdle, let components = preparedSystemComponents {
-            if canProvisionNow() {
-                startBackgroundProvisioning(inputs: inputs, components: components)
-            }
+            scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
             return
         }
         backgroundRetryAttempt = 0
+        backgroundFailureRetryableOnNetwork = false
         startBackgroundDownload(inputs: inputs)
     }
 
     /// Re-checks idle resource availability when an account stops or an operation finishes.
     func notifyResourceAvailabilityChanged() {
-        guard work == nil, backgroundTask == nil, backgroundPhase == .waitingForIdle,
+        guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, backgroundPhase == .waitingForIdle,
               let inputs, let components = preparedSystemComponents else { return }
-        guard store.baseInfo?.diskID != inputs.manifest.diskID else {
+        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else {
             preparedSystemComponents = nil
             backgroundPhase = .idle
             return
         }
-        guard canProvisionNow() else { return }
-        startBackgroundProvisioning(inputs: inputs, components: components)
+        scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
     }
 
-    /// Wakes a backoff-scheduled or network-failed background download when host connectivity returns.
+    /// Preempts unfinished background provisioning (before VM release) so an account VM never
+    /// competes with the 4 GB provisioning VM. Waits until the provisioning VM has stopped and
+    /// released, while keeping verified downloaded components ready for the next idle window.
+    func yieldForAccountStart() async {
+        if let grace = idleGraceTask {
+            grace.cancel()
+            idleGraceTask = nil
+            await grace.value
+        }
+        guard backgroundPhase == .provisioning, !backgroundProvisioningVMReleased else { return }
+        let components = preparedSystemComponents
+        backgroundGeneration = UUID()
+        let task = backgroundTask
+        task?.cancel()
+        await task?.value
+        if !stopped, work == nil, backgroundTask == nil, let components,
+           let inputs, RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) {
+            preparedSystemComponents = components
+            backgroundPhase = .waitingForIdle
+        }
+    }
+
+    /// Wakes a backoff-scheduled or transient-network-failed background download when host
+    /// connectivity returns. Never restarts local provisioning or permanent/checksum failures.
     func notifyNetworkRestored() {
-        guard work == nil, let inputs else { return }
-        guard let installedDiskID = store.baseInfo?.diskID, installedDiskID != inputs.manifest.diskID else { return }
+        guard !stopped, !downloadPaused, work == nil, let inputs else { return }
+        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) else { return }
         switch backgroundPhase {
         case .retryScheduled:
             let previous = cancelBackgroundTask()
             startBackgroundDownload(inputs: inputs, after: previous)
-        case .failed:
+        case .failed where backgroundFailureRetryableOnNetwork:
             backgroundRetryAttempt = 0
+            backgroundFailureRetryableOnNetwork = false
             startBackgroundDownload(inputs: inputs)
-        case .idle, .downloading, .waitingForIdle, .provisioning, .pausedInsufficientDiskSpace:
+        case .idle, .downloading, .waitingForIdle, .provisioning, .pausedInsufficientDiskSpace, .failed:
             break
         }
     }
@@ -276,12 +315,41 @@ final class BaseSetup: ObservableObject {
     @discardableResult
     private func cancelBackgroundTask() -> Task<Void, Never>? {
         backgroundGeneration = UUID()
+        idleGraceTask?.cancel()
+        idleGraceTask = nil
         preparedSystemComponents = nil
         backgroundRetryAttempt = 0
+        backgroundProvisioningVMReleased = false
+        backgroundFailureRetryableOnNetwork = false
         let task = backgroundTask
         task?.cancel()
         backgroundPhase = .idle
         return task
+    }
+
+    private func scheduleBackgroundProvisioningWhenIdle(inputs: Inputs, components: PreparedSystemComponents) {
+        guard !stopped, !downloadPaused, work == nil, backgroundTask == nil, canProvisionNow() else {
+            backgroundPhase = .waitingForIdle
+            return
+        }
+        guard idleGraceDelay > .zero else {
+            startBackgroundProvisioning(inputs: inputs, components: components)
+            return
+        }
+        guard idleGraceTask == nil else { return }
+        let delay = idleGraceDelay
+        backgroundPhase = .waitingForIdle
+        idleGraceTask = Task {
+            defer { self.idleGraceTask = nil }
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, !self.stopped, !self.downloadPaused,
+                  self.work == nil, self.backgroundTask == nil,
+                  self.backgroundPhase == .waitingForIdle,
+                  let ready = self.preparedSystemComponents,
+                  RuntimeFreshness.canAutoUpgrade(installed: self.store.baseInfo, to: inputs.manifest),
+                  self.canProvisionNow() else { return }
+            self.startBackgroundProvisioning(inputs: inputs, components: ready)
+        }
     }
 
     private func startBackgroundDownload(inputs: Inputs, after previous: Task<Void, Never>? = nil) {
@@ -289,14 +357,16 @@ final class BaseSetup: ObservableObject {
         let taskID = UUID()
         backgroundGeneration = id
         backgroundTaskID = taskID
+        backgroundProvisioningVMReleased = false
+        backgroundFailureRetryableOnNetwork = false
         backgroundPhase = .downloading
         backgroundTask = Task {
             defer { if self.backgroundTaskID == taskID { self.backgroundTask = nil } }
             await previous?.value
-            guard !Task.isCancelled, self.backgroundGeneration == id else { return }
+            guard !Task.isCancelled, !self.stopped, self.backgroundGeneration == id else { return }
             let manifest = inputs.manifest
-            while !Task.isCancelled, self.backgroundGeneration == id {
-                guard self.store.baseInfo?.diskID != manifest.diskID else {
+            while !Task.isCancelled, !self.stopped, self.backgroundGeneration == id {
+                guard RuntimeFreshness.canAutoUpgrade(installed: self.store.baseInfo, to: manifest) else {
                     self.preparedSystemComponents = nil
                     self.backgroundPhase = .idle
                     return
@@ -306,15 +376,13 @@ final class BaseSetup: ObservableObject {
                     try self.store.ensureLayout()
                     let components = try await inputs.downloader.prepareSystemComponents(manifest) { _ in }
                     try Task.checkCancellation()
-                    guard self.backgroundGeneration == id else { return }
+                    guard !self.stopped, self.backgroundGeneration == id else { return }
                     self.backgroundRetryAttempt = 0
+                    self.backgroundFailureRetryableOnNetwork = false
                     self.preparedSystemComponents = components
                     self.refreshPartials()
-                    if self.canProvisionNow() {
-                        self.startBackgroundProvisioning(inputs: inputs, components: components)
-                    } else {
-                        self.backgroundPhase = .waitingForIdle
-                    }
+                    if self.backgroundTaskID == taskID { self.backgroundTask = nil }
+                    self.scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
                     return
                 } catch is CancellationError {
                     if self.backgroundGeneration == id {
@@ -324,6 +392,7 @@ final class BaseSetup: ObservableObject {
                     return
                 } catch ComponentDownloader.Failure.insufficientDiskSpace(let required, let available) {
                     guard self.backgroundGeneration == id else { return }
+                    self.backgroundFailureRetryableOnNetwork = false
                     self.backgroundPhase = .pausedInsufficientDiskSpace(required: required, available: available)
                     self.refreshPartials()
                     NSLog("cchouse: background runtime download paused: insufficient disk space (need \(required), available \(available))")
@@ -338,7 +407,8 @@ final class BaseSetup: ObservableObject {
                     }
                     guard self.backgroundGeneration == id else { return }
                     self.refreshPartials()
-                    if Self.isRetryableBackgroundDownloadError(error), self.backgroundRetryAttempt < self.retryDelays.count {
+                    let retryable = Self.isRetryableBackgroundDownloadError(error)
+                    if retryable, self.backgroundRetryAttempt < self.retryDelays.count {
                         let delay = self.retryDelays[self.backgroundRetryAttempt]
                         self.backgroundRetryAttempt += 1
                         self.backgroundPhase = .retryScheduled(attempt: self.backgroundRetryAttempt)
@@ -353,6 +423,7 @@ final class BaseSetup: ObservableObject {
                         }
                         continue
                     }
+                    self.backgroundFailureRetryableOnNetwork = retryable
                     let message = Self.backgroundErrorSummary(error)
                     self.backgroundPhase = .failed(message)
                     NSLog("cchouse: background runtime download failed: \(message)")
@@ -371,23 +442,43 @@ final class BaseSetup: ObservableObject {
         let taskID = UUID()
         backgroundGeneration = id
         backgroundTaskID = taskID
+        backgroundProvisioningVMReleased = false
+        backgroundFailureRetryableOnNetwork = false
         backgroundPhase = .provisioning
         backgroundTask = Task {
-            defer { if self.backgroundTaskID == taskID { self.backgroundTask = nil } }
+            defer {
+                if self.backgroundTaskID == taskID { self.backgroundTask = nil }
+                if self.backgroundGeneration == id { self.backgroundProvisioningVMReleased = false }
+            }
             let manifest = inputs.manifest
             var succeeded = false
             do {
                 try Task.checkCancellation()
-                guard self.store.baseInfo?.diskID != manifest.diskID else {
+                guard !self.stopped, RuntimeFreshness.canAutoUpgrade(installed: self.store.baseInfo, to: manifest) else {
                     self.preparedSystemComponents = nil
                     self.backgroundPhase = .idle
+                    return
+                }
+                guard self.canProvisionNow() else {
+                    self.backgroundPhase = .waitingForIdle
                     return
                 }
                 let available = try inputs.freeBytes(self.store.paths.root)
                 guard available >= manifest.requiredFreeBytes else {
                     throw ComponentDownloader.Failure.insufficientDiskSpace(required: manifest.requiredFreeBytes, available: available)
                 }
-                try await Self.provisionAndCommit(inputs, store: self.store, components: components)
+                try await Self.provisionAndCommit(inputs, store: self.store, components: components, onProgress: { [self] progress in
+                    guard progress.stage == .verifying else { return }
+                    DispatchQueue.main.async {
+                        guard self.backgroundGeneration == id else { return }
+                        self.backgroundProvisioningVMReleased = true
+                    }
+                }, onVMReleased: { [self] in
+                    await MainActor.run {
+                        guard self.backgroundGeneration == id else { return }
+                        self.backgroundProvisioningVMReleased = true
+                    }
+                })
                 try Task.checkCancellation()
                 succeeded = true
                 if self.backgroundGeneration == id {
@@ -401,6 +492,7 @@ final class BaseSetup: ObservableObject {
                 }
             } catch ComponentDownloader.Failure.insufficientDiskSpace(let required, let available) {
                 if self.backgroundGeneration == id {
+                    self.backgroundFailureRetryableOnNetwork = false
                     self.backgroundPhase = .pausedInsufficientDiskSpace(required: required, available: available)
                     NSLog("cchouse: background runtime provisioning paused: insufficient disk space (need \(required), available \(available))")
                 }
@@ -412,6 +504,7 @@ final class BaseSetup: ObservableObject {
                     }
                 } else if self.backgroundGeneration == id {
                     self.preparedSystemComponents = nil
+                    self.backgroundFailureRetryableOnNetwork = false
                     let message = Self.backgroundErrorSummary(error)
                     self.backgroundPhase = .failed(message)
                     NSLog("cchouse: background runtime provisioning failed: \(message)")
@@ -427,16 +520,20 @@ final class BaseSetup: ObservableObject {
     }
 
     private nonisolated static func provisionAndCommit(
-        _ inputs: Inputs, store: AccountStore, components: PreparedSystemComponents
+        _ inputs: Inputs, store: AccountStore, components: PreparedSystemComponents,
+        onProgress: @escaping @Sendable (ProvisioningProgress) -> Void,
+        onVMReleased: @escaping @Sendable () async -> Void
     ) async throws {
         let manifest = inputs.manifest
         let staging = store.paths.baseStagingDir(UUID())
         defer { try? FileManager.default.removeItem(at: staging) }
         let bin = try await inputs.guestBin.prepareGuestBin()
-        let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin) { _ in }
+        let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin,
+                                                            progress: onProgress)
         guard result.succeeded else { throw ProvisioningError.invalidImage }
+        await onVMReleased()
         try Task.checkCancellation()
-        guard store.baseInfo?.diskID != manifest.diskID else { return }
+        guard RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: manifest) else { return }
         try store.commitBaseStaging(staging, expectedDiskID: manifest.diskID, isCancelled: { Task.isCancelled })
         // A cache cleanup error cannot undo a disk already committed.
         try? await inputs.downloader.garbageCollect(retaining: manifest)
@@ -444,8 +541,8 @@ final class BaseSetup: ObservableObject {
 
     private static func isRetryableBackgroundDownloadError(_ error: Error) -> Bool {
         switch error {
-        case ComponentDownloader.Failure.sourcesExhausted:
-            return true
+        case let failure as ComponentDownloader.Failure:
+            return failure.isTransientNetworkFailure
         case is URLError:
             return true
         default:
@@ -543,19 +640,20 @@ final class BaseSetup: ObservableObject {
     }
 
     func stop() {
+        stopped = true
         cancelling = true
         work?.cancel()
         _ = cancelBackgroundTask()
     }
 
     func waitUntilStopped() async {
-        while let task = work ?? backgroundTask {
+        while let task = work ?? backgroundTask ?? idleGraceTask {
             await task.value
         }
     }
 
     func discardResume() {
-        guard work == nil else { return }
+        guard !hasActiveWork else { return }
         do {
             try store.ensureLayout()
             try ComponentDownloader.discardPartials(in: store.paths)

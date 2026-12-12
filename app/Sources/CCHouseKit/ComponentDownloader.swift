@@ -6,8 +6,31 @@ import os
 
 struct ComponentDownloader: ComponentDownloaderProtocol {
     struct SourceFailure: Equatable, Sendable {
+        enum Category: Equatable, Sendable {
+            case transientNetwork
+            case checksumMismatch
+            case permanentHTTP
+            case protocolOrSecurity
+        }
+
         let host: String
         let statusOrReason: String
+        let category: Category
+
+        init(host: String, statusOrReason: String, category: Category? = nil) {
+            self.host = host
+            self.statusOrReason = statusOrReason
+            self.category = category ?? Self.inferCategory(from: statusOrReason)
+        }
+
+        private static func inferCategory(from reason: String) -> Category {
+            if reason == "SHA-256 校验失败" || reason == "文件大小不符" { return .checksumMismatch }
+            if reason == "重定向未通过安全检查" || reason == "响应无效" || reason == "Content-Range 无效" { return .protocolOrSecurity }
+            if reason.hasPrefix("HTTP "), let code = Int(reason.dropFirst(5)) {
+                return (code == 408 || code == 429 || (500...599).contains(code)) ? .transientNetwork : .permanentHTTP
+            }
+            return .transientNetwork
+        }
     }
 
     enum Failure: LocalizedError, Equatable {
@@ -16,6 +39,13 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         case invalidCacheEntry
         case invalidPackagesIndex
         case sourcesExhausted([SourceFailure])
+
+        /// True only when at least one source failed due to a transient transport or server issue
+        /// (never when every mirror returned bad checksums, permanent HTTP errors, or invalid redirects).
+        var isTransientNetworkFailure: Bool {
+            guard case .sourcesExhausted(let failures) = self, !failures.isEmpty else { return false }
+            return failures.contains { $0.category == .transientNetwork }
+        }
 
         var errorDescription: String? {
             switch self {
@@ -803,16 +833,32 @@ private final class ComponentTransfer: NSObject, URLSessionDataDelegate, @unchec
 
         func diagnostic(for source: URL) -> ComponentDownloader.SourceFailure {
             let reason: String
+            let category: ComponentDownloader.SourceFailure.Category
             switch self {
-            case .http(let status, _): reason = "HTTP \(status)"
-            case .redirect: reason = "重定向未通过安全检查"
-            case .response: reason = "响应无效"
-            case .range: reason = "Content-Range 无效"
-            case .length: reason = "文件大小不符"
-            case .checksum: reason = "SHA-256 校验失败"
-            case .transport(let code): reason = "网络连接失败（\(code)）"
+            case .http(let status, _):
+                reason = "HTTP \(status)"
+                category = (status == 408 || status == 429 || (500...599).contains(status))
+                    ? .transientNetwork : .permanentHTTP
+            case .redirect:
+                reason = "重定向未通过安全检查"
+                category = .protocolOrSecurity
+            case .response:
+                reason = "响应无效"
+                category = .protocolOrSecurity
+            case .range:
+                reason = "Content-Range 无效"
+                category = .protocolOrSecurity
+            case .length:
+                reason = "文件大小不符"
+                category = .checksumMismatch
+            case .checksum:
+                reason = "SHA-256 校验失败"
+                category = .checksumMismatch
+            case .transport(let code):
+                reason = "网络连接失败（\(code)）"
+                category = .transientNetwork
             }
-            return .init(host: source.host?.lowercased() ?? "未知主机", statusOrReason: reason)
+            return .init(host: source.host?.lowercased() ?? "未知主机", statusOrReason: reason, category: category)
         }
     }
 

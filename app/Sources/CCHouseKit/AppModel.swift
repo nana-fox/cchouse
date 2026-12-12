@@ -231,10 +231,21 @@ final class AppModel: ObservableObject {
         runtimes.forEach(wire)
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
-        let resolvedInputs = baseSetupInputs ?? (try? BaseSetup.Inputs.bundled(in: store.paths, bundle: runtimeBundle))
+        let resolvedInputs = baseSetupInputs ?? (try? BaseSetup.Inputs.bundled(
+            in: store.paths, bundle: runtimeBundle,
+            beforeVMStart: { [weak self] in
+                let shouldYield = await MainActor.run { [weak self] () -> Bool in
+                    guard let self else { return true }
+                    // Foreground first-time setup runs without idle restriction; background provisioning must yield if busy.
+                    return self.baseSetup?.backgroundPhase == .provisioning && !self.canProvisionBaseInBackground
+                }
+                if shouldYield { throw CancellationError() }
+            }
+        ))
         baseSetup = BaseSetup(
             store: store, claudeCache: claudeCache, inputs: resolvedInputs,
             canProvisionNow: { [weak self] in self?.canProvisionBaseInBackground == true },
+            idleGraceDelay: baseSetupInputs == nil ? BaseSetup.defaultIdleGraceDelay : .zero,
             onBackgroundFinished: { [weak self] ok in self?.setupFinished(ok, background: true) },
             onFinished: { [weak self] ok in self?.setupFinished(ok, background: false) }
         )
@@ -466,6 +477,8 @@ final class AppModel: ObservableObject {
     private func wire(_ rt: AccountRuntime) {
         rt.setColorScheme(guestColorScheme)
         rt.preparationBlocksStart = { [weak self] in self?.baseBlocksAccountActions == true }
+        rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
+        rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("账号设置已变化，请重新绑定代理，或将此账号关机后再启动。", duration: 6)
@@ -607,13 +620,13 @@ final class AppModel: ObservableObject {
     }
 
     func prepareRuntimeOnFirstWindow() {
-        guard !didCheckRuntimeAtFirstWindow else { return }
+        guard !isQuitting, !didCheckRuntimeAtFirstWindow else { return }
         didCheckRuntimeAtFirstWindow = true
         let spec = SetupScreenSpec.derive(.init(surface: .page, needsSetup: showsSetupPage,
                                                paused: baseSetup.downloadPaused))
         if spec.autoStart && runtimes.isEmpty {
             startRuntimePreparation()
-        } else if baseAvailable && baseUpdateAvailable {
+        } else if baseAvailable, RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: baseSetup.manifest) {
             baseSetup.startBackgroundIfNeeded()
         }
     }
