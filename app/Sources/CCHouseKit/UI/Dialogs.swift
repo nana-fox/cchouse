@@ -65,19 +65,19 @@ struct DialogsModifier: ViewModifier {
             case .folderWarning(_, _, let w, _): Text(w.message)
             case .error(let m), .recoveryError(let m): Text(m)
             case .desktopOpen(let prompt):
-                if prompt.kind == .firstInstall { Text(DesktopAppUX.permissionNote) }
+                Text(prompt.message)
             }
         }
     }
 
     private func dismiss() { model.dialog = nil }
 
-    /// One sentence per alert. Keep the scope of data loss explicit.
+    /// Keep the scope of data loss explicit.
     static let activeTerminalMessage = "有活动终端，此操作会结束正在运行的任务。"
     static func confirmationTitle(_ action: String, _ object: String) -> String { "\(action)「\(object)」？" }
-    static let resetMessage = "将清空账号内文件与登录，代理与项目文件夹保留。"
+    static let resetMessage = "将清空账号内文件和登录状态，保留代理和项目文件夹授权。" + DesktopAppUX.backupExclusions
     static let resetBackupAction = "先导出备份…"
-    static let deleteMessage = "不可恢复。Mac 上的文件不受影响。"
+    static let deleteMessage = "此账号及其中的文件将永久删除，不可恢复。Mac 上已授权的项目文件夹会保留。" + DesktopAppUX.backupExclusions
     /// Generic error alert: the message names the operation (e.g. 「重启失败：…」).
     static let errorTitle = "操作失败"
 

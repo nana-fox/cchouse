@@ -62,7 +62,7 @@
       "red" : false,
       "row" : 4,
       "state" : "not_allowed",
-      "text" : "本机网络不可用",
+      "text" : "此服务需要独立代理",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -152,7 +152,7 @@
       "red" : false,
       "row" : 10,
       "state" : "restart_required",
-      "text" : "重启后可用",
+      "text" : "重启此账号后可用",
       "toggleEnabled" : true,
       "toggleOn" : true
     }
@@ -191,14 +191,14 @@
     "content" : "rows",
     "id" : "13-unsupported",
     "spec" : {
-      "help" : "重启或重置账号环境后再试",
+      "help" : "在「偏好设置」中检查运行环境更新。",
       "menu" : [
 
       ],
       "red" : false,
       "row" : 13,
       "state" : "unsupported",
-      "text" : "此账号环境暂不支持",
+      "text" : "请更新运行环境后新建账号",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -564,7 +564,7 @@
     "id" : "live-host-direct",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "本机网络不可用",
+        "disabledReason" : "此服务需要独立代理",
         "isOn" : false
       },
       "menu" : [
@@ -573,7 +573,7 @@
       "red" : false,
       "row" : 4,
       "state" : "not_allowed",
-      "text" : "本机网络不可用",
+      "text" : "此服务需要独立代理",
       "toggleEnabled" : false,
       "toggleOn" : false
     }

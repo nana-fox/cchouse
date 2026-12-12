@@ -23,7 +23,7 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享代理",
+        "getNodeLinkTitle" : "了解独享代理",
         "modeDescription" : "只通过你的代理上网，代理断开就暂停联网。",
         "showModePicker" : true,
         "title" : "新建账号"
@@ -267,10 +267,10 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享代理",
+        "getNodeLinkTitle" : "了解独享代理",
         "showModePicker" : false,
         "title" : "更换代理",
-        "warning" : "更换地区可能触发风控"
+        "warning" : "切换地区后，可能需要重新验证登录"
       },
       "willRestart" : false
     },
@@ -285,7 +285,7 @@
         "checkTitle" : "检测",
         "showModePicker" : false,
         "title" : "更换代理",
-        "warning" : "更换地区可能触发风控"
+        "warning" : "切换地区后，可能需要重新验证登录"
       },
       "willRestart" : false
     },
@@ -301,7 +301,7 @@
         "duplicateNote" : "与「已有账号」IP 相同",
         "showModePicker" : false,
         "title" : "更换代理",
-        "warning" : "更换地区可能触发风控"
+        "warning" : "切换地区后，可能需要重新验证登录"
       },
       "willRestart" : false
     },
@@ -372,7 +372,7 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享代理",
+        "getNodeLinkTitle" : "了解独享代理",
         "showModePicker" : false,
         "title" : "绑定代理",
         "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
@@ -512,7 +512,7 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享代理",
+        "getNodeLinkTitle" : "了解独享代理",
         "showModePicker" : false,
         "title" : "绑定代理",
         "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
@@ -619,7 +619,7 @@
       "phase" : "edit",
       "spec" : {
         "checkTitle" : "检测",
-        "getNodeLinkTitle" : "获取独享代理",
+        "getNodeLinkTitle" : "了解独享代理",
         "showModePicker" : false,
         "title" : "绑定代理",
         "warning" : "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"

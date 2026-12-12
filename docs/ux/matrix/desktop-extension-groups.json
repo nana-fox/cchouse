@@ -120,6 +120,26 @@
     "application" : [
 
     ],
+    "applicationRetry" : true,
+    "applicationStatus" : "无法连接",
+    "applicationStatusIsError" : true,
+    "applicationVisible" : true,
+    "id" : "apps-failed-service-ready",
+    "service" : [
+      {
+        "action" : "安装",
+        "actionEnabled" : true,
+        "detail" : "版本 0.1.0",
+        "id" : "hello-http",
+        "name" : "Hello HTTP"
+      }
+    ],
+    "serviceRetry" : false
+  },
+  {
+    "application" : [
+
+    ],
     "applicationRetry" : false,
     "applicationStatusIsError" : false,
     "applicationVisible" : false,
@@ -139,9 +159,10 @@
     "application" : [
 
     ],
-    "applicationRetry" : false,
-    "applicationStatusIsError" : false,
-    "applicationVisible" : false,
+    "applicationRetry" : true,
+    "applicationStatus" : "无法连接",
+    "applicationStatusIsError" : true,
+    "applicationVisible" : true,
     "id" : "apps-failed-none-installed",
     "service" : [
 

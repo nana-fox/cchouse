@@ -14,6 +14,8 @@ final class DesktopAppCatalog: ObservableObject {
     private(set) var lastVerifiedRevocations: [DesktopRevocation] = []
     let artifacts: DesktopArtifactStore
     private var acceptedOnline: (ContinuousClock.Instant, Date)?
+    // Removal fixtures can wait for startup maintenance to release the nonblocking catalog lock.
+    private(set) var startupSweep: Task<Void, Never>?
     private var refreshTask: Task<DesktopAppIndex, Error>?
     private var accounts = NSHashTable<AccountRuntime>.weakObjects()
 
@@ -21,7 +23,7 @@ final class DesktopAppCatalog: ObservableObject {
         let artifacts = DesktopArtifactStore(paths: paths)
         self.artifacts = artifacts
         reload()
-        Task.detached(priority: .utility) { try? artifacts.sweepOrphans() }
+        startupSweep = Task.detached(priority: .utility) { try? artifacts.sweepOrphans() }
     }
 
     func attach(_ runtime: AccountRuntime) {

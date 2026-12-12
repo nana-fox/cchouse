@@ -31,7 +31,7 @@ struct ExportBackupSheet: View {
     }
 
     /// The form's standing note (docs/ux/README.md §8).
-    static let browserPauseNote = "导出期间内置浏览器会短时暂停。"
+    static let exportNote = "导出期间内置浏览器会短时暂停。" + DesktopAppUX.backupExclusions
 
     private var hasExportableSecret: Bool {
         ExportSheetSpec.includesNodeSecret(mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt))
@@ -101,7 +101,7 @@ struct ExportBackupSheet: View {
                 .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
-            NoteBox(tone: .neutral, text: Self.browserPauseNote)
+            NoteBox(tone: .neutral, text: Self.exportNote)
 
             if let nodeNote = spec.nodeNote {
                 NoteBox(tone: .neutral, text: nodeNote)
@@ -228,9 +228,16 @@ struct ExportBackupSheet: View {
                 phase = .form
                 model.showToast("已取消导出")
             } catch {
-                phase = .failed("\(error)")
+                phase = .failed(Self.exportError(error))
             }
         }
+    }
+
+    static func exportError(_ error: Error) -> String {
+        if case .guestFailed("账号环境未返回有效的浏览器暂停令牌") = error as? AccountBackupCoordinator.BackupError {
+            return "未能确认浏览器已暂停，请重试导出。"
+        }
+        return String(describing: error)
     }
 
     private func cancelExport() {

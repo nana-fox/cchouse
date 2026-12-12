@@ -60,10 +60,10 @@ struct DesktopAppRowSpec: Equatable, Codable {
                        f.environment == nil && f.waiting == nil ? .chooseUpdate : .disabled)
         }
         if let operation = f.operation { return row(operation) }
-        if f.restartRequired { return row("重启后可用") }
-        if f.memoryRequired { return row("标准档可用（6 GiB）") }
+        if f.restartRequired { return row("重启此账号后可用") }
+        if f.memoryRequired { return row("需标准账号（6 GB）") }
         if let network = f.network { return row(network) }
-        if let environment = f.environment { return row(environment, help: "可尝试重启。旧环境可先备份再重置。") }
+        if let environment = f.environment { return row(environment, help: environment == DesktopAppUX.legacy ? nil : "请重启此账号后再试。") }
         if let waiting = f.waiting { return row(waiting) }
         if case .space(let bytes) = f.failure {
             let amount = String(format: "%.1f GB", locale: Locale(identifier: "en_US_POSIX"), ceil(Double(bytes) / 100_000_000) / 10)
@@ -79,7 +79,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             return row(f.update ? "\(status) · 有可用更新" : status, .current)
         }
         if f.update { return row("有可用更新", .chooseUpdate) }
-        if f.stopped { return row("环境已关机", f.installed ? .current : .firstInstall) }
+        if f.stopped { return row("账号已关机", f.installed ? .current : .firstInstall) }
         if f.installed { return row("未运行", .current) }
         return row(f.reinstall ? "首次打开时重新装入" : "首次打开时装入账号", .firstInstall)
     }
@@ -87,6 +87,9 @@ struct DesktopAppRowSpec: Equatable, Codable {
 
 enum DesktopAppUX {
     static let name = "Claude Desktop"
+    static let legacy = "请更新运行环境后新建账号"
+    static let unsupported = "当前版本或运行环境不支持此应用"
+    static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和账号内的其他文件，请先另存。"
     static let downloadNote = "下载到本机，首次打开时装入账号。"
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
     static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
@@ -94,15 +97,16 @@ enum DesktopAppUX {
     static func exportRefusal(runningVM: Bool, installed: Bool, active: Bool, canExit: Bool, hasControl: Bool,
                               stopUnverified: Bool) -> String? {
         guard runningVM else { return nil }
-        if stopUnverified || (installed && !hasControl) || (active && !canExit) { return "关机后导出备份" }
-        if active { return "请先退出应用，再导出备份。" }
+        if stopUnverified || (installed && !hasControl) || (active && !canExit) { return "无法确认桌面应用已退出，请先将此账号关机再导出。" }
+        if active { return "请先退出桌面应用，再导出备份。" }
         return nil
     }
 
     static func listingError(_ error: Error) -> String {
-        switch error as? DesktopAppError {
+        if error is DesktopArtifactStore.DownloadTimeout { return "读取应用列表超时" }
+        return switch error as? DesktopAppError {
         case .invalidDocument, .invalidSignature: "签名无效"
-        case .expired: "列表已过期"
+        case .expired: "应用列表已过期"
         case .rollback: "列表版本回退"
         case .corruptState: "应用列表状态损坏"
         default: "无法连接"
@@ -110,14 +114,15 @@ enum DesktopAppUX {
     }
 
     static func actionError(_ error: Error) -> String {
+        if error is DesktopArtifactStore.DownloadTimeout { return "下载超时，请重试" }
         if error is URLError { return "网络传输失败，请检查网络后重试" }
         if error as? PluginStoreError == .invalidDownload { return "下载响应异常，请重试" }
         if error is DesktopArtifactStore.InsufficientSpace { return "空间不足" }
         if let code = error as? DesktopGuest.Code {
             switch code {
-            case .needsRestart: return "重启后可用"
+            case .needsRestart: return "重启此账号后可用"
             case .insufficientSpace: return "空间不足"
-            case .keyringUnavailable: return "钥匙环不可用"
+            case .keyringUnavailable: return "登录钥匙环不可用，请重启此账号"
             case .stopUnverified: return "无法确认已退出"
             case .busy: return "账号操作进行中"
             default: return "应用暂不可用"
