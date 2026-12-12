@@ -447,32 +447,39 @@ final class UXMatrixTests: XCTestCase {
     private var restoreRows: [RestoreRow] {
         let inspected = BackupUXFixture.inspected()
         let preview = RestoreSheetSpec.derive(phase: .preview(inspected))
+        let receivedBytes: UInt64 = 42 << 20
+        let totalBytes: UInt64 = 118 << 20
         let probes: [(String, RestoreFlow.ProbeState)] = [
             ("preview-checking", .checking), ("preview-ok", .passed(BackupUXFixture.probe)),
             ("preview-failed", .failed("检测失败：代理用户名或密码错误")),
         ]
-        return [
-            .init(id: "pick-file", spec: .derive(phase: .pickFile)),
-            .init(id: "verifying-link", spec: .derive(phase: .verifyingLink)),
-            .init(id: "downloading", spec: .derive(phase: .downloading(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576))),
-            .init(id: "download-interrupted", spec: .derive(phase: .downloadInterrupted(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576))),
-            .init(id: "inspecting", spec: .derive(phase: .inspecting(.init(stage: .decrypting(completedBytes: 10, totalBytes: 20))))),
-            .init(id: "preview-no-secret", spec: preview),
-        ] + probes.map { id, state in
-            .init(id: id, spec: preview, nodeLine: state.nodeLine(endpoint: inspected.endpointPreview),
-                  failedNodeNote: state.failed ? RestoreSheetSpec.failedNodeNote : nil)
-        } + [
-            .init(id: "preview-duplicate", spec: preview,
-                  nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
-                  duplicateNote: NodeSheetSpec.duplicateNote("已有账号")),
-            .init(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
-            .init(id: "failed-inspect", spec: .derive(phase: .failed("密码错误或备份文件已损坏", nil))),
-            .init(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
-            .init(id: "failed-after-create", spec: .derive(phase: .createdIncomplete(BackupUXFixture.id, "恢复未完成"))),
-            .init(id: "done-pending", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true), pendingNode: true)),
-            .init(id: "done-browser", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true))),
-            .init(id: "done-claude-only", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false))),
+        var rows: [RestoreRow] = [
+            RestoreRow(id: "pick-file", spec: .derive(phase: .pickFile)),
+            RestoreRow(id: "verifying-link", spec: .derive(phase: .verifyingLink)),
+            RestoreRow(id: "downloading", spec: .derive(phase: .downloading(receivedBytes: receivedBytes, totalBytes: totalBytes))),
+            RestoreRow(id: "download-interrupted", spec: .derive(phase: .downloadInterrupted(receivedBytes: receivedBytes, totalBytes: totalBytes))),
+            RestoreRow(id: "inspecting", spec: .derive(phase: .inspecting(.init(stage: .decrypting(completedBytes: 10, totalBytes: 20))))),
+            RestoreRow(id: "preview-no-secret", spec: preview),
         ]
+        let probeRows: [RestoreRow] = probes.map { id, state in
+            RestoreRow(id: id, spec: preview, nodeLine: state.nodeLine(endpoint: inspected.endpointPreview),
+                       failedNodeNote: state.failed ? RestoreSheetSpec.failedNodeNote : nil)
+        }
+        rows.append(contentsOf: probeRows)
+        let trailingRows: [RestoreRow] = [
+            RestoreRow(id: "preview-duplicate", spec: preview,
+                       nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
+                       duplicateNote: NodeSheetSpec.duplicateNote("已有账号")),
+            RestoreRow(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
+            RestoreRow(id: "failed-inspect", spec: .derive(phase: .failed("密码错误或备份文件已损坏", nil))),
+            RestoreRow(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
+            RestoreRow(id: "failed-after-create", spec: .derive(phase: .createdIncomplete(BackupUXFixture.id, "恢复未完成"))),
+            RestoreRow(id: "done-pending", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true), pendingNode: true)),
+            RestoreRow(id: "done-browser", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true))),
+            RestoreRow(id: "done-claude-only", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false))),
+        ]
+        rows.append(contentsOf: trailingRows)
+        return rows
     }
 
     func testRestoreMatrix() throws {
@@ -490,22 +497,27 @@ final class UXMatrixTests: XCTestCase {
             let needsBinding: Bool
             let spec: ExportSheetSpec
         }
+        let uploadedBytes: UInt64 = 42 << 20
+        let totalBytes: UInt64 = 118 << 20
         let sampleReceipt = BackupLinkReceipt(
             linkID: "AbCdEfGhIjKlMnOpQrStUv",
             url: "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv",
             revokeToken: "rev_sample",
-            size: 118 * 1_048_576,
+            size: totalBytes,
             expiresAt: Date(timeIntervalSince1970: 1_797_676_200)
         )
-        let states: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
+        var states: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
             ("form", .form, nil, false), ("busy", .form, "正在重置", false), ("stopping", .form, nil, true),
             ("working", .working(.init(stage: .preparingVM)), nil, false),
-            ("uploading-link", .working(.init(stage: .uploading(completedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576)), isLink: true), nil, false),
+            ("uploading-link", .working(.init(stage: .uploading(completedBytes: uploadedBytes, totalBytes: totalBytes)), isLink: true), nil, false),
+        ]
+        let terminalStates: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
             ("failed", .failed("导出失败"), nil, false),
             ("done", .done(URL(fileURLWithPath: "/tmp/example.cchbackup")), nil, false),
             ("link-created", .linkCreated(sampleReceipt, randomPassword: nil), nil, false),
             ("link-revoked", .linkCreated(sampleReceipt, randomPassword: nil, revokeNotice: "链接已撤销。", isRevoked: true), nil, false),
         ]
+        states.append(contentsOf: terminalStates)
         let networks: [(String, NetworkMode, Bool)] = [
             ("fixedNode", .fixedNode, false), ("pendingFixedNode", .fixedNode, true),
             ("hostDirect", .hostDirect, false), ("offline", .offline, false),
