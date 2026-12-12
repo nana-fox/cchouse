@@ -148,6 +148,10 @@ public struct AccountConfig: Codable, Equatable, Sendable {
     public var baseDiskSHA256: String?
     /// Signed runtime disk identity recorded when a new account disk is cloned.
     public var baseDiskID: String?
+    /// Set only after an offline upgrade has verified the existing disk.
+    public var effectiveBaseDiskID: String?
+    public var desktopDiskID: String? { effectiveBaseDiskID ?? baseDiskID }
+
     /// Assigned by the account store. Old configs start at generation zero.
     public var generation: UInt64 = 0
 
@@ -177,6 +181,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         case samePath = "same_path"
         case createdAt = "created_at", machineIdB64 = "machine_id_b64"
         case baseVersion = "base_version", baseDiskSHA256 = "base_disk_sha256", baseDiskID = "base_disk_id", generation
+        case effectiveBaseDiskID = "effective_base_disk_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -203,6 +208,10 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         baseVersion = try? c.decodeIfPresent(String.self, forKey: .baseVersion)
         baseDiskSHA256 = try? c.decodeIfPresent(String.self, forKey: .baseDiskSHA256)
         baseDiskID = try? c.decodeIfPresent(String.self, forKey: .baseDiskID)
+        effectiveBaseDiskID = try c.decodeIfPresent(String.self, forKey: .effectiveBaseDiskID)
+        if let effectiveBaseDiskID, !PluginRules.validDigest(effectiveBaseDiskID) {
+            throw DecodingError.dataCorruptedError(forKey: .effectiveBaseDiskID, in: c, debugDescription: "Invalid disk ID")
+        }
         generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
         let root = shareRoot
         sharedFolders = sharedFolders.map { $0.rooted(at: root) }
@@ -228,6 +237,7 @@ public struct AccountConfig: Codable, Equatable, Sendable {
         try c.encodeIfPresent(baseVersion, forKey: .baseVersion)
         try c.encodeIfPresent(baseDiskSHA256, forKey: .baseDiskSHA256)
         try c.encodeIfPresent(baseDiskID, forKey: .baseDiskID)
+        try c.encodeIfPresent(effectiveBaseDiskID, forKey: .effectiveBaseDiskID)
         if generation != 0 { try c.encode(generation, forKey: .generation) }
     }
 

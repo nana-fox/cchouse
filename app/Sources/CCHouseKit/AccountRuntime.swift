@@ -563,6 +563,70 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    var upgradeManifest: () -> RuntimeManifest? = { nil }
+    private var upgradeTask: Task<Void, Never>?
+    private var attemptedUpgrade: String?
+
+    /// Start only after the current template is committed and the delta is cached.
+    /// A failed attempt never loops on a user-modified disk or falls back to EFI
+    /// for maintenance. The next ordinary start can use the restored account.
+    private func beginUpgradeIfReady(displayPixels: CGSize?, bootLabel: String?,
+                                     completion: ((Result<Void, Error>) -> Void)?) -> Bool {
+        guard let manifest = upgradeManifest(), attemptedUpgrade != manifest.diskID,
+              config.needsSystemUpgrade(to: manifest.diskID), !restorePending,
+              (try? DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)?.pending == nil) == true else { return false }
+        let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
+        guard upgrade.ready(), let owner = beginOperation(.desktopApps) else { return false }
+        attemptedUpgrade = manifest.diskID
+        bootText = "正在启动…"
+        vmState = .starting
+        let task = Task { [self] in
+            var failure: Error?
+            do {
+                try Task.checkCancellation()
+                try upgrade.checkSpace()
+                let directory = try store.beginUpgrade(owner, target: manifest.diskID)
+                let boot = try await upgrade.stage(in: directory)
+                try Task.checkCancellation()
+                try upgrade.checkSpace()
+                try await startDesktopMaintenance(owner: owner, upgrade: boot)
+                try Task.checkCancellation()
+                guard operation == owner else { throw CancellationError() }
+                try store.commitUpgrade(owner, target: manifest.diskID)
+            } catch AccountUpgrade.Outcome.modified {
+                // An unknown default is a skip, never a successful upgrade.
+            } catch {
+                failure = error
+            }
+            // runOffline awaits terminal VZ state even on timeout/cancellation.
+            // During quit the store is sealed; launch recovery owns the journal.
+            if operation == owner {
+                do {
+                    if let settled = try store.recoverAccount(id, owner: owner) { config = settled }
+                } catch { failure = error }
+            }
+            upgradeTask = nil
+            vmState = .stopped
+            bootText = nil
+            finishOperation(owner)
+            if Task.isCancelled || admissionClosed {
+                completion?(.failure(CancellationError()))
+            } else if store.transactionPending(id) {
+                let error = AccountStore.StoreError.transactionPending(id)
+                lastError = error.description
+                completion?(.failure(error))
+            } else if let failure {
+                lastError = "此账号无法自动更新，已保留原环境。请重新启动账号。"
+                completion?(.failure(failure))
+            } else {
+                start(displayPixels: displayPixels, bootText: bootLabel, completion: completion)
+            }
+        }
+        upgradeTask = task
+        registerOperationCancel { task.cancel() }
+        return true
+    }
+
     var preparationBlocksStart: () -> Bool = { false }
     /// Returns true when background base provisioning must yield and release its VM before
     /// this account boots. Wired by `AppModel`.
@@ -656,6 +720,8 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         lastError = nil
         do {
             config = try store.load(id)
+            if owner == nil, bootNetworkOverride == nil, !desktopMaintenance,
+               beginUpgradeIfReady(displayPixels: displayPixels, bootLabel: bootLabel, completion: completion) { return }
             let guestBinDir = try GuestBinStore.bundled(in: paths)?.prepareGuestBin()
             let mode = bootNetworkOverride ?? config.network
             var secret: ProxySecret?
@@ -680,7 +746,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             let media = try? DesktopDiskIdentity(disk: paths.disk(id))
             var registration = try? DesktopAppRegistration.read(in: directory, root: paths.root)
             var desktopPermit: OperationPermit?
-            if !desktopMaintenance, bootNetworkOverride == nil, config.baseDiskID.map(PluginRules.validDigest) == true,
+            if !desktopMaintenance, bootNetworkOverride == nil, config.desktopDiskID.map(PluginRules.validDigest) == true,
                VMFactory.attachesDesktop(config: config, mode: mode), let media,
                (try? DesktopArtifactStore.prepareShare(in: paths)) != nil {
                 desktopPermit = owner ?? store.reserve(.desktopApps, for: id)
@@ -751,6 +817,13 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     func stop(force: Bool = false, immediate: Bool = false, owner: OperationPermit? = nil,
               completion: (() -> Void)? = nil) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
+        if let upgradeTask {
+            guard force || owner == operation else { return false }
+            upgradeTask.cancel()
+            vmState = .stopping
+            if let completion { Task { await upgradeTask.value; completion() } }
+            return true
+        }
         if force {
             plugins.networkChanged(generation: nil)
             cancelActiveOperation()
@@ -852,7 +925,21 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         vmView?.setGuestMachine(nil)
     }
 
-    func startDesktopMaintenance(owner: OperationPermit) async throws {
+    func startDesktopMaintenance(owner: OperationPermit, upgrade: AccountUpgrade.Boot? = nil) async throws {
+        if let upgrade {
+            guard owner == operation, !admissionClosed, vm == nil, vmState == .starting else { throw CancellationError() }
+            let source = try store.upgradeConfig(owner)
+            let built = try VMFactory.make(.init(config: source, paths: paths, network: .offline,
+                                                 displayPixels: CGSize(width: 1280, height: 800),
+                                                 consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
+                                                 guestBinDir: upgrade.bin, desktopMaintenance: true, upgrade: upgrade))
+            let result = try await ProvisioningVM().runOffline(built.config, pipe: upgrade.pipe) { _ in }
+            if result.didShutDownCleanly, result.scriptExitCode == 78, !result.sawCompletionMarker {
+                throw AccountUpgrade.Outcome.modified
+            }
+            guard result.succeeded else { throw ProvisioningError.invalidComponents }
+            return
+        }
         try requireStopped(owner)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             start(bootText: "正在离线卸载桌面应用…", owner: owner, bootNetworkOverride: .offline,

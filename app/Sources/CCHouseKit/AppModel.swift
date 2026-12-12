@@ -476,6 +476,11 @@ final class AppModel: ObservableObject {
 
     private func wire(_ rt: AccountRuntime) {
         rt.setColorScheme(guestColorScheme)
+        rt.upgradeManifest = { [weak self] in
+            guard let self, let manifest = self.baseSetup?.manifest,
+                  self.baseInfo?.diskID == manifest.diskID else { return nil }
+            return manifest
+        }
         rt.preparationBlocksStart = { [weak self] in self?.baseBlocksAccountActions == true }
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() }
@@ -854,7 +859,7 @@ final class AppModel: ObservableObject {
 
     private func desktopSelection(for rt: AccountRuntime) -> DesktopArtifactStore.Selection? {
         let catalog = store.desktopCatalog
-        guard let index = catalog.index, Date() < index.expires, let disk = rt.config.baseDiskID,
+        guard let index = catalog.index, Date() < index.expires, let disk = rt.config.desktopDiskID,
               let selection = try? catalog.artifacts.selection(index: index, baseDiskID: disk, hostVersion: ExtensionsCatalog.appVersion),
               catalog.revocations?.contains(where: { $0.matches(id: selection.app.id, version: selection.app.version) }) == false
         else { return nil }

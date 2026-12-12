@@ -97,6 +97,13 @@ final class ProvisioningVM: NSObject, VZVirtualMachineDelegate {
         let cfg = try Self.configuration(disk: disk, seed: seed, repository: repository,
                                          bootFiles: bootFiles, output: pipe.fileHandleForWriting)
         try Self.assertOfflineIsolation(cfg)
+        return try await runOffline(cfg, pipe: pipe, onStep: onStep)
+    }
+
+    /// Caller validates the device set (seed + repository or single account disk).
+    func runOffline(_ cfg: VZVirtualMachineConfiguration, pipe: Pipe,
+                    onStep: @escaping @Sendable (String) -> Void) async throws -> ProvisioningResult {
+        try Task.checkCancellation()
         try cfg.validate()
         let vm = VZVirtualMachine(configuration: cfg)
         vm.delegate = self

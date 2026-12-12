@@ -384,7 +384,8 @@ final class AccountStore {
             }
             if current.network != .fixedNode, config.network == .fixedNode { throw StoreError.bindingRequired }
             guard current.generation == config.generation else { throw StoreError.staleConfig(id) }
-            guard current.baseDiskID == config.baseDiskID else { throw StoreError.staleConfig(id) }
+            guard current.baseDiskID == config.baseDiskID,
+                  current.effectiveBaseDiskID == config.effectiveBaseDiskID else { throw StoreError.staleConfig(id) }
             if try current.encoded() == config.encoded() { return current }
             next = try nextGeneration(config)
         }
@@ -1001,6 +1002,7 @@ final class AccountStore {
         target.baseVersion = base.version
         target.baseDiskSHA256 = base.disk.sha256
         target.baseDiskID = base.diskID
+        target.effectiveBaseDiskID = nil
         target.sharedFolders = target.sharedFolders.map { $0.rooted(at: target.shareRoot) }
         return target
     }
@@ -1380,7 +1382,8 @@ final class AccountStore {
         case .reset: return try settleReset(record)
         case .create: return try settleCreate(record)
         case .delete: return try settleDelete(record)
-        case .restart, .exportBackup, .restore, .configurePlugin, .desktopApps: throw StoreError.transactionPending(record.account)
+        case .desktopApps: return try settleUpgrade(record)
+        case .restart, .exportBackup, .restore, .configurePlugin: throw StoreError.transactionPending(record.account)
         }
     }
 
@@ -1631,5 +1634,120 @@ final class AccountStore {
                 }
             }
         }
+    }
+}
+
+// MARK: Offline system upgrade
+
+extension AccountConfig {
+    func needsSystemUpgrade(to target: String) -> Bool {
+        // The first supported release recorded a source digest, but no disk ID.
+        baseVersion == "13.20261204.1" && baseDiskSHA256.map(PluginRules.validDigest) == true
+            && effectiveBaseDiskID == nil && PluginRules.validDigest(target)
+    }
+}
+
+extension AccountStore {
+    /// The same exclusive permit covers the backup, maintenance boot and settlement.
+    /// Nothing may boot the writable disk until the prepared journal is durable.
+    @discardableResult
+    func beginUpgrade(_ permit: AccountTxn.Permit, target: String) throws -> URL {
+        try accountLock.withLock {
+            let id = permit.account
+            let before = try load(id)
+            guard before.needsSystemUpgrade(to: target), !isRestorePending(id),
+                  !before.machineIdB64.isEmpty else { throw StoreError.staleConfig(id) }
+            let disk = try DesktopDiskIdentity(disk: paths.disk(id))
+            let registration = try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)
+            guard registration?.pending == nil, registration == nil || registration?.disk == disk else {
+                throw DesktopAppError.busy
+            }
+            var after = try nextGeneration(before)
+            after.effectiveBaseDiskID = target
+            var record = try beginJournal(.desktopApps, id: id, owner: permit, before: before, target: after)
+            let directory = journalDirectory(record)
+            let backup = directory.appendingPathComponent("backup.raw")
+            try clonePrivate(paths.disk(id), to: backup)
+            record.upgrade = try .init(original: disk, backup: DesktopDiskIdentity(disk: backup), registration: registration)
+            try mark(.prepared, in: &record)
+            return directory
+        }
+    }
+
+    func upgradeConfig(_ permit: AccountTxn.Permit) throws -> AccountConfig {
+        try accountLock.withLock {
+            let id = permit.account
+            try requireOwner(id, permit, kind: .desktopApps)
+            let record = try journal(id)
+            guard record.id == permit.id, record.kind == .desktopApps, record.phase == .prepared,
+                  let media = record.upgrade, try readConfig(id) == snapshot(record.before, id: id),
+                  try DesktopDiskIdentity(disk: paths.disk(id)) == media.original,
+                  try DesktopDiskIdentity(disk: journalDirectory(record).appendingPathComponent("backup.raw")) == media.backup,
+                  try DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root) == media.registration
+            else { throw StoreError.transactionPending(id) }
+            return try snapshot(record.before, id: id)
+        }
+    }
+
+    /// Only after the guest verification marker AND a normal VZ shutdown. A crash
+    /// after this atomic write leaves cleanup only, even with phase still prepared.
+    func commitUpgrade(_ permit: AccountTxn.Permit, target: String) throws {
+        try accountLock.withLock {
+            try ensureLayout()
+            let before = try upgradeConfig(permit)
+            var after = try nextGeneration(before)
+            after.effectiveBaseDiskID = target
+            guard before.needsSystemUpgrade(to: target),
+                  try snapshot(journal(permit.account).target, id: permit.account) == after else {
+                throw StoreError.staleConfig(permit.account)
+            }
+            try writeSnapshot(after)
+        }
+    }
+
+    private func settleUpgrade(_ record: AccountTxn.Journal) throws -> AccountConfig {
+        let id = record.account, config = try readConfig(id)
+        let before = try snapshot(record.before, id: id), target = try snapshot(record.target, id: id)
+        var expected = try nextGeneration(before)
+        expected.effectiveBaseDiskID = target.effectiveBaseDiskID
+        guard let digest = target.effectiveBaseDiskID, before.needsSystemUpgrade(to: digest), target == expected,
+              config == before || config == target else { throw StoreError.staleConfig(id) }
+        if record.phase == .preparing, record.upgrade == nil, config == before {
+            // clonefile may have failed. Maintenance could not have started.
+            try retireTxn(record)
+            return config
+        }
+        guard record.phase == .prepared, let media = record.upgrade, media.original != media.backup,
+              media.registration == nil || media.registration?.disk == media.original else {
+            throw StoreError.transactionPending(id)
+        }
+        let disk = paths.disk(id), backup = journalDirectory(record).appendingPathComponent("backup.raw")
+        let live = try DesktopDiskIdentity(disk: disk), saved = try DesktopDiskIdentity(disk: backup)
+        let directory = paths.accountDir(id)
+        let registration = try DesktopAppRegistration.read(in: directory, root: paths.root)
+        let originalPair = live == media.original && saved == media.backup && registration == media.registration
+        if config == target {
+            guard originalPair else { throw StoreError.transactionPending(id) }
+        } else {
+            // Keep BOTH identities until the registration is durable. Replay can
+            // distinguish an already swapped pair even after a second interruption.
+            var rebound = media.registration
+            rebound?.disk = media.backup
+            if originalPair {
+                try requireWritesOpen()
+                guard renamex_np(disk.path, backup.path, UInt32(RENAME_SWAP)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                diskCheckpoint("upgrade.swapped")
+            }
+            guard try DesktopDiskIdentity(disk: disk) == media.backup,
+                  try DesktopDiskIdentity(disk: backup) == media.original,
+                  registration == media.registration || registration == rebound else {
+                throw StoreError.transactionPending(id)
+            }
+            if registration != rebound { try rebound?.write(in: directory, root: paths.root) }
+        }
+        try retireTxn(record)
+        return config
     }
 }

@@ -43,8 +43,8 @@ final class DesktopExtensionsCatalog: ObservableObject {
     }
 
     func apply(index: DesktopAppIndex, hostVersion: String) {
-        let diskIDs = [model.baseInfo?.diskID, model.selected?.config.baseDiskID]
-            + model.runtimes.map(\.config.baseDiskID)
+        let diskIDs = [model.baseInfo?.diskID, model.selected?.config.desktopDiskID]
+            + model.runtimes.map(\.config.desktopDiskID)
         var seen = Set<String>()
         let localDiskIDs = diskIDs.compactMap { $0 }.filter { seen.insert($0).inserted }
         selection = localDiskIDs.lazy.compactMap { id in

@@ -266,7 +266,7 @@ struct LocalProvisioner: LocalProvisionerProtocol {
         }
     }
 
-    private static func stage(_ source: URL, at destination: URL, size: UInt64? = nil,
+    static func stage(_ source: URL, at destination: URL, size: UInt64? = nil,
                               sha256: String, mode: mode_t = 0o600) throws {
         try copy(source, to: destination, mode: mode)
         guard try size == nil || ProvisioningMedia.fingerprint(destination).size == size,

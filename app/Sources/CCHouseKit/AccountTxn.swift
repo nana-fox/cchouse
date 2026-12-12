@@ -43,6 +43,12 @@ enum AccountTxn {
         }
     }
 
+    struct Upgrade: Codable {
+        let original: DesktopDiskIdentity
+        let backup: DesktopDiskIdentity
+        let registration: DesktopAppRegistration?
+    }
+
     struct Journal: Codable {
         var version = 1
         let account: AccountID
@@ -54,6 +60,7 @@ enum AccountTxn {
         let artifacts: Artifacts
         var rollbackGeneration: UInt64? = nil
         var settlement: Settlement? = nil
+        var upgrade: Upgrade? = nil
 
         struct Artifacts: Codable {
             let hadEFI: Bool?
@@ -68,7 +75,7 @@ enum AccountTxn {
 
         enum CodingKeys: String, CodingKey {
             case version, account = "account_id", id = "op_id", kind, phase, before, target, artifacts
-            case rollbackGeneration = "rollback_generation", settlement
+            case rollbackGeneration = "rollback_generation", settlement, upgrade
         }
     }
 }
