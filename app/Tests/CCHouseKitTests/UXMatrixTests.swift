@@ -453,6 +453,9 @@ final class UXMatrixTests: XCTestCase {
         ]
         return [
             .init(id: "pick-file", spec: .derive(phase: .pickFile)),
+            .init(id: "verifying-link", spec: .derive(phase: .verifyingLink)),
+            .init(id: "downloading", spec: .derive(phase: .downloading(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576))),
+            .init(id: "download-interrupted", spec: .derive(phase: .downloadInterrupted(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576))),
             .init(id: "inspecting", spec: .derive(phase: .inspecting(.init(stage: .decrypting(completedBytes: 10, totalBytes: 20))))),
             .init(id: "preview-no-secret", spec: preview),
         ] + probes.map { id, state in
@@ -487,11 +490,21 @@ final class UXMatrixTests: XCTestCase {
             let needsBinding: Bool
             let spec: ExportSheetSpec
         }
+        let sampleReceipt = BackupLinkReceipt(
+            linkID: "AbCdEfGhIjKlMnOpQrStUv",
+            url: "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv",
+            revokeToken: "rev_sample",
+            size: 118 * 1_048_576,
+            expiresAt: Date(timeIntervalSince1970: 1_797_676_200)
+        )
         let states: [(String, ExportBackupSheet.Phase, String?, Bool)] = [
             ("form", .form, nil, false), ("busy", .form, "正在重置", false), ("stopping", .form, nil, true),
             ("working", .working(.init(stage: .preparingVM)), nil, false),
+            ("uploading-link", .working(.init(stage: .uploading(completedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576)), isLink: true), nil, false),
             ("failed", .failed("导出失败"), nil, false),
             ("done", .done(URL(fileURLWithPath: "/tmp/example.cchbackup")), nil, false),
+            ("link-created", .linkCreated(sampleReceipt, randomPassword: nil), nil, false),
+            ("link-revoked", .linkCreated(sampleReceipt, randomPassword: nil, revokeNotice: "链接已撤销。", isRevoked: true), nil, false),
         ]
         let networks: [(String, NetworkMode, Bool)] = [
             ("fixedNode", .fixedNode, false), ("pendingFixedNode", .fixedNode, true),
@@ -514,8 +527,8 @@ final class UXMatrixTests: XCTestCase {
             }
         }
         try assertSheetMatrix("export", title: "导出备份", rows: rows,
-                              headers: ["状态", "主动作", "次动作", "取消", "禁用原因", "备份内容提示"]) {
-            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—",
+                              headers: ["状态", "主动作", "附加动作", "次动作", "取消", "禁用原因", "备份内容提示"]) {
+            [$0.id, $0.spec.primaryTitle ?? "—", $0.spec.extraTitle ?? "—", $0.spec.secondaryTitle ?? "—", bit($0.spec.hasCancel), $0.spec.refusal ?? "—",
              $0.spec.nodeNote ?? "—"]
         }
     }
@@ -1215,6 +1228,7 @@ final class UXMatrixTests: XCTestCase {
         let paused = AccountPhase.pausedDisconnected.label
         let rows = [
             Row(concept: "备份加密用的字串", surface: "导出备份", text: ExportSheetSpec.nodeSecretNote),
+            Row(concept: "在线分享的加密备份", surface: "导出备份", text: ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).extraTitle ?? "—"),
             Row(concept: "账号的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
             Row(concept: "账号网络断开", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
             Row(concept: "账号网络断开", surface: "浏览器遮罩", text: paused),

@@ -1674,8 +1674,70 @@ final class UXSnapshotTests: XCTestCase {
                  model: model)
         try shot("restore-pick", AccountEntrySheet(model: model, mode: .restore, prefill: nil), model: model)
 
+        // #335 backup-link new pages: both light and dark snapshots.
+        let sampleReceipt = BackupLinkReceipt(
+            linkID: "AbCdEfGhIjKlMnOpQrStUv",
+            url: "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv",
+            revokeToken: "rev_snapshot_fixture",
+            size: 118 * 1_048_576,
+            expiresAt: Date(timeIntervalSince1970: 1_797_676_200)
+        )
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : ""
+            try shot("export-uploading\(suffix)",
+                     ExportBackupSheet(rt: runtime, previewPhase: .working(.init(stage: .uploading(completedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576)), isLink: true)),
+                     model: model, dark: dark)
+            try shot("export-link-random\(suffix)",
+                     ExportBackupSheet(rt: runtime, previewPhase: .linkCreated(sampleReceipt, randomPassword: "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ")),
+                     model: model, dark: dark)
+            try shot("export-link-custom\(suffix)",
+                     ExportBackupSheet(rt: runtime, previewPhase: .linkCreated(sampleReceipt, randomPassword: nil)),
+                     model: model, dark: dark)
+
+            let wrongPw = RestoreFlow(model: model)
+            wrongPw.sourceInput = sampleReceipt.url
+            wrongPw.passphrase = "wrong-pass"
+            wrongPw.passphraseError = BackupLinkError.wrongPassword.userMessage
+            try shot("restore-link-wrong-password\(suffix)",
+                     AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: wrongPw, mode: .restore),
+                     model: model, dark: dark)
+
+            let expired = RestoreFlow(model: model)
+            expired.sourceInput = sampleReceipt.url
+            expired.passphrase = "fixture-pass"
+            expired.sourceError = BackupLinkError.linkExpiredOrUsed.userMessage
+            try shot("restore-link-expired\(suffix)",
+                     AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: expired, mode: .restore),
+                     model: model, dark: dark)
+
+            let downloading = RestoreFlow(model: model, phase: .downloading(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576))
+            try shot("restore-downloading\(suffix)",
+                     AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: downloading, mode: .restore),
+                     model: model, dark: dark)
+
+            let interrupted = RestoreFlow(model: model, phase: .downloadInterrupted(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576))
+            try shot("restore-download-interrupted\(suffix)",
+                     AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: interrupted, mode: .restore),
+                     model: model, dark: dark)
+        }
+        // Verify longest MB numbers (1023 MB / 1024 MB) do not wrap to an orphan line.
+        let normalHeight = fitting(
+            AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                              restoreFlow: RestoreFlow(model: model, phase: .downloadInterrupted(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576)),
+                              mode: .restore),
+            model: model
+        ).height
+        let longestHeight = fitting(
+            AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                              restoreFlow: RestoreFlow(model: model, phase: .downloadInterrupted(receivedBytes: 1023 * 1_048_576, totalBytes: 1024 * 1_048_576)),
+                              mode: .restore),
+            model: model
+        ).height
+        XCTAssertEqual(longestHeight, normalHeight, "1023 MB / 1024 MB should fit on the same line without wrapping")
+
         let restore = RestoreFlow(model: model)
-        restore.selectedURL = root.appendingPathComponent("audit-20261206.cchbackup")
+        restore.selectedURL = URL(fileURLWithPath: "/tmp/audit-20261206.cchbackup")
+        XCTAssertEqual(restore.sourceInput, "audit-20261206.cchbackup")
         try shot("account-entry-restore",
                  AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: restore, mode: .restore),
                  model: model)

@@ -70,6 +70,11 @@ public struct CCHPaths: Sendable, Equatable {
     public var pluginSecretsDir: URL { secretsDir.appendingPathComponent("plugins", isDirectory: true) }
     public var pluginHostActivationDir: URL { secretsDir.appendingPathComponent("host-activation", isDirectory: true) }
     public var pluginHostActivationFile: URL { pluginHostActivationDir.appendingPathComponent("state.json") }
+    public var backupLinkSecretsDir: URL { secretsDir.appendingPathComponent("backup-links", isDirectory: true) }
+
+    public func backupLinkSecret(_ account: AccountID) -> URL {
+        backupLinkSecretsDir.appendingPathComponent("\(account.rawValue).json")
+    }
 
     public func pluginArtifact(_ sha256: String) -> URL? {
         guard PluginRules.validDigest(sha256) else { return nil }
