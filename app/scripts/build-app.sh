@@ -118,6 +118,7 @@ for resource in runtime-manifest.json Packages.gz; do
   install -m 0644 "$APP_DIR/Resources/$resource" "$OUT/Contents/Resources/$resource"
 done
 cp -R "$ROOT/guest-image/files" "$OUT/Contents/Resources/guest-files"
+install -m 0755 "$ROOT/guest-image/cchbin/cch-upgrade" "$OUT/Contents/Resources/cch-upgrade"
 guest_commit="$(python3 -I -c '
 from pathlib import Path
 import sys

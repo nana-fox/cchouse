@@ -42,7 +42,7 @@ struct DesktopAppRegistration: Codable, Equatable, Sendable {
     let version: Int
     let accountInstance: UUID
     let diskGeneration: UUID
-    let disk: DesktopDiskIdentity
+    var disk: DesktopDiskIdentity
     var neverAdmitted: Bool
     var apps: [Installed]
     var pending: Pending?
