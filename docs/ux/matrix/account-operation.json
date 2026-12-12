@@ -9,19 +9,19 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "重启",
-    "status" : "正在重启账号环境…"
+    "status" : "正在重启账号…"
   },
   {
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "重置",
-    "status" : "正在重置账号环境…"
+    "status" : "正在重置账号…"
   },
   {
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "绑定固定节点",
-    "status" : "正在切换网络…"
+    "status" : "正在切换到独立网络…"
   },
   {
     "canBeginAnotherOperation" : false,
@@ -33,7 +33,7 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "恢复登录态",
-    "status" : "正在恢复登录态…"
+    "status" : "正在恢复登录状态…"
   },
   {
     "canBeginAnotherOperation" : false,

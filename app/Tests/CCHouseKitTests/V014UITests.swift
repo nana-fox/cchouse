@@ -22,11 +22,18 @@ final class V014UITests: XCTestCase {
     }
 
     func testBackupAndAccountRiskCopy() {
-        for message in [DialogsModifier.resetMessage, DialogsModifier.deleteMessage, ExportBackupSheet.exportNote] {
+        for message in [DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
             XCTAssertTrue(message.contains("备份不含桌面应用资料"))
             XCTAssertTrue(message.contains("其他文件"))
         }
-        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留网络设置和项目文件夹授权"))
+        let standard = ExportSheetSpec.summaryNote(mode: .offline, needsBinding: false)
+        let withNode = ExportSheetSpec.summaryNote(mode: .fixedNode, needsBinding: false)
+        XCTAssertEqual(standard, "仅备份账号配置和已有登录状态，其他文件请另存。")
+        XCTAssertEqual(withNode, "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。")
+        XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .offline, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, nil)
+        XCTAssertEqual(ExportSheetSpec.derive(phase: .form, mode: .fixedNode, needsBinding: false, lifecycleRefusal: nil, stopping: false).nodeNote, withNode)
+        XCTAssertEqual(ExportBackupSheet.exportNote, standard)
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留网络配置和项目文件夹授权"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("永久删除"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("Mac 上已授权的项目文件夹"))
     }
@@ -34,13 +41,28 @@ final class V014UITests: XCTestCase {
     func testActionableTerminology() {
         let failure = AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
         XCTAssertEqual(ExportBackupSheet.exportError(failure), "未能确认浏览器已暂停，请重试导出。")
-        XCTAssertEqual(DisconnectBanner.restartMessage, "已暂停联网。请先保存工作，将此账号关机后再启动。")
-        XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的代理链接。")
+        XCTAssertEqual(DisconnectBanner.restartMessage, "网络异常，已暂停联网，请先保存工作。")
+        XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的网络链接。")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "需标准账号（6 GB）")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "账号已关机")
         let direct = PluginRowSpec.Facts(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true)
         XCTAssertEqual(PluginRowSpec.derive(direct, name: "服务").text, "此服务需要独立代理")
         XCTAssertEqual(PluginRowSpec.failureHelp("unknown"), "服务启动失败，请关闭后再打开")
+        // Verify error outputs do not leak obsolete 代理 / 运行环境 wording.
+        for text in [
+            NodeParseError.empty.description,
+            NodeParseError.subscriptionOrWebpage.description,
+            NodeParseError.multipleLinks.description,
+            NodeCheckError.unstableIP(["198.51.100.1", "198.51.100.2"]).description,
+            NodeCheckError.reservedExit("198.18.0.1").description,
+            AccountBackupCoordinator.BackupError.corruptSecret("bad").description,
+            ProvisioningError.invalidStaging.errorDescription ?? "",
+            ProvisioningError.invalidComponents.errorDescription ?? "",
+            ComponentDownloader.Failure.invalidSize.errorDescription ?? "",
+        ] {
+            XCTAssertFalse(text.contains("代理"), text)
+            XCTAssertFalse(text.contains("运行环境"), text)
+        }
     }
 
     // MARK: fixtures
@@ -158,7 +180,7 @@ final class V014UITests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
-        XCTAssertEqual(model.toast?.message, "已取消本次登录授权，可在终端重新运行 claude 发起登录")
+        XCTAssertEqual(model.toast?.message, "已取消登录，可在终端输入 claude 重试")
         XCTAssertEqual(rt.vmState, .stopped, "cancelling never boots the account")
     }
 
@@ -171,6 +193,6 @@ final class V014UITests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .browser, "only the account on screen switches")
-        XCTAssertEqual(model.toast?.message, "已取消本次登录授权，可在终端重新运行 claude 发起登录")
+        XCTAssertEqual(model.toast?.message, "已取消登录，可在终端输入 claude 重试")
     }
 }

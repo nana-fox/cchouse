@@ -68,6 +68,9 @@ struct NodeProbeRunner: Sendable {
                 await onStep(step, .ok("正常"))
                 var summary = last
                 summary.latencyMs = max(first.latencyMs, second.latencyMs, last.latencyMs)
+                if summary.latencyMs != first.latencyMs {
+                    await onStep(.connectivity, .ok("\(summary.latencyMs)ms"))
+                }
                 return summary
             } onCancel: {
                 cleanupQueue.async(execute: cleanup)

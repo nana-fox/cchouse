@@ -98,7 +98,11 @@ final class BaseSetup: ObservableObject {
         return manifest
     }
 
-    var isWorking: Bool { work != nil }
+    var isWorking: Bool {
+        if work != nil { return true }
+        if case .working = state { return true }
+        return false
+    }
     var needsAttention: Bool {
         if case .failed = state { return true }
         return downloadPaused
@@ -108,7 +112,7 @@ final class BaseSetup: ObservableObject {
     func start() {
         guard work == nil, !claudeCache.isWorking else { return }
         guard let inputs else {
-            state = .failed("应用内置的运行环境文件缺失或无效。请重新安装 cchouse。已下载的部分已保留。", detail: nil)
+            state = .failed("应用内置文件缺失，请重新安装 cchouse。", detail: nil)
             return
         }
         let manifest = inputs.manifest
@@ -230,10 +234,10 @@ final class BaseSetup: ObservableObject {
         let switching = samples.contains(where: \.isSwitchingSource)
         let detail = DownloadProgress.detail(received: Int64(clamping: bytes), total: Int64(clamping: total), bytesPerSecond: rate)
         if let installFraction {
-            state = .working(title: "正在安装运行环境…", detail: claudeDownloading
+            state = .working(title: "正在安装…", detail: claudeDownloading
                              ? (switching ? "正在切换下载源… · \(detail)" : detail) : nil, fraction: installFraction)
         } else {
-            let title = switching ? "正在切换下载源…" : "正在下载运行环境…"
+            let title = switching ? "正在切换下载源…" : "正在下载…"
             state = .working(title: title, detail: detail, fraction: total == 0 ? nil : Double(bytes) / Double(total))
         }
     }
@@ -255,6 +259,10 @@ final class BaseSetup: ObservableObject {
     }
 
     func waitUntilStopped() async { await work?.value }
+
+    #if DEBUG
+    func setStateForTesting(_ newState: State) { state = newState }
+    #endif
 
     func discardResume() {
         guard work == nil else { return }
@@ -297,13 +305,13 @@ final class BaseSetup: ObservableObject {
         case let error as ComponentDownloader.Failure:
             message = error.localizedDescription
         case let error as ProvisioningError:
-            message = "安装运行环境未完成，请重试。"
+            message = "安装未完成，请重试。"
             detail = error.localizedDescription
         default:
-            message = "准备运行环境未完成，请重试。"
+            message = "准备未完成，请重试。"
             let error = error as NSError
             detail = Redactor.forCurrentUser.redact("\(error.domain) (\(error.code))")
         }
-        return .failed("\(message)已下载的部分已保留。", detail: detail)
+        return .failed(message, detail: detail)
     }
 }

@@ -131,7 +131,7 @@ final class UXMatrixTests: XCTestCase {
 
         let options = NodeSheetSpec.modeOptions.map(\.title).joined(separator: " → ")
         var markdown = """
-        # 网络与账号向导矩阵
+        # 代理与账号向导矩阵
 
         由 UXMatrixTests 生成。默认网络模式为 `\(NodeSheetSpec.defaultNetMode.rawValue)`。选项顺序为 \(options)。
 
@@ -449,7 +449,7 @@ final class UXMatrixTests: XCTestCase {
         let preview = RestoreSheetSpec.derive(phase: .preview(inspected))
         let probes: [(String, RestoreFlow.ProbeState)] = [
             ("preview-checking", .checking), ("preview-ok", .passed(BackupUXFixture.probe)),
-            ("preview-failed", .failed("检测失败：代理用户名或密码错误")),
+            ("preview-failed", .failed("检测失败：网络用户名或密码错误")),
         ]
         return [
             .init(id: "pick-file", spec: .derive(phase: .pickFile)),
@@ -563,7 +563,7 @@ final class UXMatrixTests: XCTestCase {
         }
         let cases: [(String, PowerControlSpec)] = [
             ("已关机", .init(vmState: .stopped)),
-            ("待绑定网络", .init(vmState: .stopped, needsBinding: true)),
+            ("待绑定代理", .init(vmState: .stopped, needsBinding: true)),
             ("准备运行环境", .init(vmState: .stopped, preparing: true)),
             ("启动中", .init(vmState: .starting)),
             ("运行中", .init(vmState: .running)),
@@ -621,16 +621,16 @@ final class UXMatrixTests: XCTestCase {
                 XCTAssertFalse(a == .separator && b == .separator, "\(row.id): two separators in a row")
             }
             let actions = spec.items.map(\.action)
-            let copy: [MoreMenuSpec.Entry] = row.cliInstalled ? [.item(.init(action: .copyCommand, title: "复制命令"))] : []
+            let copy: [MoreMenuSpec.Entry] = row.cliInstalled ? [.item(.init(action: .copyCommand, title: "复制终端命令"))] : []
             let setDefault: [MoreMenuSpec.Entry] = row.cliInstalled && !row.isDefault
-                ? [.item(.init(action: .setDefault, title: "设为默认"))] : []
+                ? [.item(.init(action: .setDefault, title: "设为命令行默认账号"))] : []
             XCTAssertEqual(Array(kinds.prefix(copy.count + setDefault.count)), copy + setDefault, row.id)
             XCTAssertEqual(actions, (copy.isEmpty ? [] : [.copyCommand]) + (setDefault.isEmpty ? [] : [.setDefault])
                             + [.restart, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
             XCTAssertEqual(kinds.map { entry -> String? in
                 if case .item(let item) = entry { return item.title }
                 return "—"
-            }, (copy.isEmpty ? [] : ["复制命令"]) + (setDefault.isEmpty ? [] : ["设为默认"])
+            }, (copy.isEmpty ? [] : ["复制终端命令"]) + (setDefault.isEmpty ? [] : ["设为命令行默认账号"])
                             + ["重启账号", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
             for item in spec.items where [.extensions, .preferences].contains(item.action) {
                 XCTAssertTrue(item.isEnabled, "\(row.id): \(item.title) does not depend on the account")
@@ -1091,21 +1091,21 @@ final class UXMatrixTests: XCTestCase {
             let title = NodeSheetSpec.derive(.init(flavor: flavor, netMode: .fixedNode, phase: .edit)).title
             return Row(id: name, mode: config.network, action: OverviewSpec.networkAction(mode: config.network, needsBinding: needsBinding),
                        wizardFlavor: "\(flavor)", wizardTitle: title,
-                       claudeCard: { spec in spec.login ? "登录" : spec.text }(
+                       claudeCard: { spec in spec.login ? (spec.loginActionTitle ?? ClaudeCardSpec.loginTitle) : spec.text }(
                            ClaudeCardSpec.derive(status: nil, vmState: .stopped, mode: config.network,
                                                  needsBinding: needsBinding, loadError: nil)),
                        stoppedPage: "\(StoppedPage.title(needsBinding: needsBinding)) · \(StoppedPage.button(needsBinding: needsBinding))")
         }
         for row in rows {
-            // §9: wherever a proxy is still missing the button reads 绑定网络 and opens 绑定网络.
+            // §9: wherever a network is still missing the button reads 绑定网络 and opens 绑定独立网络.
             let binds = row.id != "fixedNode"
             XCTAssertEqual(row.action.title, binds ? "绑定网络" : "更换", row.id)
-            XCTAssertEqual(row.wizardTitle, binds ? "绑定网络" : "更换网络", row.id)
+            XCTAssertEqual(row.wizardTitle, binds ? "绑定独立网络" : "更换网络", row.id)
             XCTAssertEqual(row.action.primary, row.id.hasPrefix("pendingFixedNode"), row.id)
-            // A pending proxy account cannot start or log in: every page points at 绑定网络 instead.
+            // A pending fixed-network account cannot start or log in: every page points at 绑定网络 instead.
             let pending = row.id.hasPrefix("pendingFixedNode")
-            XCTAssertEqual(row.stoppedPage, pending ? "待绑定网络 · 绑定网络" : "环境已关机 · 启动", row.id)
-            XCTAssertEqual(row.claudeCard == "登录", !(pending || row.mode == .offline), row.id)
+            XCTAssertEqual(row.stoppedPage, pending ? "待绑定网络 · 绑定网络" : "账号已关机 · 启动", row.id)
+            XCTAssertEqual(row.claudeCard == ClaudeCardSpec.startAndLoginTitle, !(pending || row.mode == .offline), row.id)
             // 未联网 is said once, on the 网络 card.
             XCTAssertFalse(row.claudeCard.contains("未联网"), row.id)
         }
@@ -1171,7 +1171,7 @@ final class UXMatrixTests: XCTestCase {
                         XCTAssertEqual(spec, .init(body: .account, login: false))
                     } else if vmState == .stopped {
                         // A cached browser session must never hide the button that boots a stopped account.
-                        XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.stopped), login: true))
+                        XCTAssertEqual(spec, .init(body: .note(ClaudeCardSpec.stopped), login: true, loginActionTitle: ClaudeCardSpec.startAndLoginTitle))
                     }
                     XCTAssertEqual(spec.body == .browserSession,
                                    !gated && vmState == .running && status?.loggedIn == false && status?.browserLoggedIn == true)
@@ -1196,8 +1196,8 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(fixed(statuses[3].1, nil), .init(body: .browserSession, login: false))
         XCTAssertEqual(fixed(statuses[4].1, nil), .init(body: .browserSession, login: false,
                                                         browserEmail: alice, browserPlan: "Max"))
-        XCTAssertEqual(fixed(statuses[8].1, nil), .init(body: .note("未登录"), login: true))
-        XCTAssertEqual(fixed(statuses[9].1, nil), .init(body: .note("未登录"), login: true))
+        XCTAssertEqual(fixed(statuses[8].1, nil), .init(body: .note("未登录"), login: true, loginActionTitle: ClaudeCardSpec.loginTitle))
+        XCTAssertEqual(fixed(statuses[9].1, nil), .init(body: .note("未登录"), login: true, loginActionTitle: ClaudeCardSpec.loginTitle))
         try assertSheetMatrix("claude-card", title: "概览 · Claude 卡片", rows: rows,
                               headers: ["状态", "门控", "虚拟机", "CC 登录", "浏览器登录", "右上角", "卡片主体", "档位胶囊",
                                         "登录按钮"]) {
@@ -1214,18 +1214,13 @@ final class UXMatrixTests: XCTestCase {
         }
         let paused = AccountPhase.pausedDisconnected.label
         let rows = [
-            Row(concept: "备份加密用的字串", surface: "导出备份", text: ExportSheetSpec.nodeSecretNote),
-            Row(concept: "账号的出口设置", surface: "概览控件", text: OverviewSpec.Control.network.rawValue),
-            Row(concept: "账号网络断开", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
-            Row(concept: "账号网络断开", surface: "浏览器遮罩", text: paused),
-            Row(concept: "账号网络断开", surface: "工作区横幅", text: DisconnectBanner.title),
+            Row(concept: "独立网络失联", surface: "侧栏 / 工具栏 / 菜单栏", text: paused),
+            Row(concept: "独立网络失联", surface: "浏览器遮罩", text: paused),
+            Row(concept: "独立网络失联", surface: "工作区横幅", text: DisconnectBanner.title),
             Row(concept: "账号关机", surface: "工具栏开关 / 侧栏右键", text: PowerControlSpec.title(.running)),
-            Row(concept: "账号关机", surface: "未响应横幅", text: PowerControlSpec.title(.running)),
             Row(concept: "账号关机", surface: "确认框", text: AppModel.ActiveTerminalAction.shutdown.rawValue),
-            Row(concept: "账号环境已关机", surface: "浏览器 / 终端", text: StoppedPage.title),
+            Row(concept: "账号已关机", surface: "浏览器 / 终端 / 桌面工作区", text: StoppedPage.title),
             Row(concept: "给账号绑定网络", surface: "概览网络卡片", text: OverviewSpec.networkAction(mode: .offline, needsBinding: false).title),
-            Row(concept: "给账号绑定网络", surface: "绑定向导", text: NodeSheetSpec.derive(.init(flavor: .configure, netMode: .fixedNode, phase: .edit)).title),
-            Row(concept: "更换已绑定的网络", surface: "更换向导", text: NodeSheetSpec.derive(.init(flavor: .replace, netMode: .fixedNode, phase: .edit)).title),
             Row(concept: "给账号绑定网络", surface: "恢复完成页", text: RestoreSheetSpec.derive(phase: .ready(BackupUXFixture.id, restoredBrowser: false), pendingNode: true).primaryTitle ?? "—"),
             Row(concept: "通用错误", surface: "错误弹窗标题", text: DialogsModifier.errorTitle),
         ]
@@ -1262,7 +1257,7 @@ final class UXMatrixTests: XCTestCase {
                 XCTAssertEqual(OnboardingSpec.websiteURL.absoluteString, "https://cchouse.app/docs/")
             }
             if row.slide == .network {
-                XCTAssertEqual(row.networkCards.map(\.title), ["独立代理", "本机网络"])
+                XCTAssertEqual(row.networkCards.map(\.title), ["独立网络", "本机网络"])
                 XCTAssertNotNil(row.footnote)
             } else {
                 XCTAssertEqual(row.bullets.count, 3)
@@ -1531,10 +1526,10 @@ final class UXInvariantTests: XCTestCase {
     }
 
     func testNodeSheetCopyAcrossMatrix() throws {
-        let titles = ["new": "新建账号", "replace": "更换网络", "upgrade": "绑定网络",
-                      "configure": "绑定网络", "pending-fixed-node": "绑定网络"]
-        let lockWarning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回本机网络。"
-        let configureWarning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回离线或本机网络。"
+        let titles = ["new": "新建账号", "replace": "更换网络", "upgrade": "绑定独立网络",
+                      "configure": "绑定独立网络", "pending-fixed-node": "绑定独立网络"]
+        let lockWarning = "以后仅经此网络上网，无法改回本机网络。"
+        let configureWarning = "以后仅经此网络上网，无法改回离线或本机网络。"
         let warnings = ["replace": "切换地区后，可能需要重新验证登录", "upgrade": lockWarning,
                         "configure": configureWarning, "pending-fixed-node": configureWarning]
         for row in UXMatrix.node {
@@ -1542,7 +1537,7 @@ final class UXInvariantTests: XCTestCase {
             let id = "\(row.flavor)/\(row.netMode.rawValue)/\(row.phase)"
             XCTAssertEqual(spec.title, titles[row.flavor], id)
             let bindsExisting = ["upgrade", "configure", "pending-fixed-node"].contains(row.flavor)
-            let warns = row.phase == "edit" || (row.phase == "passed" && bindsExisting)
+            let warns = (row.phase == "edit" && row.flavor == "replace") || (row.phase == "passed" && bindsExisting)
             XCTAssertEqual(spec.warning, warns ? warnings[row.flavor] : nil, id)
             let apply = ["new": "创建", "replace": "更换", "configure": "绑定", "pending-fixed-node": "绑定",
                          "upgrade": row.willRestart ? "重启并绑定" : "绑定"]
@@ -1587,7 +1582,7 @@ final class UXInvariantTests: XCTestCase {
                         let spec = NodeSheetSpec.derive(.init(flavor: flavor, netMode: netMode, phase: phase,
                                                               hasExitText: hasExitText))
                         let expectsLink = phase == .edit && (flavor != .new || netMode == .fixedNode) && !hasExitText
-                        XCTAssertEqual(spec.getNodeLinkTitle, expectsLink ? "了解独享代理" : nil,
+                        XCTAssertEqual(spec.getNodeLinkTitle, expectsLink ? "了解独立网络" : nil,
                                        "\(flavor)/\(netMode.rawValue)/\(phase)/hasExitText=\(hasExitText)")
                     }
                 }
@@ -1607,7 +1602,7 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(rows.compactMap(\.latencyMs), [2499, 2500])
         XCTAssertNil(rows.first?.spec.latencyNote)
         XCTAssertEqual(rows.last?.spec.latencyNote,
-                       "延迟较高（2500ms），运行中易触发断线保护；经中转连接时建议换用更近的中转代理。")
+                       "延迟较高（2500ms），使用中可能容易断线。")
         for phase: NodeWizard.Phase in [.edit, .checking, .failed("检查失败")] {
             XCTAssertNil(NodeSheetSpec.derive(.init(flavor: .new, netMode: .fixedNode, phase: phase,
                                                    latencyMs: 2500)).latencyNote)
@@ -1624,7 +1619,7 @@ final class UXInvariantTests: XCTestCase {
         XCTAssertEqual(wizard.netMode, .fixedNode)
         XCTAssertEqual(NodeSheetSpec.defaultNetMode, .fixedNode)
         XCTAssertEqual(NodeSheetSpec.modeOrder, [.fixedNode, .hostDirect, .offline])
-        XCTAssertEqual(NodeSheetSpec.modeOptions.map(\.title), ["独立代理", "本机网络", "离线"])
+        XCTAssertEqual(NodeSheetSpec.modeOptions.map(\.title), ["独立网络", "本机网络", "离线"])
         XCTAssertEqual(model.onboardingSlide, .isolation)
         let fresh = SetupScreenSpec.derive(.init(surface: .page, needsSetup: true))
         XCTAssertTrue(fresh.autoStart)
@@ -1684,8 +1679,7 @@ enum BackupUXFixture {
                                                     network: .fixedNode, fixedNodeLocked: true, clipboardSync: false,
                                                     sharedFolderNames: ["notes", "workspace"]),
                                      contents: .init(hasProxySecret: true, hasClaudeState: browser, hasBrowserState: browser)),
-                     // Keep the displayed date stable across snapshot runs in different time zones.
-                     createdAt: Calendar.current.date(from: DateComponents(year: 2025, month: 12, day: 8, hour: 23))!,
+                     createdAt: Date(timeIntervalSince1970: 1_765_000_000),
                      secret: .init(exit: "socks5://preview-user:preview-password@192.0.2.10:1080"),
                      stagingDir: staging, claudeArchiveURL: browser ? staging.appendingPathComponent("claude-home.tgz") : nil,
                      browserArchiveURL: browser ? staging.appendingPathComponent("chromium-profile.tgz") : nil)

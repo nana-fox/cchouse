@@ -19,10 +19,14 @@ struct ClaudeCardSpec: Equatable {
     static let loggedOut = "未登录"
     static let loading = "正在读取…"
     static let browserSession = "已在浏览器登录"
+    static let loginTitle = "登录"
+    static let startAndLoginTitle = "启动并登录"
 
     let body: Body
-    /// The primary 登录 button, which also boots a stopped account.
+    /// The primary 登录 / 启动并登录 button, which also boots a stopped account.
     let login: Bool
+    /// Button title when `login` is true (`启动并登录` while stopped, `登录` while running).
+    var loginActionTitle: String? = nil
     /// Set only for `.browserSession`, from the guestd snapshot (#169).
     var browserEmail: String? = nil
     var browserPlan: String? = nil
@@ -33,16 +37,16 @@ struct ClaudeCardSpec: Equatable {
         if status?.loggedIn == true { return .init(body: .account, login: false) }
         switch vmState {
         case .stopped:
-            return .init(body: .note(stopped), login: true)
+            return .init(body: .note(stopped), login: true, loginActionTitle: startAndLoginTitle)
         case .running:
             guard let status else { return .init(body: .note(loadError ?? loading), login: false) }
             if status.browserLoggedIn {
                 return .init(body: .browserSession, login: false,
                              browserEmail: status.browserEmail, browserPlan: status.browserPlan)
             }
-            return .init(body: .note(loggedOut), login: true)
+            return .init(body: .note(loggedOut), login: true, loginActionTitle: loginTitle)
         case .starting, .stopping:
-            return .init(body: .note(stopped), login: status?.loggedIn == false)
+            return .init(body: .note(stopped), login: false)
         }
     }
 

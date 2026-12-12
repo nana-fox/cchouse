@@ -154,7 +154,6 @@ struct BaseSetupView: View {
         }
         return CCSheetFooter(
             leading: facts.hasPartial ? .init(title: "清除未完成的下载") { setup.discardResume() } : nil,
-            secondary: .init(title: "取消", cancels: true) { model.sheet = nil },
             primary: .init(title: spec.primaryTitle) { model.startRuntimePreparation() }
         )
     }
@@ -204,13 +203,23 @@ struct FailureNote: View {
     @State private var open = false
 
     var body: some View {
+        let hasDetail = detail.map { !$0.isEmpty } ?? false
         VStack(alignment: .leading, spacing: 6) {
-            ErrorNote(text: message)
+            ErrorNote(text: message, showCopy: !hasDetail)
             if let detail, !detail.isEmpty {
                 DisclosureGroup(isExpanded: $open) {
-                    Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink3)
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(detail).font(.cc(.caption, design: .monospaced)).foregroundStyle(Palette.ink3)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Spacer()
+                            CCCopyLink(title: "复制错误信息") {
+                                CCCopyLink.copyText("\(message)\n\(detail)")
+                            }
+                            .id("\(message)\n\(detail)")
+                        }
+                    }
                 } label: {
                     Text("详细原因").font(.cc(.caption)).foregroundStyle(Palette.ink3)
                 }

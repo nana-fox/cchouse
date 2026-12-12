@@ -126,24 +126,26 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     private let freshDownloading = BaseSetupView.Facts(
-        state: .working(title: "正在下载运行环境…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
+        state: .working(title: "正在下载…", detail: "211 / 718 MB · 12.4 MB/s", fraction: 0.294))
     private let freshInstalling = BaseSetupView.Facts(
-        state: .working(title: "正在安装运行环境…", detail: nil, fraction: 0.6))
+        state: .working(title: "正在安装…", detail: nil, fraction: 0.6))
     private let freshPaused = BaseSetupView.Facts(downloadPaused: true, hasPartial: true)
     private let failedUpdate = BaseSetupView.Facts(updating: true,
-        state: .failed("下载未完成，请稍后重试。已下载的部分已保留。", detail: "snapshot.debian.org（HTTP 503）"))
+        state: .failed("下载未完成，请稍后重试。", detail: "snapshot.debian.org（HTTP 503）"))
 
     func testBindingConfirmationReflectsSourceAndStoppedVM() throws {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }
         let store = AccountStore(paths: CCHPaths(root: root))
         let offline = NodeWizard(model: model, kind: .replace(AccountRuntime(config: fixtureAccount(.offline), store: store)), prefill: nil)
-        XCTAssertTrue(offline.spec.warning?.contains("离线") == true)
+        XCTAssertNil(offline.spec.warning)
         offline.phase = .passed
-        XCTAssertTrue(offline.spec.warning?.contains("只通过代理上网") == true)
+        XCTAssertTrue(offline.spec.warning?.contains("离线") == true)
+        XCTAssertTrue(offline.spec.warning?.contains("无法改回") == true)
         let host = NodeWizard(model: model, kind: .replace(AccountRuntime(config: fixtureAccount(.hostDirect), store: store)), prefill: nil)
+        XCTAssertNil(host.spec.warning)
         host.phase = .passed
-        XCTAssertTrue(host.spec.warning?.contains("只通过代理上网") == true)
+        XCTAssertTrue(host.spec.warning?.contains("无法改回本机网络") == true)
         XCTAssertEqual(offline.spec.applyTitle, "绑定")
         XCTAssertEqual(host.spec.applyTitle, "绑定")
         XCTAssertEqual(NodeSheetSpec.derive(.init(flavor: .upgrade, netMode: .fixedNode, phase: .passed,
@@ -266,9 +268,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1)
         ready.newAccount()
         XCTAssertEqual(ready.accountEntryRestoreRequest, before + 1, "⌘N on an open sheet asks for nothing")
-        XCTAssertEqual(fresh.newAccountHelp, "运行环境未就绪，完成准备后可新建")
+        XCTAssertEqual(fresh.newAccountHelp, "准备未完成")
         XCTAssertEqual(ready.newAccountHelp, "新建账号（⌘N）")
-        XCTAssertEqual(fresh.restoreBackupHelp, "运行环境未就绪，完成准备后可恢复")
+        XCTAssertEqual(fresh.restoreBackupHelp, "准备未完成")
         XCTAssertEqual(ready.restoreBackupHelp, "从备份恢复账号（⇧⌘R）")
     }
 
@@ -456,7 +458,7 @@ final class UXSnapshotTests: XCTestCase {
         }
         XCTAssertTrue(sheet.contains("wizard.spec.warning"), "升级 / 更换 warnings come from NodeSheetSpec")
         XCTAssertTrue(sheet.contains("wizard.spec.latencyNote"), "the passed-state latency warning comes from NodeSheetSpec")
-        XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连接代理", "IP 固定", "域名解析"])
+        XCTAssertEqual(NodeCheckStep.allCases.map(\.title), ["连接网络", "固定 IP", "网址解析"])
     }
 
     func testSourceLintGetNodeLinkRestraint() throws {
@@ -467,7 +469,7 @@ final class UXSnapshotTests: XCTestCase {
         for file in ["UI/RootView.swift", "UI/Tabs.swift", "UI/AccountEntrySheet.swift",
                      "UI/PreferencesSheet.swift", "UI/BackupSheets.swift", "UI/OnboardingGuide.swift"] {
             let text = try source(file)
-            XCTAssertFalse(text.contains("了解独享代理"), "\(file) must not surface cloud entry")
+            XCTAssertFalse(text.contains("了解独立网络"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("获取独享节点"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("cloudNodesURL"), "\(file) must not reference cloudNodesURL")
         }
@@ -479,19 +481,19 @@ final class UXSnapshotTests: XCTestCase {
 
         let newWizard = NodeWizard(model: model, kind: .new, prefill: nil)
         XCTAssertEqual(newWizard.netMode, .fixedNode)
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独立网络")
         newWizard.exit = "  \t\n "
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独立网络")
         newWizard.exit = "socks5://192.0.2.10:1080"
         XCTAssertNil(newWizard.spec.getNodeLinkTitle)
         newWizard.exit = ""
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独立网络")
         for mode in [NetworkMode.hostDirect, .offline] {
             newWizard.netMode = mode
             XCTAssertNil(newWizard.spec.getNodeLinkTitle)
         }
         newWizard.netMode = .fixedNode
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独立网络")
 
         let prefilled = NodeWizard(model: model, kind: .new, prefill: "socks5://192.0.2.10:1080")
         XCTAssertNil(prefilled.spec.getNodeLinkTitle)
@@ -504,9 +506,9 @@ final class UXSnapshotTests: XCTestCase {
         for account in [fixed, pending, fixtureAccount(.hostDirect), fixtureAccount(.offline)] {
             let rt = AccountRuntime(config: account, store: model.store)
             let wizard = NodeWizard(model: model, kind: .replace(rt), prefill: nil)
-            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "了解独享代理")
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "了解独立网络")
             wizard.exit = " \n "
-            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "了解独享代理")
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "了解独立网络")
             wizard.exit = "vless://uuid@example.com:443"
             XCTAssertNil(wizard.spec.getNodeLinkTitle)
             wizard.exit = ""
@@ -761,8 +763,10 @@ final class UXSnapshotTests: XCTestCase {
             config.proxy = proxy
             let runtime = AccountRuntime(config: config, store: model.store)
             let wizard = NodeWizard(model: model, kind: .replace(runtime), prefill: nil)
-            XCTAssertEqual(wizard.title, "绑定网络")
-            XCTAssertEqual(wizard.spec.warning, "绑定后只通过代理上网，断开就暂停联网，也不能再改回离线或本机网络。")
+            XCTAssertEqual(wizard.title, "绑定独立网络")
+            XCTAssertNil(wizard.spec.warning)
+            wizard.phase = .passed
+            XCTAssertEqual(wizard.spec.warning, "以后仅经此网络上网，无法改回离线或本机网络。")
         }
     }
 
@@ -774,7 +778,7 @@ final class UXSnapshotTests: XCTestCase {
             try FileManager.default.createDirectory(at: inspected.stagingDir, withIntermediateDirectories: false)
             let flow = RestoreFlow(model: model, probeNode: { _, _ in
                 if passes { return BackupUXFixture.probe }
-                throw NodeProbeRunner.Failure(step: .connectivity, label: "代理用户名或密码错误", message: "fixture")
+                throw NodeProbeRunner.Failure(step: .connectivity, label: "网络用户名或密码错误", message: "fixture")
             })
             flow.preparePreview(inspected)
             if case .checking = flow.probeState {} else { XCTFail("Preview must start probing") }
@@ -1271,7 +1275,7 @@ final class UXSnapshotTests: XCTestCase {
             (name: $0, text: try source($0))
         }
         let obsolete = ["原共有", "停止所有账号", "关闭账号环境", "共享文件夹", "固定节点", "fixed_node", "未联网"]
-        // Shared errors can reach both the UI and cch. Keep concrete terms such as 代理链接 and 连接代理.
+        // Shared errors can reach both the UI and cch.
         let shared = try ["AccountBackupCoordinator.swift", "../CCHCore/BackupContainer.swift",
                           "AccountRuntime.swift", "AccountStore.swift"].map { (name: $0, text: try source($0)) }
         let cli = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -1296,9 +1300,9 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(StoppedPage.pendingTitle, "待绑定网络")
         XCTAssertEqual(RestoreFlow.ProbeState.idle.nodeLine(endpoint: nil), "备份中的网络")
         XCTAssertEqual(RestoreSheetSpec.failedNodeNote, "备份中的网络不可用，恢复后需重新绑定。")
-        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("使用此密码加密"))
+        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("含加密的网络凭据"))
         XCTAssertTrue(try source("UI/BackupSheets.swift").contains(#"badge("需重绑网络""#))
-        XCTAssertTrue(try source("UI/NodeSheet.swift").contains(#"CCFormField("代理链接")"#))
+        XCTAssertTrue(try source("UI/NodeSheet.swift").contains(#"CCFormField("网络地址")"#))
         for (name, text) in presentationSources {
             let literals = text.split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1309,7 +1313,7 @@ final class UXSnapshotTests: XCTestCase {
                 XCTAssertFalse(literals.contains { $0.contains(word) }, "\(name): \(word)")
             }
         }
-        XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原共享项目文件夹："))
+        XCTAssertTrue(try source("UI/BackupSheets.swift").contains("原项目文件夹："))
         // 已暂停联网 has one source (AccountPhase.pausedDisconnected.label): no copy that could drift.
         for (name, text) in try uiSources() {
             XCTAssertFalse(text.contains("\"已暂停联网\"") || text.contains("\"已暂停\""), "\(name): use AccountPhase.pausedDisconnected.label")
@@ -1390,7 +1394,7 @@ final class UXSnapshotTests: XCTestCase {
         let triggerSection = moreMenuSection.components(separatedBy: "static func menuSubtitle").first ?? ""
         XCTAssertTrue(triggerSection.contains("Menu {"), "MoreMenu trigger must use native Menu")
         XCTAssertFalse(triggerSection.contains(".popover("), "MoreMenu trigger must not fall back to fake .popover")
-        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item)"), "native Menu items surface disabled reasons")
+        XCTAssertTrue(triggerSection.contains("Self.menuSubtitle(for: item"), "native Menu items surface disabled reasons")
 
         let entrySheet = try source("UI/AccountEntrySheet.swift")
         let entryTrailing = entrySheet
@@ -1627,7 +1631,7 @@ final class UXSnapshotTests: XCTestCase {
         let slow = NodeWizard(model: ready, kind: .new, prefill: "socks5://192.0.2.10:1080",
                               result: .init(ip: "203.0.113.42", location: "Boston", isp: "", latencyMs: 2500))
         slow.phase = .passed
-        slow.steps = passedSteps
+        slow.steps = [.ok("2500ms"), .ok("Boston"), .ok("正常")]
         try shot("node-passed-high-latency", AccountEntrySheet(wizard: slow, restoreFlow: RestoreFlow(model: ready)), model: ready)
         for (name, mode) in [("node-bind-hostdirect", NetworkMode.hostDirect), ("node-bind-offline", .offline)] {
             let config = fixtureAccount(mode)
@@ -1654,7 +1658,13 @@ final class UXSnapshotTests: XCTestCase {
                                                           previewUsage: Self.usageFixture),
                  model: workspace)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
-        try shot("welcome-disabled", WelcomeView(), model: model, canvas: Self.pageCanvas)
+        let (updatingWelcome, updatingWelcomeRoot) = try makeModel(readyBase: true)
+        defer { dispose(updatingWelcome, updatingWelcomeRoot) }
+        updatingWelcome.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.3))
+        XCTAssertFalse(updatingWelcome.showsSetupPage)
+        XCTAssertFalse(updatingWelcome.canCreateAccount)
+        XCTAssertEqual(updatingWelcome.welcomeDisabledReason, "正在准备，完成后可用")
+        try shot("welcome-disabled", WelcomeView(), model: updatingWelcome, canvas: Self.pageCanvas)
     }
 
     func testRenderBackupShots() throws {
@@ -1684,7 +1694,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(inspected.endpointPreview, "SOCKS5 · 192.0.2.10:1080")
         let states: [(String, RestoreFlow.ProbeState)] = [
             ("restore-preview-ok", .passed(BackupUXFixture.probe)),
-            ("restore-preview-failed", .failed("检测失败：代理用户名或密码错误")),
+            ("restore-preview-failed", .failed("检测失败：网络用户名或密码错误")),
         ]
         for (name, state) in states {
             let flow = RestoreFlow(model: model, phase: .preview(inspected), probeState: state)
@@ -1752,7 +1762,7 @@ final class UXSnapshotTests: XCTestCase {
                             keychainRef: AccountConfig.keychainRef(for: fixed.id))
         fixed.lastProbe = BackupUXFixture.probe
         for (account, status, action) in [
-            (fixed, "已关机", "登录"),
+            (fixed, "已关机", "启动并登录"),
             (fixtureAccount(.offline), "离线", "绑定网络"),
             (fixtureAccount(.hostDirect), "本机网络", "绑定网络"),
         ] {
@@ -2650,7 +2660,17 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(runtime.vmState, .stopped)
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         try shot("banner-disconnect", DisconnectBanner(rt: runtime).frame(width: 720), model: model)
-        try shot("banner-gateway-restart", DisconnectBanner(rt: runtime, restartRequired: true).frame(width: 720), model: model)
+        let running = AccountRuntime(config: fixed, store: model.store)
+        running.setVMStateForTesting(.running)
+        XCTAssertEqual(running.vmState, .running)
+        XCTAssertNil(running.powerControl.restartRefusal, "running account enables gateway restart button")
+        try shot("banner-gateway-restart", DisconnectBanner(rt: running, restartRequired: true).frame(width: 720), model: model)
+        let busyPermit = running.beginOperation(.reset)
+        XCTAssertNotNil(busyPermit)
+        XCTAssertNotNil(running.powerControl.restartRefusal, "busy account disables gateway restart button")
+        if let busyPermit { running.finishOperation(busyPermit) }
+        running.closeAdmission()
+        XCTAssertNotNil(running.powerControl.restartRefusal, "quitting account disables gateway restart button")
         try shot("ime-bar", IMEBar().padding(24).background(Color(hex: 0xFAF9F6)), model: model)
 
         var pending = fixtureAccount(.fixedNode)
@@ -2660,6 +2680,51 @@ final class UXSnapshotTests: XCTestCase {
         let pendingRuntime = try XCTUnwrap(pendingModel.selected)
         XCTAssertTrue(NodeWizard.needsBinding(pendingRuntime))
         try shot("terminal-pending", TerminalTabView(rt: pendingRuntime), model: pendingModel, canvas: CGSize(width: 720, height: 420))
+    }
+
+    func testStartAndLoginAndDesktopOpenBlockedDuringShutdownAndHiddenUpdate() throws {
+        var config = fixtureAccount(.hostDirect)
+        config.memoryMiB = 6144
+        let (model, root) = try makeModel(readyBase: true, account: config)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let loggedOut = ClaudeStatus(loggedIn: false, email: nil, plan: nil, rate5hPct: nil, rate5hReset: nil,
+                                     rate7dPct: nil, rate7dReset: nil, fetchedAt: .distantPast)
+        // 1. Normal shutdown in progress (no exclusive lifecycleRefusal): login button hidden, click does not queue or switch.
+        rt.setVMStateForTesting(.stopping)
+        XCTAssertNil(rt.lifecycleRefusal)
+        let stoppingCard = ClaudeCardSpec.derive(status: loggedOut, vmState: rt.vmState, mode: rt.mode,
+                                                 needsBinding: false, loadError: nil)
+        XCTAssertFalse(stoppingCard.login)
+        model.tab = .overview
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .overview)
+        XCTAssertNil(rt.terminal.pendingInput)
+
+        // 2. Stopped account while background update is running (sheet hidden via ×): startRefusal disables login & desktop open.
+        rt.setVMStateForTesting(.stopped)
+        model.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.4))
+        model.sheet = nil
+        XCTAssertEqual(rt.powerControl.startRefusal, "正在准备，请稍候")
+        XCTAssertFalse(rt.overview.isEnabled(.login))
+        XCTAssertEqual(rt.overview.disabledReason(.login), "正在准备，请稍候")
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .overview)
+        XCTAssertNil(rt.terminal.pendingInput)
+
+        // Desktop row also reflects startRefusal when stopped during update.
+        var desktopFacts = DesktopAppRowSpec.Facts(stopped: true)
+        desktopFacts.operation = rt.powerControl.startRefusal
+        let blockedDesktop = DesktopAppRowSpec.derive(desktopFacts)
+        XCTAssertEqual(blockedDesktop.open, .disabled)
+        XCTAssertEqual(blockedDesktop.text, "正在准备，请稍候")
+        model.requestDesktopOpen(rt)
+        XCTAssertNil(model.dialog)
+
+        // 3. Once preparation finishes, login becomes enabled again.
+        model.baseSetup.setStateForTesting(.idle)
+        XCTAssertNil(rt.powerControl.startRefusal)
+        XCTAssertTrue(rt.overview.isEnabled(.login))
     }
 
     /// 外观 (#288): 终端配色 in dark appearance and with 自定义 colors, and the preferences row for 自定义.

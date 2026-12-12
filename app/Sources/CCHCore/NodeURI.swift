@@ -23,7 +23,7 @@ public struct NodeSpec: Equatable, Sendable {
     /// Protocols the wizard accepts in this release. Hysteria2 has never been verified against a live
     /// server end to end, so it is refused until a later version (m1-retake-plan.md §2.2 item 4).
     public static let disabledProtocols: [Proto: String] = [
-        .hysteria2: "当前不支持 Hysteria2，请换用支持的代理链接。",
+        .hysteria2: "当前不支持 Hysteria2，请换用支持的网络链接。",
     ]
 
     /// Why this node can't be used in this release, if it can't.
@@ -61,15 +61,15 @@ public enum NodeParseError: Error, Equatable, CustomStringConvertible {
     case empty, unsupportedScheme(String), missingHost, badPort, malformed(String), subscriptionOrWebpage, multipleLinks
     public var description: String {
         switch self {
-        case .empty: return "请粘贴代理链接"
+        case .empty: return "请粘贴网络链接"
         case .unsupportedScheme(let s): return "不支持的协议：\(s)"
         case .missingHost: return "缺少服务器地址"
         case .badPort: return "端口无效"
         case .malformed(let m): return "链接格式错误：\(m)"
         case .subscriptionOrWebpage:
-            return "这是订阅或网页地址，不能直接使用。请在代理软件里复制单条代理链接（vless://、trojan://、ss://、socks5://）。"
+            return "这是订阅或网页地址，不能直接使用。请在软件里复制单条网络链接（vless://、trojan://、ss://、socks5://）。"
         case .multipleLinks:
-            return "一次只能粘贴一条代理链接"
+            return "一次只能粘贴一条网络链接"
         }
     }
 }
@@ -127,7 +127,7 @@ public enum NodeURI {
     public static func preview(_ raw: String) -> String {
         switch parse(raw) {
         case .success(let n): return n.preview
-        case .failure: return "请粘贴有效的代理链接"
+        case .failure: return "请粘贴有效的网络链接"
         }
     }
 
@@ -326,7 +326,7 @@ public enum NodeInput {
             case .empty: return NodeParseError.empty.description
             case .valid: return nil
             case .unsupported(let reason): return reason
-            case .convert(let conversion): return "\(conversion.hint)，请选择协议填入"
+            case .convert(let conversion): return conversion.hint
             case .invalid(let reason): return reason
             }
         }
@@ -368,10 +368,10 @@ public enum NodeInput {
             }
             let scheme = rawScheme.lowercased()
             if subscriptionImportSchemes.contains(scheme) {
-                return .invalid("这是代理软件的订阅导入链接。请在代理软件里复制单条代理链接。")
+                return .invalid("这是订阅导入链接，请复制单条网络链接。")
             }
             if let label = unsupportedProxyLabels[scheme] {
-                return .invalid("暂不支持 \(label) 代理，请换用 vless://、trojan://、ss:// 或 socks5://。")
+                return .invalid("暂不支持 \(label)，请换用 vless://、trojan://、ss:// 或 socks5://。")
             }
             switch NodeURI.parse(text) {
             case .success(let spec):
@@ -386,7 +386,7 @@ public enum NodeInput {
             return .convert(conversion)
         }
         if isBase64SubscriptionPayload(text) {
-            return .invalid("这是订阅内容，请只复制其中一条代理链接。")
+            return .invalid("这是订阅内容，请只复制其中一条网络链接。")
         }
         switch NodeURI.parse(text) {
         case .success(let spec):

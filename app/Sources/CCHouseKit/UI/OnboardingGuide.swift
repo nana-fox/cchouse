@@ -37,10 +37,12 @@ struct OnboardingGuide: View {
                     .tracking(-0.2)
                     .foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(spec.lead)
-                    .font(.cc(.footnote))
-                    .foregroundStyle(Palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !spec.lead.isEmpty {
+                    Text(spec.lead)
+                        .font(.cc(.footnote))
+                        .foregroundStyle(Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if !spec.bullets.isEmpty {

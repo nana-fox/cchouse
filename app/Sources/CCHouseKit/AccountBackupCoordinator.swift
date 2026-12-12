@@ -200,13 +200,13 @@ enum AccountBackupCoordinator {
             case .exportStopUnconfirmed:
                 return "未能确认临时账号环境已关机，导出已中止，账号操作仍被锁定。"
             case .chromiumDowngrade(let sourceMajor, let targetMajor):
-                return "当前运行环境的 Chromium 主版本（\(targetMajor)）低于备份来源版本（\(sourceMajor)），无法直接恢复浏览器登录态；可改选仅恢复 Claude 登录态与配置，或先更新运行环境。"
+                return "当前浏览器版本（Chromium \(targetMajor)）低于备份来源（\(sourceMajor)），请在浏览器版本不低于来源的 cchouse 上恢复。"
             case .invalidAccountID:
                 return "账号 ID 格式无效，只能包含小写字母、数字和连字符。"
             case .duplicateAccountID(let id):
                 return "账号 ID「\(id.rawValue)」已被占用，请修改后重试。"
             case .corruptSecret(let reason):
-                return "读取或解析代理凭据失败：\(reason)"
+                return "读取或解析网络凭据失败：\(reason)"
             case .guestFailed(let reason):
                 return reason
             case .createdButGuestRestoreIncomplete(_, let name, let cancelled, let reason):
@@ -320,7 +320,7 @@ enum AccountBackupCoordinator {
                    configSnapshot.network == .fixedNode,
                    configSnapshot.proxy?.isPendingBinding != true {
                     guard let loaded = try store.secrets.load(host.id) else {
-                        throw BackupError.corruptSecret("未找到当前账号的代理凭据，无法连同代理导出")
+                        throw BackupError.corruptSecret("未找到当前账号的网络凭据，无法连同网络导出")
                     }
                     exportedSecret = loaded
                 } else {
@@ -561,7 +561,7 @@ enum AccountBackupCoordinator {
 
     private static func parseBackupNode(_ uri: String) throws -> NodeSpec {
         guard let node = try? NodeURI.parseStored(uri).get() else {
-            throw BackupError.corruptSecret("代理链接格式无效")
+            throw BackupError.corruptSecret("网络链接格式无效")
         }
         if let unsupported = node.unsupportedReason {
             throw BackupError.corruptSecret(unsupported)

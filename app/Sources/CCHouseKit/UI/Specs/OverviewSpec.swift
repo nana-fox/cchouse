@@ -17,9 +17,10 @@ struct OverviewSpec: Equatable {
 
     let refusal: String?
     private let checking: Bool
+    private let loginStartRefusal: String?
 
-    static func derive(lifecycleRefusal: String?, checking: Bool) -> Self {
-        Self(refusal: lifecycleRefusal, checking: checking)
+    static func derive(lifecycleRefusal: String?, checking: Bool, loginStartRefusal: String? = nil) -> Self {
+        Self(refusal: lifecycleRefusal, checking: checking, loginStartRefusal: loginStartRefusal)
     }
 
     func isEnabled(_ control: Control) -> Bool { disabledReason(control) == nil }
@@ -27,13 +28,14 @@ struct OverviewSpec: Equatable {
     func disabledReason(_ control: Control) -> String? {
         guard control.writes else { return nil }
         if let refusal { return refusal }
+        if control == .login, let loginStartRefusal { return loginStartRefusal }
         return control == .probe && checking ? "正在检测网络" : nil
     }
 }
 
 extension OverviewSpec {
-    /// The 网络 card's button: 绑定网络 wherever a proxy is still missing (docs/ux/README.md §9),
-    /// 更换 once one is bound. Only the unbound proxy account, which cannot start without it, makes it primary.
+    /// The 网络 card's button: 绑定网络 wherever a network is still missing (docs/ux/README.md §9),
+    /// 更换 once one is bound. Only the unbound fixed-network account, which cannot start without it, makes it primary.
     struct NetworkAction: Encodable, Equatable {
         let title: String
         let primary: Bool

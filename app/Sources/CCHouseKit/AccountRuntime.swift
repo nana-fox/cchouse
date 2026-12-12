@@ -143,12 +143,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
         var title: String {
             switch self {
-            case .ordinary: return "账号环境服务未响应"
-            case .boundFixedNode: return "已绑定网络，账号环境未响应"
+            case .ordinary: return "账号未响应"
+            case .boundFixedNode: return "已绑定网络，账号未响应"
             }
         }
 
-        var description: String { "\(title)。可关机后重新启动。" }
+        var description: String { "\(title)，请重启后再试。" }
         var errorDescription: String? { description }
     }
 
@@ -565,6 +565,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var preparationBlocksStart: () -> Bool = { false }
 
+    #if DEBUG
+    func setVMStateForTesting(_ newState: VMState) { vmState = newState }
+    #endif
+
     /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                owner: OperationPermit? = nil, bootNetworkOverride: NetworkMode? = nil,
@@ -576,7 +580,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             return
         }
         if preparationBlocksStart() {
-            completion?(.failure(RuntimeError("正在准备运行环境，请等待完成")))
+            completion?(.failure(RuntimeError("正在准备，请稍候")))
             return
         }
         if let refusal = lifecycleRefusal(for: owner) {

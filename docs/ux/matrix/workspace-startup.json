@@ -44,7 +44,7 @@
     "toolbar" : "已就绪 · 离线"
   },
   {
-    "banner" : "账号环境服务未响应。可关机后重新启动。",
+    "banner" : "账号未响应，请重启后再试。",
     "desktopOverlay" : false,
     "dot" : "灰",
     "halo" : false,

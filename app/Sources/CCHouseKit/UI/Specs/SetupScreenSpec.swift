@@ -24,7 +24,7 @@ struct SetupScreenSpec: Equatable, Encodable {
 
     static func derive(_ snapshot: SetupSnapshot) -> Self {
         let paused = snapshot.paused && !snapshot.working && !snapshot.failed
-        let title = paused ? "运行环境下载已暂停" : (snapshot.updating ? "更新运行环境" : "正在准备 cchouse")
+        let title = paused ? "下载已暂停" : (snapshot.updating ? (snapshot.failed ? "更新失败" : "正在更新") : "正在准备 cchouse")
         let primaryTitle: String
         if snapshot.hasPartial { primaryTitle = "继续下载" }
         else if snapshot.failed { primaryTitle = "重试" }

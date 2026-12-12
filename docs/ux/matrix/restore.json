@@ -51,7 +51,7 @@
   {
     "failedNodeNote" : "备份中的网络不可用，恢复后需重新绑定。",
     "id" : "preview-failed",
-    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：代理用户名或密码错误",
+    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：网络用户名或密码错误",
     "spec" : {
       "canGoToNew" : false,
       "hasCancel" : true,
@@ -110,17 +110,17 @@
   {
     "id" : "done-pending",
     "spec" : {
-      "browserNote" : "Google 等站点可能需要重新确认一次登录。",
       "canGoToNew" : false,
       "hasCancel" : false,
       "isWorking" : false,
+      "pendingNote" : "绑定独立网络后即可启动。",
       "primaryTitle" : "绑定网络"
     }
   },
   {
     "id" : "done-browser",
     "spec" : {
-      "browserNote" : "Google 等站点可能需要重新确认一次登录。",
+      "browserNote" : "Google 等站点可能需要重新登录。",
       "canGoToNew" : false,
       "hasCancel" : false,
       "isWorking" : false,

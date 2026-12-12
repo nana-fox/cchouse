@@ -21,12 +21,14 @@ struct AccountEntrySpec: Encodable {
 
 struct RestoreSheetSpec: Encodable {
     static let failedNodeNote = "备份中的网络不可用，恢复后需重新绑定。"
+    static let pendingNodeNote = "绑定独立网络后即可启动。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
     var isWorking = false
     var canGoToNew = false
     var browserNote: String? = nil
+    var pendingNote: String? = nil
 
     static func derive(phase: RestoreFlow.Phase, pendingNode: Bool = false) -> Self {
         switch phase {
@@ -37,14 +39,16 @@ struct RestoreSheetSpec: Encodable {
         case .createdIncomplete: return .init(primaryTitle: "前往账号")
         case .ready(_, let restoredBrowser):
             return .init(primaryTitle: pendingNode ? "绑定网络" : "打开", secondaryTitle: pendingNode ? nil : "完成",
-                         browserNote: restoredBrowser ? "Google 等站点可能需要重新确认一次登录。" : nil)
+                         browserNote: !pendingNode && restoredBrowser ? "Google 等站点可能需要重新登录。" : nil,
+                         pendingNote: pendingNode ? pendingNodeNote : nil)
         }
     }
 }
 
 struct ExportSheetSpec: Encodable {
-    /// Issue #176: what a bound proxy backup carries, said before the passphrase is chosen.
-    static let nodeSecretNote = "备份包含代理连接信息，并使用此密码加密。"
+    /// Combined standing note on the export form (docs/ux/README.md §8).
+    static let standardNote = "仅备份账号配置和已有登录状态，其他文件请另存。"
+    static let nodeSecretNote = "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
@@ -55,6 +59,10 @@ struct ExportSheetSpec: Encodable {
     /// Only a bound fixed node has connection details to export; pending binding, host-direct and offline do not.
     static func includesNodeSecret(mode: NetworkMode, needsBinding: Bool) -> Bool {
         mode == .fixedNode && !needsBinding
+    }
+
+    static func summaryNote(mode: NetworkMode, needsBinding: Bool) -> String {
+        includesNodeSecret(mode: mode, needsBinding: needsBinding) ? nodeSecretNote : standardNote
     }
 
     static func derive(phase: ExportBackupSheet.Phase, mode: NetworkMode, needsBinding: Bool,
