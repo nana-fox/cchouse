@@ -234,12 +234,271 @@ final class BaseBackgroundSetupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: partFile.path))
     }
 
+    // MARK: - Second-round P1 & P2 regression tests
+
+    func testYieldWhenBaseBecomesUnreadableExitsProvisioningAndStartsOnce() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                delayCancelRelease: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertTrue(model.baseSetup.needsYieldForAccountStart)
+
+        var yieldCount = 0
+        let originalYield = rt.yieldBeforeStartVM
+        rt.yieldBeforeStartVM = {
+            yieldCount += 1
+            await originalYield()
+        }
+
+        var startFinished = false
+        rt.start { _ in startFinished = true }
+        try await waitUntil { await worker.provisionCancelled }
+
+        // Remove base directory while provisioning is releasing so store.baseInfo becomes nil.
+        try FileManager.default.removeItem(at: model.store.paths.baseDir)
+        await worker.releaseCancel()
+        try await waitUntil { startFinished }
+
+        XCTAssertEqual(yieldCount, 1, "single start must yield at most once even if base becomes unreadable")
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+        XCTAssertFalse(model.baseSetup.needsYieldForAccountStart)
+        XCTAssertFalse(model.baseSetup.hasActiveWork)
+    }
+
+    func testManualUpdateTakeoverArbitratesAccountStartDuringDrainAndProvisioning() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+
+        // Subcase A: manual updateBase() takes over while background VM is still releasing (draining).
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                    delayCancelRelease: true)
+            let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+            defer { dispose(model, rt, root) }
+
+            model.prepareRuntimeOnFirstWindow()
+            try await waitUntil { await worker.provisionCalls == 1 }
+
+            // User clicks manual update while background VM is running -> foreground drains old background VM.
+            model.updateBase()
+            XCTAssertTrue(model.baseSetup.isWorking)
+            XCTAssertTrue(rt.needsYieldBeforeStartVM(), "draining old background VM must still arbitrate account start")
+
+            var startContinued = false
+            rt.start { _ in startContinued = true }
+            XCTAssertFalse(startContinued)
+            await worker.releaseCancel()
+            try await waitUntil { startContinued }
+            XCTAssertFalse(model.baseSetup.isWorking)
+        }
+
+        // Subcase B: manual updateBase() is in foreground provisioning -> account start preempts & waits.
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                    delayCancelRelease: true)
+            let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+            defer { dispose(model, rt, root) }
+
+            model.updateBase()
+            try await waitUntil { await worker.provisionCalls == 1 }
+            XCTAssertTrue(model.baseSetup.isWorking)
+            XCTAssertTrue(rt.needsYieldBeforeStartVM(), "foreground manual provisioning must arbitrate account start")
+
+            var startContinued = false
+            rt.start { _ in startContinued = true }
+            XCTAssertEqual(rt.vmState, .starting)
+            XCTAssertFalse(startContinued)
+            try await waitUntil { await worker.provisionCancelled }
+            XCTAssertFalse(startContinued)
+
+            await worker.releaseCancel()
+            try await waitUntil { startContinued }
+            XCTAssertFalse(model.baseSetup.isWorking)
+            XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+        }
+
+        // Subcase C: manual updateBase() is only downloading -> account start is NOT blocked or yielded.
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
+            let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+            defer { dispose(model, rt, root) }
+
+            model.updateBase()
+            try await waitUntil { await worker.downloadCalls == 1 }
+            XCTAssertTrue(model.baseSetup.isWorking)
+            XCTAssertFalse(rt.preparationBlocksStart())
+            XCTAssertFalse(rt.needsYieldBeforeStartVM(), "foreground download with usable old base must not block account start")
+            model.baseSetup.stop()
+            await model.baseSetup.waitUntilStopped()
+        }
+    }
+
+    func testFirstWindowAutoSetupDoesNotDowngradeNewerBaseOrUnknownSameVersionWhenInstallingClaude() async throws {
+        // Subcase A: 0 accounts, missing Claude Code, installed base is NEWER (13.20261212.1 > 13.20261211.1).
+        do {
+            let newerDiskID = String(repeating: "9", count: 64)
+            let bundledDiskID = String(repeating: "2", count: 64)
+            let claudeMedia = Data("fixture-claude".utf8)
+            let manifest = try makeManifest(diskID: bundledDiskID, version: "13.20261211.1",
+                                            claudeRawData: claudeMedia)
+            let worker = ControlledBackgroundWorker(newDiskID: bundledDiskID, claudeMedia: claudeMedia)
+            _ = NSApplication.shared
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-auto-newer-\(UUID().uuidString.prefix(8))")
+            let paths = CCHPaths(root: root)
+            let seed = AccountStore(paths: paths, secrets: MemorySecretStore())
+            try seed.prepareDirectories()
+            try commitFixtureBase(in: seed, diskID: newerDiskID, version: "13.20261212.1")
+            let model = try AppModel(
+                paths: paths, secrets: MemorySecretStore(),
+                baseSetupInputs: .init(manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)
+            )
+            defer {
+                model.baseSetup.stop()
+                model.shutdownControl()
+                try? FileManager.default.removeItem(at: root)
+            }
+
+            XCTAssertTrue(model.showsSetupPage)
+            model.prepareRuntimeOnFirstWindow()
+            await model.baseSetup.waitUntilStopped()
+
+            let sysDownloads = await worker.downloadCalls
+            let provisions = await worker.provisionCalls
+            XCTAssertEqual(sysDownloads, 0, "first-window auto Claude install must not download older base")
+            XCTAssertEqual(provisions, 0, "first-window auto Claude install must not provision older base")
+            XCTAssertEqual(model.store.baseInfo?.diskID, newerDiskID)
+            XCTAssertEqual(model.claudeCache.installedVersion, manifest.claudeCode.version)
+        }
+
+        // Subcase B: 0 accounts, missing Claude Code, installed base has same version with unknown diskID.
+        do {
+            let unknownDiskID = String(repeating: "7", count: 64)
+            let bundledDiskID = String(repeating: "2", count: 64)
+            let claudeMedia = Data("fixture-claude".utf8)
+            let manifest = try makeManifest(diskID: bundledDiskID, version: "13.20261211.1",
+                                            overrideSupersedes: .some([String(repeating: "1", count: 64)]),
+                                            claudeRawData: claudeMedia)
+            let worker = ControlledBackgroundWorker(newDiskID: bundledDiskID, claudeMedia: claudeMedia)
+            _ = NSApplication.shared
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-auto-unknown-\(UUID().uuidString.prefix(8))")
+            let paths = CCHPaths(root: root)
+            let seed = AccountStore(paths: paths, secrets: MemorySecretStore())
+            try seed.prepareDirectories()
+            try commitFixtureBase(in: seed, diskID: unknownDiskID, version: "13.20261211.1")
+            let model = try AppModel(
+                paths: paths, secrets: MemorySecretStore(),
+                baseSetupInputs: .init(manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)
+            )
+            defer {
+                model.baseSetup.stop()
+                model.shutdownControl()
+                try? FileManager.default.removeItem(at: root)
+            }
+
+            model.prepareRuntimeOnFirstWindow()
+            await model.baseSetup.waitUntilStopped()
+
+            let sysDownloads = await worker.downloadCalls
+            let provisions = await worker.provisionCalls
+            XCTAssertEqual(sysDownloads, 0, "first-window auto Claude install must not replace unknown same-version base")
+            XCTAssertEqual(provisions, 0)
+            XCTAssertEqual(model.store.baseInfo?.diskID, unknownDiskID)
+        }
+    }
+
+    func testCancelPendingStartClearsBootTextAndReChecksIdleAfterRelease() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                delayCancelRelease: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+
+        var failures = 0
+        rt.start { if case .failure = $0 { failures += 1 } }
+        rt.start { if case .failure = $0 { failures += 1 } }
+        XCTAssertEqual(rt.vmState, .starting)
+        XCTAssertNotNil(rt.bootText)
+        try await waitUntil { await worker.provisionCancelled }
+
+        // User stops the account while provisioning VM is still releasing.
+        rt.stop()
+        XCTAssertEqual(failures, 2)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertNil(rt.bootText, "cancelling pending start must clear stale bootText")
+
+        // Release old provisioning task -> BaseSetup proactively re-checks idle and resumes provisioning!
+        await worker.clearSuspension()
+        await worker.releaseCancel()
+        try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
+        let downloads = await worker.downloadCalls
+        let provisions = await worker.provisionCalls
+        XCTAssertEqual(downloads, 1)
+        XCTAssertEqual(provisions, 2)
+    }
+
+    func testBusyYieldDuringExtractionPreservesComponentsAndResumesWhenIdle() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, throwBusyYieldOnce: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        // Hold a plugin edit permit so canProvisionBaseInBackground is false when busy yield completes.
+        let editPermit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { model.baseSetup.backgroundPhase == .waitingForIdle }
+        // Now release permit -> background provisioning starts, hits ResourceBusyYield once (e.g. concurrent edit),
+        // preserves components, and proactively re-checks idle to complete commit!
+        rt.finishPluginEdit(editPermit)
+        try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
+
+        let downloads = await worker.downloadCalls
+        let provisions = await worker.provisionCalls
+        XCTAssertEqual(downloads, 1, "busy yield must preserve verified components without re-downloading")
+        XCTAssertEqual(provisions, 2)
+    }
+
+    func testBundledRealManifestUpgradesKnownSameVersionPredecessorAndRejectsDowngradeEvenIfListed() throws {
+        // Load the real bundled app/Resources/runtime-manifest.json unmodified.
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        let realManifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: file))
+        try realManifest.validate()
+
+        let predecessorID = "f1b81ff37878789b1f55de70f5d52b1cb47fa9414c7e185ff1af23aa129b10c4"
+        let hash = String(repeating: "a", count: 64)
+        let sameVersionPredecessor = BaseManifest(version: realManifest.manifestVersion, diskID: predecessorID,
+                                                  diskSHA256: hash, diskSize: 1, efiSHA256: hash)
+        XCTAssertTrue(RuntimeFreshness.canAutoUpgrade(installed: sameVersionPredecessor, to: realManifest),
+                      "real bundled manifest must auto-upgrade known same-version predecessor")
+
+        // Even if a manifest mistakenly lists a newer version's diskID in supersedes_disk_ids,
+        // explicit version downgrade must still be rejected.
+        let newerInstalled = BaseManifest(version: "13.20261299.1", diskID: predecessorID,
+                                          diskSHA256: hash, diskSize: 1, efiSHA256: hash)
+        XCTAssertFalse(RuntimeFreshness.canAutoUpgrade(installed: newerInstalled, to: realManifest),
+                       "supersedes_disk_ids must only apply to same-version revisions, never override a downgrade")
+    }
+
     // MARK: - P1-3: Forward-only automatic upgrade direction
 
     func testAutoUpgradeDirectionSameVersionForward() async throws {
         let oldDiskID = String(repeating: "1", count: 64)
         let newDiskID = String(repeating: "2", count: 64)
-        let manifest = try makeManifest(diskID: newDiskID, version: "13.20261211.1", supersedes: [oldDiskID])
+        let manifest = try makeManifest(diskID: newDiskID, version: "13.20261211.1", overrideSupersedes: .some([oldDiskID]))
         let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
         let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID, oldVersion: "13.20261211.1")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -256,7 +515,7 @@ final class BaseBackgroundSetupTests: XCTestCase {
     func testAutoUpgradeDirectionDowngradeRejected() async throws {
         let newerDiskID = String(repeating: "9", count: 64)
         let olderDiskID = String(repeating: "2", count: 64)
-        let manifest = try makeManifest(diskID: olderDiskID, version: "13.20261211.1")
+        let manifest = try makeManifest(diskID: olderDiskID, version: "13.20261211.1", overrideSupersedes: .some(nil))
         let worker = ControlledBackgroundWorker(newDiskID: olderDiskID)
         let (store, cache, root) = try makeStoreFixture(oldDiskID: newerDiskID, oldVersion: "13.20261212.1")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -277,7 +536,8 @@ final class BaseBackgroundSetupTests: XCTestCase {
         let unknownDiskID = String(repeating: "7", count: 64)
         let targetDiskID = String(repeating: "2", count: 64)
         // Same version, unknownDiskID is NOT listed in supersedes_disk_ids.
-        let manifest = try makeManifest(diskID: targetDiskID, version: "13.20261211.1", supersedes: [String(repeating: "1", count: 64)])
+        let manifest = try makeManifest(diskID: targetDiskID, version: "13.20261211.1",
+                                        overrideSupersedes: .some([String(repeating: "1", count: 64)]))
         let worker = ControlledBackgroundWorker(newDiskID: targetDiskID)
         let (store, cache, root) = try makeStoreFixture(oldDiskID: unknownDiskID, oldVersion: "13.20261211.1")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -317,6 +577,10 @@ final class BaseBackgroundSetupTests: XCTestCase {
         let indexData = Data("bundled-index".utf8)
         try indexData.write(to: resources.appendingPathComponent("guest/Packages.gz"))
         let debData = Data("deb-pkg".utf8)
+        let debHash = sha256Hex(debData)
+        // Pre-populate the verified deb cache so the assertion isolates the two image mirrors.
+        try FileManager.default.createDirectory(at: store.paths.downloadsSHA256Dir, withIntermediateDirectories: true)
+        try FileOps.writeAtomically(debData, to: store.paths.downloadsSHA256Dir.appendingPathComponent(debHash), mode: 0o600)
         let claudeData = Data("claude-bin".utf8)
         let newDiskID = String(repeating: "2", count: 64)
         let manifestJSON: [String: Any] = [
@@ -697,14 +961,24 @@ final class BaseBackgroundSetupTests: XCTestCase {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func makeManifest(diskID: String, version: String? = nil, supersedes: [String]? = nil) throws -> RuntimeManifest {
+    private func makeManifest(diskID: String, version: String? = nil,
+                              overrideSupersedes: [String]?? = nil,
+                              claudeRawData: Data? = nil) throws -> RuntimeManifest {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Resources/runtime-manifest.json")
         var data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         data["disk_id"] = diskID
         if let version { data["manifest_version"] = version }
-        if let supersedes { data["supersedes_disk_ids"] = supersedes }
-        else { data.removeValue(forKey: "supersedes_disk_ids") }
+        if let overrideSupersedes {
+            if let list = overrideSupersedes { data["supersedes_disk_ids"] = list }
+            else { data.removeValue(forKey: "supersedes_disk_ids") }
+        }
+        if let claudeRawData {
+            var claude = try XCTUnwrap(data["claude_code"] as? [String: Any])
+            claude["raw_sha256"] = sha256Hex(claudeRawData)
+            claude["raw_size_bytes"] = claudeRawData.count
+            data["claude_code"] = claude
+        }
         return try JSONDecoder().decode(RuntimeManifest.self, from: JSONSerialization.data(withJSONObject: data))
     }
 
@@ -808,6 +1082,8 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
     let downloadError: Error?
     let corruptProvision: Bool
     var transientDownloadFailures: Int
+    var throwBusyYieldOnce: Bool
+    let claudeMedia: Data?
 
     var downloadCalls = 0
     var provisionCalls = 0
@@ -820,7 +1096,8 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
 
     init(newDiskID: String, suspendDownload: Bool = false, suspendStage: ProvisioningStage? = nil,
          delayCancelRelease: Bool = false, downloadError: Error? = nil,
-         corruptProvision: Bool = false, transientDownloadFailures: Int = 0) {
+         corruptProvision: Bool = false, transientDownloadFailures: Int = 0,
+         throwBusyYieldOnce: Bool = false, claudeMedia: Data? = nil) {
         self.newDiskID = newDiskID
         self.suspendDownload = suspendDownload
         self.suspendStage = suspendStage
@@ -828,6 +1105,8 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         self.downloadError = downloadError
         self.corruptProvision = corruptProvision
         self.transientDownloadFailures = transientDownloadFailures
+        self.throwBusyYieldOnce = throwBusyYieldOnce
+        self.claudeMedia = claudeMedia
     }
 
     func releaseProvision() {
@@ -869,6 +1148,11 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         if suspendDownload {
             try await Task.sleep(for: .seconds(30))
         }
+        if let claudeMedia {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-claude-\(UUID())")
+            try FileOps.writeAtomically(claudeMedia, to: file, mode: 0o600)
+            return .raw(file)
+        }
         return .raw(URL(fileURLWithPath: "/tmp/unused"))
     }
 
@@ -881,6 +1165,10 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         provisionCalls += 1
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        if throwBusyYieldOnce {
+            throwBusyYieldOnce = false
+            throw BaseSetup.ResourceBusyYield()
+        }
         if let stage = suspendStage, !provisionReleased {
             progress(.init(stage: stage, fractionCompleted: stage == .verifying ? 0.92 : 0.5))
             do {

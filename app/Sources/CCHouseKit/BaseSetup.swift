@@ -31,6 +31,18 @@ final class BaseSetup: ObservableObject {
         case claude(PreparedClaudeComponent)
     }
 
+    /// Thrown by `beforeVMStart` when resources became busy during extraction/seed creation,
+    /// so background provisioning preserves verified components and re-enters `waitingForIdle`.
+    struct ResourceBusyYield: Error {}
+
+    private enum ForegroundArbitrationStage {
+        case idle
+        case drainingBackground
+        case downloading
+        case provisioning
+        case verifying
+    }
+
     @Published private(set) var state: State = .idle
     @Published private(set) var backgroundPhase: BackgroundPhase = .idle
     @Published private(set) var downloadPaused: Bool
@@ -40,6 +52,7 @@ final class BaseSetup: ObservableObject {
     private var installFraction: Double?
     private var claudeDownloading = false
     private var work: Task<Void, Never>?
+    private var foregroundStage: ForegroundArbitrationStage = .idle
     private var backgroundTask: Task<Void, Never>?
     private var backgroundTaskID: UUID?
     private var idleGraceTask: Task<Void, Never>?
@@ -158,10 +171,17 @@ final class BaseSetup: ObservableObject {
     /// Any live task (foreground or background) that quit must cancel and drain, and that
     /// `discardResume()` must not race against.
     var hasActiveWork: Bool { work != nil || backgroundTask != nil || idleGraceTask != nil }
-    /// True when background provisioning is active (or about to start) and its VM has not yet
-    /// been released, so an account start request must preempt and wait for release first.
+    /// True when provisioning (background or foreground takeover) holds an active task whose VM
+    /// has not yet been released, so an account start request must preempt and wait for release first.
     var needsYieldForAccountStart: Bool {
-        (backgroundPhase == .provisioning && !backgroundProvisioningVMReleased) || idleGraceTask != nil
+        if backgroundPhase == .provisioning, !backgroundProvisioningVMReleased, backgroundTask != nil {
+            return true
+        }
+        if idleGraceTask != nil { return true }
+        if work != nil, foregroundStage == .drainingBackground || foregroundStage == .provisioning {
+            return true
+        }
+        return false
     }
     var needsAttention: Bool {
         if case .failed = state { return true }
@@ -169,14 +189,21 @@ final class BaseSetup: ObservableObject {
     }
     private var pauseFile: URL { store.paths.runDir.appendingPathComponent("base-paused") }
 
-    func start() {
+    func start(allowNonForwardBaseReplacement: Bool = true) {
         guard !stopped, work == nil, !claudeCache.isWorking else { return }
         guard let inputs else {
             state = .failed("应用内置的运行环境文件缺失或无效。请重新安装 cchouse。已下载的部分已保留。", detail: nil)
             return
         }
         let manifest = inputs.manifest
-        let systemNeeded = store.baseInfo?.diskID != manifest.diskID
+        let systemNeeded: Bool
+        if let installed = store.baseInfo {
+            systemNeeded = allowNonForwardBaseReplacement
+                ? installed.diskID != manifest.diskID
+                : RuntimeFreshness.canAutoUpgrade(installed: installed, to: manifest)
+        } else {
+            systemNeeded = true
+        }
         let installed = claudeCache.installedVersion.flatMap(ReleaseVersion.init)
         let pinned = ReleaseVersion(manifest.claudeCode.version)
         let claudeNeeded = installed.map { current in pinned.map { current < $0 } ?? true } ?? true
@@ -188,6 +215,7 @@ final class BaseSetup: ObservableObject {
         } catch { state = Self.failure(error); return }
 
         // Stop any silent background work before starting foreground preparation.
+        let drainingBackgroundVM = backgroundPhase == .provisioning && !backgroundProvisioningVMReleased && backgroundTask != nil
         let previousBackground = cancelBackgroundTask()
 
         let id = UUID()
@@ -196,17 +224,35 @@ final class BaseSetup: ObservableObject {
         claudeProgress = nil
         installFraction = nil
         claudeDownloading = claudeNeeded
+        foregroundStage = drainingBackgroundVM ? .drainingBackground : .downloading
         work = Task {
+            defer {
+                if self.generation == id { self.foregroundStage = .idle }
+            }
             await previousBackground?.value
+            if self.generation == id { self.foregroundStage = .downloading }
             var succeeded = false
             do {
                 try Task.checkCancellation()
                 let claude = try await Self.prepare(inputs, store: store, systemNeeded: systemNeeded, claudeNeeded: claudeNeeded,
                     systemProgress: downloadCallback(id, total: total, claude: false),
                     claudeProgress: downloadCallback(id, total: total, claude: true),
+                    onProvisionStart: { [self] in
+                        await MainActor.run {
+                            guard self.generation == id else { return }
+                            self.foregroundStage = .provisioning
+                        }
+                    },
+                    onProvisionVMReleased: { [self] in
+                        await MainActor.run {
+                            guard self.generation == id else { return }
+                            self.foregroundStage = .verifying
+                        }
+                    },
                     installProgress: { [self] progress in
                         DispatchQueue.main.async {
                             guard self.accepts(id) else { return }
+                            if progress.stage == .verifying { self.foregroundStage = .verifying }
                             self.installFraction = progress.fractionCompleted * 0.9
                             self.showProgress(total: total)
                         }
@@ -220,7 +266,7 @@ final class BaseSetup: ObservableObject {
                 succeeded = true
                 state = .idle
             } catch {
-                if Task.isCancelled {
+                if Task.isCancelled || error is CancellationError || error is ResourceBusyYield {
                     state = .idle
                 } else {
                     let failure = Self.failure(error)
@@ -268,25 +314,41 @@ final class BaseSetup: ObservableObject {
         scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
     }
 
-    /// Preempts unfinished background provisioning (before VM release) so an account VM never
-    /// competes with the 4 GB provisioning VM. Waits until the provisioning VM has stopped and
-    /// released, while keeping verified downloaded components ready for the next idle window.
+    /// Preempts unfinished provisioning (background or foreground takeover, before VM release) so
+    /// an account VM never competes with the 4 GB provisioning VM. Waits until the provisioning VM
+    /// has stopped and released, and unconditionally exits `.provisioning` for the yielded task.
     func yieldForAccountStart() async {
         if let grace = idleGraceTask {
             grace.cancel()
             idleGraceTask = nil
             await grace.value
         }
+        if let fg = work, foregroundStage == .drainingBackground || foregroundStage == .provisioning {
+            fg.cancel()
+            await fg.value
+            return
+        }
         guard backgroundPhase == .provisioning, !backgroundProvisioningVMReleased else { return }
         let components = preparedSystemComponents
-        backgroundGeneration = UUID()
+        let yieldGen = UUID()
+        backgroundGeneration = yieldGen
         let task = backgroundTask
         task?.cancel()
         await task?.value
-        if !stopped, work == nil, backgroundTask == nil, let components,
+        // Only the caller that still owns `yieldGen` transitions state out of `.provisioning`.
+        guard backgroundGeneration == yieldGen else { return }
+        backgroundProvisioningVMReleased = false
+        if !stopped, !downloadPaused, work == nil, backgroundTask == nil, let components,
            let inputs, RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: inputs.manifest) {
             preparedSystemComponents = components
             backgroundPhase = .waitingForIdle
+            // If the pending account start was cancelled while releasing, re-check idle proactively.
+            if canProvisionNow() {
+                scheduleBackgroundProvisioningWhenIdle(inputs: inputs, components: components)
+            }
+        } else {
+            preparedSystemComponents = nil
+            backgroundPhase = .idle
         }
     }
 
@@ -446,9 +508,15 @@ final class BaseSetup: ObservableObject {
         backgroundFailureRetryableOnNetwork = false
         backgroundPhase = .provisioning
         backgroundTask = Task {
+            var shouldRecheckIdle = false
             defer {
                 if self.backgroundTaskID == taskID { self.backgroundTask = nil }
                 if self.backgroundGeneration == id { self.backgroundProvisioningVMReleased = false }
+                if shouldRecheckIdle, !self.stopped, !self.downloadPaused, self.work == nil,
+                   self.backgroundTask == nil, self.backgroundPhase == .waitingForIdle,
+                   self.canProvisionNow() {
+                    self.notifyResourceAvailabilityChanged()
+                }
             }
             let manifest = inputs.manifest
             var succeeded = false
@@ -484,6 +552,13 @@ final class BaseSetup: ObservableObject {
                 if self.backgroundGeneration == id {
                     self.preparedSystemComponents = nil
                     self.backgroundPhase = .idle
+                }
+            } catch is ResourceBusyYield {
+                if self.backgroundGeneration == id {
+                    // Resources became busy before VM start: keep verified components for next idle window.
+                    self.preparedSystemComponents = components
+                    self.backgroundPhase = .waitingForIdle
+                    shouldRecheckIdle = true
                 }
             } catch is CancellationError {
                 if self.backgroundGeneration == id {
@@ -563,6 +638,8 @@ final class BaseSetup: ObservableObject {
         _ inputs: Inputs, store: AccountStore, systemNeeded: Bool, claudeNeeded: Bool,
         systemProgress: @escaping @Sendable (ComponentDownloadProgress) -> Void,
         claudeProgress: @escaping @Sendable (ComponentDownloadProgress) -> Void,
+        onProvisionStart: @escaping @Sendable () async -> Void,
+        onProvisionVMReleased: @escaping @Sendable () async -> Void,
         installProgress: @escaping @Sendable (ProvisioningProgress) -> Void
     ) async throws -> PreparedClaudeComponent? {
         let manifest = inputs.manifest
@@ -572,10 +649,12 @@ final class BaseSetup: ObservableObject {
             if systemNeeded {
                 group.addTask {
                     let components = try await inputs.downloader.prepareSystemComponents(manifest, progress: systemProgress)
+                    await onProvisionStart()
                     let bin = try await inputs.guestBin.prepareGuestBin()
                     let result = try await inputs.provisioner.provision(components, stagingDir: staging, guestBinDir: bin,
                                                                 progress: installProgress)
                     guard result.succeeded else { throw ProvisioningError.invalidImage }
+                    await onProvisionVMReleased()
                     return .system
                 }
             }

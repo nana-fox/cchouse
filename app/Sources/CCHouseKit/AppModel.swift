@@ -236,10 +236,11 @@ final class AppModel: ObservableObject {
             beforeVMStart: { [weak self] in
                 let shouldYield = await MainActor.run { [weak self] () -> Bool in
                     guard let self else { return true }
-                    // Foreground first-time setup runs without idle restriction; background provisioning must yield if busy.
-                    return self.baseSetup?.backgroundPhase == .provisioning && !self.canProvisionBaseInBackground
+                    // First-time setup (no base yet) runs without idle restriction; once a usable base
+                    // exists, both background and foreground provisioning must yield if accounts are busy.
+                    return self.baseAvailable && !self.canProvisionBaseInBackground
                 }
-                if shouldYield { throw CancellationError() }
+                if shouldYield { throw BaseSetup.ResourceBusyYield() }
             }
         ))
         baseSetup = BaseSetup(
@@ -625,7 +626,7 @@ final class AppModel: ObservableObject {
         let spec = SetupScreenSpec.derive(.init(surface: .page, needsSetup: showsSetupPage,
                                                paused: baseSetup.downloadPaused))
         if spec.autoStart && runtimes.isEmpty {
-            startRuntimePreparation()
+            startRuntimePreparation(automatic: true)
         } else if baseAvailable, RuntimeFreshness.canAutoUpgrade(installed: baseInfo, to: baseSetup.manifest) {
             baseSetup.startBackgroundIfNeeded()
         }
@@ -638,10 +639,10 @@ final class AppModel: ObservableObject {
         return runtimes.contains { $0.vmState != .stopped } ? "请先将所有账号关机" : nil
     }
 
-    func startRuntimePreparation() {
+    func startRuntimePreparation(automatic: Bool = false) {
         guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
         if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
-        baseSetup.start()
+        baseSetup.start(allowNonForwardBaseReplacement: !automatic)
     }
 
     func updateBase() {

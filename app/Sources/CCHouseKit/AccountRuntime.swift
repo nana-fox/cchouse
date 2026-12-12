@@ -582,7 +582,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         guard let pending = pendingStartYield else { return }
         pendingStartYield = nil
         pending.task.cancel()
-        if vm == nil && vmState == .starting { vmState = .stopped }
+        if vm == nil && vmState == .starting {
+            vmState = .stopped
+            bootText = nil
+        }
         pending.waiters.forEach { $0(.failure(error)) }
     }
 
@@ -641,9 +644,14 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                 guard !Task.isCancelled, let pending = self.pendingStartYield, pending.id == yieldID else { return }
                 self.pendingStartYield = nil
                 self.vmState = .stopped
+                self.bootText = nil
                 let waiters = pending.waiters
                 let fanout: (Result<Void, Error>) -> Void = { result in
                     waiters.forEach { $0(result) }
+                }
+                if let refusal = self.lifecycleRefusal(for: owner) {
+                    fanout(.failure(RuntimeError(refusal)))
+                    return
                 }
                 self.start(displayPixels: displayPixels, bootText: bootLabel, owner: owner,
                            bootNetworkOverride: bootNetworkOverride, desktopMaintenance: desktopMaintenance,

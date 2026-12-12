@@ -44,19 +44,23 @@ public enum RuntimeFreshness {
         return installedDiskID != bundledDiskID
     }
 
-    /// Automatic background replacement only moves forward: either `bundled` explicitly lists
-    /// `installed.diskID` as a known predecessor (for same-version revisions) or `bundled.manifestVersion`
-    /// is strictly newer than `installed.version`. Downgrades and unknown directions stay manual.
+    /// Automatic background replacement only moves forward: either `bundled.manifestVersion` is
+    /// strictly newer than `installed.version`, or both share the exact same version and `bundled`
+    /// explicitly lists `installed.diskID` in `supersedesDiskIDs`. Explicit version downgrades and
+    /// unknown same-version directions stay manual.
     public static func canAutoUpgrade(installed: BaseManifest?, to bundled: RuntimeManifest?) -> Bool {
         guard let installed, let bundled, installed.diskID != bundled.diskID else { return false }
-        if let supersedes = bundled.supersedesDiskIDs, supersedes.contains(installed.diskID) {
-            return true
-        }
         guard let current = ReleaseVersion(installed.version),
               let target = ReleaseVersion(bundled.manifestVersion) else {
             return false
         }
-        return current < target
+        if current < target { return true }
+        if current == target,
+           let supersedes = bundled.supersedesDiskIDs,
+           supersedes.contains(installed.diskID) {
+            return true
+        }
+        return false
     }
 }
 
