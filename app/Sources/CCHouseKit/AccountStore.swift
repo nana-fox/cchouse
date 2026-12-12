@@ -1745,7 +1745,10 @@ extension AccountStore {
                   registration == media.registration || registration == rebound else {
                 throw StoreError.transactionPending(id)
             }
-            if registration != rebound { try rebound?.write(in: directory, root: paths.root) }
+            if registration != rebound {
+                try requireWritesOpen()
+                try rebound?.write(in: directory, root: paths.root)
+            }
         }
         try retireTxn(record)
         return config

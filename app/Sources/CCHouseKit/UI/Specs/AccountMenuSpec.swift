@@ -85,7 +85,7 @@ extension AppModel {
     func moreMenuSpec(for rt: AccountRuntime, cliInstalled override: Bool? = nil) -> MoreMenuSpec {
         let cliInstalled = override ?? self.cliInstalled
         return .derive(power: rt.powerControl,
-                       operationStatus: rt.operation?.kind.status, cliInstalled: cliInstalled,
+                       operationStatus: rt.operationStatus, cliInstalled: cliInstalled,
                        showsDefaultControls: Self.showsDefaultControls(accounts: runtimes.count, cliInstalled: cliInstalled),
                        isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseBlocksAccountActions)
     }

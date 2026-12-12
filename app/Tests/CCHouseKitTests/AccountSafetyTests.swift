@@ -657,6 +657,42 @@ final class AccountSafetyTests: XCTestCase {
         }
     }
 
+    func testControlStartJoinsUpgradeWhileOtherActionsStayBlocked() async throws {
+        _ = NSApplication.shared
+        let store = try fixture()
+        try installBase(store, disk: "source", efi: "efi", version: "13.20261204.1")
+        _ = try store.create(id: id, displayName: "升级", tier: .light, network: .offline,
+                             node: nil, secret: nil, probe: nil)
+        let model = try AppModel(paths: store.paths)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: file))
+        rt.upgradeManifest = { manifest }
+        rt.prepareUpgradePackages = { _ in
+            try await Task.sleep(for: .milliseconds(500))
+            throw ComponentDownloader.Failure.invalidCacheEntry
+        }
+        var failure: String?
+        rt.start { if case .failure(let error) = $0 { failure = String(describing: error) } }
+        let socket = store.paths.controlSocket.path
+        let stop = try await Self.control(.stop(id), socket: socket)
+        XCTAssertEqual(stop.code, "busy")
+        XCTAssertEqual(stop.error, "正在启动…")
+        let session = AttachV2(cols: 80, rows: 24, tty: true, stdin: nil, cwd: .guestHome, exec: ["claude"])
+        let account = id
+        async let start = Self.control(.start(account), socket: socket)
+        async let attach = Self.control(.attachV2(account, session), socket: socket)
+        for joined in try await [start, attach] {
+            XCTAssertEqual(joined.code, "start_failed")
+            XCTAssertEqual(joined.error, failure)
+        }
+        XCTAssertEqual(failure, "此账号无法自动更新，已保留原环境。请重新启动账号。")
+        XCTAssertEqual(rt.externalSessions, 0)
+        XCTAssertFalse(store.transactionPending(id))
+    }
+
     func testControlPowerRefusalsMatchTheCurrentAccount() async throws {
         _ = NSApplication.shared
         let store = try fixture()

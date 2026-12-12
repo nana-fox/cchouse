@@ -9,7 +9,7 @@ final class AccountUpgradeTests: XCTestCase {
     private let target = String(repeating: "a", count: 64)
     private let original = Data("original".utf8)
 
-    private func fixture() throws -> AccountStore {
+    private func fixture(pendingBinding: Bool = false) throws -> AccountStore {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let paths = CCHPaths(root: root)
@@ -20,8 +20,9 @@ final class AccountUpgradeTests: XCTestCase {
         try original.write(to: paths.baseEFI)
         try BaseManifest(version: "13.20261204.1", diskID: hash, diskSHA256: hash,
                          diskSize: UInt64(original.count), efiSHA256: hash).encoded().write(to: paths.baseManifest)
-        _ = try store.create(id: id, displayName: "升级", tier: .light, network: .offline,
-                             node: nil, secret: nil, probe: nil)
+        _ = try store.create(id: id, displayName: "升级", tier: .light,
+                             network: pendingBinding ? .fixedNode : .offline, node: nil, secret: nil, probe: nil,
+                             allowPendingFixedNode: pendingBinding)
         return store
     }
 
@@ -169,4 +170,175 @@ final class AccountUpgradeTests: XCTestCase {
         XCTAssertNil(decoded.baseDiskID)
         XCTAssertEqual(decoded.desktopDiskID, target)
     }
+
+    func testPreparingRollbackDiscardsIncompleteCloneWithoutSwappingDisk() throws {
+        let store = try fixture(), paths = store.paths
+        let before = try store.load(id), disk = try DesktopDiskIdentity(disk: paths.disk(id))
+        let permit = try XCTUnwrap(store.reserve(.desktopApps, for: id))
+        let directory = try store.beginUpgrade(permit, target: target)
+        let journal = directory.appendingPathComponent("op.json")
+        var record = try JSONDecoder().decode(AccountTxn.Journal.self, from: Data(contentsOf: journal))
+        record.phase = .preparing
+        record.upgrade = nil
+        try JSONEncoder().encode(record).write(to: journal)
+        try Data("incomplete".utf8).write(to: directory.appendingPathComponent("backup.raw"))
+        let fresh = relaunch(store)
+        XCTAssertEqual(try fresh.load(id), before)
+        XCTAssertEqual(try DesktopDiskIdentity(disk: paths.disk(id)), disk)
+        XCTAssertEqual(try Data(contentsOf: paths.disk(id)), original)
+        XCTAssertFalse(fresh.transactionPending(id))
+    }
+
+    func testClosingWritesBetweenSwapAndRebindLeavesRegistrationForRelaunch() throws {
+        let store = try fixture(), paths = store.paths
+        let before = try DesktopAppRegistration.read(in: paths.accountDir(id))
+        let permit = try begin(store)
+        store.diskCheckpoint = { [weak store] step in
+            if step == "upgrade.swapped" { store?.closeAccountWrites() }
+        }
+        XCTAssertThrowsError(try store.recoverAccount(id, owner: permit))
+        XCTAssertEqual(try DesktopAppRegistration.read(in: paths.accountDir(id)), before)
+        XCTAssertNil(try relaunch(store).load(id).effectiveBaseDiskID)
+        XCTAssertEqual(try DesktopAppRegistration.read(in: paths.accountDir(id))?.disk,
+                       try DesktopDiskIdentity(disk: paths.disk(id)))
+    }
+
+    @MainActor
+    private func runtime(_ store: AccountStore) throws -> AccountRuntime {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: file))
+        let rt = AccountRuntime(config: try store.load(id), store: store)
+        rt.upgradeManifest = { manifest }
+        rt.prepareUpgradePackages = { _ in true }
+        return rt
+    }
+
+    @MainActor
+    func testExit78RestoresAndJoinsStartsForOneOrdinaryBoot() async throws {
+        // A pending binding stops ordinary startup after its upgrade gate, before a live VM.
+        let store = try fixture(pendingBinding: true), rt = try runtime(store)
+        var runs = 0, results = [String]()
+        let done = expectation(description: "both callers receive the normal startup result")
+        done.expectedFulfillmentCount = 2
+        rt.runUpgradeForTesting = { step in
+            runs += 1
+            XCTAssertTrue(store.transactionPending(self.id))
+            step("isolation-network")
+            step("user input\nprivate")
+            step("paths")
+            return .init(sawCompletionMarker: false, scriptExitCode: 78, didShutDownCleanly: true)
+        }
+        for _ in 0..<2 {
+            rt.start { result in
+                if case .failure(let error) = result { results.append(String(describing: error)) }
+                done.fulfill()
+            }
+        }
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertEqual(rt.lifecycleRefusal, "正在启动…")
+        XCTAssertEqual(rt.operationStatus, "正在启动…")
+        XCTAssertNil(rt.beginOperation(.reset))
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(results, Array(repeating: "该账号尚未绑定网络，请先点击「绑定网络」", count: 2))
+        XCTAssertNil(try store.load(id).effectiveBaseDiskID)
+        let file = store.paths.logsDir(id).appendingPathComponent("upgrade.log")
+        let log = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(log.contains("isolation-network") && log.contains("paths") && log.contains("78"))
+        XCTAssertFalse(log.contains("user") || log.contains("private"))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+    }
+
+    @MainActor
+    func testForceStopCancelsJoinedStartsAndRestoresBeforeCompletion() async throws {
+        let store = try fixture(), rt = try runtime(store)
+        let running = expectation(description: "maintenance")
+        let stopped = expectation(description: "settled")
+        var cancelled = 0
+        rt.runUpgradeForTesting = { _ in
+            let disk = try FileHandle(forWritingTo: store.paths.disk(self.id))
+            try disk.write(contentsOf: Data("modified".utf8))
+            try disk.close()
+            running.fulfill()
+            try await Task.sleep(for: .seconds(30))
+            throw CancellationError()
+        }
+        let waiter: (Result<Void, Error>) -> Void = {
+            if case .failure(is CancellationError) = $0 { cancelled += 1 }
+        }
+        rt.start(completion: waiter)
+        await fulfillment(of: [running], timeout: 5)
+        rt.start(completion: waiter)
+        XCTAssertTrue(rt.stop(force: true) { stopped.fulfill() })
+        await fulfillment(of: [stopped], timeout: 5)
+        XCTAssertEqual(cancelled, 2)
+        XCTAssertNil(rt.operation)
+        XCTAssertNil(rt.lifecycleRefusal)
+        XCTAssertEqual(rt.vmState, .stopped)
+        XCTAssertEqual(try Data(contentsOf: store.paths.disk(id)), original)
+        XCTAssertNil(try store.load(id).effectiveBaseDiskID)
+    }
+
+    @MainActor
+    func testSpaceErrorsReachStartAndAllowNextOrdinaryBoot() async throws {
+        for guest in [false, true] {
+            let store = try fixture(pendingBinding: true), rt = try runtime(store)
+            rt.prepareUpgradePackages = { _ in
+                XCTAssertFalse(store.transactionPending(self.id))
+                if guest { return true }
+                throw ComponentDownloader.Failure.insufficientDiskSpace(required: 2_000_000_001, available: 1_000_000_000)
+            }
+            rt.runUpgradeForTesting = { step in
+                step("disk-short-1")
+                return .init(sawCompletionMarker: false, scriptExitCode: 73, didShutDownCleanly: true)
+            }
+            let expected = guest ? "账号磁盘空间不足，还需 1 GB" : "Mac 空间不足，还需 2 GB"
+            let done = expectation(description: "space")
+            rt.start { result in
+                if case .failure(let error) = result { XCTAssertEqual(String(describing: error), expected) }
+                else { XCTFail("unexpected success") }
+                done.fulfill()
+            }
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual(rt.lastError, expected)
+            XCTAssertFalse(store.transactionPending(id))
+            XCTAssertNil(try store.load(id).effectiveBaseDiskID)
+            rt.prepareUpgradePackages = { _ in XCTFail("repeated upgrade"); return false }
+            var ordinary: String?
+            rt.start { if case .failure(let error) = $0 { ordinary = String(describing: error) } }
+            XCTAssertEqual(ordinary, "该账号尚未绑定网络，请先点击「绑定网络」")
+        }
+    }
+
+    @MainActor
+    func testPausedMissBootsNormallyThenResumesAndCommitsAfterDownload() async throws {
+        let store = try fixture(pendingBinding: true), rt = try runtime(store)
+        var downloads = 0, runs = 0
+        rt.prepareUpgradePackages = { _ in
+            XCTAssertFalse(store.transactionPending(self.id))
+            downloads += 1
+            return downloads == 2
+        }
+        rt.runUpgradeForTesting = { _ in
+            XCTAssertEqual(downloads, 2)
+            XCTAssertTrue(store.transactionPending(self.id))
+            runs += 1
+            return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+        }
+        for attempt in 1...2 {
+            let done = expectation(description: "ordinary start")
+            rt.start { result in
+                if case .failure(let error) = result {
+                    XCTAssertEqual(String(describing: error), "该账号尚未绑定网络，请先点击「绑定网络」")
+                } else { XCTFail("pending binding admitted") }
+                done.fulfill()
+            }
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual(downloads, attempt)
+            XCTAssertEqual(runs, attempt - 1)
+            XCTAssertEqual(try store.load(id).effectiveBaseDiskID, attempt == 1 ? nil : rt.upgradeManifest()?.diskID)
+        }
+    }
+
 }
