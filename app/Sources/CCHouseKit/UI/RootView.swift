@@ -477,7 +477,7 @@ struct DisconnectBanner: View {
 
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
     static let restartMessage = AccountPhase.pausedDisconnected.label + "。请先保存工作，将此账号关机后再启动。"
-    static let title = "代理已断开，" + AccountPhase.pausedDisconnected.label
+    static let title = "网络已断开，" + AccountPhase.pausedDisconnected.label
 }
 
 struct OAuthBanner: View {

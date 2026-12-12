@@ -535,7 +535,7 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         watcher.observe(lost)
         runtime.reconnectNow()
         XCTAssertEqual(runtime.retryCount, 0)
-        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true)
+        XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true)
 
         watcher.observe(switched)
         XCTAssertFalse(recovered)
@@ -574,12 +574,12 @@ final class RuntimeNetworkEntryTests: XCTestCase {
         runtime.reconnectNow()
         XCTAssertEqual(gate.current, revoked)
         XCTAssertEqual(runtime.retryCount, 0)
-        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true)
+        XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true)
 
         let replacement = ProxySecret(exit: "socks5://192.0.2.1:1080")
         try runtime.applyNewNode(secret: replacement, node: try NodeURI.parse(replacement.exit).get(), probe: nil)
         XCTAssertEqual(try store.secrets.load(runtime.id), replacement)
-        XCTAssertTrue(runtime.lastError?.contains("代理已保存") == true)
+        XCTAssertTrue(runtime.lastError?.contains("网络设置已保存") == true)
         XCTAssertNil(runtime.networkRetrySecret(userInitiated: false))
         runtime.hostNetworkRecovered()
         XCTAssertEqual(runtime.networkRetrySecret(userInitiated: false), replacement)

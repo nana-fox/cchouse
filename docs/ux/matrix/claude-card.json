@@ -887,7 +887,7 @@
     "id" : "offline-stopped-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -898,7 +898,7 @@
     "id" : "offline-stopped-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -909,7 +909,7 @@
     "id" : "offline-stopped-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -920,7 +920,7 @@
     "id" : "offline-stopped-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -931,7 +931,7 @@
     "id" : "offline-stopped-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -942,7 +942,7 @@
     "id" : "offline-stopped-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -953,7 +953,7 @@
     "id" : "offline-stopped-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -964,7 +964,7 @@
     "id" : "offline-stopped-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -975,7 +975,7 @@
     "id" : "offline-stopped-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -986,7 +986,7 @@
     "id" : "offline-stopped-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -997,7 +997,7 @@
     "id" : "offline-starting-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1008,7 +1008,7 @@
     "id" : "offline-starting-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1019,7 +1019,7 @@
     "id" : "offline-starting-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1030,7 +1030,7 @@
     "id" : "offline-starting-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1041,7 +1041,7 @@
     "id" : "offline-starting-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1052,7 +1052,7 @@
     "id" : "offline-starting-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1063,7 +1063,7 @@
     "id" : "offline-starting-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1074,7 +1074,7 @@
     "id" : "offline-starting-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1085,7 +1085,7 @@
     "id" : "offline-starting-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1096,7 +1096,7 @@
     "id" : "offline-starting-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1107,7 +1107,7 @@
     "id" : "offline-running-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1118,7 +1118,7 @@
     "id" : "offline-running-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1129,7 +1129,7 @@
     "id" : "offline-running-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1140,7 +1140,7 @@
     "id" : "offline-running-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1151,7 +1151,7 @@
     "id" : "offline-running-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1162,7 +1162,7 @@
     "id" : "offline-running-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1173,7 +1173,7 @@
     "id" : "offline-running-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1184,7 +1184,7 @@
     "id" : "offline-running-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1195,7 +1195,7 @@
     "id" : "offline-running-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1206,7 +1206,7 @@
     "id" : "offline-running-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1217,7 +1217,7 @@
     "id" : "offline-stopping-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1228,7 +1228,7 @@
     "id" : "offline-stopping-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1239,7 +1239,7 @@
     "id" : "offline-stopping-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1250,7 +1250,7 @@
     "id" : "offline-stopping-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1261,7 +1261,7 @@
     "id" : "offline-stopping-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1272,7 +1272,7 @@
     "id" : "offline-stopping-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1283,7 +1283,7 @@
     "id" : "offline-stopping-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1294,7 +1294,7 @@
     "id" : "offline-stopping-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1305,7 +1305,7 @@
     "id" : "offline-stopping-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1316,7 +1316,7 @@
     "id" : "offline-stopping-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1327,7 +1327,7 @@
     "id" : "pendingFixedNode-stopped-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1338,7 +1338,7 @@
     "id" : "pendingFixedNode-stopped-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1349,7 +1349,7 @@
     "id" : "pendingFixedNode-stopped-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1360,7 +1360,7 @@
     "id" : "pendingFixedNode-stopped-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1371,7 +1371,7 @@
     "id" : "pendingFixedNode-stopped-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1382,7 +1382,7 @@
     "id" : "pendingFixedNode-stopped-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1393,7 +1393,7 @@
     "id" : "pendingFixedNode-stopped-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1404,7 +1404,7 @@
     "id" : "pendingFixedNode-stopped-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1415,7 +1415,7 @@
     "id" : "pendingFixedNode-stopped-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1426,7 +1426,7 @@
     "id" : "pendingFixedNode-stopped-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopped"
   },
   {
@@ -1437,7 +1437,7 @@
     "id" : "pendingFixedNode-starting-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1448,7 +1448,7 @@
     "id" : "pendingFixedNode-starting-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1459,7 +1459,7 @@
     "id" : "pendingFixedNode-starting-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1470,7 +1470,7 @@
     "id" : "pendingFixedNode-starting-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1481,7 +1481,7 @@
     "id" : "pendingFixedNode-starting-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1492,7 +1492,7 @@
     "id" : "pendingFixedNode-starting-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1503,7 +1503,7 @@
     "id" : "pendingFixedNode-starting-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1514,7 +1514,7 @@
     "id" : "pendingFixedNode-starting-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1525,7 +1525,7 @@
     "id" : "pendingFixedNode-starting-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1536,7 +1536,7 @@
     "id" : "pendingFixedNode-starting-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "starting"
   },
   {
@@ -1547,7 +1547,7 @@
     "id" : "pendingFixedNode-running-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1558,7 +1558,7 @@
     "id" : "pendingFixedNode-running-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1569,7 +1569,7 @@
     "id" : "pendingFixedNode-running-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1580,7 +1580,7 @@
     "id" : "pendingFixedNode-running-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1591,7 +1591,7 @@
     "id" : "pendingFixedNode-running-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1602,7 +1602,7 @@
     "id" : "pendingFixedNode-running-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1613,7 +1613,7 @@
     "id" : "pendingFixedNode-running-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1624,7 +1624,7 @@
     "id" : "pendingFixedNode-running-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1635,7 +1635,7 @@
     "id" : "pendingFixedNode-running-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1646,7 +1646,7 @@
     "id" : "pendingFixedNode-running-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "running"
   },
   {
@@ -1657,7 +1657,7 @@
     "id" : "pendingFixedNode-stopping-nil",
     "loggedIn" : "—",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1668,7 +1668,7 @@
     "id" : "pendingFixedNode-stopping-cc",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1679,7 +1679,7 @@
     "id" : "pendingFixedNode-stopping-cc+browser",
     "loggedIn" : "1",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1690,7 +1690,7 @@
     "id" : "pendingFixedNode-stopping-browser",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1701,7 +1701,7 @@
     "id" : "pendingFixedNode-stopping-browser-email-max",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1712,7 +1712,7 @@
     "id" : "pendingFixedNode-stopping-browser-email-free",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1723,7 +1723,7 @@
     "id" : "pendingFixedNode-stopping-browser-email",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1734,7 +1734,7 @@
     "id" : "pendingFixedNode-stopping-browser-plan",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1745,7 +1745,7 @@
     "id" : "pendingFixedNode-stopping-browser-off",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   },
   {
@@ -1756,7 +1756,7 @@
     "id" : "pendingFixedNode-stopping-none",
     "loggedIn" : "0",
     "login" : false,
-    "text" : "绑定代理后可登录",
+    "text" : "绑定网络后可登录",
     "vmState" : "stopping"
   }
 ]

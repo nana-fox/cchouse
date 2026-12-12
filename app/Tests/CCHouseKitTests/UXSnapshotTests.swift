@@ -761,8 +761,8 @@ final class UXSnapshotTests: XCTestCase {
             config.proxy = proxy
             let runtime = AccountRuntime(config: config, store: model.store)
             let wizard = NodeWizard(model: model, kind: .replace(runtime), prefill: nil)
-            XCTAssertEqual(wizard.title, "绑定代理")
-            XCTAssertEqual(wizard.spec.warning, "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。")
+            XCTAssertEqual(wizard.title, "绑定网络")
+            XCTAssertEqual(wizard.spec.warning, "绑定后只通过代理上网，断开就暂停联网，也不能再改回离线或本机网络。")
         }
     }
 
@@ -797,7 +797,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertEqual(config.lastProbe, passes ? BackupUXFixture.probe : nil)
             XCTAssertEqual(config.proxy?.isPendingBinding, !passes)
             XCTAssertTrue(model.store.isFixedNodeLocked(id))
-            XCTAssertEqual(flow.spec.primaryTitle, passes ? "打开" : "绑定代理")
+            XCTAssertEqual(flow.spec.primaryTitle, passes ? "打开" : "绑定网络")
             XCTAssertNil(flow.spec.browserNote)
             XCTAssertFalse(FileManager.default.fileExists(atPath: inspected.stagingDir.path))
         }
@@ -1271,6 +1271,34 @@ final class UXSnapshotTests: XCTestCase {
             (name: $0, text: try source($0))
         }
         let obsolete = ["原共有", "停止所有账号", "关闭账号环境", "共享文件夹", "固定节点", "fixed_node", "未联网"]
+        // Shared errors can reach both the UI and cch. Keep concrete terms such as 代理链接 and 连接代理.
+        let shared = try ["AccountBackupCoordinator.swift", "../CCHCore/BackupContainer.swift",
+                          "AccountRuntime.swift", "AccountStore.swift"].map { (name: $0, text: try source($0)) }
+        let cli = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../cli/Sources").standardizedFileURL
+        let prompts = try FileManager.default.subpathsOfDirectory(atPath: cli.path)
+            .filter { $0.hasSuffix(".swift") }
+            .map { (name: $0, text: try String(contentsOf: cli.appendingPathComponent($0), encoding: .utf8)) }
+        let oldTerms = ["口令", "绑定代理", "重绑代理", "更换代理", "代理绑定", "切换到代理", "代理已断开",
+                        "代理断开", "备份中的代理", "备份代理", "检测代理", "账号代理", "代理尚未连接", "代理已保存",
+                        "代理配置无法检测", "保留代理和", "不同代理出口", "原有的代理配置"]
+        for (name, text) in presentationSources + shared + prompts {
+            // Include multiline help text, but skip documentation comments.
+            for (index, line) in text.components(separatedBy: "\n").enumerated()
+                where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") {
+                for term in oldTerms where line.contains(term) {
+                    XCTFail("\(name):\(index + 1): \(term)")
+                }
+            }
+        }
+        XCTAssertEqual(DisconnectBanner.title, "网络已断开，\(AccountPhase.pausedDisconnected.label)")
+        XCTAssertEqual(StoppedPage.bindTitle, "绑定网络")
+        XCTAssertEqual(StoppedPage.pendingTitle, "待绑定网络")
+        XCTAssertEqual(RestoreFlow.ProbeState.idle.nodeLine(endpoint: nil), "备份中的网络")
+        XCTAssertEqual(RestoreSheetSpec.failedNodeNote, "备份中的网络不可用，恢复后需重新绑定。")
+        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("使用此密码加密"))
+        XCTAssertTrue(try source("UI/BackupSheets.swift").contains(#"badge("需重绑网络""#))
+        XCTAssertTrue(try source("UI/NodeSheet.swift").contains(#"CCFormField("代理链接")"#))
         for (name, text) in presentationSources {
             let literals = text.split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1725,8 +1753,8 @@ final class UXSnapshotTests: XCTestCase {
         fixed.lastProbe = BackupUXFixture.probe
         for (account, status, action) in [
             (fixed, "已关机", "登录"),
-            (fixtureAccount(.offline), "离线", "绑定代理"),
-            (fixtureAccount(.hostDirect), "本机网络", "绑定代理"),
+            (fixtureAccount(.offline), "离线", "绑定网络"),
+            (fixtureAccount(.hostDirect), "本机网络", "绑定网络"),
         ] {
             let wide = try actionOffset(account: account, width: 760, status: status, action: action)
             let narrow = try actionOffset(account: account, width: 759, status: status, action: action)

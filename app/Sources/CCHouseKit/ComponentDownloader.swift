@@ -806,7 +806,7 @@ private final class ComponentTransfer: NSObject, URLSessionDataDelegate, @unchec
             case .range: reason = "Content-Range 无效"
             case .length: reason = "文件大小不符"
             case .checksum: reason = "SHA-256 校验失败"
-            case .transport(let code): reason = "网络连接失败（\(code)）"
+            case .transport(let code): reason = "下载中断（\(code)）"
             }
             return .init(host: source.host?.lowercased() ?? "未知主机", statusOrReason: reason)
         }

@@ -26,7 +26,7 @@ final class V014UITests: XCTestCase {
             XCTAssertTrue(message.contains("备份不含桌面应用资料"))
             XCTAssertTrue(message.contains("其他文件"))
         }
-        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留代理和项目文件夹授权"))
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留网络设置和项目文件夹授权"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("永久删除"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("Mac 上已授权的项目文件夹"))
     }

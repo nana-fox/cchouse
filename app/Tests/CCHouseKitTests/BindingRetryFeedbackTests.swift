@@ -29,7 +29,7 @@ final class BindingRetryFeedbackTests: XCTestCase {
             changed.clipboardSync.toggle()
             try model.store.save(changed)
             rt.reconnectNow()
-            XCTAssertEqual(model.toast?.message, "账号设置已变化，请重新绑定代理，或将此账号关机后再启动。")
+            XCTAssertEqual(model.toast?.message, "账号设置已变化，请重新绑定网络，或将此账号关机后再启动。")
             XCTAssertFalse(rt.hostRevocation.netGate.acceptsTraffic)
         }
     }
@@ -60,7 +60,7 @@ final class BindingRetryFeedbackTests: XCTestCase {
             XCTAssertNil(model.toast)
             XCTAssertFalse(gate.acceptsTraffic)
             rt.reconnectNow()
-            XCTAssertEqual(model.toast?.message, "账号设置已变化，请重新绑定代理，或将此账号关机后再启动。")
+            XCTAssertEqual(model.toast?.message, "账号设置已变化，请重新绑定网络，或将此账号关机后再启动。")
             XCTAssertEqual(rt.retryCount, 0)
             XCTAssertTrue(rt.showsDisconnect)
             XCTAssertFalse(gate.acceptsTraffic)

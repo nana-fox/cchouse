@@ -66,7 +66,7 @@ struct AccountStatusSpec: Equatable {
         case .offline: return AccountPhase.offline.label
         case .hostDirect: return "本机网络"
         case .fixedNode:
-            if pendingBinding { return "待绑定代理" }
+            if pendingBinding { return "待绑定网络" }
             guard let probe else { return "未检测" }
             return usableLocation(probe.location) ?? "位置未知"
         }

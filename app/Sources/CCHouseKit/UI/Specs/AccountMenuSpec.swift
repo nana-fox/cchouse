@@ -145,7 +145,7 @@ struct PowerControlSpec {
     var startRefusal: String? {
         if let conflict { return conflict }
         if preparing { return "正在准备运行环境，请等待完成" }
-        return needsBinding ? "需先绑定代理" : nil
+        return needsBinding ? "需先绑定网络" : nil
     }
 
     var shutdownRefusal: String? {
@@ -166,7 +166,7 @@ struct PowerControlSpec {
     var restartRefusal: String? {
         if let conflict { return conflict }
         switch vmState {
-        case .stopped: return needsBinding ? "需先绑定代理" : "已关机"
+        case .stopped: return needsBinding ? "需先绑定网络" : "已关机"
         case .starting: return "正在启动…"
         case .stopping: return "正在关机…"
         case .running: return startRefusal

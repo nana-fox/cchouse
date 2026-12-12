@@ -443,7 +443,7 @@ struct CCTextField: View {
                 if case .secure(let reveal?, true) = style {
                     Button(reveal.wrappedValue ? "隐藏" : "显示") { reveal.wrappedValue.toggle() }
                         .buttonStyle(.ccLink)
-                        .accessibilityLabel(reveal.wrappedValue ? "隐藏口令" : "显示口令")
+                        .accessibilityLabel(reveal.wrappedValue ? "隐藏密码" : "显示密码")
                 }
             }
             .padding(.leading, 11).padding(.trailing, trailingPadding).padding(.vertical, 8)

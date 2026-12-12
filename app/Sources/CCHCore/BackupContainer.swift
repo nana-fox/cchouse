@@ -300,10 +300,10 @@ public enum BackupContainer {
 
         public var description: String {
             switch self {
-            case .passphraseTooShort(let min): return "备份口令至少需要 \(min) 个字符"
+            case .passphraseTooShort(let min): return "备份密码至少需要 \(min) 个字符"
             case .invalidFormat(let msg): return "备份文件格式无效：\(msg)"
             case .unsupportedVersion(let v): return "不支持的备份格式版本（\(v)）"
-            case .corruptOrWrongPassphrase: return "口令错误或备份文件已损坏"
+            case .corruptOrWrongPassphrase: return "密码错误或备份文件已损坏"
             case .sizeLimitExceeded: return "备份文件超出允许的大小上限"
             case .digestMismatch(let what): return "备份内容校验失败（\(what)摘要不匹配）"
             case .invalidManifest(let msg): return "备份清单无效：\(msg)"
@@ -332,7 +332,7 @@ public enum BackupContainer {
         var bytes = [UInt8](repeating: 0, count: 24)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         guard status == errSecSuccess else {
-            throw Error.ioError("无法从系统安全随机源生成口令（\(status)）")
+            throw Error.ioError("无法从系统安全随机源生成密码（\(status)）")
         }
         var groups: [String] = []
         groups.reserveCapacity(6)

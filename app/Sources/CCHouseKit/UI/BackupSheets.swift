@@ -53,10 +53,10 @@ struct ExportBackupSheet: View {
     private var formError: String? {
         if normalizedPassphrase.isEmpty { return nil }
         if normalizedPassphrase.count < BackupContainer.minPassphraseLength {
-            return "口令至少需要 \(BackupContainer.minPassphraseLength) 个字符"
+            return "密码至少需要 \(BackupContainer.minPassphraseLength) 个字符"
         }
         if !normalizedConfirm.isEmpty && normalizedPassphrase != normalizedConfirm {
-            return "两次输入的口令不一致"
+            return "两次输入的密码不一致"
         }
         return nil
     }
@@ -111,11 +111,11 @@ struct ExportBackupSheet: View {
                 NoteBox(tone: .amber, text: refusal)
             }
 
-            CCFormField("加密口令") {
+            CCFormField("加密密码") {
                 CCTextField(text: $passphrase, placeholder: "至少 \(BackupContainer.minPassphraseLength) 个字符",
                             style: .secure(reveal: $showPassphrase))
             } trailing: {
-                Button("生成随机口令") {
+                Button("生成随机密码") {
                     do {
                         let generated = try BackupContainer.generateRecoveryPassphrase()
                         passphrase = generated
@@ -123,19 +123,19 @@ struct ExportBackupSheet: View {
                         showPassphrase = true
                         passphraseError = nil
                     } catch {
-                        passphraseError = "生成口令失败：\(error)"
+                        passphraseError = "生成密码失败：\(error)"
                     }
                 }
                 .buttonStyle(.ccLink)
             }
 
-            CCFormField("确认口令") {
+            CCFormField("确认密码") {
                 CCTextField(text: $confirmPassphrase, placeholder: "再次输入以确认",
                             style: .secure(reveal: $showPassphrase, revealToggle: false), error: formError)
             } trailing: {
                 if normalizedPassphrase.count >= BackupContainer.minPassphraseLength,
                    normalizedPassphrase == normalizedConfirm {
-                    CCCopyLink(title: "复制口令", copiedTitle: "已复制口令") {
+                    CCCopyLink(title: "复制密码", copiedTitle: "已复制密码") {
                         BackupPassphraseClipboard.copy(normalizedPassphrase, to: .general)
                     }
                     .id(passphraseCopyID)
@@ -270,8 +270,8 @@ struct RestoreBackupSheet {
             .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.controlSurface))
             .hairlineBorder(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
 
-            CCFormField("备份口令") {
-                CCTextField(text: $flow.passphrase, placeholder: "输入导出时设置的口令", style: .secure(reveal: $flow.showPassphrase))
+            CCFormField("备份密码") {
+                CCTextField(text: $flow.passphrase, placeholder: "输入导出时设置的密码", style: .secure(reveal: $flow.showPassphrase))
             }
 
         case .inspecting(let progress), .restoring(_, let progress):
@@ -322,7 +322,7 @@ struct RestoreBackupSheet {
             badge("Claude 登录态", included: m.contents.hasClaudeState)
             badge("浏览器登录态", included: m.contents.hasBrowserState)
             if inspected.restoresFixedNode, !inspected.hasProxySecret {
-                badge("需重绑代理", included: false)
+                badge("需重绑网络", included: false)
             }
         }
 
@@ -464,7 +464,7 @@ final class RestoreFlow: ObservableObject {
         }
 
         func nodeLine(endpoint: String?) -> String {
-            let node = endpoint ?? "备份代理"
+            let node = endpoint ?? "备份中的网络"
             switch self {
             case .idle: return node
             case .checking: return "\(node) · 检测中…"
@@ -591,13 +591,13 @@ final class RestoreFlow: ObservableObject {
             let outcome: ProbeState
             do {
                 if let probe = try await probeNode(inspected, store) { outcome = .passed(probe) }
-                else { outcome = .failed("无法检测代理") }
+                else { outcome = .failed("无法检测网络") }
             } catch let failure as NodeProbeRunner.Failure {
                 let reason = failure.label == "失败" ? "\(failure.step.title)未通过" : failure.label
                 outcome = .failed("检测失败：\(reason)")
             } catch {
                 // Use fixed labels for errors outside the runner. A parser error can contain backup data.
-                outcome = .failed("代理配置无法检测")
+                outcome = .failed("网络配置无法检测")
             }
             guard !Task.isCancelled, let self else { return }
             self.probeState = outcome

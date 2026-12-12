@@ -7,11 +7,11 @@
     "value" : "已关机"
   },
   {
-    "condition" : "待绑定代理",
+    "condition" : "待绑定网络",
     "isOn" : false,
-    "restartRefusal" : "需先绑定代理",
+    "restartRefusal" : "需先绑定网络",
     "title" : "启动",
-    "toggleRefusal" : "需先绑定代理",
+    "toggleRefusal" : "需先绑定网络",
     "value" : "已关机"
   },
   {
