@@ -32,6 +32,81 @@ final class PowerEntryTests: XCTestCase {
         rt.confirmGuestStartup(for: vm, desktopReady: true)
     }
 
+    func testLightAccountOffersTierChangeInsteadOfOpening() {
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true, stopped: true)).remedy?.rawValue, "改为标准账号")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "关机后可改为标准账号")
+    }
+
+    func testTierChangePersistsOnlyResourcesAndGeneration() throws {
+        let (model, rt) = try fixture(pending: true)
+        var expected = rt.config
+        for tier in [SizeTier.standard, .light] {
+            XCTAssertEqual(rt.alternateTier, tier)
+            model.performMoreMenuAction(.changeTier, for: rt)
+            guard case .changeTier(let target, let next, let generation)? = model.dialog else {
+                return XCTFail("Expected confirmation before changing resources")
+            }
+            XCTAssertTrue(target === rt)
+            XCTAssertEqual(next, tier)
+            XCTAssertEqual(rt.config, expected)
+            model.confirmTierChange(rt, to: next, generation: generation)
+            model.dialog = nil
+            expected.generation += 1
+            expected.cpus = tier.cpus
+            expected.memoryMiB = tier.memoryMiB
+            XCTAssertEqual(rt.config, expected)
+            XCTAssertEqual(try model.store.load(rt.id), expected)
+            XCTAssertEqual(rt.vmState, .stopped)
+        }
+    }
+
+    func testTierChangeRefusesRunningAndBusyAccountsEvenAfterConfirmation() throws {
+        let (model, rt) = try fixture()
+        let original = rt.config
+        model.requestTierChange(rt, to: .standard)
+        XCTAssertNotNil(model.dialog)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        model.confirmTierChange(rt, to: .standard, generation: original.generation)
+        XCTAssertThrowsError(try rt.changeTier(to: .standard))
+        rt.finishOperation(permit)
+        let edit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        XCTAssertThrowsError(try rt.changeTier(to: .standard))
+        rt.finishPluginEdit(edit)
+        boot(rt)
+        XCTAssertThrowsError(try rt.changeTier(to: .standard))
+        XCTAssertEqual(try model.store.load(rt.id), original)
+        XCTAssertEqual(rt.config, original)
+    }
+
+    func testTierConfirmationRechecksGenerationAndAccount() throws {
+        let (model, rt) = try fixture()
+        let generation = rt.config.generation
+        model.requestTierChange(rt, to: .standard)
+        try rt.setSamePath(true)
+        let current = rt.config
+        XCTAssertNotEqual(current.generation, generation)
+        model.confirmTierChange(rt, to: .standard, generation: generation)
+        XCTAssertEqual(rt.config, current)
+        XCTAssertEqual(try model.store.load(rt.id), current)
+        model.selectedID = nil
+        model.confirmTierChange(rt, to: .standard, generation: current.generation)
+        XCTAssertEqual(try model.store.load(rt.id), current)
+    }
+
+    func testTierChangeRejectsConcurrentConfigWrite() throws {
+        let (model, rt) = try fixture()
+        let original = rt.config
+        var newer = original
+        newer.displayName = "已修改"
+        newer = try model.store.save(newer)
+        XCTAssertThrowsError(try rt.changeTier(to: .standard)) { error in
+            guard case AccountStore.StoreError.staleConfig(let id) = error else { return XCTFail("Expected staleConfig") }
+            XCTAssertEqual(id, rt.id)
+        }
+        XCTAssertEqual(try model.store.load(rt.id), newer)
+        XCTAssertEqual(rt.config, original)
+    }
+
     func testPendingBindingBlocksPowerWithoutAttemptingToStart() throws {
         let (model, rt) = try fixture(pending: true)
         let delegate = AppDelegate(model: model) { _ in }

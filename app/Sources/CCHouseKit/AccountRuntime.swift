@@ -1676,6 +1676,16 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         }
     }
 
+    /// Synchronous on the main actor. save rechecks ownership and generation under the account lock.
+    func changeTier(to tier: SizeTier) throws {
+        guard vm == nil, vmState == .stopped, operation == nil, pluginBeingEdited == nil,
+              lifecycleRefusal == nil else { throw RuntimeError("请在账号关机且空闲时更改配置") }
+        var updated = config
+        updated.cpus = tier.cpus
+        updated.memoryMiB = tier.memoryMiB
+        config = try store.save(updated, requireExisting: true)
+    }
+
     // MARK: folders
 
     var hasActiveTerminalSessions: Bool {

@@ -148,12 +148,31 @@
     }
   },
   {
+    "id" : "light-stopped",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "改为标准账号",
+      "text" : "需要「标准」档"
+    }
+  },
+  {
+    "id" : "light-busy",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在导出备份"
+    }
+  },
+  {
     "id" : "memory",
     "spec" : {
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "需要「标准」档"
+      "text" : "关机后可改为标准账号"
     }
   },
   {

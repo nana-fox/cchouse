@@ -1991,6 +1991,24 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testRenderDesktopTierShots() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        for (label, facts) in [
+            ("light-stopped", DesktopAppRowSpec.Facts(memoryRequired: true, stopped: true)),
+            ("light-running", .init(memoryRequired: true)),
+            ("legacy", .init(environment: DesktopAppUX.legacy)),
+            ("install", .init(stopped: true)),
+            ("update", .init(installed: true, update: true))
+        ] {
+            try shot("desktop-tier-" + label,
+                     ExtensionsCard(rt: rt, application: (DesktopAppUX.name, .derive(facts)))
+                        .fixedSize(horizontal: false, vertical: true).frame(width: 420).padding(16).background(Palette.canvas),
+                     model: model)
+        }
+    }
+
     func testRenderDesktopRecoveryShots() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
         defer { dispose(model, root) }

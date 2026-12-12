@@ -27,12 +27,12 @@ Before upgrading, save your work, back up important data and quit with `⌘Q`. W
 The interface is in Chinese. The labels below match the controls in the app.
 
 1. Open cchouse and wait for runtime and Claude Code setup to finish. If interrupted, choose **Resume download** (继续下载) or **Retry** (重试).
-2. New accounts default to **Light** (轻量). For Claude Desktop, **before creating the account**, open **Preferences** (偏好设置, `⌘,`) and set **New account configuration** (新账号的配置) to **Standard** (标准, 6 GB / 6144 MiB).
+2. New accounts default to **Light** (轻量). Choose **Standard** (标准, 4 cores / 6 GB) in **Preferences → New account configuration** for Claude Desktop. To switch an existing account between tiers, shut it down and use its **…** menu. The change takes effect at the next start.
 3. Click **New account** (+ 新建账号) and enter a name. For **Dedicated proxy** (独立代理, the default), paste one proxy link, click **Test** (检测), check the exit and click **Create** (创建). You can also select **Local Network** (本机网络) or **Offline** (离线).
 4. Once online, sign in to claude.ai in **Browser** (浏览器). For Claude Code, open **Terminal** (终端), type `claude` and follow the sign-in prompts. Browser sign-in alone may leave the CLI signed out.
 5. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The account can read and write the folder.
 
-For Claude Desktop, download it to the Mac from **Manage extensions** (扩展管理…). In an online Standard account, choose **Overview → Extensions → Open** (概览 → 扩展 → 打开). Confirm the first install into that account. Closing its window can leave the app running. Use **Quit** (退出) to stop it.
+For Claude Desktop, download it to the Mac from **Manage extensions** (扩展管理…). In an online Standard account, choose **Overview → Extensions → Install and open** (概览 → 扩展 → 安装并打开). Confirm the first install into that account. Closing its window can leave the app running. Use **Quit** (退出) to stop it.
 
 Guides in Chinese · [Installation](https://cchouse.app/docs/installation) · [Quick start](https://cchouse.app/docs/quickstart) · [Project folders](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 

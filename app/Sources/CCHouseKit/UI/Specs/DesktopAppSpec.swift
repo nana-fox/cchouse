@@ -34,6 +34,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
     }
 
     enum Remedy: String, Codable {
+        case standard = "改为标准账号"
         case bind = "绑定网络"
         case restart = "重启"
         case checkUpdate = "检查更新"
@@ -71,10 +72,15 @@ struct DesktopAppRowSpec: Equatable, Codable {
                        f.environment == nil && f.waiting == nil ? .chooseUpdate : .disabled)
         }
         if let operation = f.operation { return row(operation) }
+        if f.environment == DesktopAppUX.legacy || f.authorization == DesktopAppUX.legacy {
+            return row(DesktopAppUX.legacy)
+        }
+        if f.memoryRequired {
+            return f.stopped ? row("需要「标准」档", remedy: .standard) : row("关机后可改为标准账号")
+        }
         if f.restartRequired { return row("重启账号后可用", remedy: .restart) }
-        if f.memoryRequired { return row("需要「标准」档") }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
-        if let environment = f.environment { return row(environment, remedy: environment == DesktopAppUX.legacy ? nil : .restart) }
+        if let environment = f.environment { return row(environment, remedy: .restart) }
         if let waiting = f.waiting { return row(waiting) }
         if case .space(let bytes) = f.failure {
             let amount = String(format: "%.1f GB", locale: Locale(identifier: "en_US_POSIX"), ceil(Double(bytes) / 100_000_000) / 10)
@@ -111,7 +117,7 @@ enum DesktopAppUX {
     static let unsupported = "没有适合当前运行环境的版本"
     static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和账号内的其他文件，请先另存。"
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
-    static let permissionNote = "应用可访问此账号环境中的浏览器、Claude Code 数据及已授权的项目文件夹。"
+    static let permissionNote = "应用可访问此账号的浏览器、Claude Code 数据和已授权的项目文件夹。"
 
     static func exportRefusal(runningVM: Bool, installed: Bool, active: Bool, canExit: Bool, hasControl: Bool,
                               stopUnverified: Bool) -> String? {

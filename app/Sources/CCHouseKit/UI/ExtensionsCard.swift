@@ -282,6 +282,8 @@ private struct DesktopExtensionRow: View {
             HStack(spacing: 8) {
                 if let remedy = spec.remedy {
                     switch remedy {
+                    case .standard:
+                        Button(remedy.rawValue) { model.requestTierChange(rt, to: .standard) }.buttonStyle(.cc)
                     case .bind: BindNetworkButton(rt: rt)
                     case .restart: Button(remedy.rawValue) { model.restart(rt) }.buttonStyle(.cc)
                     case .reload: Button(remedy.rawValue) { model.store.desktopCatalog.reload() }.buttonStyle(.cc)
@@ -293,7 +295,9 @@ private struct DesktopExtensionRow: View {
                     }
                 } else if spec.open == .chooseUpdate {
                     Button("更新…") { model.requestDesktopOpen(rt) }.buttonStyle(.cc)
-                } else {
+                } else if spec.open == .firstInstall {
+                    Button("安装并打开") { model.requestDesktopOpen(rt) }.buttonStyle(.cc)
+                } else if spec.open != .disabled {
                     DesktopAppOpenButton(name: name, spec: spec) { model.requestDesktopOpen(rt) }
                 }
                 switch spec.exit {

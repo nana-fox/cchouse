@@ -28,6 +28,9 @@ struct DialogsModifier: ViewModifier {
     func body(content: Content) -> some View {
         content.alert(title, isPresented: Binding(get: { model.dialog != nil }, set: { if !$0 { dismiss() } }), presenting: model.dialog) { d in
             switch d {
+            case .changeTier(let rt, let tier, let generation):
+                Button("取消", role: .cancel) {}
+                Button("改为\(tier.label)账号") { model.confirmTierChange(rt, to: tier, generation: generation) }
             case .activeTerminal(let rt, let action, let vm):
                 Button("取消", role: .cancel) {}
                 Button(action.rawValue) { model.performPowerAction(action, for: rt, vm: vm) }
@@ -54,11 +57,13 @@ struct DialogsModifier: ViewModifier {
                     }
                     Button("更新并打开") { model.acceptDesktopOpen(prompt, install: true) }
                 } else {
-                    Button("打开") { model.acceptDesktopOpen(prompt, install: true) }
+                    Button("安装并打开") { model.acceptDesktopOpen(prompt, install: true) }
                 }
             }
         } message: { d in
             switch d {
+            case .changeTier(_, let tier, _):
+                Text(tier == .standard ? "会占用更多内存，下次开机生效。" : "下次开机生效，届时无法使用桌面应用。")
             case .activeTerminal: Text(Self.activeTerminalMessage)
             case .reset: Text(Self.resetMessage)
             case .delete: Text(Self.deleteMessage)
@@ -89,6 +94,7 @@ struct DialogsModifier: ViewModifier {
         case .folderWarning?: return "共享敏感目录？"
         case .error?: return Self.errorTitle
         case .recoveryError?: return "需要恢复账号"
+        case .changeTier(let rt, let tier, _)?: return "将「\(rt.config.displayName)」改为\(tier.label)账号？"
         case .desktopOpen(let prompt)?: return prompt.title
         case nil: return ""
         }

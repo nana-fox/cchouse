@@ -626,12 +626,12 @@ final class UXMatrixTests: XCTestCase {
                 ? [.item(.init(action: .setDefault, title: "设为默认"))] : []
             XCTAssertEqual(Array(kinds.prefix(copy.count + setDefault.count)), copy + setDefault, row.id)
             XCTAssertEqual(actions, (copy.isEmpty ? [] : [.copyCommand]) + (setDefault.isEmpty ? [] : [.setDefault])
-                            + [.restart, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
+                            + [.restart, .changeTier, .exportBackup, .extensions, .preferences, .reset, .delete], row.id)
             XCTAssertEqual(kinds.map { entry -> String? in
                 if case .item(let item) = entry { return item.title }
                 return "—"
             }, (copy.isEmpty ? [] : ["复制命令"]) + (setDefault.isEmpty ? [] : ["设为默认"])
-                            + ["重启账号", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
+                            + ["重启账号", "改为标准账号…", "导出备份…", "—", "扩展管理…", "偏好设置…", "—", "重置账号…", "删除账号…"], row.id)
             for item in spec.items where [.extensions, .preferences].contains(item.action) {
                 XCTAssertTrue(item.isEnabled, "\(row.id): \(item.title) does not depend on the account")
             }
@@ -641,10 +641,12 @@ final class UXMatrixTests: XCTestCase {
             }
             if let refusal = row.lifecycleRefusal {
                 XCTAssertEqual(spec.entries.first, .status(refusal), row.id)
-                for item in spec.items where [.restart, .exportBackup, .reset, .delete].contains(item.action) {
+                for item in spec.items where [.restart, .changeTier, .exportBackup, .reset, .delete].contains(item.action) {
                     XCTAssertEqual(item.disabledReason, refusal, "\(row.id): \(item.title)")
                 }
             }
+            let tier = try XCTUnwrap(spec.items.first { $0.action == .changeTier })
+            XCTAssertEqual(tier.isEnabled, row.vmState == "stopped" && row.lifecycleRefusal == nil, row.id)
             let restart = try XCTUnwrap(spec.items.first { $0.action == .restart })
             XCTAssertEqual(restart.isEnabled, row.vmState == "running" && row.lifecycleRefusal == nil, row.id)
         }
@@ -1302,6 +1304,8 @@ final class UXMatrixTests: XCTestCase {
             ("shutdown", .init(operation: "正在关机…"), .disabled, .hidden),
             ("reset", .init(operation: "正在重置…"), .disabled, .hidden),
             ("restart", .init(knownActive: true, canExit: true, restartRequired: true), .disabled, .available),
+            ("light-stopped", .init(memoryRequired: true, stopped: true), .disabled, .hidden),
+            ("light-busy", .init(operation: "正在导出备份", memoryRequired: true, stopped: true), .disabled, .hidden),
             ("memory", .init(knownActive: true, canExit: true, memoryRequired: true), .disabled, .available),
             ("offline", .init(knownActive: true, canExit: true, network: "需绑定独立网络", update: true), .disabled, .available),
             ("not-bound", .init(network: DesktopAppUX.binding), .disabled, .hidden),
@@ -1340,8 +1344,8 @@ final class UXMatrixTests: XCTestCase {
             return Row(id: id, spec: spec)
         }
         try assertSheetMatrix("desktop-app-row", title: "概览 · 桌面应用", rows: rows,
-                              headers: ["条件", "状态", "打开", "退出", "红字"]) { row in
-            [row.id, row.spec.text, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red)]
+                              headers: ["条件", "状态", "打开", "退出", "红字", "其他操作"]) { row in
+            [row.id, row.spec.text, row.spec.open.rawValue, row.spec.exit.rawValue, bit(row.spec.red), row.spec.remedy?.rawValue ?? "—"]
         }
     }
 
