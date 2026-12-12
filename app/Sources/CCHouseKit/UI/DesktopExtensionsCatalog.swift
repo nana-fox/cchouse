@@ -52,21 +52,10 @@ final class DesktopExtensionsCatalog: ObservableObject {
         }.first
         listing = .loaded(index.apps.map { app in
             let block: ExtensionsSheetSpec.IndexItem.Block?
-            if !app.supports(hostVersion: hostVersion) { block = .updateRequired }
-            else {
-                block = Self.runtimeBlock(matchesLocalDisk: selection != nil,
-                                          updateDisk: model.baseUpdateAvailable ? model.baseSetup.manifest?.diskID : nil,
-                                          supportedDisks: app.variants.map(\.baseDiskID))
-            }
+            if !app.supports(hostVersion: hostVersion) { block = .unsupported(ExtensionsSheetSpec.updateRequired) }
+            else { block = selection == nil ? .unsupported(DesktopAppUX.unsupported) : nil }
             return .init(id: app.id, name: app.name, version: app.version, description: app.description, block: block)
         })
-    }
-
-    static func runtimeBlock(matchesLocalDisk: Bool, updateDisk: String?,
-                             supportedDisks: [String]) -> ExtensionsSheetSpec.IndexItem.Block? {
-        if matchesLocalDisk { return nil }
-        if let updateDisk, supportedDisks.contains(updateDisk) { return .updateBase }
-        return .unsupported
     }
 
     func cancelLoad() {

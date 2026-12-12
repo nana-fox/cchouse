@@ -862,7 +862,11 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byRow[3]?.remedy, .bind)
         XCTAssertEqual(byRow[4]?.remedy, .bind)
         XCTAssertEqual(byRow[10]?.remedy, .restart)
-        XCTAssertEqual(byRow[17]?.remedy, .retry)
+        XCTAssertNil(byRow[17]?.remedy)
+        let retry = PluginRowSpec.derive(F(phase: .failed, enabled: true, toggleAllowed: true,
+                                          failureCode: "spawn_failed"), name: "Hello HTTP")
+        XCTAssertEqual(retry.remedy, .retry)
+        rows.append(Row(id: "failed-retry", content: .rows, spec: retry))
         XCTAssertEqual(byRow[17]?.text, "扩展文件校验失败")
         for n in [2, 11, 16, 17] { XCTAssertEqual(byRow[n]?.red, true, "row \(n) is red") }
         XCTAssertEqual(byRow[19]?.address, "127.0.0.1:43125")
@@ -873,17 +877,17 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(ExtensionsCardSpec.wrapWidth, 480)
 
         typealias Checkbox = PluginRowSpec.HostCheckbox
-        let hostCases: [(String, F, Checkbox, [PluginRowSpec.MenuItem])] = [
+        let hostCases: [(String, F, Checkbox?, [PluginRowSpec.MenuItem])] = [
             ("host-switch-off", F(phase: .stopped, enabled: false, toggleAllowed: true, hostEligible: true, otherActiveAccount: "工作账号"),
-             .init(isOn: false, disabledReason: "先启动 Hello HTTP", status: "开启扩展后可接入"), []),
+             nil, []),
             ("host-use-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true),
              .init(isOn: false), []),
             ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
                                          ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true),
-             .init(isOn: true, status: "账号已关机，暂不可用"), []),
+             .init(isOn: true, status: "暂不可用"), []),
             ("host-active-manifest-unavailable", F(phase: .waitingVM, enabled: true, toggleAllowed: true,
                                                    ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true),
-             .init(isOn: true, status: "账号已关机，暂不可用"), []),
+             .init(isOn: true, status: "暂不可用"), []),
             ("host-use-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostEligible: true),
              .init(isOn: false), [.copyAddress, .copyToken]),
             ("host-active-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
@@ -894,7 +898,7 @@ final class UXMatrixTests: XCTestCase {
              .init(isOn: false, otherAccountLabel: "已接入「工作账号」"), [.copyAddress, .copyToken]),
             ("host-gated", F(phase: .waitingVM, enabled: true, toggleAllowed: false,
                              gateReason: AccountTxn.Kind.restart.status, hostEligible: true, otherActiveAccount: "工作账号"),
-             .init(isOn: false, disabledReason: AccountTxn.Kind.restart.status), []),
+             .init(isOn: false, disabledReason: AccountTxn.Kind.restart.status, status: "暂不可用"), []),
         ]
         for (id, facts, checkbox, menu) in hostCases {
             let spec = PluginRowSpec.derive(facts, name: "Hello HTTP")
@@ -914,20 +918,20 @@ final class UXMatrixTests: XCTestCase {
                                             name: "Hello HTTP")
             let checkbox = try XCTUnwrap(spec.hostCheckbox)
             XCTAssertTrue(checkbox.isOn && checkbox.isEnabled && spec.hasRestoreRecord)
-            XCTAssertTrue(checkbox.accessibilityLabel.contains("\(reason)，暂不可用"))
+            XCTAssertEqual(checkbox.status, "暂不可用", reason)
             rows.append(Row(id: "host-configured-\(runtime.rawValue)", content: .rows, spec: spec))
         }
         let recovery: [(HostOwnership, String, Checkbox.Recovery)] = [
-            (.partial, "本机设置只改了一部分", .check),
-            (.drifted, "本机设置已更改", .disconnect),
-            (.missing, "本机设置已更改", .disconnect),
-            (.restorePending, "原设置未恢复", .restore),
-            (.unknown, "无法确认接入状态", .retry),
+            (.partial, "需要处理", .check),
+            (.drifted, "需要处理", .disconnect),
+            (.missing, "需要处理", .disconnect),
+            (.restorePending, "需要处理", .restore),
+            (.unknown, "需要处理", .retry),
         ]
         let loading = PluginRowSpec.derive(F(phase: .running, enabled: true, toggleAllowed: true,
                                               hostEligible: true, ownership: nil, runtimeAvailability: .forwarding),
                                             name: "Hello HTTP")
-        XCTAssertEqual(loading.hostCheckbox, .init(isOn: false, disabledReason: "正在检查接入状态…", status: "正在检查接入状态…"))
+        XCTAssertEqual(loading.hostCheckbox, .init(isOn: false, disabledReason: "暂不可用", status: "暂不可用"))
         rows.append(Row(id: "host-reading", content: .rows, spec: loading))
         let unreadable = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
                                                 ownership: .unknown, hasRestoreRecord: true), name: "Hello HTTP")
@@ -975,7 +979,7 @@ final class UXMatrixTests: XCTestCase {
         }
         let fixed = try runtime(.fixedNode, bound)
         XCTAssertEqual(live(fixed).row, 7, "a stopped account with the intent off reads 未启动")
-        XCTAssertEqual(live(fixed).hostCheckbox, .init(isOn: false, disabledReason: "先启动 Hello HTTP", status: "开启扩展后可接入"))
+        XCTAssertNil(live(fixed).hostCheckbox)
         let other = PluginHostActivation.Reference(account: AccountID("cc02")!, accountInstanceUUID: UUID(),
                                                    pluginID: entry.id, tokenVersion: 1)
         let home = root.appendingPathComponent("home")
@@ -1039,23 +1043,18 @@ final class UXMatrixTests: XCTestCase {
             let spec: HostConnectConfirmationSpec
         }
         let address = "http://127.0.0.1:3425"
-        let rows = ["connection-only", "with-model-settings"].map { id in
-            Row(id: id, spec: .init(pluginName: "Hello HTTP", currentAddress: address, accountDisplayName: "工作账号"))
-        }
-        for row in rows {
-            XCTAssertEqual(row.spec.title, "本机 Claude Code 接入 Hello HTTP？")
-            XCTAssertEqual(row.spec.accountLabel, "账号 工作账号")
-            XCTAssertEqual(row.spec.currentConnectionLabel, "当前连接")
-            XCTAssertEqual(row.spec.currentAddress, address)
-            XCTAssertEqual(row.spec.cancelTitle, "取消")
-            XCTAssertEqual(row.spec.confirmTitle, "备份并接入")
-        }
-        XCTAssertEqual(rows[0].spec.message, "新会话将使用账号「工作账号」的 Hello HTTP。原设置会自动备份，断开后恢复。")
-        XCTAssertEqual(rows[1].spec.message, rows[0].spec.message)
+        let row = Row(id: "connection", spec: .init(pluginName: "Hello HTTP", currentAddress: address, accountDisplayName: "工作账号"))
+        XCTAssertEqual(row.spec.title, "本机 Claude Code 接入 Hello HTTP？")
+        XCTAssertEqual(row.spec.accountLabel, "账号 工作账号")
+        XCTAssertEqual(row.spec.currentConnectionLabel, "当前连接")
+        XCTAssertEqual(row.spec.currentAddress, address)
+        XCTAssertEqual(row.spec.cancelTitle, "取消")
+        XCTAssertEqual(row.spec.confirmTitle, "备份并接入")
+        XCTAssertEqual(row.spec.message, "新会话将使用账号「工作账号」的 Hello HTTP。原设置会自动备份，断开后恢复。")
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: false) == ("已接入本机 Claude Code", 1.5))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: nil, backedUp: true) == ("已接入，原设置已备份", 3))
         XCTAssertTrue(HostConnectConfirmationSpec.feedback(switchedFrom: "cc02", backedUp: true) == ("已从 cc02 切换接入", 1.5))
-        try assertSheetMatrix("host-connect-confirmation", title: "本机 Claude Code 接入确认", rows: rows,
+        try assertSheetMatrix("host-connect-confirmation", title: "本机 Claude Code 接入确认", rows: [row],
                               headers: ["状态", "标题", "当前连接", "目标账号", "说明", "按钮"]) { row in
             let spec = row.spec
             return [row.id, spec.title, spec.currentAddress, spec.accountLabel, spec.message, spec.cancelTitle + "、" + spec.confirmTitle]
@@ -1311,7 +1310,7 @@ final class UXMatrixTests: XCTestCase {
             ("not-bound", .init(network: DesktopAppUX.binding), .disabled, .hidden),
             ("connecting", .init(network: "正在连接…"), .disabled, .hidden),
             ("network-paused", .init(knownActive: true, canExit: true, network: AccountPhase.pausedDisconnected.label), .disabled, .available),
-            ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
+            ("insufficient-memory", .init(environment: DesktopAppUX.insufficientMemory), .disabled, .hidden),
             ("keyring", .init(environment: "登录钥匙环不可用"), .disabled, .hidden),
             ("resource-unverified", .init(environment: "应用暂不可用"), .disabled, .hidden),
             ("reconnect", .init(reconnect: true, installed: true), .reconnect, .hidden),
@@ -1363,6 +1362,10 @@ final class UXMatrixTests: XCTestCase {
         }
         let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
                                                version: "1.0.0", description: nil)
+        var unsupported = app
+        unsupported.block = .unsupported(DesktopAppUX.unsupported)
+        var outdated = app
+        outdated.block = .unsupported(ExtensionsSheetSpec.updateRequired)
         let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP",
                                                    version: "0.1.0", description: nil)
         let cached = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
@@ -1403,6 +1406,8 @@ final class UXMatrixTests: XCTestCase {
             row("apps-loading-none-installed", DesktopExtensionsCatalog.spec(listing: .loading, library: []),
                 ExtensionsSheetSpec.derive(listing: .loading, library: [])),
             row("apps-unreadable", DesktopExtensionsCatalog.spec(listing: .loading, library: nil), available),
+            row("apps-unsupported", DesktopExtensionsCatalog.spec(listing: .loaded([unsupported]), library: []), available),
+            row("apps-outdated", DesktopExtensionsCatalog.spec(listing: .loaded([outdated]), library: []), available),
             row("apps-listed", DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: []), available),
             row("apps-delisted", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [cached]), available),
             row("apps-removing", removal(.active), available),
@@ -1430,6 +1435,12 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["apps-failed-none-installed"]?.applicationStatus, "无法连接")
         XCTAssertEqual(byID["apps-failed-cached"]?.applicationStatus, "无法连接")
         XCTAssertEqual(byID["apps-unreadable"]?.applicationStatus, "无法读取已安装的应用")
+        for id in ["apps-unsupported", "apps-outdated"] {
+            let item = try XCTUnwrap(byID[id]?.application.first)
+            XCTAssertTrue(item.actionTitle.isEmpty)
+            XCTAssertFalse(item.actionEnabled)
+            XCTAssertEqual(item.detail, id == "apps-unsupported" ? "暂无兼容版本" : "需要更新 cchouse")
+        }
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
         XCTAssertEqual(byID["apps-delisted"]?.application.first?.badge, ExtensionsSheetSpec.delisted)
         XCTAssertEqual(byID["apps-removing"]?.application.first?.action, .removing)

@@ -34,7 +34,7 @@
       "help" : "确认连接后重试，或关机。",
       "open" : "disabled",
       "red" : true,
-      "text" : "无法确认已退出 · 退出暂不可用"
+      "text" : "无法确认已退出"
     }
   },
   {
@@ -89,7 +89,7 @@
       "exit" : "disabled",
       "open" : "disabled",
       "red" : true,
-      "text" : "应用状态无法读取 · 退出暂不可用"
+      "text" : "应用状态无法读取"
     }
   },
   {
@@ -154,7 +154,7 @@
       "open" : "disabled",
       "red" : false,
       "remedy" : "改为标准账号",
-      "text" : "需要「标准」档"
+      "text" : ""
     }
   },
   {
@@ -172,7 +172,7 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "关机后可改为标准账号"
+      "text" : "关机后可改为标准"
     }
   },
   {
@@ -214,12 +214,12 @@
     }
   },
   {
-    "id" : "legacy",
+    "id" : "insufficient-memory",
     "spec" : {
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "text" : "这个账号建得较早，暂时装不了"
+      "text" : "可用内存不足"
     }
   },
   {
@@ -257,7 +257,7 @@
       "exit" : "disabled",
       "open" : "reconnect",
       "red" : true,
-      "text" : "无法连接到应用 · 退出暂不可用"
+      "text" : "无法连接到应用"
     }
   },
   {
@@ -275,7 +275,7 @@
       "exit" : "disabled",
       "open" : "disabled",
       "red" : false,
-      "text" : "正在连接… · 退出暂不可用"
+      "text" : "正在连接…"
     }
   },
   {
@@ -376,7 +376,7 @@
       "exit" : "available",
       "open" : "current",
       "red" : false,
-      "text" : "运行中 · 退出后可更新"
+      "text" : "退出后可更新"
     }
   },
   {
@@ -385,7 +385,7 @@
       "exit" : "available",
       "open" : "current",
       "red" : false,
-      "text" : "后台运行中 · 退出后可更新"
+      "text" : "退出后可更新"
     }
   },
   {

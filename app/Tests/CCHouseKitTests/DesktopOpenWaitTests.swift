@@ -139,6 +139,7 @@ final class DesktopOpenWaitTests: XCTestCase {
         ])
         XCTAssertEqual(rt.desktopAppProjection, before)
         XCTAssertTrue(rt.desktopApps.legacy)
+        XCTAssertNil(f.model?.desktopRow(for: rt))
         try await expectFailure(f)
         try await assertNoOpen(f)
     }

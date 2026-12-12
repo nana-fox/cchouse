@@ -26,30 +26,31 @@
 | 18-unavailable | rows | 18 | 暂不可用 | 0 | — | 开 | — | — |
 | 19-running | rows | 19 | 运行中 | 0 | — | 开 | — | 复制地址、复制令牌 |
 | 20-other | rows | 20 | 正在启动… | 0 | — | 开 | — | — |
-| host-switch-off | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） · 开启扩展后可接入 | — |
+| failed-retry | rows | 17 | 启动失败 | 1 | — | 开 | — | — |
+| host-switch-off | rows | 7 | 未启动 | 0 | — | 关 | — | — |
 | host-use-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选 | — |
-| host-active-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 · 账号已关机，暂不可用 | — |
-| host-active-manifest-unavailable | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 · 账号已关机，暂不可用 | — |
+| host-active-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 · 暂不可用 | — |
+| host-active-manifest-unavailable | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 · 暂不可用 | — |
 | host-use-running | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 | 复制地址、复制令牌 |
 | host-active-running | rows | 19 | 运行中 | 0 | — | 开 | 已勾选 · 已接入 | 复制地址、复制令牌 |
 | host-active-elsewhere | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 · 已接入「工作账号」 | 复制地址、复制令牌 |
-| host-gated | rows | 6 | 正在重启账号环境… | 0 | — | 开、禁用 | 未勾选、禁用（正在重启账号环境…） | — |
-| host-configured-starting | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 正在启动，暂不可用 | — |
-| host-configured-stopping | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 正在停止，暂不可用 | — |
-| host-configured-paused | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 已暂停，暂不可用 | — |
-| host-configured-port_in_use | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 端口被占用，暂不可用 | — |
-| host-configured-failed | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 启动失败，暂不可用 | — |
-| host-reading | rows | 20 | 正在启动… | 0 | — | 开 | 未勾选、禁用 · 正在检查接入状态… | — |
-| host-unknown-recorded | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 无法确认接入状态 · 重试 | — |
-| host-interrupted-first-use | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 原设置未恢复 · 恢复指引 | — |
-| host-partial | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 本机设置只改了一部分 · 查看原因 | — |
-| host-drifted | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 本机设置已更改 · 断开接入 | — |
-| host-missing | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 本机设置已更改 · 断开接入 | — |
-| host-restore_pending | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 原设置未恢复 · 恢复原设置 | — |
-| host-unknown | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 无法确认接入状态 · 重试 | — |
-| live-fixed-stopped | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） · 开启扩展后可接入 | — |
-| live-fixed-exporting | rows | 5 | 正在导出备份 | 0 | — | 关、禁用 | 未勾选、禁用（正在导出备份） | — |
-| live-fixed-restarting | rows | 6 | 正在重启账号环境… | 0 | — | 关、禁用 | 未勾选、禁用（正在重启账号环境…） | — |
-| live-offline | rows | 3 | 需绑定独立网络 | 0 | — | 关、禁用 | 未勾选、禁用（需绑定独立网络） | — |
-| live-pending | rows | 3 | 需绑定独立网络 | 0 | — | 关、禁用 | 未勾选、禁用（需绑定独立网络） | — |
-| live-host-direct | rows | 4 | 需要独立网络 | 0 | — | 关、禁用 | 未勾选、禁用（需要独立网络） | — |
+| host-gated | rows | 6 | 正在重启账号环境… | 0 | — | 开、禁用 | 未勾选、禁用（正在重启账号环境…） · 暂不可用 | — |
+| host-configured-starting | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 暂不可用 | — |
+| host-configured-stopping | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 暂不可用 | — |
+| host-configured-paused | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 暂不可用 | — |
+| host-configured-port_in_use | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 暂不可用 | — |
+| host-configured-failed | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 暂不可用 | — |
+| host-reading | rows | 20 | 正在启动… | 0 | — | 开 | 未勾选、禁用 · 暂不可用 | — |
+| host-unknown-recorded | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 重试 | — |
+| host-interrupted-first-use | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 恢复指引 | — |
+| host-partial | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 查看原因 | — |
+| host-drifted | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 断开接入 | — |
+| host-missing | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 断开接入 | — |
+| host-restore_pending | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 恢复原设置 | — |
+| host-unknown | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 需要处理 · 重试 | — |
+| live-fixed-stopped | rows | 7 | 未启动 | 0 | — | 关 | — | — |
+| live-fixed-exporting | rows | 5 | 正在导出备份 | 0 | — | 关、禁用 | — | — |
+| live-fixed-restarting | rows | 6 | 正在重启账号环境… | 0 | — | 关、禁用 | — | — |
+| live-offline | rows | 3 | 需绑定独立网络 | 0 | — | 关、禁用 | — | — |
+| live-pending | rows | 3 | 需绑定独立网络 | 0 | — | 关、禁用 | — | — |
+| live-host-direct | rows | 4 | 需要独立网络 | 0 | — | 关、禁用 | — | — |

@@ -601,22 +601,10 @@ final class AppModel: ObservableObject {
         return runtimes.contains { $0.vmState != .stopped } ? "有账号在运行，请先关机" : nil
     }
 
-    var baseUpdateBlock: String? {
-        if baseSetup.isWorking { return "正在准备运行环境…" }
-        if claudeCache.isWorking { return "请等 Claude Code 下载完成" }
-        return runtimeUpdateRefusal
-    }
-
     func startRuntimePreparation() {
         guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
         if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
         baseSetup.start()
-    }
-
-    func updateBase() {
-        if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
-        sheet = .baseSetup
-        startRuntimePreparation()
     }
 
     private func setupFinished(_ ok: Bool) {
@@ -888,18 +876,21 @@ final class AppModel: ObservableObject {
         facts.restartRequired = projection.admission == .restartRequired
         facts.memoryRequired = rt.config.memoryMiB < SizeTier.standard.memoryMiB
         if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
-        if projection.admission == .memoryRequired && !facts.memoryRequired { facts.environment = "可用内存不足" }
+        if projection.admission == .memoryRequired && !facts.memoryRequired { facts.environment = DesktopAppUX.insufficientMemory }
         if rt.pluginBeingEdited != nil, facts.memoryRequired, facts.operation == nil {
             facts.operation = AccountTxn.Kind.configurePlugin.status
         }
         if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
-        if guest?.session == .legacy || presentation.legacy { facts.environment = DesktopAppUX.legacy }
-        else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
+        if guest?.session == .legacy || presentation.legacy {
+            // Preserve exit for any instance still known to be running.
+            guard active else { return nil }
+            facts.operation = "应用暂不可用"
+        } else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
         else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
             facts.environment = "应用暂不可用"
-        } else if guest?.resource == .insufficientMemory, !facts.memoryRequired { facts.environment = "可用内存不足" }
+        } else if guest?.resource == .insufficientMemory, !facts.memoryRequired { facts.environment = DesktopAppUX.insufficientMemory }
         if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
         else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
                 action?.work == nil { facts.waiting = "正在准备…" }
@@ -913,7 +904,7 @@ final class AppModel: ObservableObject {
                     facts.authorization = ExtensionsSheetSpec.updateRequired
                 } else if let disk = baseInfo?.diskID, app.variants.contains(where: { $0.baseDiskID == disk }),
                           rt.config.baseDiskID != disk {
-                    facts.authorization = DesktopAppUX.legacy
+                    return nil
                 } else {
                     facts.authorization = DesktopAppUX.unsupported
                 }
@@ -1155,8 +1146,8 @@ final class AppModel: ObservableObject {
 
     func confirmTierChange(_ rt: AccountRuntime, to tier: SizeTier, generation: UInt64) {
         guard !isQuitting, selected === rt, runtime(rt.id) === rt else { return }
+        guard rt.config.generation == generation else { showToast("账号配置已更新，请重试"); return }
         do {
-            guard rt.config.generation == generation else { throw AccountStore.StoreError.staleConfig(rt.id) }
             try rt.changeTier(to: tier)
             showToast("已改为\(tier.label)账号，下次开机生效")
         } catch AccountStore.StoreError.staleConfig {

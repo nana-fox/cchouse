@@ -8,7 +8,6 @@ struct PreferencesSheet: View {
     @ObservedObject var setup: BaseSetup
     /// Same for the shared Claude Code download (started on the setup page or the 概览 banner).
     @ObservedObject var claudeCache: ClaudeCache
-    @State private var updateRefusal: String?
     var previewUpdate: UpdateChecker.State? = nil
     /// Offscreen snapshots pin the machine-dependent rows.
     var previewCLIStatus: CLIInstaller.Status? = nil
@@ -22,21 +21,10 @@ struct PreferencesSheet: View {
             }
             CCGroupBox { AppearancePreferenceRows() }
             CCGroupBox {
-                CCSettingsRow(title: "运行环境", subtitle: baseSubtitle) {
-                    if setup.isWorking || setup.needsAttention || model.showsSetupPage {
-                        Button(setup.isWorking ? "查看进度" : "准备…") { model.sheet = .baseSetup }.buttonStyle(.cc)
-                    } else if model.baseUpdateAvailable {
-                        Button("更新") { model.updateBase() }.buttonStyle(.cc)
-                            .disabled(model.claudeCache.isWorking || updateRefusal != nil)
-                            .onAppear { updateRefusal = model.runtimeUpdateRefusal }
-                            .onReceive(model.anyChange) { updateRefusal = model.runtimeUpdateRefusal }
-                    }
-                }
                 if !model.baseNeedsSetup {
-                    CCGroupDivider()
                     claudeRow
+                    CCGroupDivider()
                 }
-                CCGroupDivider()
                 cliRow
                 if let error = model.cliError {
                     NoteBox(tone: .red, text: error).padding(.horizontal, 12).padding(.bottom, 10)
@@ -53,15 +41,6 @@ struct PreferencesSheet: View {
     }
 
     private var usage: MaintenanceCenter.DiskReport? { previewUsage ?? model.maintenance.usage }
-
-    private var baseSubtitle: String {
-        if setup.isWorking { return "正在准备…" }
-        if setup.downloadPaused { return "下载已暂停" }
-        if setup.needsAttention || model.showsSetupPage { return "尚未就绪" }
-        guard model.baseUpdateAvailable else { return "已就绪" }
-        if claudeCache.isWorking { return "请等 Claude Code 下载完成" }
-        return updateRefusal ?? "有可用更新"
-    }
 
     static let width: CGFloat = SheetLayout.standardWidth
     static let horizontalPadding: CGFloat = SheetLayout.horizontalPadding
@@ -97,7 +76,7 @@ struct PreferencesSheet: View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Claude Code").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
-                Text(setup.isWorking && !claudeCache.isWorking ? "请等运行环境准备完成" : Self.claudeSubtitle(claudeCache.state, installed: claudeCache.installedVersion))
+                Text(setup.isWorking && !claudeCache.isWorking ? "正在准备…" : Self.claudeSubtitle(claudeCache.state, installed: claudeCache.installedVersion))
                     .font(.cc(.footnote))
                     .foregroundStyle(failed ? Palette.red : Palette.ink3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -136,28 +115,14 @@ struct PreferencesSheet: View {
         }
     }
 
-    /// 磁盘占用: the total, with every item on a quieter line underneath.
-    @ViewBuilder private var usageRow: some View {
-        let u = usage
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("磁盘占用").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
-                Text(u.map { "共 \(DiskUsage.format($0.total))" } ?? "正在计算…")
-                    .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
-            }
-            if let u {
-                Text(Self.usageBreakdown(u))
-                    .font(.cc(.caption)).foregroundStyle(Palette.ink3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    private var usageRow: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("磁盘占用").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
+            Text(usage.map { "共 \(DiskUsage.format($0.total))" } ?? "正在计算…")
+                .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12).padding(.vertical, 10)
-    }
-
-    static func usageBreakdown(_ u: MaintenanceCenter.DiskReport) -> String {
-        ([("运行环境", u.base), ("下载缓存", u.downloads)] + u.accounts.map { ($0.name, $0.bytes) })
-            .map { "\($0.0) \(DiskUsage.format($0.1))" }.joined(separator: " · ")
     }
 
     @ViewBuilder private var cliRow: some View {
@@ -223,19 +188,12 @@ struct PreferencesSheet: View {
     static func displayPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
 }
 
-/// 偏好设置「新账号的配置」: title and description on top, the tiers full width below, so
-/// neither has to share the sheet's width with the other (issue #7).
 struct TierPreferenceRow: View {
     @Binding var selection: SizeTier
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("新账号的配置").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
-                Text("网页和终端用「轻量」，桌面应用需「标准」").font(.cc(.footnote)).foregroundStyle(Palette.ink3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .accessibilityElement(children: .combine)
+            Text("新账号的配置").font(.cc(.body, weight: .medium)).foregroundStyle(Palette.ink)
             TierSegmentedControl(selection: $selection)
         }
     }

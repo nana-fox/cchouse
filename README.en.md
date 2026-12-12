@@ -20,7 +20,7 @@ Alternatively, run the installer in Terminal. It verifies the download and attem
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
 ```
 
-Before upgrading, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again. To update the runtime separately, shut down all accounts and check **Preferences → Runtime** (偏好设置 → 运行环境).
+Before upgrading, save your work, back up important data and quit with `⌘Q`. Wait for the app to exit before replacing it or running the installer again.
 
 ## Get started
 
@@ -32,7 +32,7 @@ The interface is in Chinese. The labels below match the controls in the app.
 4. Once online, sign in to claude.ai in **Browser** (浏览器). For Claude Code, open **Terminal** (终端), type `claude` and follow the sign-in prompts. Browser sign-in alone may leave the CLI signed out.
 5. To work on a project, go to **Overview → Project folders → Add** (概览 → 项目文件夹 → + 添加). The account can read and write the folder.
 
-For Claude Desktop, download it to the Mac from **Manage extensions** (扩展管理…). In an online Standard account, choose **Overview → Extensions → Install and open** (概览 → 扩展 → 安装并打开). Confirm the first install into that account. Closing its window can leave the app running. Use **Quit** (退出) to stop it.
+For Claude Desktop, download it to the Mac from **Manage extensions** (扩展管理…). In an online Standard account, choose **Overview → Extensions → Install and open** (概览 → 扩展 → 安装并打开). Confirm the first install into that account. Closing its window can leave the app running. Use **Actions → Quit** (操作 → 退出) to stop it.
 
 Guides in Chinese · [Installation](https://cchouse.app/docs/installation) · [Quick start](https://cchouse.app/docs/quickstart) · [Project folders](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 

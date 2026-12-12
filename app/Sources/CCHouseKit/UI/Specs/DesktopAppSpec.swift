@@ -54,8 +54,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
             else if f.knownActive { f.canExit ? .available : .disabled }
             else { .hidden }
         func row(_ text: String, _ open: Open = .disabled, red: Bool = false, help: String? = nil, remedy: Remedy? = nil) -> Self {
-            let status = exit == .disabled ? "\(text) · 退出暂不可用" : text
-            return .init(remedy: remedy, text: status, open: open, exit: exit, red: red, help: help)
+            .init(remedy: remedy, text: text, open: open, exit: exit, red: red, help: help)
         }
         if f.reconnect, f.operation == nil { return row("无法连接到应用", .reconnect, red: true) }
         if f.removing { return row("正在移除…") }
@@ -72,12 +71,10 @@ struct DesktopAppRowSpec: Equatable, Codable {
                        f.environment == nil && f.waiting == nil ? .chooseUpdate : .disabled)
         }
         if let operation = f.operation { return row(operation) }
-        if f.environment == DesktopAppUX.legacy || f.authorization == DesktopAppUX.legacy {
-            return row(DesktopAppUX.legacy)
-        }
         if f.memoryRequired {
-            return f.stopped ? row("需要「标准」档", remedy: .standard) : row("关机后可改为标准账号")
+            return f.stopped ? row("", remedy: .standard) : row("关机后可改为标准")
         }
+        if f.environment == DesktopAppUX.insufficientMemory { return row(DesktopAppUX.insufficientMemory) }
         if f.restartRequired { return row("重启账号后可用", remedy: .restart) }
         if let network = f.network { return row(network, remedy: network == DesktopAppUX.binding ? .bind : nil) }
         if let environment = f.environment { return row(environment, remedy: .restart) }
@@ -101,7 +98,7 @@ struct DesktopAppRowSpec: Equatable, Codable {
         }
         if f.knownActive {
             let status = f.hasWindow ? "运行中" : "后台运行中"
-            return row(f.update ? "\(status) · 退出后可更新" : status, .current)
+            return row(f.update ? "退出后可更新" : status, .current)
         }
         if f.update { return row("有可用更新", .chooseUpdate) }
         if f.stopped { return row("账号已关机", f.installed ? .current : .firstInstall) }
@@ -113,8 +110,8 @@ struct DesktopAppRowSpec: Equatable, Codable {
 enum DesktopAppUX {
     static let name = "Claude Desktop"
     static let binding = "需绑定独立网络"
-    static let legacy = "这个账号建得较早，暂时装不了"
-    static let unsupported = "没有适合当前运行环境的版本"
+    static let insufficientMemory = "可用内存不足"
+    static let unsupported = "暂无兼容版本"
     static let backupExclusions = "加密备份不含桌面应用资料、服务扩展数据和账号内的其他文件，请先另存。"
     static let removeNote = "所有账号将移除此应用，账号内的应用资料会保留。"
     static let permissionNote = "应用可访问此账号的浏览器、Claude Code 数据和已授权的项目文件夹。"

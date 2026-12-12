@@ -34,7 +34,7 @@ final class PowerEntryTests: XCTestCase {
 
     func testLightAccountOffersTierChangeInsteadOfOpening() {
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true, stopped: true)).remedy?.rawValue, "改为标准账号")
-        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "关机后可改为标准账号")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "关机后可改为标准")
     }
 
     func testTierChangePersistsOnlyResourcesAndGeneration() throws {
@@ -86,6 +86,7 @@ final class PowerEntryTests: XCTestCase {
         let current = rt.config
         XCTAssertNotEqual(current.generation, generation)
         model.confirmTierChange(rt, to: .standard, generation: generation)
+        XCTAssertEqual(model.toast?.message, "账号配置已更新，请重试")
         XCTAssertEqual(rt.config, current)
         XCTAssertEqual(try model.store.load(rt.id), current)
         model.selectedID = nil
@@ -103,6 +104,8 @@ final class PowerEntryTests: XCTestCase {
             guard case AccountStore.StoreError.staleConfig(let id) = error else { return XCTFail("Expected staleConfig") }
             XCTAssertEqual(id, rt.id)
         }
+        model.confirmTierChange(rt, to: .standard, generation: original.generation)
+        XCTAssertEqual(model.toast?.message, "账号配置已更改，请重新打开 cchouse 后再试")
         XCTAssertEqual(try model.store.load(rt.id), newer)
         XCTAssertEqual(rt.config, original)
     }
@@ -291,12 +294,12 @@ final class PowerEntryTests: XCTestCase {
         let (model, rt) = try fixture()
         model.sheet = .preferences
         let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
-        model.updateBase()
+        model.startRuntimePreparation()
         XCTAssertEqual(model.toast?.message, "请等待账号操作完成")
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.preferences.id)
         rt.finishOperation(permit)
         boot(rt)
-        model.updateBase()
+        model.startRuntimePreparation()
         XCTAssertEqual(model.toast?.message, "有账号在运行，请先关机")
     }
 

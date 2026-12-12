@@ -20,7 +20,7 @@
 curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | bash
 ```
 
-升级前先保存工作、备份重要资料，按 `⌘Q` 等待退出，再替换 App 或重新运行脚本。运行环境单独更新，请先将所有账号关机，再到「偏好设置 → 运行环境」检查。[安装指南](https://cchouse.app/docs/installation)
+升级前先保存工作、备份重要资料，按 `⌘Q` 等待退出，再替换 App 或重新运行脚本。[安装指南](https://cchouse.app/docs/installation)
 
 ## 第一次使用
 
@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/nana-fox/cchouse/main/install.sh | 
 2. 新账号默认「轻量」，可在「偏好设置 → 新账号的配置」选择「标准」（4 核 / 6 GB）。已有账号关机后，可在账号「…」菜单切换档位，下次开机生效。
 3. 点「+ 新建账号」，填写名称。默认「独立代理」需粘贴单条代理链接，点「检测」，核对出口后点「创建」。也可选「本机网络」或「离线」。已有加密备份可按 `⌘⇧R` 恢复。
 4. 联网后，在「浏览器」登录 claude.ai，或在「终端」输入 `claude`，按提示完成 Claude Code 登录。需要读写代码时，在「概览 → 项目文件夹」点「+ 添加」。
-5. 使用桌面应用时，先在「扩展管理…」将 Claude Desktop 下载到 Mac，再到已联网的标准账号「概览 → 扩展」点「安装并打开」。关闭窗口后应用可能仍在运行，可点「退出」。
+5. 使用桌面应用时，先在「扩展管理…」将 Claude Desktop 下载到 Mac，再到已联网的标准账号「概览 → 扩展」点「安装并打开」。关闭窗口后应用可能仍在运行，可点「操作 → 退出」。
 
 [快速开始](https://cchouse.app/docs/quickstart) · [授权项目文件夹](https://cchouse.app/docs/workspace) · [Claude Desktop](https://cchouse.app/docs/extensions#claude-desktop)
 
