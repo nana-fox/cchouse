@@ -44,6 +44,7 @@ final class AppModel: ObservableObject {
         case error(String)
         case recoveryError(String)
         case desktopOpen(DesktopOpenPrompt)
+        case changeTier(AccountRuntime, SizeTier, generation: UInt64)
 
         var id: String {
             switch self {
@@ -54,6 +55,7 @@ final class AppModel: ObservableObject {
             case .error(let m): return "error-\(m)"
             case .recoveryError: return "recovery-error"
             case .desktopOpen: return "desktop-open"
+            case .changeTier(let rt, let tier, _): return "tier-\(rt.id)-\(tier.rawValue)"
             }
         }
     }
@@ -596,19 +598,13 @@ final class AppModel: ObservableObject {
         if runtimes.contains(where: { $0.operation != nil || $0.pluginBeingEdited != nil }) {
             return "请等待账号操作完成"
         }
-        return runtimes.contains { $0.vmState != .stopped } ? "请先将所有账号关机" : nil
+        return runtimes.contains { $0.vmState != .stopped } ? "有账号在运行，请先关机" : nil
     }
 
     func startRuntimePreparation() {
         guard !isQuitting, !baseSetup.isWorking, !claudeCache.isWorking else { return }
         if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
         baseSetup.start()
-    }
-
-    func updateBase() {
-        if let runtimeUpdateRefusal { showToast(runtimeUpdateRefusal); return }
-        sheet = .baseSetup
-        startRuntimePreparation()
     }
 
     private func setupFinished(_ ok: Bool) {
@@ -878,17 +874,23 @@ final class AppModel: ObservableObject {
         else if rt.operation?.kind != .desktopApps { facts.operation = rt.lifecycleRefusal }
         if rt.vmState == .stopping { facts.operation = "正在关机…" }
         facts.restartRequired = projection.admission == .restartRequired
-        facts.memoryRequired = rt.config.memoryMiB < 6144 || projection.admission == .memoryRequired
+        facts.memoryRequired = rt.config.memoryMiB < SizeTier.standard.memoryMiB
         if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
-        if NodeWizard.needsBinding(rt) { facts.network = "绑定网络后可用" }
-        else if rt.mode == .offline { facts.network = "联网后可用" }
+        if projection.admission == .memoryRequired && !facts.memoryRequired { facts.environment = DesktopAppUX.insufficientMemory }
+        if rt.pluginBeingEdited != nil, facts.memoryRequired, facts.operation == nil {
+            facts.operation = AccountTxn.Kind.configurePlugin.status
+        }
+        if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
-        if guest?.session == .legacy || presentation.legacy { facts.environment = DesktopAppUX.legacy }
-        else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
+        if guest?.session == .legacy || presentation.legacy {
+            // Preserve exit for any instance still known to be running.
+            guard active else { return nil }
+            facts.operation = "应用暂不可用"
+        } else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
         else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
             facts.environment = "应用暂不可用"
-        } else if guest?.resource == .insufficientMemory { facts.memoryRequired = true }
+        } else if guest?.resource == .insufficientMemory, !facts.memoryRequired { facts.environment = DesktopAppUX.insufficientMemory }
         if rt.vmState == .running, !presentation.hasControl { facts.waiting = "正在连接…" }
         else if (rt.vmState == .starting || (rt.vmState == .running && projection.admission == .unavailable)),
                 action?.work == nil { facts.waiting = "正在准备…" }
@@ -898,8 +900,14 @@ final class AppModel: ObservableObject {
             } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
             else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
             else if installed == nil, let app = catalog.index?.apps.first {
-                facts.authorization = app.supports(hostVersion: ExtensionsCatalog.appVersion)
-                    ? DesktopAppUX.unsupported : ExtensionsSheetSpec.updateRequired
+                if !app.supports(hostVersion: ExtensionsCatalog.appVersion) {
+                    facts.authorization = ExtensionsSheetSpec.updateRequired
+                } else if let disk = baseInfo?.diskID, app.variants.contains(where: { $0.baseDiskID == disk }),
+                          rt.config.baseDiskID != disk {
+                    return nil
+                } else {
+                    facts.authorization = DesktopAppUX.unsupported
+                }
             }
         }
         facts.update = update
@@ -1127,6 +1135,25 @@ final class AppModel: ObservableObject {
                     showToast("\(error)")
                 }
             }
+        }
+    }
+
+    func requestTierChange(_ rt: AccountRuntime, to tier: SizeTier) {
+        guard canPresentGlobalSheet, selected === rt, !isQuitting else { return }
+        if let refusal = rt.powerControl.tierRefusal { showToast(refusal); return }
+        dialog = .changeTier(rt, tier, generation: rt.config.generation)
+    }
+
+    func confirmTierChange(_ rt: AccountRuntime, to tier: SizeTier, generation: UInt64) {
+        guard !isQuitting, selected === rt, runtime(rt.id) === rt else { return }
+        guard rt.config.generation == generation else { showToast("账号配置已更新，请重试"); return }
+        do {
+            try rt.changeTier(to: tier)
+            showToast("已改为\(tier.label)账号，下次开机生效")
+        } catch AccountStore.StoreError.staleConfig {
+            showToast("账号配置已更改，请重新打开 cchouse 后再试")
+        } catch {
+            showToast("无法更改配置，请在账号关机且空闲时重试")
         }
     }
 

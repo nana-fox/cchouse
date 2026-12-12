@@ -37,6 +37,58 @@ final class GuestChannelAdmissionTests: XCTestCase {
         XCTAssertEqual(externalRevocations, 0)
     }
 
+    func testRetryFailedPluginStopsBeforeRestarting() async throws {
+        let (guest, peer, guestFD) = try pluginGuest()
+        defer { peer.close(); guest.close(); close(guestFD) }
+        let rt = try pluginRuntime(guest: guest)
+        defer { rt.teardown(error: nil); try? FileManager.default.removeItem(at: rt.paths.root) }
+        let entry = try installHelloHTTP(in: rt)
+        let artifact = try ExtensionsUXFixture.installHostManifest(for: entry, in: rt.paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
+        var settings = AccountPluginSettings()
+        settings.plugins[entry.id] = .init(enabled: true)
+        try settings.write(rt.id, in: rt.paths)
+        _ = try PluginSecrets(paths: rt.paths).create(rt.id, plugin: entry.id, instance: settings.accountInstanceUUID)
+        let share = try PluginArtifactStore.prepareShare(in: rt.paths)
+        let vm = rt.beginStartAttempt(mode: .fixedNode, bootLabel: nil, pluginShare: share, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        let boot = String(repeating: "a", count: 32)
+        reportPluginPing(rt, vm: vm, boot: boot, supported: true, sweep: "clean")
+        rt.applyUIPreviewState(mode: .fixedNode, claude: nil)
+        rt.plugins.proxy.setNetwork(1)
+        rt.plugins.configurationChanged()
+        func reply(_ request: [String: Any], _ fields: [String: String]) throws {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "id": try XCTUnwrap(request["id"]), "ok": true, "guestd_boot_id": boot,
+                "sync_generation": try XCTUnwrap(request["sync_generation"]), "forward_ready": true,
+                "plugin_sweep_state": "clean", "results": [fields.merging(["id": entry.id]) { _, id in id }]
+            ])
+            guest.handle(data)
+        }
+        let initial = try await pluginRequest(from: peer)
+        XCTAssertEqual((initial["plugins"] as? [[String: Any]])?.first?["id"] as? String, entry.id)
+        try reply(initial, ["state": "failed", "code": "spawn_failed"])
+        await Task.yield()
+        XCTAssertEqual(rt.plugins.projection(entry).phase, .failed)
+        let retry = Task { try await rt.plugins.retry(entry.id) }
+        defer { retry.cancel() }
+        let stop = try await pluginRequest(from: peer)
+        XCTAssertEqual(stop["stop_ids"] as? [String], [entry.id])
+        XCTAssertEqual((stop["plugins"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(rt.pluginBeingEdited, entry.id)
+        XCTAssertEqual(AccountPluginSettings.read(rt.id, in: rt.paths), .available(settings))
+        try reply(stop, ["state": "stopped"])
+        try await retry.value
+        let start = try await pluginRequest(from: peer)
+        XCTAssertEqual((start["plugins"] as? [[String: Any]])?.first?["id"] as? String, entry.id)
+        XCTAssertGreaterThan(try XCTUnwrap(start["sync_generation"] as? Int), try XCTUnwrap(stop["sync_generation"] as? Int))
+        try reply(start, ["state": "running", "instance_id": String(repeating: "b", count: 32)])
+        await Task.yield()
+        XCTAssertEqual(rt.plugins.projection(entry).phase, .running)
+        XCTAssertNil(rt.pluginBeingEdited)
+        XCTAssertEqual(AccountPluginSettings.read(rt.id, in: rt.paths), .available(settings))
+    }
+
     func testOffRequiresExplicitProofAndReportsStopTimeoutAsBusy() async throws {
         let (guest, peer, guestFD) = try pluginGuest()
         defer { guest.close(); close(guestFD) }

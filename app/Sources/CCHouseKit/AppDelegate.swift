@@ -380,7 +380,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         acct.addItem(.separator())
         acct.addItem(withTitle: "启动", action: #selector(accountPower), keyEquivalent: "").target = self
         for action in MoreMenuSpec.mainMenuActions {
-            let item = acct.addItem(withTitle: action.title, action: #selector(performAccountAction(_:)), keyEquivalent: "")
+            let item = acct.addItem(withTitle: action.title(), action: #selector(performAccountAction(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = action.rawValue
         }

@@ -1527,17 +1527,6 @@ final class UXSnapshotTests: XCTestCase {
 
     // MARK: snapshots (CCH_UPDATE_SHOTS=1)
 
-    func testRenderPowerRefusals() throws {
-        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(), runtimeUpdate: true)
-        defer { dispose(model, root) }
-        let account = try XCTUnwrap(model.selected)
-        let permit = try XCTUnwrap(account.beginOperation(.exportBackup))
-        defer { account.finishOperation(permit) }
-        try shot("preferences-runtime-busy",
-                 PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
-                                  previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture), model: model)
-    }
-
     func testRenderPreferencesUpdateRateLimited() throws {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }
@@ -1646,7 +1635,7 @@ final class UXSnapshotTests: XCTestCase {
         let (workspace, workspaceRoot) = try makeModel(readyBase: true, account: config, runtimeUpdate: true)
         defer { dispose(workspace, workspaceRoot) }
         let account = try XCTUnwrap(workspace.selected)
-        try shot("preferences-runtime", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
+        try shot("preferences", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
                                                          previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture),
                  model: workspace)
         try shot("preferences-cli-hint", PreferencesSheet(setup: workspace.baseSetup, claudeCache: workspace.claudeCache,
@@ -1991,6 +1980,40 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
+    func testRenderDesktopLegacyAccount() throws {
+        let fixture = try DesktopPackageRecoveryTests.Fixture(installed: true, withModel: true)
+        defer { fixture.close() }
+        let model = try XCTUnwrap(fixture.model)
+        let rt = fixture.runtime
+        XCTAssertNotNil(model.desktopRow(for: rt))
+        rt.confirmGuestPing(for: try XCTUnwrap(rt.readyVM), body: [
+            "guestd_boot_id": .string(fixture.boot), "capabilities": .array([])
+        ])
+        XCTAssertNil(model.desktopRow(for: rt))
+        try shot("desktop-tier-legacy",
+                 ExtensionsCard(rt: rt, preview: Self.runningCard, application: model.desktopRow(for: rt))
+                    .fixedSize(horizontal: false, vertical: true).frame(width: 420).padding(16).background(Palette.canvas),
+                 model: model)
+    }
+
+    func testRenderDesktopTierShots() throws {
+        let (model, root) = try makeModel(readyBase: true, account: fixtureAccount())
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        for (label, facts) in [
+            ("light-stopped", DesktopAppRowSpec.Facts(memoryRequired: true, stopped: true)),
+            ("light-running", .init(memoryRequired: true)),
+            ("memory", .init(environment: DesktopAppUX.insufficientMemory)),
+            ("install", .init(stopped: true)),
+            ("update", .init(installed: true, update: true))
+        ] {
+            try shot("desktop-tier-" + label,
+                     ExtensionsCard(rt: rt, application: (DesktopAppUX.name, .derive(facts)))
+                        .fixedSize(horizontal: false, vertical: true).frame(width: 420).padding(16).background(Palette.canvas),
+                     model: model)
+        }
+    }
+
     func testRenderDesktopRecoveryShots() throws {
         let (model, root) = try makeModel(readyBase: true, account: fixtureAccount(.hostDirect))
         defer { dispose(model, root) }
@@ -2033,7 +2056,7 @@ final class UXSnapshotTests: XCTestCase {
                      model: model, dark: dark)
             let pending = ExtensionsSheetSpec.InstalledItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
                                                            version: "1.0.0", description: nil, local: false,
-                                                           removal: dark ? .pendingCleanup : .pendingAccounts)
+                                                           removal: dark ? .pendingCleanup : .pendingAccounts(["工作账号"]))
             let resume = DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [pending])
             try shot("desktop-resume-removal" + suffix,
                      ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: resume),
@@ -2054,12 +2077,13 @@ final class UXSnapshotTests: XCTestCase {
                                                    port: 43125, hostEligible: true))
     private static let activationCard = ExtensionsCard.Preview.rows([
         (name: "Hello HTTP", spec: .derive(.init(phase: .running, enabled: true, toggleAllowed: true,
-                                                port: 43125, hostEligible: true, otherActiveAccount: "cc02"), name: "Hello HTTP")),
+                                                port: 43125, hostEligible: true, ownership: .verified,
+                                                runtimeAvailability: .forwarding, hasRestoreRecord: true), name: "Hello HTTP")),
         (name: "Example Relay", spec: .derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
-                                                    ownership: .verified, runtimeAvailability: .stopped,
-                                                    hasRestoreRecord: true), name: "Example Relay")),
+                                                    hostEligible: true, ownership: nil), name: "Example Relay")),
         (name: "Example Adapter", spec: .derive(.init(phase: .stopped, enabled: false, toggleAllowed: true,
-                                                      hostEligible: true), name: "Example Adapter")),
+                                                      hostEligible: true, ownership: .restorePending,
+                                                      hasRestoreRecord: true), name: "Example Adapter")),
     ])
 
     private func withActivatedCard(_ test: @MainActor (AppModel, AccountRuntime, PluginLibrary.Entry, URL) throws -> Void) throws {
@@ -2129,7 +2153,7 @@ final class UXSnapshotTests: XCTestCase {
                 }
                 return current
             }
-            guard let verified = waitForStatus("本机已配置 · 账号已关机，服务不可用") else { return }
+            guard let verified = waitForStatus("暂不可用") else { return }
             NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
             settle(view, seconds: 0.03)
             XCTAssertEqual(labels(), verified)
@@ -2139,7 +2163,7 @@ final class UXSnapshotTests: XCTestCase {
             settle(view, seconds: 0.25)
             XCTAssertEqual(labels(), verified)
             try Data("{}".utf8).write(to: file, options: .atomic)
-            _ = waitForStatus("本机设置已更改 · 有还原记录")
+            _ = waitForStatus("需要处理")
         }
     }
 
@@ -2164,7 +2188,7 @@ final class UXSnapshotTests: XCTestCase {
                 let checkbox = try XCTUnwrap(spec.hostCheckbox)
                 XCTAssertFalse(checkbox.isOn || checkbox.isEnabled)
                 XCTAssertEqual(checkbox.recovery, .guide)
-                XCTAssertEqual(checkbox.status, "原设置待恢复")
+                XCTAssertEqual(checkbox.status, "需要处理")
             }
             let guidance = PluginRowSpec.HostCheckbox.interruptedUseGuidance
             XCTAssertTrue(guidance.contains("核对本机 Claude Code 设置"))
@@ -2200,7 +2224,7 @@ final class UXSnapshotTests: XCTestCase {
                 let checked = try checkbox(forwarding: forwarding)
                 XCTAssertTrue(checked.isOn && checked.isEnabled)
                 XCTAssertNil(checked.recovery)
-                XCTAssertTrue(checked.accessibilityLabel.contains(forwarding ? "本机已配置 · 服务可用" : "本机已配置 · 账号已关机，服务不可用"))
+                XCTAssertTrue(checked.accessibilityLabel.contains(forwarding ? "已接入" : "暂不可用"))
                 for _ in 0..<16 {
                     reads.refresh()
                     XCTAssertEqual(try checkbox(forwarding: forwarding), checked)
@@ -2249,11 +2273,13 @@ final class UXSnapshotTests: XCTestCase {
         func row(_ snapshot: HostActivationSnapshot?) -> PluginRowSpec {
             .derive(ExtensionsCard.facts(entry, rt: rt, activation: snapshot), name: entry.name)
         }
-        let reading = try XCTUnwrap(row(ExtensionsCard.ActivationReads().snapshot(for: rt.id)).hostCheckbox)
+        XCTAssertNil(row(ExtensionsCard.ActivationReads().snapshot(for: rt.id)).hostCheckbox)
+        let reading = try XCTUnwrap(PluginRowSpec.derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                                               hostEligible: true, ownership: nil), name: entry.name).hostCheckbox)
         XCTAssertNil(reading.recovery)
-        XCTAssertEqual(reading.status, "正在核对本机接入…")
+        XCTAssertEqual(reading.status, "暂不可用")
         XCTAssertFalse(reading.isEnabled || reading.isOn)
-        XCTAssertFalse(reading.accessibilityLabel.contains("接入待核对"))
+        XCTAssertFalse(reading.accessibilityLabel.contains("无法确认接入状态"))
         XCTAssertFalse(reading.accessibilityLabel.contains("服务可用"))
 
         let home = root.appendingPathComponent("host-home")
@@ -2275,7 +2301,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(flock(directory, LOCK_EX | LOCK_NB), 0)
         let locked = row(read())
         XCTAssertTrue(locked.hasRestoreRecord)
-        XCTAssertEqual(locked.hostCheckbox?.status, "接入待核对")
+        XCTAssertEqual(locked.hostCheckbox?.status, "需要处理")
         XCTAssertEqual(locked.hostCheckbox?.recovery, .retry)
         var reads = 0
         let recovered = try await ExtensionsCard.readActivation {
@@ -2485,6 +2511,11 @@ final class UXSnapshotTests: XCTestCase {
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: failed, applicationPreview: failedApps), model: empty)
         try shot("extensions-sheet-unreadable",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: nil)), model: empty)
+        let unsupportedApp = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
+                                                      version: "1.0", description: nil, block: .unsupported(DesktopAppUX.unsupported))
+        try shot("extensions-sheet-unavailable",
+                 ExtensionsSheet(catalog: empty.extensionsCatalog, preview: listed,
+                                 applicationPreview: .derive(listing: .loaded([unsupportedApp]), library: [])), model: empty)
         let loadingApps = DesktopExtensionsCatalog.spec(listing: .loading, library: [])
         try shot("extensions-sheet-loading",
                  ExtensionsSheet(catalog: empty.extensionsCatalog, preview: .derive(listing: .loading, library: []),
@@ -2542,9 +2573,10 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(ExtensionsCard.isShown(library: model.store.pluginLibrary, preview: nil))
         let stopped = PluginRowSpec.derive(ExtensionsCard.facts(entry, rt: rt), name: entry.name)
         XCTAssertEqual(stopped.text, "未启动")
-        XCTAssertEqual(stopped.hostCheckbox, .init(isOn: false, disabledReason: "先启动 Hello HTTP"))
+        XCTAssertNil(stopped.hostCheckbox)
         for dark in [false, true] {
-            try shot("overview-extensions-stopped" + (dark ? "-dark" : ""), OverviewView(rt: rt), model: model,
+            try shot("overview-extensions-stopped" + (dark ? "-dark" : ""),
+                     OverviewView(rt: rt, extensionsPreview: .rows([(entry.name, stopped)])), model: model,
                      canvas: CGSize(width: 720, height: 760), dark: dark)
             try shot("overview-extensions-running" + (dark ? "-dark" : ""),
                      OverviewView(rt: rt, extensionsPreview: Self.runningCard), model: model,
@@ -2578,10 +2610,10 @@ final class UXSnapshotTests: XCTestCase {
             ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
                                          gateReason: AccountTxn.Kind.exportBackup.status))),
             ("本机网络", Self.cardRow(F(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true))),
-            ("重启此账号后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
-            ("启动失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, guestReady: true,
-                                     failureCode: "artifact_mismatch"))),
-            ("扩展库无法读取", .unreadable),
+            ("重启账号后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
+            ("启动失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, failureCode: "spawn_failed"))),
+            ("文件校验失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, failureCode: "artifact_mismatch"))),
+            ("无法读取已安装的扩展", .unreadable),
         ]
         for dark in [false, true] {
             try shot("extensions-card" + (dark ? "-dark" : ""),
@@ -2605,7 +2637,7 @@ final class UXSnapshotTests: XCTestCase {
         }
     }
 
-    func testHostCheckboxKeepsCardHeightWithRunSwitchOff() throws {
+    func testInactiveHostCheckboxDoesNotReserveSpace() throws {
         let (model, root) = try makeModel(account: fixtureAccount())
         defer { dispose(model, root) }
         let rt = try XCTUnwrap(model.selected)
@@ -2614,7 +2646,7 @@ final class UXSnapshotTests: XCTestCase {
         for width: CGFloat in [480, 524] {
             let offHeight = fitting(ExtensionsCard(rt: rt, preview: off).frame(width: width), model: model).height
             let onHeight = fitting(ExtensionsCard(rt: rt, preview: on).frame(width: width), model: model).height
-            XCTAssertEqual(offHeight, onHeight, accuracy: 0.5)
+            XCTAssertLessThan(offHeight, onHeight)
         }
     }
 
@@ -2625,11 +2657,10 @@ final class UXSnapshotTests: XCTestCase {
         let entry = try ExtensionsUXFixture.entry()
         let artifact = try installSampleIcon(for: entry, in: paths)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
-        for (name, count, dark) in [("host-connect-confirmation", 2, false),
-                                    ("host-connect-confirmation-dark", 2, true),
-                                    ("host-connect-confirmation-no-models", 0, false)] {
+        for (name, dark) in [("host-connect-confirmation", false),
+                             ("host-connect-confirmation-dark", true)] {
             let spec = HostConnectConfirmationSpec(pluginName: entry.name, currentAddress: "http://127.0.0.1:3425",
-                                                   accountDisplayName: "示例账号", stashCount: count)
+                                                   accountDisplayName: "示例账号")
             let view = HostConnectConfirmationSheet(spec: spec, entry: entry, paths: paths, previewReduceMotion: true,
                                                     onCancel: {}, onConfirm: {})
             let size = fitting(view, model: model)

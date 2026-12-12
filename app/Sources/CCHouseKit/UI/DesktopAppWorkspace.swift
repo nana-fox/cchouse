@@ -19,7 +19,7 @@ struct DesktopOpenPrompt {
     }
 
     var title: String {
-        kind == .firstInstall ? "打开「\(name)」？" : "更新「\(name)」？"
+        kind == .firstInstall ? "安装并打开「\(name)」？" : "更新「\(name)」？"
     }
 }
 

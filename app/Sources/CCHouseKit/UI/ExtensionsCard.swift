@@ -105,9 +105,12 @@ struct ExtensionsCard: View {
             VStack(spacing: 0) {
                 switch content {
                 case .unreadable:
-                    Text(ExtensionsCardSpec.libraryUnreadable)
-                        .font(.cc(.footnote)).foregroundStyle(Palette.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack {
+                        Text(ExtensionsCardSpec.libraryUnreadable)
+                            .font(.cc(.footnote)).foregroundStyle(Palette.red)
+                        Spacer()
+                        Button("重试") { _ = try? model.plugins.list() }.buttonStyle(.ccLink)
+                    }
                 case .rows:
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
@@ -252,7 +255,7 @@ struct ExtensionsCard: View {
                      hostEligible: manifest.map { HostPluginActivation.canUse($0.http) } ?? false,
                      ownership: host?.ownership, runtimeAvailability: host?.runtimeAvailability ?? .unavailable,
                      hasRestoreRecord: host?.hasRestoreRecord == true && host?.reference != nil,
-                     otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : (activeAccountName ?? $0.account.rawValue) })
+                     otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : activeAccountName })
     }
 }
 
@@ -271,29 +274,74 @@ private struct DesktopExtensionRow: View {
             layout {
                 Text(name).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(spec.text).font(.cc(.footnote)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(spec.help ?? "")
+                if !spec.text.isEmpty {
+                    Text(spec.text).font(.cc(.footnote)).foregroundStyle(spec.red ? Palette.red : Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(spec.help ?? "")
+                }
             }
             Spacer(minLength: 0)
             HStack(spacing: 8) {
-                DesktopAppOpenButton(name: name, spec: spec) { model.requestDesktopOpen(rt) }
-                switch spec.exit {
-                case .hidden:
-                    EmptyView()
-                case .progress:
-                    ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
-                case .available, .disabled:
-                    Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLinkQuiet)
-                        .disabled(spec.exit == .disabled)
-                        .accessibilityLabel("退出 \(name)")
-                        .help(spec.exit == .disabled ? "暂不可用。确认连接后重试，或关机。" : "")
+                if spec.exit == .available, spec.remedy != nil || (spec.open != .disabled && spec.open != .progress) {
+                    Menu("操作") {
+                        actions
+                        exitButton
+                    }
+                    .accessibilityLabel("\(name) 操作")
+                } else {
+                    actions
+                    if spec.exit == .available {
+                        exitButton
+                    } else if spec.exit == .progress {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在退出 \(name)")
+                    }
                 }
             }
             .fixedSize()
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private var actions: some View {
+        if let remedy = spec.remedy {
+            switch remedy {
+            case .standard:
+                Button(remedy.rawValue) { model.requestTierChange(rt, to: .standard) }.buttonStyle(.cc)
+            case .bind: BindNetworkButton(rt: rt)
+            case .restart: Button(remedy.rawValue) { model.restart(rt) }.buttonStyle(.cc)
+            case .reload: Button(remedy.rawValue) { model.store.desktopCatalog.reload() }.buttonStyle(.cc)
+            case .catalog: Button(remedy.rawValue) { model.presentGlobalSheet(.extensions) }.buttonStyle(.cc)
+            case .checkUpdate:
+                Button(remedy.rawValue) {
+                    if model.presentGlobalSheet(.preferences) { model.maintenance.checkForUpdates() }
+                }.buttonStyle(.cc)
+            }
+        } else if spec.open == .chooseUpdate {
+            Button("更新…") { model.requestDesktopOpen(rt) }.buttonStyle(.cc)
+        } else if spec.open == .firstInstall {
+            Button("安装并打开") { model.requestDesktopOpen(rt) }.buttonStyle(.cc)
+        } else if spec.open != .disabled {
+            DesktopAppOpenButton(name: name, spec: spec) { model.requestDesktopOpen(rt) }
+        }
+    }
+
+    private var exitButton: some View {
+        Button("退出") { model.exitDesktop(rt) }.buttonStyle(.ccLinkQuiet)
+            .accessibilityLabel("退出 \(name)")
+    }
+}
+
+private struct BindNetworkButton: View {
+    @EnvironmentObject var model: AppModel
+    let rt: AccountRuntime
+
+    var body: some View {
+        let refusal = rt.overview.disabledReason(.network)
+        Button("绑定网络") { model.presentGlobalSheet(.replaceNode(rt)) }
+            .buttonStyle(.ccLink)
+            .disabled(refusal != nil)
+            .help(refusal ?? "")
     }
 }
 
@@ -330,6 +378,20 @@ private struct ExtensionRow: View {
                 }
                 Spacer(minLength: 0)
                 HStack(spacing: 8) {
+                    switch spec.remedy {
+                    case .bind: BindNetworkButton(rt: rt)
+                    case .restart: Button("重启") { model.restart(rt) }.buttonStyle(.ccLink)
+                    case .retry:
+                        Button("重试") {
+                            Task {
+                                guard model.runtime(rt.id) === rt, !model.isQuitting else { return }
+                                do { try await rt.plugins.retry(id) }
+                                catch { model.dialog = .error(PluginManager.errorMessage(error)) }
+                            }
+                        }
+                        .buttonStyle(.ccLink)
+                    case nil: EmptyView()
+                    }
                     if !spec.menu.isEmpty { overflow }
                     power
                 }
@@ -367,7 +429,7 @@ private struct ExtensionRow: View {
             .toggleStyle(.checkbox)
             .controlSize(.small)
             .disabled(!checkbox.isEnabled)
-            .help(checkbox.disabledReason ?? "")
+            .help(checkbox.disabledReason ?? checkbox.otherAccountLabel ?? "")
             .accessibilityLabel(checkbox.accessibilityLabel)
             .fixedSize()
             .id(checkboxRevision)
@@ -381,9 +443,9 @@ private struct ExtensionRow: View {
             if let action = checkbox.recovery {
                 Button(action.rawValue) {
                     switch action {
-                    case .disconnect: _ = stopUse()
+                    case .disconnect, .restore: _ = stopUse()
                     case .check:
-                        model.dialog = .error("请核对本机 Claude Code 设置中的连接地址和令牌。仅一项匹配时无法自动还原。确认两项均属于同一连接后，运行 cch plugin unuse 重试。")
+                        model.dialog = .error("请在本机 Claude Code 设置中核对并修正连接地址和令牌。")
                     case .guide:
                         model.dialog = .error(PluginRowSpec.HostCheckbox.interruptedUseGuidance)
                     case .retry: refresh()
@@ -392,12 +454,6 @@ private struct ExtensionRow: View {
                 .buttonStyle(.ccLinkQuiet)
                 .fixedSize()
                 .accessibilityLabel("\(action.rawValue) \(name) 本机接入")
-            }
-            if let otherAccount = checkbox.otherAccountLabel {
-                Text(otherAccount)
-                    .font(.cc(.caption))
-                    .foregroundStyle(Palette.ink3)
-                    .lineLimit(1)
             }
         }
     }
@@ -460,7 +516,7 @@ private struct ExtensionRow: View {
         let active = activation.ownership == .verified ? activation.reference : nil
         let switchedFrom = active.flatMap { reference -> String? in
             guard reference.account != rt.id else { return nil }
-            return model.runtime(reference.account)?.config.displayName ?? reference.account.rawValue
+            return model.runtime(reference.account)?.config.displayName
         }
         let facts = ExtensionsCard.facts(entry, rt: rt, activation: activation)
         guard let checkbox = PluginRowSpec.derive(facts, name: name).hostCheckbox,
@@ -472,9 +528,9 @@ private struct ExtensionRow: View {
             flash(feedback.message, seconds: feedback.seconds)
             return true
         } catch let failure as HostPluginActivation.UseFailure {
-            if case .loopbackInUse(let currentAddress, let stashKeys) = failure.reason {
+            if case .loopbackInUse(let currentAddress, _) = failure.reason {
                 let spec = HostConnectConfirmationSpec(pluginName: name, currentAddress: currentAddress,
-                                                        accountDisplayName: rt.config.displayName, stashCount: stashKeys.count)
+                                                        accountDisplayName: rt.config.displayName)
                 model.sheet = .hostConnect(spec, entry, rt.paths, confirm: { _ = use(replacingLoopback: currentAddress) })
             } else if let configuration = ExtensionsCard.ManualConfiguration(failure: failure, rt: rt, id: id) {
                 manualConfiguration = configuration

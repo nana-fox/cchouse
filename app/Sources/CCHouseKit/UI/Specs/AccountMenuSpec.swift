@@ -8,13 +8,14 @@ struct MoreMenuSpec: Encodable, Equatable {
     static let width: CGFloat = 248
 
     enum Action: String, Encodable {
-        case copyCommand, setDefault, restart, exportBackup, extensions, preferences, reset, delete
+        case copyCommand, setDefault, restart, changeTier, exportBackup, extensions, preferences, reset, delete
 
-        var title: String {
+        func title(targetTier: SizeTier = .standard) -> String {
             switch self {
             case .copyCommand: "复制命令"
             case .setDefault: "设为默认"
             case .restart: "重启账号"
+            case .changeTier: "改为\(targetTier.label)账号…"
             case .exportBackup: "导出备份…"
             case .extensions: ExtensionsEntrySpec.title
             case .preferences: "偏好设置…"
@@ -46,19 +47,20 @@ struct MoreMenuSpec: Encodable, Equatable {
 
     static func derive(power: PowerControlSpec, operationStatus: String? = nil,
                        cliInstalled: Bool, showsDefaultControls: Bool, isDefault: Bool,
-                       baseAvailable: Bool = true, baseWorking: Bool = false) -> Self {
+                       baseAvailable: Bool = true, baseWorking: Bool = false, targetTier: SizeTier = .standard) -> Self {
         let lifecycleRefusal = power.lifecycleRefusal
         let exportReason = lifecycleRefusal ?? (power.vmState == .stopping ? "正在关机…" : nil)
         let resetReason = lifecycleRefusal ?? (!baseAvailable ? "运行环境未就绪" : (baseWorking ? "运行环境准备中" : nil))
 
         var account: [Item] = []
-        if cliInstalled { account.append(Item(action: .copyCommand, title: Action.copyCommand.title)) }
-        if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: Action.setDefault.title)) }
-        account.append(Item(action: .restart, title: Action.restart.title, disabledReason: power.restartRefusal))
-        account.append(Item(action: .exportBackup, title: Action.exportBackup.title, disabledReason: exportReason))
-        let global = [Action.extensions, .preferences].map { Item(action: $0, title: $0.title) }
-        let destructive = [Item(action: .reset, title: Action.reset.title, disabledReason: resetReason),
-                           Item(action: .delete, title: Action.delete.title, disabledReason: lifecycleRefusal, danger: true)]
+        if cliInstalled { account.append(Item(action: .copyCommand, title: Action.copyCommand.title())) }
+        if showsDefaultControls, !isDefault { account.append(Item(action: .setDefault, title: Action.setDefault.title())) }
+        account.append(Item(action: .restart, title: Action.restart.title(), disabledReason: power.restartRefusal))
+        account.append(Item(action: .changeTier, title: Action.changeTier.title(targetTier: targetTier), disabledReason: power.tierRefusal))
+        account.append(Item(action: .exportBackup, title: Action.exportBackup.title(), disabledReason: exportReason))
+        let global = [Action.extensions, .preferences].map { Item(action: $0, title: $0.title()) }
+        let destructive = [Item(action: .reset, title: Action.reset.title(), disabledReason: resetReason),
+                           Item(action: .delete, title: Action.delete.title(), disabledReason: lifecycleRefusal, danger: true)]
 
         var entries: [Entry] = (operationStatus ?? lifecycleRefusal).map { [.status($0)] } ?? []
         entries += join([account, global, destructive])
@@ -87,7 +89,8 @@ extension AppModel {
         return .derive(power: rt.powerControl,
                        operationStatus: rt.operation?.kind.status, cliInstalled: cliInstalled,
                        showsDefaultControls: Self.showsDefaultControls(accounts: runtimes.count, cliInstalled: cliInstalled),
-                       isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseSetup.isWorking)
+                       isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseSetup.isWorking,
+                       targetTier: rt.alternateTier)
     }
 
     func performMoreMenuAction(_ action: MoreMenuSpec.Action, for rt: AccountRuntime) {
@@ -99,6 +102,7 @@ extension AppModel {
             }
         case .setDefault: setDefault(rt)
         case .restart: restart(rt)
+        case .changeTier: requestTierChange(rt, to: rt.alternateTier)
         case .exportBackup: sheet = .exportBackup(rt)
         case .reset: dialog = .reset(rt)
         case .extensions: presentGlobalSheet(.extensions)
@@ -163,6 +167,10 @@ struct PowerControlSpec {
         action == .shutdown ? shutdownRefusal : restartRefusal
     }
 
+    var tierRefusal: String? {
+        conflict ?? (vmState == .stopped ? nil : "关机后可更改")
+    }
+
     var restartRefusal: String? {
         if let conflict { return conflict }
         switch vmState {
@@ -175,6 +183,10 @@ struct PowerControlSpec {
 }
 
 extension AccountRuntime {
+    var alternateTier: SizeTier {
+        config.memoryMiB < SizeTier.standard.memoryMiB ? .standard : .light
+    }
+
     var powerControl: PowerControlSpec {
         .init(vmState: vmState, lifecycleRefusal: lifecycleRefusal, editingPlugin: pluginBeingEdited != nil,
               needsBinding: NodeWizard.needsBinding(self), preparing: preparationBlocksStart())

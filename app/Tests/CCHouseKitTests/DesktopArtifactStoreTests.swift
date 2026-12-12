@@ -368,7 +368,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(DesktopAppUX.listingError(DesktopAppError.expired), "应用列表已过期")
         XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.expired), "应用列表已过期")
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
-            XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "无法联网，请确认这台 Mac 已联网后重试")
+            XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "下载中断，请检查本机网络")
         }
         XCTAssertEqual(DesktopAppUX.actionError(PluginStoreError.invalidDownload), "下载响应异常，请重试")
         XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.invalidArtifact), "安装包校验失败，请重试")
@@ -388,13 +388,17 @@ final class DesktopArtifactStoreTests: XCTestCase {
         let row = try XCTUnwrap(DesktopExtensionsCatalog.spec(listing: .loaded([item]), library: []).rows.first)
         XCTAssertFalse(row.actionEnabled)
         XCTAssertNotEqual(row.action, .updateRequired)
-        XCTAssertTrue(row.detail.contains("当前版本或运行环境不支持此应用"))
+        XCTAssertEqual(row.detail, "暂无兼容版本")
+        XCTAssertTrue(row.actionTitle.isEmpty)
     }
 
     @MainActor
     func testOldHostRequiresUpdateEvenWithMatchingDisk() throws {
         let item = try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false, hostVersion: "0.1.20")
-        XCTAssertEqual(DesktopExtensionsCatalog.spec(listing: .loaded([item]), library: []).rows.first?.action, .updateRequired)
+        let row = try XCTUnwrap(DesktopExtensionsCatalog.spec(listing: .loaded([item]), library: []).rows.first)
+        XCTAssertEqual(row.detail, "需要更新 cchouse")
+        XCTAssertFalse(row.actionEnabled)
+        XCTAssertTrue(row.actionTitle.isEmpty)
     }
 
     func testAlreadyElapsedTransferDeadlineIsNotIndexExpiry() async throws {
@@ -441,7 +445,8 @@ final class DesktopArtifactStoreTests: XCTestCase {
         sender.yield(index)
         let loaded = ContinuousClock.now + .seconds(2)
         while catalog.listing == .loading && ContinuousClock.now < loaded { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertEqual(catalog.visibleSpec?.rows.first?.actionTitle, "安装")
+        let expected = index.apps.first?.supports(hostVersion: ExtensionsCatalog.appVersion) == true ? "安装" : ""
+        XCTAssertEqual(catalog.visibleSpec?.rows.first?.actionTitle, expected)
         let empty = try DesktopAppIndex.verify(signed(serial: 2), keys: [signer.publicKey], now: Self.now)
         catalog.apply(index: empty, hostVersion: "0.1.27")
         XCTAssertNil(catalog.visibleSpec)

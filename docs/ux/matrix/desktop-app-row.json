@@ -34,7 +34,7 @@
       "help" : "确认连接后重试，或关机。",
       "open" : "disabled",
       "red" : true,
-      "text" : "无法确认已退出 · 退出暂不可用"
+      "text" : "无法确认已退出"
     }
   },
   {
@@ -43,7 +43,7 @@
       "exit" : "hidden",
       "open" : "progress",
       "red" : false,
-      "text" : "正在装入…"
+      "text" : "正在安装…"
     }
   },
   {
@@ -61,7 +61,7 @@
       "exit" : "hidden",
       "open" : "firstInstall",
       "red" : true,
-      "text" : "装入失败"
+      "text" : "安装失败"
     }
   },
   {
@@ -79,7 +79,8 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : true,
-      "text" : "应用库无法读取"
+      "remedy" : "重试",
+      "text" : "无法读取已安装的应用"
     }
   },
   {
@@ -88,7 +89,7 @@
       "exit" : "disabled",
       "open" : "disabled",
       "red" : true,
-      "text" : "应用状态无法读取 · 退出暂不可用"
+      "text" : "应用状态无法读取"
     }
   },
   {
@@ -142,7 +143,27 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "重启此账号后可用"
+      "remedy" : "重启",
+      "text" : "重启账号后可用"
+    }
+  },
+  {
+    "id" : "light-stopped",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "remedy" : "改为标准账号",
+      "text" : ""
+    }
+  },
+  {
+    "id" : "light-busy",
+    "spec" : {
+      "exit" : "hidden",
+      "open" : "disabled",
+      "red" : false,
+      "text" : "正在导出备份"
     }
   },
   {
@@ -151,7 +172,7 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "需标准账号（6 GB）"
+      "text" : "关机后可改为标准"
     }
   },
   {
@@ -160,7 +181,8 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "联网后可用"
+      "remedy" : "绑定网络",
+      "text" : "需绑定独立网络"
     }
   },
   {
@@ -169,7 +191,8 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "text" : "绑定网络后可用"
+      "remedy" : "绑定网络",
+      "text" : "需绑定独立网络"
     }
   },
   {
@@ -191,21 +214,21 @@
     }
   },
   {
-    "id" : "legacy",
+    "id" : "insufficient-memory",
     "spec" : {
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "text" : "请更新运行环境后新建账号"
+      "text" : "可用内存不足"
     }
   },
   {
     "id" : "keyring",
     "spec" : {
       "exit" : "hidden",
-      "help" : "请重启此账号后再试。",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "重启",
       "text" : "登录钥匙环不可用"
     }
   },
@@ -213,9 +236,9 @@
     "id" : "resource-unverified",
     "spec" : {
       "exit" : "hidden",
-      "help" : "请重启此账号后再试。",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "重启",
       "text" : "应用暂不可用"
     }
   },
@@ -225,7 +248,7 @@
       "exit" : "hidden",
       "open" : "reconnect",
       "red" : true,
-      "text" : "桌面连接失败"
+      "text" : "无法连接到应用"
     }
   },
   {
@@ -234,7 +257,7 @@
       "exit" : "disabled",
       "open" : "reconnect",
       "red" : true,
-      "text" : "桌面连接失败 · 退出暂不可用"
+      "text" : "无法连接到应用"
     }
   },
   {
@@ -252,7 +275,7 @@
       "exit" : "disabled",
       "open" : "disabled",
       "red" : false,
-      "text" : "正在连接… · 退出暂不可用"
+      "text" : "正在连接…"
     }
   },
   {
@@ -324,6 +347,7 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "扩展管理…",
       "text" : "应用列表已过期"
     }
   },
@@ -333,6 +357,7 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
+      "remedy" : "扩展管理…",
       "text" : "暂时无法验证应用列表"
     }
   },
@@ -351,7 +376,7 @@
       "exit" : "available",
       "open" : "current",
       "red" : false,
-      "text" : "运行中 · 有可用更新"
+      "text" : "退出后可更新"
     }
   },
   {
@@ -360,7 +385,7 @@
       "exit" : "available",
       "open" : "current",
       "red" : false,
-      "text" : "窗口已关闭 · 有可用更新"
+      "text" : "退出后可更新"
     }
   },
   {
@@ -387,7 +412,7 @@
       "exit" : "hidden",
       "open" : "firstInstall",
       "red" : false,
-      "text" : "首次打开时装入账号"
+      "text" : "打开时安装"
     }
   },
   {
@@ -396,7 +421,7 @@
       "exit" : "hidden",
       "open" : "firstInstall",
       "red" : false,
-      "text" : "首次打开时重新装入"
+      "text" : "打开时重新安装"
     }
   },
   {

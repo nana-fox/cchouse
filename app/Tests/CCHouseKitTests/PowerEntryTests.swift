@@ -32,6 +32,84 @@ final class PowerEntryTests: XCTestCase {
         rt.confirmGuestStartup(for: vm, desktopReady: true)
     }
 
+    func testLightAccountOffersTierChangeInsteadOfOpening() {
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true, stopped: true)).remedy?.rawValue, "改为标准账号")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "关机后可改为标准")
+    }
+
+    func testTierChangePersistsOnlyResourcesAndGeneration() throws {
+        let (model, rt) = try fixture(pending: true)
+        var expected = rt.config
+        for tier in [SizeTier.standard, .light] {
+            XCTAssertEqual(rt.alternateTier, tier)
+            model.performMoreMenuAction(.changeTier, for: rt)
+            guard case .changeTier(let target, let next, let generation)? = model.dialog else {
+                return XCTFail("Expected confirmation before changing resources")
+            }
+            XCTAssertTrue(target === rt)
+            XCTAssertEqual(next, tier)
+            XCTAssertEqual(rt.config, expected)
+            model.confirmTierChange(rt, to: next, generation: generation)
+            model.dialog = nil
+            expected.generation += 1
+            expected.cpus = tier.cpus
+            expected.memoryMiB = tier.memoryMiB
+            XCTAssertEqual(rt.config, expected)
+            XCTAssertEqual(try model.store.load(rt.id), expected)
+            XCTAssertEqual(rt.vmState, .stopped)
+        }
+    }
+
+    func testTierChangeRefusesRunningAndBusyAccountsEvenAfterConfirmation() throws {
+        let (model, rt) = try fixture()
+        let original = rt.config
+        model.requestTierChange(rt, to: .standard)
+        XCTAssertNotNil(model.dialog)
+        let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
+        model.confirmTierChange(rt, to: .standard, generation: original.generation)
+        XCTAssertThrowsError(try rt.changeTier(to: .standard))
+        rt.finishOperation(permit)
+        let edit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
+        XCTAssertThrowsError(try rt.changeTier(to: .standard))
+        rt.finishPluginEdit(edit)
+        boot(rt)
+        XCTAssertThrowsError(try rt.changeTier(to: .standard))
+        XCTAssertEqual(try model.store.load(rt.id), original)
+        XCTAssertEqual(rt.config, original)
+    }
+
+    func testTierConfirmationRechecksGenerationAndAccount() throws {
+        let (model, rt) = try fixture()
+        let generation = rt.config.generation
+        model.requestTierChange(rt, to: .standard)
+        try rt.setSamePath(true)
+        let current = rt.config
+        XCTAssertNotEqual(current.generation, generation)
+        model.confirmTierChange(rt, to: .standard, generation: generation)
+        XCTAssertEqual(model.toast?.message, "账号配置已更新，请重试")
+        XCTAssertEqual(rt.config, current)
+        XCTAssertEqual(try model.store.load(rt.id), current)
+        model.selectedID = nil
+        model.confirmTierChange(rt, to: .standard, generation: current.generation)
+        XCTAssertEqual(try model.store.load(rt.id), current)
+    }
+
+    func testTierChangeRejectsConcurrentConfigWrite() throws {
+        let (model, rt) = try fixture()
+        let original = rt.config
+        var newer = original
+        newer.displayName = "已修改"
+        newer = try model.store.save(newer)
+        XCTAssertThrowsError(try rt.changeTier(to: .standard)) { error in
+            guard case AccountStore.StoreError.staleConfig(let id) = error else { return XCTFail("Expected staleConfig") }
+            XCTAssertEqual(id, rt.id)
+        }
+        model.confirmTierChange(rt, to: .standard, generation: original.generation)
+        XCTAssertEqual(model.toast?.message, "账号配置已更改，请重新打开 cchouse 后再试")
+        XCTAssertEqual(try model.store.load(rt.id), newer)
+        XCTAssertEqual(rt.config, original)
+    }
+
     func testPendingBindingBlocksPowerWithoutAttemptingToStart() throws {
         let (model, rt) = try fixture(pending: true)
         let delegate = AppDelegate(model: model) { _ in }
@@ -216,13 +294,13 @@ final class PowerEntryTests: XCTestCase {
         let (model, rt) = try fixture()
         model.sheet = .preferences
         let permit = try XCTUnwrap(rt.beginOperation(.exportBackup))
-        model.updateBase()
+        model.startRuntimePreparation()
         XCTAssertEqual(model.toast?.message, "请等待账号操作完成")
         XCTAssertEqual(model.sheet?.id, AppModel.Sheet.preferences.id)
         rt.finishOperation(permit)
         boot(rt)
-        model.updateBase()
-        XCTAssertEqual(model.toast?.message, "请先将所有账号关机")
+        model.startRuntimePreparation()
+        XCTAssertEqual(model.toast?.message, "有账号在运行，请先关机")
     }
 
     func testEarlyTabChangeReleasesDesktopFocusRequest() async throws {

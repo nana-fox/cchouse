@@ -163,7 +163,7 @@ final class ExtensionsCatalog: ObservableObject {
             } catch PluginManager.UpdateFailure.retainedOldVersion {
                 self.notice = .failure(ExtensionsSheetSpec.updateFailed)
             } catch PluginManager.UpdateFailure.activeHostInterfaceUnavailable {
-                self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。新版不兼容 Mac 上的 Claude Code，请先运行 cch plugin unuse 再更新。")
+                self.notice = .failure("\(ExtensionsSheetSpec.updateFailed)。请先在概览中断开本机 Claude Code 接入。")
             } catch {
                 self.notice = .failure("更新失败：\(Self.installFailure(error))")
             }
@@ -282,13 +282,29 @@ struct ExtensionsSheet: View {
         let applicationSpec = self.applicationSpec
         CCSheet(ExtensionsSheetSpec.title, bodySpacing: 12, onClose: { model.sheet = nil }) {
             CCGroupBox {
-                if let applicationSpec {
-                    group("应用", note: DesktopAppUX.downloadNote, spec: applicationSpec,
-                          notice: applicationPreview == nil ? applications.notice : nil, application: true)
-                    CCGroupDivider()
+                let services = spec
+                let sharedFailure = applicationSpec?.status == "无法连接" && services.status == "无法连接"
+                if sharedFailure {
+                    HStack {
+                        Text("无法加载扩展列表").font(.cc(.footnote)).foregroundStyle(Palette.red)
+                        Spacer()
+                        Button(ExtensionsSheetSpec.retry) {
+                            applications.retry()
+                            catalog.retry()
+                        }.buttonStyle(.ccLink)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
                 }
-                group(applicationSpec == nil ? nil : "服务", note: ExtensionsSheetSpec.note, spec: spec,
-                      notice: preview == nil ? catalog.notice : nil, application: false)
+                if let applicationSpec, !sharedFailure || !applicationSpec.rows.isEmpty || applications.notice != nil {
+                    if sharedFailure { CCGroupDivider() }
+                    group("应用", spec: applicationSpec, hideStatus: sharedFailure,
+                          notice: applicationPreview == nil ? applications.notice : nil, application: true)
+                }
+                if !sharedFailure || !services.rows.isEmpty || catalog.notice != nil {
+                    if applicationSpec != nil { CCGroupDivider() }
+                    group(applicationSpec == nil ? nil : "服务", spec: services, hideStatus: sharedFailure,
+                          notice: preview == nil ? catalog.notice : nil, application: false)
+                }
             }
         } footer: {
             Spacer()
@@ -317,41 +333,41 @@ struct ExtensionsSheet: View {
         }
     }
 
-    private func group(_ title: String?, note: String, spec: ExtensionsSheetSpec,
+    private func group(_ title: String?, spec: ExtensionsSheetSpec, hideStatus: Bool,
                        notice: ExtensionsSheetNotice?, application: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 5) {
-                if let title {
-                    Text(title).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
-                        .accessibilityAddTraits(.isHeader)
-                }
-                Text(note)
-                    .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let status = spec.status {
-                    HStack(spacing: 8) {
-                        if !spec.statusIsError { ProgressView().controlSize(.small) }
-                        Text(status)
-                            .font(.cc(.footnote))
-                            .foregroundStyle(spec.statusIsError ? Palette.red : Palette.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        if spec.retry {
-                            Button(ExtensionsSheetSpec.retry) {
-                                if application { applications.retry() } else { catalog.retry() }
-                            }.buttonStyle(.ccLink)
-                            .accessibilityLabel("重试读取\(title ?? ExtensionsSheetSpec.title)列表")
+            let header = title != nil || (!hideStatus && spec.status != nil) || notice != nil
+            if header {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let title {
+                        Text(title).font(.cc(.emphasis, weight: .semibold)).foregroundStyle(Palette.ink)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    if !hideStatus, let status = spec.status {
+                        HStack(spacing: 8) {
+                            if !spec.statusIsError { ProgressView().controlSize(.small) }
+                            Text(status)
+                                .font(.cc(.footnote))
+                                .foregroundStyle(spec.statusIsError ? Palette.red : Palette.ink2)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            if spec.retry {
+                                Button(ExtensionsSheetSpec.retry) {
+                                    if application { applications.retry() } else { catalog.retry() }
+                                }.buttonStyle(.ccLink)
+                                .accessibilityLabel("重试读取\(title ?? ExtensionsSheetSpec.title)列表")
+                            }
                         }
                     }
+                    if !spec.libraryUnreadable, let notice {
+                        Text(notice.text).font(.cc(.footnote)).foregroundStyle(notice.color)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if !spec.libraryUnreadable, let notice {
-                    Text(notice.text).font(.cc(.footnote)).foregroundStyle(notice.color)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
             ForEach(spec.rows, id: \.id) { row in
-                CCGroupDivider()
+                if header || row.id != spec.rows.first?.id { CCGroupDivider() }
                 let artifact = application ? nil : model.store.pluginLibrary?.plugins.first { $0.id == row.id }
                 ExtensionsSheetRow(row: row, artifact: artifact, install: {
                     if application { applications.install() } else { catalog.install(row.id) }
@@ -390,7 +406,7 @@ private struct ExtensionsSheetRow: View {
                 }
                 Text(row.detail)
                     .font(.cc(.footnote)).foregroundStyle(Palette.ink2)
-                    .lineLimit(2)
+                    .lineLimit(row.action == .resumeRemoval ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -406,18 +422,19 @@ private struct ExtensionsSheetRow: View {
         case .remove, .resumeRemoval:
             Button(row.actionTitle, action: remove).buttonStyle(.cc)
         case .update:
-            HStack(spacing: 8) {
-                if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLinkQuiet) }
-                Button(row.actionTitle, action: update).buttonStyle(.cc)
+            Menu("操作") {
+                Button(row.actionTitle, action: update)
+                if let title = row.secondaryActionTitle { Button(title, action: remove) }
             }
+            .fixedSize()
+            .accessibilityLabel("\(row.name) 操作")
         case .unsupported:
-            Button(row.actionTitle, action: install).buttonStyle(.cc).disabled(true).help(row.detail)
+            EmptyView()
         case .updateRequired:
-            HStack(spacing: 8) {
-                Text(ExtensionsSheetSpec.updateRequired).font(.cc(.caption)).foregroundStyle(Palette.ink3).fixedSize()
-                Button("安装", action: install).buttonStyle(.cc).disabled(true)
-            }
-            .help(ExtensionsSheetSpec.updateRequired)
+            Button(row.actionTitle) {
+                model.sheet = .preferences
+                model.maintenance.checkForUpdates()
+            }.buttonStyle(.cc)
         case .installing, .removing, .updating:
             Text(row.actionTitle)
                 .font(.cc(.footnote)).monospacedDigit().foregroundStyle(Palette.ink2)

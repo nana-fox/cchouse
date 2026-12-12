@@ -36,11 +36,12 @@ final class V014UITests: XCTestCase {
         XCTAssertEqual(ExportBackupSheet.exportError(failure), "未能确认浏览器已暂停，请重试导出。")
         XCTAssertEqual(DisconnectBanner.restartMessage, "已暂停联网。请先保存工作，将此账号关机后再启动。")
         XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的代理链接。")
-        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "需标准账号（6 GB）")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true, stopped: true)).text, "")
+        XCTAssertNil(DesktopAppRowSpec.derive(.init(environment: "可用内存不足")).remedy)
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "账号已关机")
         let direct = PluginRowSpec.Facts(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true)
-        XCTAssertEqual(PluginRowSpec.derive(direct, name: "服务").text, "此服务需要独立代理")
-        XCTAssertEqual(PluginRowSpec.failureHelp("unknown"), "服务启动失败，请关闭后再打开")
+        XCTAssertEqual(PluginRowSpec.derive(direct, name: "服务").text, "需要独立网络")
+        XCTAssertEqual(PluginRowSpec.failureHelp("unknown"), "启动失败")
     }
 
     // MARK: fixtures
@@ -81,19 +82,19 @@ final class V014UITests: XCTestCase {
     func testSourceLintRateLimitedUpdateRowIsPlainAndOpensReleasePage() throws {
         let page = URL(string: "https://github.com/nana-fox/cchouse/releases")!
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "暂时无法检查更新，请稍后重试")
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前 0.1.4")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前版本 0.1.4")
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.upToDate("0.1.4"), current: "0.1.4"), "0.1.4 · 已是最新")
         let src = try source("UI/PreferencesSheet.swift")
         let row = try XCTUnwrap(src.components(separatedBy: "private var updateRow").last?
             .components(separatedBy: "private var usageRow").first)
         XCTAssertTrue(row.contains("case .rateLimited(let page, _)"))
-        XCTAssertTrue(row.contains("Button(\"发布页\") { model.maintenance.openReleasePage(page) }"))
+        XCTAssertTrue(row.contains("Button(\"前往下载页\") { model.maintenance.openReleasePage(page) }"))
     }
 
     func testRateLimitedUpdateSubtitleUsesServerWaitTime() throws {
-        for (seconds, subtitle) in [("42", "检查受限，请约 42 秒后再试"),
-                                    ("60", "检查受限，请约 1 分钟后再试"),
-                                    ("61", "检查受限，请约 2 分钟后再试")] {
+        for (seconds, subtitle) in [("42", "请求过于频繁，请约 42 秒后再试"),
+                                    ("60", "请求过于频繁，请约 1 分钟后再试"),
+                                    ("61", "请求过于频繁，请约 2 分钟后再试")] {
             let response = try XCTUnwrap(HTTPURLResponse(url: UpdateChecker.latestAPI, statusCode: 429,
                                                         httpVersion: "HTTP/1.1", headerFields: ["Retry-After": seconds]))
             let state = UpdateChecker.evaluateResponse(nil, response: response, error: nil, current: "0.1.4")
