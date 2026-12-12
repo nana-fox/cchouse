@@ -21,7 +21,7 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "绑定固定节点",
-    "status" : "正在切换到代理…"
+    "status" : "正在切换网络…"
   },
   {
     "canBeginAnotherOperation" : false,
@@ -57,13 +57,13 @@
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "待恢复节点绑定",
-    "status" : "代理绑定尚未恢复，请重启 cchouse"
+    "status" : "网络绑定尚未恢复，请重启 cchouse"
   },
   {
     "canBeginAnotherOperation" : false,
     "canEnterGuest" : false,
     "operation" : "节点绑定意图暂时不可访问",
-    "status" : "代理绑定尚未恢复，请重启 cchouse"
+    "status" : "网络绑定尚未恢复，请重启 cchouse"
   },
   {
     "canBeginAnotherOperation" : false,

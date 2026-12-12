@@ -234,11 +234,11 @@ final class AppModel: ObservableObject {
         }
         var recovered: [String] = []
         if !recovery.bindingRecovered.isEmpty {
-            recovered.append("已处理上次中断的代理绑定："
+            recovered.append("已处理上次中断的网络绑定："
                              + recovery.bindingRecovered.map(\.rawValue).joined(separator: "、"))
         }
         if !recovery.bindingFailed.isEmpty {
-            recovered.append("以下账号的代理绑定恢复失败，暂不加载：\n"
+            recovered.append("以下账号的网络绑定恢复失败，暂不加载：\n"
                              + recovery.bindingFailed.map { "\($0.0)：\(AccountErrorPresentation.message($0.1))" }.joined(separator: "、"))
         }
         if !recovery.resetRecovered.isEmpty {
@@ -455,7 +455,7 @@ final class AppModel: ObservableObject {
         rt.preparationBlocksStart = { [weak self] in self?.baseSetup?.isWorking == true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         rt.onBindingRetryConfigChanged = { [weak self] in
-            self?.showToast("账号设置已变化，请重新绑定代理，或将此账号关机后再启动。", duration: 6)
+            self?.showToast("账号设置已变化，请重新绑定网络，或将此账号关机后再启动。", duration: 6)
         }
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
             guard let self, let rt, self.selected === rt, self.visibleTabs.contains(.application),
@@ -880,7 +880,7 @@ final class AppModel: ObservableObject {
         facts.restartRequired = projection.admission == .restartRequired
         facts.memoryRequired = rt.config.memoryMiB < 6144 || projection.admission == .memoryRequired
         if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
-        if NodeWizard.needsBinding(rt) { facts.network = "绑定代理后可用" }
+        if NodeWizard.needsBinding(rt) { facts.network = "绑定网络后可用" }
         else if rt.mode == .offline { facts.network = "联网后可用" }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }

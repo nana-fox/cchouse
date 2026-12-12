@@ -314,7 +314,7 @@ final class NodeWizard: ObservableObject {
                 }
                 model.sheet = nil
                 // A restart reports its outcome after the binding and guest startup settle.
-                if !restarts { model.showToast(replacing ? "已更换代理" : "已绑定代理") }
+                if !restarts { model.showToast(replacing ? "已更换网络" : "已绑定网络") }
             } catch {
                 phase = .failed("保存失败：\(AccountErrorPresentation.message(error))")
             }
@@ -356,7 +356,7 @@ final class NodeWizard: ObservableObject {
     }
 
     static func reportNodeRestart(_ result: Result<Void, Error>, replacing: Bool, model: AppModel?) {
-        let operation = replacing ? "更换代理" : "绑定代理"
+        let operation = replacing ? "更换网络" : "绑定网络"
         switch result {
         case .success: model?.showToast("已\(operation)")
         case .failure(is AccountRuntime.GuestStartupTimeout):

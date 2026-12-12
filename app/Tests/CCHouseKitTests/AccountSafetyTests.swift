@@ -669,7 +669,7 @@ final class AccountSafetyTests: XCTestCase {
         let socket = store.paths.controlSocket.path
         let start = try await Self.control(.start(id), socket: socket)
         XCTAssertEqual(start.code, "start_failed")
-        XCTAssertEqual(start.error, "需先绑定代理")
+        XCTAssertEqual(start.error, "需先绑定网络")
         let stopped = try await Self.control(.stop(id), socket: socket)
         XCTAssertEqual(stopped.state, .stopped)
         let edit = try XCTUnwrap(rt.beginPluginEdit("fixture"))
@@ -797,7 +797,7 @@ final class AccountSafetyTests: XCTestCase {
         try XCTUnwrap(deadline)()
         XCTAssertNil(model.toast, "The persistent workspace banner carries the startup error")
         XCTAssertNil(model.dialog, "The committed binding must not produce a binding-failed dialog")
-        XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定代理，账号环境未响应") == true)
+        XCTAssertTrue(runtime.guestStartupError?.hasPrefix("已绑定网络，账号环境未响应") == true)
         XCTAssertEqual(runtime.vmState, .running)
         XCTAssertEqual(runtime.phase, .pausedDisconnected)
         XCTAssertNil(runtime.operation)
@@ -823,7 +823,7 @@ final class AccountSafetyTests: XCTestCase {
             XCTFail("No new VM may start before binding commits")
         }
         guard case .error(let message)? = model.dialog else { return XCTFail("Expected binding failure") }
-        XCTAssertTrue(message.hasPrefix("绑定代理失败："))
+        XCTAssertTrue(message.hasPrefix("绑定网络失败："))
         XCTAssertNil(model.toast)
         XCTAssertEqual(try model.store.load(id).network, .hostDirect)
         XCTAssertFalse(model.store.isFixedNodeLocked(id))

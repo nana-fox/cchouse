@@ -37,9 +37,9 @@ final class PowerEntryTests: XCTestCase {
         let delegate = AppDelegate(model: model) { _ in }
         let item = NSMenuItem(title: "", action: NSSelectorFromString("accountPower"), keyEquivalent: "")
         XCTAssertFalse(delegate.validateMenuItem(item))
-        XCTAssertEqual(item.toolTip, "需先绑定代理")
+        XCTAssertEqual(item.toolTip, "需先绑定网络")
         model.powerToggle(rt)
-        XCTAssertEqual(model.toast?.message, "需先绑定代理")
+        XCTAssertEqual(model.toast?.message, "需先绑定网络")
         XCTAssertNil(rt.lastError)
         XCTAssertEqual(rt.vmState, .stopped)
     }

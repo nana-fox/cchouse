@@ -21,8 +21,8 @@
     "dot" : "neutral",
     "halo" : false,
     "id" : "stopped-pending",
-    "sidebar" : "待绑定代理 · 已关机",
-    "statusMenu" : "待绑定代理 · 已关机",
+    "sidebar" : "待绑定网络 · 已关机",
+    "statusMenu" : "待绑定网络 · 已关机",
     "statusTitle" : "0 个账号在线",
     "toolbar" : "已关机"
   },

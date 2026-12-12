@@ -62,11 +62,11 @@ Guides in Chinese · [CLI](https://cchouse.app/docs/cli) · [Integrations](https
 
 ## Back up and restore
 
-Choose **Export backup** (导出备份…) from the account menu. Keep the passphrase safe. The encrypted file includes account settings, available browser and Claude Code sign-in state, and bound proxy connection details.
+Choose **Export backup** (导出备份…) from the account menu. Keep the password safe. The encrypted file includes account settings, available browser and Claude Code sign-in state, and bound proxy connection details.
 
 **The backup excludes** desktop app installation records, data and logins, as well as service extension data and other files inside the account. Save work files separately. Mac project folders stay on the Mac.
 
-Press `⌘⇧R` to restore, select the backup and enter the passphrase. Reauthorize project folders and sign in again if prompted. Local Network accounts restore offline by default. Rebind an unavailable proxy. Verify the result before deleting the original.
+Press `⌘⇧R` to restore, select the backup and enter the password. Reauthorize project folders and sign in again if prompted. Local Network accounts restore offline by default. Rebind an unavailable proxy. Verify the result before deleting the original.
 
 ## Uninstall safely
 

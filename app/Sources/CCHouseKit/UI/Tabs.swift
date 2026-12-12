@@ -372,7 +372,7 @@ struct NodeCard: View {
             if compact {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定代理" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                        Text(pending ? "待绑定网络" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
                             .font(.cc(pending ? .display : .numeral(.l), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
                             .monospacedDigit()
                             .tracking(pending ? -0.27 : -0.7)
@@ -405,7 +405,7 @@ struct NodeCard: View {
             } else {
                 HStack(alignment: .center, spacing: 24) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pending ? "待绑定代理" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
+                        Text(pending ? "待绑定网络" : (rt.showsDisconnect ? AccountPhase.pausedDisconnected.label : (probe?.ip ?? "—")))
                             .font(.cc(pending ? .display : .numeral(.xl), weight: pending ? .semibold : .medium, design: pending ? .default : .monospaced))
                             .monospacedDigit()
                             .tracking(pending ? -0.27 : -0.8)
@@ -475,11 +475,11 @@ struct NodeProbeButton: View {
     var body: some View {
         Button(rt.checking ? "检测中…" : "检测") {
             guard rt.vmState == .running else {
-                model.dialog = .error("请先启动账号，再检测代理。")
+                model.dialog = .error("请先启动账号，再检测网络。")
                 return
             }
             guard rt.netConnected else {
-                model.dialog = .error("代理尚未连接，请恢复联网后再检测。")
+                model.dialog = .error("网络尚未连接，请恢复联网后再检测。")
                 return
             }
             rt.recheck { error in
@@ -629,8 +629,8 @@ struct FolderRow: View {
 enum StoppedPage {
     static let title = "环境已关机"
     /// A proxy account with no proxy bound cannot start: the page asks for the proxy instead.
-    static let pendingTitle = "待绑定代理"
-    static let bindTitle = "绑定代理"
+    static let pendingTitle = "待绑定网络"
+    static let bindTitle = "绑定网络"
 
     static func title(needsBinding: Bool) -> String { needsBinding ? pendingTitle : title }
     static func button(needsBinding: Bool) -> String { needsBinding ? bindTitle : "启动" }

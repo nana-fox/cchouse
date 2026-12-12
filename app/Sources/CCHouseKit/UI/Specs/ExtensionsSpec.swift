@@ -14,7 +14,7 @@ enum ExtensionsEntrySpec {
 /// official extensions missing from this index result, then locally installed ones. One row per `id`.
 struct ExtensionsSheetSpec: Encodable, Equatable {
     static let title = "扩展"
-    static let note = "下载经本机网络，运行时经账号代理。"
+    static let note = "由 Mac 下载，运行时使用账号网络。"
     static let loading = "正在读取扩展列表…"
     static let libraryUnreadable = ExtensionsCardSpec.libraryUnreadable
     static let retry = "重试"
@@ -352,7 +352,7 @@ struct PluginRowSpec: Encodable, Equatable {
         case .settingsUnreadable: return row(2, "扩展设置无法读取", red: true, on: false, enabled: false)
         case .notAllowed:
             return f.hostDirect ? row(4, "此服务需要独立代理", on: false, enabled: false)
-                : row(3, "绑定代理后可用", on: false, enabled: false)
+                : row(3, "绑定网络后可用", on: false, enabled: false)
         default: break
         }
         if !f.toggleAllowed, f.exportBanned { return row(5, "正在导出备份", on: f.enabled, enabled: false) }

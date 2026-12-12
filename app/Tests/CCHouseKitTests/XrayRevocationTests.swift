@@ -540,7 +540,7 @@ final class HostRevocationMainActorProbeTests: XCTestCase {
         XCTAssertEqual(gate.current, armed + 1, "the loss must not advance the gate a second time")
         XCTAssertFalse(runtime.netConnected)
         runtime.reconnectNow()
-        XCTAssertTrue(runtime.lastError?.contains("本机网络未恢复") == true, "the loss must still be pending")
+        XCTAssertTrue(runtime.lastError?.contains("这台 Mac 尚未联网") == true, "the loss must still be pending")
     }
 
     /// A manual retry during the debounce ends the outage; the next host change must revoke again

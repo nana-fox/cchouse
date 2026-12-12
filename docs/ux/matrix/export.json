@@ -6,7 +6,7 @@
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "备份包含代理连接信息，并使用此口令加密。",
+      "nodeNote" : "备份包含代理连接信息，并使用此密码加密。",
       "primaryTitle" : "导出…"
     }
   },
@@ -17,7 +17,7 @@
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "备份包含代理连接信息，并使用此口令加密。",
+      "nodeNote" : "备份包含代理连接信息，并使用此密码加密。",
       "primaryTitle" : "导出…",
       "refusal" : "正在重置"
     }
@@ -29,7 +29,7 @@
     "spec" : {
       "hasCancel" : true,
       "isWorking" : false,
-      "nodeNote" : "备份包含代理连接信息，并使用此口令加密。",
+      "nodeNote" : "备份包含代理连接信息，并使用此密码加密。",
       "primaryTitle" : "导出…",
       "refusal" : "账号正在关机，请稍候。"
     }

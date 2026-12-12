@@ -368,7 +368,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(DesktopAppUX.listingError(DesktopAppError.expired), "应用列表已过期")
         XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.expired), "应用列表已过期")
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
-            XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "网络传输失败，请检查网络后重试")
+            XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "无法联网，请确认这台 Mac 已联网后重试")
         }
         XCTAssertEqual(DesktopAppUX.actionError(PluginStoreError.invalidDownload), "下载响应异常，请重试")
         XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.invalidArtifact), "安装包校验失败，请重试")

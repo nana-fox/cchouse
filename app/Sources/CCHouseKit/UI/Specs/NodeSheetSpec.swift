@@ -28,9 +28,9 @@ struct NodeSheetSpec: Equatable, Encodable {
 
     static func modeDescription(for mode: NetworkMode) -> String {
         switch mode {
-        case .fixedNode: return "只通过你的代理上网，代理断开就暂停联网。"
-        case .hostDirect: return "直接用这台 Mac 的网络，多个账号共用同一 IP。"
-        case .offline: return "不联网，之后可随时绑定代理。"
+        case .fixedNode: return "只通过你的代理上网，断开就暂停联网。"
+        case .hostDirect: return "直接通过这台 Mac 上网，多个账号共用同一 IP。"
+        case .offline: return "不联网，之后可随时绑定网络。"
         }
     }
 
@@ -59,14 +59,14 @@ struct NodeSheetSpec: Equatable, Encodable {
             title = "新建账号"
             warning = nil
         case .replace:
-            title = "更换代理"
+            title = "更换网络"
             warning = "切换地区后，可能需要重新验证登录"
         case .upgrade:
-            title = "绑定代理"
-            warning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
+            title = "绑定网络"
+            warning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回本机网络。"
         case .configure:
-            title = "绑定代理"
-            warning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
+            title = "绑定网络"
+            warning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回离线或本机网络。"
         }
 
         let duplicate = snapshot.duplicateName.map(duplicateNote)
