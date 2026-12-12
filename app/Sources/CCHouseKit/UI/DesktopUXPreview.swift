@@ -28,9 +28,9 @@ struct DesktopUXPreview {
 
     @MainActor static func sheet(applicationFailure: Bool) -> (services: ExtensionsSheetSpec, applications: ExtensionsSheetSpec) {
         let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.1.0",
-                                                    description: "HTTP 示例服务", installable: true)
+                                                    description: "HTTP 示例服务")
         let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0",
-                                                description: nil, installable: true)
+                                                description: nil)
         let installed = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
                                                           description: nil, local: false)
         return (.derive(listing: .loaded([service]), library: []),

@@ -42,6 +42,32 @@ final class XrayRevocationTests: XCTestCase {
         return false
     }
 
+    func testOldExitWhileReplacementIsQueuedCannotRevokeNewGeneration() throws {
+        let xray = XraySupervisor(logURL: logURL)
+        defer { xray.stop() }
+        let gate = NetGate()
+        let exited = DispatchSemaphore(value: 0)
+        // Mirror connectNetwork: prepare on the main actor, launch later on the network queue.
+        func prepare(_ process: Process, generation: Int) -> () throws -> Void {
+            let onExit: (Int32) -> Void = { _ in
+                _ = gate.advance(ifCurrent: generation)
+                exited.signal()
+            }
+            return { try xray.launch(process, config: Data(), onUnexpectedExit: onExit) }
+        }
+        let old = child("exec sleep 30")
+        try prepare(old, generation: gate.open())()
+        let current = gate.advance()
+        let launchReplacement = prepare(child("exit 9"), generation: current)
+        old.terminate()
+        XCTAssertEqual(exited.wait(timeout: .now() + 3), .success)
+        XCTAssertTrue(gate.forwardingIsCurrent(current), "old exit revoked the queued replacement")
+        try launchReplacement()
+        XCTAssertEqual(exited.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(gate.current, current + 1)
+        XCTAssertTrue(waitForLog("xray: 已退出 (status 9)"))
+    }
+
     /// The backgrounded `sleep` inherits the output pipe's write end, so the drain cannot see EOF and
     /// waits out its full 1 s. Revocation must not sit behind it (before the fix: ~1000 ms).
     func testUnexpectedExitRevokesBeforeDiagnosticsDrain() throws {
@@ -50,12 +76,12 @@ final class XrayRevocationTests: XCTestCase {
         let lock = NSLock()
         var status: Int32?
         var firedAt: ContinuousClock.Instant?
-        xray.onUnexpectedExit = { code in
+        let onExit: (Int32) -> Void = { code in
             lock.withLock { status = code; firedAt = .now }
             fired.fulfill()
         }
         let launched = ContinuousClock.now
-        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exit 7"), config: Data())
+        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exit 7"), config: Data(), onUnexpectedExit: onExit)
         wait(for: [fired], timeout: 3)
         let latency = try XCTUnwrap(lock.withLock { firedAt }) - launched
         print("XrayRevocationTests: xray exit → onUnexpectedExit took \(latency)")
@@ -76,13 +102,13 @@ final class XrayRevocationTests: XCTestCase {
         let reported = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var status: Int32?
-        xray.onUnexpectedExit = { code in
+        let onExit: (Int32) -> Void = { code in
             lock.withLock { status = code }
             reported.signal()
         }
         var duringLaunch: DispatchTimeoutResult?
         xray.launchHook = { if $0 == .afterRun { duringLaunch = reported.wait(timeout: .now() + 3) } }
-        try xray.launch(child("exit 7"), config: Data())
+        try xray.launch(child("exit 7"), config: Data(), onUnexpectedExit: onExit)
         XCTAssertEqual(duringLaunch, .success, "an exit during launch was not reported")
         XCTAssertEqual(lock.withLock { status }, 7)
         XCTAssertFalse(xray.isRunning)
@@ -94,9 +120,9 @@ final class XrayRevocationTests: XCTestCase {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "no onUnexpectedExit after stop()")
         fired.isInverted = true
-        xray.onUnexpectedExit = { _ in fired.fulfill() }
+        let onExit: (Int32) -> Void = { _ in fired.fulfill() }
         xray.launchHook = { [unowned xray] in if $0 == .afterRun { xray.stop() } }
-        try xray.launch(child("exec sleep 30"), config: Data())
+        try xray.launch(child("exec sleep 30"), config: Data(), onUnexpectedExit: onExit)
         XCTAssertFalse(xray.isRunning)
         wait(for: [fired], timeout: 1.5)
         XCTAssertTrue(waitForLog("xray: 已退出 (status \(SIGTERM))"), log())
@@ -108,7 +134,7 @@ final class XrayRevocationTests: XCTestCase {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "no onUnexpectedExit after stop()")
         fired.isInverted = true
-        xray.onUnexpectedExit = { _ in fired.fulfill() }
+        let onExit: (Int32) -> Void = { _ in fired.fulfill() }
         // The child confirms it ignores SIGTERM before launch reaches its own clean-up.
         let ready = dir.appendingPathComponent("ready").path
         xray.launchHook = { [unowned xray] point in
@@ -121,7 +147,7 @@ final class XrayRevocationTests: XCTestCase {
             }
         }
         let p = child("trap '' TERM; : > '\(ready)'; exec sleep 30")
-        try xray.launch(p, config: Data())
+        try xray.launch(p, config: Data(), onUnexpectedExit: onExit)
         XCTAssertFalse(xray.isRunning)
         let pid = p.processIdentifier
         XCTAssertGreaterThan(pid, 0)
@@ -137,8 +163,8 @@ final class XrayRevocationTests: XCTestCase {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "no onUnexpectedExit after stop()")
         fired.isInverted = true
-        xray.onUnexpectedExit = { _ in fired.fulfill() }
-        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exec sleep 30"), config: Data())
+        let onExit: (Int32) -> Void = { _ in fired.fulfill() }
+        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exec sleep 30"), config: Data(), onUnexpectedExit: onExit)
         XCTAssertTrue(waitForLog("xray: 连接上游失败"), log())
         xray.stop()
         XCTAssertFalse(xray.isRunning)
@@ -152,11 +178,10 @@ final class XrayRevocationTests: XCTestCase {
     func testRelaunchReplacesLogOnlyAfterPreviousExitLine() throws {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "onUnexpectedExit")
-        xray.onUnexpectedExit = { _ in fired.fulfill() }
-        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exit 9"), config: Data())
+        let onExit: (Int32) -> Void = { _ in fired.fulfill() }
+        try xray.launch(child("echo 'failed to dial upstream'; sleep 2 & exit 9"), config: Data(), onUnexpectedExit: onExit)
         wait(for: [fired], timeout: 3)
         let before = try XCTUnwrap(inode())
-        xray.onUnexpectedExit = nil
         var atReplace: String?
         xray.launchHook = { [logURL] point in
             if point == .beforeLogReplace { atReplace = try? String(contentsOf: logURL, encoding: .utf8) }
@@ -174,14 +199,13 @@ final class XrayRevocationTests: XCTestCase {
     func testRelaunchAfterWaitTimeoutKeepsPreviousLog() throws {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "onUnexpectedExit")
-        xray.onUnexpectedExit = { _ in
+        let onExit: (Int32) -> Void = { _ in
             fired.fulfill()
             Thread.sleep(forTimeInterval: 2.5)
         }
-        try xray.launch(child("exit 9"), config: Data())
+        try xray.launch(child("exit 9"), config: Data(), onUnexpectedExit: onExit)
         wait(for: [fired], timeout: 3)
         let before = try XCTUnwrap(inode())
-        xray.onUnexpectedExit = nil
         let started = ContinuousClock.now
         try xray.launch(child("echo 'failed to dial upstream'; exec sleep 30"), config: Data())
         defer { xray.stop() }
@@ -197,14 +221,13 @@ final class XrayRevocationTests: XCTestCase {
     func testRelaunchAfterWaitTimeoutKeepsParsersApart() throws {
         let xray = XraySupervisor(logURL: logURL)
         let fired = expectation(description: "onUnexpectedExit")
-        xray.onUnexpectedExit = { _ in
+        let onExit: (Int32) -> Void = { _ in
             fired.fulfill()
             Thread.sleep(forTimeInterval: 2.5)
         }
-        try xray.launch(child("printf '[error] reality'; exit 9"), config: Data())
+        try xray.launch(child("printf '[error] reality'; exit 9"), config: Data(), onUnexpectedExit: onExit)
         wait(for: [fired], timeout: 3)
         let before = try XCTUnwrap(inode())
-        xray.onUnexpectedExit = nil
         try xray.launch(child("echo 'failed to dial upstream'; exec sleep 30"), config: Data())
         defer { xray.stop() }
         XCTAssertTrue(waitForLog("xray: 连接上游失败"), log())

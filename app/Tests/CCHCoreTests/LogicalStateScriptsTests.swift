@@ -98,6 +98,7 @@ final class LogicalStateScriptsTests: XCTestCase {
 
         let bRes = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
         XCTAssertEqual(bRes.code, 0, bRes.stderr)
+        XCTAssertEqual(try Data(contentsOf: shareDir.appendingPathComponent("archives.manifest")), Data("11\n".utf8))
 
         let claudeArchive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
         let browserArchive = shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
@@ -130,6 +131,23 @@ final class LogicalStateScriptsTests: XCTestCase {
         assert rows[0][0] == '.example.com' and rows[1][0] == '.example.org'
         con.close()
         """, args: [restoredCookies.path])
+    }
+
+    func testBackupManifestDistinguishesMissingAndSingleArchives() throws {
+        let manifest = shareDir.appendingPathComponent("archives.manifest")
+        func check(_ flags: String, code: Int32 = 0, includeBrowser: Bool = true) throws {
+            let result = try runShell(LogicalStateScripts.backup(dir: shareDir.path, includeBrowser: includeBrowser))
+            XCTAssertEqual(result.code, code, result.stderr)
+            XCTAssertEqual(try Data(contentsOf: manifest), Data((flags + "\n").utf8))
+        }
+        try check("00", code: LogicalStateScripts.nothingToKeep)
+        let profile = guestHome.appendingPathComponent(".config/chromium")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: profile.appendingPathComponent("Local State"))
+        try check("01")
+        try FileManager.default.removeItem(at: shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
+        try Data("{}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
+        try check("10", includeBrowser: false)
     }
 
     func testUnportableV11KeyringRowIsRejected() throws {

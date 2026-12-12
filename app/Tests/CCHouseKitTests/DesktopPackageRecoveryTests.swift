@@ -7,6 +7,46 @@ import XCTest
 
 @MainActor
 final class DesktopPackageRecoveryTests: XCTestCase {
+    func testStableReconnectResendsLaunchPermissionWithoutCatalogRefresh() async throws {
+        let fixture = try Fixture(installed: true, share: true, fixed: true)
+        defer { fixture.close() }
+        let runtime = fixture.runtime
+        let vm = try XCTUnwrap(runtime.readyVM)
+        let gate = runtime.hostRevocation.netGate
+        runtime.gatewayDidArm(4, generation: gate.current)
+        runtime.gatewayStateChanged(.pausedDisconnected, epoch: 4, instance: vm)
+        let generation = gate.advance()
+        let start = ContinuousClock.now
+        runtime.gatewayDidArm(8, generation: generation)
+        runtime.gatewayStateChanged(.connected, epoch: 8, instance: vm)
+        XCTAssertTrue(runtime.netConnected)
+        XCTAssertFalse(runtime.desktopNetworkReady)
+        fixture.ping(capabilities: [DesktopGuest.controlCapability, DesktopGuest.appsCapability], build: nil)
+        let instance = DesktopGuest.newID()
+        try await fixture.guest.handshake(installed: true, window: instance)
+        let denied = try await fixture.guest.request("desktop_policy")
+        XCTAssertEqual(denied["allow_launch"]?.bool, false)
+        let previous = try XCTUnwrap(denied["policy_generation"]?.uint64)
+        runtime.finishReconnectStabilityCheck(epoch: 8, generation: generation, now: start + .seconds(29))
+        XCTAssertEqual(runtime.retryCount, 1)
+        runtime.finishReconnectStabilityCheck(epoch: 8, generation: generation, now: .now + .seconds(30))
+        XCTAssertTrue(runtime.desktopNetworkReady)
+        XCTAssertEqual(runtime.desktopAppProjection.admission, .available)
+        let allowed = try await fixture.guest.request("desktop_policy")
+        XCTAssertEqual(allowed["allow_launch"]?.bool, true)
+        XCTAssertGreaterThan(try XCTUnwrap(allowed["policy_generation"]?.uint64), previous)
+        let focus = Task { try await runtime.desktopApps.focusApp() }
+        let activation = try await fixture.guest.request("desktop_activate")
+        XCTAssertEqual(activation["policy_generation"], allowed["policy_generation"])
+        XCTAssertEqual(activation["instance_id"]?.string, instance)
+        try await fixture.guest.reply(activation, [
+            "focus_id": try XCTUnwrap(activation["focus_id"]?.string),
+            "focus": ["target": "app", "app_id": DesktopGuest.appID, "instance_id": instance]
+        ])
+        try await focus.value
+        XCTAssertEqual(runtime.desktopAppProjection.focus, .app(instance: instance))
+    }
+
     func testGlobalRemovalResumesOnlyBusyAccountAfterRestart() async throws {
         _ = NSApplication.shared
         let a = try Fixture(installed: true)
@@ -15,6 +55,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         defer { b.close() }
         let paths = a.runtime.paths
         let catalog = a.runtime.store.desktopCatalog
+        await catalog.startupSweep?.value
         let digest = try XCTUnwrap(a.record().apps.first?.digest)
         let bundle = ["app_version": "1.0", "base_disk_id": digest, "manifest_sha256": digest]
         let entry: [String: Any] = ["id": DesktopGuest.appID, "name": DesktopAppUX.name,
@@ -50,6 +91,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
 
         let model = try AppModel(paths: paths, secrets: MemorySecretStore())
         defer { model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
         let applications = model.extensionsCatalog.applications
         let row = try XCTUnwrap(applications.visibleSpec?.rows.first)
         XCTAssertEqual(row.actionTitle, "继续移除")
@@ -292,14 +334,17 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         let boot = DesktopGuest.newID()
 
         init(pending: Bool = false, installed: Bool = false, registration writeRegistration: Bool = true,
-             share: Bool = false, sharedStore: AccountStore? = nil, name: String = "fixture") throws {
+             share: Bool = false, fixed: Bool = false, sharedStore: AccountStore? = nil, name: String = "fixture") throws {
             ownsRoot = sharedStore == nil
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("cch-job-\(UUID().uuidString.prefix(12))")
             let store = sharedStore ?? AccountStore(paths: CCHPaths(root: root), secrets: MemorySecretStore())
             try store.prepareDirectories()
             let id = try XCTUnwrap(AccountID(name))
+            let proxy = AccountConfig.Proxy(mode: "single", proto: "socks5", endpointLabel: "Fixture",
+                                            keychainRef: AccountConfig.keychainRef(for: id))
             let config = AccountConfig(id: id, displayName: "Fixture", macAddress: "02:00:00:00:00:01",
-                                       cpus: 2, memoryMiB: 6144, network: .offline, proxy: nil, machineIdB64: "")
+                                       cpus: 2, memoryMiB: 6144, network: fixed ? .fixedNode : .offline,
+                                       proxy: fixed ? proxy : nil, machineIdB64: "")
             let directory = store.paths.accountDir(id)
             let configOnDisk = try store.save(config)
             let diskURL = store.paths.disk(id)
@@ -314,6 +359,12 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             }
             if writeRegistration { try registration.write(in: directory) }
             let desktopShare = share ? try DesktopArtifactStore.prepareShare(in: store.paths) : nil
+            if fixed {
+                let ledger: [String: Any] = ["version": 1, "serial": 1, "payload_sha256": String(repeating: "a", count: 64),
+                                             "issued_at": "2026-01-01T00:00:00Z", "revoked": []]
+                try FileOps.writeAtomically(JSONSerialization.data(withJSONObject: ledger),
+                                            to: store.paths.appIndexStateFile, mode: 0o600)
+            }
             var fds: [Int32] = [-1, -1]
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw PluginSocket.Failure.io }
             fd = fds[0]
@@ -322,9 +373,10 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             peer = try PluginSocket(fds[1])
             guest = Guest(peer: peer, channel: channel, boot: boot)
             runtime = AccountRuntime(config: configOnDisk, store: store, guest: channel)
-            let vm = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+            let vm = runtime.beginStartAttempt(mode: config.network, bootLabel: nil, completion: nil)
+            let metadata = fixed ? try DesktopAppMetadataShare(paths: store.paths, diskID: String(repeating: "b", count: 64)) : nil
             runtime.desktopApps.beginVM(vm, disk: disk, registration: writeRegistration ? registration : nil,
-                                        share: desktopShare, metadata: nil, memoryMiB: 6144)
+                                        share: desktopShare, metadata: metadata, memoryMiB: 6144)
             runtime.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
         }
 
@@ -381,12 +433,12 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             self.boot = boot
         }
 
-        func handshake(installed: Bool = false) async throws {
+        func handshake(installed: Bool = false, window: String? = nil) async throws {
             let hello = try await request("desktop_hello")
             try await reply(hello, ["events": []])
             let status = try await request("desktop_status")
             XCTAssertNil(status["job_id"])
-            try await reply(status, snapshot(installed: installed))
+            try await reply(status, snapshot(installed: installed, window: window))
         }
 
         func prepareUninstall() async throws -> String {
@@ -491,8 +543,13 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         }
 
         nonisolated func snapshot(installed: Bool = false, incomplete: Bool = false,
-                                  quiescence: [String: String]? = nil) -> [String: Any] {
+                                  quiescence: [String: String]? = nil, window: String? = nil) -> [String: Any] {
             var entry: [String: Any] = ["app_id": DesktopGuest.appID, "run_state": "stopped", "has_window": false]
+            if let window {
+                entry["run_state"] = "running"
+                entry["has_window"] = true
+                entry["instance_id"] = window
+            }
             entry["install_state"] = incomplete ? "incomplete" : (installed ? "installed" : "absent")
             if installed && !incomplete {
                 entry["app_version"] = "1.0"
@@ -504,6 +561,9 @@ final class DesktopPackageRecoveryTests: XCTestCase {
                 "entries": [entry]
             ]
             if let quiescence { result["quiescence"] = quiescence }
+            if window != nil {
+                for field in ["device", "session", "resource"] { result[field] = "ready" }
+            }
             return result
         }
     }

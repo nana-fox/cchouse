@@ -50,7 +50,7 @@ struct PluginHTTPS: Sendable {
                  deadline: ContinuousClock.Instant, report: (Diagnostics) -> Void = { _ in }) async throws -> Data {
         let duration = ContinuousClock.now.duration(to: deadline).components
         let remaining = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-        guard remaining > 0 else { throw DesktopAppError.expired }
+        guard remaining > 0 else { throw DesktopArtifactStore.DownloadTimeout() }
         return try await fetch(url: url, limit: limit, file: file, offset: offset,
                                desktop: true, timeout: remaining, report: report)
     }

@@ -42,7 +42,7 @@ struct OnboardingSpec: Equatable, Encodable {
     static let dismissTitle = "好"
     static let restoreTitle = "从备份恢复…"
     static let newAccountTitle = "新建账号"
-    static let websiteURL = URL(string: "https://cchouse.app")!
+    static let websiteURL = URL(string: "https://cchouse.app/docs/")!
 
     let surface: Surface
     let slide: Slide
@@ -85,9 +85,9 @@ struct OnboardingSpec: Equatable, Encodable {
                     .init(icon: "person.2.crop.square.stack", title: "独立登录",
                           detail: "各自保存网页与终端登录状态，随时切换不用退出重登。"),
                     .init(icon: "network.badge.shield.half.filled", title: "独立网络",
-                          detail: "各用各的代理 IP；代理一旦断开就自动暂停联网，不漏本机 IP。"),
+                          detail: "可为各账号选择不同代理出口。代理断开时暂停联网，不转直连。"),
                     .init(icon: "folder.badge.gearshape", title: "文件隔离",
-                          detail: "只能访问你添加的项目文件夹，碰不到电脑里的其他私人文件。"),
+                          detail: "账号可读写你授权的 Mac 项目文件夹，请只添加需要的目录。"),
                 ],
                 networkCards: [],
                 footnote: nil,
@@ -104,7 +104,7 @@ struct OnboardingSpec: Equatable, Encodable {
                 bullets: [],
                 networkCards: [
                     .init(title: "独立代理", badge: "推荐",
-                          detail: "每个账号走你自己的代理，IP 互相独立。代理断开时自动暂停联网，不会改用本机网络。",
+                          detail: "请为不同账号选择不同出口并核对 IP。代理断开时暂停联网，不会改用本机网络。",
                           recommended: true),
                     .init(title: "本机网络", badge: "免设置",
                           detail: "不用任何代理设置，直接用这台 Mac 的网络。多个账号会共用同一个 IP。",
@@ -120,14 +120,14 @@ struct OnboardingSpec: Equatable, Encodable {
                 surface: surface,
                 slide: slide,
                 headline: "建好后这样用",
-                lead: "账号创建后会自动启动，网页对话和终端写代码都能直接开始：",
+                lead: "账号创建后会自动启动。联网后，可登录网页或使用 Claude Code。",
                 bullets: [
                     .init(icon: "safari", title: "浏览器",
                           detail: "在顶部「浏览器」页直接登录 claude.ai 对话。"),
                     .init(icon: "terminal", title: "终端",
                           detail: "在「概览」添加项目文件夹，切到「终端」输入 claude。"),
                     .init(icon: "apple.terminal", title: "外部终端",
-                          detail: "可选在偏好设置（⌘,）启用终端命令，在项目目录直接运行 cch claude。"),
+                          detail: "在偏好设置启用 cch，选好默认账号，在已授权目录运行 cch claude。"),
                 ],
                 networkCards: [],
                 footnote: nil,

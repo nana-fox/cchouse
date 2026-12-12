@@ -535,6 +535,10 @@ final class UXMatrixTests: XCTestCase {
                 message: DialogsModifier.activeTerminalMessage, action: AppModel.ActiveTerminalAction.restart.rawValue, secondaryAction: nil),
             Row(surface: "重置环境", title: DialogsModifier.confirmationTitle("重置", "示例账号"), message: DialogsModifier.resetMessage,
                 action: "重置", secondaryAction: DialogsModifier.resetBackupAction),
+            Row(surface: "删除账号", title: DialogsModifier.confirmationTitle("删除", "示例账号"), message: DialogsModifier.deleteMessage,
+                action: "删除", secondaryAction: nil),
+            Row(surface: "导出备份", title: "导出账号备份", message: ExportBackupSheet.exportNote,
+                action: "导出…", secondaryAction: nil),
             Row(surface: "选择项目文件夹", title: nil, message: AppModel.folderChooserAccessMessage,
                 action: nil, secondaryAction: nil),
             Row(surface: "通用错误", title: DialogsModifier.errorTitle, message: "重启失败：…",
@@ -671,10 +675,10 @@ final class UXMatrixTests: XCTestCase {
         }
         typealias Index = ExtensionsSheetSpec.IndexItem
         typealias Installed = ExtensionsSheetSpec.InstalledItem
-        let official = Index(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展", installable: true)
-        let next = Index(id: "hello-http-next", name: "Hello HTTP Next", version: "0.3.0", description: nil, installable: true)
+        let official = Index(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展")
+        let next = Index(id: "hello-http-next", name: "Hello HTTP Next", version: "0.3.0", description: nil)
         let newer = Index(id: "hello-http-pro", name: "Hello HTTP Pro", version: "1.0.0", description: "需要新版 App",
-                          installable: false)
+                          block: .updateRequired)
         let installed = Installed(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: "示例 HTTP 扩展",
                                   local: false)
         let delisted = Installed(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
@@ -1161,6 +1165,7 @@ final class UXMatrixTests: XCTestCase {
                 XCTAssertEqual(row.primaryActionTitle, "好")
                 XCTAssertNil(row.secondaryActionTitle)
                 XCTAssertEqual(row.docsLinkTitle, "完整说明")
+                XCTAssertEqual(OnboardingSpec.websiteURL.absoluteString, "https://cchouse.app/docs/")
             }
             if row.slide == .network {
                 XCTAssertEqual(row.networkCards.map(\.title), ["独立代理", "本机网络"])
@@ -1204,8 +1209,8 @@ final class UXMatrixTests: XCTestCase {
             ("not-bound", .init(network: "绑定代理后可用"), .disabled, .hidden),
             ("connecting", .init(network: "正在连接…"), .disabled, .hidden),
             ("network-paused", .init(knownActive: true, canExit: true, network: AccountPhase.pausedDisconnected.label), .disabled, .available),
-            ("legacy", .init(environment: "此账号环境暂不支持"), .disabled, .hidden),
-            ("keyring", .init(environment: "钥匙环不可用"), .disabled, .hidden),
+            ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
+            ("keyring", .init(environment: "登录钥匙环不可用"), .disabled, .hidden),
             ("resource-unverified", .init(environment: "应用暂不可用"), .disabled, .hidden),
             ("control-disconnected", .init(knownActive: true, waiting: "正在连接…"), .disabled, .disabled),
             ("checking-capability", .init(waiting: "正在准备…"), .disabled, .hidden),
@@ -1252,9 +1257,9 @@ final class UXMatrixTests: XCTestCase {
             let serviceRetry: Bool
         }
         let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
-                                               version: "1.0.0", description: nil, installable: true)
+                                               version: "1.0.0", description: nil)
         let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP",
-                                                   version: "0.1.0", description: nil, installable: true)
+                                                   version: "0.1.0", description: nil)
         let cached = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
                                                        description: nil, local: false)
         func removal(_ state: ExtensionsSheetSpec.InstalledItem.Removal) -> ExtensionsSheetSpec {
@@ -1286,6 +1291,7 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(s.retry, id == "service-failed", id)
             return row(id, a, s)
         } + [
+            row("apps-failed-service-ready", DesktopExtensionsCatalog.spec(listing: .failed("无法连接"), library: []), available),
             row("apps-empty-none-installed", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available),
             row("apps-failed-none-installed", DesktopExtensionsCatalog.spec(listing: .failed("无法连接"), library: []),
                 ExtensionsSheetSpec.derive(listing: .failed("无法连接"), library: [])),
@@ -1302,15 +1308,18 @@ final class UXMatrixTests: XCTestCase {
             row("apps-notice", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available,
                 notice: "应用列表已更新")
         ]
-        let hidden = ["apps-empty-none-installed", "apps-failed-none-installed", "apps-loading-none-installed"]
+        let hidden = ["apps-empty-none-installed", "apps-loading-none-installed"]
+        let failed = ["apps-failed-cached", "apps-failed-none-installed", "apps-failed-service-ready"]
         for row in rows {
             XCTAssertEqual(row.applicationVisible, !hidden.contains(row.id), row.id)
-            XCTAssertEqual(row.applicationRetry, row.id == "apps-failed-cached", row.id)
-            XCTAssertEqual(row.applicationStatusIsError, ["apps-failed-cached", "apps-unreadable"].contains(row.id), row.id)
+            XCTAssertEqual(row.applicationRetry, failed.contains(row.id), row.id)
+            XCTAssertEqual(row.applicationStatusIsError, failed.contains(row.id) || row.id == "apps-unreadable", row.id)
             if hidden.contains(row.id) { XCTAssertNil(row.applicationStatus, row.id) }
         }
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        XCTAssertEqual(byID["apps-failed-service-ready"]?.service.first?.action, .install)
         XCTAssertEqual(byID["apps-failed-none-installed"]?.serviceRetry, true)
+        XCTAssertEqual(byID["apps-failed-none-installed"]?.applicationStatus, "无法连接")
         XCTAssertEqual(byID["apps-failed-cached"]?.applicationStatus, "无法连接")
         XCTAssertEqual(byID["apps-unreadable"]?.applicationStatus, "应用库无法读取")
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
@@ -1356,9 +1365,9 @@ final class UXMatrixTests: XCTestCase {
             [row.id, row.tabs.joined(separator: "／"), row.visible, bit(row.hostCommandFour)]
         }
         XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: true,
-                                                 hasControl: true, stopUnverified: false), "请先退出应用，再导出备份。")
+                                                 hasControl: true, stopUnverified: false), "请先退出桌面应用，再导出备份。")
         XCTAssertEqual(DesktopAppUX.exportRefusal(runningVM: true, installed: true, active: true, canExit: false,
-                                                 hasControl: false, stopUnverified: true), "关机后导出备份")
+                                                 hasControl: false, stopUnverified: true), "无法确认桌面应用已退出，请先将此账号关机再导出。")
         XCTAssertNil(DesktopAppUX.exportRefusal(runningVM: false, installed: true, active: false, canExit: false,
                                               hasControl: false, stopUnverified: false))
         let request = DesktopFocusRequest()
@@ -1424,7 +1433,7 @@ final class UXInvariantTests: XCTestCase {
                       "configure": "绑定代理", "pending-fixed-node": "绑定代理"]
         let lockWarning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
         let configureWarning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回离线或本机网络。"
-        let warnings = ["replace": "更换地区可能触发风控", "upgrade": lockWarning,
+        let warnings = ["replace": "切换地区后，可能需要重新验证登录", "upgrade": lockWarning,
                         "configure": configureWarning, "pending-fixed-node": configureWarning]
         for row in UXMatrix.node {
             let spec = row.spec
@@ -1476,7 +1485,7 @@ final class UXInvariantTests: XCTestCase {
                         let spec = NodeSheetSpec.derive(.init(flavor: flavor, netMode: netMode, phase: phase,
                                                               hasExitText: hasExitText))
                         let expectsLink = phase == .edit && (flavor != .new || netMode == .fixedNode) && !hasExitText
-                        XCTAssertEqual(spec.getNodeLinkTitle, expectsLink ? "获取独享代理" : nil,
+                        XCTAssertEqual(spec.getNodeLinkTitle, expectsLink ? "了解独享代理" : nil,
                                        "\(flavor)/\(netMode.rawValue)/\(phase)/hasExitText=\(hasExitText)")
                     }
                 }

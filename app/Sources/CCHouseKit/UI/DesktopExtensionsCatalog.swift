@@ -49,8 +49,10 @@ final class DesktopExtensionsCatalog: ObservableObject {
             try? self.catalog.artifacts.selection(index: index, baseDiskID: id, hostVersion: hostVersion)
         }.first
         listing = .loaded(index.apps.map { app in
-            .init(id: app.id, name: app.name, version: app.version, description: app.description,
-                  installable: self.selection != nil)
+            let block: ExtensionsSheetSpec.IndexItem.Block?
+            if !app.supports(hostVersion: hostVersion) { block = .updateRequired }
+            else { block = selection == nil ? .unsupported : nil }
+            return .init(id: app.id, name: app.name, version: app.version, description: app.description, block: block)
         })
     }
 

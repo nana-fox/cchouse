@@ -467,7 +467,7 @@ final class UXSnapshotTests: XCTestCase {
         for file in ["UI/RootView.swift", "UI/Tabs.swift", "UI/AccountEntrySheet.swift",
                      "UI/PreferencesSheet.swift", "UI/BackupSheets.swift", "UI/OnboardingGuide.swift"] {
             let text = try source(file)
-            XCTAssertFalse(text.contains("获取独享代理"), "\(file) must not surface cloud entry")
+            XCTAssertFalse(text.contains("了解独享代理"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("获取独享节点"), "\(file) must not surface cloud entry")
             XCTAssertFalse(text.contains("cloudNodesURL"), "\(file) must not reference cloudNodesURL")
         }
@@ -479,19 +479,19 @@ final class UXSnapshotTests: XCTestCase {
 
         let newWizard = NodeWizard(model: model, kind: .new, prefill: nil)
         XCTAssertEqual(newWizard.netMode, .fixedNode)
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
         newWizard.exit = "  \t\n "
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
         newWizard.exit = "socks5://192.0.2.10:1080"
         XCTAssertNil(newWizard.spec.getNodeLinkTitle)
         newWizard.exit = ""
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
         for mode in [NetworkMode.hostDirect, .offline] {
             newWizard.netMode = mode
             XCTAssertNil(newWizard.spec.getNodeLinkTitle)
         }
         newWizard.netMode = .fixedNode
-        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "获取独享代理")
+        XCTAssertEqual(newWizard.spec.getNodeLinkTitle, "了解独享代理")
 
         let prefilled = NodeWizard(model: model, kind: .new, prefill: "socks5://192.0.2.10:1080")
         XCTAssertNil(prefilled.spec.getNodeLinkTitle)
@@ -504,9 +504,9 @@ final class UXSnapshotTests: XCTestCase {
         for account in [fixed, pending, fixtureAccount(.hostDirect), fixtureAccount(.offline)] {
             let rt = AccountRuntime(config: account, store: model.store)
             let wizard = NodeWizard(model: model, kind: .replace(rt), prefill: nil)
-            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享代理")
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "了解独享代理")
             wizard.exit = " \n "
-            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "获取独享代理")
+            XCTAssertEqual(wizard.spec.getNodeLinkTitle, "了解独享代理")
             wizard.exit = "vless://uuid@example.com:443"
             XCTAssertNil(wizard.spec.getNodeLinkTitle)
             wizard.exit = ""
@@ -536,12 +536,14 @@ final class UXSnapshotTests: XCTestCase {
 
     /// Alerts: one consequence each; the data-loss and safety sentences stay.
     func testAlertsKeepOnlyTheConsequence() {
-        XCTAssertTrue(DialogsModifier.resetMessage.contains("清空账号内文件与登录"))
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("清空账号内文件和登录状态"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("不可恢复"))
         XCTAssertTrue(FolderPolicy.Warning.homeDirectory.message.contains("家目录"))
         XCTAssertTrue(FolderPolicy.Warning.sensitive("~/.ssh").message.contains("密钥"))
-        for m in [DialogsModifier.activeTerminalMessage, DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
-            XCTAssertLessThanOrEqual(m.count, 24, m)
+        XCTAssertLessThanOrEqual(DialogsModifier.activeTerminalMessage.count, 24)
+        for message in [DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
+            XCTAssertTrue(message.hasSuffix(DesktopAppUX.backupExclusions))
+            XCTAssertLessThanOrEqual(message.count, 80, message)
         }
     }
 
@@ -1954,7 +1956,7 @@ final class UXSnapshotTests: XCTestCase {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }
         let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.2.0",
-                                                    description: "示例 HTTP 扩展", installable: true)
+                                                    description: "示例 HTTP 扩展")
         var library = PluginLibrary()
         library.plugins = [try ExtensionsUXFixture.entry()]
         model.store.pluginLibrary = library
@@ -1980,8 +1982,7 @@ final class UXSnapshotTests: XCTestCase {
     }
 
     static let extensionsSheetFixture = ExtensionsSheetSpec.derive(
-        listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展",
-                                installable: true)]),
+        listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展")]),
         library: [.init(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
                         local: true)])
 
@@ -2096,7 +2097,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertNil(pasteboard.string(forType: .string))
     }
 
-    func testExtensionsSheetOmitsUnavailableDesktopAppsWithoutLocalRecords() throws {
+    func testExtensionsSheetKeepsInitialFailureVisibleWithoutLocalRecords() throws {
         let (model, root) = try makeModel(readyBase: true)
         defer { dispose(model, root) }
         func height(_ listing: ExtensionsSheetSpec.Listing, library: [ExtensionsSheetSpec.InstalledItem]? = []) -> CGFloat {
@@ -2107,7 +2108,7 @@ final class UXSnapshotTests: XCTestCase {
 
         let empty = height(.loaded([]))
         XCTAssertEqual(height(.loading), empty, accuracy: 0.5, "Desktop loading leaves the service-only list unchanged")
-        XCTAssertEqual(height(.failed("无法连接")), empty, accuracy: 0.5, "Desktop failure leaves the service-only list unchanged")
+        XCTAssertGreaterThan(height(.failed("无法连接")), empty, "Show the application error and retry above services")
         XCTAssertGreaterThan(height(.loading, library: nil), empty, "An unreadable desktop library keeps a visible group")
     }
 
@@ -2118,16 +2119,15 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertTrue(empty.runtimes.isEmpty, "fixture: 0 accounts")
         XCTAssertEqual(empty.store.pluginLibrary?.plugins.count, 0)
         let official = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.2.0",
-                                                     description: "示例 HTTP 扩展", installable: true)
+                                                     description: "示例 HTTP 扩展")
         let installed = ExtensionsSheetSpec.InstalledItem(id: official.id, name: official.name, version: "0.1.0",
                                                             description: official.description, local: false)
         let progress = ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)
         let listed = ExtensionsSheetSpec.derive(
             listing: .loaded([official,
-                              .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: nil,
-                                    installable: true),
+                              .init(id: "hello-http-extra", name: "Hello HTTP Extra", version: "0.1.0", description: nil),
                               .init(id: "hello-http-next", name: "Hello HTTP Next", version: "0.3.0", description: nil,
-                                    installable: false)]),
+                                    block: .updateRequired)]),
             library: [installed,
                       .init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
                             local: false),
@@ -2231,7 +2231,7 @@ final class UXSnapshotTests: XCTestCase {
             ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
                                          gateReason: AccountTxn.Kind.exportBackup.status))),
             ("本机网络", Self.cardRow(F(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true))),
-            ("重启后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
+            ("重启此账号后可用", Self.cardRow(F(phase: .restartRequired, enabled: true, toggleAllowed: true))),
             ("启动失败", Self.cardRow(F(phase: .failed, enabled: true, toggleAllowed: true, guestReady: true,
                                      failureCode: "artifact_mismatch"))),
             ("扩展库无法读取", .unreadable),
@@ -2323,9 +2323,13 @@ final class UXSnapshotTests: XCTestCase {
         try shot("terminal-stopped-dark", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420), dark: true)
 
         model.setTerminalTheme(.custom)
+        XCTAssertNil(AppearancePreferenceRows.contrastHint(.initial))
+        let low = TerminalCustomColors(background: RGB(0x333333), foreground: RGB(0x555555))
+        XCTAssertEqual(AppearancePreferenceRows.contrastHint(low), "对比度偏低")
         model.setTerminalCustomColors(TerminalCustomColors(background: RGB(0xF4ECD8), foreground: RGB(0x3B3228)))
         try shot("terminal-stopped-custom", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420), dark: true)
         for dark in [false, true] {
+            if dark { model.setTerminalCustomColors(low) }
             let sheet = PreferencesSheet(setup: model.baseSetup, claudeCache: model.claudeCache,
                                          previewCLIStatus: .notInstalled, previewUsage: Self.usageFixture)
             XCTAssertLessThanOrEqual(fitting(sheet, model: model).height, Self.sheetLimit)

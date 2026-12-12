@@ -19,14 +19,14 @@
 | export | 正在导出备份 | disabled | available | 0 |
 | shutdown | 正在关机… | disabled | hidden | 0 |
 | reset | 正在重置… | disabled | hidden | 0 |
-| restart | 重启后可用 | disabled | available | 0 |
-| memory | 标准档可用（6 GiB） | disabled | available | 0 |
+| restart | 重启此账号后可用 | disabled | available | 0 |
+| memory | 需标准账号（6 GB） | disabled | available | 0 |
 | offline | 联网后可用 | disabled | available | 0 |
 | not-bound | 绑定代理后可用 | disabled | hidden | 0 |
 | connecting | 正在连接… | disabled | hidden | 0 |
 | network-paused | 已暂停联网 | disabled | available | 0 |
-| legacy | 此账号环境暂不支持 | disabled | hidden | 0 |
-| keyring | 钥匙环不可用 | disabled | hidden | 0 |
+| legacy | 请更新运行环境后新建账号 | disabled | hidden | 0 |
+| keyring | 登录钥匙环不可用 | disabled | hidden | 0 |
 | resource-unverified | 应用暂不可用 | disabled | hidden | 0 |
 | control-disconnected | 正在连接… · 退出暂不可用 | disabled | disabled | 0 |
 | checking-capability | 正在准备… | disabled | hidden | 0 |
@@ -42,7 +42,7 @@
 | window-update | 运行中 · 有可用更新 | current | available | 0 |
 | windowless-update | 窗口已关闭 · 有可用更新 | current | available | 0 |
 | update | 有可用更新 | chooseUpdate | hidden | 0 |
-| shutdown-open | 环境已关机 | current | hidden | 0 |
+| shutdown-open | 账号已关机 | current | hidden | 0 |
 | cached | 首次打开时装入账号 | firstInstall | hidden | 0 |
 | reinstall | 首次打开时重新装入 | firstInstall | hidden | 0 |
 | not-running | 未运行 | current | hidden | 0 |

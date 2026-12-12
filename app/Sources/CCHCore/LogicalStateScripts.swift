@@ -6,6 +6,8 @@ import Foundation
 public enum LogicalStateScripts {
     public static let claudeArchiveName = "claude-home.tgz"
     public static let browserArchiveName = "chromium-profile.tgz"
+    /// Two presence flags (Claude, Chromium) followed by LF, including 00 for an empty export.
+    public static let archiveManifestName = "archives.manifest"
 
     /// Backup found neither Claude Code nor Chromium state (nothing to export).
     public static let nothingToKeep: Int32 = 3
@@ -105,9 +107,9 @@ public enum LogicalStateScripts {
         if [ -e .claude.json ] && [ ! -f .claude.json ]; then exit \(unsafeSource); fi
         if [ -e .claude/.credentials.json ] && [ ! -f .claude/.credentials.json ]; then exit \(unsafeSource); fi
 
-        HAS_ANY=0
+        HAS_CLAUDE=0
+        HAS_BROWSER=0
         if [ -f .claude.json ] || [ -d .claude ]; then
-          HAS_ANY=1
           CLAUDE_STAGE="$STAGE/claude"
           mkdir -p "$CLAUDE_STAGE"
           pack_claude_stage() {
@@ -152,6 +154,7 @@ public enum LogicalStateScripts {
           fi
           pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part"
           mv -f "$DEST/\(claudeArchiveName).part" "$DEST/\(claudeArchiveName)"
+          HAS_CLAUDE=1
         fi
 
         if [ "$INC_BROWSER" = "1" ] && [ -e "$HOME/.config/chromium" ]; then
@@ -256,14 +259,15 @@ public enum LogicalStateScripts {
 
           if [ "$FOUND_BROWSER" = "1" ] || [ -f "$BSTAGE/.has_items" ]; then
             rm -f "$BSTAGE/.has_items"
-            HAS_ANY=1
             pack_tgz "$BSTAGE" "$DEST/\(browserArchiveName).part"
             mv -f "$DEST/\(browserArchiveName).part" "$DEST/\(browserArchiveName)"
+            HAS_BROWSER=1
           fi
         fi
 
-        [ "$HAS_ANY" = "1" ] || exit \(nothingToKeep)
+        printf '%s%s\\n' "$HAS_CLAUDE" "$HAS_BROWSER" > "$DEST/\(archiveManifestName)"
         sync
+        [ "$HAS_CLAUDE$HAS_BROWSER" != "00" ] || exit \(nothingToKeep)
         """]
     }
 

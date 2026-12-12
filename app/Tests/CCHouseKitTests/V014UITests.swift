@@ -16,6 +16,33 @@ final class V014UITests: XCTestCase {
     /// User-facing wording the app no longer uses (docs/contracts/v0.1.2-plan.md · 统一用词).
     private let jargon = ["客机", "虚拟机", "宿主机", "底包", "OAuth", "VM"]
 
+    func testDesktopUpdateNamesAccountAndBothVersions() {
+        XCTAssertEqual(DesktopOpenPrompt.updateMessage(account: "工作", current: "1.0", target: "1.1"),
+                       "仅更新账号「工作」中的应用。\n1.0 → 1.1")
+    }
+
+    func testBackupAndAccountRiskCopy() {
+        for message in [DialogsModifier.resetMessage, DialogsModifier.deleteMessage, ExportBackupSheet.exportNote] {
+            XCTAssertTrue(message.contains("备份不含桌面应用资料"))
+            XCTAssertTrue(message.contains("其他文件"))
+        }
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留代理和项目文件夹授权"))
+        XCTAssertTrue(DialogsModifier.deleteMessage.contains("永久删除"))
+        XCTAssertTrue(DialogsModifier.deleteMessage.contains("Mac 上已授权的项目文件夹"))
+    }
+
+    func testActionableTerminology() {
+        let failure = AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
+        XCTAssertEqual(ExportBackupSheet.exportError(failure), "未能确认浏览器已暂停，请重试导出。")
+        XCTAssertEqual(DisconnectBanner.restartMessage, "已暂停联网。请先保存工作，将此账号关机后再启动。")
+        XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的代理链接。")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "需标准账号（6 GB）")
+        XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "账号已关机")
+        let direct = PluginRowSpec.Facts(phase: .notAllowed, enabled: false, toggleAllowed: false, hostDirect: true)
+        XCTAssertEqual(PluginRowSpec.derive(direct, name: "服务").text, "此服务需要独立代理")
+        XCTAssertEqual(PluginRowSpec.failureHelp("unknown"), "服务启动失败，请关闭后再打开")
+    }
+
     // MARK: fixtures
 
     /// Short root under /tmp: control.sock must fit a unix socket path.
@@ -53,7 +80,7 @@ final class V014UITests: XCTestCase {
 
     func testSourceLintRateLimitedUpdateRowIsPlainAndOpensReleasePage() throws {
         let page = URL(string: "https://github.com/nana-fox/cchouse/releases")!
-        XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "检查次数用完")
+        XCTAssertEqual(PreferencesSheet.updateSubtitle(.rateLimited(page), current: "0.1.4"), "暂时无法检查更新，请稍后重试")
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.idle, current: "0.1.4"), "当前 0.1.4")
         XCTAssertEqual(PreferencesSheet.updateSubtitle(.upToDate("0.1.4"), current: "0.1.4"), "0.1.4 · 已是最新")
         let src = try source("UI/PreferencesSheet.swift")

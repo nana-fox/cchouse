@@ -855,8 +855,8 @@ final class AppModel: ObservableObject {
         else if rt.mode == .offline { facts.network = "联网后可用" }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
-        if guest?.session == .legacy || presentation.legacy { facts.environment = "此账号环境暂不支持" }
-        else if guest?.session == .keyringUnavailable { facts.environment = "钥匙环不可用" }
+        if guest?.session == .legacy || presentation.legacy { facts.environment = DesktopAppUX.legacy }
+        else if guest?.session == .keyringUnavailable { facts.environment = "登录钥匙环不可用" }
         else if guest?.resource == .unverified || guest?.session == .unverified || guest?.device == .unverified {
             facts.environment = "应用暂不可用"
         } else if guest?.resource == .insufficientMemory { facts.memoryRequired = true }
@@ -868,7 +868,10 @@ final class AppModel: ObservableObject {
                 facts.authorization = "应用列表已过期"
             } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
             else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
-            else if installed == nil { facts.authorization = "此账号环境暂不支持" }
+            else if installed == nil, let app = catalog.index?.apps.first {
+                facts.authorization = app.supports(hostVersion: ExtensionsCatalog.appVersion)
+                    ? DesktopAppUX.unsupported : ExtensionsSheetSpec.updateRequired
+            }
         }
         facts.update = update
         facts.stopped = rt.vmState == .stopped
@@ -889,13 +892,14 @@ final class AppModel: ObservableObject {
                 store.desktopCatalog.revocations?.contains { $0.matches(id: DesktopGuest.appID, version: version) } == false
             } ?? false
             dialog = .desktopOpen(.init(runtime: rt, name: row.name, selection: selection,
-                                        kind: row.spec.open, allowCurrent: allowCurrent))
+                                        kind: row.spec.open, currentVersion: version, allowCurrent: allowCurrent))
         }
     }
 
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
         let rt = prompt.runtime
         guard selected === rt, sheet == nil, !isQuitting,
+              desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
               desktopRow(for: rt)?.spec.open == prompt.kind else { return }
         if install {
             guard desktopSelection(for: rt) == prompt.selection else { showToast("应用列表已更新"); return }
@@ -1376,7 +1380,7 @@ final class AppModel: ObservableObject {
         guard let idx = before.firstIndex(of: folder) else { return }
         var after = before
         after.remove(at: idx)
-        do { try rt.setFolders(after) } catch { dialog = .error("移除失败"); return }
+        do { try rt.setFolders(after) } catch { dialog = .error("未能移除项目文件夹，请检查授权列表后重试。"); return }
         showToast(samePathFolderChangeNotice(rt) ?? "已移除 \(folder.shareName)", undo: { [weak self, weak rt] in
             guard let rt else { return }
             var restored = rt.config.sharedFolders
@@ -1385,7 +1389,7 @@ final class AppModel: ObservableObject {
                 try rt.setFolders(restored)
                 self?.showToast(self?.samePathFolderChangeNotice(rt) ?? "已撤销")
             } catch {
-                self?.dialog = .error("撤销失败：\(error)")
+                self?.dialog = .error("未能恢复项目文件夹，请检查授权列表后重新添加。")
             }
         })
     }

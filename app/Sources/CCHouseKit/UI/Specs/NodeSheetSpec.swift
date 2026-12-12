@@ -60,7 +60,7 @@ struct NodeSheetSpec: Equatable, Encodable {
             warning = nil
         case .replace:
             title = "更换代理"
-            warning = "更换地区可能触发风控"
+            warning = "切换地区后，可能需要重新验证登录"
         case .upgrade:
             title = "绑定代理"
             warning = "绑定后只通过代理上网：代理断开就暂停联网，也不能再改回本机网络。"
@@ -79,7 +79,7 @@ struct NodeSheetSpec: Equatable, Encodable {
                         warning: warning, readyPrimaryTitle: nil, readySecondaryTitle: nil,
                         checkTitle: checksNode ? (duplicate == nil ? "检测" : "仍然检测") : nil,
                         duplicateNote: checksNode ? duplicate : nil,
-                        getNodeLinkTitle: checksNode && !snapshot.hasExitText ? "获取独享代理" : nil)
+                        getNodeLinkTitle: checksNode && !snapshot.hasExitText ? "了解独享代理" : nil)
         case .ready:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: snapshot.netMode == .offline ? "完成" : "登录 Claude",

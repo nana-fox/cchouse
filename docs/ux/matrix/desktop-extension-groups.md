@@ -9,8 +9,9 @@
 | service-loading | 1 | Claude Desktop | — | 0 | 0 |  | 正在读取扩展列表… | 0 |
 | application-loading | 1 | Claude Desktop | 正在读取扩展列表… | 0 | 0 | Hello HTTP | — | 0 |
 | both-loaded | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
+| apps-failed-service-ready | 1 |  | 无法连接 | 1 | 1 | Hello HTTP | — | 0 |
 | apps-empty-none-installed | 0 |  | — | 0 | 0 | Hello HTTP | — | 0 |
-| apps-failed-none-installed | 0 |  | — | 0 | 0 |  | 无法连接 | 1 |
+| apps-failed-none-installed | 1 |  | 无法连接 | 1 | 1 |  | 无法连接 | 1 |
 | apps-loading-none-installed | 0 |  | — | 0 | 0 |  | 正在读取扩展列表… | 0 |
 | apps-unreadable | 1 |  | 应用库无法读取 | 1 | 0 | Hello HTTP | — | 0 |
 | apps-listed | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |

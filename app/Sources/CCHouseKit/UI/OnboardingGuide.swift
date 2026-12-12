@@ -170,7 +170,7 @@ struct GuideSheet: View {
                 }
             }
             .buttonStyle(.ccLink)
-            .help("在浏览器中打开 cchouse.app")
+            .help("在浏览器中打开完整说明")
 
             Spacer()
 

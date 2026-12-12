@@ -142,7 +142,7 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "重启后可用"
+      "text" : "重启此账号后可用"
     }
   },
   {
@@ -151,7 +151,7 @@
       "exit" : "available",
       "open" : "disabled",
       "red" : false,
-      "text" : "标准档可用（6 GiB）"
+      "text" : "需标准账号（6 GB）"
     }
   },
   {
@@ -194,27 +194,26 @@
     "id" : "legacy",
     "spec" : {
       "exit" : "hidden",
-      "help" : "可尝试重启。旧环境可先备份再重置。",
       "open" : "disabled",
       "red" : false,
-      "text" : "此账号环境暂不支持"
+      "text" : "请更新运行环境后新建账号"
     }
   },
   {
     "id" : "keyring",
     "spec" : {
       "exit" : "hidden",
-      "help" : "可尝试重启。旧环境可先备份再重置。",
+      "help" : "请重启此账号后再试。",
       "open" : "disabled",
       "red" : false,
-      "text" : "钥匙环不可用"
+      "text" : "登录钥匙环不可用"
     }
   },
   {
     "id" : "resource-unverified",
     "spec" : {
       "exit" : "hidden",
-      "help" : "可尝试重启。旧环境可先备份再重置。",
+      "help" : "请重启此账号后再试。",
       "open" : "disabled",
       "red" : false,
       "text" : "应用暂不可用"
@@ -352,7 +351,7 @@
       "exit" : "hidden",
       "open" : "current",
       "red" : false,
-      "text" : "环境已关机"
+      "text" : "账号已关机"
     }
   },
   {

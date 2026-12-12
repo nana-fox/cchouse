@@ -192,6 +192,9 @@ enum AccountBackupCoordinator {
             case .leaseInvalidated:
                 return "内置浏览器暂停已超时或账号环境中途重启，导出已中止，未生成备份文件。"
             case .exportCleanupFailed(let step, let stopped):
+                if step == .pauseBrowser && stopped {
+                    return "导出已中止，账号环境已关机。未能确认浏览器已暂停，请重试导出。"
+                }
                 let outcome = stopped ? "账号环境已关机。" : "未能确认账号环境已关机，账号操作仍被锁定。"
                 return "无法确认已完成\(step.rawValue)，导出已中止。\(outcome)"
             case .exportStopUnconfirmed:
@@ -410,11 +413,7 @@ enum AccountBackupCoordinator {
                     guard permitMayBeReleased else { throw BackupError.exportStopUnconfirmed }
                 }
 
-                let claudeURL = usableRegularFile(createdStaging.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
-                let browserURL = usableRegularFile(createdStaging.appendingPathComponent(LogicalStateScripts.browserArchiveName))
-                if exitCode == 0 && claudeURL == nil && browserURL == nil {
-                    throw BackupError.guestFailed("未生成有效的登录态归档文件。")
-                }
+                let (claudeURL, browserURL) = try verifiedArchives(in: createdStaging, exitCode: exitCode)
 
                 let manifest = BackupManifest(
                     source: .init(
@@ -848,12 +847,35 @@ enum AccountBackupCoordinator {
         }
     }
 
-    private static func usableRegularFile(_ url: URL) -> URL? {
-        var st = stat()
-        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
-            return nil
+    /// After detaching the share, require exact agreement with what the guest finished writing.
+    private static func verifiedArchives(in directory: URL, exitCode: Int32) throws -> (URL?, URL?) {
+        let invalid = BackupError.guestFailed("无法确认登录态归档完整，已中止导出。请重试。")
+        func archive(_ name: String) throws -> URL? {
+            let url = directory.appendingPathComponent(name)
+            var st = stat()
+            guard lstat(url.path, &st) == 0 else {
+                if errno == ENOENT { return nil }
+                throw invalid
+            }
+            guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else { throw invalid }
+            return url
         }
-        return url
+        let claude = try archive(LogicalStateScripts.claudeArchiveName)
+        let browser = try archive(LogicalStateScripts.browserArchiveName)
+        let empty = claude == nil && browser == nil
+        guard exitCode == (empty ? LogicalStateScripts.nothingToKeep : 0) else { throw invalid }
+
+        let url = directory.appendingPathComponent(LogicalStateScripts.archiveManifestName)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw invalid }
+        defer { close(fd) }
+        var info = stat()
+        let flags = "\(claude == nil ? 0 : 1)\(browser == nil ? 0 : 1)\n"
+        var bytes = [UInt8](repeating: 0, count: flags.utf8.count)
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == bytes.count,
+              Darwin.read(fd, &bytes, bytes.count) == bytes.count, bytes.elementsEqual(flags.utf8)
+        else { throw invalid }
+        return (claude, browser)
     }
 }
 
@@ -906,7 +928,7 @@ extension AccountRuntime: BackupAccountHost {
     func chromiumPause(ttlSecs: Int) async throws -> ChromiumPauseLease {
         let body = try await guest.sendAsync(.chromiumPause(ttlSecs: ttlSecs), timeout: 30)
         guard let token = body["lease_token"]?.string, !token.isEmpty else {
-            throw AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
+            throw AccountBackupCoordinator.BackupError.guestFailed("未能确认浏览器已暂停。")
         }
         let version = body["chromium_version"]?.string
         let major = body["chromium_major"]?.double.flatMap { $0 > 0 ? Int($0) : nil }

@@ -445,7 +445,7 @@ struct DisconnectBanner: View {
     var body: some View {
         HStack(spacing: 12) {
             if restartRequired {
-                Text(AccountRuntime.gatewayFlushFailure)
+                Text(Self.restartMessage)
                     .foregroundStyle(Palette.dangerStrong)
             } else {
                 (Text(Self.title).bold().foregroundColor(Palette.dangerStrong)
@@ -469,6 +469,7 @@ struct DisconnectBanner: View {
     }
 
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
+    static let restartMessage = AccountPhase.pausedDisconnected.label + "。请先保存工作，将此账号关机后再启动。"
     static let title = "代理已断开，" + AccountPhase.pausedDisconnected.label
 }
 
