@@ -156,7 +156,6 @@ struct BaseSetupView: View {
         }
         return CCSheetFooter(
             leading: facts.hasPartial ? .init(title: "清除未完成的下载", disabled: facts.hasActiveWork) { setup.discardResume() } : nil,
-            secondary: .init(title: "关闭", cancels: true) { model.sheet = nil },
             primary: .init(title: spec.primaryTitle) { model.startRuntimePreparation() }
         )
     }

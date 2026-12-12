@@ -160,7 +160,11 @@ final class BaseSetup: ObservableObject {
     }
 
     /// Foreground setup work (first-time onboarding or explicit manual start).
-    var isWorking: Bool { work != nil }
+    var isWorking: Bool {
+        if work != nil { return true }
+        if case .working = state { return true }
+        return false
+    }
     /// Silent background download, idle wait, backoff retry, or idle provisioning.
     var isBackgroundWorking: Bool {
         switch backgroundPhase {
@@ -744,6 +748,10 @@ final class BaseSetup: ObservableObject {
             await task.value
         }
     }
+
+    #if DEBUG
+    func setStateForTesting(_ newState: State) { state = newState }
+    #endif
 
     func discardResume() {
         guard !hasActiveWork else { return }

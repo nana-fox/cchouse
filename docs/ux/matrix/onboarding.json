@@ -7,18 +7,18 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "各用独立网络，断开时自动暂停联网。",
+        "detail" : "支持为每个账号单独设置出口，断开时自动暂停联网。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
       {
-        "detail" : "仅能访问你授权的项目文件夹。",
+        "detail" : "仅可读写你授权的项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
       }
     ],
     "headline" : "多个 Claude 账号，同时在线不串号",
-    "lead" : "每个账号独立运行，互不影响。",
+    "lead" : "",
     "networkCards" : [
 
     ],
@@ -31,17 +31,17 @@
     ],
     "footnote" : "也可先选「离线」，稍后再绑定网络。",
     "headline" : "选一种联网方式",
-    "lead" : "新建账号时按需选择：",
+    "lead" : "",
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "各账号独享出口 IP，断开时自动暂停联网。",
+        "detail" : "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
         "recommended" : true,
         "title" : "独立网络"
       },
       {
         "badge" : "免设置",
-        "detail" : "直接用这台 Mac 的网络，多账号共用同一 IP。",
+        "detail" : "直接通过这台 Mac 上网，共用出口 IP。",
         "recommended" : false,
         "title" : "本机网络"
       }
@@ -68,7 +68,7 @@
       }
     ],
     "headline" : "建好后这样用",
-    "lead" : "创建后自动启动，可在浏览器或终端登录。",
+    "lead" : "创建后自动启动，联网后可在浏览器或终端登录。",
     "networkCards" : [
 
     ],
@@ -83,18 +83,18 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "各用独立网络，断开时自动暂停联网。",
+        "detail" : "支持为每个账号单独设置出口，断开时自动暂停联网。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
       {
-        "detail" : "仅能访问你授权的项目文件夹。",
+        "detail" : "仅可读写你授权的项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
       }
     ],
     "headline" : "多个 Claude 账号，同时在线不串号",
-    "lead" : "每个账号独立运行，互不影响。",
+    "lead" : "",
     "networkCards" : [
 
     ],
@@ -109,17 +109,17 @@
     ],
     "footnote" : "也可先选「离线」，稍后再绑定网络。",
     "headline" : "选一种联网方式",
-    "lead" : "新建账号时按需选择：",
+    "lead" : "",
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "各账号独享出口 IP，断开时自动暂停联网。",
+        "detail" : "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
         "recommended" : true,
         "title" : "独立网络"
       },
       {
         "badge" : "免设置",
-        "detail" : "直接用这台 Mac 的网络，多账号共用同一 IP。",
+        "detail" : "直接通过这台 Mac 上网，共用出口 IP。",
         "recommended" : false,
         "title" : "本机网络"
       }
@@ -148,7 +148,7 @@
       }
     ],
     "headline" : "建好后这样用",
-    "lead" : "创建后自动启动，可在浏览器或终端登录。",
+    "lead" : "创建后自动启动，联网后可在浏览器或终端登录。",
     "networkCards" : [
 
     ],
@@ -165,19 +165,19 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "各用独立网络，断开时自动暂停联网。",
+        "detail" : "支持为每个账号单独设置出口，断开时自动暂停联网。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
       {
-        "detail" : "仅能访问你授权的项目文件夹。",
+        "detail" : "仅可读写你授权的项目文件夹。",
         "icon" : "folder.badge.gearshape",
         "title" : "文件隔离"
       }
     ],
     "docsLinkTitle" : "完整说明",
     "headline" : "多个 Claude 账号，同时在线不串号",
-    "lead" : "每个账号独立运行，互不影响。",
+    "lead" : "",
     "networkCards" : [
 
     ],
@@ -192,17 +192,17 @@
     "docsLinkTitle" : "完整说明",
     "footnote" : "也可先选「离线」，稍后再绑定网络。",
     "headline" : "选一种联网方式",
-    "lead" : "新建账号时按需选择：",
+    "lead" : "",
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "各账号独享出口 IP，断开时自动暂停联网。",
+        "detail" : "每个账号可单独设置出口，请核对 IP；断开时暂停联网。",
         "recommended" : true,
         "title" : "独立网络"
       },
       {
         "badge" : "免设置",
-        "detail" : "直接用这台 Mac 的网络，多账号共用同一 IP。",
+        "detail" : "直接通过这台 Mac 上网，共用出口 IP。",
         "recommended" : false,
         "title" : "本机网络"
       }
@@ -231,7 +231,7 @@
     ],
     "docsLinkTitle" : "完整说明",
     "headline" : "建好后这样用",
-    "lead" : "创建后自动启动，可在浏览器或终端登录。",
+    "lead" : "创建后自动启动，联网后可在浏览器或终端登录。",
     "networkCards" : [
 
     ],

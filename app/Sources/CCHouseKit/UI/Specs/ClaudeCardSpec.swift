@@ -46,8 +46,7 @@ struct ClaudeCardSpec: Equatable {
             }
             return .init(body: .note(loggedOut), login: true, loginActionTitle: loginTitle)
         case .starting, .stopping:
-            let showsLogin = status?.loggedIn == false
-            return .init(body: .note(stopped), login: showsLogin, loginActionTitle: showsLogin ? startAndLoginTitle : nil)
+            return .init(body: .note(stopped), login: false)
         }
     }
 

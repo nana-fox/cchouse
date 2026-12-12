@@ -16,7 +16,7 @@
       "primary" : false,
       "title" : "绑定网络"
     },
-    "claudeCard" : "登录",
+    "claudeCard" : "启动并登录",
     "id" : "hostDirect",
     "mode" : "host_direct",
     "stoppedPage" : "账号已关机 · 启动",
@@ -52,7 +52,7 @@
       "primary" : false,
       "title" : "更换"
     },
-    "claudeCard" : "登录",
+    "claudeCard" : "启动并登录",
     "id" : "fixedNode",
     "mode" : "fixed_node",
     "stoppedPage" : "账号已关机 · 启动",

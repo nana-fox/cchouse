@@ -17,9 +17,10 @@ struct OverviewSpec: Equatable {
 
     let refusal: String?
     private let checking: Bool
+    private let loginStartRefusal: String?
 
-    static func derive(lifecycleRefusal: String?, checking: Bool) -> Self {
-        Self(refusal: lifecycleRefusal, checking: checking)
+    static func derive(lifecycleRefusal: String?, checking: Bool, loginStartRefusal: String? = nil) -> Self {
+        Self(refusal: lifecycleRefusal, checking: checking, loginStartRefusal: loginStartRefusal)
     }
 
     func isEnabled(_ control: Control) -> Bool { disabledReason(control) == nil }
@@ -27,6 +28,7 @@ struct OverviewSpec: Equatable {
     func disabledReason(_ control: Control) -> String? {
         guard control.writes else { return nil }
         if let refusal { return refusal }
+        if control == .login, let loginStartRefusal { return loginStartRefusal }
         return control == .probe && checking ? "正在检测网络" : nil
     }
 }

@@ -24,19 +24,7 @@ struct OverviewView: View {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
                 if rt.restorePending {
-                    HStack(spacing: 12) {
-                        Text(Self.restorePendingNote)
-                            .font(.cc(.footnote))
-                            .foregroundStyle(Palette.amber)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button("删除此账号") { model.dialog = .delete(rt) }
-                            .buttonStyle(.cc)
-                            .disabled(rt.lifecycleRefusal != nil)
-                            .help(rt.lifecycleRefusal ?? "")
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.amberSoft))
+                    NoteBox(tone: .amber, text: Self.restorePendingNote)
                 }
                 if twoColumn {
                     HStack(alignment: .top, spacing: 16) {
@@ -63,12 +51,15 @@ struct OverviewView: View {
         .onAppear { rt.refreshClaudeStatus() }
     }
 
-    static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。"
+    static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。需要重新恢复时，从账号菜单删除后再恢复。"
 }
 
 extension AccountRuntime {
     /// 概览's control gate, from the same refusal the backend answers with.
-    var overview: OverviewSpec { .derive(lifecycleRefusal: lifecycleRefusal, checking: checking) }
+    var overview: OverviewSpec {
+        .derive(lifecycleRefusal: lifecycleRefusal, checking: checking,
+                loginStartRefusal: vmState == .running ? nil : powerControl.startRefusal)
+    }
 }
 
 private extension View {

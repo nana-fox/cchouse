@@ -21,12 +21,8 @@ struct AccountEntrySpec: Encodable {
 
 struct RestoreSheetSpec: Encodable {
     static let failedNodeNote = "备份中的网络不可用，恢复后需重新绑定。"
-<<<<<<< HEAD
     static let downloadingNote = "密码正确。中途断开也能接着下载。"
-    static let pendingNodeNote = "备份中的网络不可用，绑定独立网络后即可启动。"
-=======
     static let pendingNodeNote = "绑定独立网络后即可启动。"
->>>>>>> 5ad5b1d (ux: simplify B-track copy and remove 运行环境 from UI (#337))
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false
@@ -55,8 +51,8 @@ struct RestoreSheetSpec: Encodable {
 
 struct ExportSheetSpec: Encodable {
     /// Combined standing note on the export form (docs/ux/README.md §8).
-    static let standardNote = "包含登录状态，不含桌面应用和扩展数据。"
-    static let nodeSecretNote = "包含登录状态和网络配置，不含桌面应用和扩展数据。"
+    static let standardNote = "仅备份账号配置和已有登录状态，其他文件请另存。"
+    static let nodeSecretNote = "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
     static let uploadingNote = "上传的是加密后的文件，没有密码无法打开。"
     let primaryTitle: String?
     var extraTitle: String? = nil
