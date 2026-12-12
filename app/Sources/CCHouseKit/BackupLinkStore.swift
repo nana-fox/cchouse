@@ -39,14 +39,14 @@ struct BackupLinkRecord: Codable, Equatable, Sendable {
     }
 
     var version: Int = currentVersion
-    var accountGeneration: UInt64
+    /// Stable per-account hardware instance identifier (`AccountConfig.machineIdB64`).
+    /// Never changes on config edits (such as toggling clipboard sync), and always changes on delete + recreate.
     var accountMachineIDB64: String
     var active: ActiveLink?
     var activationPending: ActivationPending?
 
     enum CodingKeys: String, CodingKey {
         case version
-        case accountGeneration = "account_generation"
         case accountMachineIDB64 = "account_machine_id_b64"
         case active
         case activationPending = "activation_pending"
@@ -69,7 +69,7 @@ struct BackupLinkStore: Sendable {
         return dec
     }
 
-    func load(_ id: AccountID) -> BackupLinkRecord? {
+    func load(_ id: AccountID, expectedMachineIDB64: String? = nil) -> BackupLinkRecord? {
         let url = paths.backupLinkSecret(id)
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
@@ -81,13 +81,17 @@ struct BackupLinkStore: Sendable {
               rec.version == BackupLinkRecord.currentVersion else {
             return nil
         }
+        if let expectedMachineIDB64, rec.accountMachineIDB64 != expectedMachineIDB64 {
+            return nil
+        }
         return rec
     }
 
-    func save(_ record: BackupLinkRecord, for id: AccountID, store: AccountStore) throws {
-        try store.ensureLayout()
+    /// Low-level atomic write; callers should go through `AccountStore.saveBackupLinkRecord(_:for:)`
+    /// which holds `accountLock` and enforces `ensureLayout`, `requireWritesOpen`, and instance matching.
+    func writeRaw(_ record: BackupLinkRecord, for id: AccountID) throws {
         if record.active == nil && record.activationPending == nil {
-            try delete(id, store: store)
+            try unlinkRaw(id)
             return
         }
         var dir = paths.backupLinkSecretsDir
@@ -104,8 +108,7 @@ struct BackupLinkStore: Sendable {
         try FileOps.writeAtomically(data, to: dest, mode: 0o600)
     }
 
-    func delete(_ id: AccountID, store: AccountStore) throws {
-        try store.ensureLayout()
+    func unlinkRaw(_ id: AccountID) throws {
         let dest = paths.backupLinkSecret(id)
         if unlink(dest.path) != 0, errno != ENOENT {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -113,18 +116,38 @@ struct BackupLinkStore: Sendable {
     }
 
     /// Used by `AccountStore.settleDelete`: removes the link secret only when its recorded
-    /// account generation and machine identifier match the deleted account instance.
-    func deleteIfMatches(_ id: AccountID, generation: UInt64, machineIdB64: String) throws {
-        guard let rec = load(id) else { return }
-        guard rec.accountGeneration == generation && rec.accountMachineIDB64 == machineIdB64 else { return }
+    /// stable `accountMachineIDB64` matches the deleted account instance. Propagates I/O errors
+    /// so the delete transaction retries cleanly.
+    func deleteIfMatches(_ id: AccountID, machineIdB64: String) throws {
         let dest = paths.backupLinkSecret(id)
-        if unlink(dest.path) != 0, errno != ENOENT {
+        let fd = Darwin.open(dest.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return
+        }
+        close(fd)
+        let data = try Data(contentsOf: dest)
+        guard let rec = try? Self.makeDecoder().decode(BackupLinkRecord.self, from: data),
+              rec.version == BackupLinkRecord.currentVersion else {
+            // Unreadable or unknown version: keep intact rather than blindly deleting.
+            return
+        }
+        guard rec.accountMachineIDB64 == machineIdB64 else { return }
+        try unlinkRaw(id)
     }
 
     /// Removes expired `active` entries on startup. Never clears `activationPending`
-    /// before server reconciliation (P1-D).
+    /// before server reconciliation (P1-D). Never deletes on read/decode failure.
     func sweepExpired(now: Date = Date()) {
         guard DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.backupLinkSecretsDir.path) else {
@@ -156,6 +179,12 @@ struct BackupLinkDownloadStore: Sendable {
     static let partFileName = "payload.cchbackup.part"
     static let completeFileName = "payload.cchbackup"
     static let stateFileName = "state.json"
+
+    enum FileProbe: Equatable, Sendable {
+        case regular(UInt64)
+        case missing
+        case unreadable
+    }
 
     /// Persisted download state. Intentionally does NOT store `received_bytes` (P0-B):
     /// resume offset is always the actual `fstat` length of `payload.cchbackup.part`.
@@ -264,13 +293,36 @@ struct BackupLinkDownloadStore: Sendable {
         return dir
     }
 
-    func loadState(linkID: String) -> DownloadState? {
-        loadState(at: stateURL(for: linkID))
+    func probeFile(at url: URL) -> FileProbe {
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFREG {
+                return .regular(UInt64(max(st.st_size, 0)))
+            }
+            return .unreadable
+        }
+        return errno == ENOENT ? .missing : .unreadable
     }
 
-    private func loadState(at url: URL) -> DownloadState? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? Self.makeDecoder().decode(DownloadState.self, from: data)
+    func fileSize(at url: URL) -> UInt64? {
+        if case .regular(let size) = probeFile(at: url) { return size }
+        return nil
+    }
+
+    func loadState(linkID: String) -> DownloadState? {
+        try? loadStateThrowing(at: stateURL(for: linkID))
+    }
+
+    private func loadStateThrowing(at url: URL) throws -> DownloadState? {
+        switch probeFile(at: url) {
+        case .missing:
+            return nil
+        case .unreadable:
+            throw POSIXError(.EACCES)
+        case .regular:
+            let data = try Data(contentsOf: url)
+            return try Self.makeDecoder().decode(DownloadState.self, from: data)
+        }
     }
 
     func saveState(_ state: DownloadState) throws {
@@ -279,24 +331,26 @@ struct BackupLinkDownloadStore: Sendable {
         try FileOps.writeAtomically(data, to: stateURL(for: state.linkID), mode: 0o600)
     }
 
-    func fileSize(at url: URL) -> UInt64? {
-        var st = stat()
-        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return UInt64(max(st.st_size, 0))
-    }
-
     func ensureZeroPartFile(for linkID: String) throws {
         _ = try ensureDirectory(for: linkID)
         let part = partURL(for: linkID)
-        if fileSize(at: part) != nil {
-            _ = chmod(part.path, 0o600)
+        switch probeFile(at: part) {
+        case .regular:
+            guard chmod(part.path, 0o600) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             return
-        }
-        let fd = Darwin.open(part.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        if fd >= 0 {
-            _ = fchmod(fd, 0o600)
-            _ = fsync(fd)
-            close(fd)
+        case .unreadable:
+            throw POSIXError(.EACCES)
+        case .missing:
+            let fd = Darwin.open(part.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { close(fd) }
+            guard fchmod(fd, 0o600) == 0, fsync(fd) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
     }
 
@@ -308,8 +362,9 @@ struct BackupLinkDownloadStore: Sendable {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         defer { close(fd) }
-        _ = fchmod(fd, 0o600)
-        _ = fsync(fd)
+        guard fchmod(fd, 0o600) == 0, fsync(fd) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     static func sha256Hex(of fileURL: URL) throws -> String {
@@ -336,6 +391,7 @@ struct BackupLinkDownloadStore: Sendable {
     /// 1. Check already-renamed complete copy, or `.part` whose `fstat` length equals `size`;
     ///    verify persisted `sha256` and promote to complete copy (stripping `download_token`).
     /// 2. Only afterwards fall through to incomplete session / expiry / networking.
+    /// P0-2: Any read/stat/rename failure throws and preserves all files on disk.
     func resolveLocalState(for linkID: String) throws -> ResolvedLocalState {
         let dir = directoryURL(for: linkID)
         return try resolveDirectory(dir, expectedLinkID: linkID)
@@ -346,14 +402,17 @@ struct BackupLinkDownloadStore: Sendable {
         let part = dir.appendingPathComponent(Self.partFileName)
         let stateFile = dir.appendingPathComponent(Self.stateFileName)
 
-        let state = loadState(at: stateFile)
+        let completeProbe = probeFile(at: complete)
+        let state = try loadStateThrowing(at: stateFile)
         if let expectedLinkID, let st = state, st.linkID != expectedLinkID {
             return .none
         }
 
         // Step 1a: Already-renamed complete copy.
-        if fileSize(at: complete) != nil {
-            _ = chmod(complete.path, 0o600)
+        switch completeProbe {
+        case .unreadable:
+            throw POSIXError(.EACCES)
+        case .regular:
             if let expectedSHA = state?.sha256 {
                 let actual = try Self.sha256Hex(of: complete)
                 if actual == expectedSHA {
@@ -364,17 +423,22 @@ struct BackupLinkDownloadStore: Sendable {
                     }
                     return .complete(complete)
                 }
-                // Corrupt complete file on disk -> remove it and fall through.
-                _ = unlink(complete.path)
+                // Corrupt complete copy on disk -> keep untouched unless explicitly replaced (P0-2).
+                throw POSIXError(.EIO)
             } else {
                 return .complete(complete)
             }
+        case .missing:
+            break
         }
 
         guard var st = state else { return .none }
 
         // Step 1b: `.part` length check and promotion if length == size.
-        if let partLen = fileSize(at: part) {
+        switch probeFile(at: part) {
+        case .unreadable:
+            throw POSIXError(.EACCES)
+        case .regular(let partLen):
             if let expectedSize = st.size {
                 if partLen == expectedSize, let expectedSHA = st.sha256 {
                     let actual = try Self.sha256Hex(of: part)
@@ -396,7 +460,7 @@ struct BackupLinkDownloadStore: Sendable {
                 }
             }
             return .incomplete(state: st, partURL: part, currentBytes: partLen)
-        } else {
+        case .missing:
             // Only state.json without .part -> rebuild zero-byte .part (P0-B).
             try ensureZeroPartFile(for: st.linkID)
             return .incomplete(state: st, partURL: part, currentBytes: 0)
@@ -406,41 +470,46 @@ struct BackupLinkDownloadStore: Sendable {
     func promotePartToComplete(dir: URL, state: inout DownloadState) throws {
         let part = dir.appendingPathComponent(Self.partFileName)
         let complete = dir.appendingPathComponent(Self.completeFileName)
-        _ = chmod(part.path, 0o600)
+        guard chmod(part.path, 0o600) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         guard rename(part.path, complete.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        _ = chmod(complete.path, 0o600)
+        guard chmod(complete.path, 0o600) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         // P0-B: strip download_token once promoted to complete copy.
         state.downloadToken = nil
         state.corrupt = false
         try saveState(state)
     }
 
-    /// Removes an incomplete download directory (e.g. on 410/404 when no complete copy exists).
+    /// Removes an incomplete download directory ONLY when `complete` is confirmed absent (`ENOENT`).
+    /// P0-2: If `complete` exists or cannot be stat'd, preserve the directory.
     func removeIncompleteDirectory(for linkID: String) {
         let complete = completeURL(for: linkID)
-        guard fileSize(at: complete) == nil else { return }
+        guard probeFile(at: complete) == .missing else { return }
         try? FileManager.default.removeItem(at: directoryURL(for: linkID))
     }
 
-    /// P0-A: Complete copies are deleted ONLY after a restore succeeds
-    /// (either from this copy or after switching to another source and succeeding).
-    func removeAllCompleteCopies() {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: paths.runDir.path) else { return }
-        for name in names where name.hasPrefix(Self.dirPrefix) {
-            let dir = paths.runDir.appendingPathComponent(name, isDirectory: true)
-            let complete = dir.appendingPathComponent(Self.completeFileName)
-            if fileSize(at: complete) != nil {
+    /// P0-1: Delete ONLY the specific complete copies for the restored link and any links
+    /// explicitly replaced during the restore sheet session. All other complete copies stay untouched.
+    func removeCompleteCopies(for linkIDs: Set<String>) {
+        for linkID in linkIDs {
+            let dir = directoryURL(for: linkID)
+            if case .regular = probeFile(at: dir.appendingPathComponent(Self.completeFileName)) {
                 try? FileManager.default.removeItem(at: dir)
             }
         }
     }
 
-    /// Startup sweep (P0-A + P0-B):
-    /// 1. First check if any complete file or length==size `.part` can be promoted to complete copy.
-    /// 2. Never delete complete copies by age.
-    /// 3. Only clean incomplete directories that are expired or have corrupt/missing state.json.
+    /// Startup sweep (P0-A + P0-B + P0-2):
+    /// 1. First try to promote any complete file or length==size `.part` to complete copy.
+    /// 2. Never delete complete copies.
+    /// 3. On ANY read/decode/rename error or indeterminate state, preserve the directory for next retry.
+    /// 4. Only delete an incomplete directory when state.json was decoded cleanly, no complete copy exists,
+    ///    and `now >= expiresAt`.
     func cleanOnStartup(now: Date = Date()) {
         guard DataLayout.check(paths.root) == nil,
               let names = try? FileManager.default.contentsOfDirectory(atPath: paths.runDir.path) else {
@@ -448,23 +517,23 @@ struct BackupLinkDownloadStore: Sendable {
         }
         for name in names where name.hasPrefix(Self.dirPrefix) {
             let dir = paths.runDir.appendingPathComponent(name, isDirectory: true)
-            if let resolved = try? resolveDirectory(dir, expectedLinkID: nil) {
+            do {
+                let resolved = try resolveDirectory(dir, expectedLinkID: nil)
                 switch resolved {
                 case .complete:
-                    // P0-A: Never delete complete copies on startup.
                     continue
                 case .incomplete(let st, _, _):
-                    if let exp = st.expiresAt, now >= exp {
+                    if let exp = st.expiresAt, now >= exp,
+                       probeFile(at: dir.appendingPathComponent(Self.completeFileName)) == .missing {
                         try? FileManager.default.removeItem(at: dir)
                     }
                 case .none:
-                    try? FileManager.default.removeItem(at: dir)
+                    // Indeterminate (missing state.json without complete file): preserve rather than blindly delete (P0-2).
+                    continue
                 }
-            } else {
-                // Unreadable/corrupt state -> clean only if no complete file exists.
-                if fileSize(at: dir.appendingPathComponent(Self.completeFileName)) == nil {
-                    try? FileManager.default.removeItem(at: dir)
-                }
+            } catch {
+                // P0-2: Read/rename/stat failure -> preserve intact.
+                continue
             }
         }
     }

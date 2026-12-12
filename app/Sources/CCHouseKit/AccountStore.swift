@@ -903,6 +903,34 @@ final class AccountStore {
         return url
     }
 
+    // MARK: - Backup Link Secret Store (lock + layout + write gate + instance match)
+
+    func loadBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) -> BackupLinkRecord? {
+        accountLock.withLock {
+            BackupLinkStore(paths: paths).load(id, expectedMachineIDB64: expectedMachineIDB64)
+        }
+    }
+
+    func saveBackupLinkRecord(_ record: BackupLinkRecord, for id: AccountID) throws {
+        try accountLock.withLock {
+            try ensureLayout()
+            try requireWritesOpen()
+            let current = try readConfig(id)
+            guard current.machineIdB64 == record.accountMachineIDB64 else {
+                throw StoreError.staleConfig(id)
+            }
+            try BackupLinkStore(paths: paths).writeRaw(record, for: id)
+        }
+    }
+
+    func deleteBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) throws {
+        try accountLock.withLock {
+            try ensureLayout()
+            try requireWritesOpen()
+            try BackupLinkStore(paths: paths).deleteIfMatches(id, machineIdB64: expectedMachineIDB64)
+        }
+    }
+
     /// Host-private upload staging directory (0700, never mounted into guest VMs).
     func prepareBackupLinkUploadDir(opID: UUID) throws -> URL {
         try ensureLayout()
@@ -1570,7 +1598,7 @@ final class AccountStore {
             diskCheckpoint("delete.pluginSecrets")
         }
         if aliases[id] == nil, try isDefinitelyAbsent(paths.accountDir(id)) {
-            try? BackupLinkStore(paths: paths).deleteIfMatches(id, generation: before.generation, machineIdB64: before.machineIdB64)
+            try BackupLinkStore(paths: paths).deleteIfMatches(id, machineIdB64: before.machineIdB64)
             _ = HostPluginActivation.automaticRestore {
                 try hostActivation.unuse {
                     $0.account == id && (record.artifacts.pluginInstance == nil || $0.accountInstanceUUID == record.artifacts.pluginInstance)

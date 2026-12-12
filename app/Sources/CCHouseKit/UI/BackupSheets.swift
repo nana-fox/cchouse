@@ -335,7 +335,7 @@ struct ExportBackupSheet: View {
         let store = model.store
         let client = linkClient
         revokeError = nil
-        phase = .working(.init(stage: .preparingVM), isLink: true)
+        phase = .working(.init(stage: .preparingVM, isLinkExport: true), isLink: true)
         activeTask = Task { @MainActor in
             defer { activeTask = nil }
             do {
@@ -352,9 +352,7 @@ struct ExportBackupSheet: View {
                 }
                 phase = .linkCreated(receipt, randomPassword: randomPw)
             } catch is CancellationError {
-                // P1-D: If complete was already issued (activation_pending exists), close sheet without clearing it
-                // and do not claim "not generated".
-                if BackupLinkStore(paths: store.paths).load(rt.id)?.activationPending != nil {
+                if store.loadBackupLinkRecord(for: rt.id, expectedMachineIDB64: rt.config.machineIdB64)?.activationPending != nil {
                     model.sheet = nil
                 } else {
                     phase = .form
@@ -374,6 +372,7 @@ struct ExportBackupSheet: View {
         revokeError = nil
         let store = model.store
         let accountID = rt.id
+        let machineID = rt.config.machineIdB64
         let client = linkClient
         activeTask = Task { @MainActor in
             defer {
@@ -381,13 +380,17 @@ struct ExportBackupSheet: View {
                 activeTask = nil
             }
             do {
-                _ = try await client.reconcilePendingActivationIfNeeded(accountID: accountID, store: store)
+                _ = try await client.reconcilePendingActivationIfNeeded(
+                    accountID: accountID,
+                    accountMachineIDB64: machineID,
+                    store: store
+                )
                 let outcome = try await client.revokeLink(linkID: receipt.linkID, revokeToken: receipt.revokeToken)
-                clearLocalActiveLink(accountID: accountID, linkID: receipt.linkID, store: store)
+                clearLocalActiveLink(accountID: accountID, machineID: machineID, linkID: receipt.linkID, store: store)
                 let notice = outcome == .revoked ? "链接已撤销。" : "链接已过期或已失效。"
                 phase = .linkCreated(receipt, randomPassword: randomPassword, revokeNotice: notice, isRevoked: true)
             } catch let err as BackupLinkError where err == .revokeUsed {
-                clearLocalActiveLink(accountID: accountID, linkID: receipt.linkID, store: store)
+                clearLocalActiveLink(accountID: accountID, machineID: machineID, linkID: receipt.linkID, store: store)
                 phase = .linkCreated(receipt, randomPassword: randomPassword, revokeNotice: err.userMessage, isRevoked: true)
             } catch let err as BackupLinkError {
                 revokeError = err.userMessage
@@ -397,12 +400,11 @@ struct ExportBackupSheet: View {
         }
     }
 
-    private func clearLocalActiveLink(accountID: AccountID, linkID: String, store: AccountStore) {
-        let linkStore = BackupLinkStore(paths: store.paths)
-        guard var rec = linkStore.load(accountID) else { return }
+    private func clearLocalActiveLink(accountID: AccountID, machineID: String, linkID: String, store: AccountStore) {
+        guard var rec = store.loadBackupLinkRecord(for: accountID, expectedMachineIDB64: machineID) else { return }
         if rec.active?.linkID == linkID {
             rec.active = nil
-            try? linkStore.save(rec, for: accountID, store: store)
+            try? store.saveBackupLinkRecord(rec, for: accountID)
         }
     }
 
@@ -425,7 +427,7 @@ struct ExportBackupSheet: View {
 
     private func cancelExport() {
         // P1-D: If complete was already issued, cancel closes the sheet without clearing activation_pending.
-        if BackupLinkStore(paths: model.store.paths).load(rt.id)?.activationPending != nil {
+        if model.store.loadBackupLinkRecord(for: rt.id, expectedMachineIDB64: rt.config.machineIdB64)?.activationPending != nil {
             activeTask?.cancel()
             model.sheet = nil
             return
@@ -751,6 +753,10 @@ final class RestoreFlow: ObservableObject {
     @Published var selectedURL: URL? {
         didSet {
             if let url = selectedURL {
+                if let prevLink = activeLinkID {
+                    replacedLinkIDs.insert(prevLink)
+                    activeLinkID = nil
+                }
                 sourceInput = url.lastPathComponent
                 sourceError = nil
             }
@@ -771,6 +777,9 @@ final class RestoreFlow: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
     private var isDismissed = false
+    /// P0-1: Track only the current link source and links explicitly replaced in this restore session.
+    private var activeLinkID: String?
+    private var replacedLinkIDs: Set<String> = []
 
     init(model: AppModel, phase: Phase = .pickFile, probeState: ProbeState = .idle,
          probeNode: @escaping ProbeNode = AccountBackupCoordinator.probeRestoreNode,
@@ -854,6 +863,10 @@ final class RestoreFlow: ObservableObject {
                 phase = .pickFile
                 return
             }
+            if let prevLink = activeLinkID, prevLink != parsed.linkID {
+                replacedLinkIDs.insert(prevLink)
+            }
+            activeLinkID = parsed.linkID
             phase = .verifyingLink
             let client = linkClient
             activeTask = Task {
@@ -894,6 +907,10 @@ final class RestoreFlow: ObservableObject {
                     if !isDismissed { phase = .pickFile }
                 } catch let err as BackupLinkError {
                     guard !isDismissed else { return }
+                    if Task.isCancelled {
+                        phase = .pickFile
+                        return
+                    }
                     switch err {
                     case .wrongPassword:
                         passphraseError = err.userMessage
@@ -910,12 +927,19 @@ final class RestoreFlow: ObservableObject {
                         phase = .pickFile
                     }
                 } catch {
-                    if !isDismissed { phase = .failed("\(error)", nil) }
+                    if !isDismissed {
+                        if Task.isCancelled { phase = .pickFile }
+                        else { phase = .failed("\(error)", nil) }
+                    }
                 }
             }
             return
         }
 
+        if let prevLink = activeLinkID {
+            replacedLinkIDs.insert(prevLink)
+            activeLinkID = nil
+        }
         let fileURL = selectedURL ?? URL(fileURLWithPath: trimmedSource)
         phase = .inspecting(.init(stage: .decrypting(completedBytes: 0, totalBytes: 0)))
         activeTask = Task {
@@ -1000,6 +1024,7 @@ final class RestoreFlow: ObservableObject {
         let probe = probeState.probe
         let store = model.store
         let targetMajor = model.localChromiumMajor
+        let linkIDsToClean = Set([activeLinkID].compactMap { $0 }).union(replacedLinkIDs)
         cancelProbe()
         phase = .restoring(inspected, .init(stage: .creatingAccount))
         activeTask = Task {
@@ -1010,7 +1035,8 @@ final class RestoreFlow: ObservableObject {
             do {
                 let config = try await AccountBackupCoordinator.restoreAccount(
                     inspected: inspected, options: opts, store: store, skipBackupNode: skipNode, probe: probe,
-                    targetBaseChromiumMajor: targetMajor, makeRuntime: { [model] config in model.added(config) },
+                    targetBaseChromiumMajor: targetMajor, linkIDsToCleanOnSuccess: linkIDsToClean,
+                    makeRuntime: { [model] config in model.added(config) },
                     onProgress: { [self] progress in
                         if !isDismissed { phase = .restoring(inspected, progress) }
                     }

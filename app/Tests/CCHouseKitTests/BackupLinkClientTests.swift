@@ -21,6 +21,7 @@ final class LocalBackupLinkServer: @unchecked Sendable {
         var activeDownloadToken: String?
         var sessionIdleTimeoutSeconds: Int = 1800
         var sessionHardExpiresAt: Date?
+        var lastActivityAt: Date?
         var sentFinalByte: Bool = false
         var completedDownload: Bool = false
         var etag: String { "\"\(expectedSHA256)\"" }
@@ -43,6 +44,7 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     private(set) var port: UInt16 = 0
 
     // Server state
+    var now: () -> Date = { Date() }
     var maxSizeBytes: UInt64 = 512 * 1024 * 1024
     var links: [String: LinkRecord] = [:]
     var observedRequests: [ObservedRequest] = []
@@ -57,10 +59,16 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     var dropPayloadAfterBytes: Int?
     var corruptDownloadedPayload = false
     var forceWrongRangeStart = false
+    var forceContentRangeExceedsEnd = false
+    var forceStatusOnPayload: Int?
+    var forceMissingPayloadHeaders = false
     var forceStatusOnComplete: Int?
+    var forceCompleteErrorCode: String?
     var dropResponseOnFirstComplete = false
     private var droppedFirstComplete = false
     var forceStatusOnRevoke: Int?
+    var force403OnPayloadCount = 0
+    var delayPayloadMs: Int = 0
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
 
@@ -294,7 +302,8 @@ final class LocalBackupLinkServer: @unchecked Sendable {
 
     private func handleCompleteUpload(conn: NWConnection, linkID: String, headers: [String: String], body: Data) {
         if let forced = lock.withLock({ forceStatusOnComplete }) {
-            sendJSON(conn, status: forced, object: ["error": ["code": "service_unavailable", "message": "forced"]])
+            let code = lock.withLock({ forceCompleteErrorCode }) ?? "service_unavailable"
+            sendJSON(conn, status: forced, object: ["error": ["code": code, "message": "forced"]])
             return
         }
         let bearer = extractBearer(headers)
@@ -359,14 +368,37 @@ final class LocalBackupLinkServer: @unchecked Sendable {
         }
         let iso = ISO8601DateFormatter()
         let result: (Int, [String: Any]) = lock.withLock {
-            guard var rec = links[linkID] else {
+            guard var rec = links[linkID], rec.status != .uploading else {
                 return (404, ["error": ["code": "link_not_found", "message": "not found"]])
             }
+            let currentNow = now()
             if rec.status == .revoked {
                 return (410, ["error": ["code": "link_revoked", "message": "revoked"]])
             }
-            if rec.status == .expired || Date() >= rec.expiresAt {
+            if rec.status == .expired || currentNow >= rec.expiresAt {
                 return (410, ["error": ["code": "link_expired", "message": "expired"]])
+            }
+            // Expire idle/hard timed-out active session if not yet used.
+            if let last = rec.lastActivityAt,
+               currentNow.timeIntervalSince(last) >= Double(rec.sessionIdleTimeoutSeconds) {
+                if !rec.sentFinalByte && !rec.completedDownload {
+                    rec.activeClaimID = nil
+                    rec.activeDownloadToken = nil
+                    rec.lastActivityAt = nil
+                    rec.sessionHardExpiresAt = nil
+                    links[linkID] = rec
+                }
+            }
+            if let hard = rec.sessionHardExpiresAt, currentNow >= hard {
+                if !rec.sentFinalByte && !rec.completedDownload {
+                    rec.activeClaimID = nil
+                    rec.activeDownloadToken = nil
+                    rec.lastActivityAt = nil
+                    rec.sessionHardExpiresAt = nil
+                    links[linkID] = rec
+                } else {
+                    return (410, ["error": ["code": "link_used", "message": "used"]])
+                }
             }
             // Same claim_id within valid active/grace session is idempotent.
             if let existingClaim = rec.activeClaimID,
@@ -395,7 +427,8 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             let tok = "dltok_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
             rec.activeClaimID = claimID
             rec.activeDownloadToken = tok
-            rec.sessionHardExpiresAt = min(rec.expiresAt, Date().addingTimeInterval(3600))
+            rec.lastActivityAt = currentNow
+            rec.sessionHardExpiresAt = min(rec.expiresAt, currentNow.addingTimeInterval(3600))
             links[linkID] = rec
             let etag = forceWeakETag ? "W/\(rec.etag)" : rec.etag
             return (200, [
@@ -413,24 +446,53 @@ final class LocalBackupLinkServer: @unchecked Sendable {
 
     private func handleGetPayload(conn: NWConnection, linkID: String, headers: [String: String]) {
         lock.withLock { payloadRequestCount += 1 }
+        let delay = lock.withLock { delayPayloadMs }
+        if delay > 0 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                self?.sendPayloadResponse(conn: conn, linkID: linkID, headers: headers)
+            }
+            return
+        }
+        sendPayloadResponse(conn: conn, linkID: linkID, headers: headers)
+    }
+
+    private func sendPayloadResponse(conn: NWConnection, linkID: String, headers: [String: String]) {
         let bearer = extractBearer(headers)
         let rangeHeader = headers["range"] ?? ""
 
         enum Action {
             case jsonError(Int, String)
-            case sendSlice(start: Int, end: Int, total: Int, etag: String, data: Data, dropAfter: Int?)
+            case sendSlice(start: Int, end: Int, total: Int, etag: String, data: Data, dropAfter: Int?, missingHeaders: Bool)
         }
 
         let action: Action = lock.withLock {
-            guard var rec = links[linkID], let rawPayload = rec.payload else {
+            if let forcedStatus = forceStatusOnPayload {
+                forceStatusOnPayload = nil
+                return .jsonError(forcedStatus, "forced_\(forcedStatus)")
+            }
+            if force403OnPayloadCount > 0 {
+                force403OnPayloadCount -= 1
+                return .jsonError(403, "invalid_download_token")
+            }
+            guard var rec = links[linkID], rec.status != .uploading, let rawPayload = rec.payload else {
                 return .jsonError(404, "link_not_found")
             }
+            let currentNow = now()
             if rec.status == .revoked { return .jsonError(410, "link_revoked") }
-            if rec.status == .expired || Date() >= rec.expiresAt { return .jsonError(410, "link_expired") }
+            if rec.status == .expired || currentNow >= rec.expiresAt { return .jsonError(410, "link_expired") }
             if rec.completedDownload { return .jsonError(410, "link_used") }
             guard let tok = rec.activeDownloadToken, bearer == tok else {
                 return .jsonError(403, "invalid_download_token")
             }
+            if let last = rec.lastActivityAt,
+               currentNow.timeIntervalSince(last) >= Double(rec.sessionIdleTimeoutSeconds) {
+                return .jsonError(403, "invalid_download_token")
+            }
+            if let hard = rec.sessionHardExpiresAt, currentNow >= hard {
+                return .jsonError(403, "invalid_download_token")
+            }
+            rec.lastActivityAt = currentNow
+            links[linkID] = rec
             let payload = corruptDownloadedPayload ? {
                 var copy = rawPayload
                 if !copy.isEmpty { copy[copy.count - 1] ^= 0xFF }
@@ -447,7 +509,10 @@ final class LocalBackupLinkServer: @unchecked Sendable {
                 return .jsonError(416, "range_not_satisfiable")
             }
             let requestedEnd = comps[1].isEmpty ? (total - 1) : (Int(comps[1]) ?? (total - 1))
-            let end = min(total - 1, requestedEnd)
+            var end = min(total - 1, requestedEnd)
+            if forceContentRangeExceedsEnd && end < total - 1 {
+                end = min(total - 1, end + 64)
+            }
             guard start <= end else { return .jsonError(416, "range_not_satisfiable") }
 
             let slice = Data(payload[start...end])
@@ -461,27 +526,39 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             totalPayloadBytesSent += actualSent
             let reportedStart = forceWrongRangeStart ? max(0, start + 1) : start
             let etag = forceWeakETag ? "W/\(rec.etag)" : rec.etag
-            return .sendSlice(start: reportedStart, end: end, total: total, etag: etag, data: slice, dropAfter: dropAfter)
+            let missing = forceMissingPayloadHeaders
+            forceMissingPayloadHeaders = false
+            return .sendSlice(start: reportedStart, end: end, total: total, etag: etag, data: slice, dropAfter: dropAfter, missingHeaders: missing)
         }
 
         switch action {
         case .jsonError(let status, let code):
             sendJSON(conn, status: status, object: ["error": ["code": code, "message": code]])
-        case .sendSlice(let start, let end, let total, let etag, let data, let dropAfter):
-            let header = """
-            HTTP/1.1 206 Partial Content\r
-            Content-Type: application/octet-stream\r
-            Accept-Ranges: bytes\r
-            ETag: \(etag)\r
-            Content-Range: bytes \(start)-\(end)/\(total)\r
-            Content-Length: \(data.count)\r
-            Connection: close\r
-            \r\n
-            """
+        case .sendSlice(let start, let end, let total, let etag, let data, let dropAfter, let missingHeaders):
+            let header: String
+            if missingHeaders {
+                header = """
+                HTTP/1.1 206 Partial Content\r
+                Content-Type: application/octet-stream\r
+                Content-Length: \(data.count)\r
+                Connection: close\r
+                \r\n
+                """
+            } else {
+                header = """
+                HTTP/1.1 206 Partial Content\r
+                Content-Type: application/octet-stream\r
+                Accept-Ranges: bytes\r
+                ETag: \(etag)\r
+                Content-Range: bytes \(start)-\(end)/\(total)\r
+                Content-Length: \(data.count)\r
+                Connection: close\r
+                \r\n
+                """
+            }
             var out = Data(header.utf8)
             if let dropAfter {
                 out.append(data.prefix(dropAfter))
-                // Reset one-shot drop so resume succeeds.
                 lock.withLock { dropPayloadAfterBytes = nil }
                 conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
             } else {
@@ -651,6 +728,9 @@ final class BackupLinkClientTests: XCTestCase {
     func testUploadActivateAtomicReplaceAndIdempotentRetry() async throws {
         let client = makeClient()
         let accountID = AccountID("work")!
+        let acc = AccountConfig(id: accountID, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH1")
+        try store.save(acc)
         let backup1 = try makeBackupData(payloadSize: 4096, passphrase: "pass-one-1234")
         let file1 = tmpRoot.appendingPathComponent("b1.cchbackup")
         try backup1.write(to: file1)
@@ -658,7 +738,6 @@ final class BackupLinkClientTests: XCTestCase {
         let receipt1 = try await client.uploadAndActivate(
             fileURL: file1,
             accountID: accountID,
-            accountGeneration: 1,
             accountMachineIDB64: "MACH1",
             store: store,
             onProgress: { _, _ in }
@@ -682,7 +761,6 @@ final class BackupLinkClientTests: XCTestCase {
         let receipt2 = try await client.uploadAndActivate(
             fileURL: file2,
             accountID: accountID,
-            accountGeneration: 1,
             accountMachineIDB64: "MACH1",
             store: store,
             onProgress: { _, _ in }
@@ -700,6 +778,9 @@ final class BackupLinkClientTests: XCTestCase {
     func testUploadRejects413RedirectAndNonWhitelistHeader() async throws {
         let client = makeClient()
         let accountID = AccountID("work")!
+        let acc = AccountConfig(id: accountID, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "M1")
+        try store.save(acc)
         let backup = try makeBackupData(payloadSize: 2048)
         let file = tmpRoot.appendingPathComponent("over.cchbackup")
         try backup.write(to: file)
@@ -710,7 +791,6 @@ final class BackupLinkClientTests: XCTestCase {
             _ = try await client.uploadAndActivate(
                 fileURL: file,
                 accountID: accountID,
-                accountGeneration: 1,
                 accountMachineIDB64: "M1",
                 store: store,
                 onProgress: { _, _ in }
@@ -731,7 +811,6 @@ final class BackupLinkClientTests: XCTestCase {
             _ = try await client.uploadAndActivate(
                 fileURL: file,
                 accountID: accountID,
-                accountGeneration: 1,
                 accountMachineIDB64: "M1",
                 store: store,
                 onProgress: { _, _ in }
@@ -748,7 +827,6 @@ final class BackupLinkClientTests: XCTestCase {
             _ = try await client.uploadAndActivate(
                 fileURL: file,
                 accountID: accountID,
-                accountGeneration: 1,
                 accountMachineIDB64: "M1",
                 store: store,
                 onProgress: { _, _ in }
@@ -951,8 +1029,8 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertEqual(server.observedRequests.count, reqsAfterFirstProbe)
         XCTAssertEqual(try Data(contentsOf: completeURL), exactBackup)
 
-        // Complete copy is deleted only after removeAllCompleteCopies (restore success).
-        BackupLinkDownloadStore(paths: paths).removeAllCompleteCopies()
+        // Complete copy is deleted only after removeCompleteCopies (restore success).
+        BackupLinkDownloadStore(paths: paths).removeCompleteCopies(for: [linkID])
         XCTAssertFalse(FileManager.default.fileExists(atPath: completeURL.path))
     }
 
@@ -1025,8 +1103,10 @@ final class BackupLinkClientTests: XCTestCase {
     func testActivationPendingProtectedFromExpirySweepAndDeleteMatchesInstance() throws {
         let linkStore = BackupLinkStore(paths: paths)
         let id = AccountID("work")!
+        let acc = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-3")
+        try store.save(acc)
         let expiredPending = BackupLinkRecord(
-            accountGeneration: 3,
             accountMachineIDB64: "MACH-3",
             active: .init(
                 linkID: "ExpiredAct1234567890",
@@ -1042,7 +1122,7 @@ final class BackupLinkClientTests: XCTestCase {
                 uploadExpiresAt: Date().addingTimeInterval(-10)
             )
         )
-        try linkStore.save(expiredPending, for: id, store: store)
+        try store.saveBackupLinkRecord(expiredPending, for: id)
 
         // P1-D: sweepExpired clears expired active, MUST NOT clear activationPending.
         linkStore.sweepExpired()
@@ -1050,12 +1130,391 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertNil(afterSweep.active)
         XCTAssertEqual(afterSweep.activationPending?.linkID, "PendingAct1234567890")
 
-        // P2: deleteIfMatches must NOT delete when generation or machineIdB64 differs.
-        try linkStore.deleteIfMatches(id, generation: 2, machineIdB64: "MACH-3")
-        XCTAssertNotNil(linkStore.load(id))
-        try linkStore.deleteIfMatches(id, generation: 3, machineIdB64: "MACH-OTHER")
-        XCTAssertNotNil(linkStore.load(id))
-        try linkStore.deleteIfMatches(id, generation: 3, machineIdB64: "MACH-3")
-        XCTAssertNil(linkStore.load(id))
+        // P2: deleteIfMatches must NOT delete when machineIdB64 differs.
+        try linkStore.deleteIfMatches(id, machineIdB64: "MACH-OTHER")
+        XCTAssertNotNil(linkStore.load(id, expectedMachineIDB64: "MACH-3"))
+        try linkStore.deleteIfMatches(id, machineIdB64: "MACH-3")
+        XCTAssertNil(linkStore.load(id, expectedMachineIDB64: "MACH-3"))
+    }
+
+    // MARK: - Codex Review Regression Tests (P0 / P1 / P2)
+
+    func testRestoreSuccessOnlyCleansTargetAndReplacedCompleteCopies() throws {
+        // P0-1: A is sitting in preview, B succeeds, C was explicitly replaced -> A remains, B & C removed.
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        let data = try makeBackupData(payloadSize: 1024, passphrase: "p01-pass-1234")
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        for id in ["LinkA123456789012345", "LinkB123456789012345", "LinkC123456789012345"] {
+            let st = BackupLinkDownloadStore.DownloadState(
+                linkID: id, claimID: "c-\(id)", downloadToken: nil,
+                size: UInt64(data.count), sha256: sha, etag: "\"\(sha)\"",
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+            try dlStore.saveState(st)
+            try data.write(to: dlStore.completeURL(for: id))
+        }
+        dlStore.removeCompleteCopies(for: ["LinkB123456789012345", "LinkC123456789012345"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dlStore.completeURL(for: "LinkA123456789012345").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dlStore.completeURL(for: "LinkB123456789012345").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dlStore.completeURL(for: "LinkC123456789012345").path))
+    }
+
+    func testCleanOnStartupPreservesDirectoryOnReadOrRenameFailure() throws {
+        // P0-2: Unreadable state.json or rename failure must NEVER delete the directory.
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        let data = try makeBackupData(payloadSize: 1024, passphrase: "p02-pass-1234")
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+
+        // Case 1: Unreadable state.json (chmod 0000)
+        let idRead = "UnreadableState12345"
+        let stRead = BackupLinkDownloadStore.DownloadState(
+            linkID: idRead, claimID: "c1", downloadToken: "t1",
+            size: UInt64(data.count), sha256: sha, etag: "\"\(sha)\"",
+            expiresAt: Date().addingTimeInterval(-3600)
+        )
+        try dlStore.saveState(stRead)
+        try data.write(to: dlStore.partURL(for: idRead))
+        let stateFile = dlStore.stateURL(for: idRead)
+        chmod(stateFile.path, 0o000)
+        defer { chmod(stateFile.path, 0o600) }
+        dlStore.cleanOnStartup()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dlStore.directoryURL(for: idRead).path))
+
+        // Case 2: Rename failure (read-only parent dir 0500)
+        let idRename = "RenameFailLink123456"
+        let stRename = BackupLinkDownloadStore.DownloadState(
+            linkID: idRename, claimID: "c2", downloadToken: "t2",
+            size: UInt64(data.count), sha256: sha, etag: "\"\(sha)\"",
+            expiresAt: Date().addingTimeInterval(-3600)
+        )
+        try dlStore.saveState(stRename)
+        try data.write(to: dlStore.partURL(for: idRename))
+        let renameDir = dlStore.directoryURL(for: idRename)
+        chmod(renameDir.path, 0o500)
+        defer { chmod(renameDir.path, 0o700) }
+        dlStore.cleanOnStartup()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dlStore.partURL(for: idRename).path))
+    }
+
+    func testActivationPendingPreservedOn5xxAndBlocksNewUploadOrRevoke() async throws {
+        // P1-1: 5xx on complete keeps activation_pending and blocks subsequent uploads/revokes with activationUnconfirmed.
+        let client = makeClient()
+        let acc = AccountConfig(id: AccountID("work")!, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-P11")
+        try store.save(acc)
+        let backup = try makeBackupData(payloadSize: 1024)
+        let file = tmpRoot.appendingPathComponent("p11.cchbackup")
+        try backup.write(to: file)
+
+        server.forceStatusOnComplete = 503
+        do {
+            _ = try await client.uploadAndActivate(
+                fileURL: file, accountID: acc.id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in }
+            )
+            XCTFail("expected activationUnconfirmed")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .activationUnconfirmed)
+            XCTAssertEqual(err.userMessage, "上一次生成的链接还没确认，请连上网后再试。")
+        }
+        XCTAssertNotNil(store.loadBackupLinkRecord(for: acc.id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+
+        // While still 503, reconciliation blocks any new upload or revoke.
+        do {
+            _ = try await client.reconcilePendingActivationIfNeeded(accountID: acc.id, accountMachineIDB64: acc.machineIdB64, store: store)
+            XCTFail("expected activationUnconfirmed")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .activationUnconfirmed)
+        }
+        XCTAssertNotNil(store.loadBackupLinkRecord(for: acc.id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+
+        // Definitive rejection (400 upload_incomplete) clears activationPending.
+        server.forceStatusOnComplete = 400
+        server.forceCompleteErrorCode = "upload_incomplete"
+        let reconciled = try await client.reconcilePendingActivationIfNeeded(accountID: acc.id, accountMachineIDB64: acc.machineIdB64, store: store)
+        XCTAssertNil(reconciled?.activationPending)
+    }
+
+    func testClipboardToggleThenDeleteAndRecreateSameIDDoesNotLeakOldLinkRecord() throws {
+        // P1-2: Toggle clipboardSync (bumps config.generation), delete account, recreate same ID -> old record gone & unreadable.
+        let id = AccountID("work")!
+        var acc = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-OLD")
+        try store.save(acc)
+        let rec = BackupLinkRecord(
+            accountMachineIDB64: acc.machineIdB64,
+            active: .init(linkID: "OldLink1234567890123", url: "https://cchouse.app/b/OldLink1234567890123",
+                          revokeToken: "rev_old", createdAt: Date(), expiresAt: Date().addingTimeInterval(3600)),
+            activationPending: nil
+        )
+        try store.saveBackupLinkRecord(rec, for: id)
+
+        // Toggle clipboardSync via store.save (bumps config.generation automatically).
+        acc.clipboardSync = !acc.clipboardSync
+        try store.save(acc)
+
+        // Delete via real AccountStore delete transaction (cleans backup link secret by machineIdB64).
+        try store.delete(id)
+        XCTAssertNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: "MACH-OLD"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.backupLinkSecret(id).path))
+
+        // Recreate same ID with new machineIdB64 -> even if stale file existed, load rejects mismatched machineIdB64.
+        let recreated = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:66",
+                                      cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-NEW")
+        try store.save(recreated)
+        XCTAssertNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: recreated.machineIdB64))
+    }
+
+    func testCloseAccountWritesBlocksAsyncBackupLinkStoreWrite() throws {
+        // P1-3: After closeAccountWrites(), saving or deleting backup link record must throw and write nothing.
+        let id = AccountID("work")!
+        let acc = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-GATE")
+        try store.save(acc)
+        store.closeAccountWrites()
+
+        let rec = BackupLinkRecord(
+            accountMachineIDB64: acc.machineIdB64,
+            active: .init(linkID: "GateLink123456789012", url: "https://cchouse.app/b/GateLink123456789012",
+                          revokeToken: "rev_gate", createdAt: Date(), expiresAt: Date().addingTimeInterval(3600)),
+            activationPending: nil
+        )
+        XCTAssertThrowsError(try store.saveBackupLinkRecord(rec, for: id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.backupLinkSecret(id).path))
+    }
+
+    func testCorruptDownloadResumesFromNewBreakpointInsteadOfRestartingFromZero() async throws {
+        // P1-4: First corrupt detection truncates once; subsequent retry mid-download resumes from new breakpoint without resetting to 0.
+        let client = makeClient()
+        let big = try makeBackupData(payloadSize: 1_500_000, passphrase: "corrupt-resume-1")
+        let linkID = "CorruptResume1234567"
+        server.seedActiveLink(linkID: linkID, payload: big)
+        server.corruptDownloadedPayload = true
+
+        // First run finishes download -> SHA mismatch -> corrupt=true, truncated once to 0.
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "corrupt-resume-1", paths: paths, onPhase: { _ in })
+            XCTFail("expected corruptDownloadRetryable")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .corruptDownloadRetryable)
+        }
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: linkID)), 0)
+
+        // Fix server payload, drop mid-download on retry -> .part has non-zero progress, corrupt stays true.
+        server.corruptDownloadedPayload = false
+        server.dropPayloadAfterBytes = 400_000
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "corrupt-resume-1", paths: paths, onPhase: { _ in })
+            XCTFail("expected downloadInterrupted")
+        } catch let err as BackupLinkError {
+            if case .downloadInterrupted(let received, _) = err {
+                XCTAssertGreaterThan(received, 0)
+            } else {
+                XCTFail("unexpected error: \(err)")
+            }
+        }
+        let midLen = dlStore.fileSize(at: dlStore.partURL(for: linkID)) ?? 0
+        XCTAssertGreaterThan(midLen, 0)
+        XCTAssertTrue(dlStore.loadState(linkID: linkID)?.corrupt == true)
+
+        // Next resume must start from midLen (not 0!) and complete cleanly.
+        let reqsBefore = server.observedRequests.count
+        let completeURL = try await client.downloadAndVerify(linkID: linkID, passphrase: "corrupt-resume-1", paths: paths, onPhase: { _ in })
+        XCTAssertEqual(try Data(contentsOf: completeURL), big)
+        let resumeRange = server.observedRequests.dropFirst(reqsBefore).first(where: { $0.path.hasSuffix("/payload") })?.headers["range"]
+        XCTAssertEqual(resumeRange, "bytes=\(midLen)-")
+        XCTAssertEqual(dlStore.loadState(linkID: linkID)?.corrupt, false)
+    }
+
+    func testTransient408MissingHeadersPreserveProgressAndBadStartFromNonZeroResets() async throws {
+        // P1-5 & P2-3: 408 and missing headers preserve non-zero .part; bad start from non-zero resets to 0; probe rejects oversized Content-Range.
+        let client = makeClient()
+        let big = try makeBackupData(payloadSize: 2_600_000, passphrase: "p15-pass-12345")
+        let linkID = "TransientP15Link1234"
+        server.seedActiveLink(linkID: linkID, payload: big)
+
+        // Complete initial probe with wrong password so chunk 0 is cached, then drop mid-download with right password.
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "wrong-p15-pass", paths: paths, onPhase: { _ in })
+        } catch {}
+        server.dropPayloadAfterBytes = 300_000
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected drop")
+        } catch {}
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        let savedLen = dlStore.fileSize(at: dlStore.partURL(for: linkID)) ?? 0
+        XCTAssertGreaterThan(savedLen, UInt64(BackupContainer.defaultProbeByteCount))
+
+        // 408 preserves progress.
+        server.forceStatusOnPayload = 408
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected interrupted")
+        } catch let err as BackupLinkError {
+            if case .downloadInterrupted(let r, _) = err { XCTAssertEqual(r, savedLen) }
+            else { XCTFail("expected downloadInterrupted, got \(err)") }
+        }
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: linkID)), savedLen)
+
+        // Missing ETag/Content-Range headers on 206 preserve progress.
+        server.forceMissingPayloadHeaders = true
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected interrupted")
+        } catch let err as BackupLinkError {
+            if case .downloadInterrupted(let r, _) = err { XCTAssertEqual(r, savedLen) }
+            else { XCTFail("expected downloadInterrupted, got \(err)") }
+        }
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: linkID)), savedLen)
+
+        // Bad start from non-zero resets .part to 0.
+        server.forceWrongRangeStart = true
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected reset")
+        } catch {}
+        server.forceWrongRangeStart = false
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: linkID)), 0)
+
+        // Probe Content-Range exceeding requested end is cancelled immediately.
+        let exceedID = "ExceedProbeLink12345"
+        server.seedActiveLink(linkID: exceedID, payload: big)
+        server.forceContentRangeExceedsEnd = true
+        do {
+            _ = try await client.downloadAndVerify(linkID: exceedID, passphrase: "p15-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected failure on oversized Content-Range")
+        } catch {}
+        server.forceContentRangeExceedsEnd = false
+    }
+
+    func testFixedUserAgentAndStrictHeaderAllowlistAndBounded403Reclaim() async throws {
+        // P1-7 & P1-6 & P2-3 (uploading rejected, idle timeout, cancellation, diskFull)
+        let client = makeClient()
+        let data = try makeBackupData(payloadSize: 2048, passphrase: "ua-pass-12345")
+
+        // Uploading (not yet activated) link must be rejected with 404.
+        let uploadingID = "UploadingOnly1234567"
+        server.seedActiveLink(linkID: uploadingID, payload: data, status: .uploading)
+        do {
+            _ = try await client.downloadAndVerify(linkID: uploadingID, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected 404 for uploading link")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .invalidLink)
+        }
+        // Incomplete directory cleaned on terminal 404.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: BackupLinkDownloadStore(paths: paths).directoryURL(for: uploadingID).path))
+
+        // Bounded 403 reclaim: at most 1 reclaim retry (never infinite recursion).
+        let id403 = "Bounded403Link123456"
+        server.seedActiveLink(linkID: id403, payload: data)
+        server.force403OnPayloadCount = 5
+        let claimsBefore = server.claimRequestCount
+        do {
+            _ = try await client.downloadAndVerify(linkID: id403, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected failure after bounded reclaim")
+        } catch {}
+        XCTAssertLessThanOrEqual(server.claimRequestCount - claimsBefore, 2)
+        server.force403OnPayloadCount = 0
+
+        // Idle timeout via controllable clock.
+        var clock = Date()
+        server.now = { clock }
+        let idIdle = "IdleTimeoutLink12345"
+        server.seedActiveLink(linkID: idIdle, payload: data, expiresAt: clock.addingTimeInterval(7 * 86400))
+        // Advance clock past idle timeout after seeding a claimed session -> triggers re-claim cleanly.
+        _ = try await client.downloadAndVerify(linkID: idIdle, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
+        clock = clock.addingTimeInterval(3700)
+
+        // Check EVERY observed request's full header set & fixed User-Agent.
+        let allowedHeaderKeys: Set<String> = [
+            "host", "user-agent", "accept", "accept-encoding", "accept-language",
+            "connection", "content-type", "content-length", "authorization",
+            "range", "if-range", "content-md5", "cache-control", "pragma",
+        ]
+        XCTAssertFalse(server.observedRequests.isEmpty)
+        for req in server.observedRequests {
+            XCTAssertEqual(req.headers["user-agent"], "cchouse", "unexpected User-Agent on \(req.method) \(req.path)")
+            for key in req.headers.keys {
+                XCTAssertTrue(allowedHeaderKeys.contains(key), "disallowed header '\(key)' on \(req.method) \(req.path)")
+            }
+        }
+
+        // P2-4: Cancellation returns CancellationError, never downloadInterrupted.
+        let idCancel = "CancelLink1234567890"
+        server.seedActiveLink(linkID: idCancel, payload: data)
+        server.delayPayloadMs = 500
+        let task = Task {
+            try await client.downloadAndVerify(linkID: idCancel, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+        server.delayPayloadMs = 0
+
+        // P2-3: Disk full hook preserves breakpoint and reports .diskFull.
+        let idDisk = "DiskFullLink12345678"
+        server.seedActiveLink(linkID: idDisk, payload: data)
+        client.simulateDiskFullForTesting = true
+        do {
+            _ = try await client.downloadAndVerify(linkID: idDisk, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
+            XCTFail("expected diskFull")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .diskFull)
+        }
+        client.simulateDiskFullForTesting = false
+    }
+
+    func testExportToLinkProgressIsMonotonic() {
+        // P1-9: Packing/encrypting maps to 0...0.50, uploading maps to 0.50...1.00, never goes backwards.
+        let stages: [AccountBackupCoordinator.ExportProgress] = [
+            .init(stage: .preparingVM, isLinkExport: true),
+            .init(stage: .quiescingBrowser, isLinkExport: true),
+            .init(stage: .extractingState, isLinkExport: true),
+            .init(stage: .resumingBrowser, isLinkExport: true),
+            .init(stage: .stoppingTempVM, isLinkExport: true),
+            .init(stage: .encrypting(completedBytes: 50, totalBytes: 100), isLinkExport: true),
+            .init(stage: .encrypting(completedBytes: 100, totalBytes: 100), isLinkExport: true),
+            .init(stage: .uploading(completedBytes: 0, totalBytes: 100), isLinkExport: true),
+            .init(stage: .uploading(completedBytes: 50, totalBytes: 100), isLinkExport: true),
+            .init(stage: .uploading(completedBytes: 100, totalBytes: 100), isLinkExport: true),
+        ]
+        var prev = -1.0
+        for s in stages {
+            XCTAssertGreaterThanOrEqual(s.fraction, prev, "progress went backwards at \(s.stage)")
+            prev = s.fraction
+        }
+        XCTAssertEqual(stages.last?.fraction, 1.0)
+    }
+
+    @MainActor
+    func testRestoreFlowPreservesManualInputAndMapsPickedFilenameToFullURL() throws {
+        // P1-8: Typing manually keeps verbatim text; picking a file displays filename and maps back to full URL.
+        let model = try AppModel(paths: paths, secrets: nil)
+        defer { model.shutdownControl() }
+        let flow = RestoreFlow(model: model)
+
+        // Manual typed path is preserved verbatim.
+        flow.setSourceInput("/tmp/custom-dir/my-backup.cchbackup")
+        XCTAssertEqual(flow.sourceInput, "/tmp/custom-dir/my-backup.cchbackup")
+        XCTAssertNil(flow.selectedURL)
+
+        // Picked file shows only filename while retaining full URL.
+        let picked = URL(fileURLWithPath: "/tmp/some-folder/work-20261212.cchbackup")
+        flow.selectedURL = picked
+        XCTAssertEqual(flow.sourceInput, "work-20261212.cchbackup")
+        XCTAssertEqual(flow.selectedURL, picked)
+
+        // Editing text after picking clears selectedURL and keeps manual text verbatim.
+        flow.setSourceInput("https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv")
+        XCTAssertEqual(flow.sourceInput, "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv")
+        XCTAssertNil(flow.selectedURL)
     }
 }

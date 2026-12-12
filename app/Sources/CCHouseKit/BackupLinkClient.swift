@@ -23,17 +23,17 @@ struct BackupLinkURL: Equatable, Sendable {
     static func isValidLinkID(_ id: String) -> Bool {
         guard id.count >= minIDLength && id.count <= maxIDLength else { return false }
         return id.utf8.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39) // 0-9
-                || (b >= 0x41 && b <= 0x5A) // A-Z
-                || (b >= 0x61 && b <= 0x7A) // a-z
-                || b == 0x2D // -
-                || b == 0x5F // _
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x2D
+                || b == 0x5F
         }
     }
 
     static func parse(_ raw: String, allowLoopbackHost: String? = nil) -> BackupLinkURL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 2048 else { return nil }
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 2048 else { return nil }
         guard !trimmed.contains("?"), !trimmed.contains("#") else { return nil }
         guard let components = URLComponents(string: trimmed) else { return nil }
         guard components.user == nil, components.password == nil else { return nil }
@@ -49,7 +49,6 @@ struct BackupLinkURL: Equatable, Sendable {
             isLoopbackTest = false
         }
 
-        // Strict path check: exact `/b/<link_id>`, no trailing slash, no `.` or `..` segments.
         let path = components.percentEncodedPath
         guard path.hasPrefix("/\(pathPrefix)/"), !path.hasSuffix("/") else { return nil }
         let segments = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
@@ -67,7 +66,7 @@ struct BackupLinkURL: Equatable, Sendable {
     }
 
     static func validateUploadURL(_ raw: String, allowLoopbackHTTP: Bool = false) -> URL? {
-        guard raw.count <= 2048, !raw.contains("#") else { return nil }
+        guard raw.utf8.count <= 2048, !raw.contains("#") else { return nil }
         guard let components = URLComponents(string: raw),
               let scheme = components.scheme?.lowercased(),
               let host = components.host, !host.isEmpty else {
@@ -81,11 +80,11 @@ struct BackupLinkURL: Equatable, Sendable {
         } else if scheme != "https" {
             return nil
         }
-        // Host must be lowercase per contract §1.
         guard host == host.lowercased() else { return nil }
         let pathSegments = components.percentEncodedPath.split(separator: "/")
         if pathSegments.contains(".") || pathSegments.contains("..") { return nil }
-        return components.url
+        guard let url = components.url, url.absoluteString.utf8.count <= 2048 else { return nil }
+        return url
     }
 
     static let allowedUploadHeaderNames: Set<String> = [
@@ -115,6 +114,7 @@ enum BackupLinkError: Error, Equatable, Sendable {
     case corruptDownloadUnrecoverable
     case downloadInterrupted(receivedBytes: UInt64, totalBytes: UInt64)
     case uploadInterrupted
+    case activationUnconfirmed
     case payloadTooLarge(actualBytes: UInt64, maxBytes: UInt64)
     case serviceUnavailable(category: String)
     case revokeUsed
@@ -132,6 +132,7 @@ enum BackupLinkError: Error, Equatable, Sendable {
         case .corruptDownloadUnrecoverable: return "corrupt_download_unrecoverable"
         case .downloadInterrupted: return "download_interrupted"
         case .uploadInterrupted: return "upload_interrupted"
+        case .activationUnconfirmed: return "activation_unconfirmed"
         case .payloadTooLarge: return "payload_too_large"
         case .serviceUnavailable(let cat): return cat
         case .revokeUsed: return "revoke_used"
@@ -158,6 +159,8 @@ enum BackupLinkError: Error, Equatable, Sendable {
             return "下载中断，已下载 \(Self.formatMB(received)) / \(Self.formatMB(total))。连上网后点「继续下载」，不用从头开始。"
         case .uploadInterrupted:
             return "上传中断，没有生成链接。可以重试，或改为保存到本机。"
+        case .activationUnconfirmed:
+            return "上一次生成的链接还没确认，请连上网后再试。"
         case .payloadTooLarge(let actual, let max):
             return "备份有 \(Self.formatGB(actual))，超过 \(Self.formatGB(max)) 的上限，请改为保存到本机。"
         case .serviceUnavailable:
@@ -223,10 +226,6 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
         }
     }
 
-    func didRejectRedirect(taskID: Int) -> Bool {
-        lock.withLock { rejectedRedirectTaskIDs.contains(taskID) }
-    }
-
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -234,7 +233,6 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        // P2: Forbid all redirects on control, payload, and upload endpoints.
         lock.withLock { _ = rejectedRedirectTaskIDs.insert(task.taskIdentifier) }
         completionHandler(nil)
     }
@@ -324,12 +322,16 @@ private struct ClaimSessionResponse: Decodable {
     }
 }
 
+private enum ReclaimVersionSignal: Error {
+    case versionChangedRestartProbe
+}
+
 // MARK: - BackupLinkClient
 
 final class BackupLinkClient: @unchecked Sendable {
     static let productionBaseURL = URL(string: "https://cchouse.app")!
+    static let fixedUserAgent = "cchouse"
     private static let apiPrefix = "/api/v1/backup-links"
-    /// Reasonable ciphertext upper bound for 2 GiB plaintext + framing overhead.
     private static let maxAllowedDownloadBytes: UInt64 = BackupContainer.defaultMaxPlaintextBytes + 64 * 1024 * 1024
 
     private let delegate = NoRedirectSessionDelegate()
@@ -338,6 +340,7 @@ final class BackupLinkClient: @unchecked Sendable {
     #if DEBUG
     var baseURLForTesting: URL?
     var allowsLoopbackHTTPForTesting = false
+    var simulateDiskFullForTesting = false
     #endif
 
     init() {
@@ -350,6 +353,8 @@ final class BackupLinkClient: @unchecked Sendable {
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 3600
+        // P1-7: Fixed User-Agent without version, OS info, or process name.
+        config.httpAdditionalHeaders = ["User-Agent": Self.fixedUserAgent]
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
@@ -378,25 +383,32 @@ final class BackupLinkClient: @unchecked Sendable {
         return URL(string: base + Self.apiPrefix + suffix)!
     }
 
+    private func makeRequest(url: URL, method: String) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue(Self.fixedUserAgent, forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
     private static func makeDecoder() -> JSONDecoder {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         return dec
     }
 
-    // MARK: - Upload & Activate (with P1-D activation_pending reconciliation)
+    // MARK: - Upload & Activate (P1-1, P1-2, P1-3, P2-2)
 
     /// Reconciles any unverified `activation_pending` record before any explicit online action
-    /// (generate or revoke). Never clears `activation_pending` until server confirms activation
-    /// or confirms failure (P1-D).
+    /// (generate or revoke). Only definitive server rejections (`upload_incomplete`, `checksum_mismatch`,
+    /// `upload_expired`) clear `activation_pending`; network/5xx errors keep it intact and block new actions.
     func reconcilePendingActivationIfNeeded(
         accountID: AccountID,
+        accountMachineIDB64: String,
         store: AccountStore
     ) async throws -> BackupLinkRecord? {
-        let linkStore = BackupLinkStore(paths: store.paths)
-        guard var record = linkStore.load(accountID),
+        guard var record = store.loadBackupLinkRecord(for: accountID, expectedMachineIDB64: accountMachineIDB64),
               let pending = record.activationPending else {
-            return linkStore.load(accountID)
+            return store.loadBackupLinkRecord(for: accountID, expectedMachineIDB64: accountMachineIDB64)
         }
         do {
             let receipt = try await sendCompleteUpload(
@@ -412,33 +424,33 @@ final class BackupLinkClient: @unchecked Sendable {
                 expiresAt: receipt.expiresAt
             )
             record.activationPending = nil
-            try linkStore.save(record, for: accountID, store: store)
+            try store.saveBackupLinkRecord(record, for: accountID)
             return record
-        } catch let err as BackupLinkError {
-            // Definitive server rejection means activation did not happen -> safe to clear pending.
-            if err == .uploadInterrupted || err == .linkExpiredOrUsed {
-                record.activationPending = nil
-                try linkStore.save(record, for: accountID, store: store)
-                return record
-            }
-            // Transient / unreachable -> keep activationPending intact and surface uploadInterrupted.
-            throw err
+        } catch let err as BackupLinkError where err == .uploadInterrupted {
+            // Definitive server rejection (upload_incomplete / checksum_mismatch / upload_expired) -> safe to clear.
+            record.activationPending = nil
+            try store.saveBackupLinkRecord(record, for: accountID)
+            return record
+        } catch {
+            // Indeterminate outcome (network error, 5xx, timeout) -> keep activationPending & block further actions.
+            throw BackupLinkError.activationUnconfirmed
         }
     }
 
     func uploadAndActivate(
         fileURL: URL,
         accountID: AccountID,
-        accountGeneration: UInt64,
         accountMachineIDB64: String,
         store: AccountStore,
         onProgress: @escaping @Sendable (UInt64, UInt64) -> Void
     ) async throws -> BackupLinkReceipt {
-        let linkStore = BackupLinkStore(paths: store.paths)
-
-        // P1-D: First reconcile any previous unverified activation_pending before starting a new upload.
-        _ = try await reconcilePendingActivationIfNeeded(accountID: accountID, store: store)
-        let existingRecord = linkStore.load(accountID)
+        // P1-1: Reconcile any unverified activation_pending first; if still unconfirmed, block new upload.
+        _ = try await reconcilePendingActivationIfNeeded(
+            accountID: accountID,
+            accountMachineIDB64: accountMachineIDB64,
+            store: store
+        )
+        let existingRecord = store.loadBackupLinkRecord(for: accountID, expectedMachineIDB64: accountMachineIDB64)
         let existingActiveToken: String? = {
             guard let active = existingRecord?.active, Date() < active.expiresAt else { return nil }
             return active.revokeToken
@@ -455,8 +467,7 @@ final class BackupLinkClient: @unchecked Sendable {
 
         // Step 1: Create upload session (POST /api/v1/backup-links).
         let createBody = try JSONSerialization.data(withJSONObject: ["size": fileSize, "sha256": sha256])
-        var createReq = URLRequest(url: endpointURL(""))
-        createReq.httpMethod = "POST"
+        var createReq = makeRequest(url: endpointURL(""), method: "POST")
         createReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         createReq.httpBody = createBody
 
@@ -478,6 +489,10 @@ final class BackupLinkClient: @unchecked Sendable {
               BackupLinkURL.validateUploadHeaders(created.uploadHeaders) else {
             throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
         }
+        // P2-2: Check size against server's returned max_size_bytes before PUT.
+        if created.maxSizeBytes > 0 && fileSize > created.maxSizeBytes {
+            throw BackupLinkError.payloadTooLarge(actualBytes: fileSize, maxBytes: created.maxSizeBytes)
+        }
 
         // Step 2: Stream PUT payload.
         try await performFileUpload(
@@ -488,14 +503,12 @@ final class BackupLinkClient: @unchecked Sendable {
             onProgress: onProgress
         )
 
-        // Step 3 (P1-D): Atomically persist `activation_pending` BEFORE sending POST /complete.
+        // Step 3 (P1-D + P1-1 + P1-3): Atomically persist `activation_pending` inside AccountStore lock BEFORE complete.
         var record = existingRecord ?? BackupLinkRecord(
-            accountGeneration: accountGeneration,
             accountMachineIDB64: accountMachineIDB64,
             active: nil,
             activationPending: nil
         )
-        record.accountGeneration = accountGeneration
         record.accountMachineIDB64 = accountMachineIDB64
         record.activationPending = .init(
             linkID: created.linkID,
@@ -503,9 +516,9 @@ final class BackupLinkClient: @unchecked Sendable {
             replacesRevokeToken: existingActiveToken,
             uploadExpiresAt: created.uploadExpiresAt
         )
-        try linkStore.save(record, for: accountID, store: store)
+        try store.saveBackupLinkRecord(record, for: accountID)
 
-        // Send POST /complete with one automatic idempotent replay on transient drop.
+        // Send POST /complete; replay once if response dropped / indeterminate.
         let receipt: BackupLinkReceipt
         do {
             receipt = try await sendCompleteUpload(
@@ -513,13 +526,18 @@ final class BackupLinkClient: @unchecked Sendable {
                 revokeToken: created.revokeToken,
                 replacesRevokeToken: existingActiveToken
             )
-        } catch let err as BackupLinkError where err == .uploadInterrupted {
-            // Idempotent replay once if response dropped right after server activated.
+        } catch let err as BackupLinkError where err == .activationUnconfirmed {
+            // One automatic idempotent replay on dropped response; if still indeterminate, keep activationPending.
             receipt = try await sendCompleteUpload(
                 linkID: created.linkID,
                 revokeToken: created.revokeToken,
                 replacesRevokeToken: existingActiveToken
             )
+        } catch let err as BackupLinkError where err == .uploadInterrupted {
+            // Definitive server rejection -> clear activationPending and surface uploadInterrupted.
+            record.activationPending = nil
+            try? store.saveBackupLinkRecord(record, for: accountID)
+            throw err
         }
 
         record.active = .init(
@@ -530,7 +548,7 @@ final class BackupLinkClient: @unchecked Sendable {
             expiresAt: receipt.expiresAt
         )
         record.activationPending = nil
-        try linkStore.save(record, for: accountID, store: store)
+        try store.saveBackupLinkRecord(record, for: accountID)
         return receipt
     }
 
@@ -543,22 +561,27 @@ final class BackupLinkClient: @unchecked Sendable {
         if let replacesRevokeToken { bodyObj["replaces_revoke_token"] = replacesRevokeToken }
         let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
 
-        var req = URLRequest(url: endpointURL("/\(linkID)/complete"))
-        req.httpMethod = "POST"
+        var req = makeRequest(url: endpointURL("/\(linkID)/complete"), method: "POST")
         req.setValue("Bearer \(revokeToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = bodyData
 
         let (data, http) = try await performDataRequest(req, context: .completeUpload)
         guard http.statusCode == 200 else {
-            throw mapControlError(status: http.statusCode, data: data, context: .completeUpload)
+            let code = (try? Self.makeDecoder().decode(WireErrorEnvelope.self, from: data))?.error.code
+            // P1-1: ONLY definitive rejections return .uploadInterrupted; everything else is .activationUnconfirmed.
+            if (http.statusCode == 400 && (code == "upload_incomplete" || code == "checksum_mismatch"))
+                || (http.statusCode == 410 && code == "upload_expired") {
+                throw BackupLinkError.uploadInterrupted
+            }
+            throw BackupLinkError.activationUnconfirmed
         }
         guard let resp = try? Self.makeDecoder().decode(CompleteUploadResponse.self, from: data),
               resp.linkID == linkID,
               resp.maxDownloads == 1,
               let parsed = BackupLinkURL.parse(resp.url, allowLoopbackHost: allowLoopback ? "127.0.0.1" : nil),
               parsed.linkID == linkID else {
-            throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
+            throw BackupLinkError.activationUnconfirmed
         }
         return BackupLinkReceipt(
             linkID: resp.linkID,
@@ -572,8 +595,7 @@ final class BackupLinkClient: @unchecked Sendable {
     // MARK: - Revoke
 
     func revokeLink(linkID: String, revokeToken: String) async throws -> BackupLinkRevokeOutcome {
-        var req = URLRequest(url: endpointURL("/\(linkID)"))
-        req.httpMethod = "DELETE"
+        var req = makeRequest(url: endpointURL("/\(linkID)"), method: "DELETE")
         req.setValue("Bearer \(revokeToken)", forHTTPHeaderField: "Authorization")
 
         let (data, http) = try await performDataRequest(req, context: .revoke)
@@ -601,6 +623,31 @@ final class BackupLinkClient: @unchecked Sendable {
         paths: CCHPaths,
         onPhase: @escaping @Sendable (BackupLinkDownloadPhase) -> Void
     ) async throws -> URL {
+        // Bounded outer loop handles at most 1 version-change restart after 403 reclaim (P1-6).
+        for attempt in 0..<2 {
+            do {
+                return try await runDownloadAttempt(
+                    linkID: linkID,
+                    passphrase: passphrase,
+                    paths: paths,
+                    allowReclaim: attempt == 0,
+                    onPhase: onPhase
+                )
+            } catch ReclaimVersionSignal.versionChangedRestartProbe where attempt == 0 {
+                continue
+            }
+        }
+        throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
+    }
+
+    private func runDownloadAttempt(
+        linkID: String,
+        passphrase: String,
+        paths: CCHPaths,
+        allowReclaim: Bool,
+        onPhase: @escaping @Sendable (BackupLinkDownloadPhase) -> Void
+    ) async throws -> URL {
+        try Task.checkCancellation()
         let dlStore = BackupLinkDownloadStore(paths: paths)
 
         // P0-B Step 1: Check complete copy or length==size `.part` first before expiry/networking.
@@ -611,7 +658,6 @@ final class BackupLinkClient: @unchecked Sendable {
 
         switch resolved {
         case .complete(let completeURL):
-            // Zero network requests: verify passphrase against local complete copy.
             onPhase(.verifyingPassword)
             let total = dlStore.fileSize(at: completeURL) ?? 0
             try verifyPassphraseOnFile(completeURL, totalSize: total, passphrase: passphrase)
@@ -636,13 +682,17 @@ final class BackupLinkClient: @unchecked Sendable {
             let hadLocalPart = dlStore.fileSize(at: partURL) != nil && currentBytes > 0
             let prevETag = state.etag
             let prevSHA = state.sha256
-            let claimed = try await claimSession(linkID: linkID, claimID: state.claimID, isCorruptRetry: state.corrupt)
+            let claimed = try await claimSession(
+                linkID: linkID,
+                claimID: state.claimID,
+                isCorruptRetry: state.corrupt,
+                dlStore: dlStore
+            )
             guard claimed.size >= BackupContainer.minContainerBytes,
                   claimed.size <= Self.maxAllowedDownloadBytes,
                   Self.isStrongETag(claimed.etag) else {
                 throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
             }
-            // P1-C①: If re-claimed the same version (etag & sha256 match), do NOT overwrite existing breakpoint.
             let sameVersion = hadLocalPart && prevETag == claimed.etag && prevSHA == claimed.sha256
             state.downloadToken = claimed.downloadToken
             state.size = claimed.size
@@ -668,10 +718,38 @@ final class BackupLinkClient: @unchecked Sendable {
             throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
         }
 
-        // P1-C②: If corrupt retry, start fresh from 0 with existing download_token.
-        if state.corrupt && currentBytes > 0 {
-            try dlStore.truncatePartToZero(for: linkID)
-            currentBytes = 0
+        // P1-4: If resuming a corrupt retry that already has progress > 0, resume directly from currentBytes
+        // without re-truncating or re-probing!
+        if state.corrupt {
+            onPhase(.downloading(receivedBytes: currentBytes, totalBytes: totalSize))
+            if currentBytes < totalSize {
+                currentBytes = try await fetchRangeWithErrorSplit(
+                    linkID: linkID,
+                    state: &state,
+                    partURL: partURL,
+                    dlStore: dlStore,
+                    startOffset: currentBytes,
+                    endOffset: nil,
+                    totalSize: totalSize,
+                    etag: etag,
+                    reportProgress: true,
+                    allowReclaim: allowReclaim,
+                    onPhase: onPhase
+                )
+            }
+            guard currentBytes == totalSize else {
+                if Task.isCancelled { throw CancellationError() }
+                throw BackupLinkError.downloadInterrupted(receivedBytes: currentBytes, totalBytes: totalSize)
+            }
+            let completeURL = try await finalizeIfComplete(
+                linkID: linkID,
+                state: &state,
+                partURL: partURL,
+                expectedSHA: expectedSHA,
+                dlStore: dlStore
+            )
+            try verifyPassphraseOnFile(completeURL, totalSize: totalSize, passphrase: passphrase)
+            return completeURL
         }
 
         // Step 2: Early passphrase verification via prefix Range (if not already cached).
@@ -688,11 +766,11 @@ final class BackupLinkClient: @unchecked Sendable {
                 totalSize: totalSize,
                 etag: etag,
                 reportProgress: false,
+                allowReclaim: allowReclaim,
                 onPhase: onPhase
             )
         }
 
-        // Check if entire file arrived in the initial probe (P1-4).
         if currentBytes == totalSize {
             let completeURL = try await finalizeIfComplete(
                 linkID: linkID,
@@ -705,16 +783,14 @@ final class BackupLinkClient: @unchecked Sendable {
             return completeURL
         }
 
-        // Parse header to see if chunk_size > 1 MiB requires a second probe Range.
         let prefixForHeader = try readPrefix(from: partURL, maxBytes: Int(min(currentBytes, UInt64(BackupContainer.defaultProbeByteCount))))
         let headerInfo: BackupContainer.PrefixHeaderInfo
         do {
             headerInfo = try BackupContainer.inspectPrefixHeader(prefixForHeader, totalFileSize: totalSize)
         } catch {
-            // Header itself is invalid/corrupt.
             state.corrupt = true
-            try? dlStore.saveState(state)
-            try? dlStore.truncatePartToZero(for: linkID)
+            try dlStore.saveState(state)
+            try dlStore.truncatePartToZero(for: linkID)
             throw BackupLinkError.corruptDownloadRetryable
         }
 
@@ -729,6 +805,7 @@ final class BackupLinkClient: @unchecked Sendable {
                 totalSize: totalSize,
                 etag: etag,
                 reportProgress: false,
+                allowReclaim: allowReclaim,
                 onPhase: onPhase
             )
             if currentBytes == totalSize {
@@ -744,7 +821,6 @@ final class BackupLinkClient: @unchecked Sendable {
             }
         }
 
-        // Verify passphrase on chunk 0 BEFORE downloading the rest of the file.
         let prefixForVerify = try readPrefix(from: partURL, maxBytes: Int(headerInfo.chunk0EndBytes))
         do {
             _ = try BackupContainer.verifyPassphrase(
@@ -756,8 +832,8 @@ final class BackupLinkClient: @unchecked Sendable {
             throw BackupLinkError.wrongPassword
         } catch {
             state.corrupt = true
-            try? dlStore.saveState(state)
-            try? dlStore.truncatePartToZero(for: linkID)
+            try dlStore.saveState(state)
+            try dlStore.truncatePartToZero(for: linkID)
             throw BackupLinkError.corruptDownloadRetryable
         }
 
@@ -774,15 +850,16 @@ final class BackupLinkClient: @unchecked Sendable {
                 totalSize: totalSize,
                 etag: etag,
                 reportProgress: true,
+                allowReclaim: allowReclaim,
                 onPhase: onPhase
             )
         }
 
         guard currentBytes == totalSize else {
+            if Task.isCancelled { throw CancellationError() }
             throw BackupLinkError.downloadInterrupted(receivedBytes: currentBytes, totalBytes: totalSize)
         }
 
-        // Step 4: Full-file SHA-256 verification -> promote to local complete copy -> optional complete-download.
         return try await finalizeIfComplete(
             linkID: linkID,
             state: &state,
@@ -801,7 +878,7 @@ final class BackupLinkClient: @unchecked Sendable {
     ) async throws -> URL {
         let actualSHA = try BackupLinkDownloadStore.sha256Hex(of: partURL)
         guard actualSHA == expectedSHA else {
-            // P1-C②: mark corrupt=true, truncate .part, preserve download_token for same-session retry.
+            // P1-4: First corrupt detection truncates once & sets corrupt=true; keeps download_token.
             state.corrupt = true
             try dlStore.saveState(state)
             try dlStore.truncatePartToZero(for: linkID)
@@ -809,22 +886,29 @@ final class BackupLinkClient: @unchecked Sendable {
         }
         let tokenForConfirm = state.downloadToken
         try dlStore.promotePartToComplete(dir: dlStore.directoryURL(for: linkID), state: &state)
-        // Optional idempotent complete-download confirmation (restore does not depend on it).
         if let tokenForConfirm {
             await sendOptionalCompleteDownload(linkID: linkID, downloadToken: tokenForConfirm)
         }
         return dlStore.completeURL(for: linkID)
     }
 
-    private func claimSession(linkID: String, claimID: String, isCorruptRetry: Bool) async throws -> ClaimSessionResponse {
+    private func claimSession(
+        linkID: String,
+        claimID: String,
+        isCorruptRetry: Bool,
+        dlStore: BackupLinkDownloadStore
+    ) async throws -> ClaimSessionResponse {
         let body = try JSONSerialization.data(withJSONObject: ["claim_id": claimID])
-        var req = URLRequest(url: endpointURL("/\(linkID)/download-session"))
-        req.httpMethod = "POST"
+        var req = makeRequest(url: endpointURL("/\(linkID)/download-session"), method: "POST")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
         let (data, http) = try await performDataRequest(req, context: .claim)
         guard http.statusCode == 200 else {
+            // P1-6: Clean incomplete directory on terminal 404/410 without touching any complete copy.
+            if http.statusCode == 404 || http.statusCode == 410 {
+                dlStore.removeIncompleteDirectory(for: linkID)
+            }
             if isCorruptRetry && (http.statusCode == 403 || http.statusCode == 404 || http.statusCode == 410) {
                 throw BackupLinkError.corruptDownloadUnrecoverable
             }
@@ -846,13 +930,14 @@ final class BackupLinkClient: @unchecked Sendable {
         totalSize: UInt64,
         etag: String,
         reportProgress: Bool,
+        allowReclaim: Bool,
         onPhase: @escaping @Sendable (BackupLinkDownloadPhase) -> Void
     ) async throws -> UInt64 {
+        try Task.checkCancellation()
         guard let token = state.downloadToken else {
             throw state.corrupt ? BackupLinkError.corruptDownloadUnrecoverable : BackupLinkError.linkExpiredOrUsed
         }
-        var req = URLRequest(url: endpointURL("/\(linkID)/payload"))
-        req.httpMethod = "GET"
+        var req = makeRequest(url: endpointURL("/\(linkID)/payload"), method: "GET")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if let endOffset {
             req.setValue("bytes=\(startOffset)-\(endOffset)", forHTTPHeaderField: "Range")
@@ -865,15 +950,19 @@ final class BackupLinkClient: @unchecked Sendable {
         let response: URLResponse
         do {
             (bytesStream, response) = try await session.bytes(for: req, delegate: delegate)
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
+            // P2-4: Check Task.isCancelled first so cancellation never surfaces as downloadInterrupted.
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             if reportProgress {
                 let current = dlStore.fileSize(at: partURL) ?? startOffset
                 throw BackupLinkError.downloadInterrupted(receivedBytes: current, totalBytes: totalSize)
             }
             throw mapTransportError(error, context: .claim)
         }
+
+        if Task.isCancelled { throw CancellationError() }
 
         guard let http = response as? HTTPURLResponse else {
             if reportProgress {
@@ -899,11 +988,21 @@ final class BackupLinkClient: @unchecked Sendable {
                 dlStore.removeIncompleteDirectory(for: linkID)
                 throw BackupLinkError.invalidLink
             }
-            // 403 invalid_download_token -> drop token and attempt re-claim if not corrupt.
+            // P1-6: 403 -> re-claim at most once (no unbounded recursion).
+            guard allowReclaim else {
+                throw BackupLinkError.linkExpiredOrUsed
+            }
             state.downloadToken = nil
-            try? dlStore.saveState(state)
-            let reclaimed = try await claimSession(linkID: linkID, claimID: state.claimID, isCorruptRetry: false)
-            guard Self.isStrongETag(reclaimed.etag) else {
+            try dlStore.saveState(state)
+            let reclaimed = try await claimSession(
+                linkID: linkID,
+                claimID: state.claimID,
+                isCorruptRetry: false,
+                dlStore: dlStore
+            )
+            guard reclaimed.size >= BackupContainer.minContainerBytes,
+                  reclaimed.size <= Self.maxAllowedDownloadBytes,
+                  Self.isStrongETag(reclaimed.etag) else {
                 throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
             }
             let sameVersion = (reclaimed.etag == etag && reclaimed.sha256 == state.sha256 && reclaimed.size == totalSize)
@@ -916,19 +1015,9 @@ final class BackupLinkClient: @unchecked Sendable {
             state.sessionHardExpiresAt = reclaimed.sessionHardExpiresAt
             try dlStore.saveState(state)
             if !sameVersion {
+                // P1-6: Version changed -> truncate and restart size check + early password verification.
                 try dlStore.truncatePartToZero(for: linkID)
-                return try await fetchRangeWithErrorSplit(
-                    linkID: linkID,
-                    state: &state,
-                    partURL: partURL,
-                    dlStore: dlStore,
-                    startOffset: 0,
-                    endOffset: endOffset,
-                    totalSize: reclaimed.size,
-                    etag: reclaimed.etag,
-                    reportProgress: reportProgress,
-                    onPhase: onPhase
-                )
+                throw ReclaimVersionSignal.versionChangedRestartProbe
             }
             return try await fetchRangeWithErrorSplit(
                 linkID: linkID,
@@ -940,49 +1029,84 @@ final class BackupLinkClient: @unchecked Sendable {
                 totalSize: totalSize,
                 etag: etag,
                 reportProgress: reportProgress,
+                allowReclaim: false,
                 onPhase: onPhase
             )
         }
 
-        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+        // P1-5: 408, 429, 5xx are transient -> preserve progress!
+        if http.statusCode == 408 || http.statusCode == 429 || (500...599).contains(http.statusCode) {
             if reportProgress {
                 throw BackupLinkError.downloadInterrupted(receivedBytes: dlStore.fileSize(at: partURL) ?? startOffset, totalBytes: totalSize)
             }
             throw BackupLinkError.serviceUnavailable(category: "http_status_\(http.statusCode)")
         }
 
-        // Strict 206 validation & error split (P1-C①).
-        guard http.statusCode == 206 else {
-            try? dlStore.truncatePartToZero(for: linkID)
+        // P1-5: Non-206 or missing headers are treated as transient (preserve progress, do NOT reset).
+        guard http.statusCode == 206,
+              let respETag = http.value(forHTTPHeaderField: "ETag"),
+              let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+              let parsedRange = Self.parseContentRange(contentRange) else {
+            if reportProgress {
+                throw BackupLinkError.downloadInterrupted(receivedBytes: dlStore.fileSize(at: partURL) ?? startOffset, totalBytes: totalSize)
+            }
             throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
         }
-        guard let respETag = http.value(forHTTPHeaderField: "ETag"),
-              Self.isStrongETag(respETag),
-              respETag == etag else {
-            // Strong ETag changed -> reset offset to 0.
-            try? dlStore.truncatePartToZero(for: linkID)
+
+        // Weak ETag is transient/malformed -> preserve progress.
+        guard Self.isStrongETag(respETag) else {
+            if reportProgress {
+                throw BackupLinkError.downloadInterrupted(receivedBytes: dlStore.fileSize(at: partURL) ?? startOffset, totalBytes: totalSize)
+            }
             throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
         }
-        guard let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-              let parsedRange = Self.parseContentRange(contentRange),
-              parsedRange.total == totalSize,
-              parsedRange.start == startOffset else {
-            // Size mismatch or 206 start != requested offset -> reset offset to 0.
-            try? dlStore.truncatePartToZero(for: linkID)
+
+        // P1-5: Reset offset to 0 ONLY for the 3 contract conditions:
+        // (1) strong ETag changed, (2) size mismatch, (3) 206 start != requested offset.
+        if respETag != etag || parsedRange.total != totalSize || parsedRange.start != startOffset {
+            try dlStore.truncatePartToZero(for: linkID)
+            throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
+        }
+
+        // P1-5: In probe stage, strictly verify Content-Range end <= requested endOffset.
+        if let endOffset, parsedRange.end > endOffset {
             throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
         }
 
         let expectedBytes = parsedRange.end - parsedRange.start + 1
-        let fd = Darwin.open(partURL.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+
+        #if DEBUG
+        if simulateDiskFullForTesting {
+            throw BackupLinkError.diskFull
+        }
+        #endif
+
+        // P2-1: Single fd for fstat length check, lseek verification, write, fchmod, and fsync (no swallowed errors).
+        let fd = Darwin.open(partURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             if errno == ENOSPC { throw BackupLinkError.diskFull }
             throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset, totalBytes: totalSize)
         }
-        defer {
-            _ = fsync(fd)
-            close(fd)
+        var closed = false
+        func closeFD() {
+            if !closed {
+                close(fd)
+                closed = true
+            }
         }
-        _ = fchmod(fd, 0o600)
+        defer { closeFD() }
+
+        guard fchmod(fd, 0o600) == 0 else {
+            throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset, totalBytes: totalSize)
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset, totalBytes: totalSize)
+        }
+        let actualOffset = UInt64(max(st.st_size, 0))
+        guard actualOffset == startOffset else {
+            throw BackupLinkError.downloadInterrupted(receivedBytes: actualOffset, totalBytes: totalSize)
+        }
         guard lseek(fd, off_t(startOffset), SEEK_SET) == off_t(startOffset) else {
             throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset, totalBytes: totalSize)
         }
@@ -1015,28 +1139,38 @@ final class BackupLinkClient: @unchecked Sendable {
         do {
             for try await byte in bytesStream {
                 try Task.checkCancellation()
+                // P1-5: Never write beyond expectedBytes.
+                if written + UInt64(chunkBuf.count) >= expectedBytes {
+                    throw BackupLinkError.serviceUnavailable(category: "protocol_violation")
+                }
                 chunkBuf.append(byte)
                 if chunkBuf.count >= 65_536 {
                     try flushBuffer()
                 }
-                if written + UInt64(chunkBuf.count) > expectedBytes {
-                    break
-                }
             }
             try flushBuffer()
-        } catch is CancellationError {
-            throw CancellationError()
         } catch let err as BackupLinkError {
+            _ = fsync(fd)
             throw err
         } catch {
-            // P1-C①: Mid-206 disconnect / stream drop preserves already-written progress.
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                _ = try? flushBuffer()
+                _ = fsync(fd)
+                throw CancellationError()
+            }
             _ = try? flushBuffer()
-            let current = startOffset + written
-            throw BackupLinkError.downloadInterrupted(receivedBytes: current, totalBytes: totalSize)
+            _ = fsync(fd)
+            throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset + written, totalBytes: totalSize)
+        }
+
+        // P2-1: Propagate fsync error.
+        guard fsync(fd) == 0 else {
+            if errno == ENOSPC { throw BackupLinkError.diskFull }
+            throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset + written, totalBytes: totalSize)
         }
 
         if written < expectedBytes {
-            // Premature stream end preserves progress as downloadInterrupted.
+            if Task.isCancelled { throw CancellationError() }
             throw BackupLinkError.downloadInterrupted(receivedBytes: startOffset + written, totalBytes: totalSize)
         }
 
@@ -1044,8 +1178,7 @@ final class BackupLinkClient: @unchecked Sendable {
     }
 
     private func sendOptionalCompleteDownload(linkID: String, downloadToken: String) async {
-        var req = URLRequest(url: endpointURL("/\(linkID)/complete-download"))
-        req.httpMethod = "POST"
+        var req = makeRequest(url: endpointURL("/\(linkID)/complete-download"), method: "POST")
         req.setValue("Bearer \(downloadToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data("{}".utf8)
@@ -1059,6 +1192,7 @@ final class BackupLinkClient: @unchecked Sendable {
     }
 
     private func performDataRequest(_ request: URLRequest, context: RequestContext) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         let box = DataTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
@@ -1097,8 +1231,8 @@ final class BackupLinkClient: @unchecked Sendable {
         headers: [String: String]?,
         onProgress: @escaping @Sendable (UInt64, UInt64) -> Void
     ) async throws {
-        var req = URLRequest(url: uploadURL)
-        req.httpMethod = "PUT"
+        try Task.checkCancellation()
+        var req = makeRequest(url: uploadURL, method: "PUT")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         if let headers {
             for (k, v) in headers where k.lowercased() != "content-length" {
@@ -1156,13 +1290,7 @@ final class BackupLinkClient: @unchecked Sendable {
             }
             return .uploadInterrupted
         case .completeUpload:
-            if status == 400 || status == 410 || status == 403 {
-                return .uploadInterrupted
-            }
-            if status == 429 || (500...599).contains(status) {
-                return .serviceUnavailable(category: "http_status_\(status)")
-            }
-            return .uploadInterrupted
+            return .activationUnconfirmed
         case .claim:
             if status == 404 { return .invalidLink }
             if status == 409 { return .linkInUse }
@@ -1181,7 +1309,7 @@ final class BackupLinkClient: @unchecked Sendable {
     }
 
     private func mapTransportError(_ error: Error, context: RequestContext) -> Error {
-        if error is CancellationError { return error }
+        if Task.isCancelled || error is CancellationError { return CancellationError() }
         if let urlErr = error as? URLError {
             if urlErr.code == .cancelled { return CancellationError() }
             let cat: String
@@ -1194,13 +1322,13 @@ final class BackupLinkClient: @unchecked Sendable {
                 cat = "unreachable"
             }
             switch context {
-            case .completeUpload: return BackupLinkError.uploadInterrupted
+            case .completeUpload: return BackupLinkError.activationUnconfirmed
             case .revoke: return BackupLinkError.revokeFailed(category: cat)
             default: return BackupLinkError.serviceUnavailable(category: cat)
             }
         }
         switch context {
-        case .completeUpload: return BackupLinkError.uploadInterrupted
+        case .completeUpload: return BackupLinkError.activationUnconfirmed
         case .revoke: return BackupLinkError.revokeFailed(category: "unreachable")
         default: return BackupLinkError.serviceUnavailable(category: "unreachable")
         }
