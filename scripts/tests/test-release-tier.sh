@@ -69,6 +69,30 @@ git commit -qam docs
 check light
 check heavy --tier heavy
 if bash "$ROOT/scripts/release-tier.sh" --tier light; then exit 1; fi
+# The real presentation file can ship alone. A candidate cannot use a policy
+# edit to cover a mixed change, even with a reasoned light override.
+spec=app/Sources/CCHouseKit/UI/Specs/AccountTxnStatus.swift
+mkdir -p "$(dirname "$spec")"
+cp "$ROOT/$spec" "$spec"
+git add "$spec"
+git commit -qm 'transaction status copy'
+check light
+for path in app/Sources/CCHCore/Appearance.swift app/Sources/CCHouseKit/{AccountTxn,VMFactory}.swift \
+  rust/cch-guestd/src/linux/desktop_apps/wire.rs app/Resources/cchouse.entitlements; do
+  mkdir -p "$(dirname "$path")"
+  printf 'fixture\n' >"$path"
+  git add -- "$path"
+  git commit -qm "mix display with $path"
+  check heavy
+  reject_override "$path"
+  printf '%s\n' "$path" >>scripts/release-tier-allowlist.txt
+  git commit -qam "attempt to allow $path"
+  check heavy
+  reject_override "$path"
+  git reset -q --hard HEAD~2
+done
+git reset -q --hard HEAD^
+echo 'PASS isolated transaction copy is light, mixed core changes stay heavy even with policy edits'
 echo mixed >mixed.swift
 git commit -qam mixed
 check heavy
