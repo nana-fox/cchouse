@@ -34,11 +34,13 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     struct IndexItem: Equatable {
+        enum Block { case updateRequired, unsupported }
+
         let id: String
         let name: String
         let version: String
         let description: String?
-        let installable: Bool
+        var block: Block? = nil
     }
 
     struct InstalledItem: Equatable {
@@ -63,6 +65,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         case updating(String)
         /// 安装 disabled, help 「需要更新 cchouse」.
         case updateRequired
+        case unsupported
     }
 
     struct Row: Encodable, Equatable {
@@ -94,7 +97,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             case .resumeRemoval: return "继续移除"
             case .update: return "更新"
             case .updating(let progress): return "正在更新 \(progress)"
-            case .updateRequired: return "安装"
+            case .updateRequired, .unsupported: return "安装"
             }
         }
 
@@ -112,7 +115,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 
     /// Application rows represent listed apps and local records, including cached apps during an index failure.
     func showsApplications(installing: Bool = false, notice: String? = nil) -> Bool {
-        libraryUnreadable || !rows.isEmpty || installing || notice != nil
+        statusIsError || !rows.isEmpty || installing || notice != nil
     }
 
     /// `library == nil` means 扩展库无法读取. `installing` maps an id to its progress text.
@@ -155,8 +158,13 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
                     rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
                                     badge: nil, action: .installing(progress)))
                 } else {
-                    rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
-                                    badge: nil, action: entry.installable ? .install : .updateRequired))
+                    let action: Action = switch entry.block {
+                    case nil: .install
+                    case .updateRequired: .updateRequired
+                    case .unsupported: .unsupported
+                    }
+                    let subtitle = action == .unsupported ? DesktopAppUX.unsupported : detail(entry.version, entry.description)
+                    rows.append(Row(id: entry.id, name: entry.name, detail: subtitle, badge: nil, action: action))
                 }
             }
         }
@@ -310,7 +318,7 @@ struct PluginRowSpec: Encodable, Equatable {
         case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)
         case .settingsUnreadable: return row(2, "扩展设置无法读取", red: true, on: false, enabled: false)
         case .notAllowed:
-            return f.hostDirect ? row(4, "本机网络不可用", on: false, enabled: false)
+            return f.hostDirect ? row(4, "此服务需要独立代理", on: false, enabled: false)
                 : row(3, "绑定代理后可用", on: false, enabled: false)
         default: break
         }
@@ -321,10 +329,10 @@ struct PluginRowSpec: Encodable, Equatable {
         switch f.phase {
         case .stopped: return row(7, "未启动", on: false, enabled: true)
         case .waitingVM: return row(8, "开机后启动", on: true, enabled: true)
-        case .restartRequired: return row(10, "重启后可用", on: true, enabled: true)
+        case .restartRequired: return row(10, "重启此账号后可用", on: true, enabled: true)
         case .storeUnavailable: return row(11, "扩展存储异常", red: true, on: true, enabled: true)
         case .unsupported:
-            return row(13, "此账号环境暂不支持", help: "重启或重置账号环境后再试", on: true, enabled: false)
+            return row(13, DesktopAppUX.legacy, help: "在「偏好设置」中检查运行环境更新。", on: true, enabled: false)
         case .paused: return row(14, AccountPhase.pausedDisconnected.label, on: true, enabled: true)
         case .portInUse: return row(16, "端口被占用", red: true, on: true, enabled: true)
         case .failed: return row(17, "启动失败", red: true, help: failureHelp(f.failureCode), on: true, enabled: true)
@@ -346,17 +354,16 @@ struct PluginRowSpec: Encodable, Equatable {
         switch restoration {
         case .success(nil): return nil
         case .success(let restored?): return restored.keptKeys.isEmpty ? "已断开接入，原设置已恢复" : "已断开接入，保留手动修改"
-        case .failure: return "已停止扩展，原设置待恢复"
+        case .failure: return "已停止扩展，原设置待恢复。请运行 cch plugin unuse"
         }
     }
 
-    /// 启动失败's hover: a readable cause, the guest's code otherwise.
+    /// 启动失败's hover: only display recognized reasons.
     static func failureHelp(_ code: String?) -> String {
         switch code {
-        case nil: return "启动失败，可关闭后重新打开"
         case "artifact_mismatch"?: return "扩展文件校验失败"
         case "stop_timeout"?: return "扩展未能按时停止"
-        case let code?: return "启动失败（\(code)）"
+        default: return "服务启动失败，请关闭后再打开"
         }
     }
 }

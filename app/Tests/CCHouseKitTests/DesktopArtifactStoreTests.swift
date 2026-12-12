@@ -178,6 +178,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
 
         let model = try AppModel(paths: store.paths, secrets: MemorySecretStore())
         defer { model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
         let applications = model.extensionsCatalog.applications
         let row = try XCTUnwrap(applications.visibleSpec?.rows.first)
         XCTAssertEqual(row.actionTitle, "继续移除")
@@ -353,7 +354,10 @@ final class DesktopArtifactStoreTests: XCTestCase {
                 XCTFail("Unexpected retry")
             } catch {
                 if cancel { XCTAssertTrue(error is CancellationError) }
-                else { XCTAssertEqual(error as? DesktopAppError, .expired) }
+                else {
+                    XCTAssertNil(error as? DesktopAppError, "A download timeout must not trigger a catalog refresh")
+                    XCTAssertEqual(DesktopAppUX.actionError(error), "下载超时，请重试")
+                }
             }
             XCTAssertLessThan(start.duration(to: .now), .seconds(3))
             XCTAssertEqual(calls.withLock { $0 }, 1)
@@ -361,6 +365,8 @@ final class DesktopArtifactStoreTests: XCTestCase {
     }
 
     func testDesktopDownloadErrorsAreDistinct() {
+        XCTAssertEqual(DesktopAppUX.listingError(DesktopAppError.expired), "应用列表已过期")
+        XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.expired), "应用列表已过期")
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
             XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "网络传输失败，请检查网络后重试")
         }
@@ -378,21 +384,41 @@ final class DesktopArtifactStoreTests: XCTestCase {
 
     @MainActor
     func testExtensionsListingRejectsVariantWithoutMatchingLocalDisk() throws {
-        XCTAssertFalse(try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: false).installable)
+        let item = try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: false)
+        let row = try XCTUnwrap(DesktopExtensionsCatalog.spec(listing: .loaded([item]), library: []).rows.first)
+        XCTAssertFalse(row.actionEnabled)
+        XCTAssertNotEqual(row.action, .updateRequired)
+        XCTAssertTrue(row.detail.contains("当前版本或运行环境不支持此应用"))
+    }
+
+    @MainActor
+    func testOldHostRequiresUpdateEvenWithMatchingDisk() throws {
+        let item = try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false, hostVersion: "0.1.20")
+        XCTAssertEqual(DesktopExtensionsCatalog.spec(listing: .loaded([item]), library: []).rows.first?.action, .updateRequired)
+    }
+
+    func testAlreadyElapsedTransferDeadlineIsNotIndexExpiry() async throws {
+        do {
+            _ = try await PluginHTTPS().desktop(url: URL(string: Self.url)!, limit: 1, deadline: .now)
+            XCTFail("Deadline already elapsed")
+        } catch {
+            XCTAssertEqual(DesktopAppUX.actionError(error), "下载超时，请重试")
+        }
     }
 
     @MainActor
     func testExtensionsListingAcceptsVariantMatchingLocalBase() throws {
-        XCTAssertTrue(try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false).installable)
+        XCTAssertNil(try extensionsListing(variantMatchesBase: true, variantMatchesOtherAccount: false).block)
     }
 
     @MainActor
     func testExtensionsListingAcceptsVariantMatchingNonSelectedAccount() throws {
-        XCTAssertTrue(try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: true).installable)
+        XCTAssertNil(try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: true).block)
     }
 
     @MainActor
-    private func extensionsListing(variantMatchesBase: Bool, variantMatchesOtherAccount: Bool) throws -> ExtensionsSheetSpec.IndexItem {
+    private func extensionsListing(variantMatchesBase: Bool, variantMatchesOtherAccount: Bool,
+                                   hostVersion: String = "0.1.24") throws -> ExtensionsSheetSpec.IndexItem {
         let root = URL(fileURLWithPath: "/tmp/cch-catalog-\(UUID().uuidString.prefix(8))")
         roots.append(root)
         let paths = CCHPaths(root: root)
@@ -423,7 +449,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
 
         let index = try DesktopAppIndex.verify(signed(serial: 1, apps: true), keys: [signer.publicKey], now: Self.now)
         let catalog = model.extensionsCatalog.applications
-        catalog.apply(index: index, hostVersion: "0.1.24")
+        catalog.apply(index: index, hostVersion: hostVersion)
         guard case .loaded(let items) = catalog.listing else {
             XCTFail("Expected a loaded desktop extensions listing")
             throw DesktopAppError.unavailable

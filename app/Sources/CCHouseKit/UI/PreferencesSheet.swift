@@ -71,7 +71,7 @@ struct PreferencesSheet: View {
         case .checking: return "正在检查…"
         case .upToDate: return "\(current) · 已是最新"
         case .rateLimited(_, let seconds):
-            guard let seconds, seconds > 0 else { return "检查次数用完" }
+            guard let seconds, seconds > 0 else { return "暂时无法检查更新，请稍后重试" }
             let wait = seconds < 60 ? "\(seconds) 秒" : "\((seconds - 1) / 60 + 1) 分钟"
             return "检查受限，请约 \(wait)后再试"
         case .failed(let msg): return msg
@@ -287,13 +287,27 @@ struct AppearancePreferenceRows: View {
         }
         if model.global.terminalTheme == .custom {
             CCGroupDivider()
-            CCSettingsRow(title: "自定义配色") {
-                HStack(spacing: 14) {
+            let colors = model.global.terminalCustomColors ?? .initial
+            CCSettingsRow(title: "自定义配色", subtitle: Self.contrastHint(colors)) {
+                HStack(spacing: 10) {
+                    Text("Aa")
+                        .font(.cc(.body, design: .monospaced))
+                        .foregroundStyle(colors.foreground.color)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(colors.background.color, in: RoundedRectangle(cornerRadius: Radius.inline))
+                        .accessibilityLabel("终端配色预览")
                     colorWell("背景", \.background)
                     colorWell("文字", \.foreground)
+                    Button("恢复默认") { model.setTerminalCustomColors(.initial) }
+                        .buttonStyle(.ccLinkQuiet)
+                        .disabled(colors == .initial)
                 }
             }
         }
+    }
+
+    static func contrastHint(_ colors: TerminalCustomColors) -> String? {
+        colors.foreground.contrast(with: colors.background) < 4.5 ? "对比度偏低" : nil
     }
 
     private func colorWell(_ title: String, _ key: WritableKeyPath<TerminalCustomColors, RGB>) -> some View {

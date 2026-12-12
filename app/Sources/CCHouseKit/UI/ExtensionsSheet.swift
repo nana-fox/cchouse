@@ -67,7 +67,7 @@ final class ExtensionsCatalog: ObservableObject {
                 let appVersion = Self.appVersion
                 self.listing = .loaded(index.plugins.map {
                     .init(id: $0.id, name: $0.name, version: $0.version, description: $0.description,
-                          installable: $0.isInstallable(appVersion: appVersion))
+                          block: $0.isInstallable(appVersion: appVersion) ? nil : .updateRequired)
                 })
             case .failure(let error):
                 let reason = ExtensionsSheetSpec.failureReason(error)
@@ -410,6 +410,8 @@ private struct ExtensionsSheetRow: View {
                 if let title = row.secondaryActionTitle { Button(title, action: remove).buttonStyle(.ccLinkQuiet) }
                 Button(row.actionTitle, action: update).buttonStyle(.cc)
             }
+        case .unsupported:
+            Button(row.actionTitle, action: install).buttonStyle(.cc).disabled(true).help(row.detail)
         case .updateRequired:
             HStack(spacing: 8) {
                 Text(ExtensionsSheetSpec.updateRequired).font(.cc(.caption)).foregroundStyle(Palette.ink3).fixedSize()

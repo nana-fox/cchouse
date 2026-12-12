@@ -47,6 +47,8 @@ struct DesktopArtifactStore: Sendable {
         }
     }
 
+    struct DownloadTimeout: Error {}
+
     struct InsufficientSpace: Error, Equatable {
         enum Volume: Equatable { case cache, account, guest(inodes: UInt64) }
         let requiredBytes: UInt64
@@ -103,7 +105,7 @@ struct DesktopArtifactStore: Sendable {
         let data = try await https.desktop(url: DesktopAppIndex.officialURL, limit: DesktopAppIndex.maxBytes,
                                            deadline: deadline)
         try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+        guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
         return try accept(data)
     }
 
@@ -376,7 +378,7 @@ struct DesktopArtifactStore: Sendable {
         try Task.checkCancellation()
 
         try locked { apps in
-            guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
             var library = try requireCurrent(selection, in: apps)
             guard let currentPart = try apps.openDirectory("part", mode: 0o700), part.matches(currentPart)
             else { throw DesktopAppError.unavailable }
@@ -421,8 +423,8 @@ struct DesktopArtifactStore: Sendable {
                   fsync(installed.fd) == 0,
                   fsync(root.fd) == 0, fsync(part.fd) == 0 else { throw DesktopAppError.unavailable }
             _ = try bundle(digest, in: apps, matching: selection)
-            guard ContinuousClock.now < deadline,
-                  DesktopAppRules.date(selection.authorization.expiresAt).map({ now() < $0 }) == true
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
+            guard DesktopAppRules.date(selection.authorization.expiresAt).map({ now() < $0 }) == true
             else { throw DesktopAppError.expired }
             var entry = library.entries.first ?? .init(app: selection.app)
             entry.name = selection.app.name
@@ -472,7 +474,7 @@ struct DesktopArtifactStore: Sendable {
         var attempt = 1
         while true {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
             let staged = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
             let offset = staged > 0 && staged < size ? Int(staged) : 0
             var info = PluginHTTPS.Diagnostics()
@@ -495,7 +497,7 @@ struct DesktopArtifactStore: Sendable {
                                                    deadline: deadline) { info = $0 }
                 }
                 try Task.checkCancellation()
-                guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+                guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
                 info.reason = "verification"
                 return try verify(data, &actualDigest)
             } catch {
@@ -517,7 +519,7 @@ struct DesktopArtifactStore: Sendable {
                     "error=\(Self.errorCode(error)) retry=\(retry)")
                 if invalidResponse || invalidArtifact { try file?.truncate(atOffset: 0) }
                 try Task.checkCancellation()
-                guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+                guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
                 guard let retryAt else { throw error }
                 try await Task.sleep(until: min(deadline, retryAt), clock: .continuous)
                 attempt += 1
@@ -544,7 +546,7 @@ struct DesktopArtifactStore: Sendable {
         var bytes: UInt64 = 0
         while let piece = try file.read(upToCount: 1024 * 1024), !piece.isEmpty {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+            guard ContinuousClock.now < deadline else { throw DownloadTimeout() }
             bytes += UInt64(piece.count)
             guard bytes <= size else { return false }
             hash.update(data: piece)

@@ -6,7 +6,17 @@ struct DesktopOpenPrompt {
     let name: String
     let selection: DesktopArtifactStore.Selection
     let kind: DesktopAppRowSpec.Open
+    let currentVersion: String?
     let allowCurrent: Bool
+
+    @MainActor var message: String {
+        guard kind == .chooseUpdate, let currentVersion else { return DesktopAppUX.permissionNote }
+        return Self.updateMessage(account: runtime.config.displayName, current: currentVersion, target: selection.app.version)
+    }
+
+    static func updateMessage(account: String, current: String, target: String) -> String {
+        "仅更新账号「\(account)」中的应用。\n\(current) → \(target)"
+    }
 
     var title: String {
         kind == .firstInstall ? "打开「\(name)」？" : "更新「\(name)」？"

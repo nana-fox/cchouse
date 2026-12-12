@@ -15,6 +15,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         defer { b.close() }
         let paths = a.runtime.paths
         let catalog = a.runtime.store.desktopCatalog
+        await catalog.startupSweep?.value
         let digest = try XCTUnwrap(a.record().apps.first?.digest)
         let bundle = ["app_version": "1.0", "base_disk_id": digest, "manifest_sha256": digest]
         let entry: [String: Any] = ["id": DesktopGuest.appID, "name": DesktopAppUX.name,
@@ -50,6 +51,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
 
         let model = try AppModel(paths: paths, secrets: MemorySecretStore())
         defer { model.shutdownControl() }
+        await model.store.desktopCatalog.startupSweep?.value
         let applications = model.extensionsCatalog.applications
         let row = try XCTUnwrap(applications.visibleSpec?.rows.first)
         XCTAssertEqual(row.actionTitle, "继续移除")
