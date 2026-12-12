@@ -391,16 +391,22 @@ final class GuestChannel {
         }
     }
 
+    /// onReply runs after validation, before handle processes the next line from the same read.
     func desktop(_ request: DesktopGuest.Request, timeout: TimeInterval = 10,
-                 admit: (@Sendable () -> Bool)? = nil) async throws -> DesktopGuest.Reply {
+                 admit: (@Sendable () -> Bool)? = nil,
+                 onReply: (@MainActor (DesktopGuest.Reply) throws -> Void)? = nil) async throws -> DesktopGuest.Reply {
         let delivery = DesktopDelivery()
-        let body: Body = try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             send(.desktop(request), timeout: timeout, admit: {
                 admit?() != false && delivery.commit()
             }) { result in
                 switch result {
                 case .success(let body):
-                    continuation.resume(returning: body)
+                    continuation.resume(with: Result {
+                        let reply = try request.reply(body)
+                        try onReply?(reply)
+                        return reply
+                    })
                 case .failure(let code as DesktopGuest.Code):
                     continuation.resume(throwing: DesktopRequestFailure.rejected(code))
                 case .failure(let error):
@@ -412,6 +418,5 @@ final class GuestChannel {
                 }
             }
         }
-        return try request.reply(body)
     }
 }

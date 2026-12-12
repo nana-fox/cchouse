@@ -58,7 +58,7 @@ final class AccountDesktopApps {
     private let helloGate = Gate()
     private var pendingHello: DesktopGuest.Context?
     private var needsRedial = false
-    private var attempts = 0
+    private(set) var attempts = 0
     private var deferredReconcile = false
     private(set) var handshakeFailed = false {
         didSet { if oldValue != handshakeFailed { runtime?.objectWillChange.send() } }
@@ -222,13 +222,26 @@ final class AccountDesktopApps {
         let channel = runtime.guest
         let ticket = helloGate.ticket()
         func current() -> Bool {
-            !Task.isCancelled && binding?.vm == vm && runtime.readyVM == vm && runtime.allowsDesktopControl &&
+            helloTask?.isCancelled == false && binding?.vm == vm && runtime.readyVM == vm && runtime.allowsDesktopControl &&
                 channel.isConnected && connection == epoch && self.peer?.boot == peer.boot
+        }
+        func backOff() async {
+            if attempts < 3 {
+                try? await Task.sleep(for: attempts == 1 ? .milliseconds(500) : .seconds(2))
+            }
         }
         while current(), attempts < 3 {
             if needsRedial {
-                guard runtime.canRedialDesktop, backupLeaseID == nil, packageLease == nil,
-                      channel.reconnect(ifAdmitted: runtime.plugins.proxy.withdrawGuestsIfIdle) else { break }
+                guard runtime.allowsDesktopRedial, backupLeaseID == nil, packageLease == nil else { break }
+                let proxy = runtime.plugins.proxy
+                if channel.hasPendingRequests {
+                    // Spend an existing attempt waiting for unrelated RPCs to finish.
+                    guard !proxy.hasAdmittedClients else { break }
+                    attempts += 1
+                    await backOff()
+                    continue
+                }
+                guard channel.reconnect(ifAdmitted: proxy.withdrawGuestsIfIdle) else { break }
                 return
             }
             attempts += 1
@@ -244,18 +257,21 @@ final class AccountDesktopApps {
                     sessionEvents = Set(accepted)
                 }
                 guard let pendingHello else { return }
-                let reply = try await channel.desktop(.command(pendingHello, .status()), timeout: 3, admit: ticket)
-                guard current() else { return }
-                guard case .status(let snapshot) = reply.payload, snapshot.state.policy <= policy,
-                      !stopsOtherInstance(snapshot.state) else {
-                    throw DesktopGuest.Code.staleGeneration
+                // Commit the validated snapshot in wire order. A state event on the next
+                // line can already describe a different session before this task resumes.
+                _ = try await channel.desktop(.command(pendingHello, .status()), timeout: 3, admit: ticket) { [self] reply in
+                    guard current(), ticket() else { return }
+                    guard case .status(let snapshot) = reply.payload, snapshot.state.policy <= policy,
+                          !stopsOtherInstance(snapshot.state) else {
+                        throw DesktopGuest.Code.staleGeneration
+                    }
+                    self.pendingHello = nil
+                    context = reply.context
+                    attempts = 0
+                    apply(snapshot)
+                    catalogChanged()
+                    reconcileAfterReconnect()
                 }
-                self.pendingHello = nil
-                context = reply.context
-                attempts = 0
-                apply(snapshot)
-                catalogChanged()
-                reconcileAfterReconnect()
                 return
             } catch {
                 guard current() else { return }
@@ -264,10 +280,7 @@ final class AccountDesktopApps {
                 let failure = error as? GuestChannel.DesktopRequestFailure
                 needsRedial = pendingHello == nil ? failure != .notSent :
                     failure == .rejected(.staleGeneration) || error as? DesktopGuest.Code == .staleGeneration
-                if attempts < 3 {
-                    do { try await Task.sleep(for: attempts == 1 ? .milliseconds(500) : .seconds(2)) }
-                    catch { return }
-                }
+                await backOff()
             }
         }
         if current() { handshakeFailed = true }

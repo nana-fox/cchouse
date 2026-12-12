@@ -157,14 +157,21 @@ final class PluginLoopbackProxy: @unchecked Sendable {
         }
     }
 
+    private var hasAdmittedClientsLocked: Bool {
+        listeners.values.contains { listener in
+            listener.sessions.values.contains { $0.ticket != nil }
+        }
+    }
+
+    /// A busy proxy vetoes even a delayed retry. Only withdrawGuestsIfIdle can authorize it.
+    var hasAdmittedClients: Bool { lock.withLock { hasAdmittedClientsLocked } }
+
     /// An optional control redial must not cut a live request, including its dial
     /// or SSE response. Withdraw admission under the same lock as accept. The next
     /// plugin sync will publish fresh routes through setGuests as on any disconnect.
     func withdrawGuestsIfIdle() -> Bool {
         lock.withLock {
-            guard !listeners.values.contains(where: { listener in
-                listener.sessions.values.contains { $0.ticket != nil }
-            }) else { return false }
+            guard !hasAdmittedClientsLocked else { return false }
             for listener in listeners.values { listener.guest = nil }
             guests.removeAll()
             return true

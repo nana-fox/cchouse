@@ -355,10 +355,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var allowsDesktopControl: Bool { vmState == .running && !admissionClosed }
 
-    var canRedialDesktop: Bool {
+    /// The handshake must also check channel and proxy idleness immediately before redial.
+    var allowsDesktopRedial: Bool {
         allowsDesktopControl && lifecycleRefusal == nil && operation == nil && pluginEdit == nil &&
-            (shareFence.peer == nil || shareFence.settledRevision == shareFence.revision) &&
-            !guest.hasPendingRequests
+            (shareFence.peer == nil || shareFence.settledRevision == shareFence.revision)
     }
 
     var desktopNetworkReady: Bool {

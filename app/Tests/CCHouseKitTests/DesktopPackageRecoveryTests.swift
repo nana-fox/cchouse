@@ -116,6 +116,9 @@ final class DesktopPackageRecoveryTests: XCTestCase {
             "guestd_boot_id": .string(fixture.boot), "capabilities": .array([.string(DesktopGuest.controlCapability)])
         ])
         let lost = try await fixture.guest.request("desktop_hello")
+        let requested = try XCTUnwrap(lost["events"]?.strings)
+        XCTAssertTrue(requested.contains(DesktopGuest.EventName.state.rawValue))
+        XCTAssertFalse(requested.contains(DesktopGuest.EventName.oauth.rawValue))
         XCTAssertFalse(runtime.awaitingGuestStartup)
         XCTAssertFalse(runtime.desktopApps.presentation.hasControl)
         try await eventually(timeout: .seconds(5)) { !fixture.channel.isConnected }
@@ -137,6 +140,110 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertEqual(query["client_session_id"], fresh["client_session_id"])
         try await next.guest.reply(query, next.guest.snapshot())
         try await eventually { runtime.desktopApps.presentation.hasControl }
+    }
+
+    func testLostHelloRetriesAfterShortControlRequest() async throws {
+        try await checkPendingRequest(outlastsBudget: false)
+    }
+
+    func testLostHelloLeavesLongControlRequestIntactUntilManualRetry() async throws {
+        try await checkPendingRequest(outlastsBudget: true)
+    }
+
+    private func checkPendingRequest(outlastsBudget: Bool) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let apps = f.runtime.desktopApps
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let lost = try await f.guest.request("desktop_hello")
+        var replies = 0
+        f.channel.send(.claudeStatus, timeout: 30) { result in
+            if case .failure(let error) = result { XCTFail("Interrupted unrelated request: \(error)") }
+            replies += 1
+        }
+        let other = try await f.guest.request("claude_status")
+        // Wait for the first redial decision, not just the hello timeout.
+        try await eventually(timeout: .seconds(5)) { apps.attempts == 2 || apps.handshakeFailed }
+        XCTAssertFalse(apps.handshakeFailed)
+        XCTAssertEqual(apps.attempts, 2)
+        XCTAssertFalse(apps.hasControl)
+        if outlastsBudget {
+            try await eventually(timeout: .seconds(3)) { apps.handshakeFailed }
+            XCTAssertEqual(apps.attempts, 3)
+        }
+        XCTAssertTrue(f.channel.isConnected)
+        XCTAssertTrue(f.channel.hasPendingRequests)
+        XCTAssertEqual(replies, 0)
+        let id = try XCTUnwrap(other["id"]?.string)
+        f.channel.handle(try JSONSerialization.data(withJSONObject: ["id": id, "ok": true]))
+        XCTAssertEqual(replies, 1)
+        XCTAssertFalse(f.channel.hasPendingRequests)
+        if outlastsBudget {
+            XCTAssertTrue(apps.handshakeFailed)
+            apps.retryHandshake()
+        }
+        try await eventually(timeout: .seconds(3)) { !f.channel.isConnected || apps.handshakeFailed }
+        XCTAssertFalse(apps.handshakeFailed)
+        guard !f.channel.isConnected else { return XCTFail("Expected a redial") }
+        let extra = try await f.guest.drain()
+        XCTAssertTrue(extra.isEmpty)
+        let next = try Link(channel: f.channel, boot: f.boot)
+        defer { next.close() }
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let fresh = try await next.guest.request("desktop_hello")
+        XCTAssertNotEqual(fresh["client_session_id"], lost["client_session_id"])
+        try await next.guest.reply(fresh, ["events": []])
+        let status = try await next.guest.request("desktop_status")
+        XCTAssertFalse(apps.hasControl)
+        try await next.guest.reply(status, next.guest.snapshot())
+        try await eventually { apps.hasControl }
+        XCTAssertEqual(replies, 1)
+    }
+
+    func testFirstStatusBatchAdvancesToReadySession() async throws {
+        try await checkStatusBatch(generation: 0, session: "starting")
+        try await checkStatusBatch(generation: 1, session: "keyring_unavailable")
+    }
+
+    private func checkStatusBatch(generation: Int, session: String) async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.ping(capabilities: [DesktopGuest.controlCapability], build: nil)
+        let hello = try await f.guest.request("desktop_hello")
+        try await f.guest.reply(hello, ["events": ["desktop_state"], "session_generation": generation])
+        let status = try await f.guest.request("desktop_status")
+        var snapshot = f.guest.snapshot()
+        snapshot["device"] = "ready"
+        snapshot["resource"] = "ready"
+        snapshot["session"] = session
+        snapshot["guestd_boot_id"] = f.boot
+        snapshot["client_session_id"] = try XCTUnwrap(status["client_session_id"]?.string)
+        snapshot["session_generation"] = generation
+        var event = snapshot
+        event.removeValue(forKey: "focus")
+        event["event"] = "desktop_state"
+        event["session_generation"] = 1
+        event["session"] = "ready"
+        snapshot["id"] = try XCTUnwrap(status["id"]?.string)
+        snapshot["ok"] = true
+        XCTAssertFalse(f.runtime.desktopApps.hasControl)
+        XCTAssertNil(f.runtime.desktopAppProjection.guest)
+
+        // A single read dispatches both lines before the awaiting task can resume.
+        var splitter = LineSplitter()
+        var data = Data()
+        for frame in [snapshot, event] {
+            data.append(try JSONSerialization.data(withJSONObject: frame))
+            data.append(10)
+        }
+        for line in splitter.feed(data) { f.channel.handle(line) }
+        XCTAssertTrue(f.runtime.desktopApps.hasControl)
+        XCTAssertEqual(f.runtime.desktopAppProjection.guest?.session, .ready)
+        guard f.runtime.desktopAppProjection.guest?.session == .ready else { return }
+        _ = try await f.guest.request("ping")
+        let policy = try await f.guest.request("desktop_policy")
+        XCTAssertEqual(policy["session_generation"]?.uint64, 1)
+        XCTAssertEqual(f.runtime.desktopAppProjection.guest?.session, .ready)
     }
 
     func testUnsentHelloRetriesOnOriginalTransport() async throws {
@@ -199,7 +306,7 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertEqual(rt.operation, permit)
         rt.finishOperation(permit)
         rt.shareFence.connected(.init(["guestd_boot_id": .string(f.boot), "capabilities": .array([.string("share_fence")])]))
-        XCTAssertFalse(rt.canRedialDesktop)
+        XCTAssertFalse(rt.allowsDesktopRedial)
         rt.desktopApps.retryHandshake()
         try await eventually { rt.desktopApps.handshakeFailed }
         XCTAssertTrue(f.channel.isConnected)
@@ -288,7 +395,9 @@ final class DesktopPackageRecoveryTests: XCTestCase {
         XCTAssertFalse(apps.presentation.hasControl)
         let second = try await guest.request("desktop_status", timeout: .seconds(5))
         XCTAssertEqual(second["client_session_id"], first["client_session_id"])
+        try await guest.reply(first, guest.snapshot(installed: true, window: DesktopGuest.newID()))
         XCTAssertFalse(apps.presentation.hasControl)
+        XCTAssertNil(fixture.runtime.desktopAppProjection.guest)
         try await guest.reply(second, guest.snapshot().merging(["session_generation": 2]) { _, v in v })
         try await eventually { apps.presentation.hasControl }
         XCTAssertNotNil(fixture.runtime.desktopAppProjection.guest)
