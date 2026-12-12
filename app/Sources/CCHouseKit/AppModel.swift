@@ -171,9 +171,14 @@ final class AppModel: ObservableObject {
     private var lastWorkspaceTabs = Tab.standard
     private var toastTimer: Timer?
     private var clipboardTimer: Timer?
-    private var clipboard = ClipboardBridge()
-    /// Completions waiting on a `clipboard_set` guestd has not answered yet, per account and pasteboard changeCount.
-    private var hostPushWaiters: [AccountID: [Int: [() -> Void]]] = [:]
+    private final class ClipboardSession {
+        let vm: UUID?
+        var clipboard = ClipboardBridge()
+        var waiters: [Int: [() -> Void]] = [:]
+
+        init(vm: UUID?) { self.vm = vm }
+    }
+    private var clipboardSessions: [AccountID: ClipboardSession] = [:]
     private var oauthTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     /// Fires whenever any runtime changes (menu bar extra, sidebar dots).
@@ -449,6 +454,9 @@ final class AppModel: ObservableObject {
         rt.setColorScheme(guestColorScheme)
         rt.preparationBlocksStart = { [weak self] in self?.baseSetup?.isWorking == true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
+        rt.onBindingRetryConfigChanged = { [weak self] in
+            self?.showToast("账号设置已变化，请重新绑定代理，或将此账号关机后再启动。", duration: 6)
+        }
         rt.desktopApps.onOAuth = { [weak self, weak rt] stage in
             guard let self, let rt, self.selected === rt, self.visibleTabs.contains(.application),
                   self.sheet == nil, self.dialog == nil, self.oauthPending != rt.id,
@@ -1211,6 +1219,8 @@ final class AppModel: ObservableObject {
             rt.finishOperation(owner)
             self.runtimes.removeAll { $0.id == rt.id }
             self.bag[rt.id] = nil
+            self.clipboardSessions[rt.id] = nil
+            self.clipboardPaused.remove(rt.id)
             self.gatewayRestartRequired.remove(rt.id)
             self.desktopActions[ObjectIdentifier(rt)] = nil
             self.desktopCapacity[ObjectIdentifier(rt)] = nil
@@ -1425,6 +1435,15 @@ final class AppModel: ObservableObject {
 
     // MARK: clipboard bridge (vsock only, foreground account only)
 
+    /// A programmatic focus suspends the account across boots. Deliveries belong to one VM.
+    private func clipboardSession(for rt: AccountRuntime) -> ClipboardSession {
+        if let session = clipboardSessions[rt.id], session.vm == rt.readyVM { return session }
+        let session = ClipboardSession(vm: rt.readyVM)
+        if clipboardPaused.contains(rt.id) { session.clipboard.programmaticFocus(rt.id) }
+        clipboardSessions[rt.id] = session
+        return session
+    }
+
     private func context(for rt: AccountRuntime) -> ClipboardPolicy.Context {
         ClipboardPolicy.Context(syncEnabled: rt.clipboardSyncEnabled,
                                 appActive: NSApp.isActive,
@@ -1452,14 +1471,15 @@ final class AppModel: ObservableObject {
 
     func sendHostClipboard(to rt: AccountRuntime, context: ClipboardPolicy.Context, pasteboard: NSPasteboard,
                            completion: (() -> Void)?) {
+        let session = clipboardSession(for: rt)
         let changeCount = pasteboard.changeCount
         let readText = { self.hostClipboardText(from: pasteboard, changeCount: changeCount) }
-        switch clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
-                                  changeCount: changeCount, text: readText) {
+        switch session.clipboard.hostPush(for: rt.id, context: context, guestConnected: rt.guest.isConnected,
+                                          changeCount: changeCount, text: readText) {
         case .none:
             // This pasteboard state is already on its way (focus push, timer tick): a ⌘V must not overtake it.
-            if let completion, hostPushWaiters[rt.id]?[changeCount] != nil {
-                hostPushWaiters[rt.id]?[changeCount]?.append(completion)
+            if let completion, session.waiters[changeCount] != nil {
+                session.waiters[changeCount]?.append(completion)
             } else {
                 completion?()
             }
@@ -1467,13 +1487,11 @@ final class AppModel: ObservableObject {
             showToast("剪贴板内容编码后超过 1 MiB，未同步到账号环境"); completion?()
         case .send(let req):
             let id = rt.id
-            hostPushWaiters[id, default: [:]][changeCount, default: []] += completion.map { [$0] } ?? []
-            rt.guest.send(req, timeout: 2) { [weak self] result in
-                guard let self else { completion?(); return }
-                if case .failure = result { self.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
-                let waiters = self.hostPushWaiters[id]?.removeValue(forKey: changeCount) ?? []
-                if self.hostPushWaiters[id]?.isEmpty == true { self.hostPushWaiters.removeValue(forKey: id) }
-                waiters.forEach { $0() }
+            session.waiters[changeCount] = completion.map { [$0] } ?? []
+            // Capture this delivery's session. A later VM may already be waiting on the same changeCount.
+            rt.guest.send(req, timeout: 2) { result in
+                if case .failure = result { session.clipboard.hostPushFailed(for: id, changeCount: changeCount) }
+                session.waiters.removeValue(forKey: changeCount)?.forEach { $0() }
             }
         }
     }
@@ -1498,13 +1516,13 @@ final class AppModel: ObservableObject {
 
     /// A real user click / key in `rt`'s browser view (GuestDisplayView), or a user tab choice.
     func noteUserGesture(_ rt: AccountRuntime) {
-        clipboard.userGesture(rt.id)
+        clipboardSession(for: rt).clipboard.userGesture(rt.id)
         if clipboardPaused.contains(rt.id) { clipboardPaused.remove(rt.id) }
     }
 
     /// The app focused `rt`'s browser on its own: suspend host→guest clipboard until the user acts.
     private func programmaticFocus(_ rt: AccountRuntime) {
-        clipboard.programmaticFocus(rt.id)
+        clipboardSession(for: rt).clipboard.programmaticFocus(rt.id)
         clipboardPaused.insert(rt.id)
     }
 
@@ -1520,7 +1538,7 @@ final class AppModel: ObservableObject {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
-            clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
+            clipboardSession(for: rt).clipboard.guestWrote(rt.id, changeCount: pb.changeCount) // don't echo it back
         case .oauthURL:
             // cch-guestd already opened the URL in guest Chromium; bring that browser forward — as a
             // programmatic focus, so the host clipboard is not pushed until the user acts in it.

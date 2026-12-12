@@ -329,6 +329,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     private var stabilityCheck: Task<Void, Never>?
     /// Proof for a manual retry on the same live VM after a failed node transaction.
     private var bindingRetry: (generation: Int, vm: UUID, config: AccountConfig, secret: ProxySecret)?
+    var onBindingRetryConfigChanged: (() -> Void)?
     private var claudeRetry = 0
     private var healthTimer: Timer?
     private var statusTimer: Timer?
@@ -1358,8 +1359,17 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
             guard userInitiated, let proof = bindingRetry, proof.generation == netGeneration,
                   Self.canResumeBindingVM(expected: proof.vm, current: readyVM, running: vmState == .running,
                                           fixedNodeLocked: store.isFixedNodeLocked(id)),
-                  lifecycleRefusal == nil, config == proof.config, (try? store.ensureLayout()) != nil,
-                  (try? store.load(id)) == proof.config, (try? store.secrets.load(id)) == proof.secret else { return nil }
+                  lifecycleRefusal == nil else { return nil }
+            guard config == proof.config else {
+                onBindingRetryConfigChanged?()
+                return nil
+            }
+            guard (try? store.ensureLayout()) != nil, let persisted = try? store.load(id) else { return nil }
+            guard persisted == proof.config else {
+                onBindingRetryConfigChanged?()
+                return nil
+            }
+            guard (try? store.secrets.load(id)) == proof.secret else { return nil }
             secret = proof.secret
             bindingRetry = nil
             netGate.open()

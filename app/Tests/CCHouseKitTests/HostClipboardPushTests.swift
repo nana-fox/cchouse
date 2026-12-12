@@ -4,12 +4,120 @@ import Darwin
 import XCTest
 @testable import CCHouseKit
 
-/// Host → guest clipboard pushes as ⌘V sees them (Codex P2 on #160).
+/// Host → guest clipboard pushes as ⌘V sees them, including across VM restarts.
 @MainActor
 final class HostClipboardPushTests: XCTestCase {
-    /// A push for this pasteboard state started earlier (becoming first responder, the sync timer) and guestd has not
-    /// answered it yet: ⌘V must wait for that clipboard_set instead of pasting the guest's old clipboard.
     func testPasteWaitsForAnUnansweredPushOfTheSamePasteboardState() throws {
+        try withGuest { guest in
+            guest.push() // focus push
+            var pasted = 0
+            guest.push { pasted += 1 } // ⌘V
+            XCTAssertEqual(pasted, 0, "⌘V waits for the clipboard_set already on its way")
+            try guest.reply(to: guest.singlePush(), ok: true)
+            XCTAssertEqual(pasted, 1)
+
+            guest.push { pasted += 1 }
+            XCTAssertEqual(pasted, 2)
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+        }
+    }
+
+    func testFirstEligiblePasteOnNewVMResendsUnchangedText() throws {
+        try withGuest { guest in
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: true)
+            guest.startNextVM()
+            guest.model.noteUserGesture(guest.runtime)
+
+            var pasted = 0
+            guest.push { pasted += 1 }
+            XCTAssertEqual(pasted, 0, "The old VM's success cannot satisfy the new VM's paste")
+            try guest.reply(to: guest.singlePush(), ok: true)
+            XCTAssertEqual(pasted, 1)
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+        }
+    }
+
+    func testVMChangePreservesSuspensionAndBlockedPushesDoNotConsumeText() throws {
+        try withGuest { guest in
+            guest.model.showGuestBrowser(for: guest.runtime)
+            guest.push()
+            guest.startNextVM()
+            guest.push()
+            XCTAssertTrue(guest.model.clipboardPaused.contains(guest.runtime.id))
+            guest.model.noteUserGesture(guest.runtime)
+            var blocked = guest.context
+            blocked.syncEnabled = false
+            guest.push(context: blocked)
+            blocked = guest.context
+            blocked.isSelectedAccount = false
+            guest.push(context: blocked)
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: true)
+        }
+    }
+
+    func testOldSuccessCannotReleaseNewPaste() throws {
+        try checkLateReply(ok: true)
+    }
+
+    func testOldFailureCannotReleaseNewPasteOrInvalidateItsPush() throws {
+        try checkLateReply(ok: false)
+    }
+
+    private func checkLateReply(ok: Bool) throws {
+        try withGuest { guest in
+            var oldPastes = 0
+            guest.push { oldPastes += 1 }
+            let old = try guest.singlePush()
+            guest.startNextVM()
+            var newPastes = 0
+            guest.push { newPastes += 1 }
+            guest.push { newPastes += 1 }
+            XCTAssertEqual(newPastes, 0)
+
+            try guest.reply(to: old, ok: ok)
+            XCTAssertEqual(oldPastes, 1)
+            XCTAssertEqual(newPastes, 0, "Only the new VM can release its waiters")
+            let current = try guest.singlePush()
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty, "An old failure must not clear the new delivery")
+            try guest.reply(to: current, ok: true)
+            XCTAssertEqual(newPastes, 2)
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+        }
+    }
+
+    func testCurrentFailureAllowsRetryOfUnchangedText() throws {
+        try withGuest { guest in
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: false)
+            guest.push()
+            try guest.reply(to: guest.singlePush(), ok: true)
+            guest.push()
+            XCTAssertTrue(try guest.drainPushes().isEmpty)
+        }
+    }
+
+    func testAnotherAccountStartingDoesNotResetTheFirstAccountsDelivery() throws {
+        try withGuest { first in
+            first.push()
+            try first.reply(to: first.singlePush(), ok: true)
+            try withConnection(model: first.model, pasteboard: first.pasteboard, account: "other") { other in
+                other.push()
+                try other.reply(to: other.singlePush(), ok: true)
+                other.runtime.teardown(error: nil)
+            }
+            first.push()
+            XCTAssertTrue(try first.drainPushes().isEmpty)
+        }
+    }
+
+    private func withGuest(_ test: (Guest) throws -> Void) throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
@@ -19,45 +127,80 @@ final class HostClipboardPushTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = try AppModel(paths: CCHPaths(root: root), secrets: MemorySecretStore())
         defer { model.shutdownControl() }
-        let config = AccountConfig(id: try XCTUnwrap(AccountID("push")), displayName: "Push",
+        try withConnection(model: model, pasteboard: pasteboard, account: "push", test)
+    }
+
+    private func withConnection(model: AppModel, pasteboard: NSPasteboard, account: String,
+                                _ test: (Guest) throws -> Void) throws {
+        let config = AccountConfig(id: try XCTUnwrap(AccountID(account)), displayName: account,
                                    macAddress: "02:11:22:33:44:57", cpus: 2, memoryMiB: 2048,
                                    network: .offline, proxy: nil, machineIdB64: "AAAA")
+        let saved = try model.store.save(config)
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return XCTFail("socketpair failed") }
         defer { close(fds[0]); close(fds[1]) }
         let writer = SerialFDWriter(fd: fds[0], generation: 1)
         defer { writer.cancelAndDrain() }
-        let runtime = AccountRuntime(config: config, store: model.store, guest: GuestChannel(writer: writer))
+        let runtime = AccountRuntime(config: saved, store: model.store, guest: GuestChannel(writer: writer))
+        let guest = Guest(model: model, runtime: runtime, pasteboard: pasteboard, writer: writer, peer: fds[1])
+        guest.startNextVM()
+        try test(guest)
+    }
+
+    @MainActor
+    private struct Guest {
+        let model: AppModel
+        let runtime: AccountRuntime
+        let pasteboard: NSPasteboard
+        let writer: SerialFDWriter
+        let peer: Int32
         let context = ClipboardPolicy.Context(syncEnabled: true, appActive: true, windowKey: true,
                                               isSelectedAccount: true, browserVisible: true)
 
-        model.sendHostClipboard(to: runtime, context: context, pasteboard: pasteboard, completion: nil) // focus push
-        var pasted = 0
-        model.sendHostClipboard(to: runtime, context: context, pasteboard: pasteboard) { pasted += 1 } // ⌘V
-        XCTAssertEqual(pasted, 0, "⌘V waits for the clipboard_set already on its way")
-
-        let line = try readLine(fds[1])
-        XCTAssertEqual(line["op"] as? String, "clipboard_set")
-        let reply = try JSONSerialization.data(withJSONObject: ["id": line["id"] as? String ?? "", "ok": true])
-        runtime.guest.handle(reply)
-        XCTAssertEqual(pasted, 1)
-
-        // Nothing in flight any more: the same state answers ⌘V at once.
-        model.sendHostClipboard(to: runtime, context: context, pasteboard: pasteboard) { pasted += 1 }
-        XCTAssertEqual(pasted, 2)
-    }
-
-    private func readLine(_ fd: Int32) throws -> [String: Any] {
-        var received = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        while !received.contains(0x0A) {
-            guard poll(&ready, 1, 2000) == 1 else { break } // fails below: no complete line
-            let n = read(fd, &buffer, buffer.count)
-            guard n > 0 else { break }
-            received.append(contentsOf: buffer.prefix(n))
+        // Rotate the real runtime's VM ID but keep the injected transport alive so we can
+        // force delayed replies. Normal teardown fails pending requests synchronously.
+        func startNextVM() {
+            let vm = runtime.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+            runtime.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+            runtime.confirmGuestStartup(for: vm, desktopReady: true)
+            XCTAssertNil(runtime.lifecycleRefusal)
         }
-        let line = received.prefix { $0 != 0x0A }
-        return try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+
+        func push(context: ClipboardPolicy.Context? = nil, completion: (() -> Void)? = nil) {
+            model.sendHostClipboard(to: runtime, context: context ?? self.context,
+                                    pasteboard: pasteboard, completion: completion)
+        }
+
+        func reply(to id: String, ok: Bool) throws {
+            runtime.guest.handle(try JSONSerialization.data(withJSONObject: ["id": id, "ok": ok]))
+        }
+
+        func singlePush(file: StaticString = #filePath, line: UInt = #line) throws -> String {
+            let ids = try drainPushes()
+            return try XCTUnwrap(ids.count == 1 ? ids.first : nil, "Expected one clipboard_set, got \(ids.count)",
+                                 file: file, line: line)
+        }
+
+        // Drain the writer's FIFO before inspecting the socket, including for zero-frame assertions.
+        func drainPushes() throws -> [String] {
+            let drained = DispatchSemaphore(value: 0)
+            writer.afterPendingWrites { drained.signal() }
+            XCTAssertEqual(drained.wait(timeout: .now() + 2), .success)
+            var received = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = recv(peer, &buffer, buffer.count, MSG_DONTWAIT)
+                if n < 0 && errno == EINTR { continue }
+                if n < 0 && errno == EAGAIN { break }
+                guard n > 0 else { throw CocoaError(.fileReadUnknown) }
+                received.append(contentsOf: buffer.prefix(n))
+            }
+            return try received.split(separator: 0x0A).map { line in
+                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+                XCTAssertEqual(request["op"] as? String, "clipboard_set")
+                XCTAssertEqual(request["text"] as? String, "fixture host text")
+                return try XCTUnwrap(request["id"] as? String)
+            }
+        }
     }
 }
