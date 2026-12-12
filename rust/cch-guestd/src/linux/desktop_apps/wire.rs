@@ -1,35 +1,122 @@
 #[cfg(test)]
+pub(super) fn vector(name: &str) -> &'static str {
+    // Only remove the name and delimiter. Keep the original LF and JSON bytes.
+    let mut frames = std::collections::BTreeMap::new();
+    for row in include_str!("../../../../../docs/contracts/desktop-wire.tsv").split_inclusive('\n')
+    {
+        let (key, frame) = row.split_once('\t').unwrap();
+        assert!(!key.is_empty() && frame.ends_with('\n') && !row.contains('\r'));
+        assert!(frames.insert(key, frame).is_none(), "duplicate {key}");
+    }
+    frames[name]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
-    const CONTRACT: &str = include_str!("../../../../../docs/contracts/guest-vsock.md");
+    // Control strips exactly one LF before passing the bytes to parse.
+    fn payload(name: &str) -> &'static str {
+        vector(name).strip_suffix('\n').unwrap()
+    }
 
     #[test]
     fn shared_request_vectors_and_strict_bounds() {
-        let vectors = CONTRACT
-            .split_once("共同 wire 向量")
-            .unwrap()
-            .1
-            .split_once("```json\n")
-            .unwrap()
-            .1
-            .lines()
-            .take(7)
-            .collect::<Vec<_>>();
-        for offset in [0, 3, 4] {
-            assert!(parse(vectors[offset].as_bytes()).is_ok());
+        for name in ["hello", "policy", "package"] {
+            assert!(parse(payload(name).as_bytes()).is_ok(), "{name}");
         }
-        let hello = vectors[0];
+        for name in [
+            "hello_duplicate_id",
+            "package_exponent",
+            "policy_equivalent",
+        ] {
+            assert!(parse(payload(name).as_bytes()).is_err(), "{name}");
+        }
+        let hello = payload("hello");
         for bad in [
-            hello.replace("\"id\":\"1\"", "\"id\":\"1\",\"id\":\"2\""),
             hello.replace("\"id\":\"1\"", "\"id\":\"1\",\"unexpected\":0"),
             hello.replace("\"desktop_oauth\"", "\"desktop_state\""),
             hello.replace("\"desktop_oauth\"", "null"),
             hello.replace("\"id\":\"1\"", "\"id\":\"1!\""),
-            vectors[4].replace("\"index_serial\":1", "\"index_serial\":9007199254740992"),
-            vectors[4].replace("\"index_serial\":1", "\"index_serial\":1e0"),
+            payload("package").replace("\"index_serial\":1", "\"index_serial\":9007199254740992"),
         ] {
             assert!(parse(bad.as_bytes()).is_err());
+        }
+        let mut padded = format!("{hello:>65535}");
+        assert_eq!(padded.len() + 1, 65_536);
+        assert!(parse(padded.as_bytes()).is_ok());
+        padded.push(' ');
+        assert!(parse(padded.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn old_boot_is_rejected_and_unavailable_oauth_is_not_negotiated() {
+        use super::super::{Connection, GuestUser, Runtime, Supervisor};
+        use std::{path::PathBuf, sync::Arc};
+
+        let hello = payload("hello").as_bytes();
+        let boot = parse(hello).unwrap().guestd_boot_id;
+        let runtime = Runtime::new(
+            Arc::new(GuestUser::current(PathBuf::from("/nonexistent"))),
+            boot.clone(),
+            true,
+            Arc::new(Supervisor::new(boot, None)),
+        );
+        let mut ping = json!({"id":"0","ok":true,"capabilities":[]});
+        runtime.ping(&mut ping);
+        assert_eq!(
+            ping,
+            serde_json::from_str::<Value>(vector("ping_control_only")).unwrap()
+        );
+        let connection = Connection::new(runtime).unwrap();
+        let (stale, _) = connection
+            .request("1", payload("hello_old_boot").as_bytes(), false)
+            .await;
+        assert_eq!(stale["code"], "stale_generation");
+        let (reply, _) = connection.request("1", hello, false).await;
+        assert_eq!(
+            reply,
+            serde_json::from_str::<Value>(vector("hello_no_oauth")).unwrap()
+        );
+        let invalid = payload("hello").replace(r#""id":"1""#, r#""id":"22","unexpected":0"#);
+        let (error, _) = connection.request("22", invalid.as_bytes(), false).await;
+        assert_eq!(
+            error,
+            serde_json::from_str::<Value>(vector("error")).unwrap()
+        );
+    }
+
+    #[test]
+    fn revocation_comparison() {
+        #[derive(Deserialize)]
+        struct Versions {
+            equal: [String; 2],
+            ascending: [String; 4],
+        }
+        let versions: Versions = serde_json::from_str(vector("versions")).unwrap();
+        let [left, right] = versions.equal;
+        assert!(super::super::revoked_version(&[left], &right));
+        for pair in versions.ascending.windows(2) {
+            assert_eq!(
+                super::super::compare(&pair[0], &pair[1]),
+                Some(Ordering::Less)
+            );
+        }
+    }
+
+    #[test]
+    fn revocation_count_is_independent_of_byte_budget() {
+        let mut policy: Value = serde_json::from_str(vector("policy")).unwrap();
+        for count in [256, 257] {
+            policy["revoked"] = Value::Array(
+                (0..count)
+                    .map(|i| json!({"app_id":APP, "app_version":i.to_string()}))
+                    .collect(),
+            );
+            let bytes = serde_json::to_vec(&policy).unwrap();
+            assert!(bytes.len() < MAX_POLICY);
+            assert_eq!(parse(&bytes).is_ok(), count == 256);
         }
     }
 
@@ -40,28 +127,13 @@ mod tests {
             process::{Command, Stdio},
         };
 
-        let entries = (0..256)
-            .map(|index| {
-                format!(
-                    r#"{{"app_id":"claude-desktop","app_version":"1{index:03}{}"}}"#,
-                    "a".repeat(124)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let frame = format!(
-            concat!(
-                r#"{{"id":"{}","op":"desktop_policy","guestd_boot_id":"{}","client_session_id":"{}","#,
-                r#""session_generation":9007199254740991,"policy_generation":9007199254740991,"#,
-                r#""allow_launch":false,"allow_install":false,"revoked":[{}]}}"#
-            ),
-            "x".repeat(128),
-            "1".repeat(32),
-            "2".repeat(32),
-            entries
-        );
+        let frame = payload("policy_full");
+        assert_eq!(MAX_POLICY, 44_685);
         assert_eq!(frame.len() + 1, 44_685);
-        assert!(parse(frame.as_bytes()).is_ok());
+        let Operation::Policy { revoked, .. } = parse(frame.as_bytes()).unwrap().op else {
+            panic!("expected policy");
+        };
+        assert_eq!(revoked.len(), 256);
         let extra = frame.replace(
             "]}",
             r#",{"app_id":"claude-desktop","app_version":"257"}]}"#,
@@ -73,7 +145,11 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(sha.stdin.take().unwrap(), "{frame}").unwrap();
+        sha.stdin
+            .take()
+            .unwrap()
+            .write_all(vector("policy_full").as_bytes())
+            .unwrap();
         assert!(
             String::from_utf8(sha.wait_with_output().unwrap().stdout)
                 .unwrap()

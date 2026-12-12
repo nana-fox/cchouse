@@ -137,21 +137,13 @@ IME 的长度限制按 UTF-8 字节计算。`cursor_begin` 和 `cursor_end` 按 
 
 同一控制连接上，由请求引起的事件在其应答写出后发送。宿主忽略非当前连接/会话/账号/VM/实例与过时代次的事件。焦点事件仅确认或更新实际选择，不反向再发同一次激活。OAuth 导航只用于当前前台账号且无弹窗或操作冻结时，独立于 CLI `oauth_url`，不调用 `watchOAuth`、不触发宿主外部客户端，不获得剪贴板权限。
 
-共同 wire 向量（各行带 LF）。首个会话协商 OAuth 事件。新连接改变 `client_session_id` 后，第二行作为旧事件必须丢弃。删去 OAuth 协商或追加任何 URL 字段的第二行同样不进入 UI。第三行只在同 VM 的导出操作持有匹配租约且回执仍有效时提供应用停净证明，服务仍须独立证明。替换 boot ID、租约 ID，或把 `clear` 改为 `busy` 时，宿主不得挂载可写共享。
+[共同 wire 向量](desktop-wire.tsv)每行以唯一名称和一个 TAB 开头，之后是原始 JSON 字节和一个 LF。按名称取样，保留重复键、指数写法和末尾 LF。`versions` 是撤回版本的等价对与升序样本。各帧独立验报文，不构成连续作业。
 
-```json
-{"id":"1","op":"desktop_hello","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","events":["desktop_state","desktop_oauth"]}
-{"event":"desktop_oauth","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"app_id":"claude-desktop","instance_id":"33333333333333333333333333333333","stage":"browser_opened"}
-{"id":"19","ok":true,"guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"quiescence":{"lease_id":"44444444444444444444444444444444","purpose":"backup","state":"clear"}}
-{"id":"20","op":"desktop_policy","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"policy_generation":1,"allow_launch":false,"allow_install":true,"revoked":[{"app_id":"claude-desktop","app_version":"1:2.0~rc0-1"}]}
-{"id":"21","op":"desktop_package","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"job_id":"55555555555555555555555555555555","lease_id":"66666666666666666666666666666666","kind":"install","app_id":"claude-desktop","policy_generation":1,"app_version":"1:2.0~rc1-1","manifest_sha256":"fd2ee2569423d316e913871ad7b1d56e0a6914813d9196d0209332ef43c99c81","index_serial":1,"index_payload_sha256":"c328502fa5f04bd34232c9d9b353da5a9ab347257e691215c6749eca8642b70f","expires_at":"2026-12-11T00:00:00Z"}
-{"event":"desktop_state","guestd_boot_id":"11111111111111111111111111111111","client_session_id":"22222222222222222222222222222222","session_generation":7,"policy_generation":1,"device":"ready","session":"ready","resource":"ready","entries":[{"app_id":"claude-desktop","install_state":"absent","run_state":"stopped","has_window":false}]}
-{"id":"22","ok":false,"code":"invalid_request"}
-```
+- `hello` 请求协商 OAuth 事件。旧 boot 的 `hello_old_boot` 应被拒绝。更换 `client_session_id`、未协商 OAuth（`hello_no_oauth`）或追加任何 URL 字段时，`oauth` 不得进入 UI。
+- `clearance` 只在同 VM 的导出操作持有匹配租约且回执仍有效时提供应用停净证明，服务仍须独立证明。替换 boot ID、租约 ID，或把 `clear` 改为 `busy` 时，宿主不得挂载可写共享。
+- `package` 测试装包字段，须另有匹配的 `package` 租约及目录授权，测试清单不能执行实际安装。把其中 `index_serial` 改为 9,007,199,254,740,992 或令装入版本命中完整策略的撤回项，客机均须拒绝。
 
-向量独立验报文，不构成连续作业。第五行测试装包字段，须另有匹配的 `package` 租约及目录授权，测试清单不能执行实际安装。把其中 `index_serial` 改为 9,007,199,254,740,992 或令装入版本命中完整策略的撤回项，客机均须拒绝。
-
-满帧向量按第四行键序构造。`id` 为 128 个 ASCII `x`，两代次均为 `9007199254740991`，两许可均为 `false`。撤回版本依序为 ASCII `1`、从 `000` 到 `255` 的三位序号、124 个 `a`，每项 ID 均为 `claude-desktop`。保留相同的两个握手 ID，UTF-8 紧凑序列化并追加一个 LF。总长为 44,685 B，SHA-256 为 `20e1c498e3fb836c30b8ee2c2a9b91ac0ce6cc7a10baef8fd67f788e19895629`。追加同形的第 257 项必须被拒绝。
+满帧向量 `policy_full` 按 `policy` 键序构造。`id` 为 128 个 ASCII `x`，两代次均为 `9007199254740991`，两许可均为 `false`。撤回版本依序为 ASCII `1`、从 `000` 到 `255` 的三位序号、124 个 `a`，每项 ID 均为 `claude-desktop`。保留相同的两个握手 ID，UTF-8 紧凑序列化并追加一个 LF。总长为 44,685 B，SHA-256 为 `20e1c498e3fb836c30b8ee2c2a9b91ac0ce6cc7a10baef8fd67f788e19895629`。追加同形的第 257 项必须被拒绝。
 
 ## 3. 端口 `1025`：终端会话协议
 

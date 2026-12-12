@@ -1702,11 +1702,7 @@ mod tests {
         let (token, event) = events.try_recv().unwrap();
         assert!(!new.matches(&token));
         assert!(!old.matches(&token));
-        let contract = include_str!("../../../../../docs/contracts/guest-vsock.md");
-        let raw = contract
-            .lines()
-            .find(|line| line.starts_with(r#"{"event":"desktop_oauth""#))
-            .unwrap();
+        let raw = wire::vector("oauth");
         assert_eq!(event, serde_json::from_str::<Value>(raw).unwrap());
     }
 }
