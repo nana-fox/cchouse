@@ -12,7 +12,42 @@ struct ExtensionsCard: View {
     var preview: Preview?
     var application: (name: String, spec: DesktopAppRowSpec)?
     @State private var wrap = false
-    @State private var active: PluginHostActivation.Reference?
+    @State private var reads = ActivationReads()
+    private var activation: HostActivationSnapshot? { reads.snapshot(for: rt.id) }
+
+    /// A refresh invalidates outstanding reads, not the last result for this account.
+    struct ActivationReads {
+        private(set) var revision = 0
+        private(set) var watchedReference: PluginHostActivation.Reference?
+        private var account: AccountID?
+        private var result: HostActivationSnapshot?
+
+        func snapshot(for id: AccountID) -> HostActivationSnapshot? {
+            account == id ? result : nil
+        }
+
+        mutating func select(_ id: AccountID?) {
+            guard account != id else { return }
+            account = id
+            result = nil
+            refresh()
+        }
+
+        mutating func refresh() { revision &+= 1 }
+
+        mutating func accept(_ snapshot: HostActivationSnapshot, for id: AccountID, revision: Int) {
+            guard revision == self.revision, account == id else { return }
+            result = snapshot
+            // A transient lock failure must not tear down and re-register the watches.
+            if snapshot.ownership != .unknown { watchedReference = snapshot.reference }
+        }
+    }
+
+    private struct Observation: Equatable {
+        let account: AccountID
+        let content: ExtensionsCardSpec.Content
+        let reference: PluginHostActivation.Reference?
+    }
 
     enum Preview {
         case unreadable
@@ -37,7 +72,8 @@ struct ExtensionsCard: View {
                 case .rows:
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
-                        ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec, wrap: wrap)
+                        ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec, wrap: wrap,
+                                     activation: activation ?? .unknown, refresh: refresh)
                     }
                 case .hidden:
                     EmptyView()
@@ -51,14 +87,42 @@ struct ExtensionsCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: Bool.self) { $0.size.width < ExtensionsCardSpec.wrapWidth } action: { wrap = $0 }
         }
-        .task(id: content) {
-            if preview == nil, content == .rows {
-                let store = model.store
-                await Self.observeActivation(in: store.paths) {
-                    active = Self.activeReference(in: store)
-                }
-            }
+        .task(id: Observation(account: rt.id, content: content, reference: reads.watchedReference)) {
+            guard preview == nil, !Task.isCancelled else { return }
+            reads.select(content == .rows ? rt.id : nil)
+            guard content == .rows else { return }
+            await Self.observeActivation(in: model.store.paths, activation: model.store.hostActivation,
+                                         reference: reads.watchedReference, refresh: refresh)
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .task(id: reads.revision) {
+            guard preview == nil, content == .rows else { return }
+            let version = reads.revision
+            let store = model.store
+            // Collapse editor bursts. A cancelled detached read can finish after a newer write.
+            do {
+                try await Task.sleep(for: .milliseconds(90))
+                let result = try await Self.readActivation {
+                    await Task.detached(priority: .utility) { [host = store.hostActivation, paths = store.paths] in
+                        HostPluginActivation.snapshot(host, in: paths)
+                    }.value
+                }
+                guard !Task.isCancelled else { return }
+                reads.accept(result, for: rt.id, revision: version)
+            } catch { return }
+        }
+    }
+
+    private func refresh() {
+        reads.refresh()
+    }
+
+    /// Unlocking an unchanged file produces no vnode event. Retry once, then offer manual retry.
+    static func readActivation(_ read: () async -> HostActivationSnapshot) async throws -> HostActivationSnapshot {
+        let first = await read()
+        guard first.ownership == .unknown else { return first }
+        try await Task.sleep(for: .milliseconds(200))
+        return await read()
     }
 
     private var content: ExtensionsCardSpec.Content {
@@ -73,55 +137,67 @@ struct ExtensionsCard: View {
         if case .rows(let rows)? = preview {
             return rows.map { (id: $0.name, name: $0.name, entry: nil, spec: $0.spec) }
         }
-        let activeAccountName = active.flatMap { model.runtime($0.account)?.config.displayName }
+        let activeAccountName = activation?.reference.flatMap { model.runtime($0.account)?.config.displayName }
         return (model.store.pluginLibrary?.plugins ?? []).map { entry in
-            let facts = Self.facts(entry, rt: rt, active: active, activeAccountName: activeAccountName)
+            let facts = Self.facts(entry, rt: rt, activation: activation, activeAccountName: activeAccountName)
             return (id: entry.id, name: entry.name, entry: entry, spec: .derive(facts, name: entry.name))
         }
     }
 
-    /// CLI requests can create, replace or remove the activation record. Start at the nearest
-    /// existing directory and move to the record's parent once the first use creates it.
-    static func observeActivation(in paths: CCHPaths, refresh: () -> Void) async {
-        let directories = [paths.pluginHostActivationDir, paths.secretsDir, paths.root]
-        func watchDirectory() -> (fd: Int32, identity: stat)? {
-            for directory in directories {
-                let fd = open(directory.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)
+    /// Watch the inode for in-place edits and its ancestors for replacement or recreation.
+    /// Registration also triggers a read, closing the gap between opening and arming a new source.
+    static func observeActivation(in paths: CCHPaths, activation: PluginHostActivation,
+                                  reference: PluginHostActivation.Reference? = nil, refresh: () -> Void) async {
+        var files = [paths.pluginHostActivationFile]
+        if let settings = activation.watchedSettingsFile { files.append(settings) }
+        if let reference, let secret = paths.pluginSecret(reference.account, pluginID: reference.pluginID) {
+            files += [secret, paths.accountPluginsFile(reference.account)]
+        }
+        var targets = Set([paths.root])
+        for file in files {
+            let parent = file.deletingLastPathComponent()
+            targets.formUnion([file, parent, parent.deletingLastPathComponent()])
+        }
+        let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var watches: [URL: (stat, DispatchSourceFileSystemObject)] = [:]
+        defer {
+            continuation.finish()
+            for (_, source) in watches.values { source.cancel() }
+        }
+        continuation.yield(())
+        for await _ in changes {
+            guard !Task.isCancelled else { break }
+            for (path, (identity, source)) in watches {
+                var info = stat()
+                if lstat(path.path, &info) != 0 ||
+                    info.st_dev != identity.st_dev || info.st_ino != identity.st_ino {
+                    source.cancel()
+                    watches[path] = nil
+                }
+            }
+            for path in targets where watches[path] == nil {
+                let fd = open(path.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
                 guard fd >= 0 else { continue }
                 var identity = stat()
-                if fstat(fd, &identity) == 0 { return (fd, identity) }
-                close(fd)
+                guard fstat(fd, &identity) == 0 else { close(fd); continue }
+                let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+                    eventMask: [.write, .extend, .attrib, .rename, .delete, .revoke])
+                source.setRegistrationHandler { continuation.yield(()) }
+                source.setEventHandler { continuation.yield(()) }
+                source.setCancelHandler { close(fd) }
+                watches[path] = (identity, source)
+                source.resume()
             }
-            return nil
+            refresh()
         }
-
-        while !Task.isCancelled {
-            guard let (fd, identity) = watchDirectory() else { refresh(); return }
-            let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete])
-            source.setRegistrationHandler { continuation.yield(()) }
-            source.setEventHandler { continuation.yield(()) }
-            source.setCancelHandler { close(fd) }
-            continuation.onTermination = { _ in source.cancel() }
-            source.resume()
-            for await _ in changes {
-                refresh()
-                guard let current = watchDirectory() else { break }
-                close(current.fd)
-                if current.identity.st_dev != identity.st_dev || current.identity.st_ino != identity.st_ino { break }
-            }
-            source.cancel()
-        }
-    }
-
-    static func activeReference(in store: AccountStore) -> PluginHostActivation.Reference? {
-        try? store.hostActivation.active { HostPluginActivation.endpoint(for: $0, in: store.paths) }
     }
 
     /// The live projection plus the account context its wording needs.
     static func facts(_ entry: PluginLibrary.Entry, rt: AccountRuntime,
-                      active: PluginHostActivation.Reference? = nil,
+                      activation: HostActivationSnapshot? = .absent,
                       activeAccountName: String? = nil) -> PluginRowSpec.Facts {
+        let host = activation.map { HostPluginActivation.row($0, entry: entry, runtime: rt) }
+        let active = activation?.ownership == .verified ? activation?.reference : nil
         let projection = rt.plugins.projection(entry)
         let guestReady = rt.plugins.supportsGuest == true
         let gate = rt.lifecycleRefusal
@@ -135,7 +211,8 @@ struct ExtensionsCard: View {
                      connecting: guestReady && !rt.netConnected && !rt.pluginNetworkPaused,
                      port: projection.port, failureCode: projection.failureCode,
                      hostEligible: manifest.map { HostPluginActivation.canUse($0.http) } ?? false,
-                     hostActive: installed && active?.account == rt.id && active?.pluginID == entry.id,
+                     ownership: host?.ownership, runtimeAvailability: host?.runtimeAvailability ?? .unavailable,
+                     hasRestoreRecord: host?.hasRestoreRecord == true && host?.reference != nil,
                      otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : (activeAccountName ?? $0.account.rawValue) })
     }
 }
@@ -189,6 +266,8 @@ private struct ExtensionRow: View {
     let entry: PluginLibrary.Entry?
     let spec: PluginRowSpec
     let wrap: Bool
+    let activation: HostActivationSnapshot
+    let refresh: () -> Void
     @State private var feedback: String?
     @State private var feedbackReset: Task<Void, Never>?
     @State private var manualConfiguration: ExtensionsCard.ManualConfiguration?
@@ -250,7 +329,31 @@ private struct ExtensionRow: View {
             .controlSize(.small)
             .disabled(!checkbox.isEnabled)
             .help(checkbox.disabledReason ?? "")
+            .accessibilityLabel(checkbox.accessibilityLabel)
+            .fixedSize()
             .id(checkboxRevision)
+            if let status = checkbox.status {
+                Text(status)
+                    .font(.cc(.caption))
+                    .foregroundStyle(checkbox.recovery == nil ? Palette.ink2 : Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(true)
+            }
+            if let action = checkbox.recovery {
+                Button(action.rawValue) {
+                    switch action {
+                    case .disconnect: _ = stopUse()
+                    case .check:
+                        model.dialog = .error("请核对本机 Claude Code 设置中的连接地址和令牌。仅一项匹配时无法自动还原。确认两项均属于同一连接后，运行 cch plugin unuse 重试。")
+                    case .guide:
+                        model.dialog = .error(PluginRowSpec.HostCheckbox.interruptedUseGuidance)
+                    case .retry: refresh()
+                    }
+                }
+                .buttonStyle(.ccLinkQuiet)
+                .fixedSize()
+                .accessibilityLabel("\(action.rawValue) \(name) 本机接入")
+            }
             if let otherAccount = checkbox.otherAccountLabel {
                 Text(otherAccount)
                     .font(.cc(.caption))
@@ -295,12 +398,13 @@ private struct ExtensionRow: View {
     private var selection: PluginAccountSelection { .init(accountFlag: rt.id.rawValue) }
 
     private func setEnabled(_ enabled: Bool) {
-        guard !enabled, spec.hostCheckbox?.isOn == true else {
+        guard !enabled, spec.hasRestoreRecord else {
             model.setPlugin(id, enabled: enabled, for: rt)
             return
         }
         Task {
             guard model.runtime(rt.id) === rt else { return }
+            defer { refresh() }
             do {
                 let result = try await model.plugins.disable(id, selection: selection)
                 if let message = PluginRowSpec.disconnectionFeedback(result.hostRestore) { flash(message) }
@@ -313,12 +417,13 @@ private struct ExtensionRow: View {
     /// `expected` is the local address the user confirmed; the write is refused again if it changed meanwhile.
     private func use(replacingLoopback expected: String? = nil) -> Bool {
         guard model.runtime(rt.id) === rt, model.canOpenExtensions, let entry else { return false }
-        let active = ExtensionsCard.activeReference(in: model.store)
+        defer { refresh() }
+        let active = activation.ownership == .verified ? activation.reference : nil
         let switchedFrom = active.flatMap { reference -> String? in
             guard reference.account != rt.id else { return nil }
             return model.runtime(reference.account)?.config.displayName ?? reference.account.rawValue
         }
-        let facts = ExtensionsCard.facts(entry, rt: rt, active: active)
+        let facts = ExtensionsCard.facts(entry, rt: rt, activation: activation)
         guard let checkbox = PluginRowSpec.derive(facts, name: name).hostCheckbox,
               checkbox.isEnabled, !checkbox.isOn else { return false }
         do {
@@ -345,6 +450,7 @@ private struct ExtensionRow: View {
 
     private func stopUse() -> Bool {
         guard model.runtime(rt.id) === rt else { return false }
+        defer { refresh() }
         do {
             // Match the row under the activation lock in case the CLI has changed the target.
             let result = try model.store.hostActivation.unuse { $0.account == rt.id && $0.pluginID == id }

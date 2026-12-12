@@ -2,9 +2,55 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// No settings values, endpoint or backup contents escape the read lock.
+public struct HostActivationSnapshot: Equatable, Sendable {
+    public enum Recovery: Sendable { case absent, recorded, pending, unknown }
+    public enum SettingsOwnership: Sendable { case verified, partial, drifted, missing, unknown }
+    public enum EndpointValidity: Sendable { case valid, invalid, unknown }
+
+    public let recovery: Recovery
+    public let reference: PluginHostActivation.Reference?
+    public let settingsOwnership: SettingsOwnership
+    public let endpointValidity: EndpointValidity
+    public private(set) var runtimeAvailability: PluginRuntimeAvailability = .unavailable
+
+    public static let absent = Self(recovery: .absent, reference: nil, settingsOwnership: .unknown, endpointValidity: .unknown)
+    public static let unknown = Self(recovery: .unknown, reference: nil, settingsOwnership: .unknown, endpointValidity: .unknown)
+
+    public var hasRestoreRecord: Bool { recovery == .recorded || recovery == .pending }
+
+    public func projected(account: AccountID, pluginID: String, installed: Bool,
+                          runtime: PluginRuntimeAvailability) -> Self {
+        let matches = reference.map { $0.account == account && $0.pluginID == pluginID } ?? true
+        var row = matches ? self : .absent
+        if !installed && row.ownership == .verified {
+            row = Self(recovery: row.recovery, reference: row.reference, settingsOwnership: row.settingsOwnership,
+                       endpointValidity: .invalid)
+        }
+        row.runtimeAvailability = runtime
+        return row
+    }
+
+    public var ownership: HostOwnership {
+        switch recovery {
+        case .absent: return .unconfigured
+        case .unknown: return .unknown
+        case .pending: return .restorePending
+        case .recorded:
+            switch settingsOwnership {
+            case .verified: return endpointValidity == .valid ? .verified : .restorePending
+            case .partial: return .partial
+            case .drifted: return .drifted
+            case .missing: return .missing
+            case .unknown: return .unknown
+            }
+        }
+    }
+}
+
 /// Shared by the App and the CLI so restoration still works with no control socket.
 public struct PluginHostActivation {
-    public struct Reference: Equatable {
+    public struct Reference: Equatable, Sendable {
         public let account: AccountID
         public let accountInstanceUUID: UUID
         public let pluginID: String
@@ -196,6 +242,69 @@ public struct PluginHostActivation {
         settingsURL = settingsAccessAllowed
             ? home.resolvingSymlinksInPath().appendingPathComponent(".claude/settings.json")
             : home.appendingPathComponent(".claude/settings.json")
+    }
+
+    public var watchedSettingsFile: URL? { settingsAccessAllowed ? settingsURL : nil }
+
+    /// Queries must not enter the writer's lock creation or recovery path. A single verify
+    /// reread bounds the work even when an editor keeps replacing the same path.
+    public func snapshot(lookup: (Reference) -> Endpoint?) -> HostActivationSnapshot {
+        guard settingsAccessAllowed, DataLayout.check(paths.root) == nil else { return .unknown }
+        do {
+            guard let root = try Directory.open(paths.root.path),
+                  let secrets = try root.child(paths.secretsDir.lastPathComponent, create: false, privateDirectory: true),
+                  let state = try secrets.child(paths.pluginHostActivationDir.lastPathComponent, create: false,
+                                                privateDirectory: true) else { return .absent }
+            let lock = openat(state.fd, Self.lockName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard lock >= 0 else {
+                guard errno == ENOENT, try stateFile(state) == nil,
+                      try state.identity(of: Self.lockName, stat: statEntry) == .absent,
+                      state.isInPlace(paths.pluginHostActivationDir.path) else { return .unknown }
+                return .absent
+            }
+            defer { close(lock) }
+            var info = stat()
+            guard fstat(lock, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+                  info.st_mode & 0o7777 == 0o600, info.st_nlink == 1, flock(lock, LOCK_SH | LOCK_NB) == 0
+            else { return .unknown }
+            let file = try stateFile(state)
+            let result = try inspect(file, lookup: lookup)
+            guard try stateFile(state)?.fingerprint == file?.fingerprint,
+                  try state.identity(of: Self.lockName, stat: statEntry) == .present(Identity(info)),
+                  state.isInPlace(paths.pluginHostActivationDir.path) else { return .unknown }
+            return result
+        } catch { return .unknown }
+    }
+
+    private func inspect(_ file: Snapshot?, lookup: (Reference) -> Endpoint?) throws -> HostActivationSnapshot {
+        guard let file else { return .absent }
+        // Reconcile only in memory. An interrupted first use can have no committed target.
+        let result = try reconcile(file: file)
+        guard let target = result.record?.target else {
+            return .init(recovery: .pending, reference: nil, settingsOwnership: .unknown, endpointValidity: .unknown)
+        }
+        let validity: HostActivationSnapshot.EndpointValidity = try target.matches(lookup) ? .valid : .invalid
+        let ownership: HostActivationSnapshot.SettingsOwnership
+        do {
+            let directory = try settingsDirectory(create: false)
+            if let directory, flock(directory.fd, LOCK_SH | LOCK_NB) != 0 { throw Failure.changed }
+            let current = try directory?.read(settingsURL.lastPathComponent, limit: Self.settingsLimit)
+            if let current {
+                switch try target.ownership(of: Self.settings(current).1) {
+                case .owned: ownership = .verified
+                case .partial: ownership = .partial
+                case .detached: ownership = .drifted
+                }
+            } else { ownership = .missing }
+            try beforeCompare()
+            if let directory { try verify(current, in: directory) }
+            else if try settingsDirectory(create: false) != nil { throw Failure.changed }
+        } catch {
+            return .init(recovery: result.pending ? .pending : .recorded, reference: target.reference, settingsOwnership: .unknown,
+                         endpointValidity: validity)
+        }
+        return .init(recovery: result.pending ? .pending : .recorded, reference: target.reference,
+                     settingsOwnership: ownership, endpointValidity: validity)
     }
 
     public func active(lookup: (Reference) -> Endpoint?) throws -> Reference? {

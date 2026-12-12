@@ -236,6 +236,20 @@ final class PluginLoopbackProxyTests: XCTestCase {
         }.value
     }
 
+    func testListeningWithoutAGuestOrAfterRevocationIsNotForwarding() throws {
+        let fixture = try fixture { _, _, _, _ in XCTFail("Unexpected request") }
+        defer { fixture.proxy.closeAll() }
+        XCTAssertTrue(fixture.proxy.forwarding(Self.id))
+        fixture.proxy.setGuests([:])
+        XCTAssertTrue(fixture.proxy.listening(Self.id))
+        XCTAssertFalse(fixture.proxy.forwarding(Self.id))
+        fixture.proxy.setGuests([Self.id: Self.route])
+        XCTAssertTrue(fixture.proxy.forwarding(Self.id))
+        fixture.gate.close()
+        XCTAssertTrue(fixture.proxy.listening(Self.id))
+        XCTAssertFalse(fixture.proxy.forwarding(Self.id))
+    }
+
     func testInstanceChangeClosesIdleKeepAliveAndPortCannotBeTakenByAnotherAccount() async throws {
         let fixture = try fixture { socket, _, _, _ in
             try socket.write(Data("HTTP/1.1 204 No Content\r\n\r\n".utf8))

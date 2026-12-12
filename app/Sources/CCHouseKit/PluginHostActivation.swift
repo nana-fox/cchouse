@@ -2,6 +2,18 @@ import CCHCore
 import Foundation
 
 enum HostPluginActivation {
+    static func snapshot(_ activation: PluginHostActivation, in paths: CCHPaths) -> HostActivationSnapshot {
+        activation.snapshot { endpoint(for: $0, in: paths) }
+    }
+
+    /// Combine the shared disk read with current session facts only when projecting a row.
+    @MainActor
+    static func row(_ snapshot: HostActivationSnapshot, entry: PluginLibrary.Entry,
+                    runtime: AccountRuntime) -> HostActivationSnapshot {
+        snapshot.projected(account: runtime.id, pluginID: entry.id, installed: entry.state == .installed,
+                           runtime: runtime.plugins.runtimeAvailability(entry))
+    }
+
     /// `reason` is the structured cause for the card and the CLI. No case carries a token.
     struct UseFailure: Error {
         let reason: PluginHostActivation.Failure

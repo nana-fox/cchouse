@@ -16,6 +16,34 @@ final class PluginHostActivationLifecycleTests: XCTestCase {
     ]
 
     @MainActor
+    func testStoppedListNeverAdvertisesActiveToLegacyClients() async throws {
+        struct LegacyRow: Decodable {
+            let account: AccountID
+            let state: PluginPhase
+            let enabled: Bool
+            let active: Bool
+        }
+        try withStore { store, settingsURL in
+            let instance = try installFixture(in: store)
+            _ = try activate(in: store, instance: instance, settingsURL: settingsURL)
+            let model = try AppModel(paths: store.paths, secrets: MemorySecretStore(), hostActivation: store.hostActivation)
+            defer { model.shutdownControl() }
+            let row = try XCTUnwrap(model.plugins.list().first?.accounts.first)
+            XCTAssertEqual(row.ownership, .verified)
+            XCTAssertEqual(row.runtimeAvailability, .stopped)
+            let old = try JSONDecoder().decode(LegacyRow.self, from: JSONEncoder().encode(row))
+            XCTAssertEqual(old.account, account)
+            XCTAssertFalse(old.active)
+            try FileManager.default.removeItem(at: settingsURL)
+            let detached = try XCTUnwrap(model.plugins.list().first?.accounts.first)
+            XCTAssertEqual(detached.ownership, .missing)
+            XCTAssertFalse(detached.active)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: settingsURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.paths.pluginHostActivationFile.path))
+        }
+    }
+
+    @MainActor
     func testEligibilityMatchesTheGatewayPolicy() async throws {
         XCTAssertTrue(HostPluginActivation.canUse(try manifest().http))
         XCTAssertTrue(HostPluginActivation.canUse(try manifest(prefix: "/").http))

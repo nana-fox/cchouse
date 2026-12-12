@@ -353,12 +353,14 @@
     "id" : "host-active-vm-stopped",
     "spec" : {
       "hostCheckbox" : {
-        "isOn" : true
+        "isOn" : true,
+        "status" : "本机已配置 · 账号已关机，服务不可用"
       },
       "menu" : [
 
       ],
       "red" : false,
+      "restoreRecord" : true,
       "row" : 8,
       "state" : "waiting_vm",
       "text" : "开机后启动",
@@ -371,12 +373,14 @@
     "id" : "host-active-manifest-unavailable",
     "spec" : {
       "hostCheckbox" : {
-        "isOn" : true
+        "isOn" : true,
+        "status" : "本机已配置 · 账号已关机，服务不可用"
       },
       "menu" : [
 
       ],
       "red" : false,
+      "restoreRecord" : true,
       "row" : 8,
       "state" : "waiting_vm",
       "text" : "开机后启动",
@@ -410,13 +414,15 @@
     "spec" : {
       "address" : "127.0.0.1:43125",
       "hostCheckbox" : {
-        "isOn" : true
+        "isOn" : true,
+        "status" : "本机已配置 · 服务可用"
       },
       "menu" : [
         "复制地址",
         "复制令牌"
       ],
       "red" : false,
+      "restoreRecord" : true,
       "row" : 19,
       "state" : "running",
       "text" : "运行中",
@@ -461,6 +467,278 @@
       "state" : "waiting_vm",
       "text" : "正在重启账号环境…",
       "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-configured-starting",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true,
+        "status" : "本机已配置 · 正在启动，服务不可用"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 6,
+      "state" : "running",
+      "text" : "账号操作进行中",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-configured-stopping",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true,
+        "status" : "本机已配置 · 正在停止，服务不可用"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 6,
+      "state" : "running",
+      "text" : "账号操作进行中",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-configured-paused",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true,
+        "status" : "本机已配置 · 已暂停，服务不可用"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 6,
+      "state" : "running",
+      "text" : "账号操作进行中",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-configured-port_in_use",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true,
+        "status" : "本机已配置 · 端口被占用，服务不可用"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 6,
+      "state" : "running",
+      "text" : "账号操作进行中",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-configured-failed",
+    "spec" : {
+      "hostCheckbox" : {
+        "isOn" : true,
+        "status" : "本机已配置 · 启动失败，服务不可用"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 6,
+      "state" : "running",
+      "text" : "账号操作进行中",
+      "toggleEnabled" : false,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-reading",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "正在核对本机接入…",
+        "isOn" : false,
+        "status" : "正在核对本机接入…"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 20,
+      "state" : "running",
+      "text" : "正在启动…",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-unknown-recorded",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "接入待核对",
+        "isOn" : false,
+        "recovery" : "重试",
+        "status" : "接入待核对"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-interrupted-first-use",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "原设置待恢复",
+        "isOn" : false,
+        "recovery" : "恢复指引",
+        "status" : "原设置待恢复"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-partial",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "本机设置部分变更，请核对",
+        "isOn" : false,
+        "recovery" : "核对",
+        "status" : "本机设置部分变更，请核对"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-drifted",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "本机设置已更改 · 有还原记录",
+        "isOn" : false,
+        "recovery" : "断开接入",
+        "status" : "本机设置已更改 · 有还原记录"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-missing",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "本机设置已更改 · 有还原记录",
+        "isOn" : false,
+        "recovery" : "断开接入",
+        "status" : "本机设置已更改 · 有还原记录"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-restore_pending",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "原设置待恢复",
+        "isOn" : false,
+        "recovery" : "断开接入",
+        "status" : "原设置待恢复"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-unknown",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "接入待核对",
+        "isOn" : false,
+        "recovery" : "重试",
+        "status" : "接入待核对"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
       "toggleOn" : true
     }
   },
