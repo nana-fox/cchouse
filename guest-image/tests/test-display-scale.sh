@@ -9,7 +9,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 files = Path(sys.argv[1]) / 'files'
 with tempfile.TemporaryDirectory() as directory:
@@ -87,6 +87,25 @@ cat "$2" >> "$TEST_LOG"
     with patch.dict(os.environ, environment):
         apply = runpy.run_path(str(helper))['main']
     scope = apply.__globals__
+    # A previous boot left its PID file. Before X exists, --serve must still
+    # consume the new DPI on its first start, without signalling that PID.
+    pidfile = config.parent / 'xsettingsd.pid'
+    pidfile.write_text('999999\n')
+    reload = Mock()
+    with patch.dict(scope, owner=Mock(side_effect=ProcessLookupError), reload_settings=reload):
+        with patch.dict(os.environ, DISPLAY=''):
+            assert apply(['dark', '2']) == 0
+        log.write_text('')
+        assert scale('--serve') == 0
+        assert log.read_text().splitlines()[:2] == ['Xft.dpi: 192', 'Xft/DPI 196608']
+        # Once X exists, a missing owner must not be acknowledged as live.
+        with patch.dict(os.environ, DISPLAY=':0'), patch.object(Path, 'exists', return_value=True):
+            try:
+                apply(['-', '2'])
+                raise AssertionError('acknowledged an unavailable daemon')
+            except ValueError:
+                pass
+    reload.assert_not_called()
     observed = {}
     publications = []
     xft = []
@@ -130,6 +149,32 @@ cat "$2" >> "$TEST_LOG"
     assert apply(['light', '2']) == 10
     assert apply(['light', '2', '--finish']) == 0
     assert config.read_text().endswith('Xft/DPI 196608\nNet/ThemeName "cchouse-light"\n')
+    # Theme preparation can fail indefinitely. Keep the confirmed theme and
+    # report partial success only after the scale itself has been applied.
+    ini = home / '.config/gtk-3.0/settings.ini'
+    css = home / '.local/share/themes/cchouse-dark/gtk-3.0/gtk.css'
+    for conflict, factor in [(ini, 1), (css, 2)]:
+        saved = conflict.with_suffix('.saved')
+        conflict.rename(saved)
+        conflict.mkdir()
+        with patch.dict(scope, reload_settings=Mock(side_effect=OSError)):
+            try:
+                apply(['dark', str(factor)])
+                raise AssertionError('acknowledged a failed scale reload')
+            except OSError:
+                pass
+        assert apply(['dark', str(factor)]) == 11
+        assert not list(conflict.iterdir())
+        assert observed[b'Xft/DPI'] == str(98304 * factor).encode()
+        assert observed[b'Net/ThemeName'] == b'"cchouse-light"'
+        assert xft[-1] == f'Xft.dpi: {96 * factor}\n'.encode()
+        count = len(publications)
+        assert apply(['dark', str(factor)]) == 11 and len(publications) == count
+        conflict.rmdir()
+        saved.rename(conflict)
+    assert apply(['dark', '2']) == 10
+    assert apply(['dark', '2', '--finish']) == 0
+    assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
     for invalid in ('0', '02', '3'):
         assert apply(['light', invalid]) == 2
 print('guest display: DRM updates, native scale, startup, merged Xft and XSettings in either order')

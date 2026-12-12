@@ -20,7 +20,7 @@ STATE = HOME / ".local/state/cchouse"
 CONFIG = STATE / "xsettingsd.conf"
 RECEIPT = STATE / "xsettingsd.applied"
 SECOND_THEME = 10
-DCONF_FAILED = 11
+THEME_FAILED = 11
 
 
 def check(condition):
@@ -187,8 +187,20 @@ def apply(scheme, scale, finish):
     dark = scheme == "dark"
     repaired = False
     if theme:
-        gtk_startup(dark)
-        repaired = theme_files(theme, dark)
+        try:
+            gtk_startup(dark)
+            repaired = theme_files(theme, dark)
+        except (OSError, ValueError, RuntimeError):
+            # A user-owned GTK path can remain unavailable across retries.
+            # Confirm DPI separately, without publishing the rejected theme.
+            if not scale:
+                raise
+            publish(None, scale, False, False)
+            return THEME_FAILED
+    return publish(theme, scale, finish, repaired)
+
+
+def publish(theme, scale, finish, repaired):
     values = {}
     if scale:
         dpi = int(scale) * 96
@@ -196,16 +208,17 @@ def apply(scheme, scale, finish):
     if theme:
         values[b"Net/ThemeName"] = f'"{theme}"'.encode()
 
-    # Before the X session, leave creation of the initial DPI to --serve if
-    # we do not know the scale. Desktop readiness replays both values.
-    if not (STATE / "xsettingsd.pid").exists():
+    # A PID file survives reboot. Stage the initial DPI for --serve even
+    # when its predecessor is gone. Never signal an unverified process.
+    try:
+        identity = owner()
+    except (OSError, ValueError):
         check(not finish)
         if scale or CONFIG.exists():
             merge(values)
         check(not os.environ.get("DISPLAY") or not Path("/tmp/.X11-unix/X0").exists())
         return 0
 
-    identity = owner()
     if scale and not re.search(rb"^Xft\.dpi:\s*" + str(dpi).encode() + rb"\s*$", run("xrdb", "-query"), re.M):
         run("xrdb", "-merge", data=f"Xft.dpi: {dpi}\n".encode())
     observed = live()
@@ -260,7 +273,7 @@ def main(args):
         try:
             dconf(scheme)
         except (OSError, subprocess.SubprocessError):
-            return DCONF_FAILED
+            return THEME_FAILED
     return result
 
 

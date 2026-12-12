@@ -149,7 +149,7 @@ async fn apply_latest(
             }
             let error = match result {
                 Ok(Applied::Complete) => None,
-                Ok(Applied::DconfFailed) => Some(invalid("could not update dconf")),
+                Ok(Applied::ThemeFailed) => Some(invalid("could not update GTK theme or dconf")),
                 Err(error) => Some(error),
             };
             if let Some(error) = error {
@@ -186,7 +186,7 @@ async fn apply_latest(
 enum Applied {
     Complete,
     // The scale has been confirmed. Retry the scheme without failing that request.
-    DconfFailed,
+    ThemeFailed,
 }
 
 // The helper exits between the two GTK notifications. No guest lock or subprocess
@@ -198,7 +198,7 @@ async fn apply(
     desired: &watch::Receiver<Desired>,
 ) -> io::Result<Applied> {
     const NEEDS_SECOND_THEME: i32 = 10;
-    const DCONF_FAILED: i32 = 11;
+    const THEME_FAILED: i32 = 11;
     for finish in [false, true] {
         let mut command = user.command(helper, Spawn::default())?;
         command.arg(value.scheme.map_or("-", ColorScheme::as_str));
@@ -213,7 +213,7 @@ async fn apply(
             .map_err(|_| invalid("appearance helper unavailable"))?;
         match status.code() {
             Some(0) => return Ok(Applied::Complete),
-            Some(DCONF_FAILED) => return Ok(Applied::DconfFailed),
+            Some(THEME_FAILED) => return Ok(Applied::ThemeFailed),
             Some(NEEDS_SECOND_THEME) if !finish => {}
             _ => break,
         }
@@ -314,7 +314,7 @@ mod tests {
         fs::write(&status, "11").unwrap();
         appearance.set(ColorScheme::Dark).unwrap();
         appearance.scale(1).await.unwrap();
-        // A dconf failure retries even though XSettings already confirmed DPI.
+        // A GTK or dconf failure retries even though XSettings already confirmed DPI.
         assert_eq!(
             until_applied(&scratch, 3).await,
             ["- 2", "dark 1", "dark 1"]
