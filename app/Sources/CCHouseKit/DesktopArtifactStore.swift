@@ -2,6 +2,7 @@ import CCHCore
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 /// All preference and index mutations use the desktop lock. Downloads use a per-bundle
 /// lock in part/ so a new index can be accepted while a bundle is in flight.
@@ -10,6 +11,13 @@ struct DesktopArtifactStore: Sendable {
     var https = PluginHTTPS()
     var keys = DesktopAppIndex.productionKeys
     var now: @Sendable () -> Date = { Date() }
+
+    var downloadRetryDelays: [Duration] = [.seconds(1), .seconds(3)]
+    var downloadTimeout: Duration = .seconds(15 * 60)
+    private static let logger = Logger(subsystem: "com.cchouse.app", category: "DesktopDownload")
+    var logDownloadFailure: @Sendable (String) -> Void = { message in
+        logger.error("\(message, privacy: .public)")
+    }
 
     struct ShareRoot {
         let url: URL
@@ -282,7 +290,7 @@ struct DesktopArtifactStore: Sendable {
                progress: (@Sendable (DownloadProgress) -> Void)? = nil) async throws {
         let total = selection.downloadBytes
         progress?(.init(receivedBytes: 0, totalBytes: total))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(15 * 60))
+        let deadline = ContinuousClock.now.advanced(by: downloadTimeout)
         let prepared = try locked { apps -> (part: PluginDirectory?, previous: BundleLease?, cached: BundleLease?) in
             let library = try requireCurrent(selection, in: apps)
             if library.entries.first?.bundles.contains(.init(app: selection.app, variant: selection.variant)) == true {
@@ -319,8 +327,15 @@ struct DesktopArtifactStore: Sendable {
             }
         }
         let manifestURL = URL(string: "https://cchouse.app/apps/manifests/\(digest).json")!
-        let manifest = try await https.desktop(url: manifestURL, limit: Int(variant.manifestSize), deadline: deadline)
-        let verified = try DesktopAppManifest.verify(manifest, app: selection.app, variant: variant)
+        let (manifest, verified) = try await downloadVerified(url: manifestURL, size: variant.manifestSize,
+                                                               digest: digest, deadline: deadline) { data, actualDigest in
+            do {
+                return (data, try DesktopAppManifest.verify(data, app: selection.app, variant: variant))
+            } catch {
+                actualDigest = DesktopAppRules.digest(data)
+                throw error
+            }
+        }
 
         var missing = UInt64(manifest.count)
         for artifact in variant.artifacts {
@@ -435,49 +450,90 @@ struct DesktopArtifactStore: Sendable {
         let name = artifact.sha256 + ".deb"
         let file = try staging.openRegular(name, flags: O_RDWR, mode: 0o600) ?? staging.createFile(name)
         let size = try PluginFiles.stat(file.fileDescriptor).st_size
-        let offset: Int
-        if size == artifact.size {
-            if try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline) { return }
-            offset = 0
-        } else {
-            offset = size < artifact.size ? Int(size) : 0
+        if size == artifact.size,
+           try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline) { return }
+
+        try await downloadVerified(url: artifact.url, size: artifact.size, digest: artifact.sha256,
+                                   file: file, deadline: deadline, progress: progress) { _, actualDigest in
+            let valid = try Self.verify(file: file, digest: artifact.sha256, size: artifact.size,
+                                        deadline: deadline) { actualDigest = $0 }
+            guard valid else { throw DesktopAppError.invalidArtifact }
+            try file.synchronize()
         }
-        let meter = progress.map { report in
-            Task.detached {
-                while !Task.isCancelled {
-                    if let size = try? PluginFiles.stat(file.fileDescriptor).st_size {
-                        report(min(artifact.size, UInt64(max(0, size))))
-                    }
-                    try? await Task.sleep(for: .milliseconds(200))
-                }
-            }
-        }
-        defer { meter?.cancel() }
-        var attemptedResume = offset > 0
-        do {
-            _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, offset: offset,
-                                        deadline: deadline)
-        } catch PluginStoreError.invalidDownload where attemptedResume {
-            try file.truncate(atOffset: 0)
-            _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, deadline: deadline)
-            attemptedResume = false
-        }
-        var valid = try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline)
-        if !valid, attemptedResume {
-            try file.truncate(atOffset: 0)
-            _ = try await https.desktop(url: artifact.url, limit: Int(artifact.size), file: file, deadline: deadline)
-            valid = try Self.verify(file: file, digest: artifact.sha256, size: artifact.size, deadline: deadline)
-        }
-        guard valid else {
-            try file.truncate(atOffset: 0)
-            throw DesktopAppError.invalidArtifact
-        }
-        try file.synchronize()
-        meter?.cancel()
-        await meter?.value
     }
 
-    static func verify(file: FileHandle, digest: String, size: UInt64, deadline: ContinuousClock.Instant) throws -> Bool {
+    private func downloadVerified<T>(url: URL, size: UInt64, digest: String, file: FileHandle? = nil,
+                                     deadline: ContinuousClock.Instant, progress: (@Sendable (UInt64) -> Void)? = nil,
+                                     verify: (Data, inout String?) throws -> T) async throws -> T {
+        let attempts = downloadRetryDelays.count + 1
+        var attempt = 1
+        while true {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+            let staged = try file.map { try PluginFiles.stat($0.fileDescriptor).st_size } ?? 0
+            let offset = staged > 0 && staged < size ? Int(staged) : 0
+            var info = PluginHTTPS.Diagnostics()
+            var actualDigest: String?
+            do {
+                // Join the progress reader before verification, truncation or the next transfer.
+                let data = try await withThrowingTaskGroup(of: Void.self) { group in
+                    if let file, let progress {
+                        group.addTask {
+                            while !Task.isCancelled {
+                                if let bytes = try? PluginFiles.stat(file.fileDescriptor).st_size {
+                                    progress(min(size, UInt64(max(0, bytes))))
+                                }
+                                try await Task.sleep(for: .milliseconds(200))
+                            }
+                        }
+                    }
+                    defer { group.cancelAll() }
+                    return try await https.desktop(url: url, limit: Int(size), file: file, offset: offset,
+                                                   deadline: deadline) { info = $0 }
+                }
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+                info.reason = "verification"
+                return try verify(data, &actualDigest)
+            } catch {
+                try Task.checkCancellation()
+                let invalidResponse = error as? PluginStoreError == .invalidDownload
+                let invalidArtifact = error as? DesktopAppError == .invalidArtifact
+                let retryable = error is URLError || invalidResponse || (file != nil && invalidArtifact)
+                let now = ContinuousClock.now
+                let retryAt = retryable && attempt < attempts ? now.advanced(by: downloadRetryDelays[attempt - 1]) : nil
+                let retry = retryAt.map { $0 < deadline } ?? false
+                var hashes = ""
+                if let actualDigest, actualDigest != digest {
+                    info.reason = "checksum"
+                    hashes = " expectedSHA256=\(digest.prefix(12)) actualSHA256=\(actualDigest.prefix(12))"
+                }
+                logDownloadFailure("file=\(url.lastPathComponent) host=\(url.host ?? "-") attempt=\(attempt)/\(attempts) " +
+                    "status=\(info.status.map(String.init) ?? "-") expected=\(size) actual=\(info.received)\(hashes) " +
+                    "declaredLength=\(info.declaredLength.map(String.init) ?? "-") reason=\(info.reason) " +
+                    "error=\(Self.errorCode(error)) retry=\(retry)")
+                if invalidResponse || invalidArtifact { try file?.truncate(atOffset: 0) }
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { throw DesktopAppError.expired }
+                guard let retryAt else { throw error }
+                try await Task.sleep(until: min(deadline, retryAt), clock: .continuous)
+                attempt += 1
+            }
+        }
+    }
+
+    // NSError descriptions and userInfo may contain URLs, headers or file paths.
+    private static func errorCode(_ error: Error) -> String {
+        switch error {
+        case let url as URLError: return "URLError(\(url.errorCode))"
+        case let plugin as PluginStoreError: return "PluginStoreError.\(plugin)"
+        case let desktop as DesktopAppError: return "DesktopAppError.\(desktop)"
+        default: return "NSError(\((error as NSError).code))"
+        }
+    }
+
+    static func verify(file: FileHandle, digest: String, size: UInt64, deadline: ContinuousClock.Instant,
+                       reportDigest: (String) -> Void = { _ in }) throws -> Bool {
         let before = try PluginFiles.verifyRegular(file)
         guard before.st_size == size else { return false }
         try file.seek(toOffset: 0)
@@ -491,9 +547,11 @@ struct DesktopArtifactStore: Sendable {
             hash.update(data: piece)
         }
         let after = try PluginFiles.verifyRegular(file)
+        let actual = PluginTreeDigest.hex(hash.finalize())
+        reportDigest(actual)
         return bytes == size && before.st_size == after.st_size &&
             before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
-            PluginTreeDigest.hex(hash.finalize()) == digest
+            actual == digest
     }
 
     /// Called on main, with the reservation closure doing no asynchronous work and acquiring
