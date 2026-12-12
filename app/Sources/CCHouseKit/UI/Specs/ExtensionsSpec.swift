@@ -14,7 +14,6 @@ enum ExtensionsEntrySpec {
 /// official extensions missing from this index result, then locally installed ones. One row per `id`.
 struct ExtensionsSheetSpec: Encodable, Equatable {
     static let title = "扩展"
-    static let note = "由 Mac 下载，运行时使用账号网络。"
     static let loading = "正在读取扩展列表…"
     static let libraryUnreadable = ExtensionsCardSpec.libraryUnreadable
     static let retry = "重试"
@@ -34,7 +33,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     struct IndexItem: Equatable {
-        enum Block { case updateRequired, unsupported }
+        enum Block { case updateRequired, updateBase, unsupported }
 
         let id: String
         let name: String
@@ -44,7 +43,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     struct InstalledItem: Equatable {
-        enum Removal { case active, pendingAccounts, pendingUninstall, pendingCleanup }
+        enum Removal: Equatable { case active, pendingAccounts([String]), pendingUninstall, pendingCleanup }
 
         let id: String
         let name: String
@@ -63,8 +62,8 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         case resumeRemoval
         case update
         case updating(String)
-        /// 安装 disabled, help 「需要更新 cchouse」.
         case updateRequired
+        case updateBase
         case unsupported
     }
 
@@ -97,11 +96,13 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             case .resumeRemoval: return "继续移除"
             case .update: return "更新"
             case .updating(let progress): return "正在更新 \(progress)"
-            case .updateRequired, .unsupported: return "安装"
+            case .updateRequired: return "检查更新"
+            case .updateBase: return "更新运行环境"
+            case .unsupported: return "安装"
             }
         }
 
-        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update }
+        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update || action == .updateRequired || action == .updateBase }
         var secondaryActionTitle: String? { action == .update ? "移除" : nil }
     }
 
@@ -109,7 +110,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     let status: String?
     let statusIsError: Bool
     let retry: Bool
-    /// 扩展库无法读取: no list, no 安装 / 移除.
+    /// 无法读取已安装的扩展: no list, no 安装 / 移除.
     let libraryUnreadable: Bool
     let rows: [Row]
 
@@ -118,12 +119,12 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         statusIsError || !rows.isEmpty || installing || notice != nil || (afterRemoval && status == Self.loading)
     }
 
-    /// `library == nil` means 扩展库无法读取. `installing` maps an id to its progress text.
+    /// `library == nil` means 无法读取已安装的扩展. `installing` maps an id to its progress text.
     static func derive(listing: Listing, library: [InstalledItem]?, installing: [String: String] = [:],
                        removing: Set<String> = [], updateVersions: [String: String] = [:],
                        updating: [String: String] = [:]) -> Self {
         guard let library else {
-            return .init(status: libraryUnreadable, statusIsError: true, retry: false, libraryUnreadable: true, rows: [])
+            return .init(status: libraryUnreadable, statusIsError: true, retry: true, libraryUnreadable: true, rows: [])
         }
         var rows: [Row] = []
         var seen = Set<String>()
@@ -136,9 +137,9 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
                 (action, version) = (.removing, item.version)
             } else if let removal = item.removal {
                 let message = switch removal {
-                case .pendingCleanup: "移除未完成。点「继续移除」清理本机安装包。"
-                case .pendingAccounts: "移除未完成。请在相关账号中退出 \(DesktopAppUX.name)，再点「继续移除」。"
-                default: "移除未完成。点「继续移除」重试。"
+                case .pendingAccounts(let accounts):
+                    "请先在「\(accounts.joined(separator: "」「"))」中退出 \(DesktopAppUX.name)"
+                default: "移除未完成"
                 }
                 return Row(id: item.id, name: item.name, detail: message, badge: badge, action: .resumeRemoval)
             } else if let progress = updating[item.id] {
@@ -160,12 +161,12 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
                     rows.append(Row(id: entry.id, name: entry.name, detail: detail(entry.version, entry.description),
                                     badge: nil, action: .installing(progress)))
                 } else {
-                    let action: Action = switch entry.block {
-                    case nil: .install
-                    case .updateRequired: .updateRequired
-                    case .unsupported: .unsupported
+                    let (action, subtitle): (Action, String) = switch entry.block {
+                    case nil: (.install, detail(entry.version, entry.description))
+                    case .updateRequired: (.updateRequired, updateRequired)
+                    case .updateBase: (.updateBase, "更新后可在新账号中安装")
+                    case .unsupported: (.unsupported, DesktopAppUX.unsupported)
                     }
-                    let subtitle = action == .unsupported ? DesktopAppUX.unsupported : detail(entry.version, entry.description)
                     rows.append(Row(id: entry.id, name: entry.name, detail: subtitle, badge: nil, action: action))
                 }
             }
@@ -215,7 +216,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 
     /// Removal confirmation (native alert, `.destructive`).
     static func removeTitle(_ name: String) -> String { "移除「\(name)」？" }
-    static let removeMessage = "所有账号将停止使用此扩展。账号环境内的扩展数据会保留。"
+    static let removeMessage = "所有账号将停用此扩展，已有数据会保留。"
     static func updateTitle(_ name: String) -> String { "更新「\(name)」？" }
     static let updateMessage = "正在运行的扩展会短暂重启，数据与连接信息保留。"
 }
@@ -223,7 +224,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
 /// 概览「扩展」 card (docs/ux/README.md §11.3, docs/contracts/plugin.md §8.3).
 enum ExtensionsCardSpec {
     static let title = "扩展"
-    static let libraryUnreadable = "扩展库无法读取"
+    static let libraryUnreadable = "无法读取已安装的扩展"
     /// Below this card content width, status moves under the name.
     static let wrapWidth: CGFloat = 480
 
@@ -235,7 +236,7 @@ enum ExtensionsCardSpec {
         case rows
     }
 
-    /// `library == nil` means 扩展库无法读取.
+    /// `library == nil` means 无法读取已安装的扩展.
     static func content(installedCount: Int?) -> Content {
         guard let installedCount else { return .unreadable }
         return installedCount > 0 ? .rows : .hidden
@@ -276,7 +277,7 @@ struct PluginRowSpec: Encodable, Equatable {
 
     struct HostCheckbox: Encodable, Equatable {
         static let title = "接入本机 Claude Code"
-        static let interruptedUseGuidance = "上次接入中断，无法确定目标账号。请先核对本机 Claude Code 设置。确认没有需要保留的接入后，使用同一 cchouse 数据目录运行 cch plugin unuse 清理未完成的记录。"
+        static let interruptedUseGuidance = "上次接入中断，无法确定账号。请先核对本机 Claude Code 设置。确认无需保留后，在终端运行 cch plugin unuse。"
 
         let isOn: Bool
         var disabledReason: String? = nil
@@ -286,9 +287,31 @@ struct PluginRowSpec: Encodable, Equatable {
 
         enum Recovery: String, Encodable {
             case disconnect = "断开接入"
-            case check = "核对"
+            case check = "查看原因"
+            case restore = "恢复原设置"
             case guide = "恢复指引"
             case retry = "重试"
+        }
+
+        static func status(_ ownership: HostOwnership, _ runtime: PluginRuntimeAvailability) -> String? {
+            switch ownership {
+            case .unconfigured: return nil
+            case .partial: return "本机设置只改了一部分"
+            case .drifted, .missing: return "本机设置已更改"
+            case .unknown: return "无法确认接入状态"
+            case .restorePending: return "原设置未恢复"
+            case .verified:
+                return switch runtime {
+                case .stopped: "账号已关机，暂不可用"
+                case .starting: "正在启动，暂不可用"
+                case .stopping: "正在停止，暂不可用"
+                case .paused: "已暂停，暂不可用"
+                case .failed: "启动失败，暂不可用"
+                case .portInUse: "端口被占用，暂不可用"
+                case .unavailable: "暂不可用"
+                case .forwarding: "已接入"
+                }
+            }
         }
 
         var isEnabled: Bool { disabledReason == nil }
@@ -304,6 +327,8 @@ struct PluginRowSpec: Encodable, Equatable {
 
     /// 1…20, the contract row this state hit.
     let row: Int
+    enum Remedy: String, Encodable { case bind, restart, retry }
+    let remedy: Remedy?
     let state: String
     let text: String
     let red: Bool
@@ -319,11 +344,11 @@ struct PluginRowSpec: Encodable, Equatable {
 
     static func derive(_ f: Facts, name: String) -> Self {
         func row(_ n: Int, _ text: String, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
-                 address: String? = nil) -> Self {
+                 address: String? = nil, remedy: Remedy? = nil) -> Self {
             let checkbox: HostCheckbox?
-            let status = f.ownership?.status(f.runtimeAvailability)
+            let status = f.ownership.flatMap { HostCheckbox.status($0, f.runtimeAvailability) }
             if f.ownership == nil {
-                let checking = "正在核对本机接入…"
+                let checking = "正在检查接入状态…"
                 checkbox = f.hostEligible ? .init(isOn: false, disabledReason: checking, status: checking) : nil
             } else if f.ownership == .verified {
                 checkbox = .init(isOn: true, status: status)
@@ -331,7 +356,7 @@ struct PluginRowSpec: Encodable, Equatable {
                 let recovery: HostCheckbox.Recovery = switch f.ownership {
                 case .partial: .check
                 case .unknown: .retry
-                case .restorePending where !f.hasRestoreRecord: .guide
+                case .restorePending: f.hasRestoreRecord ? .restore : .guide
                 default: f.hasRestoreRecord ? .disconnect : .retry
                 }
                 checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery)
@@ -339,11 +364,11 @@ struct PluginRowSpec: Encodable, Equatable {
                 checkbox = nil
             } else if !enabled || !on {
                 let reason = enabled ? "先启动 \(name)" : (help ?? text)
-                checkbox = .init(isOn: false, disabledReason: reason)
+                checkbox = .init(isOn: false, disabledReason: reason, status: enabled ? "开启扩展后可接入" : nil)
             } else {
-                checkbox = .init(isOn: false, otherAccountLabel: f.otherActiveAccount.map { "当前：\($0)" })
+                checkbox = .init(isOn: false, otherAccountLabel: f.otherActiveAccount.map { "已接入「\($0)」" })
             }
-            return .init(row: n, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
+            return .init(row: n, remedy: remedy, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
                          address: address, hostCheckbox: checkbox, restoreRecord: f.hasRestoreRecord ? true : nil,
                          menu: address == nil ? [] : [.copyAddress, .copyToken])
         }
@@ -351,8 +376,8 @@ struct PluginRowSpec: Encodable, Equatable {
         case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)
         case .settingsUnreadable: return row(2, "扩展设置无法读取", red: true, on: false, enabled: false)
         case .notAllowed:
-            return f.hostDirect ? row(4, "此服务需要独立代理", on: false, enabled: false)
-                : row(3, "绑定网络后可用", on: false, enabled: false)
+            return f.hostDirect ? row(4, "需要独立网络", on: false, enabled: false, remedy: .bind)
+                : row(3, "需绑定独立网络", on: false, enabled: false, remedy: .bind)
         default: break
         }
         if !f.toggleAllowed, f.exportBanned { return row(5, "正在导出备份", on: f.enabled, enabled: false) }
@@ -362,13 +387,13 @@ struct PluginRowSpec: Encodable, Equatable {
         switch f.phase {
         case .stopped: return row(7, "未启动", on: false, enabled: true)
         case .waitingVM: return row(8, "开机后启动", on: true, enabled: true)
-        case .restartRequired: return row(10, "重启此账号后可用", on: true, enabled: true)
+        case .restartRequired: return row(10, "重启账号后可用", on: true, enabled: true, remedy: .restart)
         case .storeUnavailable: return row(11, "扩展存储异常", red: true, on: true, enabled: true)
         case .unsupported:
-            return row(13, DesktopAppUX.legacy, help: "在「偏好设置」中检查运行环境更新。", on: true, enabled: false)
+            return row(13, "这个账号建得较早，暂时用不了扩展", on: true, enabled: false)
         case .paused: return row(14, AccountPhase.pausedDisconnected.label, on: true, enabled: true)
         case .portInUse: return row(16, "端口被占用", red: true, on: true, enabled: true)
-        case .failed: return row(17, "启动失败", red: true, help: failureHelp(f.failureCode), on: true, enabled: true)
+        case .failed: return row(17, failureHelp(f.failureCode), red: true, on: true, enabled: true, remedy: .retry)
         case .unavailable: return row(18, "暂不可用", on: true, enabled: true)
         case .running:
             guard let port = f.port else { return row(20, "正在启动…", on: true, enabled: true) }
@@ -387,16 +412,16 @@ struct PluginRowSpec: Encodable, Equatable {
         switch restoration {
         case .success(nil): return nil
         case .success(let restored?): return restored.keptKeys.isEmpty ? "已断开接入，原设置已恢复" : "已断开接入，保留手动修改"
-        case .failure: return "已停止扩展，原设置待恢复。请运行 cch plugin unuse"
+        case .failure: return "扩展已停止，原设置未恢复"
         }
     }
 
-    /// 启动失败's hover: only display recognized reasons.
+    /// 启动失败: only display recognized reasons.
     static func failureHelp(_ code: String?) -> String {
         switch code {
         case "artifact_mismatch"?: return "扩展文件校验失败"
         case "stop_timeout"?: return "扩展未能按时停止"
-        default: return "服务启动失败，请关闭后再打开"
+        default: return "启动失败"
         }
     }
 }
@@ -415,13 +440,12 @@ struct HostConnectConfirmationSpec: Encodable, Equatable {
     let cancelTitle = "取消"
     let confirmTitle = "备份并接入"
 
-    init(pluginName: String, currentAddress: String, accountDisplayName: String, stashCount: Int) {
+    init(pluginName: String, currentAddress: String, accountDisplayName: String) {
         self.pluginName = pluginName
         self.currentAddress = currentAddress
         accountLabel = "账号 \(accountDisplayName)"
         title = "本机 Claude Code 接入 \(pluginName)？"
-        let backup = stashCount > 0 ? "原连接和 \(stashCount) 项模型设置" : "原连接"
-        message = "新开的会话将接入账号「\(accountDisplayName)」的 \(pluginName)。\(backup)会先备份，断开后自动恢复。"
+        message = "新会话将使用账号「\(accountDisplayName)」的 \(pluginName)。原设置会自动备份，断开后恢复。"
     }
 
     static func feedback(switchedFrom: String?, backedUp: Bool) -> (message: String, seconds: Double) {

@@ -222,7 +222,7 @@ final class PowerEntryTests: XCTestCase {
         rt.finishOperation(permit)
         boot(rt)
         model.updateBase()
-        XCTAssertEqual(model.toast?.message, "请先将所有账号关机")
+        XCTAssertEqual(model.toast?.message, "有账号在运行，请先关机")
     }
 
     func testEarlyTabChangeReleasesDesktopFocusRequest() async throws {

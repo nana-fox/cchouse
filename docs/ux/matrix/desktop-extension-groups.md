@@ -13,7 +13,7 @@
 | apps-empty-none-installed | 0 |  | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-failed-none-installed | 1 |  | 无法连接 | 1 | 1 |  | 无法连接 | 1 |
 | apps-loading-none-installed | 0 |  | — | 0 | 0 |  | 正在读取扩展列表… | 0 |
-| apps-unreadable | 1 |  | 应用库无法读取 | 1 | 0 | Hello HTTP | — | 0 |
+| apps-unreadable | 1 |  | 无法读取已安装的应用 | 1 | 1 | Hello HTTP | — | 0 |
 | apps-listed | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-delisted | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
 | apps-removing | 1 | Claude Desktop | — | 0 | 0 | Hello HTTP | — | 0 |
