@@ -12,7 +12,8 @@ struct ExtensionsCard: View {
     var preview: Preview?
     var application: (name: String, spec: DesktopAppRowSpec)?
     @State private var wrap = false
-    @State private var activation = HostActivationSnapshot.unknown
+    @State private(set) var activation: HostActivationSnapshot?
+    @State private var watchedReference: PluginHostActivation.Reference?
     @State private var revision = 0
 
     private struct Observation: Equatable {
@@ -45,7 +46,7 @@ struct ExtensionsCard: View {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
                         ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec, wrap: wrap,
-                                     activation: activation, refresh: refresh)
+                                     activation: activation ?? .unknown, refresh: refresh)
                     }
                 case .hidden:
                     EmptyView()
@@ -59,10 +60,10 @@ struct ExtensionsCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: Bool.self) { $0.size.width < ExtensionsCardSpec.wrapWidth } action: { wrap = $0 }
         }
-        .task(id: Observation(account: rt.id, content: content, reference: activation.reference)) {
+        .task(id: Observation(account: rt.id, content: content, reference: watchedReference)) {
             guard preview == nil, content == .rows else { return }
             await Self.observeActivation(in: model.store.paths, activation: model.store.hostActivation,
-                                         reference: activation.reference, refresh: refresh)
+                                         reference: watchedReference, refresh: refresh)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .task(id: revision) {
@@ -70,16 +71,33 @@ struct ExtensionsCard: View {
             let version = revision
             let store = model.store
             // Collapse editor bursts. A cancelled detached read can finish after a newer write.
-            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-            let result = await Task.detached(priority: .utility) { [host = store.hostActivation, paths = store.paths] in
-                HostPluginActivation.snapshot(host, in: paths)
-            }.value
-            guard !Task.isCancelled, version == revision else { return }
-            activation = result
+            do {
+                try await Task.sleep(for: .milliseconds(90))
+                let result = try await Self.readActivation {
+                    await Task.detached(priority: .utility) { [host = store.hostActivation, paths = store.paths] in
+                        HostPluginActivation.snapshot(host, in: paths)
+                    }.value
+                }
+                guard !Task.isCancelled, version == revision else { return }
+                activation = result
+                // A transient lock failure must not tear down and re-register the watches.
+                if result.ownership != .unknown { watchedReference = result.reference }
+            } catch { return }
         }
     }
 
-    private func refresh() { revision &+= 1 }
+    private func refresh() {
+        activation = nil
+        revision &+= 1
+    }
+
+    /// Unlocking an unchanged file produces no vnode event. Retry once, then offer manual retry.
+    static func readActivation(_ read: () async -> HostActivationSnapshot) async throws -> HostActivationSnapshot {
+        let first = await read()
+        guard first.ownership == .unknown else { return first }
+        try await Task.sleep(for: .milliseconds(200))
+        return await read()
+    }
 
     private var content: ExtensionsCardSpec.Content {
         switch preview {
@@ -93,7 +111,7 @@ struct ExtensionsCard: View {
         if case .rows(let rows)? = preview {
             return rows.map { (id: $0.name, name: $0.name, entry: nil, spec: $0.spec) }
         }
-        let activeAccountName = activation.reference.flatMap { model.runtime($0.account)?.config.displayName }
+        let activeAccountName = activation?.reference.flatMap { model.runtime($0.account)?.config.displayName }
         return (model.store.pluginLibrary?.plugins ?? []).map { entry in
             let facts = Self.facts(entry, rt: rt, activation: activation, activeAccountName: activeAccountName)
             return (id: entry.id, name: entry.name, entry: entry, spec: .derive(facts, name: entry.name))
@@ -150,10 +168,10 @@ struct ExtensionsCard: View {
 
     /// The live projection plus the account context its wording needs.
     static func facts(_ entry: PluginLibrary.Entry, rt: AccountRuntime,
-                      activation: HostActivationSnapshot = .absent,
+                      activation: HostActivationSnapshot? = .absent,
                       activeAccountName: String? = nil) -> PluginRowSpec.Facts {
-        let host = HostPluginActivation.row(activation, entry: entry, runtime: rt)
-        let active = activation.ownership == .verified ? activation.reference : nil
+        let host = activation.map { HostPluginActivation.row($0, entry: entry, runtime: rt) }
+        let active = activation?.ownership == .verified ? activation?.reference : nil
         let projection = rt.plugins.projection(entry)
         let guestReady = rt.plugins.supportsGuest == true
         let gate = rt.lifecycleRefusal
@@ -167,8 +185,8 @@ struct ExtensionsCard: View {
                      connecting: guestReady && !rt.netConnected && !rt.pluginNetworkPaused,
                      port: projection.port, failureCode: projection.failureCode,
                      hostEligible: manifest.map { HostPluginActivation.canUse($0.http) } ?? false,
-                     ownership: host.ownership, runtimeAvailability: host.runtimeAvailability,
-                     hasRestoreRecord: host.hasRestoreRecord && host.reference != nil,
+                     ownership: host?.ownership, runtimeAvailability: host?.runtimeAvailability ?? .unavailable,
+                     hasRestoreRecord: host?.hasRestoreRecord == true && host?.reference != nil,
                      otherActiveAccount: active.flatMap { $0.account == rt.id ? nil : (activeAccountName ?? $0.account.rawValue) })
     }
 }

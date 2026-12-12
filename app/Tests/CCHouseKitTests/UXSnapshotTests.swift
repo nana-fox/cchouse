@@ -2002,6 +2002,75 @@ final class UXSnapshotTests: XCTestCase {
                                                       hostEligible: true), name: "Example Adapter")),
     ])
 
+    func testExtensionsCardFirstReadAndUnverifiedRecord() async throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let entry = try ExtensionsUXFixture.entry()
+        let artifact = try ExtensionsUXFixture.installHostManifest(for: entry, in: rt.paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
+        func row(_ snapshot: HostActivationSnapshot?) -> PluginRowSpec {
+            .derive(ExtensionsCard.facts(entry, rt: rt, activation: snapshot), name: entry.name)
+        }
+        let reading = try XCTUnwrap(row(ExtensionsCard(rt: rt).activation).hostCheckbox)
+        XCTAssertNil(reading.recovery)
+        XCTAssertEqual(reading.status, "正在核对本机接入…")
+        XCTAssertFalse(reading.isEnabled || reading.isOn)
+        XCTAssertFalse(reading.accessibilityLabel.contains("接入待核对"))
+        XCTAssertFalse(reading.accessibilityLabel.contains("服务可用"))
+
+        let home = root.appendingPathComponent("host-home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let activation = PluginHostActivation(paths: rt.paths, home: home)
+        var settings = AccountPluginSettings()
+        settings.plugins[entry.id] = .init(enabled: true)
+        try settings.write(rt.id, in: rt.paths)
+        let credential = try PluginSecrets(paths: rt.paths).create(rt.id, plugin: entry.id, instance: settings.accountInstanceUUID)
+        let reference = PluginHostActivation.Reference(account: rt.id, accountInstanceUUID: settings.accountInstanceUUID,
+                                                       pluginID: entry.id, tokenVersion: credential.tokenVersion)
+        try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) {
+            HostPluginActivation.endpoint(for: $0, in: rt.paths)
+        }
+        func read() -> HostActivationSnapshot { HostPluginActivation.snapshot(activation, in: rt.paths) }
+        let file = try XCTUnwrap(activation.watchedSettingsFile)
+        let directory = open(file.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY)
+        defer { close(directory) }
+        XCTAssertEqual(flock(directory, LOCK_EX | LOCK_NB), 0)
+        let locked = row(read())
+        XCTAssertTrue(locked.hasRestoreRecord)
+        XCTAssertEqual(locked.hostCheckbox?.status, "接入待核对")
+        XCTAssertEqual(locked.hostCheckbox?.recovery, .retry)
+        var reads = 0
+        let recovered = try await ExtensionsCard.readActivation {
+            reads += 1
+            let snapshot = read()
+            if reads == 1 { XCTAssertEqual(flock(directory, LOCK_UN), 0) }
+            return snapshot
+        }
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(recovered.ownership, .verified)
+        XCTAssertTrue(try XCTUnwrap(row(recovered).hostCheckbox).isOn)
+        let lock = open(rt.paths.pluginHostActivationDir.appendingPathComponent(".host-activation.lock").path, O_RDONLY)
+        defer { close(lock) }
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        reads = 0
+        let busy = try await ExtensionsCard.readActivation { reads += 1; return read() }
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(row(busy).hostCheckbox?.recovery, .retry)
+        XCTAssertEqual(flock(lock, LOCK_UN), 0)
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var env = try XCTUnwrap(document["env"] as? [String: Any])
+        env.removeValue(forKey: PluginHostActivation.Key.authToken.rawValue)
+        document["env"] = env
+        try JSONSerialization.data(withJSONObject: document).write(to: file)
+        reads = 0
+        let partial = try await ExtensionsCard.readActivation { reads += 1; return read() }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(row(partial).hostCheckbox?.recovery, .check)
+        try Data("{".utf8).write(to: file)
+        XCTAssertEqual(row(read()).hostCheckbox?.recovery, .retry)
+    }
+
     func testExtensionsCardObservesFirstHostActivationAndRestore() async throws {
         let (model, root) = try makeModel(account: fixtureAccount())
         defer { dispose(model, root) }
@@ -2253,6 +2322,10 @@ final class UXSnapshotTests: XCTestCase {
         typealias F = PluginRowSpec.Facts
         let states: [(String, ExtensionsCard.Preview)] = [
             ("运行中", Self.runningCard),
+            ("读取中", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                    hostEligible: true, ownership: nil))),
+            ("有记录但无法核实", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                           ownership: .unknown, hasRestoreRecord: true))),
             ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
                                     ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true))),
             ("本机转发", Self.cardRow(F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,

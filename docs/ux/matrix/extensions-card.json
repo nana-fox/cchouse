@@ -572,6 +572,48 @@
   },
   {
     "content" : "rows",
+    "id" : "host-reading",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "正在核对本机接入…",
+        "isOn" : false,
+        "status" : "正在核对本机接入…"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 20,
+      "state" : "running",
+      "text" : "正在启动…",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
+    "id" : "host-unknown-recorded",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "接入待核对",
+        "isOn" : false,
+        "recovery" : "重试",
+        "status" : "接入待核对"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "restoreRecord" : true,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
     "id" : "host-partial",
     "spec" : {
       "hostCheckbox" : {

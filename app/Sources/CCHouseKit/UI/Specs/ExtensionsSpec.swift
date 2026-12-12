@@ -263,7 +263,8 @@ struct PluginRowSpec: Encodable, Equatable {
         var port: UInt16? = nil
         var failureCode: String? = nil
         var hostEligible = false
-        var ownership: HostOwnership = .unconfigured
+        /// nil while the card is waiting for its read, including a bounded retry.
+        var ownership: HostOwnership? = .unconfigured
         var runtimeAvailability: PluginRuntimeAvailability = .unavailable
         var hasRestoreRecord = false
         var otherActiveAccount: String? = nil
@@ -316,14 +317,17 @@ struct PluginRowSpec: Encodable, Equatable {
         func row(_ n: Int, _ text: String, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
                  address: String? = nil) -> Self {
             let checkbox: HostCheckbox?
-            let status = f.ownership.status(f.runtimeAvailability)
-            if f.ownership == .verified {
+            let status = f.ownership?.status(f.runtimeAvailability)
+            if f.ownership == nil {
+                let checking = "正在核对本机接入…"
+                checkbox = f.hostEligible ? .init(isOn: false, disabledReason: checking, status: checking) : nil
+            } else if f.ownership == .verified {
                 checkbox = .init(isOn: true, status: status)
             } else if let status, f.hasRestoreRecord || f.hostEligible {
                 let recovery: HostCheckbox.Recovery = switch f.ownership {
                 case .partial: .check
-                case .unknown: f.hasRestoreRecord ? .check : .retry
-                default: f.hasRestoreRecord ? .disconnect : .check
+                case .unknown: .retry
+                default: f.hasRestoreRecord ? .disconnect : .retry
                 }
                 checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery)
             } else if !f.hostEligible {

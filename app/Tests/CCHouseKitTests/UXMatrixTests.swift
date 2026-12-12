@@ -889,6 +889,16 @@ final class UXMatrixTests: XCTestCase {
             (.restorePending, "原设置待恢复", .disconnect),
             (.unknown, "接入待核对", .retry),
         ]
+        let loading = PluginRowSpec.derive(F(phase: .running, enabled: true, toggleAllowed: true,
+                                              hostEligible: true, ownership: nil, runtimeAvailability: .forwarding),
+                                            name: "Hello HTTP")
+        XCTAssertEqual(loading.hostCheckbox, .init(isOn: false, disabledReason: "正在核对本机接入…", status: "正在核对本机接入…"))
+        rows.append(Row(id: "host-reading", content: .rows, spec: loading))
+        let unreadable = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                                ownership: .unknown, hasRestoreRecord: true), name: "Hello HTTP")
+        XCTAssertEqual(unreadable.hostCheckbox?.recovery, .retry)
+        XCTAssertTrue(unreadable.hasRestoreRecord)
+        rows.append(Row(id: "host-unknown-recorded", content: .rows, spec: unreadable))
         for (ownership, status, action) in recovery {
             let spec = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
                                               ownership: ownership, hasRestoreRecord: ownership != .unknown), name: "Hello HTTP")
