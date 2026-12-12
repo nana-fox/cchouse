@@ -102,13 +102,13 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
     /// Short Chinese title for the failing check.
     public var title: String {
         switch kind {
-        case .upstreamConnect: return "连接代理失败"
+        case .upstreamConnect: return "连接网络失败"
         case .tlsHandshake: return "TLS/REALITY 握手失败"
-        case .proxyAuth: return "代理用户名或密码错误"
-        case .dnsProbe: return "无法经代理解析域名"
-        case .dnsHijack: return "域名解析被改写（fake-ip）"
+        case .proxyAuth: return "网络用户名或密码错误"
+        case .dnsProbe: return "无法经此网络解析网址"
+        case .dnsHijack: return "网址解析被改写（fake-ip）"
         case .exitLookup: return "出口 IP 查询失败"
-        case .config: return "代理参数不受支持"
+        case .config: return "网络参数不受支持"
         case .unknown: return "检测失败"
         }
     }
@@ -116,11 +116,11 @@ public struct NetHelperFailure: Error, Equatable, Sendable, CustomStringConverti
     /// User-facing hint for kinds whose helper text may still be generic.
     public var hint: String? {
         switch kind {
-        case .upstreamConnect: return "请确认代理地址和端口可连接；经中转连接时，中转代理也要可用。"
-        case .tlsHandshake: return "请核对 VLESS REALITY 的 pbk / sni / sid / flow 是否与服务端一致，或代理是否被拦截。"
-        case .proxyAuth: return "请核对代理的用户名、密码或 UUID。"
-        case .dnsProbe: return "经代理的 TCP 域名解析（53 / 443 端口）未通过，请确认代理支持 TCP 转发并能返回有效解析结果。"
-        case .dnsHijack: return "若连接的是本机 Clash / Surge 等代理软件端口，请关闭其 fake-ip，或换用远程代理。"
+        case .upstreamConnect: return "请确认网络地址和端口可连接；经中转连接时，中转网络也要可用。"
+        case .tlsHandshake: return "请核对 VLESS REALITY 的 pbk / sni / sid / flow 是否与服务端一致，或连接是否被拦截。"
+        case .proxyAuth: return "请核对网络的用户名、密码或 UUID。"
+        case .dnsProbe: return "经此网络的 TCP 网址解析（53 / 443 端口）未通过，请确认网络支持 TCP 转发并能返回有效解析结果。"
+        case .dnsHijack: return "若连接的是本机 Clash / Surge 等软件端口，请关闭其 fake-ip，或换用远程网络。"
         case .exitLookup, .config, .unknown: return nil
         }
     }

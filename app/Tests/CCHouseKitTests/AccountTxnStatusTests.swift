@@ -7,11 +7,11 @@ final class AccountTxnStatusTests: XCTestCase {
         let cases: [(AccountTxn.Kind, String, String)] = [
             (.create, "create", "正在创建账号…"),
             (.delete, "delete", "正在删除账号…"),
-            (.bind, "bind", "正在切换网络…"),
-            (.reset, "reset", "正在重置账号环境…"),
-            (.restart, "restart", "正在重启账号环境…"),
+            (.bind, "bind", "正在切换到独立网络…"),
+            (.reset, "reset", "正在重置账号…"),
+            (.restart, "restart", "正在重启账号…"),
             (.exportBackup, "exportBackup", "正在导出备份…"),
-            (.restore, "restore", "正在恢复登录态…"),
+            (.restore, "restore", "正在恢复登录状态…"),
             (.configurePlugin, "configurePlugin", "正在更新扩展…"),
             (.desktopApps, "desktopApps", "正在处理桌面应用…")
         ]

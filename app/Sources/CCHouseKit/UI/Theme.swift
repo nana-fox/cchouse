@@ -509,9 +509,10 @@ struct DefaultPill: View {
     }
 }
 
-/// Red error bar: the full message on as many lines as it needs, selectable, with a copy button.
+/// Red error bar: the full message on as many lines as it needs, selectable, with an optional copy button.
 struct ErrorNote: View {
     var text: String
+    var showCopy: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -521,12 +522,14 @@ struct ErrorNote: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            HStack {
-                Spacer()
-                CCCopyLink(title: "复制错误信息") {
-                    CCCopyLink.copyText(text)
+            if showCopy {
+                HStack {
+                    Spacer()
+                    CCCopyLink(title: "复制错误信息") {
+                        CCCopyLink.copyText(text)
+                    }
+                    .id(text)
                 }
-                .id(text)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)

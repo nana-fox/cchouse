@@ -22,11 +22,12 @@ final class V014UITests: XCTestCase {
     }
 
     func testBackupAndAccountRiskCopy() {
-        for message in [DialogsModifier.resetMessage, DialogsModifier.deleteMessage, ExportBackupSheet.exportNote] {
+        for message in [DialogsModifier.resetMessage, DialogsModifier.deleteMessage] {
             XCTAssertTrue(message.contains("备份不含桌面应用资料"))
             XCTAssertTrue(message.contains("其他文件"))
         }
-        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留网络设置和项目文件夹授权"))
+        XCTAssertTrue(ExportBackupSheet.exportNote.contains("不含桌面应用及扩展数据"))
+        XCTAssertTrue(DialogsModifier.resetMessage.contains("保留网络配置和项目文件夹授权"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("永久删除"))
         XCTAssertTrue(DialogsModifier.deleteMessage.contains("Mac 上已授权的项目文件夹"))
     }
@@ -34,7 +35,7 @@ final class V014UITests: XCTestCase {
     func testActionableTerminology() {
         let failure = AccountBackupCoordinator.BackupError.guestFailed("账号环境未返回有效的浏览器暂停令牌")
         XCTAssertEqual(ExportBackupSheet.exportError(failure), "未能确认浏览器已暂停，请重试导出。")
-        XCTAssertEqual(DisconnectBanner.restartMessage, "已暂停联网。请先保存工作，将此账号关机后再启动。")
+        XCTAssertEqual(DisconnectBanner.restartMessage, "网络异常，已暂停联网。保存工作后请重启此账号。")
         XCTAssertEqual(NodeSpec.disabledProtocols[.hysteria2], "当前不支持 Hysteria2，请换用支持的代理链接。")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(memoryRequired: true)).text, "需标准账号（6 GB）")
         XCTAssertEqual(DesktopAppRowSpec.derive(.init(stopped: true)).text, "账号已关机")

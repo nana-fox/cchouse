@@ -143,12 +143,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
         var title: String {
             switch self {
-            case .ordinary: return "账号环境服务未响应"
-            case .boundFixedNode: return "已绑定网络，账号环境未响应"
+            case .ordinary: return "账号未响应"
+            case .boundFixedNode: return "已绑定网络，账号未响应"
             }
         }
 
-        var description: String { "\(title)。可关机后重新启动。" }
+        var description: String { "\(title)，请重启后再试。" }
         var errorDescription: String? { description }
     }
 
@@ -1410,7 +1410,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         waiters.forEach { $0(text) }
     }
 
-    static let fixedNodeBindingStatus = "正在切换网络…"
+    static let fixedNodeBindingStatus = "正在切换到独立网络…"
 
     nonisolated static func canResumeBindingVM(expected: UUID, current: UUID?, running: Bool, fixedNodeLocked: Bool) -> Bool {
         expected == current && running && fixedNodeLocked

@@ -169,7 +169,7 @@
       "exit" : "hidden",
       "open" : "disabled",
       "red" : false,
-      "text" : "绑定网络后可用"
+      "text" : "绑定代理后可用"
     }
   },
   {

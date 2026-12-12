@@ -12,8 +12,8 @@ struct MoreMenuSpec: Encodable, Equatable {
 
         var title: String {
             switch self {
-            case .copyCommand: "复制命令"
-            case .setDefault: "设为默认"
+            case .copyCommand: "复制终端命令"
+            case .setDefault: "设为命令行默认账号"
             case .restart: "重启账号"
             case .exportBackup: "导出备份…"
             case .extensions: ExtensionsEntrySpec.title

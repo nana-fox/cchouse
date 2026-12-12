@@ -22,7 +22,7 @@
 | restart | 重启此账号后可用 | disabled | available | 0 |
 | memory | 需标准账号（6 GB） | disabled | available | 0 |
 | offline | 联网后可用 | disabled | available | 0 |
-| not-bound | 绑定网络后可用 | disabled | hidden | 0 |
+| not-bound | 绑定代理后可用 | disabled | hidden | 0 |
 | connecting | 正在连接… | disabled | hidden | 0 |
 | network-paused | 已暂停联网 | disabled | available | 0 |
 | legacy | 请更新运行环境后新建账号 | disabled | hidden | 0 |

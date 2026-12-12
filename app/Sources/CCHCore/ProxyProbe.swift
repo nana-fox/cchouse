@@ -147,9 +147,9 @@ public enum NodeCheckStep: Int, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .connectivity: return "连接代理"
-        case .stableIP: return "IP 固定"
-        case .dns: return "域名解析"
+        case .connectivity: return "连接网络"
+        case .stableIP: return "固定 IP"
+        case .dns: return "网址解析"
         }
     }
 }

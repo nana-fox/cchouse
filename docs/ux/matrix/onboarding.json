@@ -7,7 +7,7 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "可为各账号选择不同网络出口。断开时暂停联网，不转直连。",
+        "detail" : "每个账号可用独立网络。断开时暂停联网，不会切回本机网络。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
@@ -29,19 +29,19 @@
     "bullets" : [
 
     ],
-    "footnote" : "也可以先选「离线」，以后再随时绑定网络。",
+    "footnote" : "也可以先选「离线」，以后再随时绑定独立网络。",
     "headline" : "选一种联网方式",
     "lead" : "新建账号时，按你手头的情况选择即可：",
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "请为不同账号选择不同出口并核对 IP。网络断开时暂停联网，不会改用本机网络。",
+        "detail" : "为不同账号配置独立出口并核对 IP。网络断开时暂停联网，不会切回本机网络。",
         "recommended" : true,
-        "title" : "独立代理"
+        "title" : "独立网络"
       },
       {
         "badge" : "免设置",
-        "detail" : "无需设置代理，直接通过这台 Mac 上网。多个账号会共用同一个 IP。",
+        "detail" : "无需额外网络设置，直接使用这台 Mac 的网络。多个账号会共用同一个 IP。",
         "recommended" : false,
         "title" : "本机网络"
       }
@@ -62,7 +62,7 @@
         "title" : "终端"
       },
       {
-        "detail" : "在偏好设置启用 cch，选好默认账号，在已授权目录运行 cch claude。",
+        "detail" : "在偏好设置启用命令行工具后，可在 Mac 终端直接运行 cch claude。",
         "icon" : "apple.terminal",
         "title" : "外部终端"
       }
@@ -83,7 +83,7 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "可为各账号选择不同网络出口。断开时暂停联网，不转直连。",
+        "detail" : "每个账号可用独立网络。断开时暂停联网，不会切回本机网络。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
@@ -107,19 +107,19 @@
     "bullets" : [
 
     ],
-    "footnote" : "也可以先选「离线」，以后再随时绑定网络。",
+    "footnote" : "也可以先选「离线」，以后再随时绑定独立网络。",
     "headline" : "选一种联网方式",
     "lead" : "新建账号时，按你手头的情况选择即可：",
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "请为不同账号选择不同出口并核对 IP。网络断开时暂停联网，不会改用本机网络。",
+        "detail" : "为不同账号配置独立出口并核对 IP。网络断开时暂停联网，不会切回本机网络。",
         "recommended" : true,
-        "title" : "独立代理"
+        "title" : "独立网络"
       },
       {
         "badge" : "免设置",
-        "detail" : "无需设置代理，直接通过这台 Mac 上网。多个账号会共用同一个 IP。",
+        "detail" : "无需额外网络设置，直接使用这台 Mac 的网络。多个账号会共用同一个 IP。",
         "recommended" : false,
         "title" : "本机网络"
       }
@@ -142,7 +142,7 @@
         "title" : "终端"
       },
       {
-        "detail" : "在偏好设置启用 cch，选好默认账号，在已授权目录运行 cch claude。",
+        "detail" : "在偏好设置启用命令行工具后，可在 Mac 终端直接运行 cch claude。",
         "icon" : "apple.terminal",
         "title" : "外部终端"
       }
@@ -165,7 +165,7 @@
         "title" : "独立登录"
       },
       {
-        "detail" : "可为各账号选择不同网络出口。断开时暂停联网，不转直连。",
+        "detail" : "每个账号可用独立网络。断开时暂停联网，不会切回本机网络。",
         "icon" : "network.badge.shield.half.filled",
         "title" : "独立网络"
       },
@@ -190,19 +190,19 @@
 
     ],
     "docsLinkTitle" : "完整说明",
-    "footnote" : "也可以先选「离线」，以后再随时绑定网络。",
+    "footnote" : "也可以先选「离线」，以后再随时绑定独立网络。",
     "headline" : "选一种联网方式",
     "lead" : "新建账号时，按你手头的情况选择即可：",
     "networkCards" : [
       {
         "badge" : "推荐",
-        "detail" : "请为不同账号选择不同出口并核对 IP。网络断开时暂停联网，不会改用本机网络。",
+        "detail" : "为不同账号配置独立出口并核对 IP。网络断开时暂停联网，不会切回本机网络。",
         "recommended" : true,
-        "title" : "独立代理"
+        "title" : "独立网络"
       },
       {
         "badge" : "免设置",
-        "detail" : "无需设置代理，直接通过这台 Mac 上网。多个账号会共用同一个 IP。",
+        "detail" : "无需额外网络设置，直接使用这台 Mac 的网络。多个账号会共用同一个 IP。",
         "recommended" : false,
         "title" : "本机网络"
       }
@@ -224,7 +224,7 @@
         "title" : "终端"
       },
       {
-        "detail" : "在偏好设置启用 cch，选好默认账号，在已授权目录运行 cch claude。",
+        "detail" : "在偏好设置启用命令行工具后，可在 Mac 终端直接运行 cch claude。",
         "icon" : "apple.terminal",
         "title" : "外部终端"
       }

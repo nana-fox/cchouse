@@ -31,7 +31,7 @@ struct ExportBackupSheet: View {
     }
 
     /// The form's standing note (docs/ux/README.md §8).
-    static let exportNote = "导出期间内置浏览器会短时暂停。" + DesktopAppUX.backupExclusions
+    static let exportNote = ExportSheetSpec.standardNote
 
     private var hasExportableSecret: Bool {
         ExportSheetSpec.includesNodeSecret(mode: rt.mode, needsBinding: NodeWizard.needsBinding(rt))
@@ -97,15 +97,11 @@ struct ExportBackupSheet: View {
     private var content: some View {
         switch phase {
         case .form:
-            Text("账号：\(rt.config.displayName)（\(rt.id.rawValue)）")
+            Text("账号：\(rt.config.displayName)")
                 .font(.cc(.footnote, weight: .medium))
                 .foregroundStyle(Palette.ink)
 
-            NoteBox(tone: .neutral, text: Self.exportNote)
-
-            if let nodeNote = spec.nodeNote {
-                NoteBox(tone: .neutral, text: nodeNote)
-            }
+            NoteBox(tone: .neutral, text: spec.nodeNote ?? ExportSheetSpec.standardNote)
 
             if let refusal {
                 NoteBox(tone: .amber, text: refusal)
@@ -258,7 +254,7 @@ struct RestoreBackupSheet {
         switch flow.phase {
         case .pickFile:
             HStack(spacing: 8) {
-                Text(flow.selectedURL?.lastPathComponent ?? "尚未选择 .cchbackup 备份文件")
+                Text(flow.selectedURL?.lastPathComponent ?? "请选择备份文件（.cchbackup）")
                     .font(.cc(.footnote, design: flow.selectedURL == nil ? .default : .monospaced))
                     .foregroundStyle(flow.selectedURL == nil ? Palette.ink3 : Palette.ink)
                     .lineLimit(1)
@@ -292,6 +288,9 @@ struct RestoreBackupSheet {
                 Image(systemName: "checkmark.circle.fill").font(.cc(.status)).foregroundStyle(Palette.green)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(rt?.config.displayName ?? id.rawValue) 已恢复").bold().foregroundStyle(Palette.ink)
+                    if let pendingNote = spec.pendingNote {
+                        Text(pendingNote).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                    }
                     if let note = spec.browserNote {
                         Text(note).font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                     }
@@ -312,15 +311,9 @@ struct RestoreBackupSheet {
             CCTextField(text: $flow.displayName, placeholder: "账号名称", error: flow.nameError)
         }
 
-        if let id = flow.accountID {
-            Text("账号 ID：\(id.rawValue)")
-                .font(.cc(.caption, design: .monospaced))
-                .foregroundStyle(Palette.ink2)
-        }
-
         HStack(spacing: 6) {
-            badge("Claude 登录态", included: m.contents.hasClaudeState)
-            badge("浏览器登录态", included: m.contents.hasBrowserState)
+            badge("Claude 登录", included: m.contents.hasClaudeState)
+            badge("浏览器登录", included: m.contents.hasBrowserState)
             if inspected.restoresFixedNode, !inspected.hasProxySecret {
                 badge("需重绑网络", included: false)
             }
@@ -354,7 +347,7 @@ struct RestoreBackupSheet {
                 text: "当前运行环境的 Chromium（\(dstMajor)）低于备份来源（\(srcMajor)），禁止降级导入浏览器配置。"
             )
             if m.contents.hasClaudeState {
-                Toggle("仅恢复 Claude 登录态与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
+                Toggle("仅恢复 Claude 登录与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
             }

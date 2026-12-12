@@ -114,6 +114,7 @@
       "canGoToNew" : false,
       "hasCancel" : false,
       "isWorking" : false,
+      "pendingNote" : "备份中的网络不可用，绑定独立网络后即可启动。",
       "primaryTitle" : "绑定网络"
     }
   },

@@ -130,7 +130,7 @@ struct SidebarRow: View {
             Button(PowerControlSpec.title(rt.vmState)) { model.powerToggle(rt) }
                 .disabled(powerRefusal != nil)
             if let powerRefusal { Text(powerRefusal) }
-            if model.showsDefaultControls, !model.isDefault(rt) { Button("设为默认") { model.setDefault(rt) } }
+            if model.showsDefaultControls, !model.isDefault(rt) { Button("设为命令行默认账号") { model.setDefault(rt) } }
         }
     }
 
@@ -180,12 +180,11 @@ struct WorkspaceView: View {
                 case .disconnect?:
                     DisconnectBanner(rt: rt)
                 case .startupError(let err)?:
-                    // The button is the hint: 关机, then start again.
                     errorBanner(err) {
-                        let refusal = rt.powerControl.shutdownRefusal
-                        Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
+                        let refusal = rt.powerControl.restartRefusal
+                        Button("重启") { model.restart(rt) }.buttonStyle(.cc)
                             .disabled(refusal != nil)
-                            .help(refusal ?? "关机")
+                            .help(refusal ?? "重启账号")
                     }
                 case .error(let err)?:
                     errorBanner(err) {
@@ -341,7 +340,7 @@ struct MoreMenu: View {
                         perform(item.action)
                     } label: {
                         Text(item.title)
-                        if let subtitle = Self.menuSubtitle(for: item) {
+                        if let subtitle = Self.menuSubtitle(for: item, headerStatus: headerStatus) {
                             Text(subtitle)
                         }
                     }
@@ -361,6 +360,18 @@ struct MoreMenu: View {
         item.disabledReason
     }
 
+    static func menuSubtitle(for item: MoreMenuSpec.Item, headerStatus: String?) -> String? {
+        guard let reason = item.disabledReason, reason != headerStatus else { return nil }
+        return reason
+    }
+
+    private var headerStatus: String? {
+        for entry in spec.entries {
+            if case .status(let text) = entry { return text }
+        }
+        return nil
+    }
+
     private var spec: MoreMenuSpec {
         model.moreMenuSpec(for: rt, cliInstalled: previewCLIInstalled)
     }
@@ -377,7 +388,7 @@ struct MoreMenu: View {
                 case .separator:
                     Rectangle().fill(Palette.hairline2).frame(height: 0.5).padding(.horizontal, 8).padding(.vertical, 4)
                 case .item(let item):
-                    MoreMenuRow(title: item.title, subtitle: Self.menuSubtitle(for: item), danger: item.danger) {
+                    MoreMenuRow(title: item.title, subtitle: Self.menuSubtitle(for: item, headerStatus: headerStatus), danger: item.danger) {
                         perform(item.action)
                     }
                     .disabled(!isEnabled(item))
@@ -459,10 +470,10 @@ struct DisconnectBanner: View {
             }
             Spacer()
             if restartRequired {
-                let refusal = rt.powerControl.shutdownRefusal
-                Button(PowerControlSpec.title(.running)) { model.powerToggle(rt) }.buttonStyle(.cc)
+                let refusal = rt.powerControl.restartRefusal
+                Button("重启") { model.restart(rt) }.buttonStyle(.cc)
                     .disabled(refusal != nil)
-                    .help(refusal ?? "关机")
+                    .help(refusal ?? "重启账号")
             } else {
                 HStack(spacing: 7) {
                     Button("更换") { model.sheet = .replaceNode(rt) }.buttonStyle(.cc)
@@ -476,7 +487,7 @@ struct DisconnectBanner: View {
     }
 
     /// Same words as the sidebar and toolbar's 已暂停联网 (docs/ux/README.md §9).
-    static let restartMessage = AccountPhase.pausedDisconnected.label + "。请先保存工作，将此账号关机后再启动。"
+    static let restartMessage = "网络异常，" + AccountPhase.pausedDisconnected.label + "。保存工作后请重启此账号。"
     static let title = "网络已断开，" + AccountPhase.pausedDisconnected.label
 }
 
@@ -556,6 +567,13 @@ struct WelcomeView: View {
                 .fill(Palette.hairline)
                 .frame(height: 0.5)
                 .padding(.vertical, 16)
+
+            if let disabledReason = model.welcomeDisabledReason {
+                Text(disabledReason)
+                    .font(.cc(.footnote))
+                    .foregroundStyle(Palette.ink3)
+                    .padding(.bottom, 10)
+            }
 
             HStack(spacing: 10) {
                 Button(OnboardingSpec.restoreTitle) {
