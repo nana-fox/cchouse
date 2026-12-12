@@ -899,6 +899,11 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(unreadable.hostCheckbox?.recovery, .retry)
         XCTAssertTrue(unreadable.hasRestoreRecord)
         rows.append(Row(id: "host-unknown-recorded", content: .rows, spec: unreadable))
+        let interrupted = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                                 hostEligible: true, ownership: .restorePending), name: "Hello HTTP")
+        XCTAssertEqual(interrupted.hostCheckbox?.recovery, .guide)
+        XCTAssertFalse(interrupted.hasRestoreRecord)
+        rows.append(Row(id: "host-interrupted-first-use", content: .rows, spec: interrupted))
         for (ownership, status, action) in recovery {
             let spec = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
                                               ownership: ownership, hasRestoreRecord: ownership != .unknown), name: "Hello HTTP")

@@ -274,6 +274,7 @@ struct PluginRowSpec: Encodable, Equatable {
 
     struct HostCheckbox: Encodable, Equatable {
         static let title = "接入本机 Claude Code"
+        static let interruptedUseGuidance = "上次接入中断，无法确定目标账号。请先核对本机 Claude Code 设置。确认没有需要保留的接入后，使用同一 cchouse 数据目录运行 cch plugin unuse 清理未完成的记录。"
 
         let isOn: Bool
         var disabledReason: String? = nil
@@ -284,6 +285,7 @@ struct PluginRowSpec: Encodable, Equatable {
         enum Recovery: String, Encodable {
             case disconnect = "断开接入"
             case check = "核对"
+            case guide = "恢复指引"
             case retry = "重试"
         }
 
@@ -327,6 +329,7 @@ struct PluginRowSpec: Encodable, Equatable {
                 let recovery: HostCheckbox.Recovery = switch f.ownership {
                 case .partial: .check
                 case .unknown: .retry
+                case .restorePending where !f.hasRestoreRecord: .guide
                 default: f.hasRestoreRecord ? .disconnect : .retry
                 }
                 checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery)

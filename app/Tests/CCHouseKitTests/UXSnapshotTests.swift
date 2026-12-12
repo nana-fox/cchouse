@@ -2002,6 +2002,172 @@ final class UXSnapshotTests: XCTestCase {
                                                       hostEligible: true), name: "Example Adapter")),
     ])
 
+    private func withActivatedCard(_ test: @MainActor (AppModel, AccountRuntime, PluginLibrary.Entry, URL) throws -> Void) throws {
+        let root = URL(fileURLWithPath: "/tmp/cch-card-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let home = root.appendingPathComponent("host-home")
+        let activation = PluginHostActivation(paths: paths, home: home)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore(), hostActivation: activation)
+        try store.prepareDirectories()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        try store.save(fixtureAccount())
+        let model = try AppModel(paths: paths, secrets: store.secrets, hostActivation: activation)
+        defer { model.shutdownControl() }
+        let rt = try XCTUnwrap(model.selected)
+        let entry = try ExtensionsUXFixture.entry()
+        let artifact = try ExtensionsUXFixture.installHostManifest(for: entry, in: paths)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: artifact.path) }
+        var library = PluginLibrary()
+        library.plugins = [entry]
+        model.store.pluginLibrary = library
+        var settings = AccountPluginSettings()
+        settings.plugins[entry.id] = .init(enabled: true)
+        try settings.write(rt.id, in: paths)
+        let credential = try PluginSecrets(paths: paths).create(rt.id, plugin: entry.id, instance: settings.accountInstanceUUID)
+        let reference = PluginHostActivation.Reference(account: rt.id, accountInstanceUUID: settings.accountInstanceUUID,
+                                                       pluginID: entry.id, tokenVersion: credential.tokenVersion)
+        try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) {
+            HostPluginActivation.endpoint(for: $0, in: paths)
+        }
+        try test(model, rt, entry, XCTUnwrap(activation.watchedSettingsFile))
+    }
+
+    func testActivatedCardKeepsCheckedActionDuringRefresh() throws {
+        try withActivatedCard { model, rt, _, file in
+            let assistive = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+            _ = NSApplication.shared.perform(assistive, with: true as NSNumber, with: "AXEnhancedUserInterface")
+            defer { _ = NSApp.perform(assistive, with: false as NSNumber, with: "AXEnhancedUserInterface") }
+            let view = host(ExtensionsCard(rt: rt), model: model)
+            let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 560, height: 260),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            defer { window.contentView = nil; window.close() }
+            func labels() -> [String] {
+                var result: [String] = []
+                func visit(_ node: AnyObject, depth: Int) {
+                    guard depth < 40 else { return }
+                    if let label = node.accessibilityLabel?() ?? node.accessibilityTitle?(),
+                       label.contains(PluginRowSpec.HostCheckbox.title) { result.append(label) }
+                    for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject, depth: depth + 1) }
+                }
+                visit(view, depth: 0)
+                return result
+            }
+            settle(view, seconds: 0.5)
+            let verified = labels()
+            XCTAssertTrue(verified.contains { $0.contains("本机已配置 · 账号已关机，服务不可用") })
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            settle(view, seconds: 0.03)
+            XCTAssertEqual(labels(), verified)
+            try Data().write(to: file.deletingLastPathComponent().appendingPathComponent("unrelated"))
+            settle(view, seconds: 0.04)
+            XCTAssertEqual(labels(), verified)
+            settle(view, seconds: 0.25)
+            XCTAssertEqual(labels(), verified)
+            try Data("{}".utf8).write(to: file, options: .atomic)
+            settle(view, seconds: 0.35)
+            XCTAssertTrue(labels().contains { $0.contains("本机设置已更改") })
+        }
+    }
+
+    func testActivatedCardFirstInterruptedUseNeedsRecoveryGuidance() throws {
+        try withActivatedCard { model, rt, entry, file in
+            // Recreate the pre-rename state of a first use. There is no previous target.
+            let staged = file.deletingLastPathComponent().appendingPathComponent(".host-activation-\(UUID().uuidString).tmp")
+            try FileManager.default.moveItem(at: file, to: staged)
+            var info = stat()
+            XCTAssertEqual(lstat(staged.path, &info), 0)
+            let state = rt.paths.pluginHostActivationFile
+            var record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+            record["pending"] = ["device": info.st_dev, "inode": info.st_ino, "staged_name": staged.lastPathComponent]
+            let bytes = try JSONSerialization.data(withJSONObject: record)
+            try FileOps.writeAtomically(bytes, to: state, mode: 0o600)
+            let activation = model.store.hostActivation
+            for _ in 0..<2 {
+                let snapshot = HostPluginActivation.snapshot(activation, in: rt.paths)
+                XCTAssertEqual(snapshot.ownership, .restorePending)
+                XCTAssertNil(snapshot.reference)
+                let spec = PluginRowSpec.derive(ExtensionsCard.facts(entry, rt: rt, activation: snapshot), name: entry.name)
+                let checkbox = try XCTUnwrap(spec.hostCheckbox)
+                XCTAssertFalse(checkbox.isOn || checkbox.isEnabled)
+                XCTAssertEqual(checkbox.recovery, .guide)
+                XCTAssertEqual(checkbox.status, "原设置待恢复")
+            }
+            let guidance = PluginRowSpec.HostCheckbox.interruptedUseGuidance
+            XCTAssertTrue(guidance.contains("核对本机 Claude Code 设置"))
+            XCTAssertTrue(guidance.contains("cch plugin unuse"))
+            XCTAssertFalse(guidance.contains("仅一项匹配"))
+            XCTAssertTrue(try Data(contentsOf: state) == bytes)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+            XCTAssertNil(try model.plugins.unuse())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertEqual(HostPluginActivation.snapshot(activation, in: rt.paths), .absent)
+        }
+    }
+
+    func testActivatedCardRefreshOrderingAndAccountChange() throws {
+        try withActivatedCard { model, rt, entry, file in
+            let activation = model.store.hostActivation
+            @MainActor func read() -> HostActivationSnapshot { HostPluginActivation.snapshot(activation, in: rt.paths) }
+            var reads = ExtensionsCard.ActivationReads()
+            reads.select(rt.id)
+            let verified = read()
+            reads.accept(verified, for: rt.id, revision: reads.revision)
+            @MainActor func checkbox(forwarding: Bool) throws -> PluginRowSpec.HostCheckbox {
+                var facts = ExtensionsCard.facts(entry, rt: rt, activation: reads.snapshot(for: rt.id))
+                // Exercise the same card state with a forwarding projection, without starting a VM.
+                if forwarding {
+                    facts.phase = .running
+                    facts.runtimeAvailability = .forwarding
+                }
+                return try XCTUnwrap(PluginRowSpec.derive(facts, name: entry.name).hostCheckbox)
+            }
+            for forwarding in [false, true] {
+                let checked = try checkbox(forwarding: forwarding)
+                XCTAssertTrue(checked.isOn && checked.isEnabled)
+                XCTAssertNil(checked.recovery)
+                XCTAssertTrue(checked.accessibilityLabel.contains(forwarding ? "本机已配置 · 服务可用" : "本机已配置 · 账号已关机，服务不可用"))
+                for _ in 0..<16 {
+                    reads.refresh()
+                    XCTAssertEqual(try checkbox(forwarding: forwarding), checked)
+                    reads.accept(read(), for: rt.id, revision: reads.revision)
+                    XCTAssertEqual(try checkbox(forwarding: forwarding), checked)
+                }
+            }
+            reads.refresh()
+            let stale = reads.revision
+            var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            var env = try XCTUnwrap(document["env"] as? [String: Any])
+            env.removeValue(forKey: PluginHostActivation.Key.authToken.rawValue)
+            document["env"] = env
+            let edited = try JSONSerialization.data(withJSONObject: document)
+            try edited.write(to: file)
+            reads.refresh()
+            XCTAssertTrue(try checkbox(forwarding: false).isOn)
+            XCTAssertThrowsError(try activation.unuse { $0.account == rt.id && $0.pluginID == entry.id }) {
+                XCTAssertEqual($0 as? PluginHostActivation.Failure, .changed)
+            }
+            XCTAssertTrue(try Data(contentsOf: file) == edited)
+            reads.accept(read(), for: rt.id, revision: reads.revision)
+            reads.accept(verified, for: rt.id, revision: stale)
+            XCTAssertEqual(try checkbox(forwarding: false).recovery, .check)
+            let other = try XCTUnwrap(AccountID("other"))
+            XCTAssertNil(reads.snapshot(for: other))
+            reads.select(other)
+            reads.accept(verified, for: rt.id, revision: reads.revision)
+            XCTAssertNil(reads.snapshot(for: other))
+            reads.accept(read(), for: other, revision: reads.revision)
+            let row = try XCTUnwrap(reads.snapshot(for: other)).projected(account: other, pluginID: entry.id,
+                                                                          installed: true, runtime: .forwarding)
+            XCTAssertEqual(row.ownership, .unconfigured)
+            reads.select(rt.id)
+            XCTAssertNil(reads.snapshot(for: rt.id))
+        }
+    }
+
     func testExtensionsCardFirstReadAndUnverifiedRecord() async throws {
         let (model, root) = try makeModel(account: fixtureAccount())
         defer { dispose(model, root) }
@@ -2012,7 +2178,7 @@ final class UXSnapshotTests: XCTestCase {
         func row(_ snapshot: HostActivationSnapshot?) -> PluginRowSpec {
             .derive(ExtensionsCard.facts(entry, rt: rt, activation: snapshot), name: entry.name)
         }
-        let reading = try XCTUnwrap(row(ExtensionsCard(rt: rt).activation).hostCheckbox)
+        let reading = try XCTUnwrap(row(ExtensionsCard.ActivationReads().snapshot(for: rt.id)).hostCheckbox)
         XCTAssertNil(reading.recovery)
         XCTAssertEqual(reading.status, "正在核对本机接入…")
         XCTAssertFalse(reading.isEnabled || reading.isOn)
@@ -2326,6 +2492,8 @@ final class UXSnapshotTests: XCTestCase {
                                     hostEligible: true, ownership: nil))),
             ("有记录但无法核实", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
                                            ownership: .unknown, hasRestoreRecord: true))),
+            ("首次接入中断", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                        hostEligible: true, ownership: .restorePending))),
             ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
                                     ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true))),
             ("本机转发", Self.cardRow(F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,

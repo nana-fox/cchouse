@@ -614,6 +614,27 @@
   },
   {
     "content" : "rows",
+    "id" : "host-interrupted-first-use",
+    "spec" : {
+      "hostCheckbox" : {
+        "disabledReason" : "原设置待恢复",
+        "isOn" : false,
+        "recovery" : "恢复指引",
+        "status" : "原设置待恢复"
+      },
+      "menu" : [
+
+      ],
+      "red" : false,
+      "row" : 8,
+      "state" : "waiting_vm",
+      "text" : "开机后启动",
+      "toggleEnabled" : true,
+      "toggleOn" : true
+    }
+  },
+  {
+    "content" : "rows",
     "id" : "host-partial",
     "spec" : {
       "hostCheckbox" : {

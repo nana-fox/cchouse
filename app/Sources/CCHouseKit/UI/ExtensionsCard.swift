@@ -12,9 +12,36 @@ struct ExtensionsCard: View {
     var preview: Preview?
     var application: (name: String, spec: DesktopAppRowSpec)?
     @State private var wrap = false
-    @State private(set) var activation: HostActivationSnapshot?
-    @State private var watchedReference: PluginHostActivation.Reference?
-    @State private var revision = 0
+    @State private var reads = ActivationReads()
+    private var activation: HostActivationSnapshot? { reads.snapshot(for: rt.id) }
+
+    /// A refresh invalidates outstanding reads, not the last result for this account.
+    struct ActivationReads {
+        private(set) var revision = 0
+        private(set) var watchedReference: PluginHostActivation.Reference?
+        private var account: AccountID?
+        private var result: HostActivationSnapshot?
+
+        func snapshot(for id: AccountID) -> HostActivationSnapshot? {
+            account == id ? result : nil
+        }
+
+        mutating func select(_ id: AccountID?) {
+            guard account != id else { return }
+            account = id
+            result = nil
+            refresh()
+        }
+
+        mutating func refresh() { revision &+= 1 }
+
+        mutating func accept(_ snapshot: HostActivationSnapshot, for id: AccountID, revision: Int) {
+            guard revision == self.revision, account == id else { return }
+            result = snapshot
+            // A transient lock failure must not tear down and re-register the watches.
+            if snapshot.ownership != .unknown { watchedReference = snapshot.reference }
+        }
+    }
 
     private struct Observation: Equatable {
         let account: AccountID
@@ -60,15 +87,17 @@ struct ExtensionsCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: Bool.self) { $0.size.width < ExtensionsCardSpec.wrapWidth } action: { wrap = $0 }
         }
-        .task(id: Observation(account: rt.id, content: content, reference: watchedReference)) {
-            guard preview == nil, content == .rows else { return }
+        .task(id: Observation(account: rt.id, content: content, reference: reads.watchedReference)) {
+            guard preview == nil, !Task.isCancelled else { return }
+            reads.select(content == .rows ? rt.id : nil)
+            guard content == .rows else { return }
             await Self.observeActivation(in: model.store.paths, activation: model.store.hostActivation,
-                                         reference: watchedReference, refresh: refresh)
+                                         reference: reads.watchedReference, refresh: refresh)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
-        .task(id: revision) {
+        .task(id: reads.revision) {
             guard preview == nil, content == .rows else { return }
-            let version = revision
+            let version = reads.revision
             let store = model.store
             // Collapse editor bursts. A cancelled detached read can finish after a newer write.
             do {
@@ -78,17 +107,14 @@ struct ExtensionsCard: View {
                         HostPluginActivation.snapshot(host, in: paths)
                     }.value
                 }
-                guard !Task.isCancelled, version == revision else { return }
-                activation = result
-                // A transient lock failure must not tear down and re-register the watches.
-                if result.ownership != .unknown { watchedReference = result.reference }
+                guard !Task.isCancelled else { return }
+                reads.accept(result, for: rt.id, revision: version)
             } catch { return }
         }
     }
 
     private func refresh() {
-        activation = nil
-        revision &+= 1
+        reads.refresh()
     }
 
     /// Unlocking an unchanged file produces no vnode event. Retry once, then offer manual retry.
@@ -319,6 +345,8 @@ private struct ExtensionRow: View {
                     case .disconnect: _ = stopUse()
                     case .check:
                         model.dialog = .error("请核对本机 Claude Code 设置中的连接地址和令牌。仅一项匹配时无法自动还原。确认两项均属于同一连接后，运行 cch plugin unuse 重试。")
+                    case .guide:
+                        model.dialog = .error(PluginRowSpec.HostCheckbox.interruptedUseGuidance)
                     case .retry: refresh()
                     }
                 }
