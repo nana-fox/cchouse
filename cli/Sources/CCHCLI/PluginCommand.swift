@@ -88,8 +88,10 @@ public enum PluginCommand: Equatable {
                 let heading = "\(plugin.id)  \(plugin.name)  \(plugin.version)  \(plugin.source.rawValue)  \(plugin.state.rawValue)"
                 return [heading] + plugin.accounts.map {
                     let intent = $0.enabled ? "已启用" : "未启用"
-                    let active = $0.active ? "  使用中" : ""
-                    return "  \($0.account.rawValue)  \(intent)  \($0.state.rawValue)\(active)"
+                    // Older hosts only checked the recorded credential, even while the VM was off.
+                    let ownership = $0.ownership ?? ($0.active ? .unknown : .unconfigured)
+                    let status = ownership.status($0.runtimeAvailability ?? .unavailable)
+                    return "  \($0.account.rawValue)  \(intent)  \($0.state.rawValue)" + (status.map { "  " + $0 } ?? "")
                 }
             }.joined(separator: "\n")
         case .on(let id, _):

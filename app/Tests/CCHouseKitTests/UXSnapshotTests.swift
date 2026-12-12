@@ -1996,7 +1996,8 @@ final class UXSnapshotTests: XCTestCase {
         (name: "Hello HTTP", spec: .derive(.init(phase: .running, enabled: true, toggleAllowed: true,
                                                 port: 43125, hostEligible: true, otherActiveAccount: "cc02"), name: "Hello HTTP")),
         (name: "Example Relay", spec: .derive(.init(phase: .waitingVM, enabled: true, toggleAllowed: true,
-                                                    hostActive: true), name: "Example Relay")),
+                                                    ownership: .verified, runtimeAvailability: .stopped,
+                                                    hasRestoreRecord: true), name: "Example Relay")),
         (name: "Example Adapter", spec: .derive(.init(phase: .stopped, enabled: false, toggleAllowed: true,
                                                       hostEligible: true), name: "Example Adapter")),
     ])
@@ -2022,11 +2023,11 @@ final class UXSnapshotTests: XCTestCase {
         let used = expectation(description: "The card sees the new activation record")
         let unused = expectation(description: "The card sees the activation record removed")
         var pending: XCTestExpectation? = initial
-        var expected: PluginHostActivation.Reference?
+        var expected = HostOwnership.unconfigured
         let observer = Task {
-            await ExtensionsCard.observeActivation(in: paths) {
-                let active = try? activation.active { HostPluginActivation.endpoint(for: $0, in: paths) }
-                if active == expected {
+            await ExtensionsCard.observeActivation(in: paths, activation: activation) {
+                let snapshot = HostPluginActivation.snapshot(activation, in: paths)
+                if snapshot.ownership == expected {
                     pending?.fulfill()
                     pending = nil
                 }
@@ -2036,13 +2037,33 @@ final class UXSnapshotTests: XCTestCase {
 
         await fulfillment(of: [initial], timeout: 3)
         pending = used
-        expected = reference
+        expected = .verified
         try activation.use(reference, endpoint: .init(port: credential.hostPort, token: credential.token)) {
             HostPluginActivation.endpoint(for: $0, in: paths)
         }
         await fulfillment(of: [used], timeout: 3)
+        let file = try XCTUnwrap(activation.watchedSettingsFile)
+        let directory = file.deletingLastPathComponent()
+        let original = try Data(contentsOf: file)
+        func edit(_ label: String, _ ownership: HostOwnership, change: () throws -> Void) async throws {
+            let changed = expectation(description: label)
+            expected = ownership
+            pending = changed
+            try change()
+            await fulfillment(of: [changed], timeout: 3)
+        }
+        try await edit("in-place edit", .drifted) { try Data("{}".utf8).write(to: file) }
+        try await edit("atomic replacement", .verified) { try original.write(to: file, options: .atomic) }
+        try await edit("file deletion", .missing) { try FileManager.default.removeItem(at: file) }
+        try await edit("file recreation", .verified) { try original.write(to: file) }
+        try await edit("parent deletion", .missing) { try FileManager.default.removeItem(at: directory) }
+        try await edit("parent recreation", .verified) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try original.write(to: file)
+        }
+        try await edit("rebound inode", .drifted) { try Data("{}".utf8).write(to: file) }
         pending = unused
-        expected = nil
+        expected = .unconfigured
         _ = try activation.unuse()
         await fulfillment(of: [unused], timeout: 3)
     }
@@ -2223,10 +2244,23 @@ final class UXSnapshotTests: XCTestCase {
                      canvas: CGSize(width: 900, height: 700), dark: dark)
         }
 
+    }
+
+    func testRenderExtensionsCardShots() throws {
+        let (model, root) = try makeModel(account: fixtureAccount())
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
         typealias F = PluginRowSpec.Facts
         let states: [(String, ExtensionsCard.Preview)] = [
             ("运行中", Self.runningCard),
-            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true, hostActive: true))),
+            ("已关机", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
+                                    ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true))),
+            ("本机转发", Self.cardRow(F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
+                                      ownership: .verified, runtimeAvailability: .forwarding, hasRestoreRecord: true))),
+            ("部分变更", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                      ownership: .partial, hasRestoreRecord: true))),
+            ("外部更改", Self.cardRow(F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                      ownership: .drifted, hasRestoreRecord: true))),
             ("已暂停联网", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: true, guestReady: true))),
             ("正在导出备份", Self.cardRow(F(phase: .paused, enabled: true, toggleAllowed: false, exportBanned: true,
                                          gateReason: AccountTxn.Kind.exportBackup.status))),

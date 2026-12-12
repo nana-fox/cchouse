@@ -60,7 +60,7 @@ final class PluginManager {
             library = cached
         }
         let paths = model.store.paths
-        let active = try? model.store.hostActivation.active { HostPluginActivation.endpoint(for: $0, in: paths) }
+        let snapshot = HostPluginActivation.snapshot(model.store.hostActivation, in: paths)
         let runtimes = model.runtimes.sorted { $0.id < $1.id }
         for runtime in runtimes { runtime.plugins.refreshListeners() }
         return library.plugins.sorted { $0.id < $1.id }.map { entry in
@@ -69,9 +69,9 @@ final class PluginManager {
                           state: entry.state == .installed ? .installed : .removing,
                           accounts: runtimes.map {
                               let projection = $0.plugins.projection(entry)
-                              let isActive = entry.state == .installed && active?.account == $0.id && active?.pluginID == entry.id
+                              let host = HostPluginActivation.row(snapshot, entry: entry, runtime: $0)
                               return PluginAccountSummary(account: $0.id, enabled: projection.enabled, state: projection.phase,
-                                                          active: isActive)
+                                                          ownership: host.ownership, runtimeAvailability: host.runtimeAvailability)
                           })
         }
     }

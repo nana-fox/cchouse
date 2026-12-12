@@ -28,12 +28,22 @@
 | 20-other | rows | 20 | 正在启动… | 0 | — | 开 | — | — |
 | host-switch-off | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） | — |
 | host-use-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选 | — |
-| host-active-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 | — |
-| host-active-manifest-unavailable | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 | — |
+| host-active-vm-stopped | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 · 本机已配置 · 账号已关机，服务不可用 | — |
+| host-active-manifest-unavailable | rows | 8 | 开机后启动 | 0 | — | 开 | 已勾选 · 本机已配置 · 账号已关机，服务不可用 | — |
 | host-use-running | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 | 复制地址、复制令牌 |
-| host-active-running | rows | 19 | 运行中 | 0 | — | 开 | 已勾选 | 复制地址、复制令牌 |
+| host-active-running | rows | 19 | 运行中 | 0 | — | 开 | 已勾选 · 本机已配置 · 服务可用 | 复制地址、复制令牌 |
 | host-active-elsewhere | rows | 19 | 运行中 | 0 | — | 开 | 未勾选 · 当前：cc02 | 复制地址、复制令牌 |
 | host-gated | rows | 6 | 正在重启账号环境… | 0 | — | 开、禁用 | 未勾选、禁用（正在重启账号环境…） | — |
+| host-configured-starting | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 本机已配置 · 正在启动，服务不可用 | — |
+| host-configured-stopping | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 本机已配置 · 正在停止，服务不可用 | — |
+| host-configured-paused | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 本机已配置 · 已暂停，服务不可用 | — |
+| host-configured-port_in_use | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 本机已配置 · 端口被占用，服务不可用 | — |
+| host-configured-failed | rows | 6 | 账号操作进行中 | 0 | — | 开、禁用 | 已勾选 · 本机已配置 · 启动失败，服务不可用 | — |
+| host-partial | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 本机设置部分变更，请核对 · 核对 | — |
+| host-drifted | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 本机设置已更改 · 有还原记录 · 断开接入 | — |
+| host-missing | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 本机设置已更改 · 有还原记录 · 断开接入 | — |
+| host-restore_pending | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 原设置待恢复 · 断开接入 | — |
+| host-unknown | rows | 8 | 开机后启动 | 0 | — | 开 | 未勾选、禁用 · 接入待核对 · 重试 | — |
 | live-fixed-stopped | rows | 7 | 未启动 | 0 | — | 关 | 未勾选、禁用（先启动 Hello HTTP） | — |
 | live-fixed-exporting | rows | 5 | 正在导出备份 | 0 | — | 关、禁用 | 未勾选、禁用（正在导出备份） | — |
 | live-fixed-restarting | rows | 6 | 正在重启账号环境… | 0 | — | 关、禁用 | 未勾选、禁用（正在重启账号环境…） | — |

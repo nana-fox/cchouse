@@ -505,7 +505,9 @@ final class PluginArtifactStoreTests: XCTestCase {
         let settings = try Data(contentsOf: settingsURL)
         let activationRecord = try Data(contentsOf: paths.pluginHostActivationFile)
         let proposed = try XCTUnwrap(index.plugins.first)
-        XCTAssertTrue(try XCTUnwrap(manager.list().first?.accounts.first { $0.account == account }).active)
+        let before = try XCTUnwrap(manager.list().first?.accounts.first { $0.account == account })
+        XCTAssertEqual(before.ownership, .verified)
+        XCTAssertFalse(before.active)
 
         if replacementSupportsHost {
             let item = try await manager.update(old.id, from: index, appVersion: "1.0.0")
@@ -528,7 +530,9 @@ final class PluginArtifactStoreTests: XCTestCase {
 
         XCTAssertEqual(try Data(contentsOf: settingsURL), settings)
         XCTAssertEqual(try Data(contentsOf: paths.pluginHostActivationFile), activationRecord)
-        XCTAssertTrue(try XCTUnwrap(manager.list().first?.accounts.first { $0.account == account }).active)
+        let after = try XCTUnwrap(manager.list().first?.accounts.first { $0.account == account })
+        XCTAssertEqual(after.ownership, .verified)
+        XCTAssertFalse(after.active)
         if !replacementSupportsHost {
             // The same verified archive can be installed after the user takes it out of host use.
             _ = try manager.unuse()

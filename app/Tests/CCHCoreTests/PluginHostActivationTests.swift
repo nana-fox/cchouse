@@ -15,6 +15,89 @@ final class PluginHostActivationTests: XCTestCase {
     private let firstEndpoint = PluginHostActivation.Endpoint(port: 41001, token: "cchp_" + String(repeating: "A", count: 43))
     private let secondEndpoint = PluginHostActivation.Endpoint(port: 41002, token: "cchp_" + String(repeating: "B", count: 43))
 
+    func testSnapshotNeverChangesEntriesOrMtimesEvenDuringRecovery() throws {
+        try withFixture { fixture in
+            let root = fixture.home.deletingLastPathComponent()
+            func tree() throws -> [String: Date] {
+                let files = FileManager.default
+                return try Dictionary(uniqueKeysWithValues: ([""] + files.subpathsOfDirectory(atPath: root.path)).map {
+                    let attributes = try files.attributesOfItem(atPath: root.appendingPathComponent($0).path)
+                    return ($0, try XCTUnwrap(attributes[.modificationDate] as? Date))
+                })
+            }
+            func check(_ expected: HostActivationSnapshot.Recovery) throws {
+                let before = try tree()
+                for _ in 0..<2 {
+                    XCTAssertEqual(fixture.activation.snapshot(lookup: endpoint(for:)).recovery, expected)
+                }
+                XCTAssertTrue(try tree() == before)
+            }
+            try check(.absent)
+            try interruptedSwitch(fixture, renamed: false)
+            try check(.pending)
+            let lock = fixture.paths.pluginHostActivationDir.appendingPathComponent(".host-activation.lock")
+            let fd = open(lock.path, O_RDONLY)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { close(fd) }
+            XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+            try check(.unknown)
+            try FileManager.default.removeItem(at: lock)
+            try check(.unknown)
+            try FileManager.default.removeItem(at: fixture.paths.pluginHostActivationFile)
+            try check(.absent)
+        }
+    }
+
+    func testSnapshotSeparatesOwnershipFromCredentialAndRejectsConcurrentReplacement() throws {
+        try withFixture { fixture in
+            let activation = fixture.activation
+            try activation.use(first, endpoint: firstEndpoint, lookup: endpoint(for:))
+            func read() -> HostActivationSnapshot { activation.snapshot(lookup: endpoint(for:)) }
+            XCTAssertEqual(read().reference, first)
+            XCTAssertEqual(read().ownership, .verified)
+            let invalid = activation.snapshot { _ in nil }
+            XCTAssertEqual(invalid.settingsOwnership, .verified)
+            XCTAssertEqual(invalid.endpointValidity, .invalid)
+            XCTAssertEqual(invalid.ownership, .restorePending)
+            for url in [fixture.settings, fixture.paths.pluginHostActivationFile] {
+                let replacing = PluginHostActivation(paths: fixture.paths, home: fixture.home) {
+                    try FileOps.writeAtomically(Data(contentsOf: url), to: url, mode: 0o600)
+                }
+                XCTAssertEqual(replacing.snapshot(lookup: endpoint(for:)).ownership, .unknown)
+            }
+            for key in [base, auth] {
+                try fixture.writeSettings(["env": [key: key == base ? firstEndpoint.baseURL : firstEndpoint.token]])
+                XCTAssertEqual(read().settingsOwnership, .partial)
+                XCTAssertThrowsError(try activation.unuse())
+            }
+            try fixture.writeSettings(["env": [:]])
+            XCTAssertEqual(read().settingsOwnership, .drifted)
+            try fixture.writeSettingsBytes(Data("{".utf8))
+            XCTAssertEqual(read().ownership, .unknown)
+            XCTAssertEqual(read().reference, first)
+            try FileManager.default.removeItem(at: fixture.settings)
+            XCTAssertEqual(read().settingsOwnership, .missing)
+            XCTAssertTrue(read().hasRestoreRecord)
+            _ = try activation.unuse()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.settings.path))
+        }
+    }
+
+    func testPluginListWireRequiresBothVerifiedOwnershipAndLiveForwarding() throws {
+        struct LegacyRow: Decodable { let active: Bool }
+        for ownership in [HostOwnership.verified, .partial, .drifted, .missing, .unknown, .restorePending, .unconfigured] {
+            for runtime in [PluginRuntimeAvailability.forwarding, .starting, .stopping, .stopped, .paused,
+                            .portInUse, .failed, .unavailable] {
+                let row = PluginAccountSummary(account: first.account, enabled: true, state: .running,
+                                               ownership: ownership, runtimeAvailability: runtime)
+                let data = try JSONEncoder().encode(row)
+                let legacy = try JSONDecoder().decode(LegacyRow.self, from: data)
+                XCTAssertEqual(legacy.active, ownership == .verified && runtime == .forwarding)
+                XCTAssertEqual(try JSONDecoder().decode(PluginAccountSummary.self, from: data), row)
+            }
+        }
+    }
+
     func testMissingSettingsAndPrivateState() throws {
         try withFixture { fixture in
             let activation = fixture.activation

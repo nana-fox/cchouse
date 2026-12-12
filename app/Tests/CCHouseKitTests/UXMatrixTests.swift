@@ -843,15 +843,17 @@ final class UXMatrixTests: XCTestCase {
              .init(isOn: false, disabledReason: "先启动 Hello HTTP"), []),
             ("host-use-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true),
              .init(isOn: false), []),
-            ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true, hostActive: true),
-             .init(isOn: true), []),
-            ("host-active-manifest-unavailable", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostActive: true),
-             .init(isOn: true), []),
+            ("host-active-vm-stopped", F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
+                                         ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true),
+             .init(isOn: true, status: "本机已配置 · 账号已关机，服务不可用"), []),
+            ("host-active-manifest-unavailable", F(phase: .waitingVM, enabled: true, toggleAllowed: true,
+                                                   ownership: .verified, runtimeAvailability: .stopped, hasRestoreRecord: true),
+             .init(isOn: true, status: "本机已配置 · 账号已关机，服务不可用"), []),
             ("host-use-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125, hostEligible: true),
              .init(isOn: false), [.copyAddress, .copyToken]),
             ("host-active-running", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
-                                      hostEligible: true, hostActive: true),
-             .init(isOn: true), [.copyAddress, .copyToken]),
+                                      hostEligible: true, ownership: .verified, runtimeAvailability: .forwarding, hasRestoreRecord: true),
+             .init(isOn: true, status: "本机已配置 · 服务可用"), [.copyAddress, .copyToken]),
             ("host-active-elsewhere", F(phase: .running, enabled: true, toggleAllowed: true, port: 43125,
                                         hostEligible: true, otherActiveAccount: "cc02"),
              .init(isOn: false, otherAccountLabel: "当前：cc02"), [.copyAddress, .copyToken]),
@@ -864,6 +866,38 @@ final class UXMatrixTests: XCTestCase {
             XCTAssertEqual(spec.hostCheckbox, checkbox, id)
             XCTAssertEqual(spec.menu, menu, id)
             rows.append(Row(id: id, content: .rows, spec: spec))
+        }
+
+        let unavailable: [(PluginRuntimeAvailability, String)] = [
+            (.starting, "正在启动"), (.stopping, "正在停止"), (.paused, "已暂停"),
+            (.portInUse, "端口被占用"), (.failed, "启动失败"),
+        ]
+        for (runtime, reason) in unavailable {
+            // Even a retained running phase is not proof of current forwarding.
+            let spec = PluginRowSpec.derive(F(phase: .running, enabled: true, toggleAllowed: false,
+                                              ownership: .verified, runtimeAvailability: runtime, hasRestoreRecord: true),
+                                            name: "Hello HTTP")
+            let checkbox = try XCTUnwrap(spec.hostCheckbox)
+            XCTAssertTrue(checkbox.isOn && checkbox.isEnabled && spec.hasRestoreRecord)
+            XCTAssertTrue(checkbox.accessibilityLabel.contains("本机已配置 · \(reason)，服务不可用"))
+            rows.append(Row(id: "host-configured-\(runtime.rawValue)", content: .rows, spec: spec))
+        }
+        let recovery: [(HostOwnership, String, Checkbox.Recovery)] = [
+            (.partial, "本机设置部分变更，请核对", .check),
+            (.drifted, "本机设置已更改 · 有还原记录", .disconnect),
+            (.missing, "本机设置已更改 · 有还原记录", .disconnect),
+            (.restorePending, "原设置待恢复", .disconnect),
+            (.unknown, "接入待核对", .retry),
+        ]
+        for (ownership, status, action) in recovery {
+            let spec = PluginRowSpec.derive(F(phase: .waitingVM, enabled: true, toggleAllowed: true, hostEligible: true,
+                                              ownership: ownership, hasRestoreRecord: ownership != .unknown), name: "Hello HTTP")
+            let checkbox = try XCTUnwrap(spec.hostCheckbox)
+            XCTAssertFalse(checkbox.isOn || checkbox.isEnabled)
+            XCTAssertEqual(checkbox.recovery, action)
+            XCTAssertTrue(checkbox.accessibilityLabel.contains(status))
+            XCTAssertEqual(spec.hasRestoreRecord, ownership != .unknown)
+            rows.append(Row(id: "host-\(ownership.rawValue)", content: .rows, spec: spec))
         }
 
         // The live projection, from a real account runtime.
@@ -894,7 +928,17 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(live(fixed).hostCheckbox, .init(isOn: false, disabledReason: "先启动 Hello HTTP"))
         let other = PluginHostActivation.Reference(account: AccountID("cc02")!, accountInstanceUUID: UUID(),
                                                    pluginID: entry.id, tokenVersion: 1)
-        XCTAssertEqual(ExtensionsCard.facts(entry, rt: fixed, active: other, activeAccountName: "另一账号").otherActiveAccount, "另一账号")
+        let home = root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        let activation = PluginHostActivation(paths: store.paths, home: home)
+        let endpoint = PluginHostActivation.Endpoint(port: 43125, token: UUID().uuidString)
+        try activation.use(other, endpoint: endpoint, lookup: { _ in endpoint })
+        let verified = activation.snapshot { _ in endpoint }
+        XCTAssertEqual(ExtensionsCard.facts(entry, rt: fixed, activation: verified,
+                                            activeAccountName: "另一账号").otherActiveAccount, "另一账号")
+        try FileManager.default.removeItem(at: XCTUnwrap(activation.watchedSettingsFile))
+        let missing = activation.snapshot { _ in endpoint }
+        XCTAssertNil(ExtensionsCard.facts(entry, rt: fixed, activation: missing).otherActiveAccount)
         let export = try XCTUnwrap(fixed.beginOperation(.exportBackup))
         let exporting = live(fixed)
         XCTAssertEqual(exporting.row, 5, "export holds the start ban: row 5, not the generic row 6")
@@ -929,8 +973,10 @@ final class UXMatrixTests: XCTestCase {
             var host = "—"
             if let checkbox = spec.hostCheckbox {
                 host = checkbox.isOn ? "已勾选" : "未勾选"
-                if let reason = checkbox.disabledReason { host += "、禁用（\(reason)）" }
+                if let reason = checkbox.disabledReason { host += reason == checkbox.status ? "、禁用" : "、禁用（\(reason)）" }
                 if let other = checkbox.otherAccountLabel { host += " · \(other)" }
+                if let status = checkbox.status { host += " · \(status)" }
+                if let action = checkbox.recovery { host += " · \(action.rawValue)" }
             }
             return [row.id, row.content.rawValue, "\(spec.row)", spec.text, bit(spec.red), spec.help ?? "—",
                     toggle, host, menu.isEmpty ? "—" : menu]

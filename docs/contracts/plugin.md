@@ -756,13 +756,19 @@ L0 分别断言：F 变假时既有空闲 keep-alive 被关闭且未收到任何
 
 | `cmd` | 参数 | 成功返回 |
 |---|---|---|
-| `plugin_list` | 无 | `{plugins:[{id, name, version, source, state:"installed"\|"removing", accounts:[{account, enabled, state, active:bool}]}]}`，**不含**端口与令牌 |
+| `plugin_list` | 无 | `{plugins:[{id, name, version, source, state:"installed"\|"removing", accounts:[{account, enabled, state, active:bool, ownership?, runtime_availability?}]}]}`，**不含**端口与令牌 |
 | `plugin_on` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state, host:"127.0.0.1", port, listening:bool}`，不含令牌 |
 | `plugin_off` | `plugin`、`account_flag?`、`env_account?` | `{account, plugin, state:"stopped"}` |
 | `plugin_use` | `plugin`、`account_flag?`、`env_account?`、`replace_loopback?`（确认替换的本机地址，`*` 表示任意；省略或 `null` 为不替换） | `{account, plugin, waiting_for_vm:bool, replaced_loopback?, stashed_keys:[…]}`，`replaced_loopback` 为已备份并替换的本机地址，`stashed_keys` 为本次暂存的模型设置键名（§8.4） |
 | `plugin_unuse` | 无 | `{kept_keys:[…]}`，列出保留的手动修改键名。解除失效记录时也报告未还原的两项连接设置键名 |
 | `plugin_add` | `path`（本机绝对路径，由宿主以 `O_NOFOLLOW` 打开） | `{plugin, version, sha256}` |
 | `plugin_rm` | `plugin` | `{plugin, pending_accounts?}` |
+
+单个账号的 `state` 仍按 §8.3 投影。`plugin_list` 另提供两个可选字段，供卡片和 `cch plugin ls` 区分本机配置与当前转发能力。
+
+- `ownership` 取值为 `unconfigured`（本行无接入）、`verified`（两项连接设置及端点均核实）、`partial`（仅一项匹配）、`drifted`（两项均不匹配）、`missing`（设置文件或目录已删除）、`restore_pending`（写入中断或凭据失效）或 `unknown`（无法安全核实）。记录归属不明时，不将任一行推断为已接入或未配置。
+- `runtime_availability` 取值为 `stopped`、`starting`、`stopping`、`paused`、`port_in_use`、`failed`、`unavailable` 或 `forwarding`。只有 VM 运行、固定节点获准、当前客机会话及服务就绪、宿主代理实际允许转发时才是 `forwarding`。编辑、撤流和关机期间不能依据保留的上一阶段或仍在监听的端口判定可用。
+- 兼容旧 CLI 的 `active` 仅在 `ownership == verified` 且 `runtime_availability == forwarding` 时为真。旧宿主仅返回 `active:true` 时，新 CLI 显示「接入待核对」。旧宿主未返回 `active` 或返回假时沿用原有账号状态，不附加接入说明。
 
 `kept_keys` 与 `stashed_keys` 只校验形状：字符串数组、去重、不超过 512 项，每项为纯 ASCII 且匹配 `^[A-Za-z][A-Za-z0-9_]{0,127}$`，不限定为已知键名。该上限大于宿主激活可报告的键名数量与长度（§8.4）。CLI 收到无 `stashed_keys` 的响应（旧版 App）时不输出暂存行。CLI 与 App 应同版本使用。
 
@@ -856,6 +862,8 @@ cch plugin rm <扩展>                              全局卸载
 
 概览首行显示图标、名称、上表状态与运行开关（无障碍名称「启动 <名称>」）。第 19 行通过「更多操作」复制回环地址与令牌。令牌经私有剪贴板标记复制，60 秒后清除。支持宿主接入的已安装扩展根据 manifest 保留第二行「接入本机 Claude Code」复选框。运行开关关闭时置灰，已接入时保持勾选，VM 关机或暂时无法读取 manifest 时仍可取消勾选并按 §8.4 还原。主开关开启且可接入时，其他账号的激活显示为「当前：<账号>」。
 
+复选框旁、无障碍名称和 CLI 同时表达配置与服务状态。已核实的接入在关机后仍可取消勾选，显示「本机已配置 · 账号已关机，服务不可用」。启动、停止、暂停、端口占用或失败时说明具体原因。确认转发后才显示「本机已配置 · 服务可用」。仅一项匹配时取消勾选态并显示「本机设置部分变更，请核对」，提供核对指引。两项均不匹配或文件已删除时显示「本机设置已更改 · 有还原记录」，可点「断开接入」。无法核实或还原未完成时显示「接入待核对」或「原设置待恢复」，保留重试、核对或解除入口。
+
 ### 8.4 宿主 Claude Code 激活
 
 - `cch plugin use <id> [-a <account>] [--force]` 沿用 `on` 的账号解析和启用意图。命令无需等待 VM，未运行时提示「开机后生效」。现有清单的 HTTP 策略须允许 `POST /v1/messages`（该路径以某个 `path_prefixes` 项开头），并声明 `text/event-stream` 与 `anthropic-version` 请求头。其余扩展返回「此扩展不提供 Claude Code 接口」。
@@ -873,9 +881,10 @@ cch plugin rm <扩展>                              全局卸载
   不管理 `modelSettings`、`availableModels`、`deniedModels` 等策略与展示设置，以及 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 等不指定模型的变量，均原样保留。项目级 `.claude/settings.json`、`settings.local.json`、托管设置与 shell 导出不在范围内。成功时 App 行内提示暂存数量（「已设为本机使用，暂存 N 项模型设置」），CLI 输出列出全部暂存键名（不含值）。
 - 若 CLI 环境已设置上述任一 `ANTHROPIC_*` 键或受管模型变量，成功时只提示键名；shell 导出的模型变量会绕过已暂存的设置。官方说明中，普通 Claude Code 会话的 `env` 可覆盖同名 shell 导出，Claude Desktop 或自托管运行器的启动变量可优先。由于 `use` 删除了设置中的 `ANTHROPIC_API_KEY`，shell 导出的该键仍可能产生认证冲突。[Claude Code 设置参考](https://code.claude.com/docs/en/settings-reference#env)
 - `$CCHOUSE_HOME/secrets/host-activation/state.json` 是数据根内的激活记录，由独立 `flock` 保护，在 `0700` 目录内按 `0600` 原子发布。版本 1 保存 `version`、`account`、`account_instance_uuid`、`plugin_id`、`token_version`、`settings_path`（绝对路径）、`previous` 和 `applied`。`previous` 逐键记录 `present`，存在时携带原值，可能含用户原有凭据。`applied` 只保存 `sha256:` 指纹，API Key 被主动移除时记录缺失指纹。首次激活记录原值，切换扩展或账号时沿用该快照。有暂存时写版本 2：在版本 1 全部字段之外增加 `stash: {env:{…}, settings:{…}}`，只列激活前存在的受管设置及其原样 JSON 值（可能是对象、数组或 `null`）；临时状态含切换前记录时同时写 `pending.fallback_stash`。暂存键的已应用值恒为缺失，不另存指纹。无暂存时继续写版本 1，结构与旧版一致。读取时版本 1 不得含 `stash` 或 `fallback_stash`，版本 2 须含合法 `stash`，且 `fallback_stash` 与 `pending.fallback` 同时存在或同时缺失；`pending.fallback` 存在时须为对象，否则视为无法读取。旧版读到版本 2 会拒绝操作，而不是丢弃暂存。
-- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时拒绝本次改写。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。临时状态还记录设置目录内暂存文件的名称 `staged_name`（纯 ASCII，恰为 `.host-activation-<UUID>.tmp`，否则视为无法读取），写入临时状态前先同步设置目录。核对时该文件仍在且 inode 与记录一致，说明替换未执行，回退到切换前的记录；文件已不在说明替换已执行，提交目标。查询该名称遇到文件缺失以外的错误时报 `io`，该名称被 inode 不同的文件或符号链接占据时报 `invalid_state`，两者都不改动临时状态与该目录项，留待重试。回退提交之后、再次确认 inode 一致才删除残留的暂存文件；`use` 改写失败时同样先还原激活记录再删除暂存文件。旧版临时状态没有 `staged_name`，仍按 inode 与地址、令牌指纹判断。`use` 只在内存中核对遗留的临时状态；设置在核验期间发生变化时，保留设置文件和激活记录。状态查询可单独提交临时状态的核对结果。
+- 所有数据根在同一个 `~/.claude/` 目录锁下串行激活或还原。设置改写使用同目录临时文件与 `fsync`。替换前重读文件并检查 inode、大小和 SHA-256，检测到修改时拒绝本次改写。原子替换后同步父目录。激活记录先保存用于恢复的临时状态（含切换前的完整记录及其 `previous`，以及改写前设置中地址与令牌的 SHA-256 指纹，用于判断替换是否已生效），后提交目标，以便处理两个文件写入之间的进程中断。临时状态还记录设置目录内暂存文件的名称 `staged_name`（纯 ASCII，恰为 `.host-activation-<UUID>.tmp`，否则视为无法读取），写入临时状态前先同步设置目录。核对时该文件仍在且 inode 与记录一致，说明替换未执行，回退到切换前的记录；文件已不在说明替换已执行，提交目标。查询该名称遇到文件缺失以外的错误时报 `io`，该名称被 inode 不同的文件或符号链接占据时报 `invalid_state`，两者都不改动临时状态与该目录项，留待重试。回退提交之后、再次确认 inode 一致才删除残留的暂存文件；`use` 改写失败时同样先还原激活记录再删除暂存文件。旧版临时状态没有 `staged_name`，仍按 inode 与地址、令牌指纹判断。`use` 只在内存中核对遗留的临时状态；设置在核验期间发生变化时，保留设置文件和激活记录。只有写操作及恢复流程可提交核对结果。
+- 卡片与 `plugin_list` 对宿主接入只读核验。以非阻塞方式取得已有锁，只在内存中判断临时状态，不创建目录、文件或锁，不改写记录，不删除暂存文件。记录存在而锁缺失、锁忙、文件身份或内容在复读时改变均视为待核对。卡片监测设置文件与父目录的原地修改、替换、删除和重建，合并短时间内的事件，在后台复读并丢弃过期结果。显示卡片、激活 App、切换账号及接入写操作后刷新。所有写入仍须在写锁下独立复核。
 - `cch plugin unuse` 无需指定账号或扩展，控制 socket 不存在或拒绝连接时由 CLI 在同一把锁下直接还原。文件或其目录已删除时，清除失效记录，保留文件缺失状态。文件可安全读写且地址和令牌均已离开旧接入时，保留两项当前的值或缺失状态，并报告其键名。两项均匹配时还原原地址和令牌。两种还原路径均将仍缺失的原 API Key 和暂存模型设置写回，保留现有值，并报告已存在的 API Key 与不同于暂存值的模型设置键名。仅一项连接设置仍匹配、设置不可安全读取、核验期间文件变化或写回将超过 1 MiB 时，拒绝改写并保留记录。还原成功后移除激活记录。
-- 复选框勾选态要求激活所指的扩展仍已安装并启用，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。停用时，若两项连接设置仍属于旧接入，还会核对记录与账号实例和凭据。启动清理也会解除完全失效的记录，即使账号凭据仍有效。扩展照常撤流及停止。停用若未能还原宿主设置，即使已取得停止证明也返回 `state_write_failed`，保留记录待用户核对后运行 `unuse` 重试。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
+- 复选框勾选态要求激活所指的扩展仍已安装并启用，当前连接地址和令牌两项均匹配，且账号、实例 UUID、扩展 ID、令牌版本及凭据指纹均可核实。停用扩展、移除扩展、删除账号，以及 App 启动时发现凭据失效或被清扫，均执行同一还原流程。停用时，若两项连接设置仍属于旧接入，还会核对记录与账号实例和凭据。启动清理也会解除完全失效的记录，即使账号凭据仍有效。扩展照常撤流及停止。停用若未能还原宿主设置，即使已取得停止证明也返回 `state_write_failed`，保留记录待用户核对后运行 `unuse` 重试。关机、App 退出、VM 停止及保留实例 UUID 的账号重置均保留激活。
 
 ## 9. 硬不变量
 

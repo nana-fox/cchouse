@@ -263,7 +263,9 @@ struct PluginRowSpec: Encodable, Equatable {
         var port: UInt16? = nil
         var failureCode: String? = nil
         var hostEligible = false
-        var hostActive = false
+        var ownership: HostOwnership = .unconfigured
+        var runtimeAvailability: PluginRuntimeAvailability = .unavailable
+        var hasRestoreRecord = false
         var otherActiveAccount: String? = nil
     }
 
@@ -275,8 +277,19 @@ struct PluginRowSpec: Encodable, Equatable {
         let isOn: Bool
         var disabledReason: String? = nil
         var otherAccountLabel: String? = nil
+        var status: String? = nil
+        var recovery: Recovery? = nil
+
+        enum Recovery: String, Encodable {
+            case disconnect = "断开接入"
+            case check = "核对"
+            case retry = "重试"
+        }
 
         var isEnabled: Bool { disabledReason == nil }
+        var accessibilityLabel: String {
+            [Self.title, status, otherAccountLabel].compactMap { $0 }.joined(separator: "，")
+        }
     }
 
     enum MenuItem: String, Encodable {
@@ -295,14 +308,24 @@ struct PluginRowSpec: Encodable, Equatable {
     /// `127.0.0.1:<port>` for the copy action when running.
     let address: String?
     let hostCheckbox: HostCheckbox?
+    private let restoreRecord: Bool?
+    var hasRestoreRecord: Bool { restoreRecord == true }
     let menu: [MenuItem]
 
     static func derive(_ f: Facts, name: String) -> Self {
         func row(_ n: Int, _ text: String, red: Bool = false, help: String? = nil, on: Bool, enabled: Bool,
                  address: String? = nil) -> Self {
             let checkbox: HostCheckbox?
-            if f.hostActive {
-                checkbox = .init(isOn: true)
+            let status = f.ownership.status(f.runtimeAvailability)
+            if f.ownership == .verified {
+                checkbox = .init(isOn: true, status: status)
+            } else if let status, f.hasRestoreRecord || f.hostEligible {
+                let recovery: HostCheckbox.Recovery = switch f.ownership {
+                case .partial: .check
+                case .unknown: f.hasRestoreRecord ? .check : .retry
+                default: f.hasRestoreRecord ? .disconnect : .check
+                }
+                checkbox = .init(isOn: false, disabledReason: status, status: status, recovery: recovery)
             } else if !f.hostEligible {
                 checkbox = nil
             } else if !enabled || !on {
@@ -312,7 +335,8 @@ struct PluginRowSpec: Encodable, Equatable {
                 checkbox = .init(isOn: false, otherAccountLabel: f.otherActiveAccount.map { "当前：\($0)" })
             }
             return .init(row: n, state: f.phase.rawValue, text: text, red: red, help: help, toggleOn: on, toggleEnabled: enabled,
-                         address: address, hostCheckbox: checkbox, menu: address == nil ? [] : [.copyAddress, .copyToken])
+                         address: address, hostCheckbox: checkbox, restoreRecord: f.hasRestoreRecord ? true : nil,
+                         menu: address == nil ? [] : [.copyAddress, .copyToken])
         }
         switch f.phase {
         case .removing: return row(1, "正在移除…", on: f.enabled, enabled: false)

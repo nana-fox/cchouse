@@ -5,6 +5,36 @@ import Darwin
 import XCTest
 
 final class ControlSocketTests: XCTestCase {
+    func testPluginListDistinguishesLegacyRecordFromVerifiedForwarding() throws {
+        try withSocketRoot { root in
+            func output(_ details: [String: Any]) throws -> String {
+                let row = details.merging(["account": "fixture", "enabled": true]) { a, _ in a }
+                let reply = ControlResponse.ok(["plugins": [[
+                    "id": "hello-http", "name": "Hello HTTP", "version": "0.1.0",
+                    "source": "local", "state": "installed", "accounts": [row],
+                ]]])
+                let result = try runPlugin(root, ["plugin", "ls"], request: .pluginList, reply: reply)
+                XCTAssertEqual(result.status, 0)
+                return result.output
+            }
+            for state in ["waiting_vm", "running"] {
+                let legacy = try output(["state": state, "active": true])
+                XCTAssertFalse(legacy.contains("使用中"))
+                XCTAssertTrue(legacy.contains("接入待核对"))
+            }
+            let stopped = try output(["state": "waiting_vm", "active": false, "ownership": "verified",
+                                      "runtime_availability": "stopped"])
+            XCTAssertTrue(stopped.contains("本机已配置 · 账号已关机，服务不可用"))
+            let running = try output(["state": "running", "active": true, "ownership": "verified",
+                                      "runtime_availability": "forwarding"])
+            XCTAssertTrue(running.contains("本机已配置 · 服务可用"))
+            let changed = try output(["state": "running", "active": false, "ownership": "partial",
+                                      "runtime_availability": "forwarding"])
+            XCTAssertTrue(changed.contains("本机设置部分变更，请核对"))
+            XCTAssertFalse(changed.contains("使用中"))
+        }
+    }
+
     func testPluginListShowsAccountStatesWithoutConnectionSecrets() throws {
         try withSocketRoot { root in
             let secret = "fixture-secret"

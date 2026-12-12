@@ -39,7 +39,10 @@ final class AccountPlugins {
             }
         }
         self.proxy = proxy
-        gate.onRevocation { [weak proxy] in proxy?.setNetwork(nil) }
+        gate.onRevocation { [weak proxy, weak runtime] in
+            proxy?.setNetwork(nil)
+            Task { @MainActor [weak runtime] in runtime?.objectWillChange.send() }
+        }
     }
 
     var startupBanned: Bool { runtime?.operation?.kind == .exportBackup }
@@ -90,6 +93,7 @@ final class AccountPlugins {
     func pluginEditBegan() {
         cancelUnsent()
         refreshForwarding()
+        runtime?.objectWillChange.send()
     }
 
     func refreshListeners() {
@@ -123,10 +127,15 @@ final class AccountPlugins {
         runtime.objectWillChange.send()
     }
 
+    private var readySession: GuestPluginProtocol.Snapshot? {
+        guard let runtime, canStart, runtime.operation == nil, !startupBanned,
+              peer?.host == true, let snapshot, snapshot.bootID == peer?.bootID, snapshot.ready else { return nil }
+        return snapshot
+    }
+
     /// The acknowledged generation may change without replacing an instance or cutting its streams.
     private func refreshForwarding() {
-        guard let runtime, canStart, runtime.operation == nil, !startupBanned,
-              peer?.host == true, let snapshot, snapshot.bootID == peer?.bootID, snapshot.ready else {
+        guard let runtime, let snapshot = readySession else {
             proxy.setGuests([:])
             return
         }
@@ -139,7 +148,31 @@ final class AccountPlugins {
         proxy.setGuests(guests)
     }
 
+    /// The run switch may retain its last phase during an edit. Never reuse it for host routing.
+    func runtimeAvailability(_ entry: PluginLibrary.Entry) -> PluginRuntimeAvailability {
+        guard let runtime else { return .unavailable }
+        switch runtime.vmState {
+        case .stopped: return .stopped
+        case .starting: return .starting
+        case .stopping: return .stopping
+        case .running: break
+        }
+        let id = entry.id
+        if runtime.pluginAdmissionClosed || runtime.pluginBeingEdited == id || entry.state == .removing { return .stopping }
+        if startupBanned || runtime.pluginNetworkPaused { return .paused }
+        guard canStart, runtime.operation == nil, case .available(let config) = settings,
+              config.plugins[id]?.enabled == true, supportsGuest != false else { return .unavailable }
+        if portFailures.contains(id) { return .portInUse }
+        if credentials[id] == nil || artifactFailures.contains(id) || snapshot?.results[id]?.state == .failed { return .failed }
+        guard runtime.guest.isConnected, runtime.netConnected, snapshot != nil else { return .starting }
+        guard let session = readySession else { return .unavailable }
+        guard admittedItems.contains(id), let service = session.results[id], service.state != .starting else { return .starting }
+        guard service.state == .running, service.instanceID != nil else { return .unavailable }
+        return proxy.forwarding(id) ? .forwarding : .unavailable
+    }
+
     func networkChanged(generation: Int?) {
+        defer { runtime?.objectWillChange.send() }
         guard let generation else { proxy.setNetwork(nil); return }
         let proxy = self.proxy
         gate.publish(ifCurrent: generation) { proxy.setNetwork(generation) }
