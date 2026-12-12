@@ -2055,9 +2055,21 @@ final class UXSnapshotTests: XCTestCase {
                 visit(view, depth: 0)
                 return result
             }
-            settle(view, seconds: 0.5)
-            let verified = labels()
-            XCTAssertTrue(verified.contains { $0.contains("本机已配置 · 账号已关机，服务不可用") })
+            @MainActor func waitForStatus(_ status: String) -> [String]? {
+                let expected = ["\(PluginRowSpec.HostCheckbox.title)，\(status)"]
+                let deadline = ContinuousClock.now + .seconds(4)
+                var current = labels()
+                while current != expected, ContinuousClock.now < deadline {
+                    settle(view)
+                    current = labels()
+                }
+                guard current == expected else {
+                    XCTFail("等待 \(expected) 超时，实际标签为 \(current)")
+                    return nil
+                }
+                return current
+            }
+            guard let verified = waitForStatus("本机已配置 · 账号已关机，服务不可用") else { return }
             NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
             settle(view, seconds: 0.03)
             XCTAssertEqual(labels(), verified)
@@ -2067,8 +2079,7 @@ final class UXSnapshotTests: XCTestCase {
             settle(view, seconds: 0.25)
             XCTAssertEqual(labels(), verified)
             try Data("{}".utf8).write(to: file, options: .atomic)
-            settle(view, seconds: 0.35)
-            XCTAssertTrue(labels().contains { $0.contains("本机设置已更改") })
+            _ = waitForStatus("本机设置已更改 · 有还原记录")
         }
     }
 
