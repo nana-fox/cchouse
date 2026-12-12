@@ -32,7 +32,7 @@ struct DesktopUXPreview {
         let app = ExtensionsSheetSpec.IndexItem(id: DesktopGuest.appID, name: DesktopAppUX.name, version: "1.0.0",
                                                 description: nil, installable: true)
         let installed = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
-                                                          description: nil, local: false, removing: false)
+                                                          description: nil, local: false)
         return (.derive(listing: .loaded([service]), library: []),
                 DesktopExtensionsCatalog.spec(listing: applicationFailure ? .failed("无法连接") : .loaded([app]),
                                               library: applicationFailure ? [installed] : [],

@@ -170,13 +170,16 @@ struct DesktopArtifactStore: Sendable {
             let library = try readLibrary(in: apps)
             guard let entry = library.entries.first, entry.state == .removing, entry.pendingAccounts == []
             else { throw DesktopAppError.busy }
-            let protected = try referencedBundles()
-            guard protected != nil else { throw DesktopAppError.busy }
+            guard let protected = try referencedBundles() else { throw DesktopAppError.busy }
             let root = try apps.ensureDirectory("sha256", mode: 0o755)
             let directories = try entry.bundles.compactMap { bundle -> (String, PluginDirectory)? in
-                guard protected?.contains(bundle.digest) == false else { throw DesktopAppError.busy }
-                guard let directory = try root.openDirectory(bundle.digest, mode: 0o555) else { return nil }
+                guard !protected.contains(bundle.digest) else { throw DesktopAppError.busy }
+                guard let directory = try root.openDirectory(bundle.digest) else { return nil }
                 guard flock(directory.fd, LOCK_EX | LOCK_NB) == 0 else { throw DesktopAppError.busy }
+                // A crash during remove can leave a partially unlinked directory writable.
+                let info = try PluginFiles.stat(directory.fd)
+                guard info.st_uid == geteuid(), [0o555, 0o700].contains(info.st_mode & 0o7777)
+                else { throw DesktopAppError.invalidArtifact }
                 return (bundle.digest, directory)
             }
             for (name, directory) in directories { try Self.remove(name, directory: directory, from: root) }

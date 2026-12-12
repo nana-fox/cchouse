@@ -1969,6 +1969,13 @@ final class UXSnapshotTests: XCTestCase {
             try shot("desktop-extension-groups" + suffix,
                      ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: applications),
                      model: model, dark: dark)
+            let pending = ExtensionsSheetSpec.InstalledItem(id: DesktopGuest.appID, name: DesktopAppUX.name,
+                                                           version: "1.0.0", description: nil, local: false,
+                                                           removal: dark ? .pendingCleanup : .pendingAccounts)
+            let resume = DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [pending])
+            try shot("desktop-resume-removal" + suffix,
+                     ExtensionsSheet(catalog: model.extensionsCatalog, preview: services, applicationPreview: resume),
+                     model: model, dark: dark)
         }
     }
 
@@ -1976,7 +1983,7 @@ final class UXSnapshotTests: XCTestCase {
         listing: .loaded([.init(id: "hello-http", name: "Hello HTTP", version: "0.2.0", description: "示例 HTTP 扩展",
                                 installable: true)]),
         library: [.init(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
-                        local: true, removing: false)])
+                        local: true)])
 
     private static func cardRow(_ facts: PluginRowSpec.Facts) -> ExtensionsCard.Preview {
         .rows([(name: "Hello HTTP", spec: .derive(facts, name: "Hello HTTP"))])
@@ -2113,7 +2120,7 @@ final class UXSnapshotTests: XCTestCase {
         let official = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP", version: "0.2.0",
                                                      description: "示例 HTTP 扩展", installable: true)
         let installed = ExtensionsSheetSpec.InstalledItem(id: official.id, name: official.name, version: "0.1.0",
-                                                            description: official.description, local: false, removing: false)
+                                                            description: official.description, local: false)
         let progress = ExtensionsSheetSpec.progress(received: 1_200_000, total: 3_400_000)
         let listed = ExtensionsSheetSpec.derive(
             listing: .loaded([official,
@@ -2123,9 +2130,9 @@ final class UXSnapshotTests: XCTestCase {
                                     installable: false)]),
             library: [installed,
                       .init(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
-                            local: false, removing: false),
+                            local: false),
                       .init(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
-                            local: true, removing: true)],
+                            local: true, removal: .active)],
             installing: ["hello-http-extra": progress],
             updateVersions: [official.id: official.version])
         let updating = ExtensionsSheetSpec.derive(listing: .loaded([official]), library: [installed],

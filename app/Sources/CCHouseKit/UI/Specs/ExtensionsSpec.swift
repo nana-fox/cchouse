@@ -42,12 +42,14 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
     }
 
     struct InstalledItem: Equatable {
+        enum Removal { case active, pendingAccounts, pendingCleanup }
+
         let id: String
         let name: String
         let version: String
         let description: String?
         let local: Bool
-        let removing: Bool
+        var removal: Removal?
     }
 
     enum Action: Equatable {
@@ -56,6 +58,7 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         case installing(String)
         case remove
         case removing
+        case resumeRemoval
         case update
         case updating(String)
         /// 安装 disabled, help 「需要更新 cchouse」.
@@ -88,13 +91,14 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
             case .installing(let progress): return progress
             case .remove: return "移除"
             case .removing: return ExtensionsSheetSpec.removing
+            case .resumeRemoval: return "继续移除"
             case .update: return "更新"
             case .updating(let progress): return "正在更新 \(progress)"
             case .updateRequired: return "安装"
             }
         }
 
-        var actionEnabled: Bool { action == .install || action == .remove || action == .update }
+        var actionEnabled: Bool { action == .install || action == .remove || action == .resumeRemoval || action == .update }
         var secondaryActionTitle: String? { action == .update ? "移除" : nil }
     }
 
@@ -125,8 +129,13 @@ struct ExtensionsSheetSpec: Encodable, Equatable {
         func installedRow(_ item: InstalledItem, badge: String?, updateVersion: String? = nil) -> Row {
             let action: Action
             let version: String
-            if item.removing || removing.contains(item.id) {
+            if item.removal == .active || removing.contains(item.id) {
                 (action, version) = (.removing, item.version)
+            } else if let removal = item.removal {
+                let message = removal == .pendingCleanup
+                    ? "移除未完成。点「继续移除」清理本机安装包。"
+                    : "移除未完成。请在相关账号中退出 \(DesktopAppUX.name)，再点「继续移除」。"
+                return Row(id: item.id, name: item.name, detail: message, badge: badge, action: .resumeRemoval)
             } else if let progress = updating[item.id] {
                 (action, version) = (.updating(progress), updateVersion.map { "\(item.version) → \($0)" } ?? item.version)
             } else if let updateVersion {

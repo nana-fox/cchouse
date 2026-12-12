@@ -676,15 +676,15 @@ final class UXMatrixTests: XCTestCase {
         let newer = Index(id: "hello-http-pro", name: "Hello HTTP Pro", version: "1.0.0", description: "需要新版 App",
                           installable: false)
         let installed = Installed(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: "示例 HTTP 扩展",
-                                  local: false, removing: false)
+                                  local: false)
         let delisted = Installed(id: "hello-http-legacy", name: "Hello HTTP Legacy", version: "0.0.9", description: nil,
-                                 local: false, removing: false)
+                                 local: false)
         let local = Installed(id: "hello-http-dev", name: "Hello HTTP Dev", version: "0.1.0-dev", description: "本地开发包",
-                              local: true, removing: false)
+                              local: true)
         let localMatchingIndex = Installed(id: official.id, name: "Hello HTTP Local", version: "0.1.0",
-                                           description: nil, local: true, removing: false)
+                                           description: nil, local: true)
         let removing = Installed(id: "hello-http", name: "Hello HTTP", version: "0.1.0", description: nil, local: false,
-                                 removing: true)
+                                 removal: .active)
         let cases: [(String, ExtensionsSheetSpec)] = [
             ("loading", .derive(listing: .loading, library: [installed])),
             ("official", .derive(listing: .loaded([official, next, newer]), library: [installed])),
@@ -1256,9 +1256,12 @@ final class UXMatrixTests: XCTestCase {
         let service = ExtensionsSheetSpec.IndexItem(id: "hello-http", name: "Hello HTTP",
                                                    version: "0.1.0", description: nil, installable: true)
         let cached = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
-                                                       description: nil, local: false, removing: false)
-        let removing = ExtensionsSheetSpec.InstalledItem(id: app.id, name: app.name, version: app.version,
-                                                         description: nil, local: false, removing: true)
+                                                       description: nil, local: false)
+        func removal(_ state: ExtensionsSheetSpec.InstalledItem.Removal) -> ExtensionsSheetSpec {
+            var item = cached
+            item.removal = state
+            return DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [item])
+        }
         typealias Listing = ExtensionsSheetSpec.Listing
         let download = DesktopArtifactStore.DownloadProgress(receivedBytes: 47_200_000, totalBytes: 121_000_000)
         let available = ExtensionsSheetSpec.derive(listing: .loaded([service]), library: [])
@@ -1291,7 +1294,9 @@ final class UXMatrixTests: XCTestCase {
             row("apps-unreadable", DesktopExtensionsCatalog.spec(listing: .loading, library: nil), available),
             row("apps-listed", DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: []), available),
             row("apps-delisted", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [cached]), available),
-            row("apps-removing", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: [removing]), available),
+            row("apps-removing", removal(.active), available),
+            row("apps-resume-accounts", removal(.pendingAccounts), available),
+            row("apps-resume-cleanup", removal(.pendingCleanup), available),
             row("apps-installing", DesktopExtensionsCatalog.spec(listing: .loading, library: [], progress: download),
                 available, installing: true),
             row("apps-notice", DesktopExtensionsCatalog.spec(listing: .loaded([]), library: []), available,
@@ -1311,6 +1316,11 @@ final class UXMatrixTests: XCTestCase {
         XCTAssertEqual(byID["apps-listed"]?.application.first?.action, .install)
         XCTAssertEqual(byID["apps-delisted"]?.application.first?.badge, ExtensionsSheetSpec.delisted)
         XCTAssertEqual(byID["apps-removing"]?.application.first?.action, .removing)
+        for id in ["apps-resume-accounts", "apps-resume-cleanup"] {
+            let item = try XCTUnwrap(byID[id]?.application.first)
+            XCTAssertEqual(item.action, .resumeRemoval)
+            XCTAssertTrue(item.actionEnabled)
+        }
         let progress = DesktopExtensionsCatalog.spec(listing: .loaded([app]), library: [],
                                                      progress: download)
         XCTAssertEqual(progress.rows.first?.action, .installing("47.2 / 121.0 MB"))
