@@ -408,22 +408,22 @@ final class PluginManager {
 
     static func errorMessage(_ error: Error) -> String {
         if error is HostRestoreFailure {
-            return "扩展已停止，原设置待恢复。请检查 ~/.claude/settings.json 后运行 cch plugin unuse"
+            return "扩展已停止，原设置未恢复。请检查本机 Claude Code 设置。"
         }
         if let issue = error as? HostPluginActivation.UseFailure { return issue.message }
         if let issue = error as? PluginHostActivation.Failure { return issue.description }
         switch errorCode(error) {
         case .pluginNotFound: return "扩展未安装"
-        case .invalid: return "扩展制品无效"
+        case .invalid: return "扩展文件无效"
         case .libraryBusy: return "扩展正在安装或移除"
-        case .unsupported: return "此账号环境暂不支持扩展"
-        case .notAllowed: return "此账号的网络模式无法运行扩展"
+        case .unsupported: return "这个账号建得较早，暂时用不了扩展"
+        case .notAllowed: return "此扩展需要独立网络"
         case .hostInterfaceUnavailable: return "此扩展不提供 Claude Code 接口"
-        case .settingsUnreadable: return "扩展设置或扩展库无法读取"
+        case .settingsUnreadable: return "无法读取扩展或其设置"
         case .portInUse: return "扩展端口已被占用"
         case .accountAmbiguous: return "请指定账号"
         case .notFound: return "账号不存在"
-        case .busy: return "账号正在执行其他操作或扩展尚未停净"
+        case .busy: return "账号忙或扩展仍在停止，请稍后重试"
         case .timeout: return "等待扩展响应超时"
         case .writeFailed: return "无法保存扩展状态"
         }

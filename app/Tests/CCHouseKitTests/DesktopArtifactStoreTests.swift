@@ -368,7 +368,7 @@ final class DesktopArtifactStoreTests: XCTestCase {
         XCTAssertEqual(DesktopAppUX.listingError(DesktopAppError.expired), "应用列表已过期")
         XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.expired), "应用列表已过期")
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
-            XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "无法联网，请确认这台 Mac 已联网后重试")
+            XCTAssertEqual(DesktopAppUX.actionError(URLError(code)), "下载中断，请检查本机网络")
         }
         XCTAssertEqual(DesktopAppUX.actionError(PluginStoreError.invalidDownload), "下载响应异常，请重试")
         XCTAssertEqual(DesktopAppUX.actionError(DesktopAppError.invalidArtifact), "安装包校验失败，请重试")
@@ -383,12 +383,22 @@ final class DesktopArtifactStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyOfferRuntimeUpdateWhenItWillSupplyTheMissingVariant() {
+        XCTAssertEqual(DesktopExtensionsCatalog.runtimeBlock(matchesLocalDisk: false, updateDisk: "new",
+                                                              supportedDisks: ["new"]), .updateBase)
+        XCTAssertEqual(DesktopExtensionsCatalog.runtimeBlock(matchesLocalDisk: false, updateDisk: "other",
+                                                              supportedDisks: ["new"]), .unsupported)
+        XCTAssertNil(DesktopExtensionsCatalog.runtimeBlock(matchesLocalDisk: true, updateDisk: "new",
+                                                            supportedDisks: ["new"]))
+    }
+
+    @MainActor
     func testExtensionsListingRejectsVariantWithoutMatchingLocalDisk() throws {
         let item = try extensionsListing(variantMatchesBase: false, variantMatchesOtherAccount: false)
         let row = try XCTUnwrap(DesktopExtensionsCatalog.spec(listing: .loaded([item]), library: []).rows.first)
         XCTAssertFalse(row.actionEnabled)
         XCTAssertNotEqual(row.action, .updateRequired)
-        XCTAssertTrue(row.detail.contains("当前版本或运行环境不支持此应用"))
+        XCTAssertTrue(row.detail.contains("没有适合当前运行环境的版本"))
     }
 
     @MainActor
@@ -441,7 +451,8 @@ final class DesktopArtifactStoreTests: XCTestCase {
         sender.yield(index)
         let loaded = ContinuousClock.now + .seconds(2)
         while catalog.listing == .loading && ContinuousClock.now < loaded { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertEqual(catalog.visibleSpec?.rows.first?.actionTitle, "安装")
+        let expected = index.apps.first?.supports(hostVersion: ExtensionsCatalog.appVersion) == true ? "安装" : "检查更新"
+        XCTAssertEqual(catalog.visibleSpec?.rows.first?.actionTitle, expected)
         let empty = try DesktopAppIndex.verify(signed(serial: 2), keys: [signer.publicKey], now: Self.now)
         catalog.apply(index: empty, hostVersion: "0.1.27")
         XCTAssertNil(catalog.visibleSpec)

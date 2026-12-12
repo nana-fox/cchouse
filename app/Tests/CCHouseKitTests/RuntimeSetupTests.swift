@@ -98,7 +98,7 @@ final class RuntimeSetupTests: XCTestCase {
     }
 
     func testClaudeCodeSettingsSubtitle() {
-        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.idle, installed: "2.1.334"), "2.1.334")
+        XCTAssertEqual(PreferencesSheet.claudeSubtitle(.idle, installed: "2.1.334"), "当前版本 2.1.334")
         XCTAssertEqual(PreferencesSheet.claudeSubtitle(.idle, installed: nil), "未下载")
         XCTAssertEqual(PreferencesSheet.claudeSubtitle(.working(title: "正在下载", detail: "12 / 140 MB", fraction: 0.1), installed: nil),
                        "正在下载 · 12 / 140 MB")

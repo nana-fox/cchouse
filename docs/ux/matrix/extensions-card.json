@@ -45,9 +45,10 @@
 
       ],
       "red" : false,
+      "remedy" : "bind",
       "row" : 3,
       "state" : "not_allowed",
-      "text" : "绑定网络后可用",
+      "text" : "需绑定独立网络",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -60,9 +61,10 @@
 
       ],
       "red" : false,
+      "remedy" : "bind",
       "row" : 4,
       "state" : "not_allowed",
-      "text" : "此服务需要独立代理",
+      "text" : "需要独立网络",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -150,9 +152,10 @@
 
       ],
       "red" : false,
+      "remedy" : "restart",
       "row" : 10,
       "state" : "restart_required",
-      "text" : "重启此账号后可用",
+      "text" : "重启账号后可用",
       "toggleEnabled" : true,
       "toggleOn" : true
     }
@@ -191,14 +194,13 @@
     "content" : "rows",
     "id" : "13-unsupported",
     "spec" : {
-      "help" : "在「偏好设置」中检查运行环境更新。",
       "menu" : [
 
       ],
       "red" : false,
       "row" : 13,
       "state" : "unsupported",
-      "text" : "请更新运行环境后新建账号",
+      "text" : "这个账号建得较早，暂时用不了扩展",
       "toggleEnabled" : false,
       "toggleOn" : true
     }
@@ -252,14 +254,14 @@
     "content" : "rows",
     "id" : "17-failed",
     "spec" : {
-      "help" : "扩展文件校验失败",
       "menu" : [
 
       ],
       "red" : true,
+      "remedy" : "retry",
       "row" : 17,
       "state" : "failed",
-      "text" : "启动失败",
+      "text" : "扩展文件校验失败",
       "toggleEnabled" : true,
       "toggleOn" : true
     }
@@ -317,7 +319,8 @@
     "spec" : {
       "hostCheckbox" : {
         "disabledReason" : "先启动 Hello HTTP",
-        "isOn" : false
+        "isOn" : false,
+        "status" : "开启扩展后可接入"
       },
       "menu" : [
 
@@ -354,7 +357,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 账号已关机，服务不可用"
+        "status" : "账号已关机，暂不可用"
       },
       "menu" : [
 
@@ -374,7 +377,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 账号已关机，服务不可用"
+        "status" : "账号已关机，暂不可用"
       },
       "menu" : [
 
@@ -415,7 +418,7 @@
       "address" : "127.0.0.1:43125",
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 服务可用"
+        "status" : "已接入"
       },
       "menu" : [
         "复制地址",
@@ -437,7 +440,7 @@
       "address" : "127.0.0.1:43125",
       "hostCheckbox" : {
         "isOn" : false,
-        "otherAccountLabel" : "当前：cc02"
+        "otherAccountLabel" : "已接入「工作账号」"
       },
       "menu" : [
         "复制地址",
@@ -476,7 +479,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 正在启动，服务不可用"
+        "status" : "正在启动，暂不可用"
       },
       "menu" : [
 
@@ -496,7 +499,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 正在停止，服务不可用"
+        "status" : "正在停止，暂不可用"
       },
       "menu" : [
 
@@ -516,7 +519,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 已暂停，服务不可用"
+        "status" : "已暂停，暂不可用"
       },
       "menu" : [
 
@@ -536,7 +539,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 端口被占用，服务不可用"
+        "status" : "端口被占用，暂不可用"
       },
       "menu" : [
 
@@ -556,7 +559,7 @@
     "spec" : {
       "hostCheckbox" : {
         "isOn" : true,
-        "status" : "本机已配置 · 启动失败，服务不可用"
+        "status" : "启动失败，暂不可用"
       },
       "menu" : [
 
@@ -575,9 +578,9 @@
     "id" : "host-reading",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "正在核对本机接入…",
+        "disabledReason" : "正在检查接入状态…",
         "isOn" : false,
-        "status" : "正在核对本机接入…"
+        "status" : "正在检查接入状态…"
       },
       "menu" : [
 
@@ -595,10 +598,10 @@
     "id" : "host-unknown-recorded",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "接入待核对",
+        "disabledReason" : "无法确认接入状态",
         "isOn" : false,
         "recovery" : "重试",
-        "status" : "接入待核对"
+        "status" : "无法确认接入状态"
       },
       "menu" : [
 
@@ -617,10 +620,10 @@
     "id" : "host-interrupted-first-use",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "原设置待恢复",
+        "disabledReason" : "原设置未恢复",
         "isOn" : false,
         "recovery" : "恢复指引",
-        "status" : "原设置待恢复"
+        "status" : "原设置未恢复"
       },
       "menu" : [
 
@@ -638,10 +641,10 @@
     "id" : "host-partial",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "本机设置部分变更，请核对",
+        "disabledReason" : "本机设置只改了一部分",
         "isOn" : false,
-        "recovery" : "核对",
-        "status" : "本机设置部分变更，请核对"
+        "recovery" : "查看原因",
+        "status" : "本机设置只改了一部分"
       },
       "menu" : [
 
@@ -660,10 +663,10 @@
     "id" : "host-drifted",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "本机设置已更改 · 有还原记录",
+        "disabledReason" : "本机设置已更改",
         "isOn" : false,
         "recovery" : "断开接入",
-        "status" : "本机设置已更改 · 有还原记录"
+        "status" : "本机设置已更改"
       },
       "menu" : [
 
@@ -682,10 +685,10 @@
     "id" : "host-missing",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "本机设置已更改 · 有还原记录",
+        "disabledReason" : "本机设置已更改",
         "isOn" : false,
         "recovery" : "断开接入",
-        "status" : "本机设置已更改 · 有还原记录"
+        "status" : "本机设置已更改"
       },
       "menu" : [
 
@@ -704,10 +707,10 @@
     "id" : "host-restore_pending",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "原设置待恢复",
+        "disabledReason" : "原设置未恢复",
         "isOn" : false,
-        "recovery" : "断开接入",
-        "status" : "原设置待恢复"
+        "recovery" : "恢复原设置",
+        "status" : "原设置未恢复"
       },
       "menu" : [
 
@@ -726,10 +729,10 @@
     "id" : "host-unknown",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "接入待核对",
+        "disabledReason" : "无法确认接入状态",
         "isOn" : false,
         "recovery" : "重试",
-        "status" : "接入待核对"
+        "status" : "无法确认接入状态"
       },
       "menu" : [
 
@@ -748,7 +751,8 @@
     "spec" : {
       "hostCheckbox" : {
         "disabledReason" : "先启动 Hello HTTP",
-        "isOn" : false
+        "isOn" : false,
+        "status" : "开启扩展后可接入"
       },
       "menu" : [
 
@@ -804,16 +808,17 @@
     "id" : "live-offline",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "绑定网络后可用",
+        "disabledReason" : "需绑定独立网络",
         "isOn" : false
       },
       "menu" : [
 
       ],
       "red" : false,
+      "remedy" : "bind",
       "row" : 3,
       "state" : "not_allowed",
-      "text" : "绑定网络后可用",
+      "text" : "需绑定独立网络",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -823,16 +828,17 @@
     "id" : "live-pending",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "绑定网络后可用",
+        "disabledReason" : "需绑定独立网络",
         "isOn" : false
       },
       "menu" : [
 
       ],
       "red" : false,
+      "remedy" : "bind",
       "row" : 3,
       "state" : "not_allowed",
-      "text" : "绑定网络后可用",
+      "text" : "需绑定独立网络",
       "toggleEnabled" : false,
       "toggleOn" : false
     }
@@ -842,16 +848,17 @@
     "id" : "live-host-direct",
     "spec" : {
       "hostCheckbox" : {
-        "disabledReason" : "此服务需要独立代理",
+        "disabledReason" : "需要独立网络",
         "isOn" : false
       },
       "menu" : [
 
       ],
       "red" : false,
+      "remedy" : "bind",
       "row" : 4,
       "state" : "not_allowed",
-      "text" : "此服务需要独立代理",
+      "text" : "需要独立网络",
       "toggleEnabled" : false,
       "toggleOn" : false
     }

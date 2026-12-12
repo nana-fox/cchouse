@@ -596,7 +596,13 @@ final class AppModel: ObservableObject {
         if runtimes.contains(where: { $0.operation != nil || $0.pluginBeingEdited != nil }) {
             return "请等待账号操作完成"
         }
-        return runtimes.contains { $0.vmState != .stopped } ? "请先将所有账号关机" : nil
+        return runtimes.contains { $0.vmState != .stopped } ? "有账号在运行，请先关机" : nil
+    }
+
+    var baseUpdateBlock: String? {
+        if baseSetup.isWorking { return "正在准备运行环境…" }
+        if claudeCache.isWorking { return "请等 Claude Code 下载完成" }
+        return runtimeUpdateRefusal
     }
 
     func startRuntimePreparation() {
@@ -880,8 +886,7 @@ final class AppModel: ObservableObject {
         facts.restartRequired = projection.admission == .restartRequired
         facts.memoryRequired = rt.config.memoryMiB < 6144 || projection.admission == .memoryRequired
         if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
-        if NodeWizard.needsBinding(rt) { facts.network = "绑定网络后可用" }
-        else if rt.mode == .offline { facts.network = "联网后可用" }
+        if NodeWizard.needsBinding(rt) || rt.mode == .offline { facts.network = DesktopAppUX.binding }
         else if rt.pluginNetworkPaused { facts.network = AccountPhase.pausedDisconnected.label }
         else if rt.vmState == .running, !rt.desktopNetworkReady { facts.network = "正在连接…" }
         if guest?.session == .legacy || presentation.legacy { facts.environment = DesktopAppUX.legacy }
@@ -898,8 +903,14 @@ final class AppModel: ObservableObject {
             } else if catalog.index == nil { facts.authorization = "暂时无法验证应用列表" }
             else if catalog.index?.apps.isEmpty == true { facts.authorization = "已下架" }
             else if installed == nil, let app = catalog.index?.apps.first {
-                facts.authorization = app.supports(hostVersion: ExtensionsCatalog.appVersion)
-                    ? DesktopAppUX.unsupported : ExtensionsSheetSpec.updateRequired
+                if !app.supports(hostVersion: ExtensionsCatalog.appVersion) {
+                    facts.authorization = ExtensionsSheetSpec.updateRequired
+                } else if let disk = baseInfo?.diskID, app.variants.contains(where: { $0.baseDiskID == disk }),
+                          rt.config.baseDiskID != disk {
+                    facts.authorization = DesktopAppUX.legacy
+                } else {
+                    facts.authorization = DesktopAppUX.unsupported
+                }
             }
         }
         facts.update = update

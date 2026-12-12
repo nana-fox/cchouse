@@ -447,7 +447,7 @@ final class PluginArtifactStoreTests: XCTestCase {
                 XCTFail("Disable reported success after host restore was refused")
             } catch {
                 XCTAssertEqual(PluginManager.errorCode(error), .writeFailed)
-                XCTAssertTrue(PluginManager.errorMessage(error).contains("原设置待恢复"))
+                XCTAssertTrue(PluginManager.errorMessage(error).contains("原设置未恢复"))
             }
             XCTAssertEqual(try Data(contentsOf: settingsURL), hostBytes)
             XCTAssertEqual(try Data(contentsOf: stateURL), stateBytes)

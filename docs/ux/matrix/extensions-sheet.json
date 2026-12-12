@@ -38,9 +38,9 @@
           "name" : "Hello HTTP Next"
         },
         {
-          "action" : "安装",
-          "actionEnabled" : false,
-          "detail" : "版本 1.0.0 · 需要新版 App",
+          "action" : "检查更新",
+          "actionEnabled" : true,
+          "detail" : "需要更新 cchouse",
           "id" : "hello-http-pro",
           "name" : "Hello HTTP Pro"
         }
@@ -249,11 +249,11 @@
     "id" : "library-unreadable",
     "spec" : {
       "libraryUnreadable" : true,
-      "retry" : false,
+      "retry" : true,
       "rows" : [
 
       ],
-      "status" : "扩展库无法读取",
+      "status" : "无法读取已安装的扩展",
       "statusIsError" : true
     }
   },
