@@ -905,10 +905,17 @@ final class AccountStore {
 
     // MARK: - Backup Link Secret Store (lock + layout + write gate + instance match)
 
-    func loadBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) -> BackupLinkRecord? {
+    func readBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) -> BackupLinkReadResult {
         accountLock.withLock {
-            BackupLinkStore(paths: paths).load(id, expectedMachineIDB64: expectedMachineIDB64)
+            BackupLinkStore(paths: paths).read(id, expectedMachineIDB64: expectedMachineIDB64)
         }
+    }
+
+    func loadBackupLinkRecord(for id: AccountID, expectedMachineIDB64: String) -> BackupLinkRecord? {
+        if case .loaded(let rec) = readBackupLinkRecord(for: id, expectedMachineIDB64: expectedMachineIDB64) {
+            return rec
+        }
+        return nil
     }
 
     func saveBackupLinkRecord(_ record: BackupLinkRecord, for id: AccountID) throws {

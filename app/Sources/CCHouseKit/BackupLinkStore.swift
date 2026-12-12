@@ -53,6 +53,12 @@ struct BackupLinkRecord: Codable, Equatable, Sendable {
     }
 }
 
+enum BackupLinkReadResult: Equatable, Sendable {
+    case missing
+    case loaded(BackupLinkRecord)
+    case unreadable
+}
+
 struct BackupLinkStore: Sendable {
     let paths: CCHPaths
 
@@ -69,22 +75,37 @@ struct BackupLinkStore: Sendable {
         return dec
     }
 
-    func load(_ id: AccountID, expectedMachineIDB64: String? = nil) -> BackupLinkRecord? {
+    /// Distinguishes three outcomes (P1-A):
+    /// - `.missing`: file is absent (`ENOENT`), or belongs to a different account instance (`machineIdB64` mismatch).
+    /// - `.loaded(record)`: valid v1 record for this account instance.
+    /// - `.unreadable`: I/O / permission / non-regular-file error, or JSON decode failure / unknown version.
+    func read(_ id: AccountID, expectedMachineIDB64: String? = nil) -> BackupLinkReadResult {
         let url = paths.backupLinkSecret(id)
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
+        if fd < 0 {
+            return errno == ENOENT ? .missing : .unreadable
+        }
         defer { close(fd) }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return .unreadable
+        }
         guard let data = try? Data(contentsOf: url),
               let rec = try? Self.makeDecoder().decode(BackupLinkRecord.self, from: data),
               rec.version == BackupLinkRecord.currentVersion else {
-            return nil
+            return .unreadable
         }
         if let expectedMachineIDB64, rec.accountMachineIDB64 != expectedMachineIDB64 {
-            return nil
+            return .missing
         }
-        return rec
+        return .loaded(rec)
+    }
+
+    func load(_ id: AccountID, expectedMachineIDB64: String? = nil) -> BackupLinkRecord? {
+        if case .loaded(let rec) = read(id, expectedMachineIDB64: expectedMachineIDB64) {
+            return rec
+        }
+        return nil
     }
 
     /// Low-level atomic write; callers should go through `AccountStore.saveBackupLinkRecord(_:for:)`

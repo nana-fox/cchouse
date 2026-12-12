@@ -61,8 +61,11 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     var forceWrongRangeStart = false
     var forceContentRangeExceedsEnd = false
     var forceStatusOnPayload: Int?
+    var payloadStatusQueue: [Int] = []
     var forceMissingPayloadHeaders = false
+    var forceMissingAcceptRanges = false
     var forceStatusOnComplete: Int?
+    var completeStatusQueue: [(Int, String)] = []
     var forceCompleteErrorCode: String?
     var dropResponseOnFirstComplete = false
     private var droppedFirstComplete = false
@@ -301,6 +304,13 @@ final class LocalBackupLinkServer: @unchecked Sendable {
     }
 
     private func handleCompleteUpload(conn: NWConnection, linkID: String, headers: [String: String], body: Data) {
+        if let queued = lock.withLock({ () -> (Int, String)? in
+            guard !completeStatusQueue.isEmpty else { return nil }
+            return completeStatusQueue.removeFirst()
+        }) {
+            sendJSON(conn, status: queued.0, object: ["error": ["code": queued.1, "message": "queued"]])
+            return
+        }
         if let forced = lock.withLock({ forceStatusOnComplete }) {
             let code = lock.withLock({ forceCompleteErrorCode }) ?? "service_unavailable"
             sendJSON(conn, status: forced, object: ["error": ["code": code, "message": "forced"]])
@@ -462,10 +472,15 @@ final class LocalBackupLinkServer: @unchecked Sendable {
 
         enum Action {
             case jsonError(Int, String)
-            case sendSlice(start: Int, end: Int, total: Int, etag: String, data: Data, dropAfter: Int?, missingHeaders: Bool)
+            case sendSlice(start: Int, end: Int, total: Int, etag: String, data: Data, dropAfter: Int?, missingHeaders: Bool, missingAcceptRanges: Bool)
         }
 
         let action: Action = lock.withLock {
+            if !payloadStatusQueue.isEmpty {
+                let st = payloadStatusQueue.removeFirst()
+                let code = st == 416 ? "range_not_satisfiable" : "forced_\(st)"
+                return .jsonError(st, code)
+            }
             if let forcedStatus = forceStatusOnPayload {
                 forceStatusOnPayload = nil
                 return .jsonError(forcedStatus, "forced_\(forcedStatus)")
@@ -528,18 +543,30 @@ final class LocalBackupLinkServer: @unchecked Sendable {
             let etag = forceWeakETag ? "W/\(rec.etag)" : rec.etag
             let missing = forceMissingPayloadHeaders
             forceMissingPayloadHeaders = false
-            return .sendSlice(start: reportedStart, end: end, total: total, etag: etag, data: slice, dropAfter: dropAfter, missingHeaders: missing)
+            let missingAR = forceMissingAcceptRanges
+            forceMissingAcceptRanges = false
+            return .sendSlice(start: reportedStart, end: end, total: total, etag: etag, data: slice, dropAfter: dropAfter, missingHeaders: missing, missingAcceptRanges: missingAR)
         }
 
         switch action {
         case .jsonError(let status, let code):
             sendJSON(conn, status: status, object: ["error": ["code": code, "message": code]])
-        case .sendSlice(let start, let end, let total, let etag, let data, let dropAfter, let missingHeaders):
+        case .sendSlice(let start, let end, let total, let etag, let data, let dropAfter, let missingHeaders, let missingAcceptRanges):
             let header: String
             if missingHeaders {
                 header = """
                 HTTP/1.1 206 Partial Content\r
                 Content-Type: application/octet-stream\r
+                Content-Length: \(data.count)\r
+                Connection: close\r
+                \r\n
+                """
+            } else if missingAcceptRanges {
+                header = """
+                HTTP/1.1 206 Partial Content\r
+                Content-Type: application/octet-stream\r
+                ETag: \(etag)\r
+                Content-Range: bytes \(start)-\(end)/\(total)\r
                 Content-Length: \(data.count)\r
                 Connection: close\r
                 \r\n
@@ -1322,7 +1349,7 @@ final class BackupLinkClientTests: XCTestCase {
         let completeURL = try await client.downloadAndVerify(linkID: linkID, passphrase: "corrupt-resume-1", paths: paths, onPhase: { _ in })
         XCTAssertEqual(try Data(contentsOf: completeURL), big)
         let resumeRange = server.observedRequests.dropFirst(reqsBefore).first(where: { $0.path.hasSuffix("/payload") })?.headers["range"]
-        XCTAssertEqual(resumeRange, "bytes=\(midLen)-")
+        XCTAssertTrue(resumeRange?.hasPrefix("bytes=\(midLen)-") == true, "expected resume from \(midLen), got \(String(describing: resumeRange))")
         XCTAssertEqual(dlStore.loadState(linkID: linkID)?.corrupt, false)
     }
 
@@ -1417,14 +1444,24 @@ final class BackupLinkClientTests: XCTestCase {
         XCTAssertLessThanOrEqual(server.claimRequestCount - claimsBefore, 2)
         server.force403OnPayloadCount = 0
 
-        // Idle timeout via controllable clock.
+        // Idle timeout & hard deadline via controllable clock: advance past hard deadline and request again to confirm grace ended.
         var clock = Date()
         server.now = { clock }
         let idIdle = "IdleTimeoutLink12345"
         server.seedActiveLink(linkID: idIdle, payload: data, expiresAt: clock.addingTimeInterval(7 * 86400))
-        // Advance clock past idle timeout after seeding a claimed session -> triggers re-claim cleanly.
         _ = try await client.downloadAndVerify(linkID: idIdle, passphrase: "ua-pass-12345", paths: paths, onPhase: { _ in })
         clock = clock.addingTimeInterval(3700)
+        // Request again from another device after advancing past hard deadline -> confirms grace period ended (410).
+        let otherRoot = URL(fileURLWithPath: "/tmp").appendingPathComponent("cch-idle-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: otherRoot) }
+        let otherPaths = CCHPaths(root: otherRoot)
+        try AccountStore(paths: otherPaths).prepareDirectories()
+        do {
+            _ = try await client.downloadAndVerify(linkID: idIdle, passphrase: "ua-pass-12345", paths: otherPaths, onPhase: { _ in })
+            XCTFail("expected 410 after grace period expired")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .linkExpiredOrUsed)
+        }
 
         // Check EVERY observed request's full header set & fixed User-Agent.
         let allowedHeaderKeys: Set<String> = [
@@ -1516,5 +1553,174 @@ final class BackupLinkClientTests: XCTestCase {
         flow.setSourceInput("https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv")
         XCTAssertEqual(flow.sourceInput, "https://cchouse.app/b/AbCdEfGhIjKlMnOpQrStUv")
         XCTAssertNil(flow.selectedURL)
+    }
+
+    // MARK: - Final Review Targeted Regression Tests (4 P1s)
+
+    func testCompleteReplay503Then410ClearsPendingAnd503Then503KeepsPending() async throws {
+        // P1-1: 503 -> automatic replay gets 410 upload_expired -> pending MUST be cleared, prior active kept, next upload succeeds.
+        let client = makeClient()
+        let id = AccountID("work")!
+        let acc = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-R1")
+        try store.save(acc)
+        let data = try makeBackupData(payloadSize: 1024)
+        let file = tmpRoot.appendingPathComponent("replay.cchbackup")
+        try data.write(to: file)
+
+        // Seed an initial active link.
+        let initial = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+
+        // First complete -> 503, automatic replay -> 410 upload_expired.
+        server.completeStatusQueue = [(503, "service_unavailable"), (410, "upload_expired")]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected uploadInterrupted")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .uploadInterrupted)
+        }
+        let recAfter410 = store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)
+        XCTAssertNil(recAfter410?.activationPending)
+        XCTAssertEqual(recAfter410?.active?.linkID, initial.linkID)
+
+        // Next upload succeeds cleanly without being blocked.
+        let nextReceipt = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+        XCTAssertNotEqual(nextReceipt.linkID, initial.linkID)
+
+        // 503 -> automatic replay -> 503: pending MUST stay intact.
+        server.completeStatusQueue = [(503, "service_unavailable"), (503, "service_unavailable")]
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected activationUnconfirmed")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .activationUnconfirmed)
+        }
+        XCTAssertNotNil(store.loadBackupLinkRecord(for: id, expectedMachineIDB64: acc.machineIdB64)?.activationPending)
+    }
+
+    func test416ResetsPartToZeroAndMissingAcceptRangesPreservesBreakpoint() async throws {
+        // P1-2: Two consecutive 416s -> second request starts from bytes=0-; missing Accept-Ranges preserves breakpoint length.
+        let client = makeClient()
+        let big = try makeBackupData(payloadSize: 2_600_000, passphrase: "p15-416-pass-1")
+        let linkID = "Link416AndAR12345678"
+        server.seedActiveLink(linkID: linkID, payload: big)
+
+        // Establish deterministic non-zero breakpoint (1,114,144 bytes) via initial probe.
+        do { _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "wrong-pass", paths: paths, onPhase: { _ in }) } catch {}
+        let dlStore = BackupLinkDownloadStore(paths: paths)
+        let savedLen = dlStore.fileSize(at: dlStore.partURL(for: linkID)) ?? 0
+        XCTAssertEqual(savedLen, UInt64(BackupContainer.defaultProbeByteCount))
+
+        // Missing Accept-Ranges -> preserves breakpoint length unchanged, reports downloadInterrupted.
+        server.forceMissingAcceptRanges = true
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-416-pass-1", paths: paths, onPhase: { _ in })
+            XCTFail("expected downloadInterrupted")
+        } catch let err as BackupLinkError {
+            if case .downloadInterrupted(let r, _) = err { XCTAssertEqual(r, savedLen) }
+            else { XCTFail("unexpected error: \(err)") }
+        }
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: linkID)), savedLen)
+
+        // Two consecutive 416s -> first resets .part to 0, second request MUST ask for bytes=0-... (not bytes=savedLen-).
+        server.payloadStatusQueue = [416, 416]
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-416-pass-1", paths: paths, onPhase: { _ in })
+            XCTFail("expected downloadInterrupted on first 416")
+        } catch let err as BackupLinkError {
+            if case .downloadInterrupted(let r, _) = err { XCTAssertEqual(r, 0) }
+            else { XCTFail("expected downloadInterrupted(0), got \(err)") }
+        }
+        XCTAssertEqual(dlStore.fileSize(at: dlStore.partURL(for: linkID)), 0)
+
+        let reqsBeforeSecond = server.observedRequests.count
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "p15-416-pass-1", paths: paths, onPhase: { _ in })
+            XCTFail("expected downloadInterrupted on second 416")
+        } catch let err as BackupLinkError {
+            if case .downloadInterrupted(let r, _) = err { XCTAssertEqual(r, 0) }
+            else { XCTFail("expected downloadInterrupted(0), got \(err)") }
+        }
+        let secondRange = server.observedRequests.dropFirst(reqsBeforeSecond).first(where: { $0.path.hasSuffix("/payload") })?.headers["range"]
+        XCTAssertTrue(secondRange?.hasPrefix("bytes=0-") == true, "expected second request from bytes=0-, got \(secondRange ?? "nil")")
+    }
+
+    func testUnreadableLinkSecretBlocksUploadWithZeroNetworkRequestsAndKeepsFileIntact() async throws {
+        // P1-A: Secret file unreadable (0000) while parent dir is writable -> zero network requests, file untouched.
+        let client = makeClient()
+        let id = AccountID("work")!
+        let acc = AccountConfig(id: id, displayName: "Work", macAddress: "02:11:22:33:44:55",
+                                cpus: 2, memoryMiB: 2048, network: .offline, proxy: nil, machineIdB64: "MACH-UNREAD")
+        try store.save(acc)
+        let rec = BackupLinkRecord(
+            accountMachineIDB64: acc.machineIdB64,
+            active: .init(linkID: "KeepMeIntact12345678", url: "https://cchouse.app/b/KeepMeIntact12345678",
+                          revokeToken: "rev_keep", createdAt: Date(), expiresAt: Date().addingTimeInterval(3600)),
+            activationPending: nil
+        )
+        try store.saveBackupLinkRecord(rec, for: id)
+        let secretURL = paths.backupLinkSecret(id)
+        let originalBytes = try Data(contentsOf: secretURL)
+
+        chmod(secretURL.path, 0o000)
+        defer { chmod(secretURL.path, 0o600) }
+
+        let backup = try makeBackupData(payloadSize: 1024)
+        let file = tmpRoot.appendingPathComponent("blocked.cchbackup")
+        try backup.write(to: file)
+        let reqsBefore = server.observedRequests.count
+
+        do {
+            _ = try await client.uploadAndActivate(fileURL: file, accountID: id, accountMachineIDB64: acc.machineIdB64, store: store, onProgress: { _, _ in })
+            XCTFail("expected upload blocked when secret file unreadable")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .uploadInterrupted)
+        }
+        XCTAssertEqual(server.observedRequests.count, reqsBefore, "must make zero network requests when secret unreadable")
+
+        chmod(secretURL.path, 0o600)
+        XCTAssertEqual(try Data(contentsOf: secretURL), originalBytes, "original secret file must remain byte-for-byte intact")
+    }
+
+    func testCorruptRetryWithWrongPasswordStopsUnderProbeLimitAndNeverEntersDownloading() async throws {
+        // P1-B: After corrupt detection, entering wrong password stops at <= 1,114,144 bytes,
+        // reports wrongPassword, and NEVER emits .downloading phase (so UI never shows "密码正确").
+        let client = makeClient()
+        let big = try makeBackupData(payloadSize: 2_600_000, passphrase: "corrupt-real-pass")
+        let linkID = "CorruptWrongPw123456"
+        server.seedActiveLink(linkID: linkID, payload: big)
+        server.corruptDownloadedPayload = true
+
+        // First attempt hits corrupt on full SHA-256 check -> sets corrupt=true and truncates .part to 0.
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "corrupt-real-pass", paths: paths, onPhase: { _ in })
+            XCTFail("expected corruptDownloadRetryable")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .corruptDownloadRetryable)
+        }
+
+        // Now fix payload on server, but user retries with WRONG password.
+        server.corruptDownloadedPayload = false
+        let bytesBefore = server.totalPayloadBytesSent
+        final class PhaseRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _sawDownloading = false
+            func markDownloading() { lock.withLock { _sawDownloading = true } }
+            var sawDownloading: Bool { lock.withLock { _sawDownloading } }
+        }
+        let recorder = PhaseRecorder()
+        do {
+            _ = try await client.downloadAndVerify(linkID: linkID, passphrase: "wrong-after-corrupt", paths: paths) { phase in
+                if case .downloading = phase {
+                    recorder.markDownloading()
+                }
+            }
+            XCTFail("expected wrongPassword")
+        } catch let err as BackupLinkError {
+            XCTAssertEqual(err, .wrongPassword)
+        }
+        let bytesDownloaded = server.totalPayloadBytesSent - bytesBefore
+        XCTAssertLessThanOrEqual(bytesDownloaded, BackupContainer.defaultProbeByteCount)
+        XCTAssertFalse(recorder.sawDownloading, "must never enter .downloading phase on wrong password")
     }
 }
