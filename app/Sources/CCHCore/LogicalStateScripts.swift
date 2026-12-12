@@ -6,7 +6,7 @@ import Foundation
 public enum LogicalStateScripts {
     public static let claudeArchiveName = "claude-home.tgz"
     public static let browserArchiveName = "chromium-profile.tgz"
-    /// Two presence flags (Claude, Chromium) followed by LF, including 00 for an empty export.
+    /// Two LF-terminated records (Claude, Chromium): "<bytes> <sha256>" or "-" if absent.
     public static let archiveManifestName = "archives.manifest"
 
     /// Backup found neither Claude Code nor Chromium state (nothing to export).
@@ -79,11 +79,26 @@ public enum LogicalStateScripts {
         cd "$HOME"
         pack_tgz() {
           python3 -I - "$1" "$2" <<'PY'
-        import os, sys, tarfile
+        import hashlib, io, os, sys, tarfile
         src_dir, out_tgz = sys.argv[1], sys.argv[2]
         def _fail(_err):
             sys.exit(\(verifyFailed))
-        with tarfile.open(out_tgz, "w:gz") as tf:
+        # Hash the compressed stream, including the gzip trailer, before publishing the file.
+        class ArchiveWriter(io.BufferedWriter):
+            def __init__(self, path):
+                super().__init__(io.FileIO(path, "w"))
+                self.digest = hashlib.sha256()
+                self.size = 0
+
+            def write(self, data):
+                n = super().write(data)
+                if n != len(data):
+                    sys.exit(\(verifyFailed))
+                self.digest.update(data)
+                self.size += n
+                return n
+
+        with ArchiveWriter(out_tgz) as output, tarfile.open(fileobj=output, mode="w:gz") as tf:
             for root, dirs, files in os.walk(src_dir, followlinks=False, onerror=_fail):
                 dirs.sort()
                 files.sort()
@@ -97,6 +112,7 @@ public enum LogicalStateScripts {
                         continue
                     arc = name if rel == "." else os.path.join(rel, name)
                     tf.add(fp, arcname=arc, recursive=False)
+        print(output.size, output.digest.hexdigest())
         PY
         }
 
@@ -107,8 +123,8 @@ public enum LogicalStateScripts {
         if [ -e .claude.json ] && [ ! -f .claude.json ]; then exit \(unsafeSource); fi
         if [ -e .claude/.credentials.json ] && [ ! -f .claude/.credentials.json ]; then exit \(unsafeSource); fi
 
-        HAS_CLAUDE=0
-        HAS_BROWSER=0
+        CLAUDE_RECORD=-
+        BROWSER_RECORD=-
         if [ -f .claude.json ] || [ -d .claude ]; then
           CLAUDE_STAGE="$STAGE/claude"
           mkdir -p "$CLAUDE_STAGE"
@@ -152,9 +168,8 @@ public enum LogicalStateScripts {
             pack_claude_stage
             verify_claude_json || exit \(verifyFailed)
           fi
-          pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part"
+          CLAUDE_RECORD=$(pack_tgz "$CLAUDE_STAGE" "$DEST/\(claudeArchiveName).part")
           mv -f "$DEST/\(claudeArchiveName).part" "$DEST/\(claudeArchiveName)"
-          HAS_CLAUDE=1
         fi
 
         if [ "$INC_BROWSER" = "1" ] && [ -e "$HOME/.config/chromium" ]; then
@@ -259,15 +274,14 @@ public enum LogicalStateScripts {
 
           if [ "$FOUND_BROWSER" = "1" ] || [ -f "$BSTAGE/.has_items" ]; then
             rm -f "$BSTAGE/.has_items"
-            pack_tgz "$BSTAGE" "$DEST/\(browserArchiveName).part"
+            BROWSER_RECORD=$(pack_tgz "$BSTAGE" "$DEST/\(browserArchiveName).part")
             mv -f "$DEST/\(browserArchiveName).part" "$DEST/\(browserArchiveName)"
-            HAS_BROWSER=1
           fi
         fi
 
-        printf '%s%s\\n' "$HAS_CLAUDE" "$HAS_BROWSER" > "$DEST/\(archiveManifestName)"
+        printf '%s\\n' "$CLAUDE_RECORD" "$BROWSER_RECORD" > "$DEST/\(archiveManifestName)"
         sync
-        [ "$HAS_CLAUDE$HAS_BROWSER" != "00" ] || exit \(nothingToKeep)
+        [ "$CLAUDE_RECORD$BROWSER_RECORD" != "--" ] || exit \(nothingToKeep)
         """]
     }
 

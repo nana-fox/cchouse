@@ -413,8 +413,6 @@ enum AccountBackupCoordinator {
                     guard permitMayBeReleased else { throw BackupError.exportStopUnconfirmed }
                 }
 
-                let (claudeURL, browserURL) = try verifiedArchives(in: createdStaging, exitCode: exitCode)
-
                 let manifest = BackupManifest(
                     source: .init(
                         appVersion: appVersion ?? MaintenanceCenter.appVersion,
@@ -432,24 +430,25 @@ enum AccountBackupCoordinator {
                         samePath: configSnapshot.samePath,
                         sharedFolderNames: configSnapshot.sharedFolders.map(\.shareName)
                     ),
-                    contents: .init(
-                        hasProxySecret: exportedSecret != nil,
-                        hasClaudeState: claudeURL != nil,
-                        hasBrowserState: browserURL != nil
-                    )
+                    // seal derives presence and digests from the actual inputs.
+                    contents: .init(hasProxySecret: exportedSecret != nil, hasClaudeState: false, hasBrowserState: false)
                 )
 
                 try Task.checkCancellation()
 
                 let progressHandler = onProgress
                 let sealTask = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    let (claude, browser) = try verifiedArchives(in: createdStaging, exitCode: exitCode)
                     try BackupContainer.seal(
                         manifest: manifest,
                         secret: exportedSecret,
-                        claudeArchiveURL: claudeURL,
-                        browserArchiveURL: browserURL,
+                        claudeArchiveURL: claude?.url,
+                        browserArchiveURL: browser?.url,
                         passphrase: passphrase,
                         to: sealedURL,
+                        expectedClaude: claude?.integrity,
+                        expectedBrowser: browser?.integrity,
                         isCancelled: { Task.isCancelled },
                         onProgress: { done, total in
                             Task { @MainActor in
@@ -459,7 +458,8 @@ enum AccountBackupCoordinator {
                     )
                 }
                 try await withTaskCancellationHandler {
-                    try await sealTask.value
+                    do { try await sealTask.value }
+                    catch BackupContainer.Error.digestMismatch { throw invalidArchive }
                 } onCancel: {
                     sealTask.cancel()
                 }
@@ -847,34 +847,44 @@ enum AccountBackupCoordinator {
         }
     }
 
-    /// After detaching the share, require exact agreement with what the guest finished writing.
-    private static func verifiedArchives(in directory: URL, exitCode: Int32) throws -> (URL?, URL?) {
-        let invalid = BackupError.guestFailed("无法确认登录态归档完整，已中止导出。请重试。")
-        func archive(_ name: String) throws -> URL? {
+    private static let invalidArchive = BackupError.guestFailed("无法确认登录态归档完整，已中止导出。请重试。")
+    private typealias ExportArchive = (url: URL, integrity: BackupContainer.ArchiveIntegrity)
+
+    /// Check the detached share against the guest records. The seal loop verifies the bytes.
+    private static func verifiedArchives(in directory: URL, exitCode: Int32) throws -> (ExportArchive?, ExportArchive?) {
+        let url = directory.appendingPathComponent(LogicalStateScripts.archiveManifestName)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw invalidArchive }
+        defer { close(fd) }
+        var info = stat()
+        // Two records, each at most 20 decimal digits, a space, 64 hex digits and LF.
+        var bytes = [UInt8](repeating: 0, count: 2 * (20 + 1 + 64 + 1) + 1)
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size < bytes.count,
+              Darwin.read(fd, &bytes, bytes.count) == info.st_size,
+              let text = String(bytes: bytes.prefix(Int(info.st_size)), encoding: .ascii)
+        else { throw invalidArchive }
+        let records = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard records.count == 3, records[2].isEmpty else { throw invalidArchive }
+
+        func archive(_ name: String, record: Substring) throws -> ExportArchive? {
             let url = directory.appendingPathComponent(name)
             var st = stat()
             guard lstat(url.path, &st) == 0 else {
-                if errno == ENOENT { return nil }
-                throw invalid
+                if errno == ENOENT, record == "-" { return nil }
+                throw invalidArchive
             }
-            guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else { throw invalid }
-            return url
+            let fields = record.split(separator: " ", omittingEmptySubsequences: false)
+            guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0,
+                  fields.count == 2, fields[0] == String(st.st_size),
+                  let integrity = BackupContainer.ArchiveIntegrity(size: UInt64(st.st_size), sha256: String(fields[1]))
+            else { throw invalidArchive }
+            return (url, integrity)
         }
-        let claude = try archive(LogicalStateScripts.claudeArchiveName)
-        let browser = try archive(LogicalStateScripts.browserArchiveName)
+        let claude = try archive(LogicalStateScripts.claudeArchiveName, record: records[0])
+        let browser = try archive(LogicalStateScripts.browserArchiveName, record: records[1])
         let empty = claude == nil && browser == nil
-        guard exitCode == (empty ? LogicalStateScripts.nothingToKeep : 0) else { throw invalid }
-
-        let url = directory.appendingPathComponent(LogicalStateScripts.archiveManifestName)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw invalid }
-        defer { close(fd) }
-        var info = stat()
-        let flags = "\(claude == nil ? 0 : 1)\(browser == nil ? 0 : 1)\n"
-        var bytes = [UInt8](repeating: 0, count: flags.utf8.count)
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == bytes.count,
-              Darwin.read(fd, &bytes, bytes.count) == bytes.count, bytes.elementsEqual(flags.utf8)
-        else { throw invalid }
+        guard exitCode == (empty ? LogicalStateScripts.nothingToKeep : 0) else { throw invalidArchive }
         return (claude, browser)
     }
 }

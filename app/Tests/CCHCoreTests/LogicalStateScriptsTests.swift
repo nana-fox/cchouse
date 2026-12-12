@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import CCHCore
@@ -61,6 +62,20 @@ final class LogicalStateScriptsTests: XCTestCase {
         return res.stdout.split(separator: "\n").map(String.init)
     }
 
+    private func checkManifest(claude: Bool, browser: Bool) throws {
+        func record(_ name: String, present: Bool) throws -> String {
+            let url = shareDir.appendingPathComponent(name)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: url.path), present)
+            guard present else { return "-\n" }
+            let data = try Data(contentsOf: url)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return "\(data.count) \(digest)\n"
+        }
+        let expected = try record(LogicalStateScripts.claudeArchiveName, present: claude)
+            + record(LogicalStateScripts.browserArchiveName, present: browser)
+        XCTAssertEqual(try Data(contentsOf: shareDir.appendingPathComponent("archives.manifest")), Data(expected.utf8))
+    }
+
     func testRoundTripWithWALSQLiteAndClaudeState() throws {
         let claudeDir = guestHome.appendingPathComponent(".claude", isDirectory: true)
         try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
@@ -98,7 +113,7 @@ final class LogicalStateScriptsTests: XCTestCase {
 
         let bRes = try runShell(LogicalStateScripts.backup(dir: shareDir.path))
         XCTAssertEqual(bRes.code, 0, bRes.stderr)
-        XCTAssertEqual(try Data(contentsOf: shareDir.appendingPathComponent("archives.manifest")), Data("11\n".utf8))
+        try checkManifest(claude: true, browser: true)
 
         let claudeArchive = shareDir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
         let browserArchive = shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
@@ -134,20 +149,19 @@ final class LogicalStateScriptsTests: XCTestCase {
     }
 
     func testBackupManifestDistinguishesMissingAndSingleArchives() throws {
-        let manifest = shareDir.appendingPathComponent("archives.manifest")
-        func check(_ flags: String, code: Int32 = 0, includeBrowser: Bool = true) throws {
+        func check(claude: Bool, browser: Bool, code: Int32 = 0, includeBrowser: Bool = true) throws {
             let result = try runShell(LogicalStateScripts.backup(dir: shareDir.path, includeBrowser: includeBrowser))
             XCTAssertEqual(result.code, code, result.stderr)
-            XCTAssertEqual(try Data(contentsOf: manifest), Data((flags + "\n").utf8))
+            try checkManifest(claude: claude, browser: browser)
         }
-        try check("00", code: LogicalStateScripts.nothingToKeep)
+        try check(claude: false, browser: false, code: LogicalStateScripts.nothingToKeep)
         let profile = guestHome.appendingPathComponent(".config/chromium")
         try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: profile.appendingPathComponent("Local State"))
-        try check("01")
+        try check(claude: false, browser: true)
         try FileManager.default.removeItem(at: shareDir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
         try Data("{}".utf8).write(to: guestHome.appendingPathComponent(".claude.json"))
-        try check("10", includeBrowser: false)
+        try check(claude: true, browser: false, includeBrowser: false)
     }
 
     func testUnportableV11KeyringRowIsRejected() throws {

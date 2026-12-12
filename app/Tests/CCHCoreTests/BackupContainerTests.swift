@@ -334,6 +334,35 @@ final class BackupContainerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: outURL.path))
     }
 
+    func testSealRejectsChangesToUnreadBytesDuringStreaming() throws {
+        let chunk = BackupContainer.minChunkSize
+        let bytes = Data(repeating: 0x3C, count: 3 * chunk)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let expected = try XCTUnwrap(BackupContainer.ArchiveIntegrity(size: UInt64(bytes.count), sha256: digest))
+        let output = try makeFile("existing.cchbackup", data: Data("original".utf8))
+        for offset in [bytes.count - 1, bytes.count] {
+            let input = try makeFile("input.tgz", data: bytes)
+            let writer = try FileHandle(forWritingTo: input)
+            defer { try? writer.close() }
+            var changed = false
+            XCTAssertThrowsError(try BackupContainer.seal(
+                manifest: sampleManifest(), secret: nil, claudeArchiveURL: input, browserArchiveURL: nil,
+                passphrase: UUID().uuidString, to: output, expectedClaude: expected, chunkSize: chunk,
+                onProgress: { _, _ in
+                    guard !changed else { return }
+                    do {
+                        try writer.seek(toOffset: UInt64(offset))
+                        try writer.write(contentsOf: Data([0]))
+                        changed = true
+                    } catch { XCTFail("\(error)") }
+                }
+            )) { XCTAssertEqual($0 as? BackupContainer.Error, .digestMismatch("Claude")) }
+            XCTAssertTrue(changed)
+            XCTAssertEqual(try Data(contentsOf: output), Data("original".utf8))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmpRoot.path).count, 2)
+        }
+    }
+
     func testSealAndOpenCancelCleanlyWithoutLeavingFiles() throws {
         let claude = try makeFile("claude.tgz", data: Data(repeating: 0x3C, count: 200_000))
         let outDir = tmpRoot.appendingPathComponent("cancel-out", isDirectory: true)

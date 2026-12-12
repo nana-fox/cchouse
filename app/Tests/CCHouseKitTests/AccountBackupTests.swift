@@ -283,61 +283,149 @@ final class AccountBackupTests: XCTestCase {
         }
     }
 
-    private static func writeManifest(_ flags: String, in share: URL?) throws {
+    private static func writeManifest(in share: URL?) throws {
         let directory = try XCTUnwrap(share)
-        try Data((flags + "\n").utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.archiveManifestName))
+        let records = try [LogicalStateScripts.claudeArchiveName, LogicalStateScripts.browserArchiveName].map { name in
+            let url = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { return "-\n" }
+            let data = try Data(contentsOf: url)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return "\(data.count) \(digest)\n"
+        }
+        try Data(records.joined().utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.archiveManifestName))
+    }
+
+    private static func runGuestScript(_ command: [String], home: URL) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: command[0])
+        process.arguments = Array(command.dropFirst())
+        process.environment = ProcessInfo.processInfo.environment.merging(["HOME": home.path]) { _, new in new }
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
     }
 
     @MainActor
     func testPartialExportNeverReplacesExistingDestination() async throws {
         enum Fault: CaseIterable {
-            case empty, missing, directory, symlink, unreadable, undeclared, missingManifest, malformedManifest, wrongExit
+            case none, truncatedBrowser, truncatedClaude, corruptClaude, corruptBrowser
+            case empty, missing, missingClaude, directory, symlink, unreadable, undeclared
+            case missingManifest, malformedManifest, wrongSize, wrongDigest, wrongExit
         }
-        let config = try store.create(id: AccountID("partial")!, displayName: "Partial", tier: .light,
+        let config = try store.create(id: AccountID("fixture")!, displayName: "Fixture", tier: .light,
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let destination = root.appendingPathComponent("existing.cchbackup")
-        let original = Data("previous backup".utf8)
+        let key = UUID().uuidString
+        let home = root.appendingPathComponent("source")
+        let preferences = ".config/chromium/Default/Preferences"
+        let prefs = home.appendingPathComponent(preferences)
+        try FileManager.default.createDirectory(at: prefs.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: prefs)
+        try Data("{}".utf8).write(to: home.appendingPathComponent(".claude.json"))
+        var original: Data?
         for fault in Fault.allCases {
-            try original.write(to: destination)
             let host = FakeBackupHost(config: config, vmState: .running)
             host.execHandler = { _, share in
                 let dir = try XCTUnwrap(share)
+                let status = try Self.runGuestScript(LogicalStateScripts.backup(dir: dir.path), home: home)
+                XCTAssertEqual(status, 0)
                 let cli = dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName)
                 let browser = dir.appendingPathComponent(LogicalStateScripts.browserArchiveName)
-                try Data([1]).write(to: cli)
+                let manifest = dir.appendingPathComponent(LogicalStateScripts.archiveManifestName)
+                let records = try String(contentsOf: manifest, encoding: .utf8)
                 switch fault {
-                case .missingManifest: break
-                case .malformedManifest: try Self.writeManifest("11\nextra", in: dir)
-                case .undeclared: try Self.writeManifest("10", in: dir)
-                default: try Self.writeManifest("11", in: dir)
-                }
-                switch fault {
+                case .none: break
+                case .truncatedBrowser, .truncatedClaude:
+                    let target = fault == .truncatedBrowser ? browser : cli
+                    let bytes = try Data(contentsOf: target)
+                    XCTAssertGreaterThan(bytes.count, 12)
+                    try bytes.prefix(12).write(to: target)
+                case .corruptClaude, .corruptBrowser:
+                    let target = fault == .corruptClaude ? cli : browser
+                    var bytes = try Data(contentsOf: target)
+                    bytes[0] ^= 1
+                    try bytes.write(to: target)
                 case .empty: try Data().write(to: browser)
-                case .missing: break
-                case .directory: try FileManager.default.createDirectory(at: browser, withIntermediateDirectories: false)
-                case .symlink: try FileManager.default.createSymbolicLink(at: browser, withDestinationURL: cli)
-                case .unreadable:
-                    try Data([2]).write(to: browser)
-                    XCTAssertEqual(chmod(browser.path, 0), 0)
-                case .undeclared, .missingManifest, .malformedManifest, .wrongExit: try Data([2]).write(to: browser)
+                case .missing: try FileManager.default.removeItem(at: browser)
+                case .missingClaude: try FileManager.default.removeItem(at: cli)
+                case .directory:
+                    try FileManager.default.removeItem(at: browser)
+                    try FileManager.default.createDirectory(at: browser, withIntermediateDirectories: false)
+                case .symlink:
+                    try FileManager.default.removeItem(at: browser)
+                    try FileManager.default.createSymbolicLink(at: browser, withDestinationURL: cli)
+                case .unreadable: XCTAssertEqual(chmod(browser.path, 0), 0)
+                case .undeclared:
+                    let first = records.prefix { $0 != "\n" }
+                    try Data("\(first)\n-\n".utf8).write(to: manifest)
+                case .missingManifest: try FileManager.default.removeItem(at: manifest)
+                case .malformedManifest: try Data("\(records)extra".utf8).write(to: manifest)
+                case .wrongSize: try Data("1\(records)".utf8).write(to: manifest)
+                case .wrongDigest:
+                    let digest = String(repeating: "0", count: 64)
+                    try Data("\(records.dropLast(65))\(digest)\n".utf8).write(to: manifest)
+                case .wrongExit: return LogicalStateScripts.nothingToKeep
                 }
-                return fault == .wrongExit ? LogicalStateScripts.nothingToKeep : 0
+                return status
             }
             do {
-                try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: UUID().uuidString,
+                try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: key,
                                                                   includeProxySecret: false, destinationURL: destination)
-                XCTFail("Published an invalid export: \(fault)")
+                XCTAssertEqual(fault, .none)
             } catch BackupContainer.Error.ioError {
                 XCTAssertEqual(fault, .unreadable)
             } catch AccountBackupCoordinator.BackupError.guestFailed(let reason) {
+                XCTAssertNotEqual(fault, .none)
                 XCTAssertNotEqual(fault, .unreadable)
                 XCTAssertTrue(reason.contains("归档完整"))
             }
-            XCTAssertEqual(try Data(contentsOf: destination), original, "\(fault)")
+            XCTAssertEqual(host.exportSteps, ["prove", "attach", "detach", "resume", "release-desktop", "finish"])
             XCTAssertNil(host.currentShareDir)
             XCTAssertNil(host.currentPermit)
             XCTAssertFalse(host.desktopFrozen)
             XCTAssertFalse(host.browserFrozen)
+            let staging = try XCTUnwrap(host.attachedShares.first?.url)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+            let bytes = try Data(contentsOf: destination)
+            if fault == .none { original = bytes }
+            XCTAssertEqual(bytes, original, "\(fault)")
+            // Prove recoverability before the faults and again after all byte-for-byte comparisons.
+            guard fault == .none || fault == Fault.allCases.last else { continue }
+            let inspected = try await AccountBackupCoordinator.inspectBackup(archiveURL: destination, passphrase: key, store: store)
+            defer { inspected.cleanup() }
+            let restored = root.appendingPathComponent("restore-\(fault)")
+            try FileManager.default.createDirectory(at: restored, withIntermediateDirectories: true)
+            let command = LogicalStateScripts.restore(dir: inspected.stagingDir.path)
+            XCTAssertEqual(try Self.runGuestScript(command, home: restored), 0, "\(fault)")
+            for name in [".claude.json", preferences] {
+                XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent(name)), Data("{}".utf8))
+            }
+        }
+    }
+
+    @MainActor
+    func testSingleAndEmptyExportsMatchGuestState() async throws {
+        let config = try store.create(id: AccountID("partial")!, displayName: "Partial", tier: .light,
+                                      network: .offline, node: nil, secret: nil, probe: nil)
+        let key = UUID().uuidString
+        let destination = root.appendingPathComponent("single.cchbackup")
+        for (claude, browser) in [(false, false), (true, false), (false, true)] {
+            let home = root.appendingPathComponent(UUID().uuidString)
+            let profile = home.appendingPathComponent(".config/chromium")
+            try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+            if claude { try Data("{}".utf8).write(to: home.appendingPathComponent(".claude.json")) }
+            if browser { try Data("{}".utf8).write(to: profile.appendingPathComponent("Local State")) }
+            let host = FakeBackupHost(config: config, vmState: .running)
+            host.execHandler = { _, share in
+                let dir = try XCTUnwrap(share)
+                return try Self.runGuestScript(LogicalStateScripts.backup(dir: dir.path), home: home)
+            }
+            try await AccountBackupCoordinator.exportAccount(host: host, store: store, passphrase: key,
+                                                              includeProxySecret: false, destinationURL: destination)
+            let inspected = try await AccountBackupCoordinator.inspectBackup(archiveURL: destination, passphrase: key, store: store)
+            defer { inspected.cleanup() }
+            XCTAssertEqual(inspected.claudeArchiveURL != nil, claude)
+            XCTAssertEqual(inspected.browserArchiveURL != nil, browser)
         }
     }
 
@@ -355,7 +443,7 @@ final class AccountBackupTests: XCTestCase {
                 XCTAssertEqual(host.desktopChecks, 1)
                 let directory = try XCTUnwrap(directory)
                 try Data("fixture".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
-                try Self.writeManifest("10", in: directory)
+                try Self.writeManifest(in: directory)
                 return 0
             }
             let existing = Data("existing".utf8)
@@ -447,7 +535,7 @@ final class AccountBackupTests: XCTestCase {
                     if extractionFails { throw PluginControlError.busy }
                     let directory = try XCTUnwrap(directory)
                     try Data("fixture".utf8).write(to: directory.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
-                    try Self.writeManifest("10", in: directory)
+                    try Self.writeManifest(in: directory)
                     return 0
                 }
                 host.onStop = { [unowned host] in
@@ -491,7 +579,7 @@ final class AccountBackupTests: XCTestCase {
                                       network: .offline, node: nil, secret: nil, probe: nil)
         let host = FakeBackupHost(config: config, vmState: .running)
         host.execHandler = { _, share in
-            try Self.writeManifest("00", in: share)
+            try Self.writeManifest(in: share)
             return LogicalStateScripts.nothingToKeep
         }
         host.resumeError = PluginControlError.busy
@@ -522,7 +610,7 @@ final class AccountBackupTests: XCTestCase {
             let dir = try XCTUnwrap(share)
             try Data("claude-tgz".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
             try Data("browser-tgz".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
-            try Self.writeManifest("11", in: dir)
+            try Self.writeManifest(in: dir)
             return 0
         }
 
@@ -614,7 +702,7 @@ final class AccountBackupTests: XCTestCase {
 
         host.buildString = "new-commit"
         host.execHandler = { _, share in
-            try Self.writeManifest("00", in: share)
+            try Self.writeManifest(in: share)
             return LogicalStateScripts.nothingToKeep
         }
         host.resumeError = AccountBackupCoordinator.BackupError.leaseInvalidated
@@ -649,7 +737,7 @@ final class AccountBackupTests: XCTestCase {
             let dir = try XCTUnwrap(share)
             try Data("c".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.claudeArchiveName))
             try Data("b".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
-            try Self.writeManifest("11", in: dir)
+            try Self.writeManifest(in: dir)
             return 0
         }
 
@@ -730,7 +818,7 @@ final class AccountBackupTests: XCTestCase {
             if includeBrowser {
                 try Data("b".utf8).write(to: dir.appendingPathComponent(LogicalStateScripts.browserArchiveName))
             }
-            try Self.writeManifest(includeBrowser ? "11" : "10", in: dir)
+            try Self.writeManifest(in: dir)
             return 0
         }
         let dest = root.appendingPathComponent("\(source).cchbackup")
@@ -1118,7 +1206,7 @@ final class AccountBackupTests: XCTestCase {
         )
         let host = FakeBackupHost(config: srcCfg, vmState: .running)
         host.execHandler = { _, share in
-            try Self.writeManifest("00", in: share)
+            try Self.writeManifest(in: share)
             return LogicalStateScripts.nothingToKeep
         }
         let destFixed = root.appendingPathComponent("withsecret.cchbackup")
@@ -1186,7 +1274,7 @@ final class AccountBackupTests: XCTestCase {
         let natCfg = try store.create(id: natID, displayName: "NAT", tier: .light, network: .hostDirect, node: nil, secret: nil, probe: nil)
         let natHost = FakeBackupHost(config: natCfg, vmState: .running)
         natHost.execHandler = { _, share in
-            try Self.writeManifest("00", in: share)
+            try Self.writeManifest(in: share)
             return LogicalStateScripts.nothingToKeep
         }
         let destNat = root.appendingPathComponent("natkeep.cchbackup")
