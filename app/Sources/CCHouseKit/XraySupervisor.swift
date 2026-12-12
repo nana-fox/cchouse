@@ -109,22 +109,13 @@ final class XraySupervisor: @unchecked Sendable {
     private static func untrack(_ pid: pid_t) { _ = childLock.withLock { children.remove(pid) } }
 
     private let lock = NSLock()
-    private var _process: Process?
+    private var child: (process: Process, onUnexpectedExit: ((Int32) -> Void)?)?
     private var _endpoint: UpstreamEndpoint?
-    private var process: Process? {
-        get { lock.withLock { _process } }
-        set { lock.withLock { _process = newValue } }
-    }
-    private(set) var endpoint: UpstreamEndpoint? {
-        get { lock.withLock { _endpoint } }
-        set { lock.withLock { _endpoint = newValue } }
-    }
+    var endpoint: UpstreamEndpoint? { lock.withLock { _endpoint } }
     private let logURL: URL
     private var _diagnostics: XrayDiagnosticLog?
     /// Failure categories the current / last child reported (labels only).
     var diagnostics: [String] { lock.withLock { _diagnostics }?.failures ?? [] }
-    /// Called on an arbitrary queue when the child dies unexpectedly, before its diagnostics are drained.
-    var onUnexpectedExit: ((Int32) -> Void)?
     /// Entered per launched child, left once its exit line is in the log.
     private let finishing = DispatchGroup()
 
@@ -218,9 +209,9 @@ final class XraySupervisor: @unchecked Sendable {
 
     deinit { stop() }
 
-    var isRunning: Bool { process?.isRunning ?? false }
+    var isRunning: Bool { lock.withLock { child?.process }?.isRunning ?? false }
 
-    func start(secret: ProxySecret) throws -> UpstreamEndpoint {
+    func start(secret: ProxySecret, onUnexpectedExit: ((Int32) -> Void)? = nil) throws -> UpstreamEndpoint {
         stop()
         guard let xray = Helpers.xray else { throw Failure.missingBinary }
         guard let port = Helpers.freeLoopbackPort() else { throw Failure.noPort }
@@ -232,7 +223,7 @@ final class XraySupervisor: @unchecked Sendable {
         p.executableURL = xray
         p.arguments = ["run", "-format", "json", "-config", "stdin:"]
         p.environment = ["PATH": "/usr/bin:/bin", "XRAY_LOCATION_ASSET": xray.deletingLastPathComponent().path]
-        try launch(p, config: config)
+        try launch(p, config: config, onUnexpectedExit: onUnexpectedExit)
 
         // Wait for the loopback listener.
         let deadline = Date().addingTimeInterval(5)
@@ -240,7 +231,7 @@ final class XraySupervisor: @unchecked Sendable {
             if !p.isRunning { throw Failure.exited(p.terminationStatus) }
             if Self.canConnect(port: port) {
                 let ep = UpstreamEndpoint(ipv4: "127.0.0.1", port: port, user: inbound.user, pass: inbound.pass)
-                endpoint = ep
+                lock.withLock { if child?.process === p { _endpoint = ep } }
                 return ep
             }
             usleep(50_000)
@@ -251,7 +242,7 @@ final class XraySupervisor: @unchecked Sendable {
 
     /// Runs `p` as the supervised child: output is drained into the diagnostics log, `config` goes in on
     /// stdin, and an exit that `stop()` did not cause reports `onUnexpectedExit`. Tests launch stand-ins.
-    func launch(_ p: Process, config: Data) throws {
+    func launch(_ p: Process, config: Data, onUnexpectedExit: ((Int32) -> Void)? = nil) throws {
         let stdin = Pipe()
         p.standardInput = stdin
         // Xray may echo config fragments (UUIDs, keys, passwords in any escaping) on errors: its output
@@ -281,27 +272,27 @@ final class XraySupervisor: @unchecked Sendable {
             Self.untrack(proc.processIdentifier)
             // Revoke first (≤1 s floor): the diagnostics drain below can take its full second.
             if let self {
-                let mine: Bool = self.lock.withLock {
-                    guard self._process === proc else { return false }
-                    self._process = nil; self._endpoint = nil
-                    return true
+                let callback = self.lock.withLock { () -> ((Int32) -> Void)? in
+                    guard let child = self.child, child.process === proc else { return nil }
+                    self.child = nil; self._endpoint = nil
+                    return child.onUnexpectedExit
                 }
-                if mine { self.onUnexpectedExit?(proc.terminationStatus) }
+                callback?(proc.terminationStatus)
                 self.removePidfile(for: proc.processIdentifier)
             }
             _ = drained.wait(timeout: .now() + 1) // let the last output in before the exit line
             diag.finish(status: proc.terminationStatus)
             finishing.leave()
         }
-        // Registered before run(): an exit that races the rest of launch is still `mine` and reported.
-        lock.withLock { _process = p; _endpoint = nil }
+        // Register the process and its generation's callback together, before run() can report an exit.
+        lock.withLock { child = (p, onUnexpectedExit); _endpoint = nil }
         launchHook?(.beforeRun)
         finishing.enter()
         do {
             try p.run()
         } catch {
             finishing.leave()
-            lock.withLock { if _process === p { _process = nil } }
+            lock.withLock { if child?.process === p { child = nil } }
             throw error
         }
         Self.track(p.processIdentifier)
@@ -311,7 +302,7 @@ final class XraySupervisor: @unchecked Sendable {
         try? stdin.fileHandleForWriting.close()
         launchHook?(.afterRun)
         // A stop() that took `p` before run() had nothing to terminate: halt the late start here.
-        if lock.withLock({ _process !== p }) { halt(p) }
+        if lock.withLock({ child?.process !== p }) { halt(p) }
     }
 
     enum LaunchPoint { case beforeLogReplace, beforeRun, afterRun }
@@ -320,8 +311,8 @@ final class XraySupervisor: @unchecked Sendable {
 
     func stop() {
         let taken: Process? = lock.withLock {
-            let p = _process
-            _process = nil; _endpoint = nil
+            let p = child?.process
+            child = nil; _endpoint = nil
             return p
         }
         guard let p = taken else { return }

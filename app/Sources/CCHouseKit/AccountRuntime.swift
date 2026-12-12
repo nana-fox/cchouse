@@ -1154,10 +1154,12 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     func finishReconnectStabilityCheck(epoch: UInt64, generation: Int, now: ContinuousClock.Instant = .now) {
+        let wasReady = desktopNetworkReady
         guard generation == netGeneration, arming.armedEpoch == epoch, netConnected,
               reconnectBackoff.clearIfStable(epoch: epoch, now: now) else { return }
         cancelReconnectStability()
         retryCount = reconnectBackoff.attempts
+        if wasReady != desktopNetworkReady { desktopApps.permissionChanged() }
     }
 
     private func cancelReconnectStability() {
@@ -1218,7 +1220,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         reconnecting = true
         if userInitiated { acceptIPChange = true; holdForUser = false }
         let expectedIP = config.lastProbe?.ip
-        x.onUnexpectedExit = { [weak self] code in
+        let onUnexpectedExit: @Sendable (Int32) -> Void = { [weak self] code in
             guard let revoked = gate.advance(ifCurrent: gen) else { return }
             commands.async { [weak self] in
                 do { try gate.admit(revoked) } catch { return }
@@ -1239,7 +1241,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         netQueue.async { [weak self] in
             guard gate.current == gen else { return }
             let outcome = Result { () throws -> (UpstreamEndpoint, ProxyProbe.Result) in
-                let ep = try Upstream.start(secret, with: x)
+                let ep = try x.start(secret: secret, onUnexpectedExit: onUnexpectedExit)
                 // Probe the exit (HTTPS via nethelper) and the gateway's DNS path through the same
                 // upstream before any guest traffic flows.
                 return (ep, try ProxyProbe(proxy: ep.probeEndpoint).run(helper: helper))
