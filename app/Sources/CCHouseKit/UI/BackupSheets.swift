@@ -447,19 +447,27 @@ struct RestoreBackupSheet {
         switch flow.phase {
         case .pickFile:
             CCFormField("备份") {
-                HStack(spacing: 8) {
-                    CCTextField(
-                        text: Binding(
-                            get: { flow.sourceInput },
-                            set: { flow.setSourceInput($0) }
-                        ),
-                        placeholder: "粘贴备份链接，或选择备份文件",
-                        error: flow.sourceError
-                    )
-                    Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
-                }
-                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                    handleFileDrop(providers)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center, spacing: 8) {
+                        CCTextField(
+                            text: Binding(
+                                get: { flow.sourceInput },
+                                set: { flow.setSourceInput($0) }
+                            ),
+                            placeholder: "粘贴备份链接，或选择备份文件",
+                            invalid: flow.sourceError != nil
+                        )
+                        Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
+                    }
+                    .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                        handleFileDrop(providers)
+                    }
+                    if let sourceError = flow.sourceError {
+                        Text(sourceError)
+                            .font(.cc(.footnote))
+                            .foregroundStyle(Palette.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -496,11 +504,15 @@ struct RestoreBackupSheet {
                 .foregroundStyle(Palette.ink3)
 
         case .downloadInterrupted(let received, let total):
-            Text(BackupLinkError.downloadInterrupted(receivedBytes: received, totalBytes: total).userMessage)
+            Text("下载中断，已下载 \(BackupLinkError.formatMB(received)) / \(BackupLinkError.formatMB(total))。")
                 .font(.cc(.body, weight: .medium))
                 .foregroundStyle(Palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
             WizardProgressBar(value: total > 0 ? min(1, Double(received) / Double(total)) : 0)
+            Text("连上网后点「继续下载」，不用从头开始。")
+                .font(.cc(.footnote))
+                .foregroundStyle(Palette.ink3)
+                .fixedSize(horizontal: false, vertical: true)
 
         case .inspecting(let progress), .restoring(_, let progress):
             Text(progress.label)

@@ -1720,6 +1720,20 @@ final class UXSnapshotTests: XCTestCase {
                      AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: interrupted, mode: .restore),
                      model: model, dark: dark)
         }
+        // Verify longest MB numbers (1023 MB / 1024 MB) do not wrap to an orphan line.
+        let normalHeight = fitting(
+            AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                              restoreFlow: RestoreFlow(model: model, phase: .downloadInterrupted(receivedBytes: 42 * 1_048_576, totalBytes: 118 * 1_048_576)),
+                              mode: .restore),
+            model: model
+        ).height
+        let longestHeight = fitting(
+            AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil),
+                              restoreFlow: RestoreFlow(model: model, phase: .downloadInterrupted(receivedBytes: 1023 * 1_048_576, totalBytes: 1024 * 1_048_576)),
+                              mode: .restore),
+            model: model
+        ).height
+        XCTAssertEqual(longestHeight, normalHeight, "1023 MB / 1024 MB should fit on the same line without wrapping")
 
         let restore = RestoreFlow(model: model)
         restore.selectedURL = root.appendingPathComponent("audit-20261206.cchbackup")
