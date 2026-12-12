@@ -87,7 +87,7 @@ extension AppModel {
         return .derive(power: rt.powerControl,
                        operationStatus: rt.operation?.kind.status, cliInstalled: cliInstalled,
                        showsDefaultControls: Self.showsDefaultControls(accounts: runtimes.count, cliInstalled: cliInstalled),
-                       isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseSetup.isWorking)
+                       isDefault: isDefault(rt), baseAvailable: baseAvailable, baseWorking: baseBlocksAccountActions)
     }
 
     func performMoreMenuAction(_ action: MoreMenuSpec.Action, for rt: AccountRuntime) {

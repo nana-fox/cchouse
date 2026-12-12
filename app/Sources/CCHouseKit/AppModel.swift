@@ -145,8 +145,14 @@ final class AppModel: ObservableObject {
         hostRevocations.hostPathChanged(change)
     }, pathActions: .init(
         invalidate: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkInvalidated(path) } },
-        restored: { [weak self] path in self?.runtimes.forEach { $0.hostNetworkRestored(path) } },
-        recoverAtEpoch: { [weak self] _, epoch in self?.runtimes.forEach { $0.hostNetworkRecovered(hostEpoch: epoch) } }
+        restored: { [weak self] path in
+            self?.runtimes.forEach { $0.hostNetworkRestored(path) }
+            self?.baseSetup?.notifyNetworkRestored()
+        },
+        recoverAtEpoch: { [weak self] _, epoch in
+            self?.runtimes.forEach { $0.hostNetworkRecovered(hostEpoch: epoch) }
+            self?.baseSetup?.notifyNetworkRestored()
+        }
     ))
     private var recoveryAccountIDs: Set<AccountID> = []
     /// 偏好设置 → cch 命令行工具.
@@ -191,7 +197,8 @@ final class AppModel: ObservableObject {
     }
 
     init(paths: CCHPaths, secrets: SecretStore?, runtimeBundle: Bundle = .main,
-         hostActivation: PluginHostActivation? = nil, makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil) throws {
+         hostActivation: PluginHostActivation? = nil, makeClaudeCache: ((CCHPaths) -> ClaudeCache)? = nil,
+         baseSetupInputs: BaseSetup.Inputs? = nil) throws {
         store = AccountStore(paths: paths, secrets: secrets, hostActivation: hostActivation)
         try store.prepareDirectories()
         // Only the instance holding run/app.lock may reap: a second copy must never kill a live
@@ -224,7 +231,13 @@ final class AppModel: ObservableObject {
         runtimes.forEach(wire)
         selectedID = global.selectedAccount.flatMap { id in runtimes.first { $0.id == id }?.id } ?? runtimes.first?.id
         AppModel.shared = self
-        baseSetup = BaseSetup(store: store, claudeCache: claudeCache, bundle: runtimeBundle) { [weak self] ok in self?.setupFinished(ok) }
+        let resolvedInputs = baseSetupInputs ?? (try? BaseSetup.Inputs.bundled(in: store.paths, bundle: runtimeBundle))
+        baseSetup = BaseSetup(
+            store: store, claudeCache: claudeCache, inputs: resolvedInputs,
+            canProvisionNow: { [weak self] in self?.canProvisionBaseInBackground == true },
+            onBackgroundFinished: { [weak self] ok in self?.setupFinished(ok, background: true) },
+            onFinished: { [weak self] ok in self?.setupFinished(ok, background: false) }
+        )
         // 「+ 新建账号」 and the menu follow the download / install state (canCreateAccount).
         baseSetupSink = baseSetup.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         normalizeDefault()
@@ -452,7 +465,7 @@ final class AppModel: ObservableObject {
 
     private func wire(_ rt: AccountRuntime) {
         rt.setColorScheme(guestColorScheme)
-        rt.preparationBlocksStart = { [weak self] in self?.baseSetup?.isWorking == true }
+        rt.preparationBlocksStart = { [weak self] in self?.baseBlocksAccountActions == true }
         rt.onGuestEvent = { [weak self] rt, e in self?.guestEvent(rt, e) }
         rt.onBindingRetryConfigChanged = { [weak self] in
             self?.showToast("账号设置已变化，请重新绑定代理，或将此账号关机后再启动。", duration: 6)
@@ -482,6 +495,7 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 if self.selected === rt { self.reconcileWorkspaceTabs() }
                 self.anyChange.send()
+                self.baseSetup?.notifyResourceAvailabilityChanged()
             }
         }
         // The runtime reports this terminal gateway error once. A later folder or clipboard
@@ -495,6 +509,7 @@ final class AppModel: ObservableObject {
             if state == .stopped, let rt {
                 self?.gatewayRestartRequired.remove(rt.id)
                 self?.desktopActions[ObjectIdentifier(rt)] = nil
+                DispatchQueue.main.async { self?.baseSetup?.notifyResourceAvailabilityChanged() }
             }
         }
         bag[rt.id] = [updates, gateway, power]
@@ -518,6 +533,15 @@ final class AppModel: ObservableObject {
 
     var baseNeedsSetup: Bool { !baseAvailable }
 
+    /// Foreground setup blocks account actions only when no usable base template exists yet.
+    var baseBlocksAccountActions: Bool { !baseAvailable && baseSetup.isWorking }
+
+    /// Offline provisioning runs a 4 GB VM; wait until no account VM or account transaction is active.
+    var canProvisionBaseInBackground: Bool {
+        !isQuitting
+            && runtimes.allSatisfy { $0.vmState == .stopped && $0.operation == nil && $0.pluginBeingEdited == nil }
+    }
+
     var localChromiumMajor: Int? {
         baseSetup.manifest?.debPackages
             .first(where: { $0.name == "chromium" })
@@ -527,7 +551,7 @@ final class AppModel: ObservableObject {
     var showsSetupPage: Bool { baseNeedsSetup || !claudeCache.isInstalled }
 
     var canCreateAccount: Bool {
-        !isQuitting && Self.canCreateAccount(baseNeedsSetup: showsSetupPage, baseWorking: baseSetup.isWorking,
+        !isQuitting && Self.canCreateAccount(baseNeedsSetup: showsSetupPage, baseWorking: baseBlocksAccountActions,
                                             claudeWorking: claudeCache.isWorking)
     }
 
@@ -543,7 +567,7 @@ final class AppModel: ObservableObject {
 
     private func accountEntryHelp(_ mode: AccountEntryMode) -> String {
         Self.accountEntryHelp(mode, quitting: isQuitting, baseNeedsSetup: baseNeedsSetup, claudeMissing: !claudeCache.isInstalled,
-                              baseWorking: baseSetup.isWorking, claudeWorking: claudeCache.isWorking)
+                              baseWorking: baseBlocksAccountActions, claudeWorking: claudeCache.isWorking)
     }
 
     nonisolated static func accountEntryHelp(_ mode: AccountEntryMode, quitting: Bool, baseNeedsSetup: Bool, claudeMissing: Bool,
@@ -589,6 +613,8 @@ final class AppModel: ObservableObject {
                                                paused: baseSetup.downloadPaused))
         if spec.autoStart && runtimes.isEmpty {
             startRuntimePreparation()
+        } else if baseAvailable && baseUpdateAvailable {
+            baseSetup.startBackgroundIfNeeded()
         }
     }
 
@@ -611,17 +637,19 @@ final class AppModel: ObservableObject {
         startRuntimePreparation()
     }
 
-    private func setupFinished(_ ok: Bool) {
+    private func setupFinished(_ ok: Bool, background: Bool) {
         baseInfo = store.baseInfo
         refreshDiskUsage()
         guard ok, !isQuitting else { return }
-        if sheet?.id == Sheet.baseSetup.id { sheet = nil }
-        showToast("运行环境已就绪")
+        if !background {
+            if sheet?.id == Sheet.baseSetup.id { sheet = nil }
+            showToast("运行环境已就绪")
+        }
     }
 
     /// 下载 / 重试 / 检查更新: fetches the latest Claude Code over the Mac's own network.
     func downloadClaudeCode() {
-        guard !baseNeedsSetup, !baseSetup.isWorking, !claudeCache.isWorking else { return }
+        guard !baseNeedsSetup, !baseBlocksAccountActions, !claudeCache.isWorking else { return }
         claudeCache.clearError()
         let before = claudeCache.installedVersion
         claudeCache.ensureLatest(forceCheck: true) { [weak self] ok in
@@ -1323,6 +1351,7 @@ final class AppModel: ObservableObject {
             }
             rt.finishOperation(owner)
             self.runtimes.removeAll { $0.id == rt.id }
+            self.baseSetup?.notifyResourceAvailabilityChanged()
             self.bag[rt.id] = nil
             self.clipboardSessions[rt.id] = nil
             self.clipboardPaused.remove(rt.id)
@@ -1339,7 +1368,7 @@ final class AppModel: ObservableObject {
     }
 
     func reset(_ rt: AccountRuntime) {
-        guard lifecycleAllowed(rt), baseAvailable, !baseSetup.isWorking else { return }
+        guard lifecycleAllowed(rt), baseAvailable, !baseBlocksAccountActions else { return }
         let hadDesktopApp = desktopPresentation(for: rt).installed != nil
         let reportFailure: (Error) -> Void = { [weak self] error in
             self?.showAccountRecoveryError(rt.id, message: "重置失败：\(error)")
@@ -1852,7 +1881,7 @@ final class AppModel: ObservableObject {
     }
 
     private func finishQuit() {
-        guard baseSetup.isWorking else { completeQuit(); return }
+        guard baseSetup.hasActiveWork else { completeQuit(); return }
         Task {
             await baseSetup.waitUntilStopped()
             completeQuit()

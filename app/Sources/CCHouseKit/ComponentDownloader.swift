@@ -201,6 +201,10 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         try await Self.coordination.collect(in: paths, retaining: Set(retained))
     }
 
+    static func availableBytes(at root: URL) throws -> UInt64 {
+        try ComponentFiles.availableBytes(at: root)
+    }
+
     static func hasPartials(in paths: CCHPaths) -> Bool {
         ((try? partialFiles(in: paths)) ?? []).contains { (try? ComponentFiles.size(of: $0)) ?? 0 > 0 }
     }
