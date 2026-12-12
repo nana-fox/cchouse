@@ -449,7 +449,7 @@ final class UXMatrixTests: XCTestCase {
         let preview = RestoreSheetSpec.derive(phase: .preview(inspected))
         let probes: [(String, RestoreFlow.ProbeState)] = [
             ("preview-checking", .checking), ("preview-ok", .passed(BackupUXFixture.probe)),
-            ("preview-failed", .failed("检测失败：代理用户名或密码错误")),
+            ("preview-failed", .failed("检测失败：网络用户名或密码错误")),
         ]
         return [
             .init(id: "pick-file", spec: .derive(phase: .pickFile)),
@@ -463,7 +463,7 @@ final class UXMatrixTests: XCTestCase {
                   nodeLine: RestoreFlow.ProbeState.passed(BackupUXFixture.probe).nodeLine(endpoint: inspected.endpointPreview),
                   duplicateNote: NodeSheetSpec.duplicateNote("已有账号")),
             .init(id: "restoring", spec: .derive(phase: .restoring(inspected, .init(stage: .creatingAccount)))),
-            .init(id: "failed-inspect", spec: .derive(phase: .failed("口令错误或备份文件已损坏", nil))),
+            .init(id: "failed-inspect", spec: .derive(phase: .failed("密码错误或备份文件已损坏", nil))),
             .init(id: "failed-before-create", spec: .derive(phase: .failed("账号名称不能为空", inspected))),
             .init(id: "failed-after-create", spec: .derive(phase: .createdIncomplete(BackupUXFixture.id, "恢复未完成"))),
             .init(id: "done-pending", spec: .derive(phase: .ready(BackupUXFixture.id, restoredBrowser: true), pendingNode: true)),
@@ -1091,7 +1091,7 @@ final class UXMatrixTests: XCTestCase {
             let title = NodeSheetSpec.derive(.init(flavor: flavor, netMode: .fixedNode, phase: .edit)).title
             return Row(id: name, mode: config.network, action: OverviewSpec.networkAction(mode: config.network, needsBinding: needsBinding),
                        wizardFlavor: "\(flavor)", wizardTitle: title,
-                       claudeCard: { spec in spec.login ? "登录" : spec.text }(
+                       claudeCard: { spec in spec.login ? (spec.loginActionTitle ?? ClaudeCardSpec.loginTitle) : spec.text }(
                            ClaudeCardSpec.derive(status: nil, vmState: .stopped, mode: config.network,
                                                  needsBinding: needsBinding, loadError: nil)),
                        stoppedPage: "\(StoppedPage.title(needsBinding: needsBinding)) · \(StoppedPage.button(needsBinding: needsBinding))")
@@ -1105,7 +1105,7 @@ final class UXMatrixTests: XCTestCase {
             // A pending fixed-network account cannot start or log in: every page points at 绑定网络 instead.
             let pending = row.id.hasPrefix("pendingFixedNode")
             XCTAssertEqual(row.stoppedPage, pending ? "待绑定网络 · 绑定网络" : "账号已关机 · 启动", row.id)
-            XCTAssertEqual(row.claudeCard == "登录", !(pending || row.mode == .offline), row.id)
+            XCTAssertEqual(row.claudeCard == ClaudeCardSpec.startAndLoginTitle, !(pending || row.mode == .offline), row.id)
             // 未联网 is said once, on the 网络 card.
             XCTAssertFalse(row.claudeCard.contains("未联网"), row.id)
         }
@@ -1295,7 +1295,7 @@ final class UXMatrixTests: XCTestCase {
             ("restart", .init(knownActive: true, canExit: true, restartRequired: true), .disabled, .available),
             ("memory", .init(knownActive: true, canExit: true, memoryRequired: true), .disabled, .available),
             ("offline", .init(knownActive: true, canExit: true, network: "联网后可用", update: true), .disabled, .available),
-            ("not-bound", .init(network: "绑定代理后可用"), .disabled, .hidden),
+            ("not-bound", .init(network: "绑定网络后可用"), .disabled, .hidden),
             ("connecting", .init(network: "正在连接…"), .disabled, .hidden),
             ("network-paused", .init(knownActive: true, canExit: true, network: AccountPhase.pausedDisconnected.label), .disabled, .available),
             ("legacy", .init(environment: DesktopAppUX.legacy), .disabled, .hidden),
@@ -1528,8 +1528,8 @@ final class UXInvariantTests: XCTestCase {
     func testNodeSheetCopyAcrossMatrix() throws {
         let titles = ["new": "新建账号", "replace": "更换网络", "upgrade": "绑定独立网络",
                       "configure": "绑定独立网络", "pending-fixed-node": "绑定独立网络"]
-        let lockWarning = "绑定后无法改回本机网络。"
-        let configureWarning = "绑定后无法改回离线或本机网络。"
+        let lockWarning = "以后仅经此网络上网，无法改回本机网络。"
+        let configureWarning = "以后仅经此网络上网，无法改回离线或本机网络。"
         let warnings = ["replace": "切换地区后，可能需要重新验证登录", "upgrade": lockWarning,
                         "configure": configureWarning, "pending-fixed-node": configureWarning]
         for row in UXMatrix.node {
@@ -1679,7 +1679,7 @@ enum BackupUXFixture {
                                                     network: .fixedNode, fixedNodeLocked: true, clipboardSync: false,
                                                     sharedFolderNames: ["notes", "workspace"]),
                                      contents: .init(hasProxySecret: true, hasClaudeState: browser, hasBrowserState: browser)),
-                     createdAt: Date(timeIntervalSinceNow: -3 * 86_400),
+                     createdAt: Date(timeIntervalSince1970: 1_765_000_000),
                      secret: .init(exit: "socks5://preview-user:preview-password@192.0.2.10:1080"),
                      stagingDir: staging, claudeArchiveURL: browser ? staging.appendingPathComponent("claude-home.tgz") : nil,
                      browserArchiveURL: browser ? staging.appendingPathComponent("chromium-profile.tgz") : nil)

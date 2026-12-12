@@ -766,7 +766,7 @@ final class UXSnapshotTests: XCTestCase {
             XCTAssertEqual(wizard.title, "绑定独立网络")
             XCTAssertNil(wizard.spec.warning)
             wizard.phase = .passed
-            XCTAssertEqual(wizard.spec.warning, "绑定后无法改回离线或本机网络。")
+            XCTAssertEqual(wizard.spec.warning, "以后仅经此网络上网，无法改回离线或本机网络。")
         }
     }
 
@@ -1300,7 +1300,7 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(StoppedPage.pendingTitle, "待绑定网络")
         XCTAssertEqual(RestoreFlow.ProbeState.idle.nodeLine(endpoint: nil), "备份中的网络")
         XCTAssertEqual(RestoreSheetSpec.failedNodeNote, "备份中的网络不可用，恢复后需重新绑定。")
-        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("不含桌面应用和扩展数据"))
+        XCTAssertTrue(ExportSheetSpec.nodeSecretNote.contains("含加密的网络凭据"))
         XCTAssertTrue(try source("UI/BackupSheets.swift").contains(#"badge("需重绑网络""#))
         XCTAssertTrue(try source("UI/NodeSheet.swift").contains(#"CCFormField("网络地址")"#))
         for (name, text) in presentationSources {
@@ -1658,7 +1658,13 @@ final class UXSnapshotTests: XCTestCase {
                                                           previewUsage: Self.usageFixture),
                  model: workspace)
         try shot("node-binding-transition", NodeCard(rt: account, previewBinding: true), model: workspace, canvas: CGSize(width: 440, height: 110))
-        try shot("welcome-disabled", WelcomeView(), model: model, canvas: Self.pageCanvas)
+        let (updatingWelcome, updatingWelcomeRoot) = try makeModel(readyBase: true)
+        defer { dispose(updatingWelcome, updatingWelcomeRoot) }
+        updatingWelcome.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.3))
+        XCTAssertFalse(updatingWelcome.showsSetupPage)
+        XCTAssertFalse(updatingWelcome.canCreateAccount)
+        XCTAssertEqual(updatingWelcome.welcomeDisabledReason, "正在准备，完成后可用")
+        try shot("welcome-disabled", WelcomeView(), model: updatingWelcome, canvas: Self.pageCanvas)
     }
 
     func testRenderBackupShots() throws {
@@ -2654,7 +2660,17 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(runtime.vmState, .stopped)
         try shot("terminal-stopped", TerminalTabView(rt: runtime), model: model, canvas: CGSize(width: 720, height: 420))
         try shot("banner-disconnect", DisconnectBanner(rt: runtime).frame(width: 720), model: model)
-        try shot("banner-gateway-restart", DisconnectBanner(rt: runtime, restartRequired: true).frame(width: 720), model: model)
+        let running = AccountRuntime(config: fixed, store: model.store)
+        running.setVMStateForTesting(.running)
+        XCTAssertEqual(running.vmState, .running)
+        XCTAssertNil(running.powerControl.restartRefusal, "running account enables gateway restart button")
+        try shot("banner-gateway-restart", DisconnectBanner(rt: running, restartRequired: true).frame(width: 720), model: model)
+        let busyPermit = running.beginOperation(.reset)
+        XCTAssertNotNil(busyPermit)
+        XCTAssertNotNil(running.powerControl.restartRefusal, "busy account disables gateway restart button")
+        if let busyPermit { running.finishOperation(busyPermit) }
+        running.closeAdmission()
+        XCTAssertNotNil(running.powerControl.restartRefusal, "quitting account disables gateway restart button")
         try shot("ime-bar", IMEBar().padding(24).background(Color(hex: 0xFAF9F6)), model: model)
 
         var pending = fixtureAccount(.fixedNode)
@@ -2664,6 +2680,51 @@ final class UXSnapshotTests: XCTestCase {
         let pendingRuntime = try XCTUnwrap(pendingModel.selected)
         XCTAssertTrue(NodeWizard.needsBinding(pendingRuntime))
         try shot("terminal-pending", TerminalTabView(rt: pendingRuntime), model: pendingModel, canvas: CGSize(width: 720, height: 420))
+    }
+
+    func testStartAndLoginAndDesktopOpenBlockedDuringShutdownAndHiddenUpdate() throws {
+        var config = fixtureAccount(.hostDirect)
+        config.memoryMiB = 6144
+        let (model, root) = try makeModel(readyBase: true, account: config)
+        defer { dispose(model, root) }
+        let rt = try XCTUnwrap(model.selected)
+        let loggedOut = ClaudeStatus(loggedIn: false, email: nil, plan: nil, rate5hPct: nil, rate5hReset: nil,
+                                     rate7dPct: nil, rate7dReset: nil, fetchedAt: .distantPast)
+        // 1. Normal shutdown in progress (no exclusive lifecycleRefusal): login button hidden, click does not queue or switch.
+        rt.setVMStateForTesting(.stopping)
+        XCTAssertNil(rt.lifecycleRefusal)
+        let stoppingCard = ClaudeCardSpec.derive(status: loggedOut, vmState: rt.vmState, mode: rt.mode,
+                                                 needsBinding: false, loadError: nil)
+        XCTAssertFalse(stoppingCard.login)
+        model.tab = .overview
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .overview)
+        XCTAssertNil(rt.terminal.pendingInput)
+
+        // 2. Stopped account while background update is running (sheet hidden via ×): startRefusal disables login & desktop open.
+        rt.setVMStateForTesting(.stopped)
+        model.baseSetup.setStateForTesting(.working(title: "正在下载…", detail: nil, fraction: 0.4))
+        model.sheet = nil
+        XCTAssertEqual(rt.powerControl.startRefusal, "正在准备，请稍候")
+        XCTAssertFalse(rt.overview.isEnabled(.login))
+        XCTAssertEqual(rt.overview.disabledReason(.login), "正在准备，请稍候")
+        model.loginInTerminal(rt)
+        XCTAssertEqual(model.tab, .overview)
+        XCTAssertNil(rt.terminal.pendingInput)
+
+        // Desktop row also reflects startRefusal when stopped during update.
+        var desktopFacts = DesktopAppRowSpec.Facts(stopped: true)
+        desktopFacts.operation = rt.powerControl.startRefusal
+        let blockedDesktop = DesktopAppRowSpec.derive(desktopFacts)
+        XCTAssertEqual(blockedDesktop.open, .disabled)
+        XCTAssertEqual(blockedDesktop.text, "正在准备，请稍候")
+        model.requestDesktopOpen(rt)
+        XCTAssertNil(model.dialog)
+
+        // 3. Once preparation finishes, login becomes enabled again.
+        model.baseSetup.setStateForTesting(.idle)
+        XCTAssertNil(rt.powerControl.startRefusal)
+        XCTAssertTrue(rt.overview.isEnabled(.login))
     }
 
     /// 外观 (#288): 终端配色 in dark appearance and with 自定义 colors, and the preferences row for 自定义.

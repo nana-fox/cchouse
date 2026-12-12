@@ -21,7 +21,7 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             switch self {
             case .insufficientDiskSpace(let required, let available):
                 return "磁盘空间不足。需要 \(Self.gb(required)) GB，当前可用 \(Self.gb(available)) GB。"
-            case .invalidSize: return "运行环境组件的大小超出支持范围。"
+            case .invalidSize: return "组件大小超出支持范围。"
             case .invalidCacheEntry: return "下载缓存包含无法使用的文件或目录。"
             case .invalidPackagesIndex: return "App 内置的软件包索引缺失或校验失败。"
             case .sourcesExhausted(let failures):

@@ -565,6 +565,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     var preparationBlocksStart: () -> Bool = { false }
 
+    #if DEBUG
+    func setVMStateForTesting(_ newState: VMState) { vmState = newState }
+    #endif
+
     /// Boots the VM (idempotent). `completion` reports the first guestd confirmation or a startup error.
     func start(displayPixels: CGSize? = nil, bootText bootLabel: String? = nil,
                owner: OperationPermit? = nil, bootNetworkOverride: NetworkMode? = nil,

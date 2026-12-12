@@ -333,7 +333,7 @@ struct RestoreBackupSheet {
         }
 
         if m.account.network == .hostDirect, !inspected.restoresFixedNode {
-            Toggle("恢复为本机网络（不勾选则离线恢复）", isOn: $flow.allowHostDirect)
+            Toggle("使用本机网络（共用 Mac 出口 IP，默认离线）", isOn: $flow.allowHostDirect)
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
         }
@@ -342,10 +342,10 @@ struct RestoreBackupSheet {
            let dstMajor = model.localChromiumMajor,
            m.contents.hasBrowserState,
            dstMajor < srcMajor {
-            NoteBox(
-                tone: .red,
-                text: "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），无法恢复浏览器数据。"
-            )
+            let downgradeText = m.contents.hasClaudeState
+                ? "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），无法恢复浏览器数据；可改选仅恢复 Claude 登录。"
+                : "当前浏览器版本（Chromium \(dstMajor)）低于备份来源（\(srcMajor)），请在浏览器版本不低于来源的 cchouse 上恢复。"
+            NoteBox(tone: .red, text: downgradeText)
             if m.contents.hasClaudeState {
                 Toggle("仅恢复 Claude 登录与配置（跳过浏览器）", isOn: $flow.claudeOnlyOverride)
                     .toggleStyle(.checkbox)

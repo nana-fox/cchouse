@@ -888,6 +888,10 @@ final class AppModel: ObservableObject {
         if rt.operation?.kind == .exportBackup { facts.operation = "正在导出备份" }
         else if rt.operation?.kind != .desktopApps { facts.operation = rt.lifecycleRefusal }
         if rt.vmState == .stopping { facts.operation = "正在关机…" }
+        else if rt.vmState == .stopped, facts.operation == nil, !NodeWizard.needsBinding(rt),
+                let refusal = rt.powerControl.startRefusal {
+            facts.operation = refusal
+        }
         facts.restartRequired = projection.admission == .restartRequired
         facts.memoryRequired = rt.config.memoryMiB < 6144 || projection.admission == .memoryRequired
         if rt.vmState == .running, rt.bootedMode == .offline, rt.mode != .offline { facts.restartRequired = true }
@@ -922,6 +926,9 @@ final class AppModel: ObservableObject {
     func requestDesktopOpen(_ rt: AccountRuntime) {
         guard selected === rt, sheet == nil, dialog == nil, !isQuitting,
               let row = desktopRow(for: rt) else { return }
+        if rt.vmState != .running {
+            guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return }
+        }
         switch row.spec.open {
         case .disabled, .progress: break
         case .reconnect:
@@ -943,6 +950,7 @@ final class AppModel: ObservableObject {
     func acceptDesktopOpen(_ prompt: DesktopOpenPrompt, install: Bool) {
         let rt = prompt.runtime
         guard selected === rt, sheet == nil, !isQuitting,
+              rt.vmState == .running || (rt.vmState == .stopped && rt.powerControl.startRefusal == nil),
               desktopPresentation(for: rt).installed?.version == prompt.currentVersion,
               desktopRow(for: rt)?.spec.open == prompt.kind else { return }
         if install {
@@ -1018,7 +1026,8 @@ final class AppModel: ObservableObject {
                      sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
                          try? await Task.sleep(until: $0, clock: .continuous)
                      }) {
-        guard runtime(rt.id) === rt, rt.lifecycleRefusal == nil else { return }
+        guard runtime(rt.id) === rt, rt.lifecycleRefusal == nil,
+              rt.vmState == .running || rt.vmState == .stopped else { return }
         let key = ObjectIdentifier(rt)
         guard desktopActions[key]?.work == nil else { return }
         let wasInstalled = desktopPresentation(for: rt).installed != nil
@@ -1705,6 +1714,9 @@ final class AppModel: ObservableObject {
     /// the input gets the focus and the toast names the next step either way (#233).
     func loginInTerminal(_ rt: AccountRuntime) {
         guard !isQuitting, lifecycleAllowed(rt) else { return }
+        if rt.vmState != .running {
+            guard rt.vmState == .stopped, rt.powerControl.startRefusal == nil else { return }
+        }
         selectedID = rt.id
         if rt.terminal.queueCommandForNewSession("claude") {
             setTab(.terminal)
@@ -1713,7 +1725,7 @@ final class AppModel: ObservableObject {
         tab = .terminal
         imeVisible = false
         noteUserGesture(rt)
-        showToast("请在下方输入 claude 并回车登录", duration: 6)
+        showToast("回到命令提示符后输入 claude", duration: 6)
         let v = rt.terminal.view
         DispatchQueue.main.async { [weak self] in
             guard self?.selected === rt, self?.visibleTab == .terminal else { return }
@@ -1733,7 +1745,7 @@ final class AppModel: ObservableObject {
             if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
         }
         if selectedID == id, selected?.terminal.isLive == true {
-            showToast("已取消登录，按 Ctrl+C 后输入 claude 可重试", duration: 6)
+            showToast("已取消登录。若仍在等授权码，按 Ctrl+C 再输入 claude", duration: 6)
         } else {
             showToast("已取消登录，可在终端输入 claude 重试")
         }

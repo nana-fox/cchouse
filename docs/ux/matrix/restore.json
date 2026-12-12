@@ -51,7 +51,7 @@
   {
     "failedNodeNote" : "备份中的网络不可用，恢复后需重新绑定。",
     "id" : "preview-failed",
-    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：代理用户名或密码错误",
+    "nodeLine" : "SOCKS5 · 192.0.2.10:1080 · 检测失败：网络用户名或密码错误",
     "spec" : {
       "canGoToNew" : false,
       "hasCancel" : true,

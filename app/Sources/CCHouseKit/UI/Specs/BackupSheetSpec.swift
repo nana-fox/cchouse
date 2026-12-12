@@ -47,8 +47,8 @@ struct RestoreSheetSpec: Encodable {
 
 struct ExportSheetSpec: Encodable {
     /// Combined standing note on the export form (docs/ux/README.md §8).
-    static let standardNote = "包含登录状态，不含桌面应用和扩展数据。"
-    static let nodeSecretNote = "包含登录状态和网络配置，不含桌面应用和扩展数据。"
+    static let standardNote = "仅备份账号配置和已有登录状态，其他文件请另存。"
+    static let nodeSecretNote = "仅备份账号配置和已有登录状态（含加密的网络凭据），其他文件请另存。"
     let primaryTitle: String?
     var secondaryTitle: String? = nil
     var hasCancel = false

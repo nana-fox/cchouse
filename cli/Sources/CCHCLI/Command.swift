@@ -153,11 +153,11 @@ public enum ListFormat {
 
 /// Guidance when `get_default` returns no default account (Issue #16: distinguish 0 accounts from unset default).
 public enum DefaultAccountHint {
-    public static let noAccounts = "还没有账号。请先打开 cchouse 准备运行环境并创建第一个账号。"
+    public static let noAccounts = "还没有账号。请先打开 cchouse 完成准备并创建第一个账号。"
 
     public static func forClaude(accountCount: Int?) -> String {
         if accountCount == 0 { return noAccounts }
-        return "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 里点「设为默认」。"
+        return "尚未设置默认账号：先运行 cch use <账号>，或在 cchouse 账号菜单点「设为命令行默认账号」。"
     }
 
     public static func forUse(accountCount: Int?) -> String {

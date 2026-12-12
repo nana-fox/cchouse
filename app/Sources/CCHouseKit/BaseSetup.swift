@@ -98,7 +98,11 @@ final class BaseSetup: ObservableObject {
         return manifest
     }
 
-    var isWorking: Bool { work != nil }
+    var isWorking: Bool {
+        if work != nil { return true }
+        if case .working = state { return true }
+        return false
+    }
     var needsAttention: Bool {
         if case .failed = state { return true }
         return downloadPaused
@@ -255,6 +259,10 @@ final class BaseSetup: ObservableObject {
     }
 
     func waitUntilStopped() async { await work?.value }
+
+    #if DEBUG
+    func setStateForTesting(_ newState: State) { state = newState }
+    #endif
 
     func discardResume() {
         guard work == nil else { return }
