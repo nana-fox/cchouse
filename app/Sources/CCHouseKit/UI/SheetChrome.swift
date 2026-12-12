@@ -443,6 +443,8 @@ struct CCTextField: View {
                     .textFieldStyle(.plain)
                     .font(font)
                     .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .focused($isFocused)
                     .accessibilityLabel(accessibilityLabel ?? fieldLabel ?? placeholder)
                 if let dot { StatusDot(color: dot, size: 6.5) }

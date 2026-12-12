@@ -457,6 +457,7 @@ struct RestoreBackupSheet {
                             placeholder: "粘贴备份链接，或选择备份文件",
                             invalid: flow.sourceError != nil
                         )
+                        .help(flow.selectedURL?.path ?? "")
                         Button("选择文件…") { chooseBackupFile() }.buttonStyle(.cc)
                     }
                     .onDrop(of: [.fileURL], isTargeted: nil) { providers in
@@ -750,7 +751,7 @@ final class RestoreFlow: ObservableObject {
     @Published var selectedURL: URL? {
         didSet {
             if let url = selectedURL {
-                sourceInput = url.path
+                sourceInput = url.lastPathComponent
                 sourceError = nil
             }
         }
@@ -784,11 +785,12 @@ final class RestoreFlow: ObservableObject {
     func setSourceInput(_ value: String) {
         sourceInput = value
         sourceError = nil
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if BackupLinkURL.isLinkCandidate(trimmed) || trimmed.isEmpty {
-            if selectedURL != nil { selectedURL = nil }
-        } else if selectedURL?.path != trimmed {
-            selectedURL = URL(fileURLWithPath: trimmed)
+        if let url = selectedURL, value == url.lastPathComponent {
+            return
+        }
+        // User manually typed or pasted a link or path: keep the text verbatim and clear picked file URL.
+        if selectedURL != nil {
+            selectedURL = nil
         }
     }
 

@@ -1736,7 +1736,8 @@ final class UXSnapshotTests: XCTestCase {
         XCTAssertEqual(longestHeight, normalHeight, "1023 MB / 1024 MB should fit on the same line without wrapping")
 
         let restore = RestoreFlow(model: model)
-        restore.selectedURL = root.appendingPathComponent("audit-20261206.cchbackup")
+        restore.selectedURL = URL(fileURLWithPath: "/tmp/audit-20261206.cchbackup")
+        XCTAssertEqual(restore.sourceInput, "audit-20261206.cchbackup")
         try shot("account-entry-restore",
                  AccountEntrySheet(wizard: NodeWizard(model: model, kind: .new, prefill: nil), restoreFlow: restore, mode: .restore),
                  model: model)
