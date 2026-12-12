@@ -481,6 +481,10 @@ final class AppModel: ObservableObject {
                   self.baseInfo?.diskID == manifest.diskID else { return nil }
             return manifest
         }
+        rt.prepareUpgradePackages = { [weak self] upgrade in
+            guard let setup = self?.baseSetup else { throw CancellationError() }
+            return try await setup.prepareUpgradePackages(upgrade)
+        }
         rt.preparationBlocksStart = { [weak self] in self?.baseBlocksAccountActions == true }
         rt.needsYieldBeforeStartVM = { [weak self] in self?.baseSetup?.needsYieldForAccountStart == true }
         rt.yieldBeforeStartVM = { [weak self] in await self?.baseSetup?.yieldForAccountStart() }

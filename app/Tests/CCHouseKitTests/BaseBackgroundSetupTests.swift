@@ -200,6 +200,36 @@ final class BaseBackgroundSetupTests: XCTestCase {
         XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
     }
 
+    func testAccountDownloadRespectsPauseAndProtectsPartialsUntilCancellation() async throws {
+        let diskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: diskID)
+        for paused in [true, false] {
+            let worker = ControlledBackgroundWorker(newDiskID: diskID, suspendDownload: true)
+            let (model, rt, root) = try makeModelFixture(oldDiskID: diskID, manifest: manifest, worker: worker,
+                                                         prewritePaused: paused, prewritePartial: true)
+            defer { dispose(model, rt, root) }
+            let plan = AccountUpgrade(manifest: try XCTUnwrap(rt.upgradeManifest()), paths: model.store.paths, id: rt.id)
+            let request = Task { try await rt.prepareUpgradePackages(plan) }
+            if paused {
+                let ready = try await request.value
+                XCTAssertFalse(ready)
+                let calls = await worker.downloadCalls
+                XCTAssertEqual(calls, 0)
+            } else {
+                try await waitUntil { await worker.downloadCalls == 1 }
+                XCTAssertTrue(model.baseSetup.hasActiveWork)
+                model.baseSetup.discardResume()
+                XCTAssertTrue(model.baseSetup.hasPartial)
+                request.cancel()
+                do {
+                    _ = try await request.value
+                    XCTFail("Cancellation was ignored")
+                } catch is CancellationError {}
+            }
+            XCTAssertFalse(model.baseSetup.hasActiveWork)
+        }
+    }
+
     func testDiscardResumeRefusedDuringBackgroundDownloadAndDisablesViewAction() async throws {
         let oldDiskID = String(repeating: "1", count: 64)
         let newDiskID = String(repeating: "2", count: 64)
@@ -846,6 +876,13 @@ private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProv
         suspendStage = nil
         provisionReleased = true
         provisionCancelled = false
+    }
+
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
+        guard allowDownload else { return false }
+        downloadCalls += 1
+        if suspendDownload { try await Task.sleep(for: .seconds(30)) }
+        return true
     }
 
     func prepareSystemComponents(_ manifest: RuntimeManifest,

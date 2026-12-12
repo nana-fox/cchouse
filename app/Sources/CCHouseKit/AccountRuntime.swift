@@ -564,10 +564,22 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
     }
 
     var upgradeManifest: () -> RuntimeManifest? = { nil }
+    var prepareUpgradePackages: (AccountUpgrade) async throws -> Bool = { _ in false }
+    #if DEBUG
+    var runUpgradeForTesting: ((@escaping @Sendable (String) -> Void) async throws -> ProvisioningResult)?
+    #endif
     private var upgradeTask: Task<Void, Never>?
+    private var upgradeWaiters: [(Result<Void, Error>) -> Void] = []
     private var attemptedUpgrade: String?
 
-    /// Start only after the current template is committed and the delta is cached.
+    var canJoinUpgrade: Bool { !admissionClosed && upgradeTask != nil && vmState == .starting }
+    var operationStatus: String? {
+        if upgradeTask != nil { return vmState == .stopping ? "正在关机…" : "正在启动…" }
+        return operation?.kind.status
+    }
+
+    /// Start only after the current template is committed. Verify or fetch the
+    /// delta before opening a journal or giving maintenance access to the disk.
     /// A failed attempt never loops on a user-modified disk or falls back to EFI
     /// for maintenance. The next ordinary start can use the restored account.
     private func beginUpgradeIfReady(displayPixels: CGSize?, bootLabel: String?,
@@ -576,23 +588,29 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
               config.needsSystemUpgrade(to: manifest.diskID), !restorePending,
               (try? DesktopAppRegistration.read(in: paths.accountDir(id), root: paths.root)?.pending == nil) == true else { return false }
         let upgrade = AccountUpgrade(manifest: manifest, paths: paths, id: id)
-        guard upgrade.ready(), let owner = beginOperation(.desktopApps) else { return false }
+        guard upgrade.supported, let owner = beginOperation(.desktopApps) else { return false }
+        if let completion { upgradeWaiters.append(completion) }
         attemptedUpgrade = manifest.diskID
         bootText = "正在启动…"
         vmState = .starting
         let task = Task { [self] in
             var failure: Error?
+            var paused = false
             do {
                 try Task.checkCancellation()
                 try upgrade.checkSpace()
-                let directory = try store.beginUpgrade(owner, target: manifest.diskID)
-                let boot = try await upgrade.stage(in: directory)
-                try Task.checkCancellation()
-                try upgrade.checkSpace()
-                try await startDesktopMaintenance(owner: owner, upgrade: boot)
-                try Task.checkCancellation()
-                guard operation == owner else { throw CancellationError() }
-                try store.commitUpgrade(owner, target: manifest.diskID)
+                if try await prepareUpgradePackages(upgrade) {
+                    try Task.checkCancellation()
+                    guard operation == owner else { throw CancellationError() }
+                    try upgrade.checkSpace()
+                    let directory = try store.beginUpgrade(owner, target: manifest.diskID)
+                    try await runUpgrade(upgrade, in: directory, owner: owner)
+                    try Task.checkCancellation()
+                    guard operation == owner else { throw CancellationError() }
+                    try store.commitUpgrade(owner, target: manifest.diskID)
+                } else {
+                    paused = true
+                }
             } catch AccountUpgrade.Outcome.modified {
                 // An unknown default is a skip, never a successful upgrade.
             } catch {
@@ -605,21 +623,27 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
                     if let settled = try store.recoverAccount(id, owner: owner) { config = settled }
                 } catch { failure = error }
             }
+            let waiters = upgradeWaiters
+            upgradeWaiters.removeAll()
+            let complete: (Result<Void, Error>) -> Void = { result in waiters.forEach { $0(result) } }
             upgradeTask = nil
             vmState = .stopped
             bootText = nil
             finishOperation(owner)
             if Task.isCancelled || admissionClosed {
-                completion?(.failure(CancellationError()))
+                complete(.failure(CancellationError()))
             } else if store.transactionPending(id) {
                 let error = AccountStore.StoreError.transactionPending(id)
                 lastError = error.description
-                completion?(.failure(error))
+                complete(.failure(error))
             } else if let failure {
-                lastError = "此账号无法自动更新，已保留原环境。请重新启动账号。"
-                completion?(.failure(failure))
+                let message = AccountUpgrade.failureMessage(failure)
+                lastError = message
+                complete(.failure(RuntimeError(message)))
             } else {
-                start(displayPixels: displayPixels, bootText: bootLabel, completion: completion)
+                start(displayPixels: displayPixels, bootText: bootLabel, completion: complete)
+                // A paused cache miss must remain eligible once downloads resume.
+                if paused { attemptedUpgrade = nil }
             }
         }
         upgradeTask = task
@@ -658,6 +682,10 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         dispatchPrecondition(condition: .onQueue(.main))
         if desktopMaintenance, owner?.kind != .desktopApps || owner != operation || bootNetworkOverride != .offline {
             completion?(.failure(DesktopAppError.busy))
+            return
+        }
+        if owner == nil, bootNetworkOverride == nil, !desktopMaintenance, canJoinUpgrade {
+            if let completion { upgradeWaiters.append(completion) }
             return
         }
         if preparationBlocksStart() {
@@ -925,21 +953,36 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
         vmView?.setGuestMachine(nil)
     }
 
-    func startDesktopMaintenance(owner: OperationPermit, upgrade: AccountUpgrade.Boot? = nil) async throws {
-        if let upgrade {
+    private func runUpgrade(_ plan: AccountUpgrade, in directory: URL, owner: OperationPermit) async throws {
+        let log = AccountUpgrade.Log()
+        var result: ProvisioningResult?
+        defer { log.save(paths: paths, id: id, result: result) }
+        let step: @Sendable (String) -> Void = { log.record($0) }
+        func boot() async throws -> ProvisioningResult {
+            #if DEBUG
+            if let runUpgradeForTesting { return try await runUpgradeForTesting(step) }
+            #endif
+            let upgrade = try await plan.stage(in: directory)
+            try Task.checkCancellation()
+            try plan.checkSpace()
             guard owner == operation, !admissionClosed, vm == nil, vmState == .starting else { throw CancellationError() }
             let source = try store.upgradeConfig(owner)
             let built = try VMFactory.make(.init(config: source, paths: paths, network: .offline,
                                                  displayPixels: CGSize(width: 1280, height: 800),
                                                  consoleLog: paths.logsDir(id).appendingPathComponent("console.log"),
                                                  guestBinDir: upgrade.bin, desktopMaintenance: true, upgrade: upgrade))
-            let result = try await ProvisioningVM().runOffline(built.config, pipe: upgrade.pipe) { _ in }
-            if result.didShutDownCleanly, result.scriptExitCode == 78, !result.sawCompletionMarker {
-                throw AccountUpgrade.Outcome.modified
-            }
-            guard result.succeeded else { throw ProvisioningError.invalidComponents }
-            return
+            return try await ProvisioningVM().runOffline(built.config, pipe: upgrade.pipe, onStep: step)
         }
+        let outcome = try await boot()
+        result = outcome
+        if outcome.didShutDownCleanly, !outcome.sawCompletionMarker {
+            if outcome.scriptExitCode == 78 { throw AccountUpgrade.Outcome.modified }
+            if outcome.scriptExitCode == 73, let gb = log.shortfall { throw AccountUpgrade.Outcome.guestSpace(gb) }
+        }
+        guard outcome.succeeded else { throw ProvisioningError.invalidComponents }
+    }
+
+    func startDesktopMaintenance(owner: OperationPermit) async throws {
         try requireStopped(owner)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             start(bootText: "正在离线卸载桌面应用…", owner: owner, bootNetworkOverride: .offline,
@@ -1041,6 +1084,7 @@ final class AccountRuntime: NSObject, ObservableObject, Identifiable, VZVirtualM
 
     private func lifecycleRefusal(for owner: OperationPermit?) -> String? {
         if admissionClosed { return "cchouse 正在退出" }
+        if upgradeTask != nil, owner != operation { return operationStatus }
         switch store.state(of: id, owner: owner) {
         case .absent: return "账号不存在"
         case .idle: return owner == nil ? nil : "账号操作已取消"
