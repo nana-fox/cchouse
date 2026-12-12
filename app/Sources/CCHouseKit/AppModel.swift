@@ -936,8 +936,69 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?) {
-        guard rt.lifecycleRefusal == nil else { return }
+    func waitForDesktopOpen(_ rt: AccountRuntime, vm: UUID, action: UUID, until deadline: ContinuousClock.Instant,
+                            sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void) async throws {
+        let key = ObjectIdentifier(rt)
+        func ready() throws -> Bool {
+            try Task.checkCancellation()
+            guard runtime(rt.id) === rt, rt.readyVM == vm, rt.allowsDesktopControl,
+                  desktopActions[key]?.id == action, !rt.desktopApps.handshakeFailed,
+                  rt.lifecycleRefusal == nil, ContinuousClock.now < deadline
+            else { throw DesktopGuest.Code.notAllowed }
+            let projection = rt.desktopAppProjection
+            switch projection.admission {
+            case .available, .revoked, .memoryRequired, .restartRequired: return true
+            default: return rt.desktopApps.legacy || projection.guest?.session == .keyringUnavailable
+            }
+        }
+
+        // No suspension between the first check and subscription on MainActor. Only
+        // re-read state in the consumer, after @Published setters have committed.
+        if try ready() { return }
+        let (signals, listener) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var invalidated = false
+        func invalidate() {
+            // finish() alone cannot withdraw a wake already delivered to the consumer.
+            invalidated = true
+            listener.finish()
+        }
+        let subscriptions = [
+            rt.$desktopAppProjection.removeDuplicates {
+                $0.admission == $1.admission && $0.guest?.session == $1.guest?.session
+            }.dropFirst().sink { _ in listener.yield() },
+            // confirmGuestPing also sets guestBuild when only capabilities change.
+            rt.$guestBuild.dropFirst().sink { _ in listener.yield() },
+            rt.$vmState.sink { if $0 != .running { invalidate() } },
+            rt.$operation.sink { if $0 != nil { invalidate() } },
+            $desktopActions.sink { if $0[key]?.id != action { invalidate() } },
+            $runtimes.sink { if !$0.contains(where: { $0 === rt }) { invalidate() } },
+            // Handshake failure sends a manual notification from didSet.
+            rt.objectWillChange.sink { _ in
+                if rt.desktopApps.handshakeFailed || !rt.allowsDesktopControl { invalidate() }
+            }
+        ]
+        let timer = Task {
+            await sleepUntil(deadline)
+            invalidate()
+        }
+        defer {
+            timer.cancel()
+            subscriptions.forEach { $0.cancel() }
+            listener.finish()
+        }
+        for await _ in signals {
+            if invalidated { break }
+            if try ready() { return }
+        }
+        try Task.checkCancellation()
+        throw DesktopGuest.Code.notAllowed
+    }
+
+    func openDesktop(_ rt: AccountRuntime, replacing selection: DesktopArtifactStore.Selection?,
+                     sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async -> Void = {
+                         try? await Task.sleep(until: $0, clock: .continuous)
+                     }) {
+        guard runtime(rt.id) === rt, rt.lifecycleRefusal == nil else { return }
         let key = ObjectIdentifier(rt)
         guard desktopActions[key]?.work == nil else { return }
         let wasInstalled = desktopPresentation(for: rt).installed != nil
@@ -946,7 +1007,7 @@ final class AppModel: ObservableObject {
         let action = DesktopAppAction(work: .opening)
         desktopActions[key] = action
         Task { [weak self, weak rt] in
-            guard let self, let rt, desktopActions[key]?.id == action.id else { return }
+            guard let self, let rt, runtime(rt.id) === rt, desktopActions[key]?.id == action.id else { return }
             var packageFailure: DesktopAppRowSpec.Failure? = selection.map { _ in wasInstalled ? .upgrade : .install }
             do {
                 if rt.vmState == .stopped {
@@ -954,21 +1015,12 @@ final class AppModel: ObservableObject {
                         rt.start { continuation.resume(with: $0) }
                     }
                 }
-                let vm = rt.readyVM
+                guard let vm = rt.readyVM else { throw DesktopGuest.Code.notAllowed }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-                while rt.readyVM == vm, rt.allowsDesktopControl, rt.lifecycleRefusal == nil,
-                      !rt.desktopApps.handshakeFailed, desktopActions[key]?.id == action.id,
-                      ContinuousClock.now < deadline {
-                    let projection = rt.desktopAppProjection
-                    if projection.admission == .available || projection.admission == .revoked ||
-                        projection.admission == .memoryRequired || projection.admission == .restartRequired ||
-                        rt.desktopApps.legacy || projection.guest?.session == .keyringUnavailable {
-                        break
-                    }
-                    try await Task.sleep(for: .milliseconds(150))
-                }
-                guard vm != nil, rt.readyVM == vm, rt.allowsDesktopControl, rt.lifecycleRefusal == nil,
+                try await waitForDesktopOpen(rt, vm: vm, action: action.id, until: deadline, sleepUntil: sleepUntil)
+                guard !Task.isCancelled, runtime(rt.id) === rt, rt.readyVM == vm,
                       desktopActions[key]?.id == action.id, rt.desktopApps.hasControl,
+                      !rt.desktopApps.handshakeFailed, rt.lifecycleRefusal == nil,
                       ContinuousClock.now < deadline
                 else { throw DesktopGuest.Code.notAllowed }
                 if let selection {
