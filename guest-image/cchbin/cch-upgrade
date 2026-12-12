@@ -1,0 +1,264 @@
+#!/usr/bin/python3 -I
+"""One-shot guestd entry point for a direct, offline maintenance boot."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path("/mnt/cchbin")
+SERVICE = "cch-desktop-shutdown.service"
+DIRECTORIES = tuple(map(Path, ("/mnt/cchapps", "/mnt/cchappmeta", "/etc/xdg/autostart",
+                               "/usr/local/lib/cchouse/desktop-bin")))
+LINKS = {Path("/usr/local/bin/cch-desktop-browser"): "cch-desktop-client",
+         DIRECTORIES[-1] / "xdg-open": "/usr/local/bin/cch-desktop-client"}
+# Only these shipped defaults may be replaced. All other entries are add-only.
+LEGACY = {
+    "cch-chromium": "91dff8aebc5a9a7484235be1239f0aa4f375e25e95aad122567e47f3c7921e93",
+    "cch-guestd.service": "53f7c23f726ee66ae62c426864c376a132e8ecb5bc3bc813794f1adafc65ec94",
+    "openbox-rc.xml": "c79cb7ffb1dd586990647a89e153e0c5530aada7e869fcbf5fc10a1bd4b34bdc",
+    "openbox-autostart": "ec67d4f3e38d738b42324ae91651c48be1c653a3cac75a0ddeeeab88939fa497",
+    "bash_profile": "f4a54020a10dd357fd4b4cdc2f6456e480ba196e59fb78009a3c113826ddad04",
+    "xinitrc": hashlib.sha256(b"exec openbox-session\n").hexdigest(),
+}
+
+
+class DiskShortfall(Exception):
+    def __init__(self, missing):
+        self.gb = (missing + 999_999_999) // 1_000_000_000
+
+
+def step(name):
+    with open("/dev/hvc0", "w") as console:
+        print("CCH-STEP", name, file=console)
+
+
+def require(condition):
+    if not condition:
+        raise ValueError()
+
+
+def managed_files(user):
+    files = {}
+
+    def add(destination, source, mode=0o644):
+        path = Path(destination)
+        uid, gid = (user.pw_uid, user.pw_gid) if path.is_relative_to("/home/claude") else (0, 0)
+        data = (b"exec /usr/local/bin/cch-x-session\n" if source == "xinitrc"
+                else (ROOT / "files" / source).read_bytes())
+        files[path] = data, mode, uid, gid, LEGACY.get(source)
+
+    for name in ("cch-chromium", "cch-x-session", "cch-ime-bridge", "cch-desktop-session-probe",
+                 "cch-desktop-shutdown", "cch-desktop-package", "cch-desktop-client", "cch-normal-boot"):
+        add("/usr/local/bin/" + name, name, 0o755)
+    for name in (SERVICE, "cch-guestd.service"):
+        add("/etc/systemd/system/" + name, name)
+    for unit in ("getty@tty1", "ssh", "cch-ssh-hostkeys", "cch-desktop-shutdown"):
+        add(f"/etc/systemd/system/{unit}.service.d/90-cch-normal.conf", "cch-normal-boot.conf")
+    for unit in ("gnome-keyring-daemon", "xdg-desktop-portal", "xdg-desktop-portal-gtk",
+                 "xdg-document-portal", "xdg-permission-store"):
+        add(f"/etc/systemd/user/{unit}.service.d/90-cch-desktop.conf", "cch-session-slice.conf")
+    add("/etc/systemd/user/app.slice.d/90-cch-desktop.conf", "cch-desktop-memory.conf")
+    add("/etc/systemd/logind.conf.d/zz-cch-desktop.conf", "cch-logind.conf")
+    add("/usr/local/share/applications/cch-desktop.desktop", "cch-desktop.desktop")
+    add("/etc/xdg/mimeapps.list", "cch-desktop-mimeapps.list")
+    add("/etc/xdg/xdg-desktop-portal/openbox-portals.conf", "cch-desktop-portals.conf")
+    add("/usr/sbin/policy-rc.d", "cch-policy-rc-placeholder", 0o755)
+    add("/home/claude/.config/openbox-mimeapps.list", "cch-desktop-mimeapps.list")
+    add("/home/claude/.config/openbox/rc.xml", "openbox-rc.xml")
+    add("/home/claude/.config/openbox/autostart", "openbox-autostart")
+    add("/home/claude/.bash_profile", "bash_profile")
+    add("/home/claude/.xinitrc", "xinitrc")
+    return files
+
+
+def pending_files(files):
+    pending = []
+    for path, (data, mode, uid, gid, legacy) in files.items():
+        require(path.parent.resolve() == path.parent)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            require(legacy is None)
+            pending.append(path)
+            continue
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024)
+        require((stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, uid, gid))
+        current = path.read_bytes()
+        if current != data:
+            require(hashlib.sha256(current).hexdigest() == legacy)
+            pending.append(path)
+    return pending
+
+
+def pending_paths(files, report=None):
+    pending = []
+    for index, path in enumerate((*files, *DIRECTORIES, *LINKS), 1):
+        try:
+            if path in files:
+                pending.extend(pending_files({path: files[path]}))
+                continue
+            require(path.parent.resolve() == path.parent)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                pending.append(path)
+                continue
+            require(info.st_uid == info.st_gid == 0)
+            if path in LINKS:
+                require(stat.S_ISLNK(info.st_mode) and os.readlink(path) == LINKS[path])
+            else:
+                require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o755)
+        except (ValueError, OSError, RuntimeError):
+            if report:
+                report(f"path-{index}")
+            raise
+    return pending
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def isolation():
+    step("isolation-network")
+    require({p.name for p in Path("/sys/class/net").iterdir()} == {"lo"})
+    step("isolation-mounts")
+    require(output("findmnt", "-rn", "-t", "virtiofs", "-o", "TARGET") == str(ROOT))
+    require("ro" in output("findmnt", "-rn", "-M", str(ROOT), "-o", "OPTIONS").split(","))
+    step("isolation-services")
+    for unit in ("getty@tty1.service", "ssh.service", "cch-ssh-hostkeys.service"):
+        require(output("systemctl", "show", "--value", "-p", "LoadState", unit) == "masked")
+        require(output("systemctl", "show", "--value", "-p", "ActiveState", unit) == "inactive")
+    step("isolation-sessions")
+    require(not output("loginctl", "list-sessions", "--no-legend"))
+    forbidden = {"Xorg", "X", "Xwayland", "startx", "xinit", "openbox", "chromium"}
+    for process in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            require(process.read_text().strip() not in forbidden)
+        except FileNotFoundError:
+            pass
+
+
+def packages(api):
+    manifest = json.loads((ROOT / "runtime-manifest.json").read_bytes())
+    before = api["installed"]()
+    required, changes = set(), []
+    for item in manifest["deb_packages"]:
+        key = item["name"], item["version"], item["arch"]
+        required.add(key)
+        if not api["exact"](before, key):
+            require(key[0] in ("chromium", "chromium-common") and key[2] == "arm64")
+            step(key[0])
+            require(api["exact"](before, (key[0], "156.0.8078.114-1~deb13u1", "arm64")))
+            changes.append(dict(item, architecture=item["arch"], size=item["size_bytes"]))
+    require(not output("dpkg", "--audit"))
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as name:
+        work = Path(name)
+        env = api["configure_apt"](work, bool(changes))
+        run = api["command"]
+        apt = ["/usr/bin/apt-get"]
+        if changes:
+            stage = work / "stage"
+            stage.mkdir()
+            for item in changes:
+                filename = item["sha256"] + ".deb"
+                shutil.copyfile(ROOT / filename, stage / filename)
+            step("apt-plan")
+            api["make_repository"](stage, changes, work)
+            run(apt + ["update", "--error-on=any"], env=env)
+            action = ["install", "--no-install-recommends", "--no-remove"]
+            action += [p["name"] + ":arm64=" + p["version"] for p in changes]
+            expected = {api["identity"](p): p["sha256"] for p in changes}
+            simulation = run(apt + ["-s"] + action, capture=True, env=env)
+            api["verify_plan"](simulation.stdout.decode(), set(expected), set())
+            hook = str(ROOT / "cch-guestd")
+            with (work / "apt.conf").open("a") as config:
+                config.write(f'DPkg::Pre-Install-Pkgs {{ "{hook}"; }};\n'
+                             f'DPkg::Tools::Options::{hook}::Version "3";\n')
+            (work / "changes").write_text(json.dumps(changes))
+            step("apt-install")
+            run(apt + ["-y"] + action, env=dict(env, CCH_SYSTEM_PLAN=str(work)))
+            require((work / "verified").exists())
+            for key in expected:
+                before[key[0], key[2]] = (key[1], "install ok installed")
+        step("apt-check")
+        run(apt + ["check"], env=env)
+        after = api["installed"]()
+        require(before == after and all(api["exact"](after, key) for key in required))
+        require(not output("dpkg", "--audit"))
+
+
+def update(api):
+    isolation()
+    missing = (1 << 30) - shutil.disk_usage("/").free
+    if missing > 0:
+        raise DiskShortfall(missing)
+    step("paths")
+    files = managed_files(pwd.getpwnam("claude"))
+    try:
+        pending = pending_paths(files, step)
+    except (ValueError, OSError, RuntimeError):
+        # User changes: no mutation, no capability claim. The host restores
+        # the booted disk and proceeds with the requested ordinary start.
+        return False
+    step("packages")
+    subprocess.run(["/usr/bin/unshare", "--net", "--", sys.argv[0], "--packages"], check=True)
+    isolation()
+    step("files")
+    require(pending_paths(files, step) == pending)
+    for path in pending:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path in DIRECTORIES:
+            path.mkdir()
+        elif path in LINKS:
+            path.symlink_to(LINKS[path])
+        else:
+            data, mode, uid, gid, _ = files[path]
+            api["atomic"](path, data, mode)
+            os.chown(path, uid, gid)
+    step("services")
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", SERVICE], check=True)
+    require(output("systemctl", "is-enabled", SERVICE) == "enabled")
+    step("verify")
+    require(not pending_paths(files, step))
+    isolation()
+    step("sync")
+    os.sync()
+    return True
+
+
+def main():
+    api = runpy.run_path(str(ROOT / "files/cch-desktop-package"))
+    if "CCH_SYSTEM_PLAN" in os.environ:
+        work = Path(os.environ["CCH_SYSTEM_PLAN"])
+        changes = json.loads((work / "changes").read_bytes())
+        expected = {api["identity"](p): p["sha256"] for p in changes}
+        api["verify_actual_plan"](iter(sys.stdin), expected, None, work)
+        (work / "verified").touch(exist_ok=False)
+    elif sys.argv[1:] == ["--packages"]:
+        packages(api)
+    else:
+        # Restart=always on old images. Never retry a partial transaction.
+        Path("/run/cch-system-upgrade").touch(exist_ok=False)
+        try:
+            verified = update(api)
+            with open("/dev/hvc0", "w") as console:
+                print("CCH-PROVISIONED\nCCH-SCRIPT-EXIT 0" if verified else "CCH-SCRIPT-EXIT 78", file=console)
+        except DiskShortfall as error:
+            step(f"disk-short-{error.gb}")
+            with open("/dev/hvc0", "w") as console:
+                print("CCH-SCRIPT-EXIT 73", file=console)
+        finally:
+            subprocess.run(["systemctl", "--no-block", "poweroff"], check=True)
+
+
+if __name__ == "__main__":
+    main()

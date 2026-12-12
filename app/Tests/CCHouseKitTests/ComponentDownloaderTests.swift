@@ -51,12 +51,12 @@ final class ComponentDownloaderTests: XCTestCase {
     private func manifest(_ fixture: Fixture, image: Data = image, compressed: Data = compressed,
                           packages: [Package]? = nil, snapshotLimit: Int = 2,
                           snapshotBase: String = "https://snapshot.debian.org/archive",
-                          required: UInt64 = 1, schema: Int = 1) throws -> RuntimeManifest {
+                          required: UInt64 = 1, schema: Int = 1, version: String = "test") throws -> RuntimeManifest {
         func mirror(_ host: String) -> [String: Any] {
             ["base_url": "https://\(host)/base", "allowed_hosts": [host, "CDN.TEST"]]
         }
         return try JSONDecoder().decode(RuntimeManifest.self, from: JSONSerialization.data(withJSONObject: [
-            "schema_version": schema, "manifest_version": "test", "disk_id": sha256Hex(image), "required_free_bytes": required,
+            "schema_version": schema, "manifest_version": version, "disk_id": sha256Hex(image), "required_free_bytes": required,
             "mirrors": [
                 "debian_cloud": [mirror("cloud.test")],
                 "debian_main": [mirror("first.test"), mirror("second.test")],
@@ -102,6 +102,60 @@ final class ComponentDownloaderTests: XCTestCase {
         XCTAssertEqual(events.map(\.completedBytes), events.map(\.completedBytes).sorted(), file: file, line: line)
         XCTAssertEqual(events.last?.completedBytes, total, file: file, line: line)
         if let cached { XCTAssertEqual(events.first?.completedBytes, cached, file: file, line: line) }
+    }
+
+    @MainActor
+    func testUpgradeDownloadsOnlyMissingOrCorruptChromiumUnlessPaused() async throws {
+        let fixture = try fixture(), chromium = Package(name: "chromium", archive: "debian_security")
+        let common = Package(name: "chromium-common", archive: "debian_security")
+        let manifest = try manifest(fixture, packages: [package, chromium, common], version: "13.20261211.1")
+        let upgrade = AccountUpgrade(manifest: manifest, paths: fixture.paths, id: AccountID("upgrade")!)
+        let origin = try server { request in
+            .init(body: request.path.hasSuffix(common.filename) ? common.body : chromium.body)
+        }
+        let downloader = fixture.downloader(origin)
+        let paused = try await upgrade.preparePackages(using: downloader, downloadsAllowed: { false })
+        XCTAssertFalse(paused)
+        XCTAssertTrue(origin.requests.isEmpty)
+        let ready = try await upgrade.preparePackages(using: downloader, downloadsAllowed: { true })
+        XCTAssertTrue(ready)
+        XCTAssertEqual(origin.requests.count, 2)
+        XCTAssertTrue(origin.requests.allSatisfy { $0.path.hasPrefix("/security.test/") })
+        let cached = try await upgrade.preparePackages(using: downloader, downloadsAllowed: { false })
+        XCTAssertTrue(cached)
+        try Data(repeating: 0, count: common.body.count).write(to: fixture.cache(common.body))
+        let repaired = try await upgrade.preparePackages(using: downloader, downloadsAllowed: { true })
+        XCTAssertTrue(repaired)
+        XCTAssertEqual(origin.requests.count, 3)
+        XCTAssertEqual(try Data(contentsOf: fixture.cache(common.body)), common.body)
+        XCTAssertEqual(try Data(contentsOf: fixture.cache(chromium.body)), chromium.body)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.cache(package.body).path))
+    }
+
+    @MainActor
+    func testUpgradeRetriesTransientOnlyAndRechecksPause() async throws {
+        let fixture = try fixture(), chromium = Package(name: "chromium", archive: "debian_security")
+        let common = Package(name: "chromium-common", archive: "debian_security")
+        let manifest = try manifest(fixture, packages: [chromium, common], version: "13.20261211.1")
+        let upgrade = AccountUpgrade(manifest: manifest, paths: fixture.paths, id: AccountID("upgrade")!)
+        try FileOps.writeAtomically(common.body, to: fixture.cache(common.body), mode: 0o600)
+        for status in [500, 404, 200] {
+            let source = try server { _ in .init(status: status, body: Data(repeating: 0, count: chromium.body.count)) }
+            do {
+                _ = try await upgrade.preparePackages(using: fixture.downloader(source), retryDelays: [.zero],
+                                                      downloadsAllowed: { true })
+                XCTFail("Bad sources admitted")
+            } catch let failure as ComponentDownloader.Failure {
+                XCTAssertEqual(failure.isTransientNetworkFailure, status == 500)
+            }
+            XCTAssertEqual(source.requests.count, status == 500 ? 4 : 2)
+        }
+        let transient = try server { _ in .init(status: 500) }
+        let ready = try await upgrade.preparePackages(using: fixture.downloader(transient), retryDelays: [.zero],
+                                                      downloadsAllowed: { transient.requests.isEmpty })
+        XCTAssertFalse(ready)
+        XCTAssertEqual(transient.requests.count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.cache(chromium.body).path))
     }
 
     func testCacheHitsAndTamperedOrSymlinkedFilesAreDownloadedAgain() async throws {

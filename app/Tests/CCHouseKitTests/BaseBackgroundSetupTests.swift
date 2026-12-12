@@ -1,0 +1,1032 @@
+import AppKit
+import CCHCore
+import CryptoKit
+import Network
+import XCTest
+@testable import CCHouseKit
+
+@MainActor
+final class BaseBackgroundSetupTests: XCTestCase {
+    // MARK: - Core background download & non-blocking account operations
+
+    func testBackgroundDownloadAllowsAccountStartCreateAndClaudeUpdate() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.downloadCalls == 1 }
+
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .downloading)
+        XCTAssertFalse(model.baseSetup.isWorking, "background download must not set foreground isWorking")
+        XCTAssertTrue(model.baseSetup.hasActiveWork)
+
+        // Existing account can start during background download.
+        XCTAssertFalse(rt.preparationBlocksStart())
+        XCTAssertNil(rt.powerControl.startRefusal)
+
+        // New account creation is allowed during background download and uses the old template.
+        XCTAssertTrue(model.canCreateAccount)
+        XCTAssertTrue(model.canShowAccountEntry(.new))
+        let createdID = try XCTUnwrap(AccountID("during-download"))
+        let created = try model.store.create(id: createdID, displayName: "下载期间新建", tier: .standard,
+                                             network: .offline, node: nil, secret: nil, probe: nil)
+        XCTAssertEqual(created.baseDiskID, oldDiskID)
+
+        // Claude Code update is not blocked by background base download.
+        XCTAssertFalse(model.claudeCache.isWorking)
+        model.downloadClaudeCode()
+        XCTAssertTrue(model.claudeCache.isWorking)
+        model.cancelClaudeCode()
+
+        model.baseSetup.stop()
+        await model.baseSetup.waitUntilStopped()
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+    }
+
+    // MARK: - P1-1: Account start preempts unfinished provisioning (3 timings)
+
+    func testAccountStartPreemptsProvisioningDuringExtractionAndContinuesAutomatically() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .extractingImage,
+                                                delayCancelRelease: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .provisioning)
+        XCTAssertTrue(model.baseSetup.needsYieldForAccountStart)
+
+        var startContinued = false
+        var phaseAtContinue: BaseSetup.BackgroundPhase?
+        var releasedBeforeContinue = false
+        rt.start { _ in
+            startContinued = true
+            phaseAtContinue = model.baseSetup.backgroundPhase
+            Task { @MainActor in
+                releasedBeforeContinue = await worker.cancelReleased
+            }
+            // Simulate the account VM running so idle provisioning stays parked in waitingForIdle.
+            self.boot(rt)
+        }
+        // Account start immediately enters starting state and waits for extraction to cancel & release.
+        XCTAssertEqual(rt.vmState, .starting)
+        XCTAssertFalse(startContinued)
+        try await waitUntil { await worker.provisionCancelled }
+        XCTAssertFalse(startContinued, "account start must wait until cancelled provisioning finishes cleanup")
+
+        // Release extraction cleanup -> account start continues automatically without a second click.
+        await worker.releaseCancel()
+        try await waitUntil { startContinued }
+        try await waitUntil { releasedBeforeContinue }
+        XCTAssertEqual(phaseAtContinue, .waitingForIdle, "verified downloads stay ready for next idle window")
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .waitingForIdle)
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+    }
+
+    func testAccountStartPreemptsProvisioningDuringVMRunAndContinuesAutomatically() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages,
+                                                delayCancelRelease: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .provisioning)
+        XCTAssertTrue(model.baseSetup.needsYieldForAccountStart)
+
+        var startContinued = false
+        var phaseAtContinue: BaseSetup.BackgroundPhase?
+        rt.start { _ in
+            startContinued = true
+            phaseAtContinue = model.baseSetup.backgroundPhase
+            self.boot(rt)
+        }
+        XCTAssertEqual(rt.vmState, .starting)
+        XCTAssertFalse(startContinued)
+        try await waitUntil { await worker.provisionCancelled }
+        XCTAssertFalse(startContinued, "account VM must not start while provisioning VM is still releasing")
+
+        // Provisioning VM confirms stop & release -> account start proceeds automatically.
+        await worker.releaseCancel()
+        try await waitUntil { startContinued }
+        XCTAssertEqual(phaseAtContinue, .waitingForIdle)
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .waitingForIdle)
+
+        // Once the account is stopped again, idle provisioning resumes using cached downloads (no re-download).
+        await worker.clearSuspension()
+        rt.teardown(error: nil)
+        try await waitUntil { model.store.baseInfo?.diskID == newDiskID }
+        let downloads = await worker.downloadCalls
+        let provisions = await worker.provisionCalls
+        XCTAssertEqual(downloads, 1, "resuming after yield must reuse verified downloads")
+        XCTAssertEqual(provisions, 2)
+    }
+
+    func testAccountStartAllowedDuringVerifyAndCommitWithoutCancelling() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .verifying)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        // First hold idle until rt stops, then let provisioning reach .verifying (VM released).
+        boot(rt)
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { model.baseSetup.backgroundPhase == .waitingForIdle }
+        let provisionCountWhileBusy = await worker.provisionCalls
+        XCTAssertEqual(provisionCountWhileBusy, 0)
+
+        rt.teardown(error: nil)
+        try await waitUntil { await worker.provisionCalls == 1 && !model.baseSetup.needsYieldForAccountStart }
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .provisioning)
+
+        // Provisioning VM is already released: starting an account does NOT preempt or cancel commit.
+        boot(rt)
+        XCTAssertEqual(rt.vmState, .running)
+        await worker.releaseProvision()
+        try await waitUntil { model.baseSetup.backgroundPhase == .idle && !model.baseSetup.hasActiveWork }
+
+        XCTAssertEqual(model.store.baseInfo?.diskID, newDiskID)
+        XCTAssertEqual(model.baseInfo?.diskID, newDiskID)
+        XCTAssertFalse(model.baseUpdateAvailable)
+        XCTAssertEqual(rt.vmState, .running, "committing new base must not interrupt running account")
+        XCTAssertEqual(rt.config.baseDiskID, oldDiskID)
+
+        // Newly created account after commit clones the new template.
+        let freshID = try XCTUnwrap(AccountID("after-commit"))
+        let fresh = try model.store.create(id: freshID, displayName: "提交后新建", tier: .standard,
+                                           network: .offline, node: nil, secret: nil, probe: nil)
+        XCTAssertEqual(fresh.baseDiskID, newDiskID)
+        let collectCalls = await worker.collectCalls
+        XCTAssertEqual(collectCalls, 1)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: model.store.paths.runDir.path)
+            .allSatisfy { !$0.hasPrefix(BaseManifest.stagingPrefix) })
+    }
+
+    // MARK: - P1-2: Respect base-paused and protect discardResume during active work
+
+    func testBackgroundRespectsPersistedBasePausedAcrossRelaunch() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker,
+                                                     prewritePaused: true, prewritePartial: true)
+        defer { dispose(model, rt, root) }
+
+        XCTAssertTrue(model.baseSetup.downloadPaused)
+        XCTAssertTrue(model.baseSetup.hasPartial)
+
+        model.prepareRuntimeOnFirstWindow()
+        model.baseSetup.startBackgroundIfNeeded()
+        model.baseSetup.notifyNetworkRestored()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let downloads = await worker.downloadCalls
+        XCTAssertEqual(downloads, 0, "persisted base-paused must suppress automatic background downloads")
+        XCTAssertEqual(model.baseSetup.backgroundPhase, .idle)
+        XCTAssertEqual(model.store.baseInfo?.diskID, oldDiskID)
+    }
+
+    func testAccountDownloadRespectsPauseAndProtectsPartialsUntilCancellation() async throws {
+        let diskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: diskID)
+        for paused in [true, false] {
+            let worker = ControlledBackgroundWorker(newDiskID: diskID, suspendDownload: true)
+            let (model, rt, root) = try makeModelFixture(oldDiskID: diskID, manifest: manifest, worker: worker,
+                                                         prewritePaused: paused, prewritePartial: true)
+            defer { dispose(model, rt, root) }
+            let plan = AccountUpgrade(manifest: try XCTUnwrap(rt.upgradeManifest()), paths: model.store.paths, id: rt.id)
+            let request = Task { try await rt.prepareUpgradePackages(plan) }
+            if paused {
+                let ready = try await request.value
+                XCTAssertFalse(ready)
+                let calls = await worker.downloadCalls
+                XCTAssertEqual(calls, 0)
+            } else {
+                try await waitUntil { await worker.downloadCalls == 1 }
+                XCTAssertTrue(model.baseSetup.hasActiveWork)
+                model.baseSetup.discardResume()
+                XCTAssertTrue(model.baseSetup.hasPartial)
+                request.cancel()
+                do {
+                    _ = try await request.value
+                    XCTFail("Cancellation was ignored")
+                } catch is CancellationError {}
+            }
+            XCTAssertFalse(model.baseSetup.hasActiveWork)
+        }
+    }
+
+    func testDiscardResumeRefusedDuringBackgroundDownloadAndDisablesViewAction() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker,
+                                                     prewritePartial: true)
+        defer { dispose(model, rt, root) }
+
+        let partFile = model.store.paths.downloadsPartDir.appendingPathComponent(String(repeating: "a", count: 64) + ".part")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partFile.path))
+
+        model.prepareRuntimeOnFirstWindow()
+        try await waitUntil { await worker.downloadCalls == 1 }
+        XCTAssertTrue(model.baseSetup.hasActiveWork)
+
+        // Calling discardResume while background download is active must be a no-op.
+        model.baseSetup.discardResume()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partFile.path), "active background download must protect .part file")
+        XCTAssertTrue(model.baseSetup.hasPartial)
+
+        // BaseSetupView.Facts mirrors hasActiveWork so UI disables discard button.
+        let activeFacts = BaseSetupView.Facts(hasPartial: true, hasActiveWork: model.baseSetup.hasActiveWork)
+        XCTAssertTrue(activeFacts.hasActiveWork)
+
+        model.baseSetup.stop()
+        await model.baseSetup.waitUntilStopped()
+        XCTAssertFalse(model.baseSetup.hasActiveWork)
+
+        // Once stopped, discardResume works normally.
+        model.baseSetup.discardResume()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partFile.path))
+    }
+
+    // MARK: - P1-3: Forward-only automatic upgrade direction
+
+    func testAutoUpgradeDirectionSameVersionForward() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID, version: "13.20261211.1", supersedes: [oldDiskID])
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID, oldVersion: "13.20261211.1")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        XCTAssertTrue(RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: manifest))
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        )) { _ in }
+        setup.startBackgroundIfNeeded()
+        await setup.waitUntilStopped()
+        XCTAssertEqual(store.baseInfo?.diskID, newDiskID)
+    }
+
+    func testAutoUpgradeDirectionDowngradeRejected() async throws {
+        let newerDiskID = String(repeating: "9", count: 64)
+        let olderDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: olderDiskID, version: "13.20261211.1")
+        let worker = ControlledBackgroundWorker(newDiskID: olderDiskID)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: newerDiskID, oldVersion: "13.20261212.1")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        XCTAssertFalse(RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: manifest))
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        )) { _ in }
+        setup.startBackgroundIfNeeded()
+        await setup.waitUntilStopped()
+
+        let downloads = await worker.downloadCalls
+        XCTAssertEqual(downloads, 0, "older bundled manifest must not auto-downgrade a newer base")
+        XCTAssertEqual(store.baseInfo?.diskID, newerDiskID)
+    }
+
+    func testAutoUpgradeDirectionUnknownSourceRejectedButManualAllowed() async throws {
+        let unknownDiskID = String(repeating: "7", count: 64)
+        let targetDiskID = String(repeating: "2", count: 64)
+        // Same version, unknownDiskID is NOT listed in supersedes_disk_ids.
+        let manifest = try makeManifest(diskID: targetDiskID, version: "13.20261211.1", supersedes: [String(repeating: "1", count: 64)])
+        let worker = ControlledBackgroundWorker(newDiskID: targetDiskID)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: unknownDiskID, oldVersion: "13.20261211.1")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        XCTAssertFalse(RuntimeFreshness.canAutoUpgrade(installed: store.baseInfo, to: manifest))
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        )) { _ in }
+        setup.startBackgroundIfNeeded()
+        await setup.waitUntilStopped()
+        let autoDownloads = await worker.downloadCalls
+        XCTAssertEqual(autoDownloads, 0, "unknown same-version diskID must not auto-replace")
+        XCTAssertEqual(store.baseInfo?.diskID, unknownDiskID)
+
+        // Manual foreground start() still works.
+        setup.start()
+        await setup.waitUntilStopped()
+        XCTAssertEqual(store.baseInfo?.diskID, targetDiskID)
+    }
+
+    // MARK: - P1-4: Failure classification (real HTTP bad checksum, local provision failure, transient backoff)
+
+    func testRealHTTPAllSourcesChecksumMismatchStopsAfterOnePassWithoutRetry() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Local HTTP origin that always serves wrong bytes of the expected length.
+        let expectedImage = Data("expected-valid-debian-image-bytes".utf8)
+        let corruptBody = Data("CORRUPT!-valid-debian-image-bytes".utf8)
+        XCTAssertEqual(expectedImage.count, corruptBody.count)
+        let origin = try BadChecksumHTTPOrigin(body: corruptBody)
+        defer { origin.stop() }
+
+        let resources = root.appendingPathComponent("resources")
+        try FileManager.default.createDirectory(at: resources.appendingPathComponent("guest"), withIntermediateDirectories: true)
+        let indexData = Data("bundled-index".utf8)
+        try indexData.write(to: resources.appendingPathComponent("guest/Packages.gz"))
+        let debData = Data("deb-pkg".utf8)
+        let claudeData = Data("claude-bin".utf8)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifestJSON: [String: Any] = [
+            "schema_version": 1,
+            "manifest_version": "13.20261211.1",
+            "disk_id": newDiskID,
+            "required_free_bytes": 1,
+            "mirrors": [
+                "debian_cloud": [
+                    ["base_url": "https://mirror1.test/cloud", "allowed_hosts": ["mirror1.test"]],
+                    ["base_url": "https://mirror2.test/cloud", "allowed_hosts": ["mirror2.test"]],
+                ],
+                "debian_main": [["base_url": "https://mirror1.test/debian", "allowed_hosts": ["mirror1.test"]]],
+                "debian_security": [["base_url": "https://mirror1.test/sec", "allowed_hosts": ["mirror1.test"]]],
+                "snapshot": [
+                    "base_url": "https://snapshot.debian.org/archive",
+                    "allowed_hosts": ["snapshot.debian.org"],
+                    "timestamp": "20261203T000000Z",
+                    "max_concurrency": 1,
+                ],
+            ],
+            "debian_image": [
+                "build": "20261203-1",
+                "relative_path": "disk.tar.xz",
+                "size_bytes": expectedImage.count,
+                "sha256": sha256Hex(expectedImage),
+            ],
+            "packages_index": [
+                "resource": "guest/Packages.gz",
+                "sha256": sha256Hex(indexData),
+            ],
+            "deb_packages": [[
+                "name": "demo", "version": "1", "arch": "arm64", "archive": "debian_main",
+                "pool_path": "pool/main/demo.deb", "filename": "demo_1_arm64.deb",
+                "size_bytes": debData.count, "sha256": sha256Hex(debData),
+            ]],
+            "claude_code": [
+                "version": "2.1.334",
+                "zst_url": "https://claude.test/claude.zst",
+                "zst_size_bytes": claudeData.count,
+                "zst_sha256": sha256Hex(claudeData),
+                "raw_url": "https://claude.test/claude",
+                "raw_size_bytes": claudeData.count,
+                "raw_sha256": sha256Hex(claudeData),
+                "allowed_hosts": ["claude.test"],
+            ],
+        ]
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: JSONSerialization.data(withJSONObject: manifestJSON))
+        let downloader = ComponentDownloader(paths: store.paths, resources: resources, loopbackOriginForTesting: origin.url)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: UInt64(indexData.count),
+            downloader: downloader, provisioner: worker, guestBin: worker
+        ), retryDelays: [.milliseconds(10), .milliseconds(10), .milliseconds(10)]) { _ in }
+
+        setup.startBackgroundIfNeeded()
+        await setup.waitUntilStopped()
+
+        if case .failed = setup.backgroundPhase {} else {
+            XCTFail("expected failed phase after all-source checksum mismatch, got \(setup.backgroundPhase)")
+        }
+        let imageRequests = origin.paths.filter { $0.hasSuffix("/disk.tar.xz") }
+        XCTAssertEqual(imageRequests.count, 2, "must try each mirror once without 5x backoff re-downloading corrupt mirrors")
+        XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+
+        // Host network recovery must NOT restart a non-transient checksum failure.
+        setup.notifyNetworkRestored()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(origin.paths.filter { $0.hasSuffix("/disk.tar.xz") }.count, 2)
+    }
+
+    func testNetworkRestoredDoesNotRestartFailedLocalProvisioning() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, corruptProvision: true)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        ), retryDelays: [.milliseconds(10)]) { _ in }
+        setup.startBackgroundIfNeeded()
+        await setup.waitUntilStopped()
+
+        if case .failed = setup.backgroundPhase {} else {
+            XCTFail("expected failed phase, got \(setup.backgroundPhase)")
+        }
+        let downloadsBefore = await worker.downloadCalls
+        let provisionsBefore = await worker.provisionCalls
+        XCTAssertEqual(downloadsBefore, 1)
+        XCTAssertEqual(provisionsBefore, 1)
+
+        // Network recovery must NOT restart failed local provisioning.
+        setup.notifyNetworkRestored()
+        try await Task.sleep(for: .milliseconds(50))
+        let downloadsAfter = await worker.downloadCalls
+        let provisionsAfter = await worker.provisionCalls
+        XCTAssertEqual(downloadsAfter, 1)
+        XCTAssertEqual(provisionsAfter, 1)
+        XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+    }
+
+    func testBackgroundCorruptDownloadAndProvisionPreserveOldBase() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID,
+                                                    downloadError: ComponentDownloader.Failure.invalidCacheEntry)
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let beforeDisk = try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.diskName))
+            let beforeEfi = try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.efiName))
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+            ), retryDelays: [.milliseconds(10)]) { _ in }
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+
+            if case .failed = setup.backgroundPhase {} else {
+                XCTFail("expected failed phase, got \(setup.backgroundPhase)")
+            }
+            XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+            XCTAssertEqual(try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.diskName)), beforeDisk)
+            XCTAssertEqual(try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.efiName)), beforeEfi)
+        }
+
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID, corruptProvision: true)
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let beforeDisk = try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.diskName))
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+            ), retryDelays: [.milliseconds(10)]) { _ in }
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+
+            if case .failed = setup.backgroundPhase {} else {
+                XCTFail("expected failed phase, got \(setup.backgroundPhase)")
+            }
+            XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+            XCTAssertEqual(try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.diskName)), beforeDisk)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)
+                .allSatisfy { !$0.hasPrefix(BaseManifest.stagingPrefix) })
+        }
+    }
+
+    func testBackgroundCancelPreservesOldBase() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendStage: .installingPackages)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let beforeDisk = try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.diskName))
+
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        )) { _ in }
+        setup.startBackgroundIfNeeded()
+        try await waitUntil { await worker.provisionCalls == 1 }
+        XCTAssertEqual(setup.backgroundPhase, .provisioning)
+
+        setup.cancelBackground()
+        await setup.waitUntilStopped()
+
+        XCTAssertEqual(setup.backgroundPhase, .idle)
+        XCTAssertFalse(setup.hasActiveWork)
+        XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+        XCTAssertEqual(try Data(contentsOf: store.paths.baseDir.appendingPathComponent(BaseManifest.diskName)), beforeDisk)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: store.paths.runDir.path)
+            .allSatisfy { !$0.hasPrefix(BaseManifest.stagingPrefix) })
+    }
+
+    func testBackgroundNetworkFailureBacksOffAndRecoversOnNetworkRestored() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, transientDownloadFailures: 2)
+        let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+            manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+        ), retryDelays: [.milliseconds(20), .seconds(60)]) { _ in }
+
+        setup.startBackgroundIfNeeded()
+        try await waitUntil { setup.backgroundPhase == .retryScheduled(attempt: 2) }
+        let attemptsBeforeRecovery = await worker.downloadCalls
+        XCTAssertEqual(attemptsBeforeRecovery, 2)
+        XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+
+        setup.notifyNetworkRestored()
+        try await waitUntil { setup.backgroundPhase == .idle && !setup.hasActiveWork }
+        let totalAttempts = await worker.downloadCalls
+        XCTAssertEqual(totalAttempts, 3)
+        XCTAssertEqual(store.baseInfo?.diskID, newDiskID)
+    }
+
+    func testBackgroundInsufficientDiskSpacePausesWithoutSpinRetrying() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+
+        do {
+            let worker = ControlledBackgroundWorker(
+                newDiskID: newDiskID,
+                downloadError: ComponentDownloader.Failure.insufficientDiskSpace(required: 20_000_000_000, available: 5_000_000_000)
+            )
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker
+            ), retryDelays: [.milliseconds(10)]) { _ in }
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(required: 20_000_000_000, available: 5_000_000_000))
+            try await Task.sleep(for: .milliseconds(50))
+            let attempts = await worker.downloadCalls
+            XCTAssertEqual(attempts, 1, "disk space pause must not spin-retry")
+            XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+        }
+
+        do {
+            let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+            let (store, cache, root) = try makeStoreFixture(oldDiskID: oldDiskID)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let setup = BaseSetup(store: store, claudeCache: cache, inputs: .init(
+                manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker,
+                freeBytes: { _ in 1_000_000_000 }
+            )) { _ in }
+            setup.startBackgroundIfNeeded()
+            await setup.waitUntilStopped()
+
+            XCTAssertEqual(setup.backgroundPhase, .pausedInsufficientDiskSpace(
+                required: manifest.requiredFreeBytes, available: 1_000_000_000
+            ))
+            let provisions = await worker.provisionCalls
+            XCTAssertEqual(provisions, 0)
+            XCTAssertEqual(store.baseInfo?.diskID, oldDiskID)
+        }
+    }
+
+    // MARK: - P2-7: Quit gate blocks late first-window callback and stop() seals admission
+
+    func testStopAllBlocksLateFirstWindowCallbackAndCompletesOnce() async throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID)
+        let (model, rt, root) = try makeModelFixture(oldDiskID: oldDiskID, manifest: manifest, worker: worker)
+        defer { dispose(model, rt, root) }
+
+        var stopCompletions = 0
+        model.stopAll { stopCompletions += 1 }
+        try await waitUntil { stopCompletions == 1 }
+
+        // Simulate late AppDelegate first-window callback arriving after stopAll.
+        model.prepareRuntimeOnFirstWindow()
+        model.baseSetup.startBackgroundIfNeeded()
+        model.baseSetup.notifyNetworkRestored()
+        try await Task.sleep(for: .milliseconds(40))
+
+        let downloads = await worker.downloadCalls
+        XCTAssertEqual(downloads, 0, "stopAll + stop() must seal automatic background admission")
+        XCTAssertFalse(model.baseSetup.hasActiveWork)
+        XCTAssertEqual(stopCompletions, 1)
+    }
+
+    // MARK: - P2-5: First clone tolerates concurrent base swap while still rejecting corruption
+
+    func testFirstCloneRetriesOnceWhenBaseSwapsMidVerificationForCreateAndReset() throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let newDiskID = String(repeating: "2", count: 64)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-swap-clone-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+
+        let seedStore = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try seedStore.prepareDirectories()
+        try commitFixtureBase(in: seedStore, diskID: oldDiskID, payload: "old-gen-base")
+        let resetID = try XCTUnwrap(AccountID("to-reset"))
+        _ = try seedStore.create(id: resetID, displayName: "待重置", tier: .standard,
+                                 network: .offline, node: nil, secret: nil, probe: nil)
+
+        // Case 1: Fresh store (verifiedLocalBase == nil) runs create; commitBaseStaging swaps mid-verify.
+        let storeForCreate = AccountStore(paths: paths, secrets: MemorySecretStore())
+        var swappedForCreate = false
+        storeForCreate.diskCheckpoint = { [self] point in
+            guard point == "base.beforeVerify", !swappedForCreate else { return }
+            swappedForCreate = true
+            try? commitFixtureBase(in: storeForCreate, diskID: newDiskID, payload: "new-gen-base-1")
+        }
+        let createdID = try XCTUnwrap(AccountID("created-during-swap"))
+        let created = try storeForCreate.create(id: createdID, displayName: "换代中新建", tier: .standard,
+                                                network: .offline, node: nil, secret: nil, probe: nil)
+        XCTAssertTrue(swappedForCreate)
+        XCTAssertEqual(created.baseDiskID, newDiskID)
+
+        // Case 2: Fresh store (verifiedLocalBase == nil) runs reset; commitBaseStaging swaps mid-verify.
+        let thirdDiskID = String(repeating: "3", count: 64)
+        let storeForReset = AccountStore(paths: paths, secrets: MemorySecretStore())
+        var swappedForReset = false
+        storeForReset.diskCheckpoint = { [self] point in
+            guard point == "base.beforeVerify", !swappedForReset else { return }
+            swappedForReset = true
+            try? commitFixtureBase(in: storeForReset, diskID: thirdDiskID, payload: "new-gen-base-2")
+        }
+        let resetConfig = try storeForReset.reset(resetID)
+        XCTAssertTrue(swappedForReset)
+        XCTAssertEqual(resetConfig.baseDiskID, thirdDiskID)
+    }
+
+    func testFirstCloneStillRejectsCorruptedUnchangedBase() throws {
+        let oldDiskID = String(repeating: "1", count: 64)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-corrupt-clone-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = CCHPaths(root: root)
+
+        let seedStore = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try seedStore.prepareDirectories()
+        try commitFixtureBase(in: seedStore, diskID: oldDiskID, payload: "valid-base-bytes")
+
+        // Corrupt base disk on disk without swapping manifest.
+        try Data("CORRUPT-base-byt".utf8).write(to: paths.baseDir.appendingPathComponent(BaseManifest.diskName))
+
+        let freshStore = AccountStore(paths: paths, secrets: MemorySecretStore())
+        let id = try XCTUnwrap(AccountID("should-fail"))
+        XCTAssertThrowsError(try freshStore.create(id: id, displayName: "损坏拒绝", tier: .standard,
+                                                   network: .offline, node: nil, secret: nil, probe: nil)) { error in
+            if case ProvisioningError.invalidComponents = error {} else {
+                XCTFail("expected invalidComponents, got \(error)")
+            }
+        }
+    }
+
+    func testFirstTimeSetupStillAutoStartsAndBlocksUntilBaseReady() async throws {
+        let newDiskID = String(repeating: "3", count: 64)
+        let manifest = try makeManifest(diskID: newDiskID)
+        let worker = ControlledBackgroundWorker(newDiskID: newDiskID, suspendDownload: true)
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-bg-fresh-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let model = try AppModel(
+            paths: paths, secrets: MemorySecretStore(),
+            baseSetupInputs: .init(manifest: manifest, indexSize: 1, downloader: worker, provisioner: worker, guestBin: worker)
+        )
+        defer {
+            model.baseSetup.stop()
+            model.shutdownControl()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        XCTAssertTrue(model.baseNeedsSetup)
+        XCTAssertTrue(model.showsSetupPage)
+        XCTAssertFalse(model.canCreateAccount)
+
+        model.prepareRuntimeOnFirstWindow()
+        XCTAssertTrue(model.baseSetup.isWorking)
+        XCTAssertTrue(model.baseBlocksAccountActions)
+        XCTAssertFalse(model.canCreateAccount)
+
+        model.baseSetup.stop()
+        await model.baseSetup.waitUntilStopped()
+    }
+
+    // MARK: - Fixtures
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func makeManifest(diskID: String, version: String? = nil, supersedes: [String]? = nil) throws -> RuntimeManifest {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/runtime-manifest.json")
+        var data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        data["disk_id"] = diskID
+        if let version { data["manifest_version"] = version }
+        if let supersedes { data["supersedes_disk_ids"] = supersedes }
+        else { data.removeValue(forKey: "supersedes_disk_ids") }
+        return try JSONDecoder().decode(RuntimeManifest.self, from: JSONSerialization.data(withJSONObject: data))
+    }
+
+    private func commitFixtureBase(in store: AccountStore, diskID: String, version: String = "0.1.27",
+                                   payload: String = "old-base-disk") throws {
+        let staging = store.paths.baseStagingDir(UUID())
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let bytes = Data(payload.utf8)
+        let hash = sha256Hex(bytes)
+        try bytes.write(to: staging.appendingPathComponent(BaseManifest.diskName))
+        try bytes.write(to: staging.appendingPathComponent(BaseManifest.efiName))
+        try BaseManifest(version: version, diskID: diskID, diskSHA256: hash,
+                         diskSize: UInt64(bytes.count), efiSHA256: hash).encoded()
+            .write(to: staging.appendingPathComponent(BaseManifest.manifestName))
+        try store.commitBaseStaging(staging, expectedDiskID: diskID, isCancelled: { false })
+    }
+
+    private func installFixtureClaude(in paths: CCHPaths) throws {
+        let version = "2.1.334"
+        let versionDir = paths.claudeVersionsDir.appendingPathComponent(version, isDirectory: true)
+        try FileManager.default.createDirectory(at: versionDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let bin = versionDir.appendingPathComponent("claude")
+        try Data("#!/bin/sh\n".utf8).write(to: bin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.path)
+        try Data("\(version)\n".utf8).write(to: paths.claudeCurrentFile)
+    }
+
+    private func makeStoreFixture(oldDiskID: String, oldVersion: String = "0.1.27") throws -> (AccountStore, ClaudeCache, URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-bg-store-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        try commitFixtureBase(in: store, diskID: oldDiskID, version: oldVersion)
+        try installFixtureClaude(in: paths)
+        return (store, ClaudeCache(paths: paths), root)
+    }
+
+    private func makeModelFixture(oldDiskID: String, manifest: RuntimeManifest,
+                                  worker: ControlledBackgroundWorker,
+                                  prewritePaused: Bool = false,
+                                  prewritePartial: Bool = false) throws -> (AppModel, AccountRuntime, URL) {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("base-bg-model-\(UUID().uuidString.prefix(8))")
+        let paths = CCHPaths(root: root)
+        let store = AccountStore(paths: paths, secrets: MemorySecretStore())
+        try store.prepareDirectories()
+        try commitFixtureBase(in: store, diskID: oldDiskID)
+        try installFixtureClaude(in: paths)
+        if prewritePaused {
+            try FileOps.writeAtomically(Data("paused\n".utf8),
+                                        to: paths.runDir.appendingPathComponent("base-paused"), mode: 0o600)
+        }
+        if prewritePartial {
+            try FileManager.default.createDirectory(at: paths.downloadsPartDir, withIntermediateDirectories: true)
+            let part = paths.downloadsPartDir.appendingPathComponent(String(repeating: "a", count: 64) + ".part")
+            try Data("partial-bytes".utf8).write(to: part)
+        }
+        let id = try XCTUnwrap(AccountID("existing"))
+        _ = try store.create(id: id, displayName: "已有账号", tier: .standard,
+                             network: .offline, node: nil, secret: nil, probe: nil)
+        let inputs = BaseSetup.Inputs(manifest: manifest, indexSize: 1,
+                                      downloader: worker, provisioner: worker, guestBin: worker)
+        let model = try AppModel(paths: paths, secrets: MemorySecretStore(), baseSetupInputs: inputs)
+        let rt = try XCTUnwrap(model.runtime(id))
+        return (model, rt, root)
+    }
+
+    private func boot(_ rt: AccountRuntime) {
+        let vm = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        rt.didStartMachine(for: vm, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.confirmGuestStartup(for: vm, desktopReady: true)
+    }
+
+    private func dispose(_ model: AppModel, _ rt: AccountRuntime, _ root: URL) {
+        model.baseSetup.stop()
+        model.cancelClaudeCode()
+        model.shutdownControl()
+        rt.teardown(error: nil)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func waitUntil(timeout: Duration = .seconds(3), _ condition: @escaping @MainActor () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !(await condition()) {
+            if ContinuousClock.now >= deadline {
+                XCTFail("timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+private actor ControlledBackgroundWorker: ComponentDownloaderProtocol, LocalProvisionerProtocol, GuestBinProviding {
+    let newDiskID: String
+    let suspendDownload: Bool
+    var suspendStage: ProvisioningStage?
+    let delayCancelRelease: Bool
+    let downloadError: Error?
+    let corruptProvision: Bool
+    var transientDownloadFailures: Int
+
+    var downloadCalls = 0
+    var provisionCalls = 0
+    var collectCalls = 0
+    var provisionCancelled = false
+    var cancelReleased = false
+    private var provisionContinuation: CheckedContinuation<Void, Error>?
+    private var provisionReleased = false
+    private var cancelReleaseContinuation: CheckedContinuation<Void, Never>?
+
+    init(newDiskID: String, suspendDownload: Bool = false, suspendStage: ProvisioningStage? = nil,
+         delayCancelRelease: Bool = false, downloadError: Error? = nil,
+         corruptProvision: Bool = false, transientDownloadFailures: Int = 0) {
+        self.newDiskID = newDiskID
+        self.suspendDownload = suspendDownload
+        self.suspendStage = suspendStage
+        self.delayCancelRelease = delayCancelRelease
+        self.downloadError = downloadError
+        self.corruptProvision = corruptProvision
+        self.transientDownloadFailures = transientDownloadFailures
+    }
+
+    func releaseProvision() {
+        provisionReleased = true
+        provisionContinuation?.resume()
+        provisionContinuation = nil
+    }
+
+    func releaseCancel() {
+        cancelReleased = true
+        cancelReleaseContinuation?.resume()
+        cancelReleaseContinuation = nil
+    }
+
+    func clearSuspension() {
+        suspendStage = nil
+        provisionReleased = true
+        provisionCancelled = false
+    }
+
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
+        guard allowDownload else { return false }
+        downloadCalls += 1
+        if suspendDownload { try await Task.sleep(for: .seconds(30)) }
+        return true
+    }
+
+    func prepareSystemComponents(_ manifest: RuntimeManifest,
+        progress: @escaping @Sendable (ComponentDownloadProgress) -> Void) async throws -> PreparedSystemComponents {
+        downloadCalls += 1
+        if suspendDownload {
+            try await Task.sleep(for: .seconds(30))
+        }
+        if transientDownloadFailures > 0 {
+            transientDownloadFailures -= 1
+            throw ComponentDownloader.Failure.sourcesExhausted([.init(host: "deb.debian.org", statusOrReason: "离线",
+                                                                      category: .transientNetwork)])
+        }
+        if let downloadError { throw downloadError }
+        let placeholder = URL(fileURLWithPath: "/tmp")
+        return .init(debianImage: placeholder, packagesIndex: placeholder, debPackages: [:])
+    }
+
+    func prepareClaudeCode(_ manifest: RuntimeManifest,
+        progress: @escaping @Sendable (ComponentDownloadProgress) -> Void) async throws -> PreparedClaudeComponent {
+        if suspendDownload {
+            try await Task.sleep(for: .seconds(30))
+        }
+        return .raw(URL(fileURLWithPath: "/tmp/unused"))
+    }
+
+    func prepareGuestBin() async throws -> URL {
+        URL(fileURLWithPath: "/tmp")
+    }
+
+    func provision(_ components: PreparedSystemComponents, stagingDir: URL, guestBinDir: URL,
+        progress: @escaping @Sendable (ProvisioningProgress) -> Void) async throws -> ProvisioningResult {
+        provisionCalls += 1
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        if let stage = suspendStage, !provisionReleased {
+            progress(.init(stage: stage, fractionCompleted: stage == .verifying ? 0.92 : 0.5))
+            do {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                        if provisionReleased {
+                            c.resume()
+                        } else if Task.isCancelled {
+                            c.resume(throwing: CancellationError())
+                        } else {
+                            provisionContinuation = c
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.cancelProvisionWaiter() }
+                }
+            } catch is CancellationError {
+                provisionCancelled = true
+                if delayCancelRelease && !cancelReleased {
+                    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                        if cancelReleased { c.resume() } else { cancelReleaseContinuation = c }
+                    }
+                }
+                throw CancellationError()
+            }
+        }
+        if corruptProvision {
+            return .init(sawCompletionMarker: false, scriptExitCode: 1, didShutDownCleanly: true)
+        }
+        let media = Data("new-base-disk-\(newDiskID)".utf8)
+        let hash = SHA256.hash(data: media).map { String(format: "%02x", $0) }.joined()
+        for name in [BaseManifest.diskName, BaseManifest.efiName] {
+            try media.write(to: stagingDir.appendingPathComponent(name))
+        }
+        try BaseManifest(version: "13.20261211.1", diskID: newDiskID, diskSHA256: hash,
+                         diskSize: UInt64(media.count), efiSHA256: hash).encoded()
+            .write(to: stagingDir.appendingPathComponent(BaseManifest.manifestName))
+        return .init(sawCompletionMarker: true, scriptExitCode: 0, didShutDownCleanly: true)
+    }
+
+    private func cancelProvisionWaiter() {
+        provisionContinuation?.resume(throwing: CancellationError())
+        provisionContinuation = nil
+    }
+
+    func garbageCollect(retaining manifest: RuntimeManifest) async throws {
+        collectCalls += 1
+    }
+}
+
+/// Minimal local HTTP origin serving a fixed body on 127.0.0.1 for real ComponentDownloader checksum tests.
+private final class BadChecksumHTTPOrigin: @unchecked Sendable {
+    let body: Data
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "cch.bad-checksum-origin")
+    private let lock = NSLock()
+    private var _paths: [String] = []
+    private var connections: [NWConnection] = []
+    private(set) var port: UInt16 = 0
+
+    var paths: [String] { lock.lock(); defer { lock.unlock() }; return _paths }
+    var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
+
+    init(body: Data) throws {
+        self.body = body
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+            if case .failed = state { ready.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        listener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 10)
+        port = listener.port?.rawValue ?? 0
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.lock(); let open = connections; connections = []; lock.unlock()
+        open.forEach { $0.cancel() }
+    }
+
+    private func accept(_ c: NWConnection) {
+        lock.lock(); connections.append(c); lock.unlock()
+        c.start(queue: queue)
+        readRequest(c, Data())
+    }
+
+    private func readRequest(_ c: NWConnection, _ buf: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, done, error in
+            guard let self else { return }
+            var acc = buf
+            if let data { acc.append(data) }
+            if let end = acc.range(of: Data("\r\n\r\n".utf8)) {
+                let header = String(decoding: acc[..<end.lowerBound], as: UTF8.self)
+                let path = header.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+                self.lock.lock(); self._paths.append(path); self.lock.unlock()
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: \(self.body.count)\r\nConnection: close\r\n\r\n"
+                var response = Data(head.utf8)
+                response.append(self.body)
+                c.send(content: response, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    c.cancel()
+                })
+            } else if !done, error == nil {
+                self.readRequest(c, acc)
+            }
+        }
+    }
+}

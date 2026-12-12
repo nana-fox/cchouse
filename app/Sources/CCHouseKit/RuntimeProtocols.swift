@@ -38,6 +38,9 @@ protocol ComponentDownloaderProtocol: Sendable {
         progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
     ) async throws -> PreparedSystemComponents
 
+    /// Cache-only when paused. Return false if the verified delta is incomplete.
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool
+
     /// May run concurrently with system preparation and provisioning; returns a verified artifact.
     /// The same partial-download size threshold applies.
     func prepareClaudeCode(
@@ -54,6 +57,8 @@ enum ProvisioningStage: Equatable, Sendable {
     case creatingSeed
     case installingPackages
     case shuttingDown
+    /// Provisioning VM has stopped and released; only hashing and staging remain.
+    case verifying
 }
 
 struct ProvisioningProgress: Equatable, Sendable {

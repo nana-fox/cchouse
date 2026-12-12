@@ -121,6 +121,11 @@ private actor RuntimeWorker: ComponentDownloaderProtocol, LocalProvisionerProtoc
         self.suspended = suspended
     }
 
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
+        XCTFail("No account upgrade expected during initial setup")
+        return false
+    }
+
     func prepareSystemComponents(_ manifest: RuntimeManifest,
         progress: @escaping @Sendable (ComponentDownloadProgress) -> Void) async throws -> PreparedSystemComponents {
         events.append("system")

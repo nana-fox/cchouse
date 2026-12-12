@@ -6,8 +6,31 @@ import os
 
 struct ComponentDownloader: ComponentDownloaderProtocol {
     struct SourceFailure: Equatable, Sendable {
+        enum Category: Equatable, Sendable {
+            case transientNetwork
+            case checksumMismatch
+            case permanentHTTP
+            case protocolOrSecurity
+        }
+
         let host: String
         let statusOrReason: String
+        let category: Category
+
+        init(host: String, statusOrReason: String, category: Category? = nil) {
+            self.host = host
+            self.statusOrReason = statusOrReason
+            self.category = category ?? Self.inferCategory(from: statusOrReason)
+        }
+
+        private static func inferCategory(from reason: String) -> Category {
+            if reason == "SHA-256 校验失败" || reason == "文件大小不符" { return .checksumMismatch }
+            if reason == "重定向未通过安全检查" || reason == "响应无效" || reason == "Content-Range 无效" { return .protocolOrSecurity }
+            if reason.hasPrefix("HTTP "), let code = Int(reason.dropFirst(5)) {
+                return (code == 408 || code == 429 || (500...599).contains(code)) ? .transientNetwork : .permanentHTTP
+            }
+            return .transientNetwork
+        }
     }
 
     enum Failure: LocalizedError, Equatable {
@@ -16,6 +39,13 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         case invalidCacheEntry
         case invalidPackagesIndex
         case sourcesExhausted([SourceFailure])
+
+        /// True only when at least one source failed due to a transient transport or server issue
+        /// (never when every mirror returned bad checksums, permanent HTTP errors, or invalid redirects).
+        var isTransientNetworkFailure: Bool {
+            guard case .sourcesExhausted(let failures) = self, !failures.isEmpty else { return false }
+            return failures.contains { $0.category == .transientNetwork }
+        }
 
         var errorDescription: String? {
             switch self {
@@ -114,12 +144,35 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                       sources: Source.mirrors(mirrors.debianCloud, path: image.relativePath)),
             Component(artifact: Artifact(hash: manifest.packagesIndex.sha256, size: indexSize),
                       sources: [], bundledFile: index),
-        ] + manifest.debPackages.map { package in
+        ] + debComponents(manifest.debPackages, manifest: manifest)
+        let prepared = try await prepareComponents(components, progress: progress)
+        let packages = Dictionary(uniqueKeysWithValues: zip(manifest.debPackages.map(\.filename), prepared.dropFirst(2)))
+        return PreparedSystemComponents(debianImage: prepared[0], packagesIndex: prepared[1], debPackages: packages)
+    }
+
+    /// Account maintenance needs neither the base image nor its full staging space.
+    func prepareUpgradePackages(_ upgrade: AccountUpgrade, allowDownload: Bool) async throws -> Bool {
+        try upgrade.manifest.validate()
+        guard upgrade.supported else { throw ProvisioningError.invalidComponents }
+        let components = debComponents(upgrade.packages, manifest: upgrade.manifest)
+        let files = try await prepareComponents(components, allowDownload: allowDownload) { _ in }
+        return files.count == components.count
+    }
+
+    private func debComponents(_ packages: [DebPackage], manifest: RuntimeManifest) -> [Component] {
+        let mirrors = manifest.mirrors
+        return packages.map { package in
             let ordered = package.archive == .debianMain ? mirrors.debianMain : mirrors.debianSecurity
             return Component(artifact: Artifact(hash: package.sha256, size: package.sizeBytes),
                              sources: Source.mirrors(ordered, path: package.poolPath)
                                  + [.snapshot(mirrors.snapshot, package: package)])
         }
+    }
+
+    private func prepareComponents(
+        _ components: [Component], allowDownload: Bool = true,
+        progress: @escaping @Sendable (ComponentDownloadProgress) -> Void
+    ) async throws -> [URL] {
         let sizes = components.map(\.artifact.size)
         let total = try sizes.reduce(UInt64(0)) { sum, size in
             let (next, overflow) = sum.addingReportingOverflow(size)
@@ -132,12 +185,13 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
             for (index, component) in components.enumerated() {
                 files[index] = try await cached(component.artifact)
             }
+            if !allowDownload, files.contains(nil) { return [] }
             let tracker = PreparationProgress(total: total, budgets: sizes,
                                               cached: files.map { $0 != nil },
                                               pendingResume: components.enumerated().map { index, component in
                                                   files[index] == nil && hasPartial(component.artifact)
                                               }, callback: progress)
-            let prepared = try await tracker.run { [files] in
+            return try await tracker.run { [files] in
                 try await withThrowingTaskGroup(of: (Int, URL).self, returning: [URL].self) { group in
                     var results = files
                     for (index, component) in components.enumerated() where files[index] == nil {
@@ -147,8 +201,6 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
                     return results.compactMap { $0 }
                 }
             }
-            let packages = Dictionary(uniqueKeysWithValues: zip(manifest.debPackages.map(\.filename), prepared.dropFirst(2)))
-            return PreparedSystemComponents(debianImage: prepared[0], packagesIndex: prepared[1], debPackages: packages)
         }
     }
 
@@ -199,6 +251,10 @@ struct ComponentDownloader: ComponentDownloaderProtocol {
         let retained = [manifest.debianImage.sha256, manifest.packagesIndex.sha256,
                         manifest.claudeCode.zstSHA256, manifest.claudeCode.rawSHA256] + manifest.debPackages.map(\.sha256)
         try await Self.coordination.collect(in: paths, retaining: Set(retained))
+    }
+
+    static func availableBytes(at root: URL) throws -> UInt64 {
+        try ComponentFiles.availableBytes(at: root)
     }
 
     static func hasPartials(in paths: CCHPaths) -> Bool {
@@ -799,16 +855,32 @@ private final class ComponentTransfer: NSObject, URLSessionDataDelegate, @unchec
 
         func diagnostic(for source: URL) -> ComponentDownloader.SourceFailure {
             let reason: String
+            let category: ComponentDownloader.SourceFailure.Category
             switch self {
-            case .http(let status, _): reason = "HTTP \(status)"
-            case .redirect: reason = "重定向未通过安全检查"
-            case .response: reason = "响应无效"
-            case .range: reason = "Content-Range 无效"
-            case .length: reason = "文件大小不符"
-            case .checksum: reason = "SHA-256 校验失败"
-            case .transport(let code): reason = "下载中断（\(code)）"
+            case .http(let status, _):
+                reason = "HTTP \(status)"
+                category = (status == 408 || status == 429 || (500...599).contains(status))
+                    ? .transientNetwork : .permanentHTTP
+            case .redirect:
+                reason = "重定向未通过安全检查"
+                category = .protocolOrSecurity
+            case .response:
+                reason = "响应无效"
+                category = .protocolOrSecurity
+            case .range:
+                reason = "Content-Range 无效"
+                category = .protocolOrSecurity
+            case .length:
+                reason = "文件大小不符"
+                category = .checksumMismatch
+            case .checksum:
+                reason = "SHA-256 校验失败"
+                category = .checksumMismatch
+            case .transport(let code):
+                reason = "下载中断（\(code)）"
+                category = .transientNetwork
             }
-            return .init(host: source.host?.lowercased() ?? "未知主机", statusOrReason: reason)
+            return .init(host: source.host?.lowercased() ?? "未知主机", statusOrReason: reason, category: category)
         }
     }
 
