@@ -516,7 +516,7 @@ struct FoldersCard: View {
         Card(label: "项目文件夹") {
             HStack(spacing: 14) {
                 Toggle(isOn: Binding(get: { rt.config.samePath }, set: { model.setSamePath($0, for: rt) })) {
-                    Text("在账号内保持相同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                    Text("保持相同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 .toggleStyle(.checkbox).controlSize(.small)
                 .gated(.samePath, by: rt.overview, help: "在账号内使用与 Mac 相同的绝对路径（支持 Git worktree）")
@@ -528,7 +528,7 @@ struct FoldersCard: View {
             if rt.config.sharedFolders.isEmpty {
                 let text = rt.restoredFolderNames.isEmpty
                     ? "暂无文件夹"
-                    : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))，可按需重新添加）"
+                    : "暂无文件夹（原备份含：\(rt.restoredFolderNames.joined(separator: "、"))）"
                 Text(text)
                     .font(.cc(.footnote))
                     .foregroundStyle(Palette.ink3)

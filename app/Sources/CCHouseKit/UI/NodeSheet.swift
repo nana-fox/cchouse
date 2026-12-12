@@ -505,7 +505,7 @@ struct NodeSheetPage {
                 if case .convert(let conversion) = wizard.frontClassification {
                     ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
                 }
-                Text("连接顺序：本机 → 中转网络 → 出口网络（最终 IP）")
+                Text("本机 → 中转 → 出口（最终 IP）")
                     .font(.cc(.footnote))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)

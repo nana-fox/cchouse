@@ -10,15 +10,15 @@
 | new | fixed_node | — | checking | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | 取消 | — | — |
 | new | fixed_node | — | failed | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | — | — |
 | new | fixed_node | — | passed | 0 | 0 | 新建账号 | 0 | — | — | — | 2499 | — | — | — | 创建 | 返回 | — | — |
-| new | fixed_node | — | passed | 0 | 0 | 新建账号 | 0 | — | — | — | 2500 | 延迟较高（2500ms），使用中可能容易断线；如经中转连接，建议换用更近的中转网络。 | — | — | 创建 | 返回 | — | — |
+| new | fixed_node | — | passed | 0 | 0 | 新建账号 | 0 | — | — | — | 2500 | 延迟较高（2500ms），使用中可能容易断线。 | — | — | 创建 | 返回 | — | — |
 | new | fixed_node | — | passed | 0 | 0 | 新建账号 | 0 | — | — | 与「已有账号」IP 相同 | — | — | — | — | 创建 | 返回 | — | — |
 | new | fixed_node | — | building | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | — | — |
 | new | fixed_node | — | ready | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | 登录 Claude | 添加文件夹… |
-| new | host_direct | — | edit | 0 | 0 | 新建账号 | 1 | 直接用这台 Mac 的网络，多个账号共用同一 IP。 | — | — | — | — | — | — | — | — | — | — |
+| new | host_direct | — | edit | 0 | 0 | 新建账号 | 1 | 直接用这台 Mac 的网络，多账号共用同一 IP。 | — | — | — | — | — | — | — | — | — | — |
 | new | host_direct | — | failed | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | — | — |
 | new | host_direct | — | building | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | — | — |
 | new | host_direct | — | ready | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | 登录 Claude | 添加文件夹… |
-| new | offline | — | edit | 0 | 0 | 新建账号 | 1 | 不联网，之后可随时绑定独立网络。 | — | — | — | — | — | — | — | — | — | — |
+| new | offline | — | edit | 0 | 0 | 新建账号 | 1 | 不联网，稍后可随时绑定网络。 | — | — | — | — | — | — | — | — | — | — |
 | new | offline | — | failed | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | — | — |
 | new | offline | — | building | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | — | — |
 | new | offline | — | ready | 0 | 0 | 新建账号 | 0 | — | — | — | — | — | — | — | — | — | 完成 | 添加文件夹… |
@@ -34,21 +34,21 @@
 | upgrade | fixed_node | host_direct | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | 与「已有账号」IP 相同 | — | — | — | 仍然检测 | — | — | — | — |
 | upgrade | fixed_node | host_direct | checking | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | 取消 | — | — |
 | upgrade | fixed_node | host_direct | failed | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | — | — | — |
-| upgrade | fixed_node | host_direct | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。 | — | — | — | — | — | 绑定 | 返回 | — | — |
-| upgrade | fixed_node | host_direct | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 绑定 | 返回 | — | — |
-| upgrade | fixed_node | host_direct | passed | 1 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。 | — | — | — | — | — | 重启并绑定 | 返回 | — | — |
-| upgrade | fixed_node | host_direct | passed | 1 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 重启并绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回本机网络。 | — | — | — | — | — | 绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 1 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回本机网络。 | — | — | — | — | — | 重启并绑定 | 返回 | — | — |
+| upgrade | fixed_node | host_direct | passed | 1 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 重启并绑定 | 返回 | — | — |
 | configure | fixed_node | offline | edit | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | 了解独立网络 | 检测 | — | — | — | — |
 | configure | fixed_node | offline | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | — | — | — | — | 检测 | — | — | — | — |
 | configure | fixed_node | offline | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | 与「已有账号」IP 相同 | — | — | — | 仍然检测 | — | — | — | — |
 | configure | fixed_node | offline | checking | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | 取消 | — | — |
 | configure | fixed_node | offline | failed | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | — | — | — |
-| configure | fixed_node | offline | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。 | — | — | — | — | — | 绑定 | 返回 | — | — |
-| configure | fixed_node | offline | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 绑定 | 返回 | — | — |
+| configure | fixed_node | offline | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回离线或本机网络。 | — | — | — | — | — | 绑定 | 返回 | — | — |
+| configure | fixed_node | offline | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回离线或本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 绑定 | 返回 | — | — |
 | pending-fixed-node | fixed_node | fixed_node | edit | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | 了解独立网络 | 检测 | — | — | — | — |
 | pending-fixed-node | fixed_node | fixed_node | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | — | — | — | — | 检测 | — | — | — | — |
 | pending-fixed-node | fixed_node | fixed_node | edit | 0 | 1 | 绑定独立网络 | 0 | — | — | 与「已有账号」IP 相同 | — | — | — | 仍然检测 | — | — | — | — |
 | pending-fixed-node | fixed_node | fixed_node | checking | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | 取消 | — | — |
 | pending-fixed-node | fixed_node | fixed_node | failed | 0 | 0 | 绑定独立网络 | 0 | — | — | — | — | — | — | — | — | — | — | — |
-| pending-fixed-node | fixed_node | fixed_node | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。 | — | — | — | — | — | 绑定 | 返回 | — | — |
-| pending-fixed-node | fixed_node | fixed_node | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 绑定 | 返回 | — | — |
+| pending-fixed-node | fixed_node | fixed_node | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回离线或本机网络。 | — | — | — | — | — | 绑定 | 返回 | — | — |
+| pending-fixed-node | fixed_node | fixed_node | passed | 0 | 0 | 绑定独立网络 | 0 | — | 绑定后无法改回离线或本机网络。 | 与「已有账号」IP 相同 | — | — | — | — | 绑定 | 返回 | — | — |

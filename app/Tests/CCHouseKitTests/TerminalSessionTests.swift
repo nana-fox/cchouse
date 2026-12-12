@@ -667,7 +667,7 @@ final class TerminalSessionTests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("已取消登录。如需重试，请按 Ctrl+C 后重新输入 claude。", model: model,
+        try assertLoginToast("已取消登录，按 Ctrl+C 后输入 claude 可重试", model: model,
                              matrixRow: "取消授权，当前账号的主会话仍打开")
         try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
 
