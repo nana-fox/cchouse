@@ -12,41 +12,79 @@ struct ExtensionsCard: View {
     var preview: Preview?
     var application: (name: String, spec: DesktopAppRowSpec)?
     @State private var wrap = false
-    @State private var reads = ActivationReads()
+    @StateObject private var reads = ActivationReads()
     private var activation: HostActivationSnapshot? { reads.snapshot(for: rt.id) }
 
-    /// A refresh invalidates outstanding reads, not the last result for this account.
-    struct ActivationReads {
+    /// Keep the last result through a refresh, but never across an account change.
+    @MainActor
+    final class ActivationReads: ObservableObject {
         private(set) var revision = 0
-        private(set) var watchedReference: PluginHostActivation.Reference?
+        private var watchedReference: PluginHostActivation.Reference?
         private var account: AccountID?
-        private var result: HostActivationSnapshot?
+        @Published private var result: HostActivationSnapshot?
+        private weak var observation: Observation?
 
         func snapshot(for id: AccountID) -> HostActivationSnapshot? {
             account == id ? result : nil
         }
 
-        mutating func select(_ id: AccountID?) {
+        func select(_ id: AccountID?) {
             guard account != id else { return }
             account = id
+            watchedReference = nil
             result = nil
-            refresh()
+            revision &+= 1
         }
 
-        mutating func refresh() { revision &+= 1 }
+        func refresh() {
+            revision &+= 1
+            observation?.request()
+        }
 
-        mutating func accept(_ snapshot: HostActivationSnapshot, for id: AccountID, revision: Int) {
+        func accept(_ snapshot: HostActivationSnapshot, for id: AccountID, revision: Int) {
             guard revision == self.revision, account == id else { return }
-            result = snapshot
+            if result != snapshot { result = snapshot }
             // A transient lock failure must not tear down and re-register the watches.
             if snapshot.ownership != .unknown { watchedReference = snapshot.reference }
         }
-    }
 
-    private struct Observation: Equatable {
-        let account: AccountID
-        let content: ExtensionsCardSpec.Content
-        let reference: PluginHostActivation.Reference?
+        func observe(_ id: AccountID, in paths: CCHPaths, activation: PluginHostActivation,
+                     read: () async -> HostActivationSnapshot) async {
+            guard !Task.isCancelled else { return }
+            select(id)
+            let current = Observation()
+            observation = current
+            defer { current.stop() }
+            func bindWatches() {
+                current.update(in: paths, activation: activation, reference: watchedReference) { [weak self, weak current] in
+                    guard let self, let current, self.observation === current else { return }
+                    self.refresh()
+                }
+            }
+            bindWatches()
+            current.request()
+            for await _ in current.changes {
+                // Bound the burst from its first signal. Only the wakeup can be coalesced:
+                // an explicit refresh or a target edit always invalidates an outstanding read.
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+                guard !Task.isCancelled, observation === current, account == id else { return }
+                bindWatches()
+                current.beginRead()
+                let version = revision
+                let snapshot: HostActivationSnapshot
+                do { snapshot = try await ExtensionsCard.readActivation(read) } catch { return }
+                guard !Task.isCancelled, observation === current else { return }
+                // A newly created file has no previous inode to deliver a direct event.
+                // Reconcile before publishing, even if the directory signal is still queued.
+                bindWatches()
+                let previous = watchedReference
+                accept(snapshot, for: id, revision: version)
+                if watchedReference != previous {
+                    bindWatches()
+                    current.request()
+                }
+            }
+        }
     }
 
     enum Preview {
@@ -60,6 +98,7 @@ struct ExtensionsCard: View {
     }
 
     var body: some View {
+        let account = preview == nil && content == .rows ? rt.id : nil
         Card(label: ExtensionsCardSpec.title) {
             EmptyView()
         } content: {
@@ -73,7 +112,7 @@ struct ExtensionsCard: View {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 0.5) }
                         ExtensionRow(rt: rt, id: row.id, name: row.name, entry: row.entry, spec: row.spec, wrap: wrap,
-                                     activation: activation ?? .unknown, refresh: refresh)
+                                     activation: activation ?? .unknown, refresh: reads.refresh)
                     }
                 case .hidden:
                     EmptyView()
@@ -87,34 +126,18 @@ struct ExtensionsCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: Bool.self) { $0.size.width < ExtensionsCardSpec.wrapWidth } action: { wrap = $0 }
         }
-        .task(id: Observation(account: rt.id, content: content, reference: reads.watchedReference)) {
-            guard preview == nil, !Task.isCancelled else { return }
-            reads.select(content == .rows ? rt.id : nil)
-            guard content == .rows else { return }
-            await Self.observeActivation(in: model.store.paths, activation: model.store.hostActivation,
-                                         reference: reads.watchedReference, refresh: refresh)
+        .task(id: account) {
+            guard !Task.isCancelled else { return }
+            guard let account else { reads.select(nil); return }
+            let host = model.store.hostActivation
+            let paths = model.store.paths
+            await reads.observe(account, in: paths, activation: host) {
+                await Task.detached(priority: .utility) {
+                    HostPluginActivation.snapshot(host, in: paths)
+                }.value
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
-        .task(id: reads.revision) {
-            guard preview == nil, content == .rows else { return }
-            let version = reads.revision
-            let store = model.store
-            // Collapse editor bursts. A cancelled detached read can finish after a newer write.
-            do {
-                try await Task.sleep(for: .milliseconds(90))
-                let result = try await Self.readActivation {
-                    await Task.detached(priority: .utility) { [host = store.hostActivation, paths = store.paths] in
-                        HostPluginActivation.snapshot(host, in: paths)
-                    }.value
-                }
-                guard !Task.isCancelled else { return }
-                reads.accept(result, for: rt.id, revision: version)
-            } catch { return }
-        }
-    }
-
-    private func refresh() {
-        reads.refresh()
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reads.refresh() }
     }
 
     /// Unlocking an unchanged file produces no vnode event. Retry once, then offer manual retry.
@@ -144,35 +167,46 @@ struct ExtensionsCard: View {
         }
     }
 
-    /// Watch the inode for in-place edits and its ancestors for replacement or recreation.
-    /// Registration also triggers a read, closing the gap between opening and arming a new source.
-    static func observeActivation(in paths: CCHPaths, activation: PluginHostActivation,
-                                  reference: PluginHostActivation.Reference? = nil, refresh: () -> Void) async {
-        var files = [paths.pluginHostActivationFile]
-        if let settings = activation.watchedSettingsFile { files.append(settings) }
-        if let reference, let secret = paths.pluginSecret(reference.account, pluginID: reference.pluginID) {
-            files += [secret, paths.accountPluginsFile(reference.account)]
-        }
-        var targets = Set([paths.root])
-        for file in files {
-            let parent = file.deletingLastPathComponent()
-            targets.formUnion([file, parent, parent.deletingLastPathComponent()])
-        }
+    /// One set of inode watches per mounted card. Rebind replaced paths and only add
+    /// or remove the account-specific files when the activation reference changes.
+    @MainActor
+    private final class Observation {
         let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        var watches: [URL: (stat, DispatchSourceFileSystemObject)] = [:]
-        defer {
+        private var watches: [URL: (stat, DispatchSourceFileSystemObject)] = [:]
+        private var pending = false
+
+        func request() {
+            guard !pending else { return }
+            pending = true
+            continuation.yield(())
+        }
+
+        func beginRead() { pending = false }
+
+        func stop() {
             continuation.finish()
             for (_, source) in watches.values { source.cancel() }
         }
-        continuation.yield(())
-        for await _ in changes {
-            guard !Task.isCancelled else { break }
+
+        func update(in paths: CCHPaths, activation: PluginHostActivation,
+                    reference: PluginHostActivation.Reference?, invalidate: @escaping @MainActor () -> Void) {
+            var files = [paths.pluginHostActivationFile]
+            if let settings = activation.watchedSettingsFile { files.append(settings) }
+            if let reference, let secret = paths.pluginSecret(reference.account, pluginID: reference.pluginID) {
+                files += [secret, paths.accountPluginsFile(reference.account)]
+            }
+            var targets = Set([paths.root])
+            for file in files {
+                let parent = file.deletingLastPathComponent()
+                targets.formUnion([file, parent, parent.deletingLastPathComponent()])
+            }
             for (path, (identity, source)) in watches {
                 var info = stat()
-                if lstat(path.path, &info) != 0 ||
+                if !targets.contains(path) || lstat(path.path, &info) != 0 ||
                     info.st_dev != identity.st_dev || info.st_ino != identity.st_ino {
                     source.cancel()
                     watches[path] = nil
+                    if files.contains(path) { invalidate() }
                 }
             }
             for path in targets where watches[path] == nil {
@@ -181,14 +215,19 @@ struct ExtensionsCard: View {
                 var identity = stat()
                 guard fstat(fd, &identity) == 0 else { close(fd); continue }
                 let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
-                    eventMask: [.write, .extend, .attrib, .rename, .delete, .revoke])
-                source.setRegistrationHandler { continuation.yield(()) }
-                source.setEventHandler { continuation.yield(()) }
+                    eventMask: [.write, .extend, .attrib, .rename, .delete, .revoke], queue: .main)
+                // Registration closes the gap between open and arming. Directory writes
+                // may be unrelated, so queue a follow-up without starving the current read.
+                let direct = files.contains(path)
+                if direct { invalidate() }
+                source.setRegistrationHandler { [weak self] in self?.request() }
+                source.setEventHandler { [weak self] in
+                    if direct { invalidate() } else { self?.request() }
+                }
                 source.setCancelHandler { close(fd) }
                 watches[path] = (identity, source)
                 source.resume()
             }
-            refresh()
         }
     }
 

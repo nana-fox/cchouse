@@ -2123,7 +2123,7 @@ final class UXSnapshotTests: XCTestCase {
         try withActivatedCard { model, rt, entry, file in
             let activation = model.store.hostActivation
             @MainActor func read() -> HostActivationSnapshot { HostPluginActivation.snapshot(activation, in: rt.paths) }
-            var reads = ExtensionsCard.ActivationReads()
+            let reads = ExtensionsCard.ActivationReads()
             reads.select(rt.id)
             let verified = read()
             reads.accept(verified, for: rt.id, revision: reads.revision)
@@ -2271,12 +2271,13 @@ final class UXSnapshotTests: XCTestCase {
         var pending: XCTestExpectation? = initial
         var expected = HostOwnership.unconfigured
         let observer = Task {
-            await ExtensionsCard.observeActivation(in: paths, activation: activation) {
+            await ExtensionsCard.ActivationReads().observe(account, in: paths, activation: activation) {
                 let snapshot = HostPluginActivation.snapshot(activation, in: paths)
                 if snapshot.ownership == expected {
                     pending?.fulfill()
                     pending = nil
                 }
+                return snapshot
             }
         }
         defer { observer.cancel() }
