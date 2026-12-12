@@ -591,7 +591,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNil(rt.terminal.pendingInput)
         XCTAssertEqual(model.selectedID, rt.id)
         XCTAssertTrue(spin { window.firstResponder === rt.terminal.view })
-        try assertLoginToast("请在终端输入 claude 登录；如有任务在运行，请先结束", model: model,
+        try assertLoginToast("请在下方输入 claude 并回车登录", model: model,
                              matrixRow: "点击「登录」，主会话已连接（空闲 shell 或正在执行任务）")
         try verifyLoginShot("terminal-login-active", host: host, terminal: rt.terminal)
 
@@ -627,7 +627,7 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertTrue(rt.terminal.connecting)
         XCTAssertNil(rt.terminal.pendingInput)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("请在终端输入 claude 登录；如有任务在运行，请先结束", model: model,
+        try assertLoginToast("请在下方输入 claude 并回车登录", model: model,
                              matrixRow: "点击「登录」，主会话正在连接")
         let main = FakePTY()
         main.attach(rt.terminal)
@@ -667,7 +667,7 @@ final class TerminalSessionTests: XCTestCase {
         model.cancelOAuth()
         XCTAssertNil(model.oauthPending)
         XCTAssertEqual(model.tab, .terminal)
-        try assertLoginToast("已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试", model: model,
+        try assertLoginToast("已取消登录。如需重试，请按 Ctrl+C 后重新输入 claude。", model: model,
                              matrixRow: "取消授权，当前账号的主会话仍打开")
         try verifyLoginShot("terminal-login-cancelled", model: model, runtime: rt)
 
@@ -676,7 +676,7 @@ final class TerminalSessionTests: XCTestCase {
         flushWrites(rt.terminal)
         main.drain()
         XCTAssertEqual(main.frames.map(\.kind).filter { $0 != .resize }, [.open])
-        XCTAssertEqual(model.toast?.message, "请在终端输入 claude 登录；如有任务在运行，请先结束")
+        XCTAssertEqual(model.toast?.message, "请在下方输入 claude 并回车登录")
 
         // The fake peer plays the old process and the shell. These DATA frames come from the user.
         rt.terminal.send(source: rt.terminal.view, data: [3])

@@ -411,7 +411,7 @@ public enum NodeInput {
                 let auth = "\(encodeUserInfo(user)):\(encodeUserInfo(pass))@"
                 let hostLabel = IPv4.isLiteral(host) ? "IP" : "地址"
                 return Conversion(
-                    hint: "识别到 \(hostLabel):端口:用户名:密码 格式",
+                    hint: "识别到 \(hostLabel):端口:用户名:密码 格式，请选择协议填入：",
                     socks5: "socks5://\(auth)\(host):\(port)",
                     http: "http://\(auth)\(host):\(port)"
                 )
@@ -431,7 +431,7 @@ public enum NodeInput {
                         let auth = "\(encodeUserInfo(user)):\(encodeUserInfo(pass))@"
                         let hostLabel = IPv4.isLiteral(host) ? "IP" : "地址"
                         return Conversion(
-                            hint: "识别到 用户名:密码@\(hostLabel):端口 格式",
+                            hint: "识别到 用户名:密码@\(hostLabel):端口 格式，请选择协议填入：",
                             socks5: "socks5://\(auth)\(host):\(port)",
                             http: "http://\(auth)\(host):\(port)"
                         )
@@ -445,7 +445,7 @@ public enum NodeInput {
             guard isConvertibleHost(host), let port = parsePort(parts[1]) else { return nil }
             let hostLabel = IPv4.isLiteral(host) ? "IP" : "地址"
             return Conversion(
-                hint: "识别到 \(hostLabel):端口 格式",
+                hint: "识别到 \(hostLabel):端口 格式，请选择协议填入：",
                 socks5: "socks5://\(host):\(port)",
                 http: "http://\(host):\(port)"
             )

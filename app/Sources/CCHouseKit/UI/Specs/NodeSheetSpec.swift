@@ -20,7 +20,7 @@ struct NodeSheetSpec: Equatable, Encodable {
     static let defaultNetMode: NetworkMode = .fixedNode
     static let highLatencyThresholdMs = 2500
     static let modeOptions: [ModeOption] = [
-        .init(mode: .fixedNode, title: "独立代理"),
+        .init(mode: .fixedNode, title: "独立网络"),
         .init(mode: .hostDirect, title: "本机网络"),
         .init(mode: .offline, title: "离线"),
     ]
@@ -28,9 +28,9 @@ struct NodeSheetSpec: Equatable, Encodable {
 
     static func modeDescription(for mode: NetworkMode) -> String {
         switch mode {
-        case .fixedNode: return "只通过你的代理上网，断开就暂停联网。"
-        case .hostDirect: return "直接通过这台 Mac 上网，多个账号共用同一 IP。"
-        case .offline: return "不联网，之后可随时绑定网络。"
+        case .fixedNode: return "仅通过此网络上网，断开时暂停联网。"
+        case .hostDirect: return "直接用这台 Mac 的网络，多个账号共用同一 IP。"
+        case .offline: return "不联网，之后可随时绑定独立网络。"
         }
     }
 
@@ -62,11 +62,11 @@ struct NodeSheetSpec: Equatable, Encodable {
             title = "更换网络"
             warning = "切换地区后，可能需要重新验证登录"
         case .upgrade:
-            title = "绑定网络"
-            warning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回本机网络。"
+            title = "绑定独立网络"
+            warning = "绑定后仅通过此网络上网，断开时暂停联网，且无法改回本机网络。"
         case .configure:
-            title = "绑定网络"
-            warning = "绑定后只通过代理上网，断开就暂停联网，也不能再改回离线或本机网络。"
+            title = "绑定独立网络"
+            warning = "绑定后仅通过此网络上网，断开时暂停联网，且无法改回离线或本机网络。"
         }
 
         let duplicate = snapshot.duplicateName.map(duplicateNote)
@@ -74,12 +74,13 @@ struct NodeSheetSpec: Equatable, Encodable {
         case .edit:
             let checksNode = snapshot.flavor != .new || snapshot.netMode == .fixedNode
             let showPicker = snapshot.flavor == .new
+            let editWarning = snapshot.flavor == .replace ? warning : nil
             return Self(title: title, showModePicker: showPicker,
                         modeDescription: showPicker ? modeDescription(for: snapshot.netMode) : nil,
-                        warning: warning, readyPrimaryTitle: nil, readySecondaryTitle: nil,
+                        warning: editWarning, readyPrimaryTitle: nil, readySecondaryTitle: nil,
                         checkTitle: checksNode ? (duplicate == nil ? "检测" : "仍然检测") : nil,
                         duplicateNote: checksNode ? duplicate : nil,
-                        getNodeLinkTitle: checksNode && !snapshot.hasExitText ? "了解独享代理" : nil)
+                        getNodeLinkTitle: checksNode && !snapshot.hasExitText ? "了解独立网络" : nil)
         case .ready:
             return Self(title: title, showModePicker: false, warning: nil,
                         readyPrimaryTitle: snapshot.netMode == .offline ? "完成" : "登录 Claude",
@@ -94,7 +95,7 @@ struct NodeSheetSpec: Equatable, Encodable {
             }
             let latencyNote: String?
             if let ms = snapshot.latencyMs, ms >= highLatencyThresholdMs {
-                latencyNote = "延迟较高（\(ms)ms），运行中易触发断线保护；经中转连接时建议换用更近的中转代理。"
+                latencyNote = "延迟较高（\(ms)ms），使用中可能容易断线；如经中转连接，建议换用更近的中转网络。"
             } else {
                 latencyNote = nil
             }

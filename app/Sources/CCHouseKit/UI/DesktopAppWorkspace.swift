@@ -61,7 +61,13 @@ struct DesktopAppWorkspace: View {
                         Text(row.spec.text).font(.cc(.footnote))
                             .foregroundStyle(row.spec.red ? Palette.red : Palette.ink2)
                     }
-                    DesktopAppOpenButton(name: row.name, spec: row.spec) { model.requestDesktopOpen(rt) }
+                    if rt.vmState == .stopped {
+                        DesktopAppOpenButton(name: row.name, spec: row.spec, primary: true, stoppedTitle: "启动并打开") {
+                            model.requestDesktopOpen(rt)
+                        }
+                    } else {
+                        DesktopAppOpenButton(name: row.name, spec: row.spec) { model.requestDesktopOpen(rt) }
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -74,17 +80,24 @@ struct DesktopAppWorkspace: View {
 struct DesktopAppOpenButton: View {
     let name: String
     let spec: DesktopAppRowSpec
+    var primary: Bool = false
+    var stoppedTitle: String? = nil
     let action: () -> Void
 
     var body: some View {
         if spec.open == .progress {
             ProgressView().controlSize(.small).accessibilityLabel("正在打开 \(name)")
         } else {
-            let title = spec.open == .reconnect ? "重新连接" : "打开"
-            Button(title, action: action).buttonStyle(.cc)
+            let title = stoppedTitle ?? (spec.open == .reconnect ? "重新连接" : "打开")
+            let button = Button(title, action: action)
                 .disabled(spec.open == .disabled)
                 .accessibilityLabel("\(title) \(name)")
                 .help(spec.open == .disabled ? spec.help ?? spec.text : "")
+            if primary {
+                button.buttonStyle(.ccPrimary)
+            } else {
+                button.buttonStyle(.cc)
+            }
         }
     }
 }

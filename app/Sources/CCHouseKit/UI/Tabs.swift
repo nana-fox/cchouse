@@ -24,7 +24,19 @@ struct OverviewView: View {
                     ClaudeCodeBanner(cache: model.claudeCache)
                 }
                 if rt.restorePending {
-                    NoteBox(tone: .amber, text: Self.restorePendingNote)
+                    HStack(spacing: 12) {
+                        Text(Self.restorePendingNote)
+                            .font(.cc(.footnote))
+                            .foregroundStyle(Palette.amber)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("删除此账号") { model.dialog = .delete(rt) }
+                            .buttonStyle(.cc)
+                            .disabled(rt.lifecycleRefusal != nil)
+                            .help(rt.lifecycleRefusal ?? "")
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.amberSoft))
                 }
                 if twoColumn {
                     HStack(alignment: .top, spacing: 16) {
@@ -51,7 +63,7 @@ struct OverviewView: View {
         .onAppear { rt.refreshClaudeStatus() }
     }
 
-    static let restorePendingNote = "备份恢复未完成，登录态可能缺失。可删除此账号后重新恢复。"
+    static let restorePendingNote = "备份恢复未完成，登录状态可能不完整。"
 }
 
 extension AccountRuntime {
@@ -212,7 +224,7 @@ struct ClaudeCard: View {
                 // 离线 / 待绑定节点 is said once, on the 网络 card below; this card only says what unlocks a login.
                 let note = Text(text).font(.cc(.emphasis)).foregroundStyle(Palette.ink2)
                 // `claude` in the terminal starts the OAuth loop: link → this account's browser → back here.
-                let login = Button("登录") { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
+                let login = Button(spec.loginActionTitle ?? ClaudeCardSpec.loginTitle) { model.loginInTerminal(rt) }.buttonStyle(.ccPrimary)
                     .gated(.login, by: rt.overview)
                 if compact, spec.login {
                     VStack(alignment: .leading, spacing: 4) {
@@ -300,7 +312,7 @@ struct NodeCard: View {
 
     var body: some View {
         if rt.isBindingFixedNode || previewBinding {
-            Card(label: "网络出口", fillHeight: compact) {
+            Card(label: "网络", fillHeight: compact) {
                 ProgressView().controlSize(.small)
             } content: {
                 Text(AccountRuntime.fixedNodeBindingStatus).font(.cc(.display, weight: .semibold))
@@ -337,7 +349,7 @@ struct NodeCard: View {
         let state = Text(title)
             .font(.cc(.display, weight: .semibold)).tracking(-0.27)
             .foregroundStyle(color)
-        return Card(label: "网络出口", fillHeight: compact) {
+        return Card(label: "网络", fillHeight: compact) {
             if !compact { networkButton }
         } content: {
             if compact {
@@ -356,10 +368,10 @@ struct NodeCard: View {
     private var fixedCard: some View {
         let probe = rt.displayedProbe
         let pending = NodeWizard.needsBinding(rt)
-        return Card(label: "网络出口", fillHeight: compact) {
+        return Card(label: "网络", fillHeight: compact) {
             HStack(spacing: 8) {
                 if !pending {
-                    Text(probe.map { Fmt.relative($0.checkedAt) } ?? "未检测")
+                    Text(probe.map { "上次检测 \(Fmt.relative($0.checkedAt))" } ?? "未检测")
                         .font(.cc(.footnote)).foregroundStyle(Palette.ink3)
                     if rt.phase == .online { NodeProbeButton(rt: rt) }
                 }
@@ -397,7 +409,9 @@ struct NodeCard: View {
                                 Text("ms").font(.cc(.caption)).foregroundStyle(Palette.ink2)
                             }
                             Spacer(minLength: 8)
-                            RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
+                            if rt.isTwoHop {
+                                RouteHopsIndicator(twoHop: true, active: rt.phase == .online)
+                            }
                         }
                     }
                 }
@@ -426,7 +440,9 @@ struct NodeCard: View {
                                     .font(.cc(.footnote))
                                     .foregroundStyle(Palette.ink2)
                             }
-                            RouteHopsIndicator(twoHop: rt.isTwoHop, active: rt.phase == .online)
+                            if rt.isTwoHop {
+                                RouteHopsIndicator(twoHop: true, active: rt.phase == .online)
+                            }
                         }
                     }
                 }
@@ -500,10 +516,10 @@ struct FoldersCard: View {
         Card(label: "项目文件夹") {
             HStack(spacing: 14) {
                 Toggle(isOn: Binding(get: { rt.config.samePath }, set: { model.setSamePath($0, for: rt) })) {
-                    Text("Mac 同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
+                    Text("在账号内保持相同路径").font(.cc(.footnote)).foregroundStyle(Palette.ink2)
                 }
                 .toggleStyle(.checkbox).controlSize(.small)
-                .gated(.samePath, by: rt.overview, help: "在账号环境内使用与 Mac 相同的绝对路径（支持 Git worktree）")
+                .gated(.samePath, by: rt.overview, help: "在账号内使用与 Mac 相同的绝对路径（支持 Git worktree）")
                 Button { model.pickFolder(for: rt) } label: { Label("添加", systemImage: "plus") }
                     .buttonStyle(.ccLink)
                     .gated(.addFolder, by: rt.overview)
@@ -627,8 +643,8 @@ struct FolderRow: View {
 
 /// 浏览器 and 终端 on a stopped account: the same words above the same 启动.
 enum StoppedPage {
-    static let title = "环境已关机"
-    /// A proxy account with no proxy bound cannot start: the page asks for the proxy instead.
+    static let title = "账号已关机"
+    /// A fixed-network account with no network bound cannot start: the page asks to bind one instead.
     static let pendingTitle = "待绑定网络"
     static let bindTitle = "绑定网络"
 

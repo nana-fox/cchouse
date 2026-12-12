@@ -185,7 +185,7 @@ final class NodeWizard: ObservableObject {
     var validationError: String? {
         if let e = nameError { return e }
         if let e = exitClassification.blockingMessage { return e }
-        if usesRelay, let e = frontClassification.blockingMessage { return "中转代理：\(e)" }
+        if usesRelay, let e = frontClassification.blockingMessage { return "中转网络：\(e)" }
         if case .failed(let host, _) = dial, host == firstHopDomain { return "找不到服务器 \(host)" }
         return nil
     }
@@ -441,8 +441,8 @@ struct NodeSheetPage {
             if let warning = wizard.spec.warning {
                 NoteBox(tone: .amber, text: warning)
             }
-            CCFormField("代理链接") {
-                CCTextField(text: $wizard.exit, placeholder: "粘贴代理链接，或 IP:端口:用户名:密码", style: .mono,
+            CCFormField("网络地址") {
+                CCTextField(text: $wizard.exit, placeholder: "粘贴网络链接，或 IP:端口:用户名:密码", style: .mono,
                             dot: dotColor(for: wizard.exitClassification))
             } trailing: {
                 if let title = wizard.spec.getNodeLinkTitle {
@@ -476,16 +476,16 @@ struct NodeSheetPage {
                     HStack(spacing: 4) {
                         Image(systemName: wizard.isRelayVisible ? "chevron.down" : "chevron.right")
                             .font(.cc(.inline, weight: .semibold))
-                        Text(wizard.usesRelay && !wizard.isRelayVisible ? "高级：经中转连接（已启用）" : "高级：经中转连接")
+                        Text(wizard.usesRelay && !wizard.isRelayVisible ? "高级：通过中转连接（已启用）" : "高级：通过中转连接")
                     }
                 }
                 .buttonStyle(.ccLink)
                 Spacer()
             }
             if wizard.isRelayVisible {
-                CCFormField("中转代理") {
+                CCFormField("中转网络") {
                     CCTextField(text: $wizard.front,
-                                placeholder: "粘贴中转代理链接（如 vless://、trojan://）",
+                                placeholder: "粘贴中转链接（如 vless://、trojan://）",
                                 style: .mono,
                                 dot: wizard.usesRelay ? dotColor(for: wizard.frontClassification) : nil)
                 } trailing: {
@@ -505,7 +505,7 @@ struct NodeSheetPage {
                 if case .convert(let conversion) = wizard.frontClassification {
                     ProxyConversionBox(conversion: conversion) { wizard.front = $0 }
                 }
-                Text("连接顺序：本机 → 中转代理 → 代理链接（最终 IP）")
+                Text("连接顺序：本机 → 中转网络 → 出口网络（最终 IP）")
                     .font(.cc(.footnote))
                     .foregroundStyle(Palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -527,8 +527,8 @@ struct NodeSheetPage {
             switch wizard.frontClassification {
             case .empty, .convert: return nil
             case .valid: return (NodeParseError.empty.description, .error)
-            case .unsupported(let msg): return ("中转代理：\(msg)", .warning)
-            case .invalid(let msg): return ("中转代理：\(msg)", .error)
+            case .unsupported(let msg): return ("中转网络：\(msg)", .warning)
+            case .invalid(let msg): return ("中转网络：\(msg)", .error)
             }
         case .convert:
             return nil
@@ -540,8 +540,8 @@ struct NodeSheetPage {
             guard wizard.usesRelay else { return nil }
             switch wizard.frontClassification {
             case .empty, .valid, .convert: return nil
-            case .unsupported(let msg): return ("中转代理：\(msg)", .warning)
-            case .invalid(let msg): return ("中转代理：\(msg)", .error)
+            case .unsupported(let msg): return ("中转网络：\(msg)", .warning)
+            case .invalid(let msg): return ("中转网络：\(msg)", .error)
             }
         }
     }
@@ -618,10 +618,10 @@ struct NodeSheetPage {
         }
     }
 
-    /// The link's state as a dot at the field's right end: gray empty, green usable, amber unsupported/convertible, red invalid.
-    private func dotColor(for classification: NodeInput.Classification) -> Color {
+    /// The link's state as a dot at the field's right end: hidden when empty, green usable, amber unsupported/convertible, red invalid.
+    private func dotColor(for classification: NodeInput.Classification) -> Color? {
         switch classification.tone {
-        case .neutral: return Palette.grayDot
+        case .neutral: return nil
         case .valid: return Palette.green
         case .warning: return Palette.amber
         case .error: return Palette.red

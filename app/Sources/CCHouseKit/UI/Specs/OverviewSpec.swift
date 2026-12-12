@@ -32,8 +32,8 @@ struct OverviewSpec: Equatable {
 }
 
 extension OverviewSpec {
-    /// The 网络 card's button: 绑定网络 wherever a proxy is still missing (docs/ux/README.md §9),
-    /// 更换 once one is bound. Only the unbound proxy account, which cannot start without it, makes it primary.
+    /// The 网络 card's button: 绑定网络 wherever a network is still missing (docs/ux/README.md §9),
+    /// 更换 once one is bound. Only the unbound fixed-network account, which cannot start without it, makes it primary.
     struct NetworkAction: Encodable, Equatable {
         let title: String
         let primary: Bool

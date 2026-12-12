@@ -582,6 +582,17 @@ final class AppModel: ObservableObject {
         !baseNeedsSetup && !baseWorking && !claudeWorking
     }
 
+    /// Welcome page's inline status while both action buttons are disabled.
+    var welcomeDisabledReason: String? {
+        guard !canCreateAccount else { return nil }
+        if isQuitting { return "cchouse 正在退出" }
+        if baseSetup.isWorking { return "正在准备运行环境，完成后可用" }
+        if claudeCache.isWorking { return "正在下载 Claude Code，完成后可用" }
+        if baseNeedsSetup { return "运行环境未就绪，完成准备后可用" }
+        if !claudeCache.isInstalled { return "Claude Code 未下载，完成准备后可用" }
+        return nil
+    }
+
     /// 新建账号's tooltip (sidebar and welcome page): the shortcut, or why it is off right now.
     var newAccountHelp: String { accountEntryHelp(.new) }
 
@@ -1765,7 +1776,7 @@ final class AppModel: ObservableObject {
         tab = .terminal
         imeVisible = false
         noteUserGesture(rt)
-        showToast("请在终端输入 claude 登录；如有任务在运行，请先结束", duration: 6)
+        showToast("请在下方输入 claude 并回车登录", duration: 6)
         let v = rt.terminal.view
         DispatchQueue.main.async { [weak self] in
             guard self?.selected === rt, self?.visibleTab == .terminal else { return }
@@ -1785,7 +1796,7 @@ final class AppModel: ObservableObject {
             if selected?.vmState == .running { setTab(.terminal, byUser: false) } else { tab = .terminal; imeVisible = false }
         }
         if selectedID == id, selected?.terminal.isLive == true {
-            showToast("已取消登录。若终端仍在等待授权码，按 Ctrl+C，再输入 claude 重试", duration: 6)
+            showToast("已取消登录。如需重试，请按 Ctrl+C 后重新输入 claude。", duration: 6)
         } else {
             showToast("已取消本次登录授权，可在终端重新运行 claude 发起登录")
         }

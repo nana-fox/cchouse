@@ -7,7 +7,7 @@
     "value" : "已关机"
   },
   {
-    "condition" : "待绑定网络",
+    "condition" : "待绑定代理",
     "isOn" : false,
     "restartRefusal" : "需先绑定网络",
     "title" : "启动",

@@ -66,7 +66,7 @@ final class NodeWizardProbeTests: XCTestCase {
                 onStep: { step, state in rows[step.rawValue] = state }
             )
             XCTAssertEqual(result.latencyMs, 2700)
-            XCTAssertEqual(rows, [.ok("\(samples[0])ms"), .ok("8.8.8.8"), .ok("正常")])
+            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .ok("正常")])
             XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit", "probe-exit", "probe-exit", "probe-dns"])
         }
     }
@@ -88,7 +88,7 @@ final class NodeWizardProbeTests: XCTestCase {
             XCTAssertEqual(failure.step, .dns)
             XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .running])
             rows = NodeCheckReport.states(rows, failedAt: failure.step, label: failure.label)
-            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .failed("无法经代理解析域名")])
+            XCTAssertEqual(rows, [.ok("2700ms"), .ok("8.8.8.8"), .failed("无法经此网络解析网址")])
         }
         XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit", "probe-exit", "probe-exit", "probe-dns"])
     }
@@ -126,7 +126,7 @@ final class NodeWizardProbeTests: XCTestCase {
             XCTFail("Expected the helper to reject the proxy credentials")
         } catch let failure as NodeProbeRunner.Failure {
             XCTAssertEqual(failure.step, .connectivity)
-            XCTAssertEqual(failure.label, "代理用户名或密码错误")
+            XCTAssertEqual(failure.label, "网络用户名或密码错误")
         }
 
         XCTAssertEqual(try readCalls(calls).map(\.command), ["probe-exit"])

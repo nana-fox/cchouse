@@ -189,7 +189,7 @@ final class NodeURITests: XCTestCase {
         guard case .convert(let conv1) = NodeInput.classify("198.51.100.77:6159:user_01:p@ss:w%40rd") else {
             return XCTFail("expected conversion for IP:port:user:pass")
         }
-        XCTAssertEqual(conv1.hint, "识别到 IP:端口:用户名:密码 格式")
+        XCTAssertEqual(conv1.hint, "识别到 IP:端口:用户名:密码 格式，请选择协议填入：")
         XCTAssertFalse(conv1.hint.contains("user_01"))
         XCTAssertFalse(conv1.hint.contains("p@ss"))
         let socksSpec = try NodeURI.parse(conv1.socks5).get()
@@ -206,7 +206,7 @@ final class NodeURITests: XCTestCase {
         guard case .convert(let convDomain) = NodeInput.classify("gate.example.com:8080:u1:p1") else {
             return XCTFail("expected conversion for domain:port:user:pass")
         }
-        XCTAssertEqual(convDomain.hint, "识别到 地址:端口:用户名:密码 格式")
+        XCTAssertEqual(convDomain.hint, "识别到 地址:端口:用户名:密码 格式，请选择协议填入：")
         XCTAssertEqual(try NodeURI.parse(convDomain.socks5).get().host, "gate.example.com")
 
         guard case .convert(let convAt) = NodeInput.classify("u1:p@ss@198.51.100.77:6159") else {

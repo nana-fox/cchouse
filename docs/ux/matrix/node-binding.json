@@ -2,16 +2,16 @@
   {
     "fixedNodePublished" : false,
     "state" : "拆除 NAT 网卡",
-    "status" : "正在切换网络…"
+    "status" : "正在切换到独立网络…"
   },
   {
     "fixedNodePublished" : false,
     "state" : "等待旧环境硬停确认",
-    "status" : "正在切换网络…"
+    "status" : "正在切换到独立网络…"
   },
   {
     "fixedNodePublished" : true,
     "state" : "旧环境已停止，保存后启动",
-    "status" : "正在切换网络…"
+    "status" : "正在切换到独立网络…"
   }
 ]
