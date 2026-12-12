@@ -3,10 +3,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I - "$ROOT" <<'PY'
 import os
+import fcntl
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 files = Path(sys.argv[1]) / 'files'
 with tempfile.TemporaryDirectory() as directory:
@@ -78,5 +81,56 @@ cat "$2" >> "$TEST_LOG"
     for invalid in ('', '0', '3', '1.0', '02'):
         assert scale(invalid) == 2
     assert config.read_text() == 'Xft/DPI 98304\n'
-print('guest display: DRM updates, Chromium native scale, 96/192 DPI, and scale received before X11')
+
+    # Host display_scale now goes through the App helper. Only --serve is baked in.
+    helper = files.parent / 'cchbin/cch-set-color-scheme'
+    with patch.dict(os.environ, environment):
+        apply = runpy.run_path(str(helper))['main']
+    scope = apply.__globals__
+    observed = {}
+    publications = []
+    xft = []
+
+    def unlocked():
+        with (config.parent / 'display-scale.lock').open('a') as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def run(*args, data=None, **kwargs):
+        unlocked()
+        assert args[0] == 'xrdb'
+        if args[1] == '-query':
+            return xft[-1] if xft else b''
+        assert args[1] == '-merge'
+        xft.append(data)
+
+    def reload_settings(identity, expected):
+        unlocked()
+        publications.append(config.read_bytes())
+        observed.update(expected)
+
+    scope.update(run=run, owner=lambda: (42, 1, 1, 1), live=lambda: dict(observed),
+                 reload_settings=reload_settings, dconf=lambda _: unlocked())
+    config.write_bytes(b'Xft/Antialias 1\nXft/DPI 196608\n')
+    # Scheme first, with unknown scale. Preserve the existing 2x setting.
+    assert apply(['dark']) == 10
+    unlocked()
+    assert apply(['dark', '--finish']) == 0
+    assert b'Xft/DPI 196608\n' in config.read_bytes()
+    for factor in [1, 2, 1]:
+        assert apply(['dark', str(factor)]) == 0
+        assert xft[-1] == f'Xft.dpi: {96 * factor}\n'.encode()
+        assert config.read_text().splitlines() == [
+            'Xft/Antialias 1', f'Xft/DPI {98304 * factor}', 'Net/ThemeName "cchouse-dark"']
+    assert len(publications) == 5 and len(xft) == 3
+    assert apply(['dark', '1']) == 0
+    assert len(publications) == 5 and len(xft) == 3
+    # Scale first. It must keep the theme, then publish the new scheme and DPI together.
+    assert apply(['-', '2']) == 0
+    assert 'Net/ThemeName "cchouse-dark"' in config.read_text()
+    assert apply(['light', '2']) == 10
+    assert apply(['light', '2', '--finish']) == 0
+    assert config.read_text().endswith('Xft/DPI 196608\nNet/ThemeName "cchouse-light"\n')
+    for invalid in ('0', '02', '3'):
+        assert apply(['light', invalid]) == 2
+print('guest display: DRM updates, native scale, startup, merged Xft and XSettings in either order')
 PY

@@ -45,8 +45,9 @@ final class AppearanceHostTests: XCTestCase {
     }
 
     /// Every NDJSON line guestd received up to the ping that marks the end of the FIFO.
-    private func receivedLines(_ rt: AccountRuntime, file: StaticString = #filePath, line: UInt = #line) -> [[String: String]] {
-        rt.guest.send(.ping)
+    private func receivedLines(_ rt: AccountRuntime, appendPing: Bool = true,
+                               file: StaticString = #filePath, line: UInt = #line) -> [[String: String]] {
+        if appendPing { rt.guest.send(.ping) }
         var received = Data()
         var buffer = [UInt8](repeating: 0, count: 1024)
         var ready = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
@@ -57,7 +58,7 @@ final class AppearanceHostTests: XCTestCase {
             received.append(contentsOf: buffer.prefix(n))
         }
         return received.split(separator: UInt8(ascii: "\n")).compactMap {
-            (try? JSONSerialization.jsonObject(with: Data($0))) as? [String: String]
+            ((try? JSONSerialization.jsonObject(with: Data($0))) as? [String: Any])?.mapValues { String(describing: $0) }
         }.filter { $0["op"] != "ping" }
     }
 
@@ -125,6 +126,25 @@ final class AppearanceHostTests: XCTestCase {
         rt.setColorScheme(.light)
         XCTAssertEqual(receivedLines(rt).map { "\($0["op"] ?? ""):\($0["scheme"] ?? "")" },
                        ["color_scheme:dark", "color_scheme:light"])
+    }
+
+    func testReconnectReplaysScaleAndCurrentSchemeBeforePing() throws {
+        let rt = try connectedRuntime(makeModel())
+        let instance = rt.beginStartAttempt(mode: .offline, bootLabel: nil, completion: nil)
+        defer { rt.teardown(error: nil) }
+        rt.didStartMachine(for: instance, scheduleDeadline: { _ in }, connectGuest: {})
+        rt.setColorScheme(.dark)
+        _ = receivedLines(rt)
+        for _ in 0..<2 {
+            rt.guest.onConnected?()
+            let updates = receivedLines(rt, appendPing: false).filter {
+                $0["op"] == "display_scale" || $0["op"] == "color_scheme"
+            }
+            XCTAssertEqual(updates.map { $0["op"] }, ["display_scale", "color_scheme"])
+            XCTAssertEqual(updates.first?["scale"], String(rt.displayScale))
+            XCTAssertEqual(updates.last?["scheme"], "dark")
+            rt.guest.onDisconnected?()
+        }
     }
 
     func testAnOlderGuestdRejectingTheOpChangesNothing() throws {
