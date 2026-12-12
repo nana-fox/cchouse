@@ -193,9 +193,11 @@ def apply(scheme, scale, finish):
         except (OSError, ValueError, RuntimeError):
             # A user-owned GTK path can remain unavailable across retries.
             # Confirm DPI separately, without publishing the rejected theme.
-            if not scale:
+            # A failed second phase must restart from the latest revision.
+            if finish:
                 raise
-            publish(None, scale, False, False)
+            if scale:
+                publish(None, scale, finish=False, repaired=False)
             return THEME_FAILED
     return publish(theme, scale, finish, repaired)
 
@@ -269,7 +271,9 @@ def main(args):
     if (scale is not None and scale not in ("1", "2")) or scheme == "-" and not scale:
         return 2
     result = apply(scheme, scale, finish)
-    if result == 0:
+    # The portal can follow the requested scheme even if GTK paths conflict.
+    # For two-stage changes only the verified final phase may notify it.
+    if result in (0, THEME_FAILED):
         try:
             dconf(scheme)
         except (OSError, subprocess.SubprocessError):

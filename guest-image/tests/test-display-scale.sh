@@ -109,6 +109,7 @@ cat "$2" >> "$TEST_LOG"
     observed = {}
     publications = []
     xft = []
+    writes = []
 
     def unlocked():
         with (config.parent / 'display-scale.lock').open('a') as fd:
@@ -116,6 +117,13 @@ cat "$2" >> "$TEST_LOG"
 
     def run(*args, data=None, **kwargs):
         unlocked()
+        if args[0] == 'dconf':
+            assert args[2] == '/org/gnome/desktop/interface/color-scheme'
+            if args[1] == 'read':
+                return writes[-1].encode()
+            assert args[1] == 'write'
+            writes.append(args[3])
+            return b''
         assert args[0] == 'xrdb'
         if args[1] == '-query':
             return xft[-1] if xft else b''
@@ -128,7 +136,8 @@ cat "$2" >> "$TEST_LOG"
         observed.update(expected)
 
     scope.update(run=run, owner=lambda: (42, 1, 1, 1), live=lambda: dict(observed),
-                 reload_settings=reload_settings, dconf=lambda _: unlocked())
+                 reload_settings=reload_settings)
+    os.environ['XDG_RUNTIME_DIR'] = str(root / 'no-bus')
     config.write_bytes(b'Xft/Antialias 1\nXft/DPI 196608\n')
     # Scheme first, with unknown scale. Preserve the existing 2x setting.
     assert apply(['dark']) == 10
@@ -156,24 +165,48 @@ cat "$2" >> "$TEST_LOG"
     for conflict, factor in [(ini, 1), (css, 2)]:
         saved = conflict.with_suffix('.saved')
         conflict.rename(saved)
-        conflict.mkdir()
-        with patch.dict(scope, reload_settings=Mock(side_effect=OSError)):
-            try:
-                apply(['dark', str(factor)])
-                raise AssertionError('acknowledged a failed scale reload')
-            except OSError:
-                pass
-        assert apply(['dark', str(factor)]) == 11
-        assert not list(conflict.iterdir())
+        if conflict == css:
+            conflict.write_bytes(b'/* user */')
+        else:
+            conflict.mkdir()
+        with patch.object(Path, 'is_socket', return_value=True), patch.object(scope['shutil'], 'which', return_value='dconf'):
+            writes[:] = ["'default'"]
+            before = dict(observed)
+            assert apply(['dark']) == 11
+            assert observed == before and writes == ["'default'", "'prefer-dark'"]
+            writes[:] = ["'default'"]
+            with patch.dict(scope, reload_settings=Mock(side_effect=OSError)):
+                try:
+                    apply(['dark', str(factor)])
+                    raise AssertionError('acknowledged a failed scale reload')
+                except OSError:
+                    pass
+            assert apply(['dark', str(factor)]) == 11
+            count = len(publications)
+            assert apply(['dark', str(factor)]) == 11 and len(publications) == count
+            assert writes == ["'default'", "'prefer-dark'"]
         assert observed[b'Xft/DPI'] == str(98304 * factor).encode()
         assert observed[b'Net/ThemeName'] == b'"cchouse-light"'
         assert xft[-1] == f'Xft.dpi: {96 * factor}\n'.encode()
-        count = len(publications)
-        assert apply(['dark', str(factor)]) == 11 and len(publications) == count
-        conflict.rmdir()
+        if conflict == css:
+            assert conflict.read_bytes() == b'/* user */'
+            conflict.unlink()
+        else:
+            conflict.rmdir()
         saved.rename(conflict)
-    assert apply(['dark', '2']) == 10
-    assert apply(['dark', '2', '--finish']) == 0
+    with patch.object(Path, 'is_socket', return_value=True), patch.object(scope['shutil'], 'which', return_value='dconf'):
+        writes[:] = ["'default'"]
+        assert apply(['dark', '2']) == 10
+        assert writes == ["'default'"]
+        with patch.dict(scope, theme_files=Mock(side_effect=ValueError)):
+            try:
+                apply(['dark', '2', '--finish'])
+                raise AssertionError('accepted a failed second phase')
+            except ValueError:
+                pass
+        assert writes == ["'default'"]
+        assert apply(['dark', '2', '--finish']) == 0
+        assert writes == ["'default'", "'prefer-dark'"]
     assert observed[b'Net/ThemeName'] == b'"cchouse-dark"'
     for invalid in ('0', '02', '3'):
         assert apply(['light', invalid]) == 2
